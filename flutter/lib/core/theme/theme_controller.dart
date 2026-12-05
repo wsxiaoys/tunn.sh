@@ -15,6 +15,7 @@ class ThemeController extends ChangeNotifier {
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
   bool _terminalMouseInput = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
+  String _terminalLastHarness = '';
 
   ThemeMode get themeMode => _themeMode;
   AppPalette get palette => _palette;
@@ -24,6 +25,7 @@ class ThemeController extends ChangeNotifier {
       List.unmodifiable(_terminalKeyboardRows);
   bool get terminalMouseInput => _terminalMouseInput;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
+  String get terminalLastHarness => _terminalLastHarness;
 
   Future<void> load() async {
     final preferences = await _repository.load();
@@ -34,6 +36,7 @@ class ThemeController extends ChangeNotifier {
     _terminalKeyboardRows = List.of(preferences.terminalKeyboardRows);
     _terminalMouseInput = preferences.terminalMouseInput;
     _terminalEnterSequence = preferences.terminalEnterSequence;
+    _terminalLastHarness = preferences.terminalLastHarness;
     notifyListeners();
   }
 
@@ -130,6 +133,16 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  Future<void> setTerminalLastHarness(String harness) async {
+    final normalized = harness.trim();
+    if (normalized.isEmpty || _terminalLastHarness == normalized) {
+      return;
+    }
+    _terminalLastHarness = normalized;
+    notifyListeners();
+    await _save();
+  }
+
   Future<void> _save() {
     return _repository.save(
       ThemePreferences(
@@ -140,6 +153,7 @@ class ThemeController extends ChangeNotifier {
         terminalKeyboardRows: _terminalKeyboardRows,
         terminalMouseInput: _terminalMouseInput,
         terminalEnterSequence: _terminalEnterSequence,
+        terminalLastHarness: _terminalLastHarness,
       ),
     );
   }

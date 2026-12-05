@@ -303,5 +303,34 @@ void main() {
       final preferences = await repository.load();
       expect(preferences.terminalEnterSequence, TerminalEnterSequence.crlf);
     });
+
+    test('defaults last harness to empty and persists changes', () async {
+      final storage = MemoryKvStore();
+      final repository = ThemePreferencesRepository(storage);
+
+      final defaults = await repository.load();
+      expect(defaults.terminalLastHarness, isEmpty);
+
+      await repository.save(
+        const ThemePreferences(
+          themeMode: ThemeMode.dark,
+          palette: AppPalette.synthwave,
+          terminalLastHarness: 'codex',
+        ),
+      );
+
+      final saved = await repository.load();
+      expect(saved.terminalLastHarness, 'codex');
+
+      await repository.save(
+        const ThemePreferences(
+          themeMode: ThemeMode.dark,
+          palette: AppPalette.synthwave,
+        ),
+      );
+
+      final cleared = await repository.load();
+      expect(cleared.terminalLastHarness, isEmpty);
+    });
   });
 }

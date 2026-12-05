@@ -14,6 +14,7 @@ class ThemePreferences {
     this.terminalKeyboardRows = defaultTerminalKeyboardRows,
     this.terminalMouseInput = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
+    this.terminalLastHarness = '',
   });
 
   final ThemeMode themeMode;
@@ -23,6 +24,7 @@ class ThemePreferences {
   final List<TerminalKeyboardRow> terminalKeyboardRows;
   final bool terminalMouseInput;
   final TerminalEnterSequence terminalEnterSequence;
+  final String terminalLastHarness;
 }
 
 class ThemePreferencesRepository {
@@ -39,6 +41,7 @@ class ThemePreferencesRepository {
       'tunn.terminal_keyboard_seen_actions.v1';
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
+  static const _terminalLastHarnessKey = 'tunn.terminal_last_harness.v1';
 
   final KvStore _storage;
 
@@ -59,6 +62,9 @@ class ThemePreferencesRepository {
     final rawTerminalMouseInput = await _storage.read(_terminalMouseInputKey);
     final rawTerminalEnterSequence = await _storage.read(
       _terminalEnterSequenceKey,
+    );
+    final rawTerminalLastHarness = await _storage.read(
+      _terminalLastHarnessKey,
     );
     final terminalFontSize = double.tryParse(rawTerminalFontSize ?? '');
     final terminalKeyboardRows = _appendUnseenBuiltIns(
@@ -93,6 +99,7 @@ class ThemePreferencesRepository {
         (sequence) => sequence.name == rawTerminalEnterSequence,
         orElse: () => TerminalEnterSequence.cr,
       ),
+      terminalLastHarness: rawTerminalLastHarness?.trim() ?? '',
     );
   }
 
@@ -126,6 +133,14 @@ class ThemePreferencesRepository {
       _terminalEnterSequenceKey,
       preferences.terminalEnterSequence.name,
     );
+    if (preferences.terminalLastHarness.isEmpty) {
+      await _storage.delete(_terminalLastHarnessKey);
+    } else {
+      await _storage.write(
+        _terminalLastHarnessKey,
+        preferences.terminalLastHarness,
+      );
+    }
   }
 
   List<TerminalKeyboardRow> _parseTerminalKeyboardRows(

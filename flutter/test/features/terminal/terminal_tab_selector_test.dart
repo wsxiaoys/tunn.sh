@@ -21,6 +21,8 @@ void main() {
     VoidCallback? onOpenTabs,
     VoidCallback? onToggleKeyboardCompose,
     bool tabsInBar = true,
+    String? Function()? lastUsedHarness,
+    ValueChanged<String>? onHarnessSelected,
   }) {
     final focusNode = FocusNode();
     addTearDown(focusNode.dispose);
@@ -35,6 +37,8 @@ void main() {
                   session: session,
                   palette: palette,
                   brightness: brightness,
+                  lastUsedHarness: lastUsedHarness?.call(),
+                  onHarnessSelected: onHarnessSelected,
                 );
             return Column(
               children: [
@@ -744,6 +748,95 @@ void main() {
       expect(defaultNewTabHarness(advertised).harness, 'codex');
       expect(defaultNewTabHarness(advertised).label, 'Codex');
     });
+
+    test('prefers lastUsedHarness when available, else falls back to first', () {
+      final advertised = _TabsController(
+        muxer: 'zellij',
+        tabs: _zellijTabs,
+        availableHarnesses: const [
+          TermHarness(id: 'claude', label: 'Claude Code'),
+          TermHarness(id: 'codex', label: 'Codex'),
+          TermHarness(id: 'pi', label: 'Pi'),
+        ],
+      );
+      addTearDown(advertised.dispose);
+
+      expect(
+        defaultNewTabHarness(advertised, lastUsedHarness: 'pi').harness,
+        'pi',
+      );
+      expect(
+        defaultNewTabHarness(advertised, lastUsedHarness: 'opencode').harness,
+        'claude',
+      );
+      expect(
+        defaultNewTabHarness(advertised, lastUsedHarness: '').harness,
+        'claude',
+      );
+    });
+
+    testWidgets(
+      'remembers the last launched agent harness and ignores plain shell',
+      (tester) async {
+        final session = _TabsController(
+          muxer: 'zellij',
+          tabs: _zellijTabs,
+          availableHarnesses: const [
+            TermHarness(id: 'claude', label: 'Claude Code'),
+            TermHarness(id: 'codex', label: 'Codex'),
+            TermHarness(id: 'pi', label: 'Pi'),
+          ],
+        );
+        addTearDown(session.dispose);
+
+        var lastHarness = '';
+        await tester.pumpWidget(
+          page(
+            session,
+            lastUsedHarness: () => lastHarness,
+            onHarnessSelected: (harness) => lastHarness = harness,
+          ),
+        );
+
+        // First launch: pick Codex from the dropdown.
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('codex')));
+        await tester.pumpAndSettle();
+        expect(lastHarness, 'codex');
+        expect(session.calls.last, (TerminalTabAction.newTab, null, '', 'codex'));
+
+        // Next open: Agent row defaults to Codex directly.
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byKey(terminalNewTabAgentKey),
+            matching: find.text('Codex'),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(terminalNewTabAgentKey));
+        await tester.pumpAndSettle();
+        expect(session.calls.last, (TerminalTabAction.newTab, null, '', 'codex'));
+
+        // Opening a plain shell does not overwrite the remembered agent.
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('')));
+        await tester.pumpAndSettle();
+        expect(lastHarness, 'codex');
+        expect(session.calls.last, (TerminalTabAction.newTab, null, '', ''));
+      },
+    );
 
     testWidgets(
       'new-tab picker renders node availableHarnesses when non-empty',
