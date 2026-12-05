@@ -465,6 +465,14 @@ func (s *session) runProto(src protoSource) {
 			s.finish(nil)
 			return
 		}
+		select {
+		case nextUnit := <-switchCh:
+			s.mu.Unlock()
+			_ = stream.Close()
+			unit = nextUnit
+			continue
+		default:
+		}
 		s.proto = stream
 		var cols, rows uint16
 		if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {

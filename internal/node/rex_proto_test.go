@@ -508,3 +508,210 @@ func waitOutput(t *testing.T, ch *fakeSSHChannel, want string) {
 	}
 	t.Fatalf("timed out waiting for %q; got %q", want, ch.output())
 }
+
+// TestRexStreamWriteUTF8NoAliasing regresses a slice-aliasing bug in
+// rexStream.Write where mutating s.utf8Buf overwrote the leading bytes of send
+// before string(send) was materialised.
+func TestRexStreamWriteUTF8NoAliasing(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols: []string{rexControlSubprotocol},
+		})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var hello rexControlHelloMsg
+		if json.Unmarshal(raw, &hello) != nil || hello.Type != "hello" {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"welcome","api_revision":11}`))
+
+		for {
+			_, raw, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID      string `json:"id"`
+				Method  string `json:"method"`
+				Payload struct {
+					Args struct {
+						Data string `json:"data"`
+					} `json:"args"`
+				} `json:"payload"`
+			}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return
+			}
+			if req.Method == "com.superlogical.terminal.write" {
+				mu.Lock()
+				received = append(received, req.Payload.Args.Data)
+				mu.Unlock()
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"type":    "response",
+				"id":      req.ID,
+				"payload": map[string]any{},
+				"error":   nil,
+			})
+			if err := c.Write(ctx, websocket.MessageText, resp); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{rexControlSubprotocol},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	ctrl, err := rexControlHandshake(ctx, conn)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	defer ctrl.Close()
+
+	stream := &rexStream{
+		ctrl:      ctrl,
+		sessionID: "session:1",
+		blockID:   "block:1",
+		ctx:       ctx,
+	}
+
+	// Write 1: "ABC" followed by the first 2 bytes of '€' (0xe2 0x82 0xac).
+	// Leaves s.utf8Buf = [0xe2 0x82] with spare capacity (cap >= 8).
+	w1 := []byte{'A', 'B', 'C', 0xe2, 0x82}
+	if n, err := stream.Write(w1); err != nil || n != len(w1) {
+		t.Fatalf("Write 1 = (%d, %v), want (%d, nil)", n, err, len(w1))
+	}
+
+	// Write 2: completes '€' (0xac), sends 'D', and starts a 4-byte rune (0xf0).
+	// Fits in cap(s.utf8Buf), so append reuses the backing array; updating
+	// s.utf8Buf before copying send would overwrite 0xe2 with 0xf0.
+	w2 := []byte{0xac, 'D', 0xf0}
+	if n, err := stream.Write(w2); err != nil || n != len(w2) {
+		t.Fatalf("Write 2 = (%d, %v), want (%d, nil)", n, err, len(w2))
+	}
+
+	// Write 3: completes the 4-byte rune '😀' (0xf0 0x9f 0x98 0x80).
+	w3 := []byte{0x9f, 0x98, 0x80}
+	if n, err := stream.Write(w3); err != nil || n != len(w3) {
+		t.Fatalf("Write 3 = (%d, %v), want (%d, nil)", n, err, len(w3))
+	}
+
+	mu.Lock()
+	got := append([]string(nil), received...)
+	mu.Unlock()
+	want := []string{"ABC", "€D", "😀"}
+	if len(got) != len(want) {
+		t.Fatalf("received %d writes (%q), want %d (%q)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("write[%d] = %q (%x), want %q (%x)", i, got[i], []byte(got[i]), want[i], []byte(want[i]))
+		}
+	}
+}
+
+// blockingProtoSource blocks its first source() call on a gate so a test can
+// trigger tabAction("select") while runProto is inside src.source(...).
+type blockingProtoSource struct {
+	fakeProtoSource
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingProtoSource) source(ctx context.Context, q muxQuery, id string) (protoStream, error) {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.release
+	})
+	return b.fakeProtoSource.source(ctx, q, id)
+}
+
+// TestSessionRunProtoRetargetDuringSource regresses the race where
+// tabAction("select") queues a retarget while runProto is blocked in
+// src.source(...) and s.proto is still nil.
+func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
+	src := &blockingProtoSource{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv := newInnerServer(hostKey(t), "rex attach")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:  srv,
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 90, Rows: 30},
+		done: make(chan struct{}),
+	}
+
+	go sess.runProto(src)
+
+	// Wait until runProto is inside the first src.source(...) call (s.proto == nil).
+	select {
+	case <-src.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runProto to enter src.source")
+	}
+
+	// Queue a retarget to block:2 while s.proto is nil, then let source() return.
+	if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+		t.Fatalf("tabAction select: %v", err)
+	}
+	close(src.release)
+
+	// Wait for runProto to discard the stale block:1 stream and open block:2.
+	deadline := time.Now().Add(2 * time.Second)
+	var st1, st2 *fakeProtoStream
+	for time.Now().Before(deadline) {
+		src.mu.Lock()
+		st1 = src.streams["block:1"]
+		st2 = src.streams["block:2"]
+		src.mu.Unlock()
+		if st2 != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st2 == nil {
+		sess.hangup()
+		t.Fatal("runProto did not retarget to block:2 after select landed during src.source")
+	}
+
+	ch.feedInput("ping")
+	waitOutput(t, ch, "[block:2]ping")
+
+	sess.hangup()
+	select {
+	case <-sess.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not finish after hangup")
+	}
+
+	if st1 != nil {
+		st1.mu.Lock()
+		st1Closed := st1.closed
+		st1.mu.Unlock()
+		if !st1Closed {
+			t.Error("stale block:1 stream was not closed when discarded for retarget")
+		}
+	}
+}

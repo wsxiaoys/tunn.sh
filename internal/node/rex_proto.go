@@ -885,14 +885,15 @@ func (s *rexStream) Write(p []byte) (int, error) {
 
 	buf := append(s.utf8Buf, p...)
 	send, rem := splitIncompleteUTF8(buf)
+	sendStr := string(send)
 	s.utf8Buf = append(s.utf8Buf[:0], rem...)
-	if len(send) == 0 {
+	if len(sendStr) == 0 {
 		return len(p), nil
 	}
 	_, err := s.ctrl.Call(s.ctx, "com.superlogical.terminal.write", map[string]any{
 		"session_id": s.sessionID,
 		"block_id":   s.blockID,
-		"args":       map[string]any{"data": string(send)},
+		"args":       map[string]any{"data": sendStr},
 	})
 	if err != nil {
 		return 0, err
