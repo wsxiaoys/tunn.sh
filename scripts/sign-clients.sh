@@ -80,13 +80,9 @@ case "${1:-}" in
 	;;
 esac
 
-# Pinned rcodesign (indygreg/apple-platform-rs), verified by sha256. Bump both
-# together, deliberately.
+# Pinned rcodesign (indygreg/apple-platform-rs), verified by sha256. Bump the
+# version and per-triple sha256 hashes together, deliberately.
 RC_VERSION=0.29.0
-RC_TRIPLE=x86_64-unknown-linux-musl
-RC_ASSET=apple-codesign-$RC_VERSION-$RC_TRIPLE.tar.gz
-RC_URL=https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/$RC_VERSION/$RC_ASSET
-RC_SHA256=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
 
 IDENTIFIER=${CODESIGN_IDENTIFIER:-sh.tunn.client}
 
@@ -130,6 +126,30 @@ fi
 if [ -n "${RC_SIGN:-}" ]; then
 	rcodesign=$RC_SIGN
 else
+	RC_SHA256=""
+	case "$(uname -s):$(uname -m)" in
+	Darwin:arm64)
+		RC_TRIPLE=aarch64-apple-darwin
+		;;
+	Linux:x86_64)
+		RC_TRIPLE=x86_64-unknown-linux-musl
+		RC_SHA256=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+		;;
+	Linux:aarch64 | Linux:arm64)
+		RC_TRIPLE=aarch64-unknown-linux-musl
+		;;
+	*)
+		echo "sign-clients: unsupported host $(uname -s)/$(uname -m) for auto-downloading rcodesign; set RC_SIGN to a local rcodesign binary" >&2
+		exit 1
+		;;
+	esac
+	if [ -z "$RC_SHA256" ]; then
+		echo "sign-clients: no pinned sha256 for rcodesign $RC_VERSION ($RC_TRIPLE); set RC_SIGN to a local rcodesign binary or pin its sha256 in scripts/sign-clients.sh" >&2
+		exit 1
+	fi
+	RC_ASSET=apple-codesign-$RC_VERSION-$RC_TRIPLE.tar.gz
+	RC_URL=https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/$RC_VERSION/$RC_ASSET
+
 	# Cached once per pinned version; re-verified on every fetch, never trusted
 	# from $PATH.
 	cache=${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh

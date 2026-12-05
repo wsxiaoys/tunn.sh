@@ -30,10 +30,10 @@
 #                 browser terminal) may move, both directions together,
 #                 after its first chunk (default 125000; 0 = no limit)
 #
-# relay.tunn.sh (browsers):
-#   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
-#   TUNN_APP_URL        the web app pairing links point to (default https://app.tunn.sh)
-#   TUNN_RELAY_URL      how the web app reaches the relay (default wss://relay.tunn.sh)
+# relay.tunn.sh (HTTP/WebSocket relay for the mobile app and :443 fallback):
+#   TUNN_WEB_ADDR       relay HTTP/WebSocket listen address (default :8080; empty = off)
+#   TUNN_APP_URL        the mobile app URL pairing links point to (default https://app.tunn.sh)
+#   TUNN_RELAY_URL      how the mobile app reaches the relay (default wss://relay.tunn.sh)
 #   TUNN_WEB_ORIGINS    comma-separated allowed page origins (default: TUNN_APP_URL's)
 #   TUNN_WEB_IP_HEADER  client IP header set by the proxy (e.g. X-Real-IP)
 #

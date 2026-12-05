@@ -651,8 +651,7 @@ if [ "$key_base" != "$key_want" ] || [ "$in_search_path" != 1 ]; then
 		echo "release-ios: DRY_RUN: install -m 0600 $TUNN_ASC_KEY_FILE $stage"
 	else
 		mkdir -p "$home/.appstoreconnect/private_keys"
-		cp "$TUNN_ASC_KEY_FILE" "$stage"
-		chmod 0600 "$stage"
+		install -m 0600 "$TUNN_ASC_KEY_FILE" "$stage"
 		echo "release-ios: staged $key_want at $stage (mode 0600)"
 	fi
 fi
