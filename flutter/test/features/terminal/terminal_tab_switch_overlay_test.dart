@@ -1,0 +1,490 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+class _SwitchableAuxSession implements SshTerminalSession, SshSessionAux {
+  _SwitchableAuxSession({required this.state});
+
+  TermState state;
+  bool holdTabActions = false;
+  bool refuseTabActions = false;
+  final List<Completer<TermState?>> pendingTabActions = [];
+  final List<String> selectedTabs = [];
+
+  final _stdout = StreamController<Uint8List>.broadcast();
+  final _stderr = StreamController<Uint8List>.broadcast();
+  final _done = Completer<void>();
+
+  void emitStdout(String text) {
+    if (!_stdout.isClosed) {
+      _stdout.add(Uint8List.fromList(utf8.encode(text)));
+    }
+  }
+
+  void releaseNextTabAction({TermState? overrideState, bool refuse = false}) {
+    final completer = pendingTabActions.removeAt(0);
+    if (refuse) {
+      completer.complete(null);
+      return;
+    }
+    if (overrideState != null) {
+      state = overrideState;
+    }
+    completer.complete(state);
+  }
+
+  @override
+  Stream<Uint8List> get stdout => _stdout.stream;
+
+  @override
+  Stream<Uint8List> get stderr => _stderr.stream;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => !_done.isCompleted;
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
+  Future<void> send(List<int> data) async {}
+
+  @override
+  void resize(int columns, int rows, [int pixelWidth = 0, int pixelHeight = 0]) {}
+
+  @override
+  Future<void> close() async {
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+    await _stdout.close();
+    await _stderr.close();
+  }
+
+  @override
+  Future<TermState?> fetchState() async => state;
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+    String? harness,
+  }) {
+    if (action == TerminalTabAction.select && id != null) {
+      selectedTabs.add(id);
+    }
+    if (holdTabActions) {
+      final completer = Completer<TermState?>();
+      pendingTabActions.add(completer);
+      return completer.future;
+    }
+    if (refuseTabActions) {
+      return Future<TermState?>.value();
+    }
+    if (action == TerminalTabAction.select && id != null) {
+      state = TermState(
+        cwd: '/repo/$id',
+        muxer: state.muxer,
+        tabs: [
+          for (final tab in state.tabs) tab.copyWith(active: tab.id == id),
+        ],
+      );
+    }
+    return Future<TermState?>.value(state);
+  }
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(exitCode: 1, stdout: '', stderr: '');
+
+  @override
+  Future<SftpSession> openSftp() =>
+      Future.error(UnsupportedError('no sftp in test'));
+}
+
+class _SingleSessionRepo implements SshTerminalRepository {
+  _SingleSessionRepo(this.session);
+
+  final SshTerminalSession session;
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+  }) async => session;
+}
+
+void main() {
+  Future<void> settle(WidgetTester tester) async {
+    for (var i = 0; i < 15; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+  }
+
+  group('TerminalSessionController tab-switch state', () {
+    test('holds switching state until selectTab completes and stdout redraws', () async {
+      final session = _SwitchableAuxSession(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api', active: true),
+            TerminalTab(id: 'tab3', title: 'deploy'),
+          ],
+        ),
+      );
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: _SingleSessionRepo(session),
+        statePollInterval: const Duration(hours: 1),
+        cpuWarmupDelay: const Duration(hours: 1),
+        switchRedrawGrace: const Duration(milliseconds: 200),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.activeTab?.id, 'tab1');
+      expect(controller.isSwitchingTab, isFalse);
+
+      session.holdTabActions = true;
+      final done = controller.selectTab('tab3');
+
+      expect(controller.isSwitchingTab, isTrue);
+      expect(controller.switchingTabId, 'tab3');
+      expect(controller.switchingTabTitle, 'deploy');
+
+      // Even if tab1 emits output while selectTab is still in flight, the
+      // scrim stays up until selectTab returns AND the new tab redraws.
+      session.emitStdout('stale output from tab1\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isTrue);
+
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/tab3',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api'),
+            TerminalTab(id: 'tab3', title: 'deploy', active: true),
+          ],
+        ),
+      );
+      expect(await done, isTrue);
+
+      // Still awaiting tab3's redraw bytes right after tabAction returns.
+      expect(controller.isSwitchingTab, isTrue);
+
+      // First stdout chunk after tabAction lifts the scrim immediately.
+      session.emitStdout('\x1b[2Jtab3 screen ready\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isFalse);
+      expect(controller.switchingTabTitle, isNull);
+    });
+
+    test('clears switching state after switchRedrawGrace for a quiet tab', () async {
+      final session = _SwitchableAuxSession(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'zellij',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api', active: true),
+            TerminalTab(id: 'tab3', title: 'quiet'),
+          ],
+        ),
+      );
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: _SingleSessionRepo(session),
+        statePollInterval: const Duration(hours: 1),
+        cpuWarmupDelay: const Duration(hours: 1),
+        switchRedrawGrace: const Duration(milliseconds: 60),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(await controller.selectTab('tab3'), isTrue);
+      expect(controller.isSwitchingTab, isTrue);
+
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      expect(controller.isSwitchingTab, isFalse);
+    });
+
+    test('clears switching state immediately when selectTab is refused', () async {
+      final session = _SwitchableAuxSession(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api', active: true),
+            TerminalTab(id: 'tab3', title: 'deploy'),
+          ],
+        ),
+      );
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: _SingleSessionRepo(session),
+        statePollInterval: const Duration(hours: 1),
+        cpuWarmupDelay: const Duration(hours: 1),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(Duration.zero);
+
+      session.refuseTabActions = true;
+      expect(await controller.selectTab('tab3'), isFalse);
+      expect(controller.isSwitchingTab, isFalse);
+    });
+
+    test('rapid double switch keeps scrim until the final switch finishes', () async {
+      final session = _SwitchableAuxSession(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one', active: true),
+            TerminalTab(id: 'tab2', title: 'two'),
+            TerminalTab(id: 'tab3', title: 'three'),
+          ],
+        ),
+      );
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: _SingleSessionRepo(session),
+        statePollInterval: const Duration(hours: 1),
+        cpuWarmupDelay: const Duration(hours: 1),
+        switchRedrawGrace: const Duration(milliseconds: 200),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(Duration.zero);
+
+      session.holdTabActions = true;
+      final first = controller.selectTab('tab2');
+      final second = controller.selectTab('tab3');
+      expect(controller.switchingTabId, 'tab3');
+      expect(controller.switchingTabTitle, 'three');
+
+      // First reply lands: second switch is still in flight, so scrim stays up
+      // and stdout does not prematurely clear it.
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/tab2',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one'),
+            TerminalTab(id: 'tab2', title: 'two', active: true),
+            TerminalTab(id: 'tab3', title: 'three'),
+          ],
+        ),
+      );
+      expect(await first, isTrue);
+      session.emitStdout('tab2 frame\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isTrue);
+      expect(controller.switchingTabId, 'tab3');
+
+      // Second reply lands + tab3 redraws -> scrim lifts.
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/tab3',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'one'),
+            TerminalTab(id: 'tab2', title: 'two'),
+            TerminalTab(id: 'tab3', title: 'three', active: true),
+          ],
+        ),
+      );
+      expect(await second, isTrue);
+      expect(controller.isSwitchingTab, isTrue);
+      session.emitStdout('tab3 frame\r\n');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isFalse);
+    });
+  });
+
+  group('RoomShell -> TerminalPage tab-switch UX', () {
+    testWidgets(
+      'returning from tab1 to Room and tapping tab3 hides stale tab1 screen and cwd until tab3 redraws',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation',
+                online: true,
+                agents: [
+                  RoomAgent(
+                    tab: 'tab1',
+                    title: 'api-server',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                  RoomAgent(
+                    tab: 'tab3',
+                    title: 'deploy-job',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(repository, client);
+        final fakeSession = _SwitchableAuxSession(
+          state: const TermState(
+            cwd: '/workspace/tab1-dir',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api-server', active: true),
+              TerminalTab(id: 'tab3', title: 'deploy-job'),
+            ],
+          ),
+        );
+        final repo = _SingleSessionRepo(fakeSession);
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomShell(
+              roomController: controller,
+              terminalRepository: repo,
+              workspaceController: workspace,
+              themeController: ThemeController(InMemoryThemePreferences()),
+              lockController: AppLockController(AlwaysAuthenticates()),
+              sftpRepository: NoNetworkSftpRepository(),
+              browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            ),
+          ),
+        );
+        await settle(tester);
+
+        // Switch from Inbox to Room tab.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settle(tester);
+
+        // Open tab1 first.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation:tab1')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(find.text('tab1-dir'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
+
+        // Return to Room.
+        Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+
+        // Hold the selectTab RPC to simulate real network / muxer switch delay.
+        fakeSession.holdTabActions = true;
+
+        // Tap tab3 from Room.
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation:tab3')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        expect(find.byType(TerminalPage), findsOneWidget);
+        // Switching scrim covers stale tab1 buffer on frame 1, and stale tab1
+        // cwd is hidden from the header.
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsOneWidget,
+        );
+        expect(find.text('Switching to deploy-job…'), findsOneWidget);
+        expect(find.text('tab1-dir'), findsNothing);
+
+        // Complete selectTab with tab3's TermState: scrim stays until tab3's
+        // redraw chunk arrives on stdout.
+        fakeSession.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/workspace/tab3-dir',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api-server'),
+              TerminalTab(id: 'tab3', title: 'deploy-job', active: true),
+            ],
+          ),
+        );
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsOneWidget,
+        );
+
+        // Deliver tab3's redraw bytes on stdout: scrim lifts and tab3's cwd
+        // appears in the header.
+        fakeSession.emitStdout('\x1b[2Jdeploy-job output\r\n');
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
+        expect(find.text('tab3-dir'), findsOneWidget);
+
+        // Return to Room and tap tab3 again (already active): no scrim shown.
+        Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation:tab3')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsNothing,
+        );
+        expect(find.text('tab3-dir'), findsOneWidget);
+      },
+    );
+  });
+}

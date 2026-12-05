@@ -38,6 +38,7 @@ class TerminalSessionController extends ChangeNotifier {
     this.reconnectInitialDelay = const Duration(seconds: 1),
     this.reconnectMaxDelay = const Duration(seconds: 15),
     this.maxAutoReconnectAttempts = 6,
+    this.switchRedrawGrace = const Duration(milliseconds: 400),
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
@@ -69,6 +70,10 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Maximum consecutive automatic reconnect attempts after an unexpected drop.
   final int maxAutoReconnectAttempts;
+
+  /// Maximum time to hold the tab-switch scrim after a `selectTab` reply lands
+  /// while waiting for the target tab's redraw bytes on stdout.
+  final Duration switchRedrawGrace;
 
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
@@ -144,6 +149,15 @@ class TerminalSessionController extends ChangeNotifier {
   // blocked keypad immediately while the session connects or switches tabs
   // until a live TermState snapshot confirms that tab's real status.
   String? _expectedBlockedTabId;
+
+  // Target tab id while a switch (from Room/Inbox or the in-terminal tab
+  // selector) is in flight or waiting for the new tab's first redraw bytes.
+  // Keeps the terminal surface covered and suppresses stale cwd/branch so the
+  // previous tab's content is never mistaken for the target tab.
+  String? _switchingTabId;
+  String? _switchingTabTitle;
+  bool _awaitingSwitchRedraw = false;
+  Timer? _switchRedrawTimer;
 
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
@@ -241,6 +255,78 @@ class TerminalSessionController extends ChangeNotifier {
     }
     _expectedBlockedTabId = null;
     _notifyStatus();
+  }
+
+  /// Whether a tab switch is in progress (in-flight `selectTab` or awaiting
+  /// the target tab's redraw bytes).
+  bool get isSwitchingTab => _switchingTabId != null;
+
+  /// The target tab id of the in-progress switch, or null when idle.
+  String? get switchingTabId => _switchingTabId;
+
+  /// Display title of the tab being switched to, when known.
+  String? get switchingTabTitle => _switchingTabTitle;
+
+  String? _tabTitleFor(String id) {
+    for (final tab in _tabs) {
+      if (tab.id == id && tab.title.isNotEmpty) {
+        return tab.title;
+      }
+    }
+    return null;
+  }
+
+  /// Marks a jump to [tabId] as in progress before the terminal page renders
+  /// (e.g. when tapping an agent row on the Room or Inbox screen), so the
+  /// previous tab's buffer and header metadata never flash before [tabId]
+  /// draws. No-op when already connected and focused on [tabId].
+  void beginTabSwitch(String tabId, {String? title}) {
+    if (tabId.isEmpty) {
+      return;
+    }
+    if (isConnected &&
+        activeTab?.id == tabId &&
+        _switchingTabId == null &&
+        _inFlightTabActions == 0) {
+      return;
+    }
+    final resolvedTitle =
+        (title != null && title.isNotEmpty) ? title : _tabTitleFor(tabId);
+    final changed =
+        _switchingTabId != tabId ||
+        _switchingTabTitle != resolvedTitle ||
+        _awaitingSwitchRedraw;
+    _switchingTabId = tabId;
+    _switchingTabTitle = resolvedTitle;
+    _awaitingSwitchRedraw = false;
+    _switchRedrawTimer?.cancel();
+    _switchRedrawTimer = null;
+    if (changed) {
+      _notifyStatus();
+    }
+  }
+
+  /// Clears any in-progress tab switch indicator (for example when a pending
+  /// Room jump times out, the terminal closes, or the node is already on the
+  /// target tab after connect).
+  void cancelTabSwitch() {
+    _clearTabSwitch(notify: true);
+  }
+
+  void _clearTabSwitch({required bool notify}) {
+    final hadSwitch =
+        _switchingTabId != null ||
+        _switchingTabTitle != null ||
+        _awaitingSwitchRedraw ||
+        _switchRedrawTimer != null;
+    _switchingTabId = null;
+    _switchingTabTitle = null;
+    _awaitingSwitchRedraw = false;
+    _switchRedrawTimer?.cancel();
+    _switchRedrawTimer = null;
+    if (notify && hadSwitch) {
+      _notifyStatus();
+    }
   }
 
   /// Whether the tab selector has anything to offer: a muxer with tabs.
@@ -690,6 +776,9 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _writeTerminalOutput(String data) {
     terminal.write(data);
+    if (_awaitingSwitchRedraw && data.isNotEmpty) {
+      _clearTabSwitch(notify: true);
+    }
   }
 
   void _rehome() {
@@ -781,6 +870,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _clearNodeStatus() {
     _resetTabMutations();
+    _clearTabSwitch(notify: false);
     _expectedBlockedTabId = null;
     _cwd = null;
     _gitBranch = null;
@@ -853,6 +943,15 @@ class TerminalSessionController extends ChangeNotifier {
         unawaited(_pollState());
       }
     }
+  }
+
+  /// Triggers an immediate state poll when connected (or queues one behind an
+  /// in-flight poll), e.g. when jumping to a tab not yet in [tabs].
+  void refreshState() {
+    if (!isConnected || _aux == null) {
+      return;
+    }
+    _reconcileTabs();
   }
 
   /// Re-reads the node's state to roll a refused optimistic tab mutation back.
@@ -944,10 +1043,26 @@ class TerminalSessionController extends ChangeNotifier {
   /// Focuses tab [id] on the attached muxer.
   Future<bool> selectTab(String id) async {
     if (!_canRunTabAction || isPendingTabId(id)) {
+      if (_switchingTabId == id) {
+        _clearTabSwitch(notify: true);
+      }
       return false;
     }
     if (_expectedBlockedTabId != null && _expectedBlockedTabId != id) {
       _expectedBlockedTabId = null;
+    }
+    final alreadyActive =
+        activeTab?.id == id &&
+        _switchingTabId == null &&
+        _inFlightTabActions == 0;
+    if (!alreadyActive) {
+      final preservedTitle =
+          _switchingTabId == id ? _switchingTabTitle : null;
+      _switchingTabId = id;
+      _switchingTabTitle = _tabTitleFor(id) ?? preservedTitle;
+      _awaitingSwitchRedraw = false;
+      _switchRedrawTimer?.cancel();
+      _switchRedrawTimer = null;
     }
     // Optimistically move the highlight so a swipe or tap feels instant; the
     // node's reply (or the next poll) is the source of truth.
@@ -955,6 +1070,8 @@ class TerminalSessionController extends ChangeNotifier {
       _setOptimisticTabs([
         for (final tab in _tabs) tab.copyWith(active: tab.id == id),
       ]);
+    } else if (!alreadyActive) {
+      _notifyStatus();
     }
     return _runTabAction(TerminalTabAction.select, id: id);
   }
@@ -971,6 +1088,7 @@ class TerminalSessionController extends ChangeNotifier {
       return false;
     }
     _expectedBlockedTabId = null;
+    _clearTabSwitch(notify: false);
     if (_muxer.isNotEmpty) {
       final space = workspace ?? '';
       final agent = harness ?? '';
@@ -1014,6 +1132,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (_expectedBlockedTabId == id) {
       _expectedBlockedTabId = null;
     }
+    _clearTabSwitch(notify: false);
     final index = _tabs.indexWhere((tab) => tab.id == id);
     if (index >= 0) {
       final closed = _tabs[index];
@@ -1081,11 +1200,25 @@ class TerminalSessionController extends ChangeNotifier {
     final last = _inFlightTabActions == 0;
     if (state == null) {
       if (last) {
+        if (action == TerminalTabAction.select && _switchingTabId == id) {
+          _clearTabSwitch(notify: true);
+        }
         _reconcileTabs();
       }
       return false;
     }
     _applyState(state, applyTabs: last);
+    if (last && action == TerminalTabAction.select && _switchingTabId == id) {
+      // The node accepted the switch and queued the muxer retarget; hold the
+      // scrim until the target tab's redraw bytes land on stdout (or the short
+      // grace timer expires for quiet/already-drawn tabs).
+      _awaitingSwitchRedraw = true;
+      _switchRedrawTimer?.cancel();
+      _switchRedrawTimer = Timer(
+        switchRedrawGrace,
+        () => _clearTabSwitch(notify: true),
+      );
+    }
     return true;
   }
 

@@ -19,6 +19,7 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_files_pa
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:conduit_vt/conduit_vt.dart';
@@ -384,6 +385,17 @@ class _TerminalPageState extends State<TerminalPage> {
                     : _handleTerminalUrlTap,
               ),
             ),
+            if (activeSession.isSwitchingTab &&
+                activeSession.status !=
+                    TerminalConnectionStatus.disconnected &&
+                activeSession.status != TerminalConnectionStatus.failed)
+              Positioned.fill(
+                child: TerminalSwitchingOverlay(
+                  palette: palette,
+                  brightness: brightness,
+                  tabTitle: activeSession.switchingTabTitle,
+                ),
+              ),
             // The resume link is detached but the session is
             // intact: a banner, not a takeover — the engine is
             // redialing, the shell keeps running, and the compose
