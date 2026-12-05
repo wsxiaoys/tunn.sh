@@ -59,6 +59,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     if (_terminal == terminal) return;
     if (attached) _terminal.removeListener(_onTerminalChange);
     _terminal = terminal;
+    _stickToBottom = true;
     if (attached) _terminal.addListener(_onTerminalChange);
     _resizeTerminalIfNeeded();
     markNeedsLayout();
@@ -164,8 +165,19 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   var _stickToBottom = true;
 
+  /// The last `maxScrollExtent` reported to `_offset.applyContentDimensions`.
+  /// `_onScroll` compares against `min(_maxScrollExtent, _lastAppliedMaxScrollExtent)`
+  /// so a scroll notification arriving after new terminal lines were written
+  /// (before `performLayout` advances `_offset`) does not spuriously clear
+  /// `_stickToBottom`.
+  double _lastAppliedMaxScrollExtent = 0.0;
+
+  static const _bottomEpsilon = 0.5;
+
   void _onScroll() {
-    _stickToBottom = _scrollOffset >= _maxScrollExtent;
+    final bottomThreshold =
+        min(_maxScrollExtent, _lastAppliedMaxScrollExtent) - _bottomEpsilon;
+    _stickToBottom = _scrollOffset >= bottomThreshold;
     markNeedsLayout();
     _notifyEditableRect();
   }
@@ -228,10 +240,30 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
     _updateViewportSize();
 
+    // Apply stick-to-bottom BEFORE `applyContentDimensions`, matching Flutter's
+    // `ScrollPosition` contract. Updating `pixels` after `applyContentDimensions`
+    // leaves `_lastMetrics.pixels` stale, which causes
+    // `RangeMaintainingScrollPhysics` to skip boundary clamping when
+    // `_maxScrollExtent` shrinks (e.g. viewport grows or buffer clears) and
+    // launches an iOS `BouncingScrollPhysics` ballistic animation that later
+    // calls `setPixels` and clears `_stickToBottom`.
+    if (_stickToBottom && _offset.hasPixels) {
+      final delta = _maxScrollExtent - _scrollOffset;
+      if (delta != 0) {
+        _offset.correctBy(delta);
+      }
+    }
+
     _updateScrollOffset();
 
-    if (_stickToBottom) {
-      _offset.correctBy(_maxScrollExtent - _scrollOffset);
+    // Fallback when a custom ViewportOffset had no pixels until
+    // `applyContentDimensions` initialized them.
+    if (_stickToBottom && _offset.hasPixels) {
+      final delta = _maxScrollExtent - _scrollOffset;
+      if (delta != 0) {
+        _offset.correctBy(delta);
+        _updateScrollOffset();
+      }
     }
   }
 
@@ -390,8 +422,10 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   /// Update the scroll offset based on the current terminal state. This should
   /// be called in [performLayout] after the viewport size has been updated.
   void _updateScrollOffset() {
+    final maxExtent = _maxScrollExtent;
     _offset.applyViewportDimension(_viewportHeight);
-    _offset.applyContentDimensions(0, _maxScrollExtent);
+    _offset.applyContentDimensions(0, maxExtent);
+    _lastAppliedMaxScrollExtent = maxExtent;
   }
 
   bool get _isComposingText {
