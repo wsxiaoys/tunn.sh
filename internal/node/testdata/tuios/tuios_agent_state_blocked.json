@@ -1,0 +1,36 @@
+{
+  "activity": "waiting",
+  "agent_session_id": "",
+  "agent_state_at": 1796463337240626200,
+  "blocked_by": "approval",
+  "confidence": "none",
+  "draft_held": false,
+  "evidence_age_ms": 9939,
+  "harness_id": "",
+  "identity": "",
+  "message": "Approve deploy to production?",
+  "meta": {},
+  "needs_you": true,
+  "program_status": [
+    {
+      "app": "deploy",
+      "at": 1796463337240523000,
+      "kind": "permission",
+      "msg": "Approve deploy to production?",
+      "progress": 30,
+      "state": "blocked"
+    }
+  ],
+  "queued": 0,
+  "quiet": false,
+  "ready": false,
+  "reason": "",
+  "settled": false,
+  "source": "program",
+  "state": "needs_input",
+  "subagent_list": [],
+  "subagents": 0,
+  "success": true,
+  "waits_on": "",
+  "window_id": "52be88ad-a076-4fec-9fc2-f9ff8de50a2f"
+}

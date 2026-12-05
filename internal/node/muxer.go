@@ -83,6 +83,7 @@ type muxProvider struct {
 var muxers = []muxProvider{
 	{herdrMuxer{}, kindPipeTUI},
 	{zellijMuxer{}, kindPipeTUI},
+	{tuiosMuxer{}, kindPipeTUI},
 	{hcMuxer{}, kindSpeakCore},
 	{rexMuxer{}, kindSpeakCore},
 }
