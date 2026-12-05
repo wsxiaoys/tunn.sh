@@ -1,0 +1,1 @@
+{"hidden_finished":2,"terminals":[{"address":"t1","agent":"sh","cwd":"/home/meng","state":"live","status":"blocked","turn":0},{"address":"t4","agent":"sh","cwd":"/home/meng","name":"worker","state":"live","status":"working","turn":0},{"address":"t5","agent":"bash","cwd":"/home/meng","state":"live","turn":0}]}

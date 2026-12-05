@@ -55,7 +55,35 @@ type Muxer interface {
 	CloseTab(ctx context.Context, q muxQuery, id string) (nextUnit string, err error)
 }
 
-var muxers = []Muxer{herdrMuxer{}, zellijMuxer{}}
+// muxKind classifies how the node talks to a provider:
+//   - kindPipeTUI drives a full-screen TUI multiplexer over its CLI.
+//   - kindSpeakCore talks directly to a headless core/API (no TUI chrome).
+type muxKind string
+
+const (
+	kindPipeTUI   muxKind = "pipe-a-tui"
+	kindSpeakCore muxKind = "speak-a-core"
+)
+
+// muxProvider pairs a Muxer implementation with its integration kind so every
+// registered backend must declare which kind it is.
+type muxProvider struct {
+	Muxer
+	kind muxKind
+}
+
+// muxers is the ordered registry of providers the node detects, queries, and
+// offers in the install picker.
+//
+// Growth policy: a new third-party backend gets in only with its own core/API
+// (kindSpeakCore); no new pure pipe-a-TUI backend (the only planned exception
+// is a runtime that is itself an OSC 7501 mux). Recording kind per entry keeps
+// that boundary explicit whenever a provider is added.
+var muxers = []muxProvider{
+	{herdrMuxer{}, kindPipeTUI},
+	{zellijMuxer{}, kindPipeTUI},
+	{hcMuxer{}, kindSpeakCore},
+}
 
 // nestingEnv reports whether k belongs to tunn.sh itself or to a terminal
 // multiplexer the daemon may have been started inside. A child must not
