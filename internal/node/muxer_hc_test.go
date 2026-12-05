@@ -255,6 +255,7 @@ func TestHCTabActions(t *testing.T) {
 		{"claude", "hc run --bg claude"},
 		{"antigravity", "hc run --bg agy"},
 	} {
+		before := len(*calls)
 		next, err = muxerTabAction(ctx, hc, "new", "", "ignored", tc.harness)
 		if err != nil {
 			t.Fatalf("new %s: %v", tc.harness, err)
@@ -262,15 +263,27 @@ func TestHCTabActions(t *testing.T) {
 		if next != "" {
 			t.Errorf("new %s nextUnit = %q, want empty", tc.harness, next)
 		}
+		if got := (*calls)[before:]; len(got) != 1 || got[0] != tc.want {
+			t.Errorf("new %s ran %q, want [%q]", tc.harness, got, tc.want)
+		}
 	}
 
-	// CloseTab kills the terminal and clears the remembered pick.
+	// CloseTab of a non-active terminal kills it and preserves the remembered pick.
 	next, err = muxerTabAction(ctx, hc, "close", "t4", "", "")
 	if err != nil {
-		t.Fatalf("close: %v", err)
+		t.Fatalf("close non-active: %v", err)
+	}
+	if next != "t1" {
+		t.Errorf("close non-active nextUnit = %q, want %q", next, "t1")
+	}
+
+	// CloseTab of the active (picked) terminal kills it and clears the remembered pick.
+	next, err = muxerTabAction(ctx, hc, "close", "t1", "", "")
+	if err != nil {
+		t.Fatalf("close active: %v", err)
 	}
 	if next != "" {
-		t.Errorf("close nextUnit = %q, want empty", next)
+		t.Errorf("close active nextUnit = %q, want empty", next)
 	}
 
 	// Unknown harness fails before any subprocess is run.
@@ -283,6 +296,7 @@ func TestHCTabActions(t *testing.T) {
 		"hc run --bg claude",
 		"hc run --bg agy",
 		"hc kill t4",
+		"hc kill t1",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)

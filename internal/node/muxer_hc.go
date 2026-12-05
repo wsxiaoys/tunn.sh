@@ -132,10 +132,13 @@ func (hcMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (strin
 }
 
 // CloseTab ends the terminal's program via `hc kill <id>` and clears the
-// remembered pick.
+// remembered pick only when the closed terminal was the picked one.
 func (hcMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, error) {
 	if err := runMuxer(ctx, "hc", "kill", id); err != nil {
 		return q.unit, err
 	}
-	return "", nil
+	if id == q.unit {
+		return "", nil
+	}
+	return q.unit, nil
 }
