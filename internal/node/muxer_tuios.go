@@ -260,9 +260,30 @@ func tuiosSessionFlag(shell string) string {
 			return strings.TrimPrefix(args[i], "--session=")
 		}
 	}
-	// Otherwise the session is the positional after the attach/new subcommand.
-	if args[0] == "attach" || args[0] == "a" || args[0] == "new" {
-		for i := 1; i < len(args); i++ {
+	// Otherwise find the subcommand (skipping leading global flags) and read
+	// the positional session that follows attach / a / new.
+	subIdx := -1
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return ""
+		}
+		if tuiosValueFlag(a) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		subIdx = i
+		break
+	}
+	if subIdx < 0 {
+		return ""
+	}
+	switch args[subIdx] {
+	case "attach", "a", "new":
+		for i := subIdx + 1; i < len(args); i++ {
 			a := args[i]
 			if a == "--" {
 				if i+1 < len(args) {
@@ -335,7 +356,7 @@ func (tuiosMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness str
 		args = append(args, "--workspace", ws)
 	}
 	if cmd != "" {
-		args = append(args, "--", cmd)
+		args = append(args, harness, "--", cmd)
 	}
 	if err := runMuxer(ctx, "tuios", args...); err != nil {
 		return q.unit, err
