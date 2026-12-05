@@ -484,6 +484,12 @@ func (s *session) runProto(src protoSource) {
 			_ = stream.Resize(cols, rows)
 		}
 
+		if noticer, ok := stream.(protoNoticer); ok {
+			if notice := noticer.AttachNotice(); len(notice) > 0 {
+				_, _ = s.ch.Write(notice)
+			}
+		}
+
 		_, copyErr := io.Copy(s.ch, stream)
 
 		s.mu.Lock()

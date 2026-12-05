@@ -21,9 +21,61 @@ const (
 	liveRexBlock   = "block:01a2455a-b1b6-7875-860c-ecc0a09cd956"
 )
 
+// resolveRexCaptureDir resolves the output directory for TestRexLiveCapture:
+// envDir if non-empty, otherwise mkTemp(). It rejects the committed
+// testdata/rex fixtures directory and any path beneath it.
+func resolveRexCaptureDir(envDir string, mkTemp func() string) (string, error) {
+	dir := strings.TrimSpace(envDir)
+	if dir == "" {
+		dir = mkTemp()
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve capture dir %q: %w", dir, err)
+	}
+	absFixtures, err := filepath.Abs(filepath.Join("testdata", "rex"))
+	if err != nil {
+		return "", fmt.Errorf("resolve fixtures dir: %w", err)
+	}
+	rel, err := filepath.Rel(absFixtures, absDir)
+	if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		return "", fmt.Errorf("capture output dir %q must not be inside committed fixtures dir %q", dir, absFixtures)
+	}
+	return dir, nil
+}
+
+// rexCaptureOutputDir returns the directory TestRexLiveCapture writes captured
+// frames to: TUNN_REX_CAPTURE_DIR if non-empty, otherwise a fresh t.TempDir().
+// It never resolves to the committed testdata/rex fixtures directory.
+func rexCaptureOutputDir(t *testing.T) string {
+	t.Helper()
+	dir, err := resolveRexCaptureDir(os.Getenv("TUNN_REX_CAPTURE_DIR"), t.TempDir)
+	if err != nil {
+		t.Fatalf("rexCaptureOutputDir: %v", err)
+	}
+	return dir
+}
+
+// writeRexCaptureFixtures creates outDir and writes the captured WELCOME and
+// GHOSTSNP snapshot frames into it.
+func writeRexCaptureFixtures(outDir string, welcomeBytes, snapRaw []byte) error {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", outDir, err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "data_welcome.bin"), welcomeBytes, 0o644); err != nil {
+		return fmt.Errorf("write data_welcome.bin: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "data_snapshot.bin"), snapRaw, 0o644); err != nil {
+		return fmt.Errorf("write data_snapshot.bin: %w", err)
+	}
+	return nil
+}
+
 // TestRexLiveCapture captures real WELCOME and GHOSTSNP snapshot frames from
-// the live rex server into testdata/rex/ when TUNN_REX_CAPTURE=1 is set, and
-// inspects any raw APC metadata frames emitted on resize.
+// the live rex server when TUNN_REX_CAPTURE=1 is set, and inspects any raw APC
+// metadata frames emitted on resize. Captured files are written to
+// TUNN_REX_CAPTURE_DIR when set or to a per-run temp dir otherwise, never to
+// the committed testdata/rex/ fixtures.
 func TestRexLiveCapture(t *testing.T) {
 	if os.Getenv("TUNN_REX_CAPTURE") != "1" {
 		t.Skip("set TUNN_REX_CAPTURE=1 to capture fixtures from live rex server")
@@ -103,13 +155,11 @@ func TestRexLiveCapture(t *testing.T) {
 		}
 	}
 
-	outDir := filepath.Join("testdata", "rex")
-	if err := os.WriteFile(filepath.Join(outDir, "data_welcome.bin"), welcomeBytes, 0o644); err != nil {
-		t.Fatalf("write data_welcome.bin: %v", err)
+	outDir := rexCaptureOutputDir(t)
+	if err := writeRexCaptureFixtures(outDir, welcomeBytes, snapRaw); err != nil {
+		t.Fatalf("writeRexCaptureFixtures: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(outDir, "data_snapshot.bin"), snapRaw, 0o644); err != nil {
-		t.Fatalf("write data_snapshot.bin: %v", err)
-	}
+	t.Logf("wrote captured rex fixtures to %s", outDir)
 
 	// Claim ownership and trigger a resize to inspect Rex's live APC format.
 	if _, err := ctrl.Call(ctx, "session.own_block", map[string]any{

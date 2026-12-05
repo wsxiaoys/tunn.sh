@@ -100,6 +100,13 @@ type protoStream interface {
 	Resize(cols, rows uint16) error
 }
 
+// protoNoticer is an optional capability on a protoStream that supplies a
+// one-time user-visible notice to write to the client terminal before live
+// stream output begins.
+type protoNoticer interface {
+	AttachNotice() []byte
+}
+
 // protoSource is a provider capability for cores that supply a framed terminal
 // stream directly in-process instead of an interactive CLI client to exec.
 type protoSource interface {

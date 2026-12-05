@@ -45,6 +45,11 @@ const (
 	rexClientName     = "tunn.sh"
 	rexClientVersion  = "0.1"
 	rexClientPlatform = "linux"
+
+	// rexAttachNotice is emitted once at the start of an interactive rex attach
+	// (via rexStream.AttachNotice / protoNoticer) because GHOSTSNP snapshots are
+	// skipped rather than replayed.
+	rexAttachNotice = "\x1b[2m[tunn.sh] rex attach: this block's existing screen contents are not replayed; run `rex capture` for its screen and scrollback.\x1b[0m\r\n"
 )
 
 // rexHandshakeRejectedError reports a 0x82 rejection frame on /api/data.
@@ -413,6 +418,8 @@ const (
 // Known limitation: the initial screen state encoded in the GHOSTSNP snapshot
 // is not reconstructed for the client terminal. A fresh or redrawn block works
 // normally; a block with prior scrollback starts blank until new output arrives.
+// rexStream.AttachNotice surfaces this limitation to the attaching user once
+// per stream (via protoNoticer in session.runProto).
 type rexSnapshotSkipper struct {
 	buf       []byte
 	phase     rexSnapshotPhase
@@ -823,6 +830,12 @@ func openRexStreamOnControl(ctx context.Context, ctrl *rexControl, sockPath, ses
 		cancel:      cancel,
 		apc:         newRexAPCStripper(nonce),
 	}, nil
+}
+
+// AttachNotice implements protoNoticer, returning the one-time dim notice shown
+// to the client terminal before live VT output begins.
+func (s *rexStream) AttachNotice() []byte {
+	return []byte(rexAttachNotice)
 }
 
 // Read returns live VT output bytes from the rex terminal block, skipping the

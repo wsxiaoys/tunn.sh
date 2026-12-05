@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -10,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -767,6 +770,191 @@ func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
 			t.Fatalf("runProto dropped the session at iteration %d (concurrent select %s/%s)", i, a, b)
 		default:
 		}
+	}
+
+	sess.hangup()
+	select {
+	case <-sess.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not finish after hangup")
+	}
+}
+
+func TestRexCaptureOutputDir(t *testing.T) {
+	fixturesDir, err := filepath.Abs(filepath.Join("testdata", "rex"))
+	if err != nil {
+		t.Fatalf("abs fixtures dir: %v", err)
+	}
+
+	t.Run("unset uses temp dir outside committed fixtures", func(t *testing.T) {
+		t.Setenv("TUNN_REX_CAPTURE_DIR", "")
+		got := rexCaptureOutputDir(t)
+		absGot, err := filepath.Abs(got)
+		if err != nil {
+			t.Fatalf("abs got: %v", err)
+		}
+		if absGot == fixturesDir {
+			t.Fatalf("rexCaptureOutputDir() = %q, must not be committed fixtures dir", absGot)
+		}
+		rel, err := filepath.Rel(fixturesDir, absGot)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			t.Fatalf("rexCaptureOutputDir() = %q, must not be under committed fixtures dir %q", absGot, fixturesDir)
+		}
+	})
+
+	t.Run("honours TUNN_REX_CAPTURE_DIR when set", func(t *testing.T) {
+		want := filepath.Join(t.TempDir(), "custom-capture")
+		t.Setenv("TUNN_REX_CAPTURE_DIR", want)
+		if got := rexCaptureOutputDir(t); got != want {
+			t.Fatalf("rexCaptureOutputDir() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("rejects committed fixtures dir and subdirs", func(t *testing.T) {
+		for _, bad := range []string{
+			filepath.Join("testdata", "rex"),
+			filepath.Join("testdata", "rex", "nested"),
+			fixturesDir,
+			filepath.Join(fixturesDir, "nested"),
+		} {
+			if dir, err := resolveRexCaptureDir(bad, t.TempDir); err == nil {
+				t.Errorf("resolveRexCaptureDir(%q) = %q, want error", bad, dir)
+			}
+		}
+	})
+}
+
+func TestRexCaptureDoesNotClobberCommittedFixtures(t *testing.T) {
+	fixturesDir := filepath.Join("testdata", "rex")
+	hashFixtures := func() map[string][sha256.Size]byte {
+		t.Helper()
+		entries, err := os.ReadDir(fixturesDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", fixturesDir, err)
+		}
+		hashes := make(map[string][sha256.Size]byte, len(entries))
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(fixturesDir, e.Name()))
+			if err != nil {
+				t.Fatalf("ReadFile(%q): %v", e.Name(), err)
+			}
+			hashes[e.Name()] = sha256.Sum256(data)
+		}
+		if len(hashes) == 0 {
+			t.Fatalf("no fixtures found in %q", fixturesDir)
+		}
+		return hashes
+	}
+
+	before := hashFixtures()
+
+	// Resolve capture output dir with TUNN_REX_CAPTURE_DIR unset and write
+	// synthetic capture payloads through the production capture-write helper.
+	t.Setenv("TUNN_REX_CAPTURE_DIR", "")
+	outDir := rexCaptureOutputDir(t)
+	if err := writeRexCaptureFixtures(outDir, []byte("synthetic-welcome"), []byte("synthetic-snapshot")); err != nil {
+		t.Fatalf("writeRexCaptureFixtures: %v", err)
+	}
+
+	// Verify the synthetic capture files landed in outDir.
+	if got, err := os.ReadFile(filepath.Join(outDir, "data_welcome.bin")); err != nil || string(got) != "synthetic-welcome" {
+		t.Fatalf("captured data_welcome.bin = (%q, %v), want synthetic-welcome", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(outDir, "data_snapshot.bin")); err != nil || string(got) != "synthetic-snapshot" {
+		t.Fatalf("captured data_snapshot.bin = (%q, %v), want synthetic-snapshot", got, err)
+	}
+
+	// Committed fixtures must be byte-identical to before.
+	after := hashFixtures()
+	if len(after) != len(before) {
+		t.Fatalf("fixture file count changed: before=%d after=%d", len(before), len(after))
+	}
+	for name, wantSum := range before {
+		gotSum, ok := after[name]
+		if !ok {
+			t.Fatalf("committed fixture %q disappeared", name)
+		}
+		if gotSum != wantSum {
+			t.Fatalf("committed fixture %q was modified: before=%x after=%x", name, wantSum, gotSum)
+		}
+	}
+}
+
+func TestRexStreamAttachNotice(t *testing.T) {
+	var stream protoStream = &rexStream{}
+	noticer, ok := stream.(protoNoticer)
+	if !ok {
+		t.Fatal("*rexStream does not implement protoNoticer")
+	}
+	notice := string(noticer.AttachNotice())
+	if notice == "" {
+		t.Fatal("rexStream.AttachNotice() returned empty string")
+	}
+	if notice != rexAttachNotice {
+		t.Errorf("rexStream.AttachNotice() = %q, want %q", notice, rexAttachNotice)
+	}
+	if !strings.HasPrefix(notice, "\x1b[2m") || !strings.HasSuffix(notice, "\x1b[0m\r\n") {
+		t.Errorf("notice should be dim ESC-wrapped and CRLF-terminated: %q", notice)
+	}
+	if !strings.Contains(notice, "rex capture") {
+		t.Errorf("notice should mention `rex capture`: %q", notice)
+	}
+}
+
+type noticingProtoStream struct {
+	*fakeProtoStream
+	notice []byte
+}
+
+func (n *noticingProtoStream) AttachNotice() []byte { return n.notice }
+
+type noticingProtoSource struct {
+	fakeProtoSource
+	notice []byte
+}
+
+func (s *noticingProtoSource) source(ctx context.Context, q muxQuery, id string) (protoStream, error) {
+	st, err := s.fakeProtoSource.source(ctx, q, id)
+	if err != nil {
+		return nil, err
+	}
+	return &noticingProtoStream{
+		fakeProtoStream: st.(*fakeProtoStream),
+		notice:          s.notice,
+	}, nil
+}
+
+func TestSessionRunProtoEmitsAttachNoticeFirst(t *testing.T) {
+	src := &noticingProtoSource{notice: []byte(rexAttachNotice)}
+	srv := newInnerServer(hostKey(t), "rex attach")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:  srv,
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 90, Rows: 30},
+		done: make(chan struct{}),
+	}
+
+	go sess.runProto(src)
+
+	// Wait for the notice to arrive before sending any input.
+	waitOutput(t, ch, rexAttachNotice)
+
+	// Send input and verify live/echoed output arrives strictly after the notice.
+	ch.feedInput("hello")
+	waitOutput(t, ch, "[block:1]hello")
+
+	got := ch.output()
+	if !strings.HasPrefix(got, rexAttachNotice) {
+		t.Fatalf("attach output did not start with notice:\ngot:  %q\nwant prefix: %q", got, rexAttachNotice)
+	}
+	noticeIdx := strings.Index(got, rexAttachNotice)
+	echoIdx := strings.Index(got, "[block:1]hello")
+	if noticeIdx != 0 || echoIdx < len(rexAttachNotice) {
+		t.Fatalf("expected notice at 0 before echoed output; noticeIdx=%d echoIdx=%d got=%q", noticeIdx, echoIdx, got)
 	}
 
 	sess.hangup()
