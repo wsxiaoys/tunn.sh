@@ -19,6 +19,7 @@
 package socks
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -352,7 +353,18 @@ func (s *Server) handle(c net.Conn) {
 		_ = c.Close()
 	}()
 	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
-	req, err := s.handshake(c)
+	br := bufio.NewReader(c)
+	head, err := br.Peek(1)
+	if err != nil {
+		s.logf("peek from %s: %v", c.RemoteAddr(), err)
+		return
+	}
+	if head[0] != socksVersion && head[0] >= 'A' && head[0] <= 'Z' {
+		s.handleHTTP(c, br)
+		return
+	}
+	bc := &bufConn{Conn: c, r: br}
+	req, err := s.handshake(bc)
 	if err != nil {
 		var se *socksError
 		if errors.As(err, &se) {
@@ -373,7 +385,7 @@ func (s *Server) handle(c net.Conn) {
 		_ = remote.Close()
 		return
 	}
-	splice(c, remote)
+	splice(bc, remote)
 }
 
 // handshake runs the SOCKS5 greeting, the RFC 1929 auth exchange and the

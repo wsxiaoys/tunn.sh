@@ -83,6 +83,11 @@ dial-lib:
 dial-lib-ios:
 	sh flutter/tool/build_tunn_dial_ios.sh
 
+## dial-lib-android: build the embedded dial/proxy library (libtunn.so) for the Flutter Android app
+.PHONY: dial-lib-android
+dial-lib-android:
+	sh flutter/tool/build_tunn_dial_android.sh
+
 ## dial-lib-linux: build the embedded dial library (bin/libtunn.so) for headless Linux QA tests
 .PHONY: dial-lib-linux
 dial-lib-linux:

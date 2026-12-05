@@ -267,6 +267,28 @@ void main() {
       expect(processCalls, 1);
     });
 
+    test('Android probes libtunn.so and skips macOS dylib candidates', () {
+      final attempted = <String>[];
+      var processCalls = 0;
+      final result = openTunnDylib<Object>(
+        (lib, free) => Object(),
+        environment: const {},
+        isIOS: false,
+        isAndroid: true,
+        openLibrary: (path) {
+          attempted.add(path);
+          throw ArgumentError('missing: $path');
+        },
+        processLibrary: () {
+          processCalls++;
+          return libraryWithoutTunnSymbols();
+        },
+      );
+      expect(result, isNull);
+      expect(attempted, ['libtunn.so']);
+      expect(processCalls, 0);
+    });
+
     test('returns null when bind returns null for every candidate and falls '
         'through when an earlier candidate declines', () {
       final existingDylib = findBuiltLibtunnDylib();
