@@ -247,6 +247,25 @@ void main() {
       );
     });
 
+    test('hostFor carries the platform the node advertised', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final controller = build(repository, FakeRoomClient());
+      await controller.init();
+
+      expect(
+        controller
+            .hostFor(
+              const RoomNode(
+                name: 'gpu',
+                online: true,
+                platform: 'darwin/arm64',
+              ),
+            )
+            .platform,
+        'darwin/arm64',
+      );
+    });
+
     test('relayHost is recognised by the bastion resolver', () async {
       final repository = InMemoryRoomRepository(paired: true);
       final controller = build(repository, FakeRoomClient());

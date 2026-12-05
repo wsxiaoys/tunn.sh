@@ -24,7 +24,11 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 SftpEntry entry(SftpEntryKind kind) =>
     SftpEntry(name: 'x', path: '/x', kind: kind);
 
-RoomTarget buildHost(String id, {String username = 'user'}) {
+RoomTarget buildHost(
+  String id, {
+  String username = 'user',
+  String platform = '',
+}) {
   return RoomTarget(
     id: id,
     name: 'Host $id',
@@ -32,6 +36,7 @@ RoomTarget buildHost(String id, {String username = 'user'}) {
     port: 22,
     username: username,
     privateKey: 'test-key',
+    platform: platform,
   );
 }
 

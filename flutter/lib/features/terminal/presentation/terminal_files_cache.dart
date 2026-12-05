@@ -90,6 +90,12 @@ const Set<String> _docsSkip = {
   'Music',
 };
 
+/// macOS TCC-protected folders: reading them is attributed to the node process
+/// and raises a Desktop/Documents/Downloads privacy prompt that macOS re-raises
+/// after every node rebuild. Skipped only on a `darwin` node — a Linux node
+/// never prompts, so its walk is left unchanged.
+const Set<String> _tccFolderSkip = {'Desktop', 'Documents', 'Downloads'};
+
 /// Session-level cache and prefetch coordinator for the in-terminal files
 /// panel, owned by `TerminalSessionController`.
 ///
@@ -107,6 +113,7 @@ class TerminalFilesCache {
     this.browseTtl = const Duration(seconds: 10),
     this.gitTtl = const Duration(seconds: 10),
     this.docsTtl = const Duration(seconds: 60),
+    this.nodePlatform = '',
   }) : _openSftp = openSftp,
        _exec = exec;
 
@@ -121,6 +128,13 @@ class TerminalFilesCache {
 
   /// How long a prefetched docs scan stays worth showing.
   final Duration docsTtl;
+
+  /// The node's platform in `os/arch` form (e.g. `darwin/arm64`).
+  final String nodePlatform;
+
+  /// Whether the node performs the read on macOS, where the three TCC-protected
+  /// folders prompt. The wire form is `os/arch` (`darwin/arm64`): match the OS half.
+  bool get _skipTccFolders => nodePlatform.split('/').first == 'darwin';
 
   SftpSession? _sftp;
   Future<SftpSession>? _sftpOpening;
@@ -427,7 +441,8 @@ class TerminalFilesCache {
             continue;
           }
           if (entry.isDirectory) {
-            if (!_docsSkip.contains(entry.name)) {
+            if (!_docsSkip.contains(entry.name) &&
+                !(_skipTccFolders && _tccFolderSkip.contains(entry.name))) {
               next.add(entry.path);
             }
             continue;

@@ -94,6 +94,7 @@ class RoomController extends ChangeNotifier {
     privateKey: _identity?.privateKeyPem ?? '',
     bastionHostId: roomRelayHostId,
     shell: node.shell,
+    platform: node.platform,
   );
 
   /// Loads the persisted identity and relay, generating a keypair on the very

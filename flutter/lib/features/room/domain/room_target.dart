@@ -17,6 +17,7 @@ class RoomTarget {
     this.bastionHostId = '',
     this.uploadDirectory = '',
     this.shell = '',
+    this.platform = '',
   });
 
   final String id;
@@ -41,6 +42,11 @@ class RoomTarget {
   /// node.
   final String shell;
 
+  /// The node's platform in `os/arch` form (e.g. `darwin/arm64`), read from
+  /// `info --json`. Empty for the relay or an old node. The docs walk uses it to
+  /// gate the skip of macOS TCC-protected folders.
+  final String platform;
+
   bool get hasBastion => bastionHostId.trim().isNotEmpty;
 
   String get endpoint {
@@ -64,6 +70,7 @@ class RoomTarget {
     String? bastionHostId,
     String? uploadDirectory,
     String? shell,
+    String? platform,
   }) {
     return RoomTarget(
       id: id ?? this.id,
@@ -78,6 +85,7 @@ class RoomTarget {
       bastionHostId: bastionHostId ?? this.bastionHostId,
       uploadDirectory: uploadDirectory ?? this.uploadDirectory,
       shell: shell ?? this.shell,
+      platform: platform ?? this.platform,
     );
   }
 }

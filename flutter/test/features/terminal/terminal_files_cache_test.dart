@@ -150,6 +150,7 @@ class _Harness {
     Duration browseTtl = const Duration(seconds: 10),
     Duration gitTtl = const Duration(seconds: 10),
     Duration docsTtl = const Duration(seconds: 60),
+    String platform = '',
   }) : sftp = _FakeSftp(home: '/home/u', tree: tree ?? const {'/home/u': []}) {
     cache = TerminalFilesCache(
       openSftp: () {
@@ -166,6 +167,7 @@ class _Harness {
       browseTtl: browseTtl,
       gitTtl: gitTtl,
       docsTtl: docsTtl,
+      nodePlatform: platform,
     );
   }
 
@@ -451,6 +453,104 @@ void main() {
       expect(docs.docs.map((d) => d.name), ['a.md', 'c.markdown']);
       expect(docs.partial, isFalse);
       expect(h.sftp.listCalls['$root/deep'], 1);
+    });
+
+    test('skips Desktop, Documents and Downloads on a darwin node', () async {
+      const root = '/Users/u';
+      final h = _Harness(
+        platform: 'darwin/arm64',
+        tree: {
+          root: [
+            _file('$root/README.md', 'README.md'),
+            const SftpEntry(
+              name: 'Desktop',
+              path: '$root/Desktop',
+              kind: SftpEntryKind.directory,
+            ),
+            const SftpEntry(
+              name: 'Documents',
+              path: '$root/Documents',
+              kind: SftpEntryKind.directory,
+            ),
+            const SftpEntry(
+              name: 'Downloads',
+              path: '$root/Downloads',
+              kind: SftpEntryKind.directory,
+            ),
+            const SftpEntry(
+              name: 'notes',
+              path: '$root/notes',
+              kind: SftpEntryKind.directory,
+            ),
+          ],
+          '$root/Desktop': [_file('$root/Desktop/desk.md', 'desk.md')],
+          '$root/Documents': [_file('$root/Documents/doc.md', 'doc.md')],
+          '$root/Downloads': [_file('$root/Downloads/dl.md', 'dl.md')],
+          '$root/notes': [_file('$root/notes/ok.md', 'ok.md')],
+        },
+      );
+
+      final docs = await h.cache.loadDocs(root);
+
+      expect(docs.docs.map((d) => d.path), [
+        '$root/notes/ok.md',
+        '$root/README.md',
+      ]);
+      expect(docs.partial, isFalse);
+      expect(h.sftp.listCalls['$root/notes'], 1);
+      expect(h.sftp.listCalls.containsKey('$root/Desktop'), isFalse);
+      expect(h.sftp.listCalls.containsKey('$root/Documents'), isFalse);
+      expect(h.sftp.listCalls.containsKey('$root/Downloads'), isFalse);
+    });
+
+    test('lists Desktop, Documents and Downloads on a non-darwin node', () async {
+      const root = '/home/u';
+      final h = _Harness(
+        platform: 'linux/amd64',
+        tree: {
+          root: [
+            _file('$root/README.md', 'README.md'),
+            const SftpEntry(
+              name: 'Desktop',
+              path: '$root/Desktop',
+              kind: SftpEntryKind.directory,
+            ),
+            const SftpEntry(
+              name: 'Documents',
+              path: '$root/Documents',
+              kind: SftpEntryKind.directory,
+            ),
+            const SftpEntry(
+              name: 'Downloads',
+              path: '$root/Downloads',
+              kind: SftpEntryKind.directory,
+            ),
+            const SftpEntry(
+              name: 'notes',
+              path: '$root/notes',
+              kind: SftpEntryKind.directory,
+            ),
+          ],
+          '$root/Desktop': [_file('$root/Desktop/desk.md', 'desk.md')],
+          '$root/Documents': [_file('$root/Documents/doc.md', 'doc.md')],
+          '$root/Downloads': [_file('$root/Downloads/dl.md', 'dl.md')],
+          '$root/notes': [_file('$root/notes/ok.md', 'ok.md')],
+        },
+      );
+
+      final docs = await h.cache.loadDocs(root);
+
+      expect(docs.docs.map((d) => d.path), [
+        '$root/Desktop/desk.md',
+        '$root/Documents/doc.md',
+        '$root/Downloads/dl.md',
+        '$root/notes/ok.md',
+        '$root/README.md',
+      ]);
+      expect(docs.partial, isFalse);
+      expect(h.sftp.listCalls['$root/Desktop'], 1);
+      expect(h.sftp.listCalls['$root/Documents'], 1);
+      expect(h.sftp.listCalls['$root/Downloads'], 1);
     });
 
     test('marks a scan partial when the document limit cuts it', () async {

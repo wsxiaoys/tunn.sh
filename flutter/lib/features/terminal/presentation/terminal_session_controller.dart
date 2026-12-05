@@ -75,6 +75,7 @@ class TerminalSessionController extends ChangeNotifier {
   late final TerminalFilesCache filesCache = TerminalFilesCache(
     openSftp: openSftp,
     exec: exec,
+    nodePlatform: host.platform,
   );
 
   final TerminalKeyboardController keyboard;
