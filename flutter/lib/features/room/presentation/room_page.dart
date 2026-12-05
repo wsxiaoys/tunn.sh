@@ -137,7 +137,7 @@ class RoomPage extends StatelessWidget {
 
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final agentGroups = _groupedAgents(room);
+    final allAgents = _allAgents(room);
     return RefreshIndicator(
       color: colorScheme.primary,
       onRefresh: controller.refresh,
@@ -175,28 +175,23 @@ class RoomPage extends StatelessWidget {
               _nodeCard(controller, node),
               const SizedBox(height: 8),
             ],
-          if (agentGroups.isNotEmpty) ...[
+          if (allAgents.isNotEmpty) ...[
             const SizedBox(height: TunnSpace.lg),
             const TunnSectionLabel('Agents'),
             const SizedBox(height: TunnSpace.md),
-            for (var i = 0; i < agentGroups.length; i++) ...[
-              if (i > 0) const SizedBox(height: TunnSpace.sm),
-              _AgentGroupHeader(group: agentGroups[i]),
-              const SizedBox(height: TunnSpace.sm),
-              for (final agent in agentGroups[i].agents) ...[
-                _AgentRow(
-                  node: agentGroups[i].node,
-                  agent: agent,
-                  palette: palette,
-                  onTap: agentGroups[i].node.online
-                      ? () => onOpenTerminal(
-                          agentGroups[i].node,
-                          initialTabId: agent.tab,
-                        )
-                      : null,
-                ),
-                const SizedBox(height: 8),
-              ],
+            for (final entry in allAgents) ...[
+              _AgentRow(
+                node: entry.node,
+                agent: entry.agent,
+                palette: palette,
+                onTap: entry.node.online
+                    ? () => onOpenTerminal(
+                        entry.node,
+                        initialTabId: entry.agent.tab,
+                      )
+                    : null,
+              ),
+              const SizedBox(height: 8),
             ],
           ],
           if (controller.errorMessage != null) ...[
@@ -420,19 +415,7 @@ class _NodeCard extends StatelessWidget {
   }
 }
 
-class _AgentGroup {
-  const _AgentGroup({
-    required this.node,
-    required this.workspace,
-    required this.workspaceDisplay,
-    required this.agents,
-  });
-
-  final RoomNode node;
-  final String workspace;
-  final String workspaceDisplay;
-  final List<RoomAgent> agents;
-}
+typedef _AgentEntry = ({RoomNode node, RoomAgent agent});
 
 int _agentStateOrder(AgentState state) => switch (state) {
   AgentState.blocked => 0,
@@ -442,68 +425,26 @@ int _agentStateOrder(AgentState state) => switch (state) {
   AgentState.idle => 4,
 };
 
-/// All agents across all nodes (including `idle`), grouped by
-/// `(node.name, agent.workspace)` in stable node/workspace order, with agents
-/// inside each group sorted by urgency (`blocked > error > done > working >
-/// idle`) and deterministic tie-breakers.
-List<_AgentGroup> _groupedAgents(RoomInfo room) {
-  final groups = <({String node, String workspace}), List<RoomAgent>>{};
-  final nodeByName = <String, RoomNode>{};
-  final labelByKey = <({String node, String workspace}), String>{};
-
-  for (final node in room.nodes) {
-    nodeByName[node.name] = node;
-    for (final agent in node.agents) {
-      final key = (node: node.name, workspace: agent.workspace);
-      groups.putIfAbsent(key, () => <RoomAgent>[]).add(agent);
-      if (agent.workspaceLabel.isNotEmpty && !labelByKey.containsKey(key)) {
-        labelByKey[key] = agent.workspaceLabel;
-      }
-    }
-  }
-
-  return [
-    for (final entry in groups.entries)
-      _AgentGroup(
-        node: nodeByName[entry.key.node]!,
-        workspace: entry.key.workspace,
-        workspaceDisplay: labelByKey[entry.key] ?? entry.key.workspace,
-        agents: List<RoomAgent>.unmodifiable(
-          entry.value..sort((a, b) {
-            final byState = _agentStateOrder(
-              a.state,
-            ).compareTo(_agentStateOrder(b.state));
-            if (byState != 0) return byState;
-            final byTab = a.tab.compareTo(b.tab);
-            if (byTab != 0) return byTab;
-            return a.since.compareTo(b.since);
-          }),
-        ),
-      ),
+/// All agents across all nodes (including `idle`), ordered by urgency
+/// (`blocked` -> `error` -> `done` -> `working` -> `idle`) with deterministic
+/// tie-breakers.
+List<_AgentEntry> _allAgents(RoomInfo room) {
+  final entries = <_AgentEntry>[
+    for (final node in room.nodes)
+      for (final agent in node.agents) (node: node, agent: agent),
   ];
-}
-
-class _AgentGroupHeader extends StatelessWidget {
-  const _AgentGroupHeader({required this.group});
-
-  final _AgentGroup group;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Padding(
-      key: ValueKey('room-agent-group:${group.node.name}:${group.workspace}'),
-      padding: const EdgeInsets.only(left: 2),
-      child: WorkspaceNodeTag(
-        nodeName: group.node.name,
-        workspace: group.workspaceDisplay,
-        workspaceStyle: theme.textTheme.labelMedium?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-    );
-  }
+  entries.sort((a, b) {
+    final byState = _agentStateOrder(
+      a.agent.state,
+    ).compareTo(_agentStateOrder(b.agent.state));
+    if (byState != 0) return byState;
+    final byNode = a.node.name.compareTo(b.node.name);
+    if (byNode != 0) return byNode;
+    final byTab = a.agent.tab.compareTo(b.agent.tab);
+    if (byTab != 0) return byTab;
+    return a.agent.since.compareTo(b.agent.since);
+  });
+  return entries;
 }
 
 class _AgentRow extends StatelessWidget {
@@ -525,7 +466,14 @@ class _AgentRow extends StatelessWidget {
     final scheme = theme.colorScheme;
     final statusColor = agentStatusColor(agent.state, palette, theme.brightness);
     final displayColor = statusColor ?? scheme.onSurfaceVariant;
-    final title = agent.title.isNotEmpty ? agent.title : agent.tab;
+    final tabLabel = agent.title.isNotEmpty ? agent.title : agent.tab;
+    final hasWorkspace = agent.workspaceLabel.isNotEmpty;
+    final title = hasWorkspace
+        ? (tabLabel.isNotEmpty && tabLabel != agent.workspaceLabel
+              ? '${agent.workspaceLabel}/$tabLabel'
+              : agent.workspaceLabel)
+        : tabLabel;
+    final subtitle = node.name;
     return TunnListRow(
       key: ValueKey('room-agent-row:${node.name}:${agent.tab}'),
       onTap: onTap,
@@ -534,6 +482,7 @@ class _AgentRow extends StatelessWidget {
         child: AgentStatusDot(color: displayColor, size: 10),
       ),
       title: title,
+      subtitle: subtitle,
       accessory: fittedAccessory(
         context,
         TunnStatusPill(

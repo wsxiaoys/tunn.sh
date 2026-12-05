@@ -99,7 +99,6 @@ class InboxPage extends StatelessWidget {
               child: _InboxZeroState(
                 workingCount: projection.workingCount,
                 idleCount: projection.idleCount,
-                palette: palette,
                 onOpenRoomTab: onOpenRoomTab,
               ),
             ),
@@ -250,13 +249,11 @@ class _InboxZeroState extends StatelessWidget {
   const _InboxZeroState({
     required this.workingCount,
     required this.idleCount,
-    required this.palette,
     required this.onOpenRoomTab,
   });
 
   final int workingCount;
   final int idleCount;
-  final AppPalette palette;
   final VoidCallback onOpenRoomTab;
 
   String? _roomHint() {
@@ -282,7 +279,7 @@ class _InboxZeroState extends StatelessWidget {
             Icon(
               Icons.check_circle_outline_rounded,
               size: 44,
-              color: palette.success.withValues(alpha: 0.85),
+              color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
             ),
             const SizedBox(height: TunnSpace.md),
             Text(
@@ -312,8 +309,8 @@ class _InboxZeroState extends StatelessWidget {
                   child: Text(
                     hint,
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.primary,
-                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),

@@ -563,8 +563,8 @@ void main() {
     });
 
     testWidgets(
-      'shows Nodes before Agents, includes idle agents, and groups by '
-      '(node, workspace) with urgency sorting inside each group',
+      'shows Nodes before Agents, includes idle agents, and orders flat list '
+      'blocked -> error -> done -> working -> idle',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -578,22 +578,16 @@ void main() {
               RoomAgent(
                 tab: 't-idle',
                 title: 'shell',
-                workspace: 'ws-ml',
-                workspaceLabel: 'ml',
                 status: AgentStatus(state: AgentState.idle),
               ),
               RoomAgent(
                 tab: 't-work',
                 title: 'train-model',
-                workspace: 'ws-ml',
-                workspaceLabel: 'ml',
                 status: AgentStatus(state: AgentState.working),
               ),
               RoomAgent(
                 tab: 't-done',
                 title: 'eval-run',
-                workspace: 'ws-ml',
-                workspaceLabel: 'ml',
                 status: AgentStatus(state: AgentState.done),
               ),
             ],
@@ -605,15 +599,11 @@ void main() {
               RoomAgent(
                 tab: 't-err',
                 title: 'lint-fix',
-                workspace: 'ws-app',
-                workspaceLabel: 'app',
                 status: AgentStatus(state: AgentState.error),
               ),
               RoomAgent(
                 tab: 't-blk',
                 title: 'deploy-pr',
-                workspace: 'ws-app',
-                workspaceLabel: 'app',
                 status: AgentStatus(
                   state: AgentState.blocked,
                   kind: AgentBlockedKind.permission,
@@ -642,7 +632,13 @@ void main() {
         // Idle agent is included.
         expect(find.text('shell'), findsOneWidget);
 
-        // Within gpu/ws-ml group: done -> working -> idle.
+        // Flat urgency ordering: blocked -> error -> done -> working -> idle.
+        final blkY = tester
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-blk')))
+            .dy;
+        final errY = tester
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-err')))
+            .dy;
         final doneY = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-done')))
             .dy;
@@ -652,18 +648,10 @@ void main() {
         final idleY = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-idle')))
             .dy;
+        expect(blkY, lessThan(errY));
+        expect(errY, lessThan(doneY));
         expect(doneY, lessThan(workY));
         expect(workY, lessThan(idleY));
-
-        // Within laptop/ws-app group: blocked -> error.
-        final blkY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-blk')))
-            .dy;
-        final errY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-err')))
-            .dy;
-        expect(blkY, lessThan(errY));
-        expect(idleY, lessThan(blkY));
 
         // Blocked row identifies kind ('Needs permission').
         expect(find.text('Needs permission'), findsOneWidget);
@@ -716,7 +704,7 @@ void main() {
     });
 
     testWidgets(
-      'deterministically orders same-state agents within a group by tab id',
+      'deterministically orders same-state agents by node name then tab id',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -739,17 +727,32 @@ void main() {
               ),
             ],
           ),
+          RoomNode(
+            name: 'alpha',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-9',
+                title: 'a9',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
         ]);
 
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
 
+        final a9Y = tester
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:alpha:tab-9')))
+            .dy;
         final z1Y = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-1')))
             .dy;
         final z2Y = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-2')))
             .dy;
+        expect(a9Y, lessThan(z1Y));
         expect(z1Y, lessThan(z2Y));
       },
     );
@@ -818,7 +821,7 @@ void main() {
     );
 
     testWidgets(
-      'renders group headers with workspace label + node tag and no slashes or middots',
+      'combines workspace label and tab label in agent row title with node name subtitle',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -832,14 +835,13 @@ void main() {
               RoomAgent(
                 tab: 'w1:p0',
                 title: '1',
-                workspace: 'w1',
                 workspaceLabel: 'backend',
                 status: AgentStatus(state: AgentState.working),
               ),
               RoomAgent(
                 tab: 'w2:p0',
                 title: 'webapp',
-                workspace: 'w2',
+                workspaceLabel: 'webapp',
                 status: AgentStatus(state: AgentState.working),
               ),
             ],
@@ -860,31 +862,41 @@ void main() {
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
 
-        // Group 1: workspaceLabel 'backend' + node tag 'laptop'
-        final g1 = find.byKey(const ValueKey('room-agent-group:laptop:w1'));
-        expect(find.descendant(of: g1, matching: find.text('backend')), findsOneWidget);
-        expect(find.descendant(of: g1, matching: find.text('laptop')), findsOneWidget);
-        expect(find.descendant(of: g1, matching: find.textContaining('·')), findsNothing);
-        expect(find.descendant(of: g1, matching: find.textContaining('/')), findsNothing);
-
-        // Group 2: empty workspaceLabel falls back to workspace 'w2' + node tag 'laptop'
-        final g2 = find.byKey(const ValueKey('room-agent-group:laptop:w2'));
-        expect(find.descendant(of: g2, matching: find.text('w2')), findsOneWidget);
-        expect(find.descendant(of: g2, matching: find.text('laptop')), findsOneWidget);
-
-        // Group 3: empty workspace & workspaceLabel -> only node tag 'gpu'
-        final g3 = find.byKey(const ValueKey('room-agent-group:gpu:'));
-        expect(find.descendant(of: g3, matching: find.text('gpu')), findsOneWidget);
-
-        // Row titles carry no workspace slash prefix.
         final numberedRow = find.byKey(
           const ValueKey('room-agent-row:laptop:w1:p0'),
         );
         expect(
-          find.descendant(of: numberedRow, matching: find.text('1')),
+          find.descendant(of: numberedRow, matching: find.text('backend/1')),
           findsOneWidget,
         );
-        expect(find.text('backend/1'), findsNothing);
+        expect(
+          find.descendant(of: numberedRow, matching: find.text('laptop')),
+          findsOneWidget,
+        );
+
+        final sameLabelRow = find.byKey(
+          const ValueKey('room-agent-row:laptop:w2:p0'),
+        );
+        expect(
+          find.descendant(of: sameLabelRow, matching: find.text('webapp')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: sameLabelRow, matching: find.text('laptop')),
+          findsOneWidget,
+        );
+
+        final noWorkspaceRow = find.byKey(
+          const ValueKey('room-agent-row:gpu:t-plain'),
+        );
+        expect(
+          find.descendant(of: noWorkspaceRow, matching: find.text('fix-tests')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: noWorkspaceRow, matching: find.text('gpu')),
+          findsOneWidget,
+        );
       },
     );
   });
