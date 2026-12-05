@@ -9,11 +9,16 @@ import 'package:pinenacl/x25519.dart';
 
 const int _maxAgents = 32;
 const int _maxFieldBytes = 120;
+const int _maxSinceBytes = 64;
 const String _ed25519KeyType = 'ssh-ed25519';
 const String _payloadAgentsKey = 'agents';
 
+/// RFC3339 shape matching Go's `time.RFC3339` layout: uppercase `T`, a
+/// mandatory timezone (`Z` or `±hh:mm`), and an optional fractional second that
+/// must carry at least one digit. Component ranges are checked separately by
+/// [_isValidAgentSince].
 final RegExp _rfc3339Pattern = RegExp(
-  r'^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$',
+  r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$',
 );
 
 /// Extracts the 32-byte Ed25519 seed from [identity]'s unencrypted OpenSSH
@@ -175,15 +180,23 @@ RoomAgent? _validateAgentEntry(Object? raw) {
   final state = AgentState.fromWire(raw['state']);
   if (state == null) return null;
 
-  final kind = state == AgentState.blocked
-      ? AgentBlockedKind.fromWire(raw['kind'])
-      : null;
+  final rawKind = raw['kind'];
+  final String kindWire;
+  if (rawKind == null) {
+    kindWire = '';
+  } else if (rawKind is String) {
+    kindWire = rawKind;
+  } else {
+    return null;
+  }
+  if (!_validAgentKind(state, kindWire)) return null;
+  final kind = kindWire.isEmpty ? null : AgentBlockedKind.fromWire(kindWire);
 
   final rawSince = raw['since'];
   final String since;
-  if (rawSince == null || rawSince == '') {
+  if (rawSince == null) {
     since = '';
-  } else if (rawSince is String && _isValidRfc3339(rawSince)) {
+  } else if (rawSince is String && _isValidAgentSince(rawSince)) {
     since = rawSince;
   } else {
     return null;
@@ -205,11 +218,68 @@ RoomAgent? _validateAgentEntry(Object? raw) {
   );
 }
 
-bool _isValidRfc3339(String value) {
-  if (!_rfc3339Pattern.hasMatch(value)) {
+/// Mirrors Go's `ValidAgentSince`: empty, or at most [_maxSinceBytes] bytes and
+/// a strictly calendar-valid RFC3339 timestamp.
+///
+/// Dart's `DateTime.tryParse` normalizes out-of-range components
+/// (`2026-02-31T12:00:00Z` parses rather than failing), so the shape regex
+/// alone is not enough: every numeric component is range-checked here, matching
+/// Go's `time.Parse(time.RFC3339, s)`.
+bool _isValidAgentSince(String value) {
+  if (value.isEmpty) {
+    return true;
+  }
+  if (utf8.encode(value).length > _maxSinceBytes) {
     return false;
   }
-  return DateTime.tryParse(value) != null;
+  final match = _rfc3339Pattern.firstMatch(value);
+  if (match == null) {
+    return false;
+  }
+  final year = int.parse(match.group(1)!);
+  final month = int.parse(match.group(2)!);
+  final day = int.parse(match.group(3)!);
+  final hour = int.parse(match.group(4)!);
+  final minute = int.parse(match.group(5)!);
+  final second = int.parse(match.group(6)!);
+  if (month < 1 || month > 12) return false;
+  if (day < 1 || day > _daysInMonth(year, month)) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  final zone = match.group(7)!;
+  if (zone != 'Z') {
+    final offsetHour = int.parse(zone.substring(1, 3));
+    final offsetMinute = int.parse(zone.substring(4, 6));
+    if (offsetHour > 23 || offsetMinute > 59) return false;
+  }
+  return true;
+}
+
+/// Mirrors Go's `ValidAgentKind`: empty is always valid; a non-empty kind must
+/// be one of the three blocked kinds, and only while the state is `blocked`.
+bool _validAgentKind(AgentState state, String kind) {
+  if (kind.isEmpty) {
+    return true;
+  }
+  if (state != AgentState.blocked) {
+    return false;
+  }
+  return AgentBlockedKind.fromWire(kind) != null;
+}
+
+/// The number of days in [month] of [year], honoring leap years.
+int _daysInMonth(int year, int month) {
+  switch (month) {
+    case 2:
+      final leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+      return leap ? 29 : 28;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    default:
+      return 31;
+  }
 }
 
 /// Strips C0 (<0x20), DEL (0x7f), and C1 (0x80-0x9f) control characters and

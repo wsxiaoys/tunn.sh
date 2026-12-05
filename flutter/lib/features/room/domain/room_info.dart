@@ -115,9 +115,14 @@ class RoomInfo {
   }
 }
 
-/// One coding-agent tab reported by a node in `info --json` under
-/// `nodes[].agents[]` (the client-side twin of `internal/proto/proto.go`'s
-/// `Agent`). The relay carries only structured status metadata (no `msg`).
+/// One coding-agent tab inside a node's decrypted `nodes[].blob` payload
+/// (`{"agents":[…]}`) - the client-side twin of `internal/proto/proto.go`'s
+/// `Agent`.
+///
+/// It is never parsed straight from `info --json`: the relay carries the agent
+/// list sealed inside [RoomAgentsBlob], so instances are produced only by
+/// [openRoomAgentsBlob], after the blob has been verified and decrypted. The
+/// relay carries only structured status metadata (no `msg`).
 class RoomAgent {
   const RoomAgent({
     required this.tab,
@@ -148,37 +153,6 @@ class RoomAgent {
 
   AgentState get state => status.state;
   AgentBlockedKind? get kind => status.kind;
-
-  /// Parses one entry of `nodes[].agents[]`, or null when it lacks a usable
-  /// `tab` or carries an unknown `state`.
-  static RoomAgent? fromJson(Object? json) {
-    if (json is! Map) {
-      return null;
-    }
-    final tab = json['tab'];
-    if (tab is! String || tab.isEmpty) {
-      return null;
-    }
-    final state = AgentState.fromWire(json['state']);
-    if (state == null) {
-      return null;
-    }
-    final kind = state == AgentState.blocked
-        ? AgentBlockedKind.fromWire(json['kind'])
-        : null;
-    final title = json['title'];
-    final workspace = json['workspace'];
-    final workspaceLabel = json['workspace_label'];
-    final since = json['since'];
-    return RoomAgent(
-      tab: tab,
-      status: AgentStatus(state: state, kind: kind),
-      title: title is String ? title : '',
-      workspace: workspace is String ? workspace : '',
-      workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
-      since: since is String ? since : '',
-    );
-  }
 
   @override
   bool operator ==(Object other) =>

@@ -93,6 +93,29 @@ void main() {
   final hostKeyLine = _openSshAuthorizedKey(hostPub);
   final goldenBlob = RoomAgentsBlob(ct: ct, sig: sig, keys: keys);
 
+  /// Seals [entries] with the golden host/recipient/room and opens the result,
+  /// optionally rewriting the values the opener sees to model a replay,
+  /// wrong-recipient, or malformed-host-key frame.
+  List<RoomAgent> openEntries(
+    List<Map<String, Object?>> entries, {
+    String? openRoomId,
+    String? openHostKey,
+    Uint8List? openSeed,
+  }) {
+    final blob = _sealPayload(
+      hostSeed: hostSeed,
+      recipientSeed: recipientSeed,
+      roomId: roomId,
+      plaintext: jsonEncode({'agents': entries}),
+    );
+    return openRoomAgentsBlob(
+      blob: blob,
+      roomId: openRoomId ?? roomId,
+      hostKey: openHostKey ?? hostKeyLine,
+      recipientSeed: openSeed ?? recipientSeed,
+    );
+  }
+
   group('golden vector (internal/proto/testdata/agents_envelope.json)', () {
     test('recipient seed derives the SSH fingerprint present in keys', () {
       final recipientSigning = ed.SigningKey.fromSeed(recipientSeed);
@@ -314,7 +337,6 @@ void main() {
             'workspace': 'ws\n1',
             'workspace_label': 'lbl\t1',
             'state': 'working',
-            'kind': 'permission', // ignored because not blocked
             'since': '2026-12-04T12:00:00Z',
           },
           // Invalid: empty tab.
@@ -352,5 +374,143 @@ void main() {
         expect(agents.first.kind, isNull);
       },
     );
+  });
+
+  group('since / kind mirror the Go producer bounds', () {
+    List<Map<String, Object?>> one(
+      String since, {
+      String state = 'idle',
+      String? kind,
+    }) => [
+      {
+        'tab': 'p1',
+        'state': state,
+        'kind': ?kind,
+        if (since.isNotEmpty) 'since': since,
+      },
+    ];
+
+    test('accepts canonical and valid-offset since values', () {
+      for (final since in const [
+        '2026-12-04T12:00:00Z',
+        '2026-12-04T12:00:00.123456789Z',
+        '2026-12-04T12:00:00+07:00',
+        '2026-12-04T12:00:00-00:00',
+        '2024-02-29T12:00:00Z', // leap day
+      ]) {
+        expect(openEntries(one(since)), hasLength(1), reason: since);
+      }
+    });
+
+    test('rejects out-of-range and oversized since values', () {
+      final oversized = '2026-12-04T12:00:00.${'0' * 500}Z';
+      for (final since in [
+        '2026-02-31T12:00:00Z', // day out of range
+        '2026-13-45T25:61:61+99:99', // every component out of range
+        '2026-00-00T00:00:00Z',
+        '2026-12-04T12:00:60Z', // second out of range
+        '2026-12-04T12:00:00+99:99', // offset minute out of range
+        '2026-12-04T12:00:00+24:00', // offset hour out of range
+        'yesterday',
+        '2026-12-04T12:00:00', // missing zone
+        '2026-12-04T12:00:00.Z', // dot with no digits
+        '2026-12-04t12:00:00z', // lowercase, rejected by Go too
+        oversized,
+      ]) {
+        expect(openEntries(one(since)), isEmpty, reason: since);
+      }
+    });
+
+    test('keeps the entries with a valid since and drops the ones without', () {
+      final agents = openEntries([
+        {'tab': 'good', 'state': 'working', 'since': '2026-12-04T12:00:00Z'},
+        {'tab': 'bad', 'state': 'working', 'since': '2026-02-31T12:00:00Z'},
+      ]);
+      expect(agents.map((a) => a.tab), ['good']);
+    });
+
+    test('drops a non-empty kind on a non-blocked state (Go ValidAgentKind)', () {
+      expect(
+        openEntries(one('', state: 'working', kind: 'permission')),
+        isEmpty,
+      );
+    });
+
+    test('drops an unknown kind on blocked', () {
+      expect(openEntries(one('', state: 'blocked', kind: 'bogus')), isEmpty);
+    });
+
+    test('keeps a known kind on blocked', () {
+      final agents = openEntries(one('', state: 'blocked', kind: 'auth'));
+      expect(agents, hasLength(1));
+      expect(agents.single.kind, AgentBlockedKind.auth);
+    });
+  });
+
+  group('fail-closed on adversarial frames', () {
+    test('a frame sealed for another room does not replay', () {
+      expect(
+        openEntries([
+          {'tab': 'p1', 'state': 'idle'},
+        ], openRoomId: 'other-room'),
+        isEmpty,
+      );
+    });
+
+    test('a malformed host key yields no agents', () {
+      expect(
+        openEntries([
+          {'tab': 'p1', 'state': 'idle'},
+        ], openHostKey: 'ssh-ed25519 not-base64!!'),
+        isEmpty,
+      );
+    });
+
+    test('a different recipient seed cannot unseal the DEK', () {
+      final wrongSeed = Uint8List.fromList(List<int>.filled(32, 0xAB));
+      expect(
+        openEntries([
+          {'tab': 'p1', 'state': 'idle'},
+        ], openSeed: wrongSeed),
+        isEmpty,
+      );
+    });
+
+    test('a tampered keys entry yields no agents', () {
+      final sealed = Uint8List.fromList(base64Decode(keys.values.single));
+      sealed[sealed.length - 1] ^= 0x01;
+      final blob = RoomAgentsBlob(
+        ct: ct,
+        sig: sig,
+        keys: {keys.keys.single: base64Encode(sealed)},
+      );
+      expect(
+        openRoomAgentsBlob(
+          blob: blob,
+          roomId: roomId,
+          hostKey: hostKeyLine,
+          recipientSeed: recipientSeed,
+        ),
+        isEmpty,
+      );
+    });
+
+    test('invalid JSON inside an authentic blob yields no agents', () {
+      final blob = _sealPayload(
+        hostSeed: hostSeed,
+        recipientSeed: recipientSeed,
+        roomId: roomId,
+        plaintext: 'not json at all',
+      );
+      expect(
+        openRoomAgentsBlob(
+          blob: blob,
+          roomId: roomId,
+          hostKey: hostKeyLine,
+          recipientSeed: recipientSeed,
+        ),
+        isEmpty,
+      );
+    });
   });
 }
