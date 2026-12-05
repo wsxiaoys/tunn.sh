@@ -130,7 +130,15 @@ void main() {
     }
   }
 
+  Future<void> openRoomTab(WidgetTester tester) async {
+    await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+    await settle(tester);
+  }
+
   Future<void> openBrowser(WidgetTester tester) async {
+    if (find.byKey(const ValueKey('room-browser-entry')).evaluate().isEmpty) {
+      await openRoomTab(tester);
+    }
     await tester.tap(find.byKey(const ValueKey('room-browser-entry')));
     await settle(tester);
   }
@@ -327,6 +335,7 @@ void main() {
 
     await tester.pumpWidget(shell(controller));
     await settle(tester);
+    await openRoomTab(tester);
 
     // Open the node's terminal from the room.
     await tester.tap(find.text('laptop'));
@@ -354,6 +363,7 @@ void main() {
 
     await tester.pumpWidget(shell(controller, workspaceController: workspace));
     await settle(tester);
+    await openRoomTab(tester);
 
     // A live terminal session for the node.
     await tester.tap(find.text('laptop'));
@@ -418,6 +428,7 @@ void main() {
     });
 
     Future<void> openTerminalAndReturn(WidgetTester tester) async {
+      await openRoomTab(tester);
       await tester.tap(find.text('laptop'));
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);

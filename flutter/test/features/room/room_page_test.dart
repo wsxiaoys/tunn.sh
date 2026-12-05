@@ -545,19 +545,9 @@ void main() {
   });
 
   group('cross-node Agents section', () {
-    testWidgets('is hidden when empty or all agents are idle', (tester) async {
+    testWidgets('is hidden when there are no agents', (tester) async {
       final controller = await readyController(const [
-        RoomNode(
-          name: 'laptop',
-          online: true,
-          agents: [
-            RoomAgent(
-              tab: 'pane-idle',
-              title: 'idle-shell',
-              status: AgentStatus(state: AgentState.idle),
-            ),
-          ],
-        ),
+        RoomNode(name: 'laptop', online: true),
       ]);
 
       await tester.pumpWidget(wrap(controller));
@@ -570,12 +560,11 @@ void main() {
         findsNothing,
       );
       expect(find.text('AGENTS'), findsNothing);
-      expect(find.text('idle-shell'), findsNothing);
     });
 
     testWidgets(
-      'orders active agents blocked -> error -> done -> working without '
-      'duplicating agent pills on node cards',
+      'shows Nodes before Agents, includes idle agents, and orders flat list '
+      'blocked -> error -> done -> working -> idle',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -587,6 +576,11 @@ void main() {
             online: true,
             agents: [
               RoomAgent(
+                tab: 't-idle',
+                title: 'shell',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+              RoomAgent(
                 tab: 't-work',
                 title: 'train-model',
                 status: AgentStatus(state: AgentState.working),
@@ -595,11 +589,6 @@ void main() {
                 tab: 't-done',
                 title: 'eval-run',
                 status: AgentStatus(state: AgentState.done),
-              ),
-              RoomAgent(
-                tab: 't-idle',
-                title: 'shell',
-                status: AgentStatus(state: AgentState.idle),
               ),
             ],
           ),
@@ -627,19 +616,23 @@ void main() {
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
 
-        // Section sits between Browser entry and Nodes label.
+        // Section order: Header -> Browser -> Nodes -> Agents.
+        final headerY = tester
+            .getTopLeft(find.byKey(const ValueKey('room-header')))
+            .dy;
         final browserY = tester
             .getTopLeft(find.byKey(const ValueKey('room-browser-entry')))
             .dy;
-        final agentsLabelY = tester.getTopLeft(find.text('AGENTS')).dy;
         final nodesLabelY = tester.getTopLeft(find.text('NODES')).dy;
-        expect(agentsLabelY, greaterThan(browserY));
-        expect(agentsLabelY, lessThan(nodesLabelY));
+        final agentsLabelY = tester.getTopLeft(find.text('AGENTS')).dy;
+        expect(headerY, lessThan(browserY));
+        expect(browserY, lessThan(nodesLabelY));
+        expect(nodesLabelY, lessThan(agentsLabelY));
 
-        // Idle agent is excluded.
-        expect(find.text('shell'), findsNothing);
+        // Idle agent is included.
+        expect(find.text('shell'), findsOneWidget);
 
-        // Ordering: blocked -> error -> done -> working.
+        // Flat urgency ordering: blocked -> error -> done -> working -> idle.
         final blkY = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-blk')))
             .dy;
@@ -652,15 +645,19 @@ void main() {
         final workY = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-work')))
             .dy;
+        final idleY = tester
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-idle')))
+            .dy;
         expect(blkY, lessThan(errY));
         expect(errY, lessThan(doneY));
         expect(doneY, lessThan(workY));
+        expect(workY, lessThan(idleY));
 
         // Blocked row identifies kind ('Needs permission').
         expect(find.text('Needs permission'), findsOneWidget);
 
-        // Agent status pills live only on the Agents rows, not on node cards.
-        expect(find.byType(TunnStatusPill), findsNWidgets(4));
+        // All 5 agents (including idle) carry a status pill.
+        expect(find.byType(TunnStatusPill), findsNWidgets(5));
       },
     );
 
@@ -761,9 +758,9 @@ void main() {
     );
 
     testWidgets(
-      'renders active agent rows and node cards without overflow at 320pt',
+      'renders all agent rows and node cards without overflow at 320pt',
       (tester) async {
-        tester.view.physicalSize = const Size(320, 800);
+        tester.view.physicalSize = const Size(320, 1200);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
@@ -776,6 +773,8 @@ void main() {
               RoomAgent(
                 tab: 't-blk',
                 title: 'deploy-pr',
+                workspace: 'ws-1',
+                workspaceLabel: 'platform-backend',
                 status: AgentStatus(
                   state: AgentState.blocked,
                   kind: AgentBlockedKind.permission,
@@ -784,21 +783,29 @@ void main() {
               RoomAgent(
                 tab: 't-err',
                 title: 'lint-fix',
+                workspace: 'ws-1',
+                workspaceLabel: 'platform-backend',
                 status: AgentStatus(state: AgentState.error),
               ),
               RoomAgent(
                 tab: 't-done',
                 title: 'eval-run',
+                workspace: 'ws-1',
+                workspaceLabel: 'platform-backend',
                 status: AgentStatus(state: AgentState.done),
               ),
               RoomAgent(
                 tab: 't-work',
                 title: 'train-model',
+                workspace: 'ws-1',
+                workspaceLabel: 'platform-backend',
                 status: AgentStatus(state: AgentState.working),
               ),
               RoomAgent(
                 tab: 't-idle',
                 title: 'idle-shell',
+                workspace: 'ws-1',
+                workspaceLabel: 'platform-backend',
                 status: AgentStatus(state: AgentState.idle),
               ),
             ],
@@ -809,12 +816,12 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
-        expect(find.byType(TunnStatusPill), findsNWidgets(4));
+        expect(find.byType(TunnStatusPill), findsNWidgets(5));
       },
     );
 
     testWidgets(
-      'combines workspace label and tab label in agent row title',
+      'combines workspace label and tab label in agent row title with node name subtitle',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
