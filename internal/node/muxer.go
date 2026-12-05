@@ -184,6 +184,28 @@ func activeMuxer(ctx context.Context, q muxQuery) Muxer {
 	return nil
 }
 
+// muxerTabs queries m for its tabs and applies the uniform paneCwd -> Workspace
+// fallback so muxers without native workspaces still group tabs by folder.
+func muxerTabs(ctx context.Context, m Muxer, q muxQuery) ([]Tab, string, error) {
+	tabs, cwd, err := m.Tabs(ctx, q)
+	applyWorkspaceFallback(tabs)
+	return tabs, cwd, err
+}
+
+// applyWorkspaceFallback populates Workspace and WorkspaceLabel from paneCwd
+// when a muxer left Workspace empty. Tabs that already carry a native Workspace
+// (e.g. herdr, tuios) are preserved unchanged.
+func applyWorkspaceFallback(tabs []Tab) {
+	for i := range tabs {
+		if tabs[i].Workspace != "" || tabs[i].paneCwd == "" {
+			continue
+		}
+		clean := filepath.Clean(tabs[i].paneCwd)
+		tabs[i].Workspace = clean
+		tabs[i].WorkspaceLabel = filepath.Base(clean)
+	}
+}
+
 // muxerCwd asks the muxer this terminal runs, if any, for its focused pane.
 func muxerCwd(ctx context.Context, t term) string {
 	q := t.muxQuery(true)

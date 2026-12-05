@@ -92,7 +92,7 @@ func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
 	if m == nil {
 		return nil, nil
 	}
-	tabs, _, err := m.Tabs(ctx, q)
+	tabs, _, err := muxerTabs(ctx, m, q)
 	if err != nil {
 		return nil, err
 	}

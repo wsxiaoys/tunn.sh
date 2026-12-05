@@ -79,14 +79,16 @@ func (hcMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 				}
 			}
 		}
+		paneCwd := dir(row.Cwd)
 		tabs = append(tabs, Tab{
-			ID:     row.Address,
-			Title:  firstNonEmpty(row.Name, row.Title, row.Agent, row.Address),
-			Active: active,
-			Status: st,
+			ID:      row.Address,
+			Title:   firstNonEmpty(row.Name, row.Title, row.Agent, row.Address),
+			Active:  active,
+			Status:  st,
+			paneCwd: paneCwd,
 		})
 		if q.needCwd && active {
-			cwd = dir(row.Cwd)
+			cwd = paneCwd
 		}
 	}
 	return tabs, cwd, nil
@@ -113,15 +115,19 @@ func (hcMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, erro
 	return id, nil
 }
 
-// NewTab starts a new background terminal in hc (`hc run --bg [cmd]`). An empty
-// harness starts the machine's own shell; workspace is ignored because hc has
-// no workspaces. Clears the remembered pick so no stale selection lingers.
-func (hcMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (string, error) {
+// NewTab starts a new background terminal in hc (`hc run --bg [--cwd <dir>]
+// [cmd]`). An empty harness starts the machine's own shell; when workspace
+// names an existing directory it is passed via --cwd. Clears the remembered
+// pick so no stale selection lingers.
+func (hcMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
 	}
 	args := []string{"run", "--bg"}
+	if d := dir(strings.TrimSpace(workspace)); d != "" {
+		args = append(args, "--cwd", d)
+	}
 	if cmd != "" {
 		args = append(args, cmd)
 	}

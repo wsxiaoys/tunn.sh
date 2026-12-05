@@ -23,11 +23,13 @@ type AgentStatus struct {
 }
 
 // Tab is one tab of the muxer a terminal runs. ID is the muxer's own opaque
-// identifier, the one select / close take back; Workspace is set by herdr
-// only (zellij tabs have none). WorkspaceLabel is that workspace's human
-// label, resolved from `herdr workspace list`; it stays empty for zellij and
-// for a herdr workspace herdr reports no label for, so a client can fall back
-// to the opaque id. Status is the tab's rolled-up OSC 7501 agent status.
+// identifier, the one select / close take back. Workspace is the muxer's native
+// workspace id when it has one (herdr, tuios), or — via applyWorkspaceFallback —
+// the tab's cleaned paneCwd for muxers without native workspaces (hc, zellij).
+// WorkspaceLabel is the workspace's human label (from `herdr workspace list`
+// for herdr, or the folder basename for paneCwd-backed workspaces); it stays
+// empty when neither applies, so a client can fall back to Workspace. Status is
+// the tab's rolled-up OSC 7501 agent status.
 type Tab struct {
 	ID             string       `json:"id"`
 	Title          string       `json:"title"`
@@ -77,7 +79,7 @@ func termState(ctx context.Context, t term) TermState {
 	q := t.muxQuery(true)
 	if m := activeMuxer(ctx, q); m != nil {
 		st.Muxer = m.Name()
-		st.Tabs, st.Cwd, _ = m.Tabs(ctx, q)
+		st.Tabs, st.Cwd, _ = muxerTabs(ctx, m, q)
 		st.Harnesses = availableHarnesses()
 	}
 	if st.Cwd == "" {

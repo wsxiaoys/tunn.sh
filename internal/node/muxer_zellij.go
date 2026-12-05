@@ -199,13 +199,15 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		if st := p.paneStatus(); st != nil {
 			tabs[i].Status = higherStatus(tabs[i].Status, st)
 		}
+		d := firstNonEmpty(dir(p.Cwd), dir(p.CwdAlt))
+		if d != "" && (p.Focused || tabs[i].paneCwd == "") {
+			tabs[i].paneCwd = d
+		}
 		if !p.Focused {
 			continue
 		}
 		tabs[i].Active = true
-		if d := dir(p.Cwd); d != "" {
-			cwd = d
-		} else if d := dir(p.CwdAlt); d != "" {
+		if d != "" {
 			cwd = d
 		}
 	}
@@ -216,12 +218,15 @@ func (zellijMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string
 	return q.unit, runMuxer(ctx, "zellij", zellijArgs(q.shell, "go-to-tab-by-id", id)...)
 }
 
-func (zellijMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (string, error) {
+func (zellijMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
 	}
 	args := []string{"new-tab"}
+	if d := dir(strings.TrimSpace(workspace)); d != "" {
+		args = append(args, "--cwd", d)
+	}
 	if cmd != "" {
 		args = append(args, "--", cmd)
 	}
