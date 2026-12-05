@@ -91,8 +91,10 @@ flowchart LR
    Given a short head start when a candidate shares the caller's subnet, so
    same-LAN traffic never touches the relay.
 2. **Direct WAN (`direct-wan`)** — STUN-discovered server-reflexive candidates,
-   UDP hole-punching, and QUIC. Skipped automatically when either side sits
-   behind a symmetric NAT.
+   UDP hole-punching, and QUIC. Skipped automatically when the target node sits
+   behind a symmetric NAT. A symmetric *caller* still attempts it against a cone
+   node: it has no usable srflx of its own, so it succeeds only when the node does
+   not filter by source port.
 3. **In-room peer relay (`peer-relay`)** — another reachable node in the same
    room splices QUIC traffic between caller and target; the central relay's
    data plane never sees a byte.

@@ -62,6 +62,7 @@ type fakePingTransport struct {
 	// punchCalls counts punch round-trips, so a test can prove the runner
 	// skipped a redundant punch.
 	punchCalls atomic.Int64
+	lastPunch  atomic.Pointer[proto.PunchReq]
 }
 
 func (f *fakePingTransport) StartPunch(context.Context) (RelayPunch, error) {
@@ -69,7 +70,10 @@ func (f *fakePingTransport) StartPunch(context.Context) (RelayPunch, error) {
 	if f.punchErr != nil {
 		return nil, f.punchErr
 	}
-	return &fakePunch{resp: proto.PunchResp{OK: true, HostKey: f.hostKey, Candidates: f.punchCands}}, nil
+	return &fakePunch{
+		resp: proto.PunchResp{OK: true, HostKey: f.hostKey, Candidates: f.punchCands},
+		rec:  &f.lastPunch,
+	}, nil
 }
 func (f *fakePingTransport) DialRelay(context.Context) (duplex, error) {
 	return nil, errors.New("no relay")
@@ -102,10 +106,19 @@ func (f *fakePingTransport) DialDiag(ctx context.Context) (DiagStream, error) {
 }
 
 // hostKey is set by the caller via newFakeTransport, since it needs a *testing.T.
-type fakePunch struct{ resp proto.PunchResp }
+type fakePunch struct {
+	resp proto.PunchResp
+	rec  *atomic.Pointer[proto.PunchReq]
+}
 
-func (p *fakePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) { return p.resp, nil }
-func (p *fakePunch) Close() error                                     { return nil }
+func (p *fakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	if p.rec != nil {
+		r := req
+		p.rec.Store(&r)
+	}
+	return p.resp, nil
+}
+func (p *fakePunch) Close() error { return nil }
 
 // newTestPinger builds a pinger wired to a real loopback UDP socket + QUIC
 // transport (so routes that dial behave like production) and a scripted
@@ -159,11 +172,34 @@ func diagNodeKey(t *testing.T, token string) (*testNode, ed25519.PrivateKey) {
 // ── WAN route classification ─────────────────────────────────────────────────
 
 func TestRouteWANCallerSymmetric(t *testing.T) {
+	node, _ := diagNodeKey(t, "")
+	cands := []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}}
+	tr := &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}
+	p := newTestPinger(t, tr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.readNonQUIC(ctx)
+
+	info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: node.hostKeyLine, Candidates: cands}
+	a := p.routeWAN(ctx, nil, stun.NATSymmetric, info)
+	if a.live == nil {
+		t.Fatalf("routeWAN = %+v; want connected session for symmetric caller -> cone node", a.res)
+	}
+	got := p.measure(a)
+	if got.Status != StatusOK || got.Count != 1 {
+		t.Fatalf("measure(direct-wan) = %+v; want status=%s count=1", got, StatusOK)
+	}
+	if req := tr.lastPunch.Load(); req != nil && hasCandidateType(req.Candidates, "srflx") {
+		t.Fatalf("symmetric caller advertised srflx candidates: %+v", req.Candidates)
+	}
+}
+
+func TestRouteWANCallerSymmetricNodeSymmetric(t *testing.T) {
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
-	got := p.routeWAN(context.Background(), &proto.Candidate{Type: "srflx"}, stun.NATSymmetric, proto.ResolveInfo{})
-	if got.res.Status != StatusSkipped || got.res.Detail != "caller symmetric NAT" {
-		t.Fatalf("routeWAN = %+v; want skipped caller symmetric NAT", got.res)
+	got := p.routeWAN(context.Background(), nil, stun.NATSymmetric, proto.ResolveInfo{NAT: stun.NATSymmetric})
+	if got.res.Status != StatusSkipped || got.res.Detail != "node symmetric NAT" {
+		t.Fatalf("routeWAN = %+v; want skipped node symmetric NAT", got.res)
 	}
 }
 

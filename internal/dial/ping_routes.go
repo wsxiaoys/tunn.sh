@@ -76,9 +76,18 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 }
 
 // routeWAN connects the node's srflx candidates through a UDP hole punch, but only
-// when punching can work at all: a symmetric NAT on either side (or a missing
-// mapping) makes the path unpunchable, and it reports why rather than burning a
-// window on it.
+// when punching can work at all: a symmetric NAT on the node (or a missing
+// caller mapping for a non-symmetric caller) makes the path unpunchable, and it
+// reports why rather than burning a window on it. A symmetric caller can still
+// reach a cone node: it omits its per-destination srflx, sprays probes at the
+// node's srflx, and relies on the node's handleProbe pong to the observed source
+// to open the path and trigger the dial. That works only when the node's NAT does
+// not filter by source port: the node's servePunch can open a pinhole only for
+// the (ip,port) the caller advertised, but a symmetric caller's real mapping
+// toward the node is a different port, so a port-restricted-cone node still drops
+// the caller's first punch. STUN's "cone" verdict proves endpoint-independent
+// mapping (EIM) only — it does not reveal filtering — so this route stays
+// best-effort on the caller-symmetric side.
 //
 // When Resolve already named the node's srflx candidates and host key, the punch
 // is opened with a caller-minted token and the known srflx candidates are dialed
@@ -88,12 +97,10 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerClass string, info proto.ResolveInfo) routeAttempt {
 	r := RouteResult{Route: RouteWAN}
 	switch {
-	case callerClass == stun.NATSymmetric:
-		return skippedAttempt(r, "caller symmetric NAT")
-	case srflx == nil:
-		return skippedAttempt(r, "no caller srflx")
 	case info.NAT == stun.NATSymmetric:
 		return skippedAttempt(r, "node symmetric NAT")
+	case srflx == nil && callerClass != stun.NATSymmetric:
+		return skippedAttempt(r, "no caller srflx")
 	}
 	// The node already told us its candidates: no srflx means no WAN path, so
 	// skip without burning a punch round and a dial timeout on it.

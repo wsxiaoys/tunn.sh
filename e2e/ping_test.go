@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/server"
+	"tunn.sh/internal/stun"
 )
 
 // pingJSON mirrors dial.PingResult — the shape `tunn ping --json` prints.
@@ -67,9 +70,21 @@ func (p pingJSON) measuredFastest() (pingRoute, bool) {
 	return best, found
 }
 
-// ping runs `tunn ping ... gpu` as the caller (wrapper ssh on PATH) and decodes
-// the --json output.
+// ping runs `tunn ping ... gpu` as the caller (wrapper ssh on PATH) with STUN
+// disabled and decodes the --json output.
 func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
+	m.t.Helper()
+	return m.pingEnv(home, []string{
+		// The relay is a loopback edge: no STUN, so the WAN gather is skipped
+		// (the LAN and relay routes are unaffected).
+		"TUNN_STUN=off",
+		"TUNN_STUN_SECONDARY=off",
+	}, extra...)
+}
+
+// pingEnv is ping with caller-supplied environment overrides (e.g. a pair of
+// local fake STUN servers to drive NAT classification).
+func (m *directMesh) pingEnv(home string, extraEnv []string, extra ...string) (pingJSON, result) {
 	m.t.Helper()
 	args := append([]string{"ping", "--relay", fmt.Sprintf("127.0.0.1:%d", m.callerPort), "--json"}, extra...)
 	args = append(args, "gpu")
@@ -80,11 +95,8 @@ func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
 		"HOME=" + home,
 		"PATH=" + filepath.Join(home, "bin") + ":" + os.Getenv("PATH"),
 		"TUNN_CACHE=",
-		// The relay is a loopback edge: no STUN, so the WAN gather is skipped
-		// (the LAN and relay routes are unaffected).
-		"TUNN_STUN=off",
-		"TUNN_STUN_SECONDARY=off",
 	}
+	env = append(env, extraEnv...)
 	// A shim home fakes the per-call `ssh punch`, which the persistent signal
 	// stream bypasses: force the legacy path there (see signalOffMark).
 	env = append(env, signalEnv(home)...)
@@ -325,5 +337,108 @@ func TestPingTicketPersistsAcrossConsecutiveRuns(t *testing.T) {
 		if n := readCount(run); n == 0 {
 			t.Fatalf("run %d: %s has 0 entries; ticket was evicted", run, ticketPath)
 		}
+	}
+}
+
+// fixedSTUNServer answers STUN Binding Requests on loopback with a fixed
+// XOR-MAPPED-ADDRESS. Running two with differing ports makes stun.DetectNAT
+// classify the caller as symmetric.
+func fixedSTUNServer(t *testing.T, mapped netip.AddrPort) string {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), addr)
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+// pingCallerSymmetricShimHome returns a caller HOME whose ssh shim forwards
+// resolve and punch to the real server+node, rewriting:
+//   - resolve: node NAT -> "cone" and node's host candidates -> "srflx"
+//   - punch:   caller's candidates -> an unusable TEST-NET-1 host candidate
+//     (so the node's own servePunch spray cannot reach the caller), and the
+//     node's returned host candidates -> "srflx".
+//
+// Together with a dual-STUN pair reporting differing mapped ports, this forces
+// direct-wan to succeed solely via the symmetric caller's spray at the cone
+// node's srflx plus the node's handleProbe pong to the observed source.
+func (m *directMesh) pingCallerSymmetricShimHome(t *testing.T) string {
+	t.Helper()
+	home := m.callerHome("")
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	real, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realSSH := shQuote(real) + " -F " + shQuote(cfgPath)
+	shim := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = resolve ]; then\n" +
+		"    " + realSSH + " \"$@\" | sed -e 's/\"nat\":\"[^\"]*\",//g' -e 's/^{/{\"nat\":\"cone\",/' -e 's/\"type\":\"host\"/\"type\":\"srflx\"/g'\n" +
+		"    exit $?\n" +
+		"  fi\n" +
+		"  if [ \"$a\" = punch ]; then\n" +
+		"    sed 's/\"candidates\":\\[[^]]*\\]/\"candidates\":[{\"type\":\"host\",\"host\":\"192.0.2.1\",\"port\":9}]/' | " + realSSH + " \"$@\" | sed 's/\"type\":\"host\"/\"type\":\"srflx\"/g'\n" +
+		"    exit $?\n" +
+		"  fi\n" +
+		"done\n" +
+		"exec " + realSSH + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	markSignalOff(t, home)
+	return home
+}
+
+// TestPingWANCallerSymmetricNodeCone proves end-to-end that a caller behind a
+// symmetric NAT (no advertised srflx, unusable caller candidates) connects over
+// direct-wan to a cone node: the caller sprays probes at the node's srflx, the
+// node's handleProbe pongs the observed source, and the QUIC diag leg settles
+// ok instead of being skipped as "caller symmetric NAT". The node here is
+// loopback with no NAT filter, so this proves the permissive (unfiltered) case
+// only — a port-restricted-cone node would still drop the caller's first punch.
+func TestPingWANCallerSymmetricNodeCone(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+	m.startNode()
+
+	stun1 := fixedSTUNServer(t, netip.AddrPortFrom(netip.MustParseAddr("198.51.100.1"), 40001))
+	stun2 := fixedSTUNServer(t, netip.AddrPortFrom(netip.MustParseAddr("198.51.100.1"), 40002))
+
+	home := m.pingCallerSymmetricShimHome(t)
+	pj, res := m.pingEnv(home, []string{
+		"TUNN_STUN=" + stun1,
+		"TUNN_STUN_SECONDARY=" + stun2,
+	}, "--count", "2")
+	if res.code != 0 {
+		t.Fatalf("tunn ping: %+v\n%s", res, res.stderr)
+	}
+	if pj.CallerNAT != "symmetric" {
+		t.Fatalf("caller_nat = %q; want symmetric (stderr: %s)", pj.CallerNAT, res.stderr)
+	}
+	if pj.NodeNAT != "cone" {
+		t.Fatalf("node_nat = %q; want cone (stderr: %s)", pj.NodeNAT, res.stderr)
+	}
+	wan, ok := pj.routeByName("direct-wan")
+	if !ok || wan.Status != "ok" || wan.Count < 1 {
+		t.Fatalf("direct-wan = %+v; want ok with count >= 1 (stderr: %s)", wan, res.stderr)
+	}
+	lan, ok := pj.routeByName("direct-lan")
+	if !ok || lan.Status != "skipped" {
+		t.Fatalf("direct-lan = %+v; want skipped (only srflx candidates advertised)", lan)
 	}
 }
