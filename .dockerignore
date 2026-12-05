@@ -1,18 +1,8 @@
-.git
-.github
-.agents
-bin
-.dev
-.prod
-flutter
-
-# dist/ is the image's input now (the prebuilt release binaries), but only the
-# files the image COPYs may reach the builder: `make dist` also emits the
-# load-test binaries (loadgen, loadtest), ~29 MB each, which this image never
-# uses and which would otherwise upload as build context on every deploy.
+# Strict allowlist: only the files Dockerfile COPYs enter the build context.
+*
+!docker-entrypoint.sh
+!dist/
 dist/*
-
-# The server image COPYs exactly these five files.
 !dist/tunn.sh-linux-amd64
 !dist/tunn-linux-amd64
 !dist/tunn-linux-arm64

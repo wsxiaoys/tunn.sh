@@ -27,7 +27,9 @@ LABEL org.opencontainers.image.revision=$GIT_SHA \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apk add --no-cache ca-certificates && \
-    mkdir -p /usr/local/share/tunn/clients /data/rooms
+    adduser -D -H -s /sbin/nologin tunn && \
+    mkdir -p /usr/local/share/tunn/clients /data/rooms && \
+    chown -R tunn:tunn /data
 
 # The same six static binaries `make dist` produces, taken prebuilt from dist/,
 # so the darwin client carries whatever signature `scripts/sign-clients.sh`
@@ -41,7 +43,15 @@ RUN chmod 0755 /usr/local/bin/tunn.sh /usr/local/bin/docker-entrypoint.sh && \
     chmod 0644 /usr/local/share/tunn/clients/*
 
 VOLUME ["/data"]
-EXPOSE 2222 8080 3478/udp
+EXPOSE 2222 8080 7443 3478/udp
+
+# Run unprivileged; /data is owned by tunn:tunn so fresh volumes inherit it.
+# Pre-existing bind mounts used for local disk state (when TUNN_REDIS_URL or
+# TUNN_HOST_KEY is unset) must be writable by tunn (or override --user).
+USER tunn
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1
 
 # --public is the host[:port] clients use to reach this server, so it cannot be
 # baked into the image: the entrypoint reads TUNN_PUBLIC (plus TUNN_ADDR,
