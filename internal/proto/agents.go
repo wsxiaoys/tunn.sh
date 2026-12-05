@@ -64,12 +64,12 @@ func ValidAgentSince(s string) bool {
 	return err == nil
 }
 
-// SanitizeAgents validates and bounds a node's agent snapshot on the server:
-// checks every agent's state, kind, and RFC3339 since BEFORE capping the list
-// to MaxAgentsPerNode (32), then strips control bytes from and truncates
-// tab/title/workspace/workspace_label to MaxAgentFieldBytes (120 bytes,
-// UTF-8 safe). If any entry has an invalid state, kind, or since, ok is false
-// and the caller must drop the message.
+// SanitizeAgents validates and bounds a node's agent snapshot on the node
+// before sealing (the edge is a blind relay): checks every agent's state, kind,
+// and RFC3339 since BEFORE capping the list to MaxAgentsPerNode (32), then
+// strips control bytes from and truncates tab/title/workspace/workspace_label
+// to MaxAgentFieldBytes (120 bytes, UTF-8 safe). If any entry has an invalid
+// state, kind, or since, ok is false and the caller must drop the message.
 func SanitizeAgents(in []Agent) ([]Agent, bool) {
 	for _, a := range in {
 		if !ValidAgentState(a.State) || !ValidAgentKind(a.State, a.Kind) || !ValidAgentSince(a.Since) {
@@ -96,9 +96,9 @@ func SanitizeAgents(in []Agent) ([]Agent, bool) {
 }
 
 // cleanAgentField strips control characters (C0, DEL, C1) from a node-reported
-// agent field so a title cannot forge lines or inject terminal escapes into
-// the plain-text `info` output, then caps it to maxBytes without splitting a
-// multi-byte UTF-8 rune. Printable text (including spaces and non-ASCII) is
+// agent field before sealing so a title cannot forge lines or inject terminal
+// escapes when rendered by a client, then caps it to maxBytes without splitting
+// a multi-byte UTF-8 rune. Printable text (including spaces and non-ASCII) is
 // preserved.
 func cleanAgentField(s string, maxBytes int) string {
 	s = strings.Map(func(r rune) rune {

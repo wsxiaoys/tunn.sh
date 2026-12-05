@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -9,8 +10,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -602,4 +605,184 @@ func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
 	if _, hasRecip1 := second.Blob.Keys[recip1FP]; !hasRecip1 {
 		t.Fatalf("second blob missing recip1 %s", recip1FP)
 	}
+}
+
+func TestSealAgentsBlobFitsCapAndTrimsPrefix(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	const roomID = "calm-otter-42"
+
+	type recip struct {
+		pub  ed25519.PublicKey
+		priv ed25519.PrivateKey
+		fp   string
+	}
+	const numRecips = 3
+	recips := make([]recip, numRecips)
+	recipMap := make(map[string]ed25519.PublicKey, numRecips)
+	for i := range numRecips {
+		pub, priv, fp, _ := testEd25519Pair(t)
+		recips[i] = recip{pub: pub, priv: priv, fp: fp}
+		recipMap[fp] = pub
+	}
+
+	pad := func(prefix string, n int) string {
+		if len(prefix) >= n {
+			return prefix[:n]
+		}
+		return prefix + strings.Repeat("x", n-len(prefix))
+	}
+
+	// Worst-case snapshot: 32 agents with every text field at MaxAgentFieldBytes.
+	snap := make([]proto.Agent, proto.MaxAgentsPerNode)
+	for i := range snap {
+		snap[i] = proto.Agent{
+			Tab:            pad(fmt.Sprintf("tab-%02d-", i), proto.MaxAgentFieldBytes),
+			Title:          pad(fmt.Sprintf("title-%02d-", i), proto.MaxAgentFieldBytes),
+			Workspace:      pad(fmt.Sprintf("ws-%02d-", i), proto.MaxAgentFieldBytes),
+			WorkspaceLabel: pad(fmt.Sprintf("label-%02d-", i), proto.MaxAgentFieldBytes),
+			State:          "blocked",
+			Kind:           "permission",
+			Since:          "2026-12-04T12:00:00Z",
+		}
+	}
+
+	blob, ok, err := sealAgentsBlob(snap, hostPriv, roomID, recipMap)
+	if err != nil || !ok || blob == nil {
+		t.Fatalf("sealAgentsBlob = (%+v, %v, %v), want non-nil blob, ok=true, err=nil", blob, ok, err)
+	}
+
+	raw, err := json.Marshal(blob)
+	if err != nil {
+		t.Fatalf("json.Marshal(blob): %v", err)
+	}
+	if len(raw) > proto.MaxAgentsBlobBytes {
+		t.Fatalf("marshaled blob size = %d, exceeds MaxAgentsBlobBytes (%d)", len(raw), proto.MaxAgentsBlobBytes)
+	}
+
+	// Every recipient must be able to open the sealed blob and observe the exact
+	// surviving leading prefix of snap.
+	for _, r := range recips {
+		got := openTestBlob(t, blob, hostPub, roomID, r.priv, r.fp)
+		if len(got) == 0 {
+			t.Fatalf("recipient %s opened empty agent list, want non-empty prefix", r.fp)
+		}
+		if len(got) >= len(snap) {
+			t.Fatalf("recipient %s opened %d agents (want trimmed < %d)", r.fp, len(got), len(snap))
+		}
+		if !slices.Equal(got, snap[:len(got)]) {
+			t.Fatalf("trimmed agents do not match leading prefix of snap: got %d entries, first mismatch", len(got))
+		}
+	}
+}
+
+func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	const roomID = "crowded-room-9"
+
+	// Enough recipients (~164 B each in JSON) that even an empty agent list
+	// cannot fit within MaxAgentsBlobBytes (8192 B).
+	manyRecips := make(map[string]ed25519.PublicKey, 64)
+	for range 64 {
+		pub, _, fp, _ := testEd25519Pair(t)
+		manyRecips[fp] = pub
+	}
+
+	blob, ok, err := sealAgentsBlob(nil, hostPriv, roomID, manyRecips)
+	if err == nil || ok || blob != nil {
+		t.Fatalf("sealAgentsBlob(empty, 64 recipients) = (%+v, %v, %v), want nil, false, error", blob, ok, err)
+	}
+
+	// Verify agentObserver logs the seal error and does NOT mark haveSent/lastSent,
+	// so a later tick retries the same unchanged snapshot once recipients fit.
+	var (
+		logMu  sync.Mutex
+		logBuf bytes.Buffer
+	)
+	logW := &lockedWriter{mu: &logMu, buf: &logBuf}
+
+	obs := newAgentObserver("herdr", hostPriv, logW)
+	obs.setRoom(roomID)
+	obs.setRecipients(manyRecips)
+	obs.interval = 20 * time.Millisecond
+	obs.debounce = 20 * time.Millisecond
+	obs.sample = func(context.Context) ([]Tab, error) {
+		return []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}, nil
+	}
+	go obs.serve(ctx)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	clientCtrl := proto.NewConn(c1)
+	serverCtrl := proto.NewConn(c2)
+
+	received := make(chan proto.Msg, 4)
+	go func() {
+		for {
+			m, err := serverCtrl.Recv()
+			if err != nil {
+				return
+			}
+			received <- m
+		}
+	}()
+
+	obs.setControl(clientCtrl)
+
+	// Wait (bounded) for the observer's first publish attempt: it must log the
+	// seal error and deliver no TypeAgents message, because even an empty agent
+	// list cannot fit with 64 recipients. Poll rather than assume a fixed
+	// interval is enough (the first seal is 64 SealAnonymous calls, slow under -race).
+	var logged string
+	deadline := time.After(5 * time.Second)
+	for logged == "" {
+		select {
+		case m := <-received:
+			t.Fatalf("unexpected TypeAgents sent when blob exceeded cap: %+v", m)
+		case <-time.After(20 * time.Millisecond):
+			logMu.Lock()
+			logged = logBuf.String()
+			logMu.Unlock()
+		case <-deadline:
+			t.Fatalf("expected seal error in observer log, got %q", logged)
+		}
+	}
+	if !strings.Contains(logged, "agents seal:") {
+		t.Fatalf("expected seal error in observer log, got %q", logged)
+	}
+
+	// Swap recipients directly (without nudging connectCh) and leave the snapshot
+	// unchanged: if the failed send had marked haveSent/lastSent, the ticker would
+	// suppress retries forever.
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	obs.ctrlMu.Lock()
+	obs.recipients = map[string]ed25519.PublicKey{recipFP: recipPub}
+	obs.ctrlMu.Unlock()
+
+	select {
+	case m := <-received:
+		if m.Type != proto.TypeAgents || m.Seq != 1 {
+			t.Fatalf("retried msg = %+v, want TypeAgents seq=1", m)
+		}
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
+			t.Fatalf("retried agents = %+v", agents)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ticker retry after failed seal (haveSent was likely marked true)")
+	}
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }

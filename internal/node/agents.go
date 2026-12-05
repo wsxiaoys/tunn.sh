@@ -214,30 +214,22 @@ func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 // sealAgentsBlob sanitizes snap, marshals {"agents": sanitized}, seals it with
 // a fresh DEK and nonce, wraps the DEK to each valid Ed25519 recipient via
 // NaCl sealed boxes, and signs roomID + ":" + ct with hostPriv.
-// Returns ok=false if SanitizeAgents rejects snap (caller drops the frame).
+//
+// The returned blob is guaranteed to marshal within proto.MaxAgentsBlobBytes:
+// if the full sanitized list exceeds the cap, agents are trimmed from the end
+// (preserving the leading prefix) until the marshaled AgentsBlob fits. If even
+// an empty agent list cannot fit (e.g. too many recipients), a non-nil error is
+// returned so the caller logs and retries later instead of marking sent.
+// Returns ok=false, err=nil if SanitizeAgents rejects snap (caller drops the frame).
 func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]ed25519.PublicKey) (*proto.AgentsBlob, bool, error) {
 	sanitized, ok := proto.SanitizeAgents(snap)
 	if !ok {
 		return nil, false, nil
 	}
-	payload, err := json.Marshal(struct {
-		Agents []proto.Agent `json:"agents"`
-	}{Agents: sanitized})
-	if err != nil {
-		return nil, false, err
-	}
 	var dek [32]byte
 	if _, err := io.ReadFull(rand.Reader, dek[:]); err != nil {
 		return nil, false, err
 	}
-	var nonce [24]byte
-	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
-		return nil, false, err
-	}
-	ctRaw := make([]byte, len(nonce), len(nonce)+len(payload)+secretbox.Overhead)
-	copy(ctRaw, nonce[:])
-	ctRaw = secretbox.Seal(ctRaw, payload, &nonce, &dek)
-	ct := base64.StdEncoding.EncodeToString(ctRaw)
 
 	keys := make(map[string]string, len(recipients))
 	for fp, edPub := range recipients {
@@ -252,13 +244,41 @@ func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID stri
 		keys[fp] = base64.StdEncoding.EncodeToString(sealed)
 	}
 
-	sigRaw := ed25519.Sign(hostPriv, []byte(roomID+":"+ct))
-	sig := base64.StdEncoding.EncodeToString(sigRaw)
-	return &proto.AgentsBlob{
-		CT:   ct,
-		Sig:  sig,
-		Keys: keys,
-	}, true, nil
+	for n := len(sanitized); n >= 0; n-- {
+		payload, err := json.Marshal(struct {
+			Agents []proto.Agent `json:"agents"`
+		}{Agents: sanitized[:n]})
+		if err != nil {
+			return nil, false, err
+		}
+		var nonce [24]byte
+		if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
+			return nil, false, err
+		}
+		ctRaw := make([]byte, len(nonce), len(nonce)+len(payload)+secretbox.Overhead)
+		copy(ctRaw, nonce[:])
+		ctRaw = secretbox.Seal(ctRaw, payload, &nonce, &dek)
+		ct := base64.StdEncoding.EncodeToString(ctRaw)
+
+		sigRaw := ed25519.Sign(hostPriv, []byte(roomID+":"+ct))
+		sig := base64.StdEncoding.EncodeToString(sigRaw)
+		blob := &proto.AgentsBlob{
+			CT:   ct,
+			Sig:  sig,
+			Keys: keys,
+		}
+		raw, err := json.Marshal(blob)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(raw) <= proto.MaxAgentsBlobBytes {
+			return blob, true, nil
+		}
+		if n == 0 {
+			return nil, false, fmt.Errorf("agents blob %d bytes exceeds %d cap (%d recipients)", len(raw), proto.MaxAgentsBlobBytes, len(keys))
+		}
+	}
+	return nil, false, fmt.Errorf("agents blob exceeds %d cap", proto.MaxAgentsBlobBytes)
 }
 
 // buildSnapshot converts sampled muxer tabs into the contract's proto.Agent
