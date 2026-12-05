@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
@@ -7,6 +9,7 @@ import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
 import 'package:conduit/features/terminal/data/tcp_ssh_socket.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
@@ -30,11 +33,8 @@ class SshClientFactory {
         socket,
         username: host.username.trim(),
         identities: _identitiesFor(host),
-        // The transport is the authentication boundary: the node key is pinned
-        // out of band (the relay/SOCKS path against the room directory, the
-        // direct dial bridge against the resolved node key), so the inner-SSH
-        // host key is accepted as presented rather than re-verified here.
-        onVerifyHostKey: (_, _) async => true,
+        onVerifyHostKey: (type, fingerprint) async =>
+            verifySshHostKey(host.hostKey, type, fingerprint),
       );
     } catch (_) {
       socket?.destroy();
@@ -75,6 +75,7 @@ class SshClientFactory {
       host.host.trim(),
       relayPort: relay.port,
       port: host.port,
+      relayHostKey: relay.hostKey,
     );
     final key = host.privateKey.trim();
     if (target == null || key.isEmpty) {
@@ -194,4 +195,55 @@ TunnDial? defaultTunnDial() {
 void setDefaultTunnDialForTesting(TunnDial? dial) {
   _defaultTunnDialResolved = true;
   _cachedDefaultTunnDial = dial;
+}
+
+/// Verifies a server's presented SSH host key ([presentedType] and the 16-byte
+/// MD5 [presentedFingerprint] passed to `dartssh2`'s `onVerifyHostKey`)
+/// against [expectedAuthorizedKey] (an OpenSSH `authorized_keys` line such as
+/// `ssh-ed25519 AAAA…`).
+///
+/// Returns `true` when [expectedAuthorizedKey] is empty (unpinned/legacy
+/// targets). When non-empty, fails closed (`false`) if the expected key is
+/// malformed, the key type does not match, or the MD5 digest of the expected
+/// key blob differs from [presentedFingerprint].
+bool verifySshHostKey(
+  String expectedAuthorizedKey,
+  String presentedType,
+  Uint8List presentedFingerprint,
+) {
+  final trimmed = expectedAuthorizedKey.trim();
+  if (trimmed.isEmpty) {
+    return true;
+  }
+  final parts = trimmed.split(RegExp(r'\s+'));
+  if (parts.length < 2) {
+    return false;
+  }
+  final expectedType = parts[0];
+  final typeMatches =
+      expectedType == presentedType ||
+      (expectedType == 'ssh-rsa' &&
+          (presentedType == 'rsa-sha2-256' ||
+              presentedType == 'rsa-sha2-512'));
+  if (!typeMatches) {
+    return false;
+  }
+  final Uint8List keyBlob;
+  try {
+    keyBlob = base64Decode(parts[1]);
+  } on FormatException {
+    return false;
+  }
+  if (keyBlob.isEmpty) {
+    return false;
+  }
+  final expectedDigest = md5.convert(keyBlob).bytes;
+  if (expectedDigest.length != presentedFingerprint.length) {
+    return false;
+  }
+  var diff = 0;
+  for (var i = 0; i < expectedDigest.length; i++) {
+    diff |= expectedDigest[i] ^ presentedFingerprint[i];
+  }
+  return diff == 0;
 }

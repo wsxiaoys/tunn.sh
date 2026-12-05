@@ -1,39 +1,59 @@
 /// Where the relay lives. Defaults to the hosted service (`tunn.sh:22`); a
-/// self-hosted relay sets only host/port.
+/// self-hosted relay sets only host/port. [hostKey] holds the relay's pinned
+/// OpenSSH `authorized_keys` line learned via TOFU on the first successful
+/// room fetch (empty until pinned).
 class RelayConfig {
-  const RelayConfig({this.host = defaultHost, this.port = defaultPort});
+  const RelayConfig({
+    this.host = defaultHost,
+    this.port = defaultPort,
+    this.hostKey = '',
+  });
 
   static const String defaultHost = 'tunn.sh';
   static const int defaultPort = 22;
 
   final String host;
   final int port;
+  final String hostKey;
 
   bool get isValid => host.trim().isNotEmpty && port > 0 && port <= 65535;
 
   String get endpoint => '${host.trim()}:$port';
 
-  RelayConfig copyWith({String? host, int? port}) {
-    return RelayConfig(host: host ?? this.host, port: port ?? this.port);
+  RelayConfig copyWith({String? host, int? port, String? hostKey}) {
+    return RelayConfig(
+      host: host ?? this.host,
+      port: port ?? this.port,
+      hostKey: hostKey ?? this.hostKey,
+    );
   }
 
-  Map<String, Object?> toJson() => {'host': host, 'port': port};
+  Map<String, Object?> toJson() => {
+    'host': host,
+    'port': port,
+    if (hostKey.trim().isNotEmpty) 'hostKey': hostKey.trim(),
+  };
 
   factory RelayConfig.fromJson(Map<String, Object?> json) {
     final host = json['host'];
     final port = json['port'];
+    final hostKey = json['hostKey'];
     return RelayConfig(
       host: host is String && host.trim().isNotEmpty ? host.trim() : defaultHost,
       port: port is int && port > 0 && port <= 65535 ? port : defaultPort,
+      hostKey: hostKey is String ? hostKey.trim() : '',
     );
   }
 
   @override
   bool operator ==(Object other) =>
-      other is RelayConfig && other.host == host && other.port == port;
+      other is RelayConfig &&
+      other.host == host &&
+      other.port == port &&
+      other.hostKey == hostKey;
 
   @override
-  int get hashCode => Object.hash(host, port);
+  int get hashCode => Object.hash(host, port, hostKey);
 }
 
 /// The app's own SSH identity: an Ed25519 keypair generated on first launch and

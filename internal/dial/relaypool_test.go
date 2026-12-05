@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1508,5 +1509,123 @@ func TestRelayPoolCloseStopsReaperAndClosesConns(t *testing.T) {
 	// Subsequent get fails cleanly.
 	if _, err := c.connect(t.Context()); !errors.Is(err, errRelayPoolClosed) {
 		t.Fatalf("connect after Close = %v, want errRelayPoolClosed", err)
+	}
+}
+
+// TestRoomInfoWithHostKey verifies that RoomInfoWithHostKey captures the
+// server's host key on both TOFU (nil HostKey) and pinned (FixedHostKey)
+// connections, and rejects a mismatched host key.
+func TestRoomInfoWithHostKey(t *testing.T) {
+	hostSigner := testSigner(t)
+	wantHostKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+	wrongSigner := testSigner(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if p.Command != "info --json" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							_, _ = ch.Write([]byte(`{"room":"ab12","self":"me","nodes":[]}` + "\n"))
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	caller := testSigner(t)
+
+	// 1. TOFU (HostKey == nil): succeeds and reports the observed server host key.
+	out, gotHostKey, err := RoomInfoWithHostKey(t.Context(), RelayClientConfig{
+		Relay:  ln.Addr().String(),
+		User:   "tunn",
+		Signer: caller,
+		Pool:   pool,
+	})
+	if err != nil {
+		t.Fatalf("TOFU RoomInfoWithHostKey: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != `{"room":"ab12","self":"me","nodes":[]}` {
+		t.Fatalf("TOFU output = %q", out)
+	}
+	if gotHostKey != wantHostKey {
+		t.Fatalf("TOFU hostKey = %q, want %q", gotHostKey, wantHostKey)
+	}
+
+	// 2. Pinned (matching key): succeeds and reports the verified server host key.
+	out, gotHostKey, err = RoomInfoWithHostKey(t.Context(), RelayClientConfig{
+		Relay:      ln.Addr().String(),
+		User:       "tunn",
+		Signer:     caller,
+		HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
+		HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		Pool:       pool,
+	})
+	if err != nil {
+		t.Fatalf("pinned RoomInfoWithHostKey: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != `{"room":"ab12","self":"me","nodes":[]}` {
+		t.Fatalf("pinned output = %q", out)
+	}
+	if gotHostKey != wantHostKey {
+		t.Fatalf("pinned hostKey = %q, want %q", gotHostKey, wantHostKey)
+	}
+
+	// 3. Pinned (mismatched key): fails host-key verification.
+	_, _, err = RoomInfoWithHostKey(t.Context(), RelayClientConfig{
+		Relay:      ln.Addr().String(),
+		User:       "tunn",
+		Signer:     caller,
+		HostKey:    ssh.FixedHostKey(wrongSigner.PublicKey()),
+		HostKeyPin: ssh.FingerprintSHA256(wrongSigner.PublicKey()),
+		Pool:       pool,
+	})
+	if err == nil {
+		t.Fatal("mismatched host key succeeded, want verification error")
 	}
 }

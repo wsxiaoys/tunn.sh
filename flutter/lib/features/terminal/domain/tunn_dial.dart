@@ -121,6 +121,7 @@ class TunnDialTarget {
     required this.relayPort,
     required this.target,
     this.port = 22,
+    this.relayHostKey = '',
   });
 
   /// The relay's ssh host (e.g. `tunn.sh`).
@@ -134,6 +135,10 @@ class TunnDialTarget {
 
   /// The node's inner ssh port.
   final int port;
+
+  /// The relay's pinned SSH host key in OpenSSH `authorized_keys` form, or
+  /// empty when unpinned.
+  final String relayHostKey;
 
   /// The relay host the C API dials: `host:port` unless the port is the default.
   String get relayAddress =>
@@ -159,6 +164,7 @@ TunnDialTarget? tunnTargetForHost(
   String host, {
   int? relayPort,
   int port = 22,
+  String relayHostKey = '',
 }) {
   final trimmed = host.trim();
   final plus = trimmed.indexOf('+');
@@ -174,6 +180,7 @@ TunnDialTarget? tunnTargetForHost(
     relayPort: relayPort ?? 22,
     target: trimmed,
     port: port,
+    relayHostKey: relayHostKey.trim(),
   );
 }
 

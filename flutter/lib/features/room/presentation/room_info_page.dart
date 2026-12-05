@@ -170,13 +170,16 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
     _inFlight += 1;
     _setState(() => ping.phase = _PingPhase.running);
     final identity = _controller.identity;
+    final relayHostKey = widget.relayHostKey.isNotEmpty
+        ? widget.relayHostKey
+        : _controller.relay.hostKey;
     try {
       final result = await widget.pingProbe.run(
         relay: _controller.relay.endpoint,
         target: ping.node.name,
         user: _relayUsername,
         keyPem: identity?.privateKeyPem ?? '',
-        relayHostKey: widget.relayHostKey,
+        relayHostKey: relayHostKey,
       );
       if (ping.token == token && _isCurrent(ping)) {
         _setState(() {

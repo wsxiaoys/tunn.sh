@@ -18,6 +18,7 @@ class RoomTarget {
     this.uploadDirectory = '',
     this.shell = '',
     this.platform = '',
+    this.hostKey = '',
   });
 
   final String id;
@@ -51,6 +52,10 @@ class RoomTarget {
   /// gate the skip of macOS TCC-protected folders.
   final String platform;
 
+  /// The target's pinned SSH host key in OpenSSH `authorized_keys` form
+  /// (`ssh-ed25519 AAAA…`). Empty for unpinned/legacy targets.
+  final String hostKey;
+
   bool get hasBastion => bastionHostId.trim().isNotEmpty;
 
   String get endpoint {
@@ -75,6 +80,7 @@ class RoomTarget {
     String? uploadDirectory,
     String? shell,
     String? platform,
+    String? hostKey,
   }) {
     return RoomTarget(
       id: id ?? this.id,
@@ -90,6 +96,7 @@ class RoomTarget {
       uploadDirectory: uploadDirectory ?? this.uploadDirectory,
       shell: shell ?? this.shell,
       platform: platform ?? this.platform,
+      hostKey: hostKey ?? this.hostKey,
     );
   }
 }

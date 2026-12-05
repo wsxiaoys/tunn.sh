@@ -44,7 +44,7 @@ class NativeTunnDial implements TunnDial {
       port: '${target.port}',
       user: user,
       keyPem: keyPem,
-      relayHostKey: '',
+      relayHostKey: target.relayHostKey,
     );
     final endpoint = parseTunnDialStart(reply);
     final uri = Uri.parse('tcp://$endpoint');
