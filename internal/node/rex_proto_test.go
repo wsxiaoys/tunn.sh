@@ -1,0 +1,510 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+func TestRexControlRevisionNegotiation(t *testing.T) {
+	helloBytes, err := rexEncodeControlHello("1.2.3")
+	if err != nil {
+		t.Fatalf("rexEncodeControlHello: %v", err)
+	}
+	var hello map[string]any
+	if err := json.Unmarshal(helloBytes, &hello); err != nil {
+		t.Fatalf("unmarshal hello: %v", err)
+	}
+	if hello["type"] != "hello" {
+		t.Errorf("hello.type = %v, want hello", hello["type"])
+	}
+	if hello["api_revision"] != float64(11) || hello["api_min_revision"] != float64(10) {
+		t.Errorf("hello revisions = (%v, %v), want (11, 10)", hello["api_min_revision"], hello["api_revision"])
+	}
+	client, _ := hello["client"].(map[string]any)
+	if client["name"] != "tunn.sh" || client["kind"] != "cli" || client["version"] != "1.2.3" {
+		t.Errorf("hello.client = %+v, want cli/tunn.sh/1.2.3", client)
+	}
+
+	// Accepted revision band: 10..=11.
+	for _, rev := range []int{10, 11} {
+		msg := []byte(`{"type":"welcome","api_revision":` + string(rune('0'+rev/10)) + string(rune('0'+rev%10)) + `}`)
+		got, err := rexParseControlWelcome(msg)
+		if err != nil || got != rev {
+			t.Errorf("rexParseControlWelcome(rev=%d) = (%d, %v), want (%d, nil)", rev, got, err, rev)
+		}
+	}
+
+	// Out-of-band or malformed welcome frames must fail.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"below min", `{"type":"welcome","api_revision":9}`},
+		{"above max", `{"type":"welcome","api_revision":12}`},
+		{"server status rev 31", `{"type":"welcome","api_revision":31}`},
+		{"missing rev", `{"type":"welcome"}`},
+		{"rejected type", `{"type":"error","api_revision":11}`},
+		{"invalid json", `{not-json`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if rev, err := rexParseControlWelcome([]byte(tc.raw)); err == nil {
+				t.Errorf("rexParseControlWelcome(%s) = %d, want error", tc.raw, rev)
+			}
+		})
+	}
+}
+
+func TestRexControlRPCSkipsInterleavedEvents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols: []string{rexControlSubprotocol},
+		})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+
+		// Read HELLO, reply WELCOME rev 11.
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var hello rexControlHelloMsg
+		if json.Unmarshal(raw, &hello) != nil || hello.Type != "hello" {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"welcome","api_revision":11}`))
+
+		// Read RPC #1, send an interleaved event BEFORE the response.
+		_, raw, err = c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"event","seq":1,"payload":{"noise":true}}`))
+		resp, _ := json.Marshal(map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"seq":     2,
+			"payload": map[string]any{"method_seen": req.Method},
+			"error":   nil,
+		})
+		_ = c.Write(ctx, websocket.MessageText, resp)
+
+		// Read RPC #2, return an error.
+		_, raw, err = c.Read(ctx)
+		if err != nil {
+			return
+		}
+		_ = json.Unmarshal(raw, &req)
+		errResp, _ := json.Marshal(map[string]any{
+			"type":    "response",
+			"id":      req.ID,
+			"payload": nil,
+			"error":   map[string]any{"code": "not_found", "message": "gone"},
+		})
+		_ = c.Write(ctx, websocket.MessageText, errResp)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{rexControlSubprotocol},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	ctrl, err := rexControlHandshake(ctx, conn)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	defer ctrl.Close()
+	if ctrl.apiRevision != 11 {
+		t.Fatalf("apiRevision = %d, want 11", ctrl.apiRevision)
+	}
+
+	raw, err := ctrl.Call(ctx, "session.attach", map[string]any{"session_id": "session:1"})
+	if err != nil {
+		t.Fatalf("Call 1: %v", err)
+	}
+	if !strings.Contains(string(raw), `"session.attach"`) {
+		t.Errorf("Call 1 payload = %s, want method_seen session.attach", string(raw))
+	}
+
+	if _, err := ctrl.Call(ctx, "data.connect", map[string]any{}); err == nil {
+		t.Fatal("Call 2 succeeded, want RPC error")
+	}
+}
+
+// TestRexDataFramesFromCapturedFixtures drives the production data-frame
+// parsers over real binary frames captured from the live rex server under
+// testdata/rex/ (data_welcome.bin and data_snapshot.bin).
+func TestRexDataFramesFromCapturedFixtures(t *testing.T) {
+	// 1. Binary HELLO encoding: [0x01] + 16 raw ticket bytes.
+	rawTicket := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	b64Ticket := base64.RawURLEncoding.EncodeToString(rawTicket)
+	hello, err := rexEncodeDataHello(b64Ticket)
+	if err != nil {
+		t.Fatalf("rexEncodeDataHello: %v", err)
+	}
+	if len(hello) != 17 || hello[0] != 0x01 || !bytes.Equal(hello[1:], rawTicket) {
+		t.Fatalf("hello = %x, want 01 + ticket", hello)
+	}
+	if _, err := rexEncodeDataHello("short"); err == nil {
+		t.Error("rexEncodeDataHello accepted short ticket")
+	}
+	if _, err := rexEncodeDataHello("!!!not-base64!!!"); err == nil {
+		t.Error("rexEncodeDataHello accepted invalid base64")
+	}
+
+	// 2. Binary WELCOME parsing over real captured data_welcome.bin.
+	welcomeBytes := readRexFixture(t, "data_welcome.bin")
+	nonce, err := rexParseDataWelcome(welcomeBytes)
+	if err != nil {
+		t.Fatalf("rexParseDataWelcome(captured): %v", err)
+	}
+	const wantCapturedNonce uint64 = 0x151f94388de486c0
+	if nonce != wantCapturedNonce {
+		t.Fatalf("captured WELCOME nonce = 0x%016x, want 0x%016x", nonce, wantCapturedNonce)
+	}
+
+	// Reject 0x82 frame carries reason byte.
+	_, err = rexParseDataWelcome([]byte{0x82, 0x07})
+	var rej *rexHandshakeRejectedError
+	if !errors.As(err, &rej) || rej.Reason != 0x07 {
+		t.Fatalf("0x82 reject err = %v, want rexHandshakeRejectedError(0x07)", err)
+	}
+	// Zero nonce must fail.
+	zeroWelcome := make([]byte, 32)
+	zeroWelcome[0] = 0x81
+	if _, err := rexParseDataWelcome(zeroWelcome); err == nil {
+		t.Error("rexParseDataWelcome accepted zero nonce")
+	}
+	// Wrong length or magic must fail.
+	if _, err := rexParseDataWelcome([]byte{0x81, 0x00}); err == nil {
+		t.Error("rexParseDataWelcome accepted short frame")
+	}
+	badMagic := append([]byte(nil), welcomeBytes...)
+	badMagic[0] = 0x80
+	if _, err := rexParseDataWelcome(badMagic); err == nil {
+		t.Error("rexParseDataWelcome accepted wrong leading byte")
+	}
+
+	// 3. GHOSTSNP snapshot boundary & trailing live bytes over real captured data_snapshot.bin.
+	snapBytes := readRexFixture(t, "data_snapshot.bin")
+	// Feed whole, and also split across small chunks (1, 7, 113 bytes) to prove
+	// message boundaries do not align with record boundaries.
+	const wantTrailingLen = 117
+	liveTail := []byte("LIVE-AFTER-SNAP")
+	combined := append(append([]byte(nil), snapBytes...), liveTail...)
+
+	for _, chunkSize := range []int{len(combined), 113, 7, 1} {
+		var skipper rexSnapshotSkipper
+		var gotTrailing []byte
+		var completed bool
+		for off := 0; off < len(combined); off += chunkSize {
+			end := off + chunkSize
+			if end > len(combined) {
+				end = len(combined)
+			}
+			trailing, done, err := skipper.Push(combined[off:end])
+			if err != nil {
+				t.Fatalf("chunk=%d Push(off=%d): %v", chunkSize, off, err)
+			}
+			if done {
+				completed = true
+				gotTrailing = append(gotTrailing, trailing...)
+			}
+		}
+		if !completed || !skipper.Done() {
+			t.Fatalf("chunk=%d: snapshot never reached FINISH", chunkSize)
+		}
+		if len(gotTrailing) != wantTrailingLen+len(liveTail) {
+			t.Fatalf("chunk=%d: trailing len = %d, want %d", chunkSize, len(gotTrailing), wantTrailingLen+len(liveTail))
+		}
+		if !bytes.HasSuffix(gotTrailing, liveTail) {
+			t.Fatalf("chunk=%d: trailing did not preserve live tail", chunkSize)
+		}
+		// Ensure none of the GHOSTSNP header leaked into trailing bytes.
+		if bytes.Contains(gotTrailing, []byte(rexSnapshotMagic)) {
+			t.Fatalf("chunk=%d: GHOSTSNP magic leaked into trailing bytes", chunkSize)
+		}
+	}
+
+	// Bad snapshot envelope magic/version must fail.
+	var badSkipper rexSnapshotSkipper
+	if _, _, err := badSkipper.Push([]byte("NOTGHOST\x01\x00")); err == nil {
+		t.Error("skipper accepted bad magic")
+	}
+	var badVer rexSnapshotSkipper
+	hdr := make([]byte, 10)
+	copy(hdr[:8], rexSnapshotMagic)
+	binary.LittleEndian.PutUint16(hdr[8:10], 2)
+	if _, _, err := badVer.Push(hdr); err == nil {
+		t.Error("skipper accepted unsupported version 2")
+	}
+}
+
+func TestRexAPCStripper(t *testing.T) {
+	const nonce uint64 = 1522098169694160576
+	rexAPC := "\x1b_rex1;1522098169694160576;{\"type\":\"resize\",\"cols\":92,\"rows\":28}\x1b\\"
+	kittyAPC := "\x1b_Ga=T,f=32;AAAA\x1b\\"
+	otherNonceAPC := "\x1b_rex1;999999;{\"type\":\"resize\"}\x1b\\"
+
+	input := "before" + rexAPC + "mid" + kittyAPC + otherNonceAPC + "\x1b[32mgreen\x1b[0m"
+	want := "before" + "mid" + kittyAPC + otherNonceAPC + "\x1b[32mgreen\x1b[0m"
+
+	// Test whole and byte-by-byte to verify split-boundary handling.
+	for _, chunk := range []int{len(input), 5, 1} {
+		s := newRexAPCStripper(nonce)
+		var out bytes.Buffer
+		for i := 0; i < len(input); i += chunk {
+			end := i + chunk
+			if end > len(input) {
+				end = len(input)
+			}
+			out.Write(s.Feed([]byte(input[i:end])))
+		}
+		if out.String() != want {
+			t.Errorf("chunk=%d got %q, want %q", chunk, out.String(), want)
+		}
+	}
+}
+
+func TestRexSocketEnvResolution(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"/tmp/hermes-runtime/rex/server.sock", "/tmp/hermes-runtime/rex/server.sock"},
+		{"unix:///tmp/hermes-runtime/rex/server.sock", "/tmp/hermes-runtime/rex/server.sock"},
+		{"unix:/tmp/rex.sock", "/tmp/rex.sock"},
+		{"%2Ftmp%2Frex%2Fserver.sock", "/tmp/rex/server.sock"},
+	} {
+		got, err := parseRexSocketEnv(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("parseRexSocketEnv(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "ssh://host/tmp/rex.sock", "relative/path.sock", "myhost"} {
+		if got, err := parseRexSocketEnv(bad); err == nil {
+			t.Errorf("parseRexSocketEnv(%q) = %q, want error", bad, got)
+		}
+	}
+}
+
+// fakeProtoStream is an in-memory protoStream for testing session.runProto.
+type fakeProtoStream struct {
+	id     string
+	pr     *io.PipeReader
+	pw     *io.PipeWriter
+	mu     sync.Mutex
+	writes []string
+	sizes  [][2]uint16
+	closed bool
+}
+
+func newFakeProtoStream(id string) *fakeProtoStream {
+	pr, pw := io.Pipe()
+	return &fakeProtoStream{id: id, pr: pr, pw: pw}
+}
+
+func (f *fakeProtoStream) Read(p []byte) (int, error) { return f.pr.Read(p) }
+
+func (f *fakeProtoStream) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	f.writes = append(f.writes, string(p))
+	f.mu.Unlock()
+	// Echo back with unit prefix so tests can verify which stream received input.
+	_, err := f.pw.Write([]byte("[" + f.id + "]" + string(p)))
+	return len(p), err
+}
+
+func (f *fakeProtoStream) Resize(cols, rows uint16) error {
+	f.mu.Lock()
+	f.sizes = append(f.sizes, [2]uint16{cols, rows})
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeProtoStream) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	_ = f.pw.Close()
+	return f.pr.Close()
+}
+
+type fakeProtoSource struct {
+	mu      sync.Mutex
+	opened  []string
+	streams map[string]*fakeProtoStream
+}
+
+func (s *fakeProtoSource) source(_ context.Context, _ muxQuery, id string) (protoStream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" {
+		id = "block:1"
+	}
+	s.opened = append(s.opened, id)
+	st := newFakeProtoStream(id)
+	if s.streams == nil {
+		s.streams = map[string]*fakeProtoStream{}
+	}
+	s.streams[id] = st
+	return st, nil
+}
+
+func TestSessionProtoSourcePumpResizeAndRetarget(t *testing.T) {
+	src := &fakeProtoSource{}
+	// Swap rexMuxer temporarily? Better: drive session.runProto directly over a
+	// real SSH channel so we test the exact pump, resize, retarget, and hangup
+	// machinery without touching global muxers.
+	srv := newInnerServer(hostKey(t), "rex attach")
+
+	sess := &session{
+		srv:  srv,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 90, Rows: 30},
+		done: make(chan struct{}),
+	}
+	if ps := sess.protoSource(); ps == nil {
+		t.Fatal("session.protoSource() with --shell 'rex attach' = nil, want rexMuxer")
+	}
+
+	// Verify runProto pumps I/O, forwards initial + subsequent resizes, and
+	// retargets cleanly when tabAction("select") updates the picked unit.
+	ch := newFakeSSHChannel()
+	sess.ch = ch
+	go sess.runProto(src)
+
+	// Send input to block:1 and verify echoed output.
+	ch.feedInput("hello")
+	waitOutput(t, ch, "[block:1]hello")
+
+	// Verify initial resize (90x30) and a follow-up resize (120x40).
+	sess.resize(120, 40)
+	src.mu.Lock()
+	st1 := src.streams["block:1"]
+	src.mu.Unlock()
+	st1.mu.Lock()
+	sizes := append([][2]uint16(nil), st1.sizes...)
+	st1.mu.Unlock()
+	if len(sizes) < 2 || sizes[0] != [2]uint16{90, 30} || sizes[1] != [2]uint16{120, 40} {
+		t.Fatalf("block:1 sizes = %v, want [{90 30} {120 40}]", sizes)
+	}
+
+	// Retarget to block:2 via tabAction("select").
+	if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+		t.Fatalf("tabAction select: %v", err)
+	}
+	// Wait briefly for runProto to open block:2.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		src.mu.Lock()
+		_, ok := src.streams["block:2"]
+		src.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ch.feedInput("world")
+	waitOutput(t, ch, "[block:2]world")
+
+	// Hang up and verify stream closes and session finishes cleanly.
+	sess.hangup()
+	select {
+	case <-sess.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not finish after hangup")
+	}
+	st1.mu.Lock()
+	st1Closed := st1.closed
+	st1.mu.Unlock()
+	if !st1Closed {
+		t.Error("block:1 stream was not closed on retarget")
+	}
+	src.mu.Lock()
+	st2 := src.streams["block:2"]
+	src.mu.Unlock()
+	st2.mu.Lock()
+	st2Closed := st2.closed
+	st2.mu.Unlock()
+	if !st2Closed {
+		t.Error("block:2 stream was not closed on hangup")
+	}
+}
+
+// fakeSSHChannel is a minimal ssh.Channel backed by pipes for unit testing
+// session.runProto.
+type fakeSSHChannel struct {
+	inR, inW *io.PipeReader
+	inWriter *io.PipeWriter
+
+	mu  sync.Mutex
+	out bytes.Buffer
+}
+
+func newFakeSSHChannel() *fakeSSHChannel {
+	r, w := io.Pipe()
+	return &fakeSSHChannel{inR: r, inWriter: w}
+}
+
+func (c *fakeSSHChannel) feedInput(s string) {
+	_, _ = c.inWriter.Write([]byte(s))
+}
+
+func (c *fakeSSHChannel) output() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.out.String()
+}
+
+func (c *fakeSSHChannel) Read(p []byte) (int, error) { return c.inR.Read(p) }
+func (c *fakeSSHChannel) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.out.Write(p)
+}
+func (c *fakeSSHChannel) Close() error {
+	_ = c.inWriter.Close()
+	return c.inR.Close()
+}
+func (c *fakeSSHChannel) CloseWrite() error { return nil }
+func (c *fakeSSHChannel) SendRequest(string, bool, []byte) (bool, error) {
+	return true, nil
+}
+func (c *fakeSSHChannel) Stderr() io.ReadWriter { return io.Discard.(io.ReadWriter) }
+
+func waitOutput(t *testing.T, ch *fakeSSHChannel, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(ch.output(), want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q; got %q", want, ch.output())
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,8 +89,25 @@ var muxers = []muxProvider{
 
 // hostedCore is a provider whose core runs the node's terminal inside itself:
 // the node recognises it from the markers the core sets in the environment of
-// every terminal it opens, even when the core ships no --shell client (rex).
+// every terminal it opens, even when the core ships no --shell client.
 type hostedCore interface{ hostEnv() []string }
+
+// protoStream is an in-process bidirectional terminal stream supplied by a
+// protoSource provider (e.g. rex over its terminal WebSocket) rather than a
+// child process on a PTY.
+type protoStream interface {
+	io.ReadWriteCloser
+	Resize(cols, rows uint16) error
+}
+
+// protoSource is a provider capability for cores that supply a framed terminal
+// stream directly in-process instead of an interactive CLI client to exec.
+type protoSource interface {
+	// source opens a terminal stream for unit id in this query's session.
+	// An empty id lets the provider pick its default unit (e.g. hosted block
+	// or first block).
+	source(ctx context.Context, q muxQuery, id string) (protoStream, error)
+}
 
 // environ returns the node's environment; a test replaces it.
 var environ = os.Environ
@@ -137,10 +155,10 @@ func activeMuxer(ctx context.Context, q muxQuery) Muxer {
 		return m
 	}
 	if env := environ(); len(env) > 0 {
-		keys := make(map[string]struct{}, len(env))
+		vals := make(map[string]string, len(env))
 		for _, kv := range env {
-			if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
-				keys[k] = struct{}{}
+			if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+				vals[k] = v
 			}
 		}
 		for _, m := range muxers {
@@ -149,7 +167,7 @@ func activeMuxer(ctx context.Context, q muxQuery) Muxer {
 				continue
 			}
 			for _, k := range hc.hostEnv() {
-				if _, ok := keys[k]; ok {
+				if vals[k] != "" {
 					return m
 				}
 			}

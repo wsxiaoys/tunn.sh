@@ -43,6 +43,13 @@ type session struct {
 	ptmx    *os.File
 	done    chan struct{}
 
+	// proto holds the active in-process terminal stream when the session is
+	// backed by a protoSource provider (e.g. rex) instead of a child process.
+	// protoSwitch carries a newly selected unit ID from tabAction("select") so
+	// runProto restarts the stream on the new block. Guarded by mu.
+	proto       protoStream
+	protoSwitch chan string
+
 	// hangingUp is set by hangup when the caller goes away. hangup can run
 	// while the command is still being launched — s.cmd not yet recorded — so
 	// it cannot signal the process group itself; the flag tells recordCmd to
@@ -305,6 +312,12 @@ func (s *session) launch() {
 		if s.cs != nil {
 			s.cs.setShell(s) // this login answers the connection's cwd queries
 		}
+		if hasPty {
+			if src := s.protoSource(); src != nil {
+				go s.runProto(src)
+				return
+			}
+		}
 		switch {
 		case hasPty && s.srv.shell != "":
 			go s.run(customShell(s.srv.shell))
@@ -355,6 +368,143 @@ func serveSFTP(rw io.ReadWriteCloser) error {
 type noClose struct{ io.ReadWriter }
 
 func (noClose) Close() error { return nil }
+
+// asProtoSource unwraps a Muxer (including muxProvider) to protoSource.
+func asProtoSource(m Muxer) protoSource {
+	if mp, ok := m.(muxProvider); ok {
+		m = mp.Muxer
+	}
+	ps, _ := m.(protoSource)
+	return ps
+}
+
+// protoSource returns the protoSource provider for this interactive shell when
+// --shell names one (e.g. "rex attach"), or when the session is hosted inside
+// a protoSource core with an explicitly selected unit. Returning non-nil causes
+// launch to open an in-process stream instead of exec'ing a child (critical
+// for rex, whose CLI `rex attach` is print-only).
+func (s *session) protoSource() protoSource {
+	q := s.term().muxQuery(false)
+	if q.shell != "" {
+		prog := programName(q.shell)
+		for _, m := range muxers {
+			if m.Name() == prog {
+				return asProtoSource(m)
+			}
+		}
+		return nil
+	}
+	if q.unit != "" {
+		if m := activeMuxer(context.Background(), q); m != nil {
+			return asProtoSource(m)
+		}
+	}
+	return nil
+}
+
+// runProto pumps an in-process protoSource terminal stream onto the SSH
+// session channel without exec'ing a child process. Selecting a different unit
+// via tabAction("select") closes the current stream and restarts the pump on
+// the newly selected unit (first-cut retargeting: clean stream restart).
+func (s *session) runProto(src protoSource) {
+	defer close(s.done)
+	defer s.closeAgent()
+	if s.cs != nil {
+		defer s.cs.clearShell(s)
+	}
+
+	switchCh := make(chan string, 1)
+	s.mu.Lock()
+	s.protoSwitch = switchCh
+	unit := s.selectedUnit
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		ps := s.proto
+		s.proto = nil
+		s.protoSwitch = nil
+		s.mu.Unlock()
+		if ps != nil {
+			_ = ps.Close()
+		}
+	}()
+
+	// Single reader goroutine for client keystrokes -> active protoStream.
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := s.ch.Read(buf)
+			if n > 0 {
+				s.mu.Lock()
+				ps := s.proto
+				s.mu.Unlock()
+				if ps != nil {
+					_, _ = ps.Write(buf[:n])
+				}
+			}
+			if err != nil {
+				s.hangup()
+				return
+			}
+		}
+	}()
+
+	for {
+		q := s.term().muxQuery(false)
+		stream, err := src.source(context.Background(), q, unit)
+		if err != nil {
+			s.finish(err)
+			return
+		}
+
+		s.mu.Lock()
+		if s.hangingUp {
+			s.mu.Unlock()
+			_ = stream.Close()
+			s.finish(nil)
+			return
+		}
+		s.proto = stream
+		var cols, rows uint16
+		if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
+			cols, rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
+		}
+		s.mu.Unlock()
+
+		if cols > 0 && rows > 0 {
+			_ = stream.Resize(cols, rows)
+		}
+
+		_, copyErr := io.Copy(s.ch, stream)
+
+		s.mu.Lock()
+		if s.proto == stream {
+			s.proto = nil
+		}
+		hangingUp := s.hangingUp
+		s.mu.Unlock()
+		_ = stream.Close()
+
+		// If tabAction("select") requested a retarget, restart the pump on the
+		// newly picked unit instead of ending the session.
+		select {
+		case nextUnit := <-switchCh:
+			if !hangingUp {
+				unit = nextUnit
+				continue
+			}
+		default:
+		}
+
+		if hangingUp || copyErr == nil || errors.Is(copyErr, io.EOF) {
+			s.finish(nil)
+			return
+		}
+		s.finish(copyErr)
+		return
+	}
+}
 
 // run executes cmd attached to the channel (through a PTY if requested) and
 // reports its exit status.
@@ -503,7 +653,21 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 	}
 	s.mu.Lock()
 	s.selectedUnit = next
+	var retarget protoStream
+	if action == "select" && next != "" && s.protoSwitch != nil {
+		// Replace any queued target and close the active stream so runProto
+		// immediately re-opens on the newly picked unit.
+		select {
+		case <-s.protoSwitch:
+		default:
+		}
+		s.protoSwitch <- next
+		retarget = s.proto
+	}
 	s.mu.Unlock()
+	if retarget != nil {
+		_ = retarget.Close()
+	}
 	return nil
 }
 
@@ -545,16 +709,21 @@ func startPty(cmd *exec.Cmd, ws *pty.Winsize) (*os.File, error) {
 }
 
 func (s *session) resize(cols, rows uint32) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if cols == 0 || rows == 0 {
 		return
 	}
+	s.mu.Lock()
 	if s.pty != nil {
 		s.pty.Cols, s.pty.Rows = cols, rows
 	}
-	if s.ptmx != nil {
-		_ = pty.Setsize(s.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	ptmx := s.ptmx
+	ps := s.proto
+	s.mu.Unlock()
+	if ptmx != nil {
+		_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	}
+	if ps != nil {
+		_ = ps.Resize(uint16(cols), uint16(rows))
 	}
 }
 
@@ -616,9 +785,13 @@ func (s *session) hangup() {
 	s.mu.Lock()
 	s.hangingUp = true
 	cmd := s.cmd
+	ps := s.proto
 	s.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+	}
+	if ps != nil {
+		_ = ps.Close()
 	}
 }
 

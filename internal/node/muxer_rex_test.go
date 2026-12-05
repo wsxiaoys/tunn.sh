@@ -33,7 +33,7 @@ func withEnviron(t *testing.T, env []string) {
 }
 
 // TestRexProviderRegistry pins rex's registration as a speak-a-core provider,
-// its empty AttachCmd (no CLI attach client), and its nesting-env stripping.
+// its AttachCmd (intercepted via protoSource), and its nesting-env stripping.
 func TestRexProviderRegistry(t *testing.T) {
 	var found *muxProvider
 	for i := range muxers {
@@ -48,8 +48,11 @@ func TestRexProviderRegistry(t *testing.T) {
 	if found.kind != kindSpeakCore {
 		t.Errorf("rex kind = %q, want %q", found.kind, kindSpeakCore)
 	}
-	if got := found.AttachCmd(); got != "" {
-		t.Errorf("rex AttachCmd = %q, want empty", got)
+	if got := found.AttachCmd(); got != "rex attach" {
+		t.Errorf("rex AttachCmd = %q, want %q", got, "rex attach")
+	}
+	if asProtoSource(*found) == nil {
+		t.Error("rexMuxer does not implement protoSource")
 	}
 	if got := found.ChildEnv(); got != nil {
 		t.Errorf("rex ChildEnv = %v, want nil", got)
@@ -243,6 +246,10 @@ func TestRexHostEnvRecognition(t *testing.T) {
 		nil,
 		{},
 		{"PATH=/usr/bin", "HOME=/home/user", "HC_SCOPE=default"},
+		// Review finding 2: empty env marker values must not trigger rex.
+		{"PATH=/usr/bin", "REX_SERVER="},
+		{"PATH=/usr/bin", "REX_BLOCK="},
+		{"REX_SERVER=", "REX_BLOCK="},
 	} {
 		withEnviron(t, env)
 		if m := activeMuxer(ctx, muxQuery{}); m != nil {
@@ -251,32 +258,55 @@ func TestRexHostEnvRecognition(t *testing.T) {
 	}
 }
 
-// TestRexOmittedFromShellPicker verifies rex is not offered as a --shell row
-// in the install picker while hc still appears.
-func TestRexOmittedFromShellPicker(t *testing.T) {
+// TestRexBlockStatusFoldsAllRecords verifies review finding 1: rexBlockStatus
+// folds across ALL returned records using higherStatus so a later blocked
+// record is never hidden behind an earlier lower-priority record.
+func TestRexBlockStatusFoldsAllRecords(t *testing.T) {
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		return []byte(`{"records":[
+			{"state":"working","msg":"Compiling"},
+			{"state":"blocked","kind":"permission","msg":"Allow rm -rf?"}
+		]}`), nil
+	})
+	got := rexBlockStatus(context.Background(), "session:1", "block:1")
+	want := AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow rm -rf?"}
+	if got == nil || *got != want {
+		t.Fatalf("rexBlockStatus = %+v, want %+v", got, want)
+	}
+}
+
+// TestRexIncludedInShellPicker verifies rex is offered as a --shell row in the
+// install picker alongside hc.
+func TestRexIncludedInShellPicker(t *testing.T) {
 	choices := shellChoices()
-	sawHC := false
+	sawRex, sawHC := false, false
 	for _, c := range choices {
 		if c.label == "rex" {
-			t.Errorf("shellChoices() unexpectedly included rex: %+v", c)
+			sawRex = true
+			if c.value != "rex attach" {
+				t.Errorf("rex shellChoice value = %q, want %q", c.value, "rex attach")
+			}
 		}
 		if c.label == "hc" {
 			sawHC = true
 		}
+	}
+	if !sawRex {
+		t.Error("shellChoices() missing rex")
 	}
 	if !sawHC {
 		t.Error("shellChoices() missing hc")
 	}
 }
 
-// TestRexTabActions verifies SelectTab (identity, no subprocess), NewTab
-// (`rex run --json --focus=false [-- cmd]`, workspace ignored), and CloseTab
-// (`rex block close <id>`).
+// TestRexTabActions verifies SelectTab (identity, no subprocess), session-scoped
+// NewTab (`rex run -s <sess> --json --focus=false [-- cmd]`, workspace ignored),
+// and session-scoped CloseTab (`rex block close -s <sess> <id>`).
 func TestRexTabActions(t *testing.T) {
 	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
 	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
 	ctx := context.Background()
-	rex := term{unit: "block:1"}
+	rex := term{shell: "rex attach -s session:demo", unit: "block:1"}
 
 	// SelectTab is identity and forks nothing.
 	next, err := muxerTabAction(ctx, rex, "select", "block:2", "", "")
@@ -299,10 +329,10 @@ func TestRexTabActions(t *testing.T) {
 		t.Errorf("new plain nextUnit = %q, want empty", next)
 	}
 
-	// NewTab with a harness passes `-- <cmd>` to `rex run --json --focus=false`.
+	// NewTab with a harness passes `-- <cmd>` to `rex run -s <sess> --json --focus=false`.
 	for _, tc := range []struct{ harness, want string }{
-		{"claude", "rex run --json --focus=false -- claude"},
-		{"antigravity", "rex run --json --focus=false -- agy"},
+		{"claude", "rex run -s session:demo --json --focus=false -- claude"},
+		{"antigravity", "rex run -s session:demo --json --focus=false -- agy"},
 	} {
 		next, err = muxerTabAction(ctx, rex, "new", "", "ignored", tc.harness)
 		if err != nil {
@@ -313,7 +343,7 @@ func TestRexTabActions(t *testing.T) {
 		}
 	}
 
-	// CloseTab closes the block and clears the remembered pick.
+	// CloseTab closes the block in its session and clears the remembered pick.
 	next, err = muxerTabAction(ctx, rex, "close", "block:2", "", "")
 	if err != nil {
 		t.Fatalf("close: %v", err)
@@ -328,12 +358,62 @@ func TestRexTabActions(t *testing.T) {
 	}
 
 	want := []string{
-		"rex run --json --focus=false",
-		"rex run --json --focus=false -- claude",
-		"rex run --json --focus=false -- agy",
-		"rex block close block:2",
+		"rex run -s session:demo --json --focus=false",
+		"rex run -s session:demo --json --focus=false -- claude",
+		"rex run -s session:demo --json --focus=false -- agy",
+		"rex block close -s session:demo block:2",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
+	}
+}
+
+// TestRexTabActionsResolveSessionFromBlocks verifies review finding 3 when
+// --shell does not carry -s: CloseTab and NewTab resolve the block's owning
+// session via rex ls / rex block ls and pass -s <session>.
+func TestRexTabActionsResolveSessionFromBlocks(t *testing.T) {
+	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+	lsBytes := readRexFixture(t, "rex_ls.json")
+	blockLsBytes := readRexFixture(t, "rex_block_ls.json")
+	var sessions struct {
+		Sessions []rexSessionRow `json:"sessions"`
+	}
+	_ = json.Unmarshal(lsBytes, &sessions)
+	sid := sessions.Sessions[0].SessionID
+	var blocks struct {
+		Blocks []rexBlockRow `json:"blocks"`
+	}
+	_ = json.Unmarshal(blockLsBytes, &blocks)
+	bid := blocks.Blocks[0].BlockID
+
+	var ran []string
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		call := strings.TrimSpace(name + " " + strings.Join(args, " "))
+		ran = append(ran, call)
+		switch call {
+		case "rex ls --json":
+			return lsBytes, nil
+		case "rex block ls -s " + sid + " --json":
+			return blockLsBytes, nil
+		}
+		return nil, nil
+	})
+
+	ctx := context.Background()
+	rex := term{unit: bid}
+	if _, err := muxerTabAction(ctx, rex, "close", bid, "", ""); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	wantClose := "rex block close -s " + sid + " " + bid
+	if ran[len(ran)-1] != wantClose {
+		t.Errorf("close ran %q, want %q", ran[len(ran)-1], wantClose)
+	}
+
+	if _, err := muxerTabAction(ctx, rex, "new", "", "", ""); err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	wantNew := "rex run -s " + sid + " --json --focus=false"
+	if ran[len(ran)-1] != wantNew {
+		t.Errorf("new ran %q, want %q", ran[len(ran)-1], wantNew)
 	}
 }

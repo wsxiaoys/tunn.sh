@@ -15,10 +15,10 @@ type rexMuxer struct{}
 
 func (rexMuxer) Name() string { return "rex" }
 
-// AttachCmd returns "" because rex has no interactive CLI attach client; it is
-// therefore omitted from the install picker's --shell choices and recognised
-// from its host environment markers instead.
-func (rexMuxer) AttachCmd() string { return "" }
+// AttachCmd returns the attach form offered in the install picker. rex's own
+// CLI `rex attach` is print-only, so the node intercepts it via protoSource
+// and opens an in-process WebSocket stream instead of exec'ing the CLI.
+func (rexMuxer) AttachCmd() string { return "rex attach" }
 
 // StripEnv drops rex's nesting markers (REX_SERVER, REX_BLOCK, REX_BIN_DIR,
 // etc.) so a child terminal started by a daemon running inside rex does not
@@ -100,10 +100,83 @@ func (rexMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	return tabs, "", nil
 }
 
+// source opens an in-process terminal stream for unit id (or $REX_BLOCK, or
+// the first block in the target session) over rex's local Unix socket.
+func (rexMuxer) source(ctx context.Context, q muxQuery, id string) (protoStream, error) {
+	sock, err := rexSocketPath()
+	if err != nil {
+		return nil, err
+	}
+	wantBlock := firstNonEmpty(id, q.unit, envLookup("REX_BLOCK"))
+	wantSession := rexSessionFlag(q.shell)
+	return openRexTarget(ctx, sock, wantSession, wantBlock)
+}
+
+// rexSessionFlag extracts a target session from a --shell command line
+// (`rex attach -s <sess>`, `rex attach --session <sess>`, `--session=<sess>`),
+// or "" when none is specified.
+func rexSessionFlag(shell string) string {
+	fields := strings.Fields(shell)
+	if len(fields) < 2 || programName(fields[0]) != "rex" {
+		return ""
+	}
+	args := fields[1:]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-s" || a == "--session":
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				return args[i+1]
+			}
+			return ""
+		case strings.HasPrefix(a, "--session="):
+			return strings.TrimPrefix(a, "--session=")
+		}
+	}
+	return ""
+}
+
+// rexFindBlockSession resolves the session ID owning blockID via `rex ls` and
+// `rex block ls`, returning "" if it cannot be determined.
+func rexFindBlockSession(ctx context.Context, blockID string) string {
+	out, err := runContext(ctx, "rex", "ls", "--json")
+	if err != nil {
+		return ""
+	}
+	var sessions struct {
+		Sessions []rexSessionRow `json:"sessions"`
+	}
+	if json.Unmarshal(out, &sessions) != nil || len(sessions.Sessions) == 0 {
+		return ""
+	}
+	if blockID == "" {
+		return sessions.Sessions[0].SessionID
+	}
+	for _, sess := range sessions.Sessions {
+		bout, err := runContext(ctx, "rex", "block", "ls", "-s", sess.SessionID, "--json")
+		if err != nil {
+			continue
+		}
+		var blocks struct {
+			Blocks []rexBlockRow `json:"blocks"`
+		}
+		if json.Unmarshal(bout, &blocks) != nil {
+			continue
+		}
+		for _, row := range blocks.Blocks {
+			if row.BlockID == blockID {
+				return sess.SessionID
+			}
+		}
+	}
+	return ""
+}
+
 // rexBlockStatus reads one block's OSC 7501 status
-// (`rex block call -s <session> -b <block> program_status`) and decodes the
-// first record via rawStatus so state, kind, and msg survive. Returns nil if
-// the lookup fails, records is empty, or the record carries no valid status.
+// (`rex block call -s <session> -b <block> program_status`) and folds across
+// all records via higherStatus so a later higher-priority record (e.g.
+// blocked) is never hidden behind an earlier one. Returns nil if the lookup
+// fails, records is empty, or no record carries a valid status.
 func rexBlockStatus(ctx context.Context, sessionID, blockID string) *AgentStatus {
 	out, err := runContext(ctx, "rex", "block", "call", "-s", sessionID, "-b", blockID, "program_status")
 	if err != nil {
@@ -115,24 +188,40 @@ func rexBlockStatus(ctx context.Context, sessionID, blockID string) *AgentStatus
 	if json.Unmarshal(out, &resp) != nil || len(resp.Records) == 0 {
 		return nil
 	}
-	return resp.Records[0].status()
+	var acc *AgentStatus
+	for _, rec := range resp.Records {
+		if st := rec.status(); st != nil {
+			acc = higherStatus(acc, st)
+		}
+	}
+	return acc
 }
 
 // SelectTab is the identity: rex's own focus is deliberately dropped, so the
-// session simply remembers the client's picked block ID.
+// session simply remembers the client's picked block ID (and session.tabAction
+// retargets any active protoSource stream to it).
 func (rexMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, error) {
 	return id, nil
 }
 
-// NewTab starts a new unfocused block in rex (`rex run --json --focus=false
-// [-- COMMAND]`). Workspace is ignored because rex blocks are surfaced flat.
-// Clears the remembered pick so no stale selection lingers.
+// NewTab starts a new unfocused block in rex (`rex run [-s <session>] --json
+// --focus=false [-- COMMAND]`), scoped to the session from --shell or the
+// active/hosted block when resolvable. Workspace is ignored because rex blocks
+// are surfaced flat. Clears the remembered pick so no stale selection lingers.
 func (rexMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
 	}
-	args := []string{"run", "--json", "--focus=false"}
+	args := []string{"run"}
+	sess := rexSessionFlag(q.shell)
+	if sess == "" {
+		sess = rexFindBlockSession(ctx, firstNonEmpty(q.unit, envLookup("REX_BLOCK")))
+	}
+	if sess != "" {
+		args = append(args, "-s", sess)
+	}
+	args = append(args, "--json", "--focus=false")
 	if cmd != "" {
 		args = append(args, "--", cmd)
 	}
@@ -142,10 +231,20 @@ func (rexMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (stri
 	return "", nil
 }
 
-// CloseTab closes the block via `rex block close <id>` and clears the
-// remembered pick.
+// CloseTab closes the block via `rex block close [-s <session>] <id>`, scoped
+// to the session from --shell or the block's owning session when resolvable,
+// and clears the remembered pick.
 func (rexMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, error) {
-	if err := runMuxer(ctx, "rex", "block", "close", id); err != nil {
+	args := []string{"block", "close"}
+	sess := rexSessionFlag(q.shell)
+	if sess == "" {
+		sess = rexFindBlockSession(ctx, id)
+	}
+	if sess != "" {
+		args = append(args, "-s", sess)
+	}
+	args = append(args, id)
+	if err := runMuxer(ctx, "rex", args...); err != nil {
 		return q.unit, err
 	}
 	return "", nil
