@@ -58,6 +58,7 @@ class _TerminalPageState extends State<TerminalPage> {
   final _focusNode = FocusNode();
   final ScrollController _terminalScrollController = ScrollController();
   TerminalSessionController? _focusedSession;
+  String? _lastScopeKey;
   // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
   // while reading/scrolling, and a dedicated field composes lines. ON by default
   // so opening a terminal never pops the keyboard; the Compose key and the
@@ -80,6 +81,8 @@ class _TerminalPageState extends State<TerminalPage> {
     widget.workspace.addListener(_handleWorkspaceChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusedSession = widget.workspace.activeSession;
+      _lastScopeKey =
+          _focusedSession == null ? null : _scopeKeyOf(_focusedSession!);
       _focusTerminalIfDirect();
     });
   }
@@ -114,6 +117,17 @@ class _TerminalPageState extends State<TerminalPage> {
       setState(() {
         _allowInputLineWhileBlocked = false;
         _blockedScopeKey = null;
+      });
+    }
+    final scopeChanged = _lastScopeKey != null && scopeKey != _lastScopeKey;
+    _lastScopeKey = scopeKey;
+    if (scopeChanged) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _terminalScrollController.hasClients) {
+          _terminalScrollController.jumpTo(
+            _terminalScrollController.position.maxScrollExtent,
+          );
+        }
       });
     }
     if (active == _focusedSession) return;
