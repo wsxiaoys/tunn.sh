@@ -94,10 +94,10 @@ return 1
 
 // nodeAgentsRecord is the JSON value stored at tunn:node:<key>:agents.
 type nodeAgentsRecord struct {
-	Epoch     epoch         `json:"epoch"`
-	Seq       uint64        `json:"seq"`
-	UpdatedAt string        `json:"updated_at"`
-	Agents    []proto.Agent `json:"agents"`
+	Epoch     epoch             `json:"epoch"`
+	Seq       uint64            `json:"seq"`
+	UpdatedAt string            `json:"updated_at"`
+	Blob      *proto.AgentsBlob `json:"blob"`
 }
 
 // heldNode is a node this edge holds and the epoch of its registration.
@@ -432,10 +432,14 @@ func (d *redisDirectory) run(ctx context.Context) {
 	}
 }
 
-// setAgents writes n's agent snapshot to tunn:node:<key>:agents using a Lua CAS
-// on (epoch, seq) with EX 30. When the write commits it schedules a debounced
-// payload-less `agents` wake event on tunn:events.
-func (d *redisDirectory) setAgents(n *Node, seq uint64, agents []proto.Agent) bool {
+// setAgents writes n's sealed agent blob to tunn:node:<key>:agents using a Lua
+// CAS on (epoch, seq) with EX 30. Blobs exceeding proto.MaxAgentsBlobBytes are
+// rejected. When the write commits it schedules a debounced payload-less
+// `agents` wake event on tunn:events.
+func (d *redisDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob) bool {
+	if !agentsBlobWithinCap(blob) {
+		return false
+	}
 	d.mu.Lock()
 	h, ok := d.held[n.Key]
 	current := ok && h.n == n
@@ -443,14 +447,11 @@ func (d *redisDirectory) setAgents(n *Node, seq uint64, agents []proto.Agent) bo
 	if !current {
 		return false
 	}
-	if agents == nil {
-		agents = []proto.Agent{}
-	}
 	rec := nodeAgentsRecord{
 		Epoch:     h.epoch,
 		Seq:       seq,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-		Agents:    agents,
+		Blob:      blob,
 	}
 	val, err := json.Marshal(rec)
 	if err != nil {
@@ -525,7 +526,7 @@ func (d *redisDirectory) stopAgentsWakes() {
 }
 
 // agents batch-reads tunn:node:<key>:agents for keys in one MGET round trip.
-func (d *redisDirectory) agents(keys []string) map[string][]proto.Agent {
+func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -540,7 +541,7 @@ func (d *redisDirectory) agents(keys []string) map[string][]proto.Agent {
 		log.Printf("mesh: redis: mget node agents: %v", err)
 		return nil
 	}
-	out := make(map[string][]proto.Agent, len(keys))
+	out := make(map[string]*proto.AgentsBlob, len(keys))
 	for i, v := range vals {
 		if v == nil {
 			continue
@@ -558,7 +559,9 @@ func (d *redisDirectory) agents(keys []string) map[string][]proto.Agent {
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			continue
 		}
-		out[keys[i]] = rec.Agents
+		if rec.Blob != nil {
+			out[keys[i]] = rec.Blob
+		}
 	}
 	return out
 }

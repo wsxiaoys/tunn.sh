@@ -131,13 +131,22 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
 	fps := map[string]bool{}
+	edKeys := map[string]ed25519.PublicKey{}
 	for _, l := range lines {
 		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
 		if err != nil {
 			continue
 		}
+		fp := ssh.FingerprintSHA256(pk)
 		keys[string(pk.Marshal())] = true
-		fps[ssh.FingerprintSHA256(pk)] = true
+		fps[fp] = true
+		if pk.Type() == ssh.KeyAlgoED25519 {
+			if cpk, ok := pk.(ssh.CryptoPublicKey); ok {
+				if edPub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey); ok && len(edPub) == ed25519.PublicKeySize {
+					edKeys[fp] = edPub
+				}
+			}
+		}
 	}
 	s.mu.Lock()
 	prevFps := s.fps
@@ -149,6 +158,7 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Unlock()
+	s.agents.setRecipients(edKeys)
 	// Removing a previously authorized caller key invalidates every direct
 	// (rung-3) TLS session ticket minted while it was authorized: rotating the
 	// node's ticket key makes the next ticket-only dial fail to resume and be
