@@ -315,6 +315,10 @@ class _TerminalPageState extends State<TerminalPage> {
       session: session,
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
+      lastUsedHarness: widget.themeController.terminalLastHarness,
+      onHarnessSelected: (harness) {
+        unawaited(widget.themeController.setTerminalLastHarness(harness));
+      },
     );
     _focusTerminalIfDirect();
   }

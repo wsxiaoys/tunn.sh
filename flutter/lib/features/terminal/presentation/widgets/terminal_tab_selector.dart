@@ -251,6 +251,8 @@ Future<void> showTerminalTabSelector({
   required TerminalSessionController session,
   required AppPalette palette,
   required Brightness brightness,
+  String? lastUsedHarness,
+  ValueChanged<String>? onHarnessSelected,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -262,6 +264,8 @@ Future<void> showTerminalTabSelector({
       session: session,
       palette: palette,
       brightness: brightness,
+      lastUsedHarness: lastUsedHarness,
+      onHarnessSelected: onHarnessSelected,
     ),
   );
 }
@@ -299,9 +303,21 @@ List<TerminalHarnessChoice> _harnessChoices(TerminalSessionController session) {
   return [for (final h in reported) TerminalHarnessChoice(h.id, h.label)];
 }
 
-/// The agent a new tab starts by default: the first available agent.
-TerminalHarnessChoice defaultNewTabHarness(TerminalSessionController session) {
-  return _harnessChoices(session).first;
+/// The agent a new tab starts by default: the most recently launched agent
+/// when this node offers it, otherwise the first available agent.
+TerminalHarnessChoice defaultNewTabHarness(
+  TerminalSessionController session, {
+  String? lastUsedHarness,
+}) {
+  final choices = _harnessChoices(session);
+  if (lastUsedHarness != null && lastUsedHarness.isNotEmpty) {
+    for (final choice in choices) {
+      if (choice.harness == lastUsedHarness) {
+        return choice;
+      }
+    }
+  }
+  return choices.first;
 }
 
 /// Asks which harness to start in the new tab, returning its wire value (`''`
@@ -311,6 +327,7 @@ Future<String?> showTerminalNewTabHarnessPicker({
   required TerminalSessionController session,
   required AppPalette palette,
   required Brightness brightness,
+  String? lastUsedHarness,
 }) {
   return showModalBottomSheet<String>(
     context: context,
@@ -322,6 +339,7 @@ Future<String?> showTerminalNewTabHarnessPicker({
       session: session,
       palette: palette,
       brightness: brightness,
+      lastUsedHarness: lastUsedHarness,
     ),
   );
 }
@@ -333,11 +351,13 @@ class _HarnessPickerSheet extends StatefulWidget {
     required this.session,
     required this.palette,
     required this.brightness,
+    this.lastUsedHarness,
   });
 
   final TerminalSessionController session;
   final AppPalette palette;
   final Brightness brightness;
+  final String? lastUsedHarness;
 
   @override
   State<_HarnessPickerSheet> createState() => _HarnessPickerSheetState();
@@ -351,7 +371,10 @@ class _HarnessPickerSheetState extends State<_HarnessPickerSheet> {
     final foreground = widget.palette.foregroundFor(widget.brightness);
     final muted = widget.palette.mutedForegroundFor(widget.brightness);
     final choices = _harnessChoices(widget.session);
-    final defaultAgent = defaultNewTabHarness(widget.session);
+    final defaultAgent = defaultNewTabHarness(
+      widget.session,
+      lastUsedHarness: widget.lastUsedHarness,
+    );
     // The default leads the dropdown; the rest keep the node's order.
     final agents = <TerminalHarnessChoice>[
       defaultAgent,
@@ -451,12 +474,16 @@ class TerminalTabSelectorSheet extends StatelessWidget {
     required this.session,
     required this.palette,
     required this.brightness,
+    this.lastUsedHarness,
+    this.onHarnessSelected,
     super.key,
   });
 
   final TerminalSessionController session;
   final AppPalette palette;
   final Brightness brightness;
+  final String? lastUsedHarness;
+  final ValueChanged<String>? onHarnessSelected;
 
   /// Asks which harness to start, then opens the tab and closes the sheet.
   /// Dismissing the picker leaves the sheet open and creates nothing.
@@ -466,9 +493,13 @@ class TerminalTabSelectorSheet extends StatelessWidget {
       session: session,
       palette: palette,
       brightness: brightness,
+      lastUsedHarness: lastUsedHarness,
     );
     if (harness == null || !context.mounted) {
       return;
+    }
+    if (harness.isNotEmpty) {
+      onHarnessSelected?.call(harness);
     }
     Navigator.of(context).pop();
     unawaited(session.newTab(workspace: workspace, harness: harness));
