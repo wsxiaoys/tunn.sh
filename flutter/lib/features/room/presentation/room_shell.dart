@@ -346,6 +346,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         controller.status != RoomStatus.loading;
   }
 
+  String get _effectiveRelayHostKey => widget.relayHostKey.isNotEmpty
+      ? widget.relayHostKey
+      : widget.roomController.relay.hostKey;
+
   /// Keeps the `info --json --watch` stream subscribed iff the Room page is
   /// visible, the app is foregrounded, and the room is loaded.
   void _syncRoomWatch() {
@@ -358,24 +362,25 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     final relay = controller.relay;
     final identity = controller.identity!;
     final idKey = identity.publicKeyOpenSsh;
+    final relayHostKey = _effectiveRelayHostKey;
     if (_watchHandle != null &&
         identical(_watchedSource, source) &&
         _watchedRelay == relay &&
         _watchedIdentityKey == idKey &&
-        _watchedRelayHostKey == widget.relayHostKey) {
+        _watchedRelayHostKey == relayHostKey) {
       return;
     }
     _stopRoomWatch();
     final handle = source.start(
       relay: relay,
       identity: identity,
-      relayHostKey: widget.relayHostKey,
+      relayHostKey: relayHostKey,
     );
     _watchHandle = handle;
     _watchedSource = source;
     _watchedRelay = relay;
     _watchedIdentityKey = idKey;
-    _watchedRelayHostKey = widget.relayHostKey;
+    _watchedRelayHostKey = relayHostKey;
     _watchSubscription = handle.lines.listen(
       (line) {
         if (!identical(_watchHandle, handle)) return;
@@ -482,6 +487,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       relay: _relayAddress(relay),
       user: 'tunn.sh',
       keyPem: keyPem,
+      relayHostKey: _effectiveRelayHostKey,
       nodes: nodes,
     );
     _socksNodesSynced = nodes;
@@ -759,7 +765,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           palette: widget.themeController.palette,
           netcheckProbe: widget.netcheckProbe,
           pingProbe: widget.pingProbe,
-          relayHostKey: widget.relayHostKey,
+          relayHostKey: _effectiveRelayHostKey,
         ),
       ),
     );

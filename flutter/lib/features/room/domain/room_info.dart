@@ -17,11 +17,21 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 /// JSON object is skipped, and a field the relay did not send falls back to a
 /// safe default, so a protocol addition never breaks an older client.
 class RoomInfo {
-  const RoomInfo({required this.room, required this.self, required this.nodes});
+  const RoomInfo({
+    required this.room,
+    required this.self,
+    required this.nodes,
+    this.relayHostKey = '',
+  });
 
   final String room;
   final String self;
   final List<RoomNode> nodes;
+
+  /// The relay's SSH host key in OpenSSH `authorized_keys` form, observed by
+  /// `tunn_room_info` during the relay handshake (empty when unavailable, e.g.
+  /// from a cached snapshot or watch line).
+  final String relayHostKey;
 
   /// Parses the single JSON object `info --json` prints, skipping anything the
   /// relay (or a login banner) wrote before it. Returns null when no JSON
@@ -60,8 +70,17 @@ class RoomInfo {
       room: room,
       self: json['self'] as String? ?? '',
       nodes: nodes,
+      relayHostKey: (json['relay_host_key'] as String? ?? '').trim(),
     );
   }
+
+  /// Returns a copy of this room with [relayHostKey] replaced.
+  RoomInfo withRelayHostKey(String relayHostKey) => RoomInfo(
+    room: room,
+    self: self,
+    nodes: nodes,
+    relayHostKey: relayHostKey.trim(),
+  );
 
   /// The inverse of [RoomInfo.fromJson], using the relay's own keys, so the
   /// last-known room can be cached locally and re-read on the next launch.
@@ -69,6 +88,7 @@ class RoomInfo {
     'room': room,
     'self': self,
     'nodes': [for (final node in nodes) node.toJson()],
+    if (relayHostKey.isNotEmpty) 'relay_host_key': relayHostKey,
   };
 
   /// Returns a copy of this room where every node with a sealed
@@ -83,6 +103,7 @@ class RoomInfo {
     return RoomInfo(
       room: room,
       self: self,
+      relayHostKey: relayHostKey,
       nodes: [
         for (final node in nodes)
           if (node.agentsBlob != null)

@@ -40,14 +40,13 @@ func relayConfig(relay, user, keyPEM, hostKeyLine string) (dial.RelayClientConfi
 // roomInfo runs `info --json` over the shared relay connection and renders the
 // reply the C API returns:
 //
-//	{"output":"<raw room json>"}   on success
-//	{"error":"..."}                on failure
+//	{"output":"<raw room json>","relay_host_key":"ssh-ed25519 ..."}   on success
+//	{"error":"..."}                                                   on failure
 //
 // It warms DefaultRelayPool(), so a later tunn_dial_start (a terminal open) or
 // node dial reuses the same warm relay *ssh.Client instead of a fresh TCP + SSH
 // handshake. keyPEM is the caller's OpenSSH/PEM Ed25519 private key; hostKeyLine
-// is the relay's public key in authorized_keys form (the pin), or "" to accept
-// any (not for production).
+// is the relay's public key in authorized_keys form (the pin), or "" for TOFU.
 func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
 	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
 	if err != nil {
@@ -55,11 +54,15 @@ func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), roomInfoTimeout)
 	defer cancel()
-	out, err := dial.RoomInfo(ctx, cfg)
+	out, observedHostKey, err := dial.RoomInfoWithHostKey(ctx, cfg)
 	if err != nil {
 		return errorJSON(err)
 	}
-	return jsonString(map[string]string{"output": string(out)})
+	reply := map[string]string{"output": string(out)}
+	if observedHostKey != "" {
+		reply["relay_host_key"] = observedHostKey
+	}
+	return jsonString(reply)
 }
 
 // relayReset drops every pooled relay connection so an app returning from the

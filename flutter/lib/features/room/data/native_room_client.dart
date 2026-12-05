@@ -59,11 +59,14 @@ class NativeRoomClient implements RoomClient {
     if (!relay.isValid) {
       throw const AppFailure('Enter a relay host and port.');
     }
+    final effectiveHostKey = relay.hostKey.trim().isNotEmpty
+        ? relay.hostKey.trim()
+        : _relayHostKey;
     final raw = await _invoke(
       relay: relay.endpoint,
       user: _relayUsername,
       keyPem: identity.privateKeyPem,
-      relayHostKey: _relayHostKey,
+      relayHostKey: effectiveHostKey,
     );
     if (raw == null) {
       // The embedded engine is unavailable on this build. There is no fallback
@@ -134,6 +137,10 @@ RoomInfo parseTunnRoomInfo(String json) {
     throw const AppFailure(
       'The relay did not return room information. Is this a tunn.sh relay?',
     );
+  }
+  final relayHostKey = decoded['relay_host_key'];
+  if (relayHostKey is String && relayHostKey.trim().isNotEmpty) {
+    return info.withRelayHostKey(relayHostKey);
   }
   return info;
 }

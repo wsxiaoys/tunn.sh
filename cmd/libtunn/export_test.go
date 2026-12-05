@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -330,5 +331,103 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("clean server-side stream end did not post an error/EOF message")
+	}
+}
+
+// TestRoomInfoHostKeyPinning verifies that roomInfo reports the relay's
+// observed host key on TOFU and matching-pin calls, and rejects a mismatched
+// pin.
+func TestRoomInfoHostKeyPinning(t *testing.T) {
+	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
+
+	hostKeyPEM, wantHostKey := testKeyPEM(t)
+	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wrongHostKey := testKeyPEM(t)
+	callerKeyPEM, _ := testKeyPEM(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if p.Command != "info --json" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							_, _ = ch.Write([]byte(`{"room":"r1","self":"me","nodes":[]}` + "\n"))
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	// 1. TOFU (empty hostKeyLine): succeeds and includes relay_host_key.
+	tofu := decodeReply(t, roomInfo(ln.Addr().String(), "tunn", callerKeyPEM, ""))
+	if tofu["error"] != nil {
+		t.Fatalf("TOFU roomInfo error: %v", tofu)
+	}
+	if tofu["relay_host_key"] != wantHostKey {
+		t.Fatalf("TOFU relay_host_key = %q, want %q", tofu["relay_host_key"], wantHostKey)
+	}
+	if out, _ := tofu["output"].(string); strings.TrimSpace(out) != `{"room":"r1","self":"me","nodes":[]}` {
+		t.Fatalf("TOFU output = %q", out)
+	}
+
+	// 2. Matching pin: succeeds and includes relay_host_key.
+	pinned := decodeReply(t, roomInfo(ln.Addr().String(), "tunn", callerKeyPEM, wantHostKey))
+	if pinned["error"] != nil {
+		t.Fatalf("pinned roomInfo error: %v", pinned)
+	}
+	if pinned["relay_host_key"] != wantHostKey {
+		t.Fatalf("pinned relay_host_key = %q, want %q", pinned["relay_host_key"], wantHostKey)
+	}
+
+	// 3. Mismatched pin: fails host-key verification.
+	bad := decodeReply(t, roomInfo(ln.Addr().String(), "tunn", callerKeyPEM, wrongHostKey))
+	if bad["error"] == nil {
+		t.Fatalf("mismatched pin roomInfo = %v, want error", bad)
 	}
 }

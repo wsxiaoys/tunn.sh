@@ -253,7 +253,10 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
             );
           },
           home: ListenableBuilder(
-            listenable: widget.lockController,
+            listenable: Listenable.merge([
+              widget.lockController,
+              widget.roomController,
+            ]),
             builder: (context, _) {
               if (!widget.lockController.isUnlocked) {
                 return LockPage(
@@ -276,6 +279,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 resetRelay: widget.resetRelay,
                 roomWatch: widget.roomWatch,
                 resumeCoordinator: _resumeCoordinator,
+                relayHostKey: widget.roomController.relay.hostKey,
               );
             },
           ),

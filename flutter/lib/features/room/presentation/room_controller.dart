@@ -77,6 +77,7 @@ class RoomController extends ChangeNotifier {
     host: _relay.host.trim(),
     port: _relay.port,
     privateKey: _identity?.privateKeyPem ?? '',
+    hostKey: _relay.hostKey,
   );
 
   bool isRelayHost(String id) => id == roomRelayHostId;
@@ -97,6 +98,7 @@ class RoomController extends ChangeNotifier {
     bastionHostId: roomRelayHostId,
     shell: node.shell,
     platform: node.platform,
+    hostKey: node.hostKey,
   );
 
   /// Loads the persisted identity and relay, generating a keypair on the very
@@ -172,8 +174,14 @@ class RoomController extends ChangeNotifier {
   }
 
   Future<void> setRelay(RelayConfig config) async {
-    _relay = config;
-    await _repository.saveRelay(config);
+    final endpointChanged =
+        config.host.trim() != _relay.host.trim() || config.port != _relay.port;
+    final hasExplicitKey = config.hostKey.trim().isNotEmpty;
+    final effective = endpointChanged
+        ? (hasExplicitKey ? config : config.copyWith(hostKey: ''))
+        : (hasExplicitKey ? config : config.copyWith(hostKey: _relay.hostKey));
+    _relay = effective;
+    await _repository.saveRelay(effective);
     notifyListeners();
   }
 
@@ -228,7 +236,7 @@ class RoomController extends ChangeNotifier {
     // A self-hosted relay names its SSH address in the welcome; the
     // room is then fetched there.
     final jump = parseJumpAddress(welcome.jump);
-    if (jump != null && jump != _relay) {
+    if (jump != null && jump.endpoint != _relay.endpoint) {
       await setRelay(jump);
     }
     await connect();
@@ -293,6 +301,14 @@ class RoomController extends ChangeNotifier {
     return room.withDecodedAgents(identity);
   }
 
+  Future<void> _pinRelayHostKeyIfNeeded(RoomInfo room) async {
+    final observed = room.relayHostKey.trim();
+    if (_relay.hostKey.trim().isEmpty && observed.isNotEmpty) {
+      _relay = _relay.copyWith(hostKey: observed);
+      await _repository.saveRelay(_relay);
+    }
+  }
+
   /// Re-fetches the node list for a foreground resume WITHOUT flashing the
   /// loading/connecting UI. A transient failure keeps the last-good room.
   Future<void> refreshSilently() async {
@@ -300,6 +316,7 @@ class RoomController extends ChangeNotifier {
     if (identity == null || _status == RoomStatus.needsSetup) return;
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
+      await _pinRelayHostKeyIfNeeded(room);
       _room = _decodeAgents(room);
       _errorMessage = null;
       _status = RoomStatus.ready;
@@ -324,6 +341,7 @@ class RoomController extends ChangeNotifier {
     notifyListeners();
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
+      await _pinRelayHostKeyIfNeeded(room);
       _room = _decodeAgents(room);
       _status = RoomStatus.ready;
       await _repository.savePaired(true);

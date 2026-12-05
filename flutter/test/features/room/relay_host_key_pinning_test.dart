@@ -1,0 +1,518 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/browser/data/tunn_socks_library.dart';
+import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/room/data/native_room_client.dart';
+import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/data/netcheck_probe.dart';
+import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_result.dart';
+import 'package:conduit/features/room/domain/ping_result.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
+import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
+import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:crypto/crypto.dart';
+import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+class _RecordingDialBackend implements TunnDialBackend {
+  _RecordingDialBackend(this.listenAddr);
+
+  final String listenAddr;
+  final List<Map<String, String>> starts = <Map<String, String>>[];
+
+  @override
+  String start({
+    required String relay,
+    required String target,
+    required String port,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) {
+    starts.add({
+      'relay': relay,
+      'target': target,
+      'port': port,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+    });
+    return jsonEncode({'addr': listenAddr});
+  }
+
+  @override
+  String status(String addr) => '{"state":"pending"}';
+
+  @override
+  void stop(String addr) {}
+
+  @override
+  String roomInfo({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) => '{"error":"unused"}';
+
+  @override
+  String resetRelay() => '{"ok":true}';
+
+  @override
+  String netcheck(String relay) => '{"error":"unused"}';
+
+  @override
+  String ping({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) => '{"error":"unused"}';
+
+  @override
+  String roomWatchStart({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) => '{"error":"unused"}';
+
+  @override
+  void roomWatchStop(String id) {}
+}
+
+class _FakeTunnDial implements TunnDial {
+  final List<TunnDialTarget> targets = <TunnDialTarget>[];
+
+  @override
+  Future<SSHSocket> connect(
+    TunnDialTarget target, {
+    required String keyPem,
+    required Duration timeout,
+  }) async {
+    targets.add(target);
+    return _StubSshSocket();
+  }
+}
+
+class _StubSshSocket implements SSHSocket {
+  final _done = Completer<void>();
+  final _in = StreamController<Uint8List>();
+  final _out = StreamController<List<int>>();
+
+  @override
+  Stream<Uint8List> get stream => _in.stream;
+
+  @override
+  StreamSink<List<int>> get sink => _out.sink;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> close() async {
+    if (!_done.isCompleted) _done.complete();
+  }
+
+  @override
+  void destroy() {
+    if (!_done.isCompleted) _done.complete();
+  }
+}
+
+class _RecordingSocksBackend implements TunnSocksBackend {
+  final List<Map<String, String>> starts = <Map<String, String>>[];
+
+  @override
+  String start({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String nodesJson,
+  }) {
+    starts.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'nodesJson': nodesJson,
+    });
+    return '{"addr":"127.0.0.1:54321","user":"u","pass":"p"}';
+  }
+
+  @override
+  String updateNodes(String addr, String nodesJson) => '{"ok":true}';
+
+  @override
+  String reset(String addr) => '{"ok":true}';
+
+  @override
+  void stop(String addr) {}
+}
+
+class _RecordingWatchHandle implements RoomWatchHandle {
+  final _controller = StreamController<String>.broadcast();
+
+  @override
+  Stream<String> get lines => _controller.stream;
+
+  @override
+  void stop() {
+    if (!_controller.isClosed) {
+      unawaited(_controller.close());
+    }
+  }
+}
+
+class _RecordingWatchSource implements RoomWatchSource {
+  final List<String> relayHostKeys = <String>[];
+
+  @override
+  RoomWatchHandle start({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String relayHostKey = '',
+  }) {
+    relayHostKeys.add(relayHostKey);
+    return _RecordingWatchHandle();
+  }
+}
+
+class _StubNetcheckProbe implements NetcheckProbe {
+  @override
+  Future<NetcheckResult> run(String relay) async => const NetcheckResult(
+    nat: 'cone',
+    external: '203.0.113.1:1234',
+    relayRtt: Duration(milliseconds: 10),
+    relayRegion: 'us',
+  );
+}
+
+class _RecordingPingProbe implements PingProbe {
+  final List<String> relayHostKeys = <String>[];
+
+  @override
+  Future<PingResult> run({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) async {
+    relayHostKeys.add(relayHostKey);
+    return const PingResult(
+      target: 'gpu',
+      callerNat: 'cone',
+      nodeNat: 'cone',
+      routes: [],
+      verdict: 'ok',
+    );
+  }
+}
+
+void main() {
+  const pinnedRelayKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestRelayKey123';
+  const nodeHostKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestNodeKey456';
+
+  group('RelayConfig hostKey persistence', () {
+    test('JSON round-trips hostKey and defaults missing hostKey to empty', () {
+      const config = RelayConfig(
+        host: 'relay.example.com',
+        port: 2222,
+        hostKey: pinnedRelayKey,
+      );
+      final encoded = config.toJson();
+      expect(encoded['hostKey'], pinnedRelayKey);
+
+      final decoded = RelayConfig.fromJson(encoded);
+      expect(decoded, config);
+      expect(decoded.hostKey, pinnedRelayKey);
+
+      final legacy = RelayConfig.fromJson({
+        'host': 'relay.example.com',
+        'port': 2222,
+      });
+      expect(legacy.hostKey, '');
+      expect(legacy.toJson().containsKey('hostKey'), isFalse);
+    });
+
+    test('RoomController.setRelay clears hostKey when host or port changes', () async {
+      final repo = InMemoryRoomRepository(
+        relay: const RelayConfig(
+          host: 'tunn.sh',
+          port: 22,
+          hostKey: pinnedRelayKey,
+        ),
+        paired: false,
+      );
+      final controller = RoomController(repo, FakeRoomClient());
+      await controller.init();
+      expect(controller.relay.hostKey, pinnedRelayKey);
+
+      // Same host & port without explicit hostKey preserves existing pin.
+      await controller.setRelay(const RelayConfig(host: 'tunn.sh', port: 22));
+      expect(controller.relay.hostKey, pinnedRelayKey);
+      expect(repo.relay.hostKey, pinnedRelayKey);
+
+      // Changing host clears the old relay's hostKey for fresh TOFU.
+      await controller.setRelay(
+        const RelayConfig(host: 'other.example.com', port: 22),
+      );
+      expect(controller.relay.hostKey, '');
+      expect(repo.relay.hostKey, '');
+
+      // Re-pin on other.example.com, then change port -> clears hostKey.
+      await controller.setRelay(
+        const RelayConfig(
+          host: 'other.example.com',
+          port: 22,
+          hostKey: pinnedRelayKey,
+        ),
+      );
+      expect(controller.relay.hostKey, pinnedRelayKey);
+
+      await controller.setRelay(
+        const RelayConfig(host: 'other.example.com', port: 2222),
+      );
+      expect(controller.relay.hostKey, '');
+      expect(repo.relay.hostKey, '');
+    });
+  });
+
+  group('RoomController TOFU + NativeRoomClient', () {
+    test('TOFU persists relay_host_key and passes it on subsequent fetches', () async {
+      final seenRelayHostKeys = <String>[];
+      final nativeClient = NativeRoomClient(
+        invoke: ({
+          required String relay,
+          required String user,
+          required String keyPem,
+          required String relayHostKey,
+        }) async {
+          seenRelayHostKeys.add(relayHostKey);
+          return jsonEncode({
+            'output': jsonEncode({
+              'room': 'ab12',
+              'self': 'meng',
+              'nodes': [
+                {
+                  'name': 'gpu',
+                  'online': true,
+                  'host_key': nodeHostKey,
+                },
+              ],
+            }),
+            'relay_host_key': pinnedRelayKey,
+          });
+        },
+      );
+
+      final repo = InMemoryRoomRepository(paired: true);
+      final controller = RoomController(repo, nativeClient);
+
+      // First fetch: TOFU (empty relayHostKey) -> persists pinnedRelayKey.
+      await controller.init();
+      expect(seenRelayHostKeys, ['']);
+      expect(controller.relay.hostKey, pinnedRelayKey);
+      expect(repo.relay.hostKey, pinnedRelayKey);
+      expect(controller.relayHost.hostKey, pinnedRelayKey);
+      expect(
+        controller.hostFor(controller.room!.nodes.single).hostKey,
+        nodeHostKey,
+      );
+
+      // Subsequent fetch: passes the pinned relayHostKey.
+      await controller.refresh();
+      expect(seenRelayHostKeys, ['', pinnedRelayKey]);
+    });
+  });
+
+  group('NativeTunnDial + SshClientFactory host-key pinning', () {
+    test('NativeTunnDial forwards target.relayHostKey to backend.start', () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final backend = _RecordingDialBackend(
+        '${server.address.address}:${server.port}',
+      );
+      final dial = NativeTunnDial(backend);
+
+      final socket = await dial.connect(
+        const TunnDialTarget(
+          relay: 'tunn.sh',
+          relayPort: 22,
+          target: 'tunn.sh+gpu',
+          relayHostKey: pinnedRelayKey,
+        ),
+        keyPem: 'TEST-KEY-PEM',
+        timeout: const Duration(seconds: 5),
+      );
+      await socket.close();
+
+      expect(backend.starts, hasLength(1));
+      expect(backend.starts.single['relayHostKey'], pinnedRelayKey);
+    });
+
+    test('SshClientFactory forwards relay.hostKey to TunnDialTarget', () async {
+      final fakeDial = _FakeTunnDial();
+      final factory = SshClientFactory(
+        tunnDial: fakeDial,
+        resolveBastionHost: (_) => const RoomTarget(
+          id: roomRelayHostId,
+          name: 'tunn.sh',
+          host: 'tunn.sh',
+          port: 22,
+          privateKey: 'TEST-KEY',
+          hostKey: pinnedRelayKey,
+        ),
+      );
+
+      final socket = await factory.tunnDialForTesting(
+        const RoomTarget(
+          id: 'tunn.room.node.gpu',
+          name: 'gpu',
+          host: 'tunn.sh+gpu',
+          port: 22,
+          privateKey: 'TEST-KEY',
+          bastionHostId: roomRelayHostId,
+          hostKey: nodeHostKey,
+        ),
+      );
+      expect(socket, isNotNull);
+      expect(fakeDial.targets, hasLength(1));
+      expect(fakeDial.targets.single.relayHostKey, pinnedRelayKey);
+    });
+
+    test('verifySshHostKey accepts matching key and rejects mismatch', () {
+      final keyBlob = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      final fp = Uint8List.fromList(md5.convert(keyBlob).bytes);
+      final wrongFp = Uint8List.fromList(
+        md5.convert(Uint8List.fromList([9, 9, 9])).bytes,
+      );
+      final ed25519Line = 'ssh-ed25519 ${base64Encode(keyBlob)} comment';
+      final rsaLine = 'ssh-rsa ${base64Encode(keyBlob)}';
+
+      // Empty expected key (unpinned/legacy) accepts.
+      expect(verifySshHostKey('', 'ssh-ed25519', fp), isTrue);
+
+      // Matching type + fingerprint accepts.
+      expect(verifySshHostKey(ed25519Line, 'ssh-ed25519', fp), isTrue);
+
+      // RSA key accepts rsa-sha2-256 / rsa-sha2-512 negotiated types.
+      expect(verifySshHostKey(rsaLine, 'ssh-rsa', fp), isTrue);
+      expect(verifySshHostKey(rsaLine, 'rsa-sha2-256', fp), isTrue);
+      expect(verifySshHostKey(rsaLine, 'rsa-sha2-512', fp), isTrue);
+
+      // Mismatched fingerprint rejects.
+      expect(verifySshHostKey(ed25519Line, 'ssh-ed25519', wrongFp), isFalse);
+
+      // Mismatched type rejects.
+      expect(verifySshHostKey(ed25519Line, 'ssh-rsa', fp), isFalse);
+
+      // Malformed expected key fails closed.
+      expect(verifySshHostKey('ssh-ed25519', 'ssh-ed25519', fp), isFalse);
+      expect(
+        verifySshHostKey('ssh-ed25519 !!!not-base64!!!', 'ssh-ed25519', fp),
+        isFalse,
+      );
+    });
+  });
+
+  group('RoomShell propagates TOFU relayHostKey', () {
+    testWidgets(
+      'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and RoomInfoPage',
+      (tester) async {
+        final watchSource = _RecordingWatchSource();
+        final socksBackend = _RecordingSocksBackend();
+        final socksProxy = TunnSocksProxy(socksBackend);
+        final pingProbe = _RecordingPingProbe();
+
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'meng',
+            relayHostKey: pinnedRelayKey,
+            nodes: [
+              RoomNode(
+                name: 'gpu',
+                online: true,
+                hostKey: nodeHostKey,
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(
+          InMemoryRoomRepository(paired: true),
+          client,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomShell(
+              roomController: controller,
+              terminalRepository: NoNetworkTerminalRepository(),
+              workspaceController: TerminalWorkspaceController(
+                NoNetworkTerminalRepository(),
+              ),
+              themeController: ThemeController(InMemoryThemePreferences()),
+              lockController: AppLockController(AlwaysAuthenticates()),
+              sftpRepository: NoNetworkSftpRepository(),
+              browserStorage: BrowserStorageRepository(MemoryKvStore()),
+              socksProxy: socksProxy,
+              roomWatch: watchSource,
+              netcheckProbe: _StubNetcheckProbe(),
+              pingProbe: pingProbe,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. RoomWatch received the TOFU-pinned relayHostKey.
+        expect(controller.relay.hostKey, pinnedRelayKey);
+        expect(watchSource.relayHostKeys, contains(pinnedRelayKey));
+
+        // Switch to the Room tab to access Room info and Browser.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await tester.pumpAndSettle();
+
+        // 2. Open Room info (tap room header card) and ping the node -> PingProbe receives pinned key.
+        await tester.tap(find.text('ab12'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('room-info-ping-gpu')));
+        await tester.pumpAndSettle();
+        expect(pingProbe.relayHostKeys, [pinnedRelayKey]);
+
+        // Pop Room info back to Room tab.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+
+        // 3. Open Browser -> TunnSocksProxy.start receives pinned key.
+        await tester.tap(find.byKey(const ValueKey('room-browser-entry')));
+        await tester.pumpAndSettle();
+        expect(socksBackend.starts, hasLength(1));
+        expect(socksBackend.starts.single['relayHostKey'], pinnedRelayKey);
+      },
+    );
+  });
+}

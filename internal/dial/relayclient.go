@@ -118,38 +118,48 @@ func (c *RelayClient) connect(ctx context.Context) (*relayConn, error) {
 }
 
 // dialRelayClient opens one relay *ssh.Client for cfg — the pool's dial path,
-// shared by every RelayClient keyed to the same (relay, user, key, pin).
-func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, error) {
+// shared by every RelayClient keyed to the same (relay, user, key, pin) — and
+// returns the server's observed/verified host key in authorized_keys form.
+func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, string, error) {
 	tmp := &RelayClient{cfg: cfg}
 	if cfg.Signer == nil {
-		return nil, errors.New("relay: no caller key")
+		return nil, "", errors.New("relay: no caller key")
 	}
 	dctx, cancel := context.WithTimeout(ctx, relaySetupTimeout)
 	defer cancel()
 	conn, err := tmp.dial(dctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// Bound the SSH handshake too: ssh.NewClientConn takes no context, and a
 	// black-holed TCP never resets, so without a deadline it would stall for
 	// the OS timeout. Clear it once the handshake is done, so the long-lived
 	// connection is not killed by it later.
 	_ = conn.SetDeadline(time.Now().Add(relaySetupTimeout))
+	var observedHostKey string
+	verify := cfg.HostKey
 	auth := &ssh.ClientConfig{
-		User:            tmp.user(),
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(cfg.Signer)},
-		HostKeyCallback: cfg.HostKey,
-	}
-	if auth.HostKeyCallback == nil {
-		auth.HostKeyCallback = ssh.InsecureIgnoreHostKey()
+		User: tmp.user(),
+		Auth: []ssh.AuthMethod{ssh.PublicKeys(cfg.Signer)},
+		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			if verify != nil {
+				if err := verify(hostname, remote, key); err != nil {
+					return err
+				}
+			}
+			if key != nil {
+				observedHostKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+			}
+			return nil
+		},
 	}
 	sc, chans, reqs, err := ssh.NewClientConn(conn, tmp.addr(), auth)
 	if err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, "", err
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return ssh.NewClient(sc, chans, reqs), nil
+	return ssh.NewClient(sc, chans, reqs), observedHostKey, nil
 }
 
 // dial opens the transport to the relay: a direct TCP :22 connection normally,

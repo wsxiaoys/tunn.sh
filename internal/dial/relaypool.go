@@ -141,9 +141,10 @@ func hostKeyPinID(cb ssh.HostKeyCallback) string {
 
 // relayConn is one pooled relay connection plus its lazily-opened signal mux.
 type relayConn struct {
-	pool   *RelayPool
-	key    string
-	client *ssh.Client
+	pool    *RelayPool
+	key     string
+	client  *ssh.Client
+	hostKey string
 
 	mu         sync.Mutex
 	mux        *relaySignalMux
@@ -332,14 +333,14 @@ func (p *RelayPool) get(ctx context.Context, cfg RelayClientConfig, key string) 
 // client is closed immediately instead of being inserted into the pool.
 func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key string, gen uint64, call *dialCall) {
 	defer call.cancel()
-	client, err := dialRelayClient(ctx, cfg)
+	client, hostKey, err := dialRelayClient(ctx, cfg)
 	var rc *relayConn
 	if err == nil {
 		p.mu.Lock()
 		closed := p.closed
 		stale := closed || p.gen != gen
 		if !stale {
-			rc = &relayConn{pool: p, key: key, client: client, lastUsed: time.Now()}
+			rc = &relayConn{pool: p, key: key, client: client, hostKey: hostKey, lastUsed: time.Now()}
 			p.conns()[key] = rc
 		}
 		if p.inflight[key] == call {
@@ -450,21 +451,29 @@ func (p *RelayPool) Close() error {
 // same warm relay *ssh.Client instead of paying a fresh TCP + SSH handshake.
 // A connection-level failure drops the cached connection and retries once.
 func RoomInfo(ctx context.Context, cfg RelayClientConfig) ([]byte, error) {
+	out, _, err := RoomInfoWithHostKey(ctx, cfg)
+	return out, err
+}
+
+// RoomInfoWithHostKey runs `info --json` on the pooled relay connection for cfg
+// and returns both the relay's raw JSON output and the server's observed (or
+// verified) host key in OpenSSH authorized_keys form.
+func RoomInfoWithHostKey(ctx context.Context, cfg RelayClientConfig) ([]byte, string, error) {
 	if cfg.Pool == nil {
 		cfg.Pool = DefaultRelayPool()
 	}
 	if cfg.Signer == nil {
-		return nil, errors.New("relay: no caller key")
+		return nil, "", errors.New("relay: no caller key")
 	}
 	key := relayPoolKey(cfg)
-	run := func() ([]byte, error) {
+	run := func() ([]byte, string, error) {
 		rc, err := cfg.Pool.get(ctx, cfg, key)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		sess, err := rc.client.NewSession()
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		defer sess.Close()
 		errb := &syncBuffer{}
@@ -474,20 +483,20 @@ func RoomInfo(ctx context.Context, cfg RelayClientConfig) ([]byte, error) {
 			// A reason on stderr is the relay's own answer (e.g. an unknown
 			// room): surface it rather than the bare exit error.
 			if msg := strings.TrimSpace(errb.String()); msg != "" {
-				return nil, errors.New(msg)
+				return nil, "", errors.New(msg)
 			}
-			return nil, err
+			return nil, "", err
 		}
-		return out, nil
+		return out, rc.hostKey, nil
 	}
-	out, err := run()
+	out, hostKey, err := run()
 	if err != nil && relayConnDead(err) {
 		if rc := cfg.Pool.cached(key); rc != nil {
 			cfg.Pool.drop(rc)
 		}
 		return run()
 	}
-	return out, err
+	return out, hostKey, err
 }
 
 // roomWatchMaxLine bounds a single `info --json --watch` snapshot line.
