@@ -63,6 +63,10 @@ void main() {
       await tester.pumpWidget(shell(controller));
       await settle(tester);
 
+      // Switch to the Room tab to inspect the cached node and inline spinner.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
       // The relay round-trip is still pending, yet the room page shows the
       // cached node with the inline "Nodes" spinner — not the full-screen one.
       expect(client.fetchCount, 1);
@@ -108,6 +112,8 @@ void main() {
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
 
     client.gate!.complete();
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
     await settle(tester);
     expect(find.byType(RoomPage), findsOneWidget);
   });

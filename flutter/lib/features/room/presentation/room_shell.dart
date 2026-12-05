@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
@@ -10,11 +11,14 @@ import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
+import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/inbox_page.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_info_page.dart';
@@ -39,12 +43,14 @@ class RoomShell extends StatefulWidget {
     required this.lockController,
     required this.sftpRepository,
     required this.browserStorage,
+    this.inboxAckRepository,
     this.socksProxy,
     this.dialLibrary,
     this.roomWatch,
     this.netcheckProbe = const IsolateNetcheckProbe(),
     this.pingProbe = const IsolatePingProbe(),
     this.relayHostKey = '',
+    this.clock = DateTime.now,
     super.key,
   });
 
@@ -58,6 +64,13 @@ class RoomShell extends StatefulWidget {
   /// Where the Browser's bookmarks and recent URLs are persisted, so they
   /// survive an app restart.
   final BrowserStorageRepository browserStorage;
+
+  /// Where per-room Inbox acknowledgements are persisted across app restarts.
+  /// Defaults to an in-memory store when omitted (e.g. in widget tests).
+  final InboxAckRepository? inboxAckRepository;
+
+  /// Injectable clock for Inbox relative timestamps (for tests).
+  final DateTime Function() clock;
 
   /// The room's in-process SOCKS5 proxy, or null when the embedded native
   /// engine is missing from this build (browsing then reports it unavailable).
@@ -97,6 +110,12 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _roomInfoPageOpen = false;
   bool _appForeground = true;
 
+  int _selectedTab = 0;
+  late final InboxAckRepository _ackRepository;
+  Map<String, String> _ackedSince = const <String, String>{};
+  String? _acksLoadedForRoom;
+  String? _acksLoadingForRoom;
+
   RoomWatchHandle? _watchHandle;
   StreamSubscription<String>? _watchSubscription;
   RoomWatchSource? _watchedSource;
@@ -120,6 +139,8 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _ackRepository =
+        widget.inboxAckRepository ?? InboxAckRepository(MemoryKvStore());
     _browserWorkspace = BrowserWorkspaceController(
       startProxy: _ensureSocksProxy,
       storage: widget.browserStorage,
@@ -132,6 +153,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       unawaited(widget.roomController.init());
     });
     widget.roomController.addListener(_onRoomControllerChanged);
+    _syncInboxAcks();
     _syncRoomWatch();
   }
 
@@ -167,7 +189,71 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
 
   void _onRoomControllerChanged() {
     _syncSocksProxy();
+    _syncInboxAcks();
     _syncRoomWatch();
+  }
+
+  void _syncInboxAcks() {
+    final controller = widget.roomController;
+    if (controller.status == RoomStatus.needsSetup) {
+      _ackedSince = const <String, String>{};
+      _acksLoadedForRoom = null;
+      _acksLoadingForRoom = null;
+      return;
+    }
+    final room = controller.room;
+    if (room == null || room.room.isEmpty) {
+      return;
+    }
+    final roomId = room.room;
+    if (_acksLoadedForRoom != roomId) {
+      if (_acksLoadingForRoom == roomId) return;
+      _acksLoadingForRoom = roomId;
+      unawaited(_loadInboxAcks(roomId));
+      return;
+    }
+    if (controller.status == RoomStatus.ready) {
+      _gcInboxAcks(room);
+    }
+  }
+
+  Future<void> _loadInboxAcks(String roomId) async {
+    final loaded = await _ackRepository.load(roomId);
+    if (!mounted) return;
+    final currentRoom = widget.roomController.room;
+    if (currentRoom == null || currentRoom.room != roomId) return;
+    _acksLoadingForRoom = null;
+    _acksLoadedForRoom = roomId;
+    var next = loaded;
+    if (widget.roomController.status == RoomStatus.ready) {
+      final pruned = pruneAckedSince(currentRoom, loaded);
+      if (pruned.length != loaded.length) {
+        next = pruned;
+        unawaited(_ackRepository.save(roomId, pruned));
+      }
+    }
+    setState(() {
+      _ackedSince = next;
+    });
+  }
+
+  void _gcInboxAcks(RoomInfo room) {
+    if (_ackedSince.isEmpty) return;
+    final pruned = pruneAckedSince(room, _ackedSince);
+    if (pruned.length == _ackedSince.length) return;
+    _ackedSince = pruned;
+    unawaited(_ackRepository.save(room.room, pruned));
+  }
+
+  void _ackInboxItem(InboxItem item) {
+    final room = widget.roomController.room;
+    if (room == null || room.room.isEmpty) return;
+    final updated = Map<String, String>.from(_ackedSince)
+      ..[item.ackKey] = item.agent.since;
+    setState(() {
+      _ackedSince = updated;
+    });
+    unawaited(_ackRepository.save(room.room, updated));
   }
 
   @override
@@ -420,17 +506,75 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   }
 
   Widget _roomPage(RoomController controller) {
-    return RoomPage(
-      controller: controller,
-      workspace: widget.workspaceController,
-      palette: widget.themeController.palette,
-      onOpenTerminal: _openTerminal,
-      onOpenAppearance: _openAppearance,
-      onOpenRoomInfo: () => unawaited(_openRoomInfo()),
-      onLock: _lock,
-      onDisconnect: _disconnect,
-      browser: _browserWorkspace,
-      onOpenBrowser: () => unawaited(_openBrowser()),
+    final room = controller.room;
+    final inboxCount = room == null
+        ? 0
+        : projectInbox(room, _ackedSince).items.length;
+    return Scaffold(
+      body: IndexedStack(
+        index: _selectedTab,
+        children: [
+          InboxPage(
+            controller: controller,
+            workspace: widget.workspaceController,
+            palette: widget.themeController.palette,
+            ackedSince: _ackedSince,
+            onAck: _ackInboxItem,
+            onOpenTerminal: _openTerminal,
+            onOpenRoomTab: () => setState(() => _selectedTab = 1),
+            onOpenAppearance: _openAppearance,
+            onLock: _lock,
+            onDisconnect: _disconnect,
+            browser: _browserWorkspace,
+            clock: widget.clock,
+          ),
+          RoomPage(
+            controller: controller,
+            workspace: widget.workspaceController,
+            palette: widget.themeController.palette,
+            onOpenTerminal: _openTerminal,
+            onOpenAppearance: _openAppearance,
+            onOpenRoomInfo: () => unawaited(_openRoomInfo()),
+            onLock: _lock,
+            onDisconnect: _disconnect,
+            browser: _browserWorkspace,
+            onOpenBrowser: () => unawaited(_openBrowser()),
+          ),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        key: const ValueKey('room-shell-nav-bar'),
+        selectedIndex: _selectedTab,
+        onDestinationSelected: (index) {
+          if (_selectedTab != index) {
+            setState(() => _selectedTab = index);
+          }
+        },
+        destinations: [
+          NavigationDestination(
+            key: const ValueKey('nav-tab-inbox'),
+            icon: Badge.count(
+              key: const ValueKey('nav-inbox-badge'),
+              count: inboxCount,
+              isLabelVisible: inboxCount > 0,
+              child: const Icon(Icons.inbox_outlined),
+            ),
+            selectedIcon: Badge.count(
+              key: const ValueKey('nav-inbox-badge'),
+              count: inboxCount,
+              isLabelVisible: inboxCount > 0,
+              child: const Icon(Icons.inbox_rounded),
+            ),
+            label: 'Inbox',
+          ),
+          const NavigationDestination(
+            key: ValueKey('nav-tab-room'),
+            icon: Icon(Icons.groups_outlined),
+            selectedIcon: Icon(Icons.groups_rounded),
+            label: 'Room',
+          ),
+        ],
+      ),
     );
   }
 

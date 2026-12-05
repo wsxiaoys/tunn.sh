@@ -322,6 +322,7 @@ class TunnListRow extends StatelessWidget {
     required this.leading,
     required this.title,
     this.subtitle,
+    this.subtitleWidget,
     this.subtitleMaxLines = 1,
     this.trailing = const <Widget>[],
     this.accessory,
@@ -334,6 +335,9 @@ class TunnListRow extends StatelessWidget {
   final Widget leading;
   final String title;
   final String? subtitle;
+
+  /// Rich subtitle widget rendered in place of [subtitle] when provided.
+  final Widget? subtitleWidget;
   final int subtitleMaxLines;
 
   /// The trailing actions, each laid out in its own
@@ -362,6 +366,7 @@ class TunnListRow extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final subtitle = this.subtitle;
+    final subtitleWidget = this.subtitleWidget;
     return Card(
       elevation: 0,
       color: scheme.surfaceContainerHighest,
@@ -393,7 +398,10 @@ class TunnListRow extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: titleStyle ?? titleStyleOf(context),
                       ),
-                      if (subtitle != null && subtitle.isNotEmpty) ...[
+                      if (subtitleWidget != null) ...[
+                        const SizedBox(height: 3),
+                        subtitleWidget,
+                      ] else if (subtitle != null && subtitle.isNotEmpty) ...[
                         const SizedBox(height: 2),
                         Text(
                           subtitle,

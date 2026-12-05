@@ -5,6 +5,7 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -68,27 +69,15 @@ class RoomPage extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Room'),
-        actions: [
-          IconButton(
-            tooltip: 'Refresh',
-            onPressed: controller.refresh,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-          PopupMenuButton<_RoomMenuAction>(
-            onSelected: (action) => _handleMenu(context, action),
-            itemBuilder: (context) => const [
-              PopupMenuItem(
-                value: _RoomMenuAction.appearance,
-                child: Text('Appearance'),
-              ),
-              PopupMenuItem(value: _RoomMenuAction.lock, child: Text('Lock')),
-              PopupMenuItem(
-                value: _RoomMenuAction.disconnect,
-                child: Text('Disconnect'),
-              ),
-            ],
-          ),
-        ],
+        actions: buildRoomAppBarActions(
+          context: context,
+          controller: controller,
+          workspace: workspace,
+          browser: browser,
+          onOpenAppearance: onOpenAppearance,
+          onLock: onLock,
+          onDisconnect: onDisconnect,
+        ),
       ),
       body: TunnBackdrop(
         palette: palette,
@@ -133,52 +122,6 @@ class RoomPage extends StatelessWidget {
     );
   }
 
-  void _handleMenu(BuildContext context, _RoomMenuAction action) {
-    switch (action) {
-      case _RoomMenuAction.appearance:
-        onOpenAppearance();
-      case _RoomMenuAction.lock:
-        onLock();
-      case _RoomMenuAction.disconnect:
-        unawaited(_handleDisconnect(context));
-    }
-  }
-
-  /// Disconnects, but only after confirming when there is work to lose: an
-  /// open terminal session or browser tab means the dialog explains that both
-  /// will be closed. With nothing open the disconnect is immediate.
-  Future<void> _handleDisconnect(BuildContext context) async {
-    final hasOpenWork =
-        workspace.sessions.isNotEmpty || (browser?.tabCount ?? 0) > 0;
-    if (hasOpenWork) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Disconnect?'),
-          content: const Text(
-            'This closes your open terminal sessions and browser tabs and '
-            'returns to the connection screen.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Disconnect'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed ?? false) {
-        onDisconnect();
-      }
-      return;
-    }
-    onDisconnect();
-  }
-
   Widget _buildBody(BuildContext context) {
     final room = controller.room;
     if (room == null) {
@@ -194,7 +137,7 @@ class RoomPage extends StatelessWidget {
 
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final activeAgents = _activeAgents(room);
+    final agentGroups = _groupedAgents(room);
     return RefreshIndicator(
       color: colorScheme.primary,
       onRefresh: controller.refresh,
@@ -211,25 +154,6 @@ class RoomPage extends StatelessWidget {
           if (browser != null && onOpenBrowser != null) ...[
             _BrowserEntry(browser: browser!, onTap: onOpenBrowser!),
             const SizedBox(height: TunnSpace.xl),
-          ],
-          if (activeAgents.isNotEmpty) ...[
-            const TunnSectionLabel('Agents'),
-            const SizedBox(height: TunnSpace.md),
-            for (final entry in activeAgents) ...[
-              _AgentRow(
-                node: entry.node,
-                agent: entry.agent,
-                palette: palette,
-                onTap: entry.node.online
-                    ? () => onOpenTerminal(
-                        entry.node,
-                        initialTabId: entry.agent.tab,
-                      )
-                    : null,
-              ),
-              const SizedBox(height: 8),
-            ],
-            const SizedBox(height: TunnSpace.md),
           ],
           Row(
             children: [
@@ -251,6 +175,30 @@ class RoomPage extends StatelessWidget {
               _nodeCard(controller, node),
               const SizedBox(height: 8),
             ],
+          if (agentGroups.isNotEmpty) ...[
+            const SizedBox(height: TunnSpace.lg),
+            const TunnSectionLabel('Agents'),
+            const SizedBox(height: TunnSpace.md),
+            for (var i = 0; i < agentGroups.length; i++) ...[
+              if (i > 0) const SizedBox(height: TunnSpace.sm),
+              _AgentGroupHeader(group: agentGroups[i]),
+              const SizedBox(height: TunnSpace.sm),
+              for (final agent in agentGroups[i].agents) ...[
+                _AgentRow(
+                  node: agentGroups[i].node,
+                  agent: agent,
+                  palette: palette,
+                  onTap: agentGroups[i].node.online
+                      ? () => onOpenTerminal(
+                          agentGroups[i].node,
+                          initialTabId: agent.tab,
+                        )
+                      : null,
+                ),
+                const SizedBox(height: 8),
+              ],
+            ],
+          ],
           if (controller.errorMessage != null) ...[
             const SizedBox(height: 12),
             Text(
@@ -263,8 +211,6 @@ class RoomPage extends StatelessWidget {
     );
   }
 }
-
-enum _RoomMenuAction { appearance, lock, disconnect }
 
 /// The room's identity card: the room name, your identity in it, and a node
 /// count summary. Tapping it opens the Room info page, which holds the
@@ -474,22 +420,19 @@ class _NodeCard extends StatelessWidget {
   }
 }
 
-/// Bounds a status pill inside [TunnListRow]'s non-flexible accessory slot so
-/// narrow viewports (e.g. 320pt) scale the pill down instead of overflowing or
-/// squeezing the title/subtitle to zero width.
-Widget _fittedAccessory(BuildContext context, Widget child) {
-  final maxWidth = (MediaQuery.sizeOf(context).width * 0.42).clamp(96.0, 220.0);
-  return ConstrainedBox(
-    constraints: BoxConstraints(maxWidth: maxWidth),
-    child: FittedBox(
-      fit: BoxFit.scaleDown,
-      alignment: Alignment.centerRight,
-      child: child,
-    ),
-  );
-}
+class _AgentGroup {
+  const _AgentGroup({
+    required this.node,
+    required this.workspace,
+    required this.workspaceDisplay,
+    required this.agents,
+  });
 
-typedef _ActiveAgentEntry = ({RoomNode node, RoomAgent agent});
+  final RoomNode node;
+  final String workspace;
+  final String workspaceDisplay;
+  final List<RoomAgent> agents;
+}
 
 int _agentStateOrder(AgentState state) => switch (state) {
   AgentState.blocked => 0,
@@ -499,26 +442,68 @@ int _agentStateOrder(AgentState state) => switch (state) {
   AgentState.idle => 4,
 };
 
-/// Active agents across all nodes, ordered by urgency (`blocked` -> `error` ->
-/// `done` -> `working`). `AgentState.idle` agents are omitted.
-List<_ActiveAgentEntry> _activeAgents(RoomInfo room) {
-  final entries = <_ActiveAgentEntry>[
-    for (final node in room.nodes)
-      for (final agent in node.agents)
-        if (agent.state != AgentState.idle) (node: node, agent: agent),
+/// All agents across all nodes (including `idle`), grouped by
+/// `(node.name, agent.workspace)` in stable node/workspace order, with agents
+/// inside each group sorted by urgency (`blocked > error > done > working >
+/// idle`) and deterministic tie-breakers.
+List<_AgentGroup> _groupedAgents(RoomInfo room) {
+  final groups = <({String node, String workspace}), List<RoomAgent>>{};
+  final nodeByName = <String, RoomNode>{};
+  final labelByKey = <({String node, String workspace}), String>{};
+
+  for (final node in room.nodes) {
+    nodeByName[node.name] = node;
+    for (final agent in node.agents) {
+      final key = (node: node.name, workspace: agent.workspace);
+      groups.putIfAbsent(key, () => <RoomAgent>[]).add(agent);
+      if (agent.workspaceLabel.isNotEmpty && !labelByKey.containsKey(key)) {
+        labelByKey[key] = agent.workspaceLabel;
+      }
+    }
+  }
+
+  return [
+    for (final entry in groups.entries)
+      _AgentGroup(
+        node: nodeByName[entry.key.node]!,
+        workspace: entry.key.workspace,
+        workspaceDisplay: labelByKey[entry.key] ?? entry.key.workspace,
+        agents: List<RoomAgent>.unmodifiable(
+          entry.value..sort((a, b) {
+            final byState = _agentStateOrder(
+              a.state,
+            ).compareTo(_agentStateOrder(b.state));
+            if (byState != 0) return byState;
+            final byTab = a.tab.compareTo(b.tab);
+            if (byTab != 0) return byTab;
+            return a.since.compareTo(b.since);
+          }),
+        ),
+      ),
   ];
-  entries.sort((a, b) {
-    final byState = _agentStateOrder(
-      a.agent.state,
-    ).compareTo(_agentStateOrder(b.agent.state));
-    if (byState != 0) return byState;
-    final byNode = a.node.name.compareTo(b.node.name);
-    if (byNode != 0) return byNode;
-    final byTab = a.agent.tab.compareTo(b.agent.tab);
-    if (byTab != 0) return byTab;
-    return a.agent.since.compareTo(b.agent.since);
-  });
-  return entries;
+}
+
+class _AgentGroupHeader extends StatelessWidget {
+  const _AgentGroupHeader({required this.group});
+
+  final _AgentGroup group;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      key: ValueKey('room-agent-group:${group.node.name}:${group.workspace}'),
+      padding: const EdgeInsets.only(left: 2),
+      child: WorkspaceNodeTag(
+        nodeName: group.node.name,
+        workspace: group.workspaceDisplay,
+        workspaceStyle: theme.textTheme.labelMedium?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
 }
 
 class _AgentRow extends StatelessWidget {
@@ -537,39 +522,30 @@ class _AgentRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final brightness = theme.brightness;
-    final color =
-        agentStatusColor(agent.state, palette, brightness) ??
-        theme.colorScheme.primary;
-    final tabLabel = agent.title.isNotEmpty ? agent.title : agent.tab;
-    final hasWorkspace = agent.workspaceLabel.isNotEmpty;
-    final title = hasWorkspace
-        ? (tabLabel.isNotEmpty && tabLabel != agent.workspaceLabel
-              ? '${agent.workspaceLabel}/$tabLabel'
-              : agent.workspaceLabel)
-        : tabLabel;
-    final subtitle = node.name;
+    final scheme = theme.colorScheme;
+    final statusColor = agentStatusColor(agent.state, palette, theme.brightness);
+    final displayColor = statusColor ?? scheme.onSurfaceVariant;
+    final title = agent.title.isNotEmpty ? agent.title : agent.tab;
     return TunnListRow(
       key: ValueKey('room-agent-row:${node.name}:${agent.tab}'),
       onTap: onTap,
       leading: TunnIconWell(
-        tint: color,
-        child: AgentStatusDot(color: color, size: 10),
+        tint: statusColor,
+        child: AgentStatusDot(color: displayColor, size: 10),
       ),
       title: title,
-      subtitle: subtitle,
-      accessory: _fittedAccessory(
+      accessory: fittedAccessory(
         context,
         TunnStatusPill(
           label: agentStatusLabel(agent.status),
-          color: color,
+          color: displayColor,
         ),
       ),
       trailing: [
         if (onTap != null)
           Icon(
             Icons.chevron_right_rounded,
-            color: theme.colorScheme.onSurfaceVariant,
+            color: scheme.onSurfaceVariant,
           ),
       ],
     );

@@ -243,6 +243,11 @@ void main() {
     }
   }
 
+  Future<void> openRoomTab(WidgetTester tester) async {
+    await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+    await settle(tester);
+  }
+
   testWidgets(
     'watcher stream error and end leave the room list intact (never RoomStatus.error)',
     (tester) async {
@@ -276,6 +281,7 @@ void main() {
         ),
       );
       await settle(tester);
+      await openRoomTab(tester);
 
       expect(controller.status, RoomStatus.ready);
       expect(watchSource.handles, hasLength(1));
@@ -363,6 +369,7 @@ void main() {
       expect(second.stopCount, 0);
 
       // Pushing a page (TerminalPage) stops the watch.
+      await openRoomTab(tester);
       await tester.tap(find.text('laptop'));
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
@@ -421,6 +428,7 @@ void main() {
         ),
       );
       await settle(tester);
+      await openRoomTab(tester);
 
       expect(backend.startCalls, 1);
       expect(ports, hasLength(1));
@@ -530,6 +538,7 @@ void main() {
         ),
       );
       await settle(tester);
+      await openRoomTab(tester);
 
       expect(watchSource.handles, hasLength(1));
 
@@ -609,6 +618,7 @@ void main() {
         ),
       );
       await settle(tester);
+      await openRoomTab(tester);
 
       // Open the node normally first.
       await tester.tap(find.byKey(const ValueKey('node-status-dot')));
@@ -683,6 +693,7 @@ void main() {
         ),
       );
       await settle(tester);
+      await openRoomTab(tester);
 
       // Tap agent row while pane-2 is not yet reported by the session.
       await tester.tap(
@@ -767,6 +778,7 @@ void main() {
         ),
       );
       await settle(tester);
+      await openRoomTab(tester);
 
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),

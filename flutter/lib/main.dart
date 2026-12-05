@@ -11,6 +11,7 @@ import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
+import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
@@ -78,6 +79,7 @@ void main() {
   // The Browser's bookmarks and recent URLs, so pinning a dev URL survives an
   // app restart.
   final browserStorage = BrowserStorageRepository(kvStore);
+  final inboxAckRepository = InboxAckRepository(kvStore);
 
   // The embedded SOCKS5 engine that backs the standalone Browser, loaded from
   // the same `libtunn` the dial bridge uses. When the symbols are missing (a
@@ -110,6 +112,7 @@ void main() {
       workspaceController: workspaceController,
       sftpRepository: sftpRepository,
       browserStorage: browserStorage,
+      inboxAckRepository: inboxAckRepository,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
@@ -126,6 +129,7 @@ class TunnApp extends StatefulWidget {
     required this.workspaceController,
     required this.sftpRepository,
     required this.browserStorage,
+    this.inboxAckRepository,
     this.socksProxy,
     this.dialLibrary,
     this.roomWatch,
@@ -141,6 +145,9 @@ class TunnApp extends StatefulWidget {
 
   /// The Browser's bookmark / recent-URL persistence.
   final BrowserStorageRepository browserStorage;
+
+  /// Per-room Inbox acknowledgement persistence.
+  final InboxAckRepository? inboxAckRepository;
 
   /// The room's SOCKS5 proxy for the standalone Browser, or null when the
   /// embedded engine is absent.
@@ -250,6 +257,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 lockController: widget.lockController,
                 sftpRepository: widget.sftpRepository,
                 browserStorage: widget.browserStorage,
+                inboxAckRepository: widget.inboxAckRepository,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,
                 roomWatch: widget.roomWatch,

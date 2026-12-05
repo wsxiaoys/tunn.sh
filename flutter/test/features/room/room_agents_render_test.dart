@@ -133,7 +133,9 @@ void main() {
       find.byKey(const ValueKey('room-agent-row:laptop:pane-1')),
       findsOneWidget,
     );
-    expect(find.text('api/fix bug'), findsOneWidget);
+    expect(find.text('api'), findsOneWidget);
+    expect(find.text('fix bug'), findsOneWidget);
+    expect(find.text('api/fix bug'), findsNothing);
   });
 
   testWidgets('tampered blob fails closed with no agent row and no crash', (
