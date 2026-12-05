@@ -649,8 +649,14 @@ void main() {
         await tester.pageBack();
         await tester.pumpAndSettle();
 
-        // 3. Open Browser -> TunnSocksProxy.start receives pinned key.
-        await tester.tap(find.byKey(const ValueKey('room-browser-entry')));
+        // 3. Switch to Browser tab and open a page -> TunnSocksProxy.start receives pinned key.
+        await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('browser-hub-address-input')),
+          'gpu:3000',
+        );
+        await tester.testTextInput.receiveAction(TextInputAction.go);
         await tester.pumpAndSettle();
         expect(socksBackend.starts, hasLength(1));
         expect(socksBackend.starts.single['relayHostKey'], pinnedRelayKey);

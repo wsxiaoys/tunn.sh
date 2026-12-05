@@ -9,6 +9,7 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
@@ -158,6 +159,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       startProxy: _ensureSocksProxy,
       storage: widget.browserStorage,
     );
+    _syncBrowserNodes();
     unawaited(_browserWorkspace.loadPersisted());
     _attachResumeCoordinator();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -175,6 +177,11 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     if (oldWidget.roomController != widget.roomController) {
       oldWidget.roomController.removeListener(_onRoomControllerChanged);
       widget.roomController.addListener(_onRoomControllerChanged);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _syncBrowserNodes();
+        }
+      });
       _syncSocksProxy();
       resyncWatch = true;
     }
@@ -254,9 +261,16 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   }
 
   void _onRoomControllerChanged() {
+    _syncBrowserNodes();
     _syncSocksProxy();
     _syncInboxAcks();
     _syncRoomWatch();
+  }
+
+  void _syncBrowserNodes() {
+    _browserWorkspace.updateNodes(
+      widget.roomController.room?.nodes ?? const <RoomNode>[],
+    );
   }
 
   void _syncInboxAcks() {
@@ -571,8 +585,20 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
             onLock: _lock,
             onDisconnect: _disconnect,
             browser: _browserWorkspace,
-            onOpenBrowser: () => unawaited(_openBrowser()),
           ),
+          if (_selectedTab == 2)
+            BrowserHubPage(
+              workspace: _browserWorkspace,
+              roomController: controller,
+              terminalWorkspace: widget.workspaceController,
+              palette: widget.themeController.palette,
+              onOpenBrowser: () => unawaited(_openBrowser()),
+              onOpenAppearance: _openAppearance,
+              onLock: _lock,
+              onDisconnect: _disconnect,
+            )
+          else
+            const SizedBox.shrink(),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -605,6 +631,12 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
             icon: Icon(Icons.groups_outlined),
             selectedIcon: Icon(Icons.groups_rounded),
             label: 'Room',
+          ),
+          const NavigationDestination(
+            key: ValueKey('nav-tab-browser'),
+            icon: Icon(Icons.public_outlined),
+            selectedIcon: Icon(Icons.public_rounded),
+            label: 'Browser',
           ),
         ],
       ),

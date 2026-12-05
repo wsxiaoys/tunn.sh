@@ -82,7 +82,7 @@ void main() {
   }
 
   testWidgets(
-    'switches between Inbox and Room tabs, shows exact badge count, and keeps a single watch stream alive',
+    'switches between Inbox, Room, and Browser tabs, shows exact badge count, and keeps a single watch stream alive',
     (tester) async {
       tester.view.physicalSize = const Size(800, 1400);
       tester.view.devicePixelRatio = 1.0;
@@ -157,6 +157,18 @@ void main() {
       await settle(tester);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
       expect(find.byKey(const ValueKey('room-agent-row:laptop:p-work')), findsOneWidget);
+      expect(watchSource.handles, hasLength(1));
+      expect(watchSource.handles.single.stopCount, 0);
+
+      // Switch to Browser tab: BrowserHubPage shows address input + live nodes,
+      // and the watch stream is still NOT restarted or stopped.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('browser-hub-address-input')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('node-trailing-laptop')), findsOneWidget);
       expect(watchSource.handles, hasLength(1));
       expect(watchSource.handles.single.stopCount, 0);
 

@@ -37,7 +37,6 @@ void main() {
     OpenTerminalCallback? onTerminal,
     VoidCallback? onAppearance,
     VoidCallback? onRoomInfo,
-    VoidCallback? onBrowser,
     VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
     TerminalWorkspaceController? workspace,
@@ -57,7 +56,6 @@ void main() {
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
         browser: browser ?? browserWorkspace(),
-        onOpenBrowser: onBrowser ?? () {},
       ),
     );
   }
@@ -457,11 +455,11 @@ void main() {
     await tester.pumpAndSettle();
 
     // Neither the header nor a node card carries a NAT/edge affordance (it
-    // lives on the Room info page); the Browser lives at the room level.
+    // lives on the Room info page); the Browser has its own tab in RoomShell.
     expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
     expect(find.byIcon(Icons.folder_outlined), findsNothing);
     expect(find.byTooltip('Browser'), findsNothing);
-    expect(find.byKey(const ValueKey('room-browser-entry')), findsOneWidget);
+    expect(find.byKey(const ValueKey('room-browser-entry')), findsNothing);
   });
 
   testWidgets(
@@ -519,17 +517,14 @@ void main() {
     );
   });
 
-  testWidgets('the room-level Browser entry opens the browser', (tester) async {
-    var opened = 0;
+  testWidgets('carries no Browser entry or AppBar action', (tester) async {
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
     ]);
 
-    await tester.pumpWidget(wrap(controller, onBrowser: () => opened += 1));
+    await tester.pumpWidget(wrap(controller));
     await tester.pumpAndSettle();
 
-    // The AppBar carries no Browser action: the room-level entry is the single
-    // affordance.
     expect(
       find.descendant(
         of: find.byType(AppBar),
@@ -537,11 +532,7 @@ void main() {
       ),
       findsNothing,
     );
-
-    await tester.tap(find.byKey(const ValueKey('room-browser-entry')));
-    await tester.pump();
-
-    expect(opened, 1);
+    expect(find.byKey(const ValueKey('room-browser-entry')), findsNothing);
   });
 
   group('cross-node Agents section', () {
@@ -616,17 +607,13 @@ void main() {
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
 
-        // Section order: Header -> Browser -> Nodes -> Agents.
+        // Section order: Header -> Nodes -> Agents.
         final headerY = tester
             .getTopLeft(find.byKey(const ValueKey('room-header')))
             .dy;
-        final browserY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-browser-entry')))
-            .dy;
         final nodesLabelY = tester.getTopLeft(find.text('NODES')).dy;
         final agentsLabelY = tester.getTopLeft(find.text('AGENTS')).dy;
-        expect(headerY, lessThan(browserY));
-        expect(browserY, lessThan(nodesLabelY));
+        expect(headerY, lessThan(nodesLabelY));
         expect(nodesLabelY, lessThan(agentsLabelY));
 
         // Idle agent is included.

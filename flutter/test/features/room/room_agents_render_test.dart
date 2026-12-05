@@ -92,7 +92,6 @@ void main() {
         onLock: () {},
         onDisconnect: () {},
         browser: browserWorkspace(),
-        onOpenBrowser: () {},
       ),
     );
   }
