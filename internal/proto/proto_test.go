@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -570,6 +572,124 @@ func TestSanitizeAgentsValidatesPastCapAndSinceRFC3339(t *testing.T) {
 	if got[0].Tab != "p1" || got[0].Title != "abc" || got[0].Workspace != "ws" ||
 		got[0].WorkspaceLabel != "lbl" {
 		t.Fatalf("CR/C1 not stripped cleanly: %+v", got[0])
+	}
+}
+
+func TestSanitizeAgentsSortsByUrgencyBeforeCap(t *testing.T) {
+	// 32 idle tabs at the front, followed by urgent tabs at the tail (past the
+	// MaxAgentsPerNode=32 cutoff). All urgent tabs must survive the cap ahead
+	// of idle tabs, and the caller's input slice must not be mutated.
+	in := make([]Agent, 0, MaxAgentsPerNode+4)
+	for i := range MaxAgentsPerNode {
+		in = append(in, Agent{
+			Tab:   fmt.Sprintf("idle-%02d", i),
+			State: "idle",
+			Since: "2026-12-05T10:00:00Z",
+		})
+	}
+	in = append(in,
+		Agent{Tab: "work-1", State: "working", Since: "2026-12-05T10:01:00Z"},
+		Agent{Tab: "done-1", State: "done", Since: "2026-12-05T10:02:00Z"},
+		Agent{Tab: "err-1", State: "error", Since: "2026-12-05T10:03:00Z"},
+		Agent{Tab: "blk-1", State: "blocked", Kind: "permission", Since: "2026-12-05T10:04:00Z"},
+	)
+	orig := slices.Clone(in)
+
+	got, ok := SanitizeAgents(in)
+	if !ok {
+		t.Fatal("SanitizeAgents returned ok=false")
+	}
+	if !slices.Equal(in, orig) {
+		t.Fatal("SanitizeAgents mutated the caller's input slice")
+	}
+	if len(got) != MaxAgentsPerNode {
+		t.Fatalf("len(got) = %d, want %d", len(got), MaxAgentsPerNode)
+	}
+
+	wantFront := []string{"blk-1", "err-1", "done-1", "work-1"}
+	for i, wantTab := range wantFront {
+		if got[i].Tab != wantTab {
+			t.Fatalf("got[%d].Tab = %q (state=%s), want %q", i, got[i].Tab, got[i].State, wantTab)
+		}
+	}
+	// Remaining 28 slots are filled by idle-00..idle-27 (Tab ascending).
+	for i := len(wantFront); i < len(got); i++ {
+		wantTab := fmt.Sprintf("idle-%02d", i-len(wantFront))
+		if got[i].Tab != wantTab || got[i].State != "idle" {
+			t.Fatalf("got[%d] = %+v, want Tab=%q State=idle", i, got[i], wantTab)
+		}
+	}
+}
+
+func TestSanitizeAgentsUrgencyTieBreakers(t *testing.T) {
+	in := []Agent{
+		// idle: newest first, empty Since last
+		{Tab: "idle-empty", State: "idle"},
+		{Tab: "idle-old", State: "idle", Since: "2026-12-05T08:00:00Z"},
+		{Tab: "idle-new", State: "idle", Since: "2026-12-05T09:00:00Z"},
+
+		// working: newest first, empty Since last
+		{Tab: "work-empty", State: "working"},
+		{Tab: "work-old", State: "working", Since: "2026-12-05T08:00:00Z"},
+		{Tab: "work-new", State: "working", Since: "2026-12-05T09:00:00Z"},
+
+		// done: newest first, empty Since last, then Tab/Title ascending
+		{Tab: "done-empty", State: "done"},
+		{Tab: "done-old", State: "done", Since: "2026-12-05T08:00:00Z"},
+		{Tab: "done-tie", Title: "b", State: "done", Since: "2026-12-05T09:00:00Z"},
+		{Tab: "done-tie", Title: "a", State: "done", Since: "2026-12-05T09:00:00Z"},
+		{Tab: "done-new", State: "done", Since: "2026-12-05T10:00:00Z"},
+
+		// error: newest first, empty Since last
+		{Tab: "err-empty", State: "error"},
+		{Tab: "err-old", State: "error", Since: "2026-12-05T08:00:00Z"},
+		{Tab: "err-new", State: "error", Since: "2026-12-05T09:30:00Z"},
+
+		// blocked: oldest first (timezone-aware), empty Since last, then Tab ascending
+		{Tab: "blk-empty", State: "blocked", Kind: "question"},
+		{Tab: "blk-new", State: "blocked", Kind: "permission", Since: "2026-12-05T11:00:00Z"},
+		{Tab: "blk-tz-oldest", State: "blocked", Kind: "auth", Since: "2026-12-05T11:30:00+02:00"}, // 09:30:00Z
+		{Tab: "blk-mid-b", State: "blocked", Kind: "permission", Since: "2026-12-05T10:00:00Z"},
+		{Tab: "blk-mid-a", State: "blocked", Kind: "permission", Since: "2026-12-05T10:00:00Z"},
+	}
+
+	got, ok := SanitizeAgents(in)
+	if !ok {
+		t.Fatal("SanitizeAgents returned ok=false")
+	}
+
+	wantOrder := []struct {
+		tab   string
+		title string
+	}{
+		{"blk-tz-oldest", ""},
+		{"blk-mid-a", ""},
+		{"blk-mid-b", ""},
+		{"blk-new", ""},
+		{"blk-empty", ""},
+		{"err-new", ""},
+		{"err-old", ""},
+		{"err-empty", ""},
+		{"done-new", ""},
+		{"done-tie", "a"},
+		{"done-tie", "b"},
+		{"done-old", ""},
+		{"done-empty", ""},
+		{"work-new", ""},
+		{"work-old", ""},
+		{"work-empty", ""},
+		{"idle-new", ""},
+		{"idle-old", ""},
+		{"idle-empty", ""},
+	}
+	if len(got) != len(wantOrder) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(wantOrder))
+	}
+	for i, w := range wantOrder {
+		if got[i].Tab != w.tab || got[i].Title != w.title {
+			t.Errorf("pos %d: got (%q, %q, state=%s, since=%q), want (%q, %q)",
+				i, got[i].Tab, got[i].Title, got[i].State, got[i].Since, w.tab, w.title)
+		}
 	}
 }
 

@@ -677,6 +677,116 @@ func TestSealAgentsBlobFitsCapAndTrimsPrefix(t *testing.T) {
 	}
 }
 
+func TestSealAgentsBlobPreservesUrgentAgentsWhenTrimmingForCap(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const roomID = "calm-otter-42"
+
+	pad := func(prefix string, n int) string {
+		if len(prefix) >= n {
+			return prefix[:n]
+		}
+		return prefix + strings.Repeat("x", n-len(prefix))
+	}
+
+	// Build 32 max-size agents so the 8KB MaxAgentsBlobBytes cap must trim the
+	// tail. Put idle and working agents first, and urgent agents at the tail.
+	snap := make([]proto.Agent, 0, proto.MaxAgentsPerNode)
+	for i := range proto.MaxAgentsPerNode - 4 {
+		state := "idle"
+		if i%2 == 1 {
+			state = "working"
+		}
+		snap = append(snap, proto.Agent{
+			Tab:            pad(fmt.Sprintf("%s-%02d-", state, i), proto.MaxAgentFieldBytes),
+			Title:          pad(fmt.Sprintf("title-%02d-", i), proto.MaxAgentFieldBytes),
+			Workspace:      pad(fmt.Sprintf("ws-%02d-", i), proto.MaxAgentFieldBytes),
+			WorkspaceLabel: pad(fmt.Sprintf("label-%02d-", i), proto.MaxAgentFieldBytes),
+			State:          state,
+			Since:          "2026-12-05T10:00:00Z",
+		})
+	}
+	urgent := []proto.Agent{
+		{
+			Tab:            pad("done-latest-", proto.MaxAgentFieldBytes),
+			Title:          pad("title-done-", proto.MaxAgentFieldBytes),
+			Workspace:      pad("ws-done-", proto.MaxAgentFieldBytes),
+			WorkspaceLabel: pad("label-done-", proto.MaxAgentFieldBytes),
+			State:          "done",
+			Since:          "2026-12-05T10:05:00Z",
+		},
+		{
+			Tab:            pad("err-latest-", proto.MaxAgentFieldBytes),
+			Title:          pad("title-err-", proto.MaxAgentFieldBytes),
+			Workspace:      pad("ws-err-", proto.MaxAgentFieldBytes),
+			WorkspaceLabel: pad("label-err-", proto.MaxAgentFieldBytes),
+			State:          "error",
+			Since:          "2026-12-05T10:04:00Z",
+		},
+		{
+			Tab:            pad("blk-newer-", proto.MaxAgentFieldBytes),
+			Title:          pad("title-blk2-", proto.MaxAgentFieldBytes),
+			Workspace:      pad("ws-blk2-", proto.MaxAgentFieldBytes),
+			WorkspaceLabel: pad("label-blk2-", proto.MaxAgentFieldBytes),
+			State:          "blocked",
+			Kind:           "question",
+			Since:          "2026-12-05T10:03:00Z",
+		},
+		{
+			Tab:            pad("blk-oldest-", proto.MaxAgentFieldBytes),
+			Title:          pad("title-blk1-", proto.MaxAgentFieldBytes),
+			Workspace:      pad("ws-blk1-", proto.MaxAgentFieldBytes),
+			WorkspaceLabel: pad("label-blk1-", proto.MaxAgentFieldBytes),
+			State:          "blocked",
+			Kind:           "permission",
+			Since:          "2026-12-05T10:01:00Z",
+		},
+	}
+	snap = append(snap, urgent...)
+
+	blob, ok, err := sealAgentsBlob(snap, hostPriv, roomID, map[string]ed25519.PublicKey{recipFP: recipPub})
+	if err != nil || !ok || blob == nil {
+		t.Fatalf("sealAgentsBlob = (%+v, %v, %v), want non-nil blob, ok=true, err=nil", blob, ok, err)
+	}
+
+	raw, err := json.Marshal(blob)
+	if err != nil {
+		t.Fatalf("json.Marshal(blob): %v", err)
+	}
+	if len(raw) > proto.MaxAgentsBlobBytes {
+		t.Fatalf("marshaled blob size = %d, exceeds MaxAgentsBlobBytes (%d)", len(raw), proto.MaxAgentsBlobBytes)
+	}
+
+	got := openTestBlob(t, blob, hostPub, roomID, recipPriv, recipFP)
+	if len(got) < 4 || len(got) >= len(snap) {
+		t.Fatalf("len(got) = %d, want trimmed into [4, %d)", len(got), len(snap))
+	}
+
+	wantFront := []struct {
+		prefix string
+		state  string
+	}{
+		{"blk-oldest-", "blocked"},
+		{"blk-newer-", "blocked"},
+		{"err-latest-", "error"},
+		{"done-latest-", "done"},
+	}
+	for i, w := range wantFront {
+		if !strings.HasPrefix(got[i].Tab, w.prefix) || got[i].State != w.state {
+			t.Fatalf("got[%d] = (Tab=%q, State=%q), want prefix %q state %q", i, got[i].Tab, got[i].State, w.prefix, w.state)
+		}
+	}
+	// Remaining surviving entries should be working ahead of idle.
+	for i := 4; i < len(got); i++ {
+		if got[i].State != "working" && got[i].State != "idle" {
+			t.Fatalf("got[%d].State = %q, want working or idle", i, got[i].State)
+		}
+		if i > 4 && got[i-1].State == "idle" && got[i].State == "working" {
+			t.Fatalf("working agent at index %d appeared after idle agent at index %d", i, i-1)
+		}
+	}
+}
+
 func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

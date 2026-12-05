@@ -1,6 +1,8 @@
 package proto
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -54,34 +56,118 @@ func ValidAgentKind(state, kind string) bool {
 // ValidAgentSince reports whether since is either empty or a valid RFC3339
 // timestamp (within 64 bytes).
 func ValidAgentSince(s string) bool {
-	if s == "" {
-		return true
-	}
-	if len(s) > 64 {
-		return false
-	}
-	_, err := time.Parse(time.RFC3339, s)
-	return err == nil
+	_, _, ok := parseAgentSince(s)
+	return ok
 }
 
-// SanitizeAgents validates and bounds a node's agent snapshot on the node
-// before sealing (the edge is a blind relay): checks every agent's state, kind,
-// and RFC3339 since BEFORE capping the list to MaxAgentsPerNode (32), then
-// strips control bytes from and truncates tab/title/workspace/workspace_label
-// to MaxAgentFieldBytes (120 bytes, UTF-8 safe). If any entry has an invalid
-// state, kind, or since, ok is false and the caller must drop the message.
-func SanitizeAgents(in []Agent) ([]Agent, bool) {
-	for _, a := range in {
-		if !ValidAgentState(a.State) || !ValidAgentKind(a.State, a.Kind) || !ValidAgentSince(a.Since) {
-			return nil, false
+func parseAgentSince(s string) (time.Time, bool, bool) {
+	if s == "" {
+		return time.Time{}, false, true
+	}
+	if len(s) > 64 {
+		return time.Time{}, false, false
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, false, false
+	}
+	return t, true, true
+}
+
+func agentStateRank(state string) int {
+	switch state {
+	case "blocked":
+		return 0
+	case "error":
+		return 1
+	case "done":
+		return 2
+	case "working":
+		return 3
+	case "idle":
+		return 4
+	default:
+		return 5
+	}
+}
+
+type rankedAgent struct {
+	agent    Agent
+	rank     int
+	since    time.Time
+	hasSince bool
+}
+
+func compareRankedAgents(a, b rankedAgent) int {
+	if c := cmp.Compare(a.rank, b.rank); c != 0 {
+		return c
+	}
+	if a.hasSince != b.hasSince {
+		if a.hasSince {
+			return -1
+		}
+		return 1
+	}
+	if a.hasSince {
+		var c int
+		if a.agent.State == "blocked" {
+			// Oldest first: longest-waiting blocked agent preserved first.
+			c = a.since.Compare(b.since)
+		} else {
+			// Newest first for error, done, working, idle.
+			c = b.since.Compare(a.since)
+		}
+		if c != 0 {
+			return c
 		}
 	}
-	n := len(in)
+	if c := cmp.Compare(a.agent.Tab, b.agent.Tab); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.agent.Title, b.agent.Title)
+}
+
+// SanitizeAgents validates, prioritizes, and bounds a node's agent snapshot on
+// the node before sealing (the edge is a blind relay): checks every agent's
+// state, kind, and RFC3339 since BEFORE sorting and capping the list to
+// MaxAgentsPerNode (32), then strips control bytes from and truncates
+// tab/title/workspace/workspace_label to MaxAgentFieldBytes (120 bytes, UTF-8
+// safe).
+//
+// Agents are sorted on a copy (the caller's slice is not mutated) by attention
+// urgency before capping so urgent agents are never dropped behind less urgent
+// tabs when MaxAgentsPerNode or MaxAgentsBlobBytes trims the tail:
+//   - State: blocked < error < done < working < idle
+//   - Within blocked: oldest Since first (longest waiting preserved first)
+//   - Within error, done, working, idle: newest Since first
+//   - Empty Since sorts after non-empty Since
+//   - Tie-break: Tab ascending, then Title ascending
+//
+// If any entry has an invalid state, kind, or since, ok is false and the caller
+// must drop the message.
+func SanitizeAgents(in []Agent) ([]Agent, bool) {
+	ranked := make([]rankedAgent, len(in))
+	for i, a := range in {
+		t, hasSince, ok := parseAgentSince(a.Since)
+		if !ValidAgentState(a.State) || !ValidAgentKind(a.State, a.Kind) || !ok {
+			return nil, false
+		}
+		ranked[i] = rankedAgent{
+			agent:    a,
+			rank:     agentStateRank(a.State),
+			since:    t,
+			hasSince: hasSince,
+		}
+	}
+	slices.SortStableFunc(ranked, compareRankedAgents)
+
+	n := len(ranked)
 	if n > MaxAgentsPerNode {
 		n = MaxAgentsPerNode
 	}
 	out := make([]Agent, 0, n)
-	for _, a := range in[:n] {
+	for _, r := range ranked[:n] {
+		a := r.agent
 		out = append(out, Agent{
 			Tab:            cleanAgentField(a.Tab, MaxAgentFieldBytes),
 			Title:          cleanAgentField(a.Title, MaxAgentFieldBytes),
