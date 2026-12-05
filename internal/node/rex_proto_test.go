@@ -964,3 +964,100 @@ func TestSessionRunProtoEmitsAttachNoticeFirst(t *testing.T) {
 		t.Fatal("session did not finish after hangup")
 	}
 }
+
+type ctxBlockingProtoSource struct {
+	entered   chan struct{}
+	ctxErr    chan error
+	callCount int
+	mu        sync.Mutex
+}
+
+func (s *ctxBlockingProtoSource) source(ctx context.Context, _ muxQuery, _ string) (protoStream, error) {
+	s.mu.Lock()
+	s.callCount++
+	s.mu.Unlock()
+	select {
+	case <-s.entered:
+	default:
+		close(s.entered)
+	}
+	<-ctx.Done()
+	s.ctxErr <- ctx.Err()
+	return nil, ctx.Err()
+}
+
+// TestRunProtoHangupCancelsSourceContext verifies that caller hangup cancels
+// the context passed to src.source(...) so an in-flight Rex WebSocket dial or
+// handshake aborts immediately instead of blocking forever.
+func TestRunProtoHangupCancelsSourceContext(t *testing.T) {
+	t.Run("during_source", func(t *testing.T) {
+		src := &ctxBlockingProtoSource{
+			entered: make(chan struct{}),
+			ctxErr:  make(chan error, 1),
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 90, Rows: 30},
+			done: make(chan struct{}),
+		}
+
+		go sess.runProto(src)
+
+		select {
+		case <-src.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runProto to enter src.source")
+		}
+
+		sess.hangup()
+
+		select {
+		case err := <-src.ctxErr:
+			if err != context.Canceled {
+				t.Fatalf("src.source ctx.Err() = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("hangup did not cancel src.source context")
+		}
+
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after hangup cancelled src.source")
+		}
+	})
+
+	t.Run("before_runProto", func(t *testing.T) {
+		src := &ctxBlockingProtoSource{
+			entered: make(chan struct{}),
+			ctxErr:  make(chan error, 1),
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 90, Rows: 30},
+			done: make(chan struct{}),
+		}
+
+		sess.hangup()
+		go sess.runProto(src)
+
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish when hung up before runProto")
+		}
+
+		src.mu.Lock()
+		calls := src.callCount
+		src.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("src.source called %d times after pre-hangup, want 0", calls)
+		}
+	})
+}

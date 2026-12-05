@@ -46,9 +46,11 @@ type session struct {
 	// proto holds the active in-process terminal stream when the session is
 	// backed by a protoSource provider (e.g. rex) instead of a child process.
 	// protoSwitch carries a newly selected unit ID from tabAction("select") so
-	// runProto restarts the stream on the new block. Guarded by mu.
+	// runProto restarts the stream on the new block. protoCancel cancels an
+	// in-flight src.source(ctx, ...) dial when hangup fires. Guarded by mu.
 	proto       protoStream
 	protoSwitch chan string
+	protoCancel context.CancelFunc
 
 	// ptySwitch is the shell-attach analogue of protoSwitch: it carries a newly
 	// selected unit ID from tabAction("select") so runMuxAttach re-execs the
@@ -479,9 +481,18 @@ func (s *session) runProto(src protoSource) {
 		defer s.cs.clearShell(s)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	switchCh := make(chan string, 1)
 	s.mu.Lock()
+	if s.hangingUp {
+		s.mu.Unlock()
+		s.finish(nil)
+		return
+	}
 	s.protoSwitch = switchCh
+	s.protoCancel = cancel
 	unit := s.selectedUnit
 	s.mu.Unlock()
 
@@ -490,6 +501,7 @@ func (s *session) runProto(src protoSource) {
 		ps := s.proto
 		s.proto = nil
 		s.protoSwitch = nil
+		s.protoCancel = nil
 		s.mu.Unlock()
 		if ps != nil {
 			_ = ps.Close()
@@ -518,8 +530,15 @@ func (s *session) runProto(src protoSource) {
 
 	for {
 		q := s.term().muxQuery(false)
-		stream, err := src.source(context.Background(), q, unit)
+		stream, err := src.source(ctx, q, unit)
 		if err != nil {
+			s.mu.Lock()
+			hangingUp := s.hangingUp
+			s.mu.Unlock()
+			if hangingUp {
+				s.finish(nil)
+				return
+			}
 			s.finish(err)
 			return
 		}
@@ -993,7 +1012,11 @@ func (s *session) hangup() {
 	s.hangingUp = true
 	cmd := s.cmd
 	ps := s.proto
+	cancel := s.protoCancel
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if cmd != nil && cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
 	}

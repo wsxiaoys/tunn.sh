@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
@@ -10,6 +9,7 @@ import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -444,6 +444,125 @@ void main() {
         throwsA(isA<AppFailure>()),
       );
       expect(backend.starts, isEmpty);
+    });
+
+    test('disposes route on connect error and stops the bridge', () async {
+      // Bind and immediately close a loopback socket so we get a port that
+      // refuses connections.
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final deadPort = probe.port;
+      await probe.close();
+
+      final backend = FakeTunnDialBackend('{"addr":"127.0.0.1:$deadPort"}');
+      late ValueNotifier<TunnelRoute?> createdRoute;
+      final dial = NativeTunnDial(
+        backend,
+        createRoute: () {
+          createdRoute = ValueNotifier<TunnelRoute?>(null);
+          return createdRoute;
+        },
+      );
+
+      await expectLater(
+        dial.connect(
+          const TunnDialTarget(
+            relay: 'tunn.sh',
+            relayPort: 22,
+            target: 'tunn.sh+gpu',
+          ),
+          keyPem: 'KEY',
+          timeout: const Duration(seconds: 2),
+        ),
+        throwsA(isA<AppFailure>()),
+      );
+
+      expect(backend.stops, ['127.0.0.1:$deadPort']);
+      // A disposed ValueNotifier throws when a listener is added.
+      expect(
+        () => createdRoute.addListener(() {}),
+        throwsA(
+          isA<Error>().having(
+            (e) => e.toString(),
+            'message',
+            contains('was used after being disposed'),
+          ),
+        ),
+      );
+    });
+
+    test('disposes route on close and tolerates double close/destroy',
+        () async {
+      final server = await _echoServer();
+      addTearDown(server.close);
+      final backend = FakeTunnDialBackend(
+        '{"addr":"127.0.0.1:${server.port}"}',
+        statusReply: '{"state":"ready","route":"relay"}',
+      );
+      final dial = NativeTunnDial(
+        backend,
+        routePollInterval: const Duration(milliseconds: 5),
+      );
+
+      final socket = await dial.connect(
+        const TunnDialTarget(
+          relay: 'tunn.sh',
+          relayPort: 22,
+          target: 'tunn.sh+gpu',
+        ),
+        keyPem: 'KEY',
+        timeout: const Duration(seconds: 5),
+      ) as TunnDialSocket;
+
+      await socket.close();
+      expect(
+        () => socket.route.addListener(() {}),
+        throwsA(
+          isA<Error>().having(
+            (e) => e.toString(),
+            'message',
+            contains('was used after being disposed'),
+          ),
+        ),
+      );
+
+      // Repeated close and destroy calls must be no-ops, never throwing
+      // "A ValueNotifier was used after being disposed".
+      await socket.close();
+      socket.destroy();
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(backend.stops, ['127.0.0.1:${server.port}']);
+    });
+
+    test('disposes route on destroy and tolerates double destroy/close',
+        () async {
+      final route = ValueNotifier<TunnelRoute?>(null);
+      var stops = 0;
+      var closes = 0;
+      final socket = TunnDialSocket(
+        inner: FakeSocket(),
+        stop: () => stops += 1,
+        route: route,
+        onClose: () => closes += 1,
+      );
+
+      socket.destroy();
+      expect(
+        () => route.addListener(() {}),
+        throwsA(
+          isA<Error>().having(
+            (e) => e.toString(),
+            'message',
+            contains('was used after being disposed'),
+          ),
+        ),
+      );
+      expect(stops, 1);
+      expect(closes, 1);
+
+      socket.destroy();
+      await socket.close();
+      expect(stops, 1);
+      expect(closes, 1);
     });
   });
 
