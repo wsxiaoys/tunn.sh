@@ -83,7 +83,16 @@ var muxers = []muxProvider{
 	{herdrMuxer{}, kindPipeTUI},
 	{zellijMuxer{}, kindPipeTUI},
 	{hcMuxer{}, kindSpeakCore},
+	{rexMuxer{}, kindSpeakCore},
 }
+
+// hostedCore is a provider whose core runs the node's terminal inside itself:
+// the node recognises it from the markers the core sets in the environment of
+// every terminal it opens, even when the core ships no --shell client (rex).
+type hostedCore interface{ hostEnv() []string }
+
+// environ returns the node's environment; a test replaces it.
+var environ = os.Environ
 
 // nestingEnv reports whether k belongs to tunn.sh itself or to a terminal
 // multiplexer the daemon may have been started inside. A child must not
@@ -126,6 +135,25 @@ func activeMuxer(ctx context.Context, q muxQuery) Muxer {
 			}
 		}
 		return m
+	}
+	if env := environ(); len(env) > 0 {
+		keys := make(map[string]struct{}, len(env))
+		for _, kv := range env {
+			if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+				keys[k] = struct{}{}
+			}
+		}
+		for _, m := range muxers {
+			hc, ok := m.Muxer.(hostedCore)
+			if !ok {
+				continue
+			}
+			for _, k := range hc.hostEnv() {
+				if _, ok := keys[k]; ok {
+					return m
+				}
+			}
+		}
 	}
 	return nil
 }

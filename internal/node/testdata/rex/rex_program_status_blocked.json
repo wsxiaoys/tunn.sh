@@ -1,0 +1,1 @@
+{"records":[{"state":"blocked","kind":"permission","app":"claude","effective_app":"claude","msg":"approve Write: /tmp/rex-fixture.txt","updated_at":"2026-12-05T08:11:07.188953687Z","owner":{"pid":3250,"name":"dash"}}]}

@@ -120,18 +120,25 @@ func TestChooseModelOtherIgnoresEmpty(t *testing.T) {
 func TestShellChoicesListsMuxersThenShellThenOther(t *testing.T) {
 	t.Setenv("SHELL", "/bin/zsh")
 
+	var attachable []muxProvider
+	for _, m := range muxers {
+		if m.AttachCmd() != "" {
+			attachable = append(attachable, m)
+		}
+	}
+
 	choices := shellChoices()
-	if len(choices) != len(muxers)+2 {
-		t.Fatalf("%d choices, want %d muxers + login + other", len(choices), len(muxers))
+	if len(choices) != len(attachable)+2 {
+		t.Fatalf("%d choices, want %d attachable muxers + login + other", len(choices), len(attachable))
 	}
 	// The value is each muxer's attach-or-create invocation, not its bare
 	// name: picking zellij must land back in the one session.
-	for i, m := range muxers {
+	for i, m := range attachable {
 		if choices[i].label != m.Name() || choices[i].value != m.AttachCmd() {
 			t.Errorf("choice %d = %+v, want label %q value %q", i, choices[i], m.Name(), m.AttachCmd())
 		}
 	}
-	login := choices[len(muxers)]
+	login := choices[len(attachable)]
 	if login.label != "zsh" || login.value != "" {
 		t.Errorf("login choice = %+v, want label zsh value \"\"", login)
 	}

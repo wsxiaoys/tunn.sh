@@ -55,6 +55,9 @@ func ChooseShell(preselect string) (command string, ok bool, err error) {
 func shellChoices() []shellChoice {
 	var out []shellChoice
 	for _, m := range muxers {
+		if m.AttachCmd() == "" {
+			continue
+		}
 		note := "not installed"
 		if _, err := exec.LookPath(m.Name()); err == nil {
 			note = "installed"
