@@ -560,5 +560,99 @@ void main() {
         expect(toolbar, findsOneWidget);
       },
     );
+
+    testWidgets(
+      'selection and handles stay aligned with the touch point after CSI 3 J (clearScrollback)',
+      (tester) async {
+        final env = await pumpTerminal(
+          tester,
+          lines: 60,
+          line: (i) => 'row$i target$i',
+        );
+        final render = tester
+            .state<TerminalViewState>(find.byType(TerminalView))
+            .renderTerminal;
+        final cell = render.cellSize;
+
+        // Clear scrollback via CSI 3 J (ED 3), as clear / tmux / TUIs do.
+        expect(env.terminal.buffer.scrollBack, greaterThan(0));
+        env.terminal.write('\x1b[3J');
+        await tester.pump();
+        await tester.pump();
+        expect(env.terminal.buffer.scrollBack, 0);
+
+        // Select a word on visible row 5 and verify both the selected row and
+        // handle position match row 5 (not shifted down by the trimmed count).
+        const targetRow = 5;
+        final touchLocal = Offset(
+          cell.width * 2.0,
+          cell.height * targetRow + cell.height / 2,
+        );
+        render.selectWord(touchLocal);
+        await tester.pump();
+
+        final selection = env.controller.selection!;
+        expect(selection.begin.y, targetRow);
+        expect(selection.end.y, targetRow);
+
+        final expectedAnchorY =
+            render.localToGlobal(Offset(0, cell.height * (targetRow + 1))).dy;
+        expect(
+          render.selectionStartHandleOffset!.dy,
+          closeTo(expectedAnchorY, 1.0),
+        );
+
+        // Dragging the end handle down to row 8 lands on row 8.
+        const dragRow = 8;
+        final endCenter = handleCircle(render.selectionEndHandleOffset!);
+        await dragHandle(
+          tester,
+          endCenter,
+          render
+              .localToGlobal(
+                Offset(
+                  cell.width * 8.0,
+                  cell.height * dragRow + cell.height / 2,
+                ),
+              )
+              .translate(0.0, 11.0),
+        );
+        expect(env.controller.selection!.end.y, dragRow);
+      },
+    );
+
+    testWidgets(
+      'reflow after clearScrollback keeps buffer lines and selection indices intact',
+      (tester) async {
+        final env = await pumpTerminal(
+          tester,
+          lines: 60,
+          line: (i) => 'row$i alpha bravo',
+        );
+        env.terminal.write('\x1b[3J');
+        await tester.pump();
+
+        // Trigger reflow (replaceWith) while _startIndex != 0.
+        env.terminal.resize(
+          env.terminal.viewWidth + 4,
+          env.terminal.viewHeight,
+        );
+        await tester.pump();
+
+        final render = tester
+            .state<TerminalViewState>(find.byType(TerminalView))
+            .renderTerminal;
+        final cell = render.cellSize;
+        const targetRow = 4;
+        render.selectWord(
+          Offset(cell.width * 1.0, cell.height * targetRow + cell.height / 2),
+        );
+        await tester.pump();
+
+        expect(env.controller.selection, isNotNull);
+        expect(env.controller.selection!.begin.y, targetRow);
+        expect(env.controller.selection!.end.y, targetRow);
+      },
+    );
   });
 }
