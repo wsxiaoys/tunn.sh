@@ -7,7 +7,9 @@ import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/data/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 
@@ -220,41 +222,57 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
       body: TunnBackdrop(
         palette: widget.palette,
         child: SafeArea(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(
-              TunnSpace.lg,
-              TunnSpace.md,
-              TunnSpace.lg,
-              TunnSpace.xxl,
-            ),
-            children: [
-              const TunnSectionLabel('Local network'),
-              const SizedBox(height: TunnSpace.md),
-              _NetcheckCard(
-                palette: widget.palette,
-                loading: _netcheckLoading,
-                result: _netcheck,
-                error: _netcheckError,
-                onReload: () => unawaited(_runNetcheck()),
-              ),
-              const SizedBox(height: TunnSpace.xl),
-              const TunnSectionLabel('Nodes'),
-              const SizedBox(height: TunnSpace.md),
-              if (_pings.isEmpty)
-                const _EmptyOnlineNodes()
-              else
-                for (final ping in _pings) ...[
-                  _NodePingCard(
-                    key: ValueKey('room-info-node-${ping.node.name}'),
+          child: ListenableBuilder(
+            listenable: _controller,
+            builder: (context, _) {
+              final pinnedHostKey = _controller.relay.hostKey.trim();
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(
+                  TunnSpace.lg,
+                  TunnSpace.md,
+                  TunnSpace.lg,
+                  TunnSpace.xxl,
+                ),
+                children: [
+                  const TunnSectionLabel('Local network'),
+                  const SizedBox(height: TunnSpace.md),
+                  _NetcheckCard(
                     palette: widget.palette,
-                    ping: ping,
-                    onPing: () => _ping(ping),
-                    onToggle: () =>
-                        _setState(() => ping.expanded = !ping.expanded),
+                    loading: _netcheckLoading,
+                    result: _netcheck,
+                    error: _netcheckError,
+                    onReload: () => unawaited(_runNetcheck()),
                   ),
-                  const SizedBox(height: TunnSpace.sm),
+                  if (pinnedHostKey.isNotEmpty) ...[
+                    const SizedBox(height: TunnSpace.sm),
+                    _RelayHostKeyCard(
+                      endpoint: _controller.relay.endpoint,
+                      fingerprint: formatSshHostKeyFingerprint(pinnedHostKey),
+                      onReset: () => unawaited(
+                        confirmResetRelayHostKey(context, _controller),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: TunnSpace.xl),
+                  const TunnSectionLabel('Nodes'),
+                  const SizedBox(height: TunnSpace.md),
+                  if (_pings.isEmpty)
+                    const _EmptyOnlineNodes()
+                  else
+                    for (final ping in _pings) ...[
+                      _NodePingCard(
+                        key: ValueKey('room-info-node-${ping.node.name}'),
+                        palette: widget.palette,
+                        ping: ping,
+                        onPing: () => _ping(ping),
+                        onToggle: () =>
+                            _setState(() => ping.expanded = !ping.expanded),
+                      ),
+                      const SizedBox(height: TunnSpace.sm),
+                    ],
                 ],
-            ],
+              );
+            },
           ),
         ),
       ),
@@ -786,6 +804,73 @@ class _RouteRow extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _RelayHostKeyCard extends StatelessWidget {
+  const _RelayHostKeyCard({
+    required this.endpoint,
+    required this.fingerprint,
+    required this.onReset,
+  });
+
+  final String endpoint;
+  final String fingerprint;
+  final VoidCallback onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Card(
+      key: const ValueKey('room-info-relay-host-key'),
+      elevation: 0,
+      color: scheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+          TunnSpace.lg,
+          TunnSpace.sm,
+          TunnSpace.sm,
+          TunnSpace.sm,
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Relay host key · $endpoint',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    fingerprint,
+                    key: const ValueKey('room-info-relay-host-key-fingerprint'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: TunnSpace.sm),
+            TextButton(
+              key: const ValueKey('room-info-relay-host-key-reset'),
+              onPressed: onReset,
+              child: const Text('Reset'),
+            ),
+          ],
+        ),
       ),
     );
   }

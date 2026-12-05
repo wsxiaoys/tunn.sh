@@ -4,6 +4,7 @@ import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/presentation/pairing_scanner_page.dart';
+import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -156,7 +157,14 @@ class _OnboardingPageState extends State<OnboardingPage> {
                         const Spacer(flex: 2),
                         const _Header(),
                         const SizedBox(height: TunnSpace.xxl),
-                        _PairingPanel(errors: errors, actions: actions),
+                        _PairingPanel(
+                          errors: errors,
+                          actions: actions,
+                          showHostKeyReset: controller.isHostKeyMismatch,
+                          onResetHostKey: () => unawaited(
+                            confirmResetRelayHostKey(context, controller),
+                          ),
+                        ),
                         if (showDemo) ...[
                           const SizedBox(height: TunnSpace.md),
                           _DemoEntry(onOpenDemo: widget.onOpenDemo!),
@@ -267,10 +275,17 @@ class _Header extends StatelessWidget {
 /// `ssh tunn.sh` on top, a hairline, then whatever finishes them — the scan and
 /// paste actions, or the pairing in flight — with any error just below.
 class _PairingPanel extends StatelessWidget {
-  const _PairingPanel({required this.errors, required this.actions});
+  const _PairingPanel({
+    required this.errors,
+    required this.actions,
+    required this.showHostKeyReset,
+    required this.onResetHostKey,
+  });
 
   final List<String> errors;
   final Widget actions;
+  final bool showHostKeyReset;
+  final VoidCallback onResetHostKey;
 
   @override
   Widget build(BuildContext context) {
@@ -303,6 +318,10 @@ class _PairingPanel extends StatelessWidget {
                 for (final error in errors) ...[
                   const SizedBox(height: TunnSpace.md),
                   _ErrorBanner(message: error),
+                ],
+                if (showHostKeyReset) ...[
+                  const SizedBox(height: TunnSpace.md),
+                  RelayHostKeyMismatchNotice(onResetHostKey: onResetHostKey),
                 ],
               ],
             ),

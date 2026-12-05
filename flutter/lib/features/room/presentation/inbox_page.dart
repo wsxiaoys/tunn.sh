@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
+import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
@@ -76,8 +79,11 @@ class InboxPage extends StatelessWidget {
       if (controller.status == RoomStatus.error) {
         return _InboxErrorState(
           message: controller.errorMessage ?? 'Could not load the room.',
+          isHostKeyMismatch: controller.isHostKeyMismatch,
           onRetry: controller.refresh,
           onReenroll: controller.showOnboarding,
+          onResetHostKey: () =>
+              unawaited(confirmResetRelayHostKey(context, controller)),
         );
       }
       return const Center(child: CircularProgressIndicator());
@@ -142,6 +148,13 @@ class InboxPage extends StatelessWidget {
               controller.errorMessage!,
               style: TextStyle(color: colorScheme.error),
             ),
+            if (controller.isHostKeyMismatch) ...[
+              const SizedBox(height: TunnSpace.sm),
+              RelayHostKeyMismatchNotice(
+                onResetHostKey: () =>
+                    unawaited(confirmResetRelayHostKey(context, controller)),
+              ),
+            ],
           ],
         ],
       ),
@@ -326,17 +339,22 @@ class _InboxZeroState extends StatelessWidget {
 class _InboxErrorState extends StatelessWidget {
   const _InboxErrorState({
     required this.message,
+    required this.isHostKeyMismatch,
     required this.onRetry,
     required this.onReenroll,
+    required this.onResetHostKey,
   });
 
   final String message;
+  final bool isHostKeyMismatch;
   final VoidCallback onRetry;
   final VoidCallback onReenroll;
+  final VoidCallback onResetHostKey;
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -346,15 +364,34 @@ class _InboxErrorState extends StatelessWidget {
             Icon(Icons.cloud_off_rounded, size: 40, color: colorScheme.error),
             const SizedBox(height: 12),
             Text(message, textAlign: TextAlign.center),
+            if (isHostKeyMismatch) ...[
+              const SizedBox(height: 8),
+              Text(
+                relayHostKeyMismatchHint,
+                key: const ValueKey('room-error-host-key-hint'),
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                  height: 1.35,
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 8,
+              runSpacing: 8,
               children: [
                 TextButton(
                   onPressed: onReenroll,
                   child: const Text('Re-enroll'),
                 ),
-                const SizedBox(width: 8),
+                if (isHostKeyMismatch)
+                  OutlinedButton(
+                    key: const ValueKey('room-error-reset-host-key'),
+                    onPressed: onResetHostKey,
+                    child: const Text('Reset host key'),
+                  ),
                 FilledButton(onPressed: onRetry, child: const Text('Retry')),
               ],
             ),

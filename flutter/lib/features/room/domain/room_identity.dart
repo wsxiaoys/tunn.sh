@@ -1,3 +1,27 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+
+/// Formats an OpenSSH `authorized_keys` line (`<type> <base64> [comment]`) as
+/// its `SHA256:<base64>` fingerprint (matching `ssh-keygen -lf`), or falls back
+/// to the trimmed key line if the base64 blob cannot be decoded.
+String formatSshHostKeyFingerprint(String hostKey) {
+  final trimmed = hostKey.trim();
+  if (trimmed.isEmpty) return '';
+  final parts = trimmed.split(RegExp(r'\s+'));
+  if (parts.length >= 2) {
+    try {
+      final blob = base64Decode(parts[1]);
+      final digest = sha256.convert(blob).bytes;
+      final encoded = base64Encode(digest).replaceAll('=', '');
+      return 'SHA256:$encoded';
+    } on FormatException {
+      // Fall through to raw trimmed line.
+    }
+  }
+  return trimmed;
+}
+
 /// Where the relay lives. Defaults to the hosted service (`tunn.sh:22`); a
 /// self-hosted relay sets only host/port. [hostKey] holds the relay's pinned
 /// OpenSSH `authorized_keys` line learned via TOFU on the first successful
