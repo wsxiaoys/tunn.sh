@@ -220,8 +220,10 @@ fi
 
 skip_dial=${TUNN_IOS_SKIP_DIAL:-}
 xcframework=$flutter_dir/ios/Frameworks/TunnDial.xcframework
-# A dry run does not build, so it does not require the built engine.
-if [ "$skip_dial" != 1 ] && [ "$dry_run" != 1 ]; then
+# When skipping the dial engine rebuild on a real release, require the
+# prebuilt xcframework to already be present (a normal run builds it below;
+# a dry run does not build at all).
+if [ "$skip_dial" = 1 ] && [ "$dry_run" != 1 ]; then
 	if [ ! -e "$xcframework" ]; then
 		echo "release-ios: $xcframework: missing (run \`make dial-lib-ios\`)" >&2
 		exit 1
