@@ -135,11 +135,23 @@ void main() {
     await settle(tester);
   }
 
-  Future<void> openBrowser(WidgetTester tester) async {
-    if (find.byKey(const ValueKey('room-browser-entry')).evaluate().isEmpty) {
-      await openRoomTab(tester);
+  Future<void> openBrowserTab(WidgetTester tester) async {
+    await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
+    await settle(tester);
+  }
+
+  Future<void> openBrowser(
+    WidgetTester tester, {
+    String address = 'laptop:3000',
+  }) async {
+    if (find.byKey(const ValueKey('browser-hub-address-input')).evaluate().isEmpty) {
+      await openBrowserTab(tester);
     }
-    await tester.tap(find.byKey(const ValueKey('room-browser-entry')));
+    await tester.enterText(
+      find.byKey(const ValueKey('browser-hub-address-input')),
+      address,
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.go);
     await settle(tester);
   }
 
@@ -167,7 +179,8 @@ void main() {
     await sendLifecycle(tester, 'AppLifecycleState.resumed');
   }
 
-  testWidgets('opening the Browser starts the proxy for the room',
+  testWidgets(
+      'switching to the Browser tab is lazy; opening a page starts the proxy',
       (tester) async {
     final controller = await readyController();
 
@@ -175,8 +188,15 @@ void main() {
     await settle(tester);
     expect(backend.starts, isEmpty);
 
+    // Switching to the Browser tab does NOT start the proxy.
+    await openBrowserTab(tester);
+    expect(backend.starts, isEmpty);
+    expect(proxy.isRunning, isFalse);
+
+    // Opening a URL pushes BrowserPage and starts the proxy.
     await openBrowser(tester);
 
+    expect(find.byType(BrowserPage), findsOneWidget);
     expect(backend.starts, hasLength(1));
     final start = backend.starts.single;
     expect(start['relay'], 'tunn.sh');
@@ -297,7 +317,7 @@ void main() {
     expect(proxy.isRunning, isFalse);
   });
 
-  testWidgets('the persisted Browser history loads into the home state',
+  testWidgets('the persisted Browser history loads into the Browser tab without starting the proxy',
       (tester) async {
     final storage = BrowserStorageRepository(MemoryKvStore());
     await storage.saveBookmarks([
@@ -312,8 +332,9 @@ void main() {
 
     await tester.pumpWidget(shell(controller, browserStorage: storage));
     await settle(tester);
-    await openBrowser(tester);
+    await openBrowserTab(tester);
 
+    expect(backend.starts, isEmpty);
     expect(find.text('BOOKMARKS'), findsOneWidget);
     expect(find.text('Box dev'), findsOneWidget);
     // The Recent list shows the clean host form, without the scheme.
@@ -328,14 +349,7 @@ void main() {
     await settle(tester);
     await openBrowser(tester);
 
-    // No tabs yet — the home state is showing.
-    expect(tabBadge('0'), findsOneWidget);
-
-    // Open a tab from the tab switcher.
-    await tester.tap(find.byTooltip('Tabs'));
-    await settle(tester);
-    await tester.tap(find.text('New tab'));
-    await settle(tester);
+    // One tab is open from submitting laptop:3000.
     expect(tabBadge('1'), findsOneWidget);
 
     // Leave the Browser with the system back (the header has no back button;
@@ -343,8 +357,14 @@ void main() {
     await tester.binding.handlePopRoute();
     await settle(tester);
 
-    // Re-open: the tab is still there (the workspace lives on the shell).
-    await openBrowser(tester);
+    // Back on BrowserHubPage: the Open tabs section shows the open tab.
+    expect(find.text('OPEN TABS'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-hub-tab:tab-0')), findsOneWidget);
+
+    // Tap the open tab row to resume BrowserPage with the same tab.
+    await tester.tap(find.byKey(const ValueKey('browser-hub-tab:tab-0')));
+    await settle(tester);
+    expect(find.byType(BrowserPage), findsOneWidget);
     expect(tabBadge('1'), findsOneWidget);
   });
 

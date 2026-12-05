@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
@@ -34,7 +33,6 @@ class RoomPage extends StatelessWidget {
     required this.onLock,
     required this.onDisconnect,
     this.browser,
-    this.onOpenBrowser,
     super.key,
   });
 
@@ -57,13 +55,9 @@ class RoomPage extends StatelessWidget {
   /// screen. The shell tears down live sessions and browser tabs first.
   final VoidCallback onDisconnect;
 
-  /// The room-wide Browser workspace, so the room-level entry can name the
-  /// active tab. Null hides the entry.
+  /// The room-wide Browser workspace, passed to the app bar menu so Disconnect
+  /// can warn when browser tabs are open.
   final BrowserWorkspaceController? browser;
-
-  /// Opens the room-wide Browser (online nodes and recent URLs as its home
-  /// state, plus any open tabs). Null hides the room-level entry.
-  final VoidCallback? onOpenBrowser;
 
   @override
   Widget build(BuildContext context) {
@@ -87,7 +81,6 @@ class RoomPage extends StatelessWidget {
             listenable: Listenable.merge([
               controller,
               workspace,
-              ?browser,
             ]),
             builder: (context, _) => _buildBody(context),
           ),
@@ -154,11 +147,7 @@ class RoomPage extends StatelessWidget {
         ),
         children: [
           _RoomHeader(room: room, onTap: onOpenRoomInfo),
-          const SizedBox(height: 12),
-          if (browser != null && onOpenBrowser != null) ...[
-            _BrowserEntry(browser: browser!, onTap: onOpenBrowser!),
-            const SizedBox(height: TunnSpace.xl),
-          ],
+          const SizedBox(height: TunnSpace.xl),
           Row(
             children: [
               const TunnSectionLabel('Nodes'),
@@ -286,59 +275,6 @@ class _RoomHeader extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// The room-level Browser entry, shown directly under the room header.
-///
-/// It is the single Browser affordance for the room: the browser spans every
-/// node (`*.tunn`), so node cards stay terminal-only, and the entry names the
-/// page open in the active tab.
-class _BrowserEntry extends StatelessWidget {
-  const _BrowserEntry({required this.browser, required this.onTap});
-
-  final BrowserWorkspaceController browser;
-  final VoidCallback onTap;
-
-  String _subtitle() {
-    if (browser.tabCount == 0) {
-      return 'Every node in this room, one browser';
-    }
-    final title = browser.title;
-    if (title.isNotEmpty) {
-      return title;
-    }
-    final host = browserHostOf(browser.url);
-    if (host != null) {
-      return host;
-    }
-    return 'No page open yet';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return ListenableBuilder(
-      listenable: browser,
-      builder: (context, _) {
-        return TunnListRow(
-          key: const ValueKey('room-browser-entry'),
-          onTap: onTap,
-          leading: TunnIconWell.icon(
-            Icons.public_rounded,
-            tint: theme.colorScheme.primary,
-          ),
-          title: 'Browser',
-          subtitle: _subtitle(),
-          trailing: [
-            Icon(
-              Icons.chevron_right_rounded,
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ],
-        );
-      },
     );
   }
 }
