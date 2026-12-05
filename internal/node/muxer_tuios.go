@@ -64,8 +64,8 @@ type tuiosWindow struct {
 
 // Tabs lists tuios's windows as units (empty WorkspaceLabel). The session from
 // --shell is targeted with -s; with none, tuios's most recently active session
-// answers. Active follows the session's remembered pick (q.unit), else tuios's
-// focused window.
+// answers. Active and the focused cwd follow tuios's focused window directly
+// (tuios moves focus natively via focus-window, so there is no client pick).
 func (tuiosMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	sess := tuiosSessionFlag(q.shell)
 	args := []string{"list-windows"}
@@ -90,19 +90,15 @@ func (tuiosMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	tabs := make([]Tab, 0, len(got.Windows))
 	cwd := ""
 	for _, win := range got.Windows {
-		active := q.unit != "" && win.WindowID == q.unit
-		if q.unit == "" {
-			active = win.Focused
-		}
 		tabs = append(tabs, Tab{
 			ID:        win.WindowID,
 			Title:     tuiosWindowTitle(win),
 			Workspace: strconv.Itoa(win.Workspace),
-			Active:    active,
+			Active:    win.Focused,
 			Status:    tuiosWindowStatus(ctx, sess, win),
 			paneCwd:   dir(win.Cwd),
 		})
-		if q.needCwd && active {
+		if q.needCwd && win.Focused {
 			cwd = dir(win.Cwd)
 		}
 	}
@@ -133,7 +129,7 @@ func tuiosWindowStatus(ctx context.Context, session string, win tuiosWindow) *Ag
 	}
 	kind, msg := "", win.AgentMessage
 	if state == "blocked" {
-		if full := tuiosAgentStatus(ctx, session, win.WindowID); full != nil {
+		if full := tuiosAgentStatus(ctx, session, win.WindowID); full != nil && full.State == "blocked" {
 			kind = full.Kind
 			if full.Msg != "" {
 				msg = full.Msg
@@ -158,11 +154,10 @@ type tuiosAgentState struct {
 }
 
 // tuiosAgentStatus reads one window's full agent state. The program_status
-// records are the raw OSC 7501 reports: each is decoded through rawStatus and
-// folded by priority, so a `blocked`/`permission` report is never hidden behind
-// an earlier `working` one. When the state came from a harness hook rather than
-// OSC 7501 (no program_status), the collapsed state and `blocked_by` are
-// mapped instead. Returns nil when nothing names a state on either path.
+// records (raw OSC 7501 reports) and the collapsed state/blocked_by (e.g.
+// harness hook) are folded together by priority, so a blocked report from
+// either source is never hidden behind a working one. Returns nil when nothing
+// names a state on either path.
 func tuiosAgentStatus(ctx context.Context, session, window string) *AgentStatus {
 	args := []string{"get-agent-state", "-w", window}
 	if session != "" {
@@ -183,13 +178,10 @@ func tuiosAgentStatus(ctx context.Context, session, window string) *AgentStatus 
 			acc = higherStatus(acc, st)
 		}
 	}
-	if acc != nil {
-		return acc
-	}
 	if st, ok := newAgentStatus(tuiosState(resp.State), tuiosKind(resp.BlockedBy), resp.Message); ok {
-		return &st
+		acc = higherStatus(acc, &st)
 	}
-	return nil
+	return acc
 }
 
 // tuiosState maps a tuios agent state to the OSC 7501 vocabulary the node
@@ -253,8 +245,11 @@ func tuiosSessionFlag(shell string) string {
 		return ""
 	}
 	args := fields[1:]
-	// An explicit -s / --session wins wherever it appears.
+	// An explicit -s / --session wins wherever it appears before --.
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
+		}
 		switch {
 		case args[i] == "-s" || args[i] == "--session":
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
@@ -267,8 +262,19 @@ func tuiosSessionFlag(shell string) string {
 	}
 	// Otherwise the session is the positional after the attach/new subcommand.
 	if args[0] == "attach" || args[0] == "a" || args[0] == "new" {
-		for _, a := range args[1:] {
-			if a == "--" || strings.HasPrefix(a, "-") {
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				if i+1 < len(args) {
+					return args[i+1]
+				}
+				return ""
+			}
+			if tuiosValueFlag(a) {
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
 				continue
 			}
 			return a
@@ -277,18 +283,39 @@ func tuiosSessionFlag(shell string) string {
 	return ""
 }
 
-// SelectTab moves tuios's focus to the picked window (`tuios focus-window`) and
-// returns the picked id so the session remembers it.
+// tuiosValueFlag reports whether flag takes a separate following argument on
+// `tuios attach` / `tuios new`, so the positional session scan skips its value.
+func tuiosValueFlag(flag string) bool {
+	switch flag {
+	case "--border-style",
+		"--cpuprofile",
+		"--cwd",
+		"--dockbar-position",
+		"--host",
+		"--pprof",
+		"--scrollback-lines",
+		"--server",
+		"--socket",
+		"--space",
+		"--theme",
+		"--window-button-position",
+		"--window-button-style",
+		"--window-title-position",
+		"--zoom-max-width":
+		return true
+	}
+	return false
+}
+
+// SelectTab moves tuios's focus to the picked window (`tuios focus-window`).
+// tuios tracks focus natively, so q.unit is left untouched.
 func (tuiosMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string, error) {
 	args := []string{"focus-window"}
 	if sess := tuiosSessionFlag(q.shell); sess != "" {
 		args = append(args, "-s", sess)
 	}
 	args = append(args, id)
-	if err := runMuxer(ctx, "tuios", args...); err != nil {
-		return q.unit, err
-	}
-	return id, nil
+	return q.unit, runMuxer(ctx, "tuios", args...)
 }
 
 // NewTab opens a new window in the session from --shell (`tuios new-window`),

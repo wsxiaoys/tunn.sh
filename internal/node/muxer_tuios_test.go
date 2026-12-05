@@ -68,11 +68,12 @@ func TestTuiosProviderRegistry(t *testing.T) {
 }
 
 // TestTuiosTabsFixtures drives tuiosMuxer.Tabs with the verbatim captures: a
-// plain window (agent_state "none") and a blocked one (needs_input + a
-// program_status record). It verifies one unit per window, the title chain,
-// the workspace index, Active following q.unit, and OSC 7501 status decoding
-// (needs_input -> blocked, kind from the program_status record read through
-// rawStatus).
+// plain window (agent_state "none", focused: false) and a blocked one
+// (needs_input + a program_status record, focused: true). It verifies one unit
+// per window, the title chain, the workspace index, Active/cwd following
+// win.Focused even when q.unit names the non-focused window, and OSC 7501
+// status decoding (needs_input -> blocked, kind from the program_status record
+// read through rawStatus).
 func TestTuiosTabsFixtures(t *testing.T) {
 	listBytes := readTuiosFixture(t, "tuios_list_windows.json")
 	blockedBytes := readTuiosFixture(t, "tuios_agent_state_blocked.json")
@@ -83,6 +84,7 @@ func TestTuiosTabsFixtures(t *testing.T) {
 	if err := json.Unmarshal(listBytes, &listing); err != nil || len(listing.Windows) != 2 {
 		t.Fatalf("decode tuios_list_windows.json: err=%v windows=%+v", err, listing.Windows)
 	}
+	plainID := listing.Windows[0].WindowID
 	buildID := listing.Windows[1].WindowID
 
 	var ran []string
@@ -99,7 +101,8 @@ func TestTuiosTabsFixtures(t *testing.T) {
 		return nil, errors.New("unexpected " + call)
 	})
 
-	tabs, cwd, err := (tuiosMuxer{}).Tabs(context.Background(), muxQuery{shell: "tuios attach work", unit: buildID, needCwd: true})
+	// Pass the NON-focused window in q.unit: win.Focused must still lead.
+	tabs, cwd, err := (tuiosMuxer{}).Tabs(context.Background(), muxQuery{shell: "tuios attach work", unit: plainID, needCwd: true})
 	if err != nil {
 		t.Fatalf("Tabs err = %v", err)
 	}
@@ -110,9 +113,9 @@ func TestTuiosTabsFixtures(t *testing.T) {
 		t.Fatalf("len(tabs) = %d, want 2: %+v", len(tabs), tabs)
 	}
 
-	// Plain window: one unit, no status, not the picked one.
-	if tabs[0].ID != listing.Windows[0].WindowID {
-		t.Errorf("tab[0].ID = %q, want %q", tabs[0].ID, listing.Windows[0].WindowID)
+	// Plain window: one unit, no status, not active despite being named in q.unit.
+	if tabs[0].ID != plainID {
+		t.Errorf("tab[0].ID = %q, want %q", tabs[0].ID, plainID)
 	}
 	if tabs[0].Title != "hermes@hermes: /tmp" {
 		t.Errorf("tab[0].Title = %q, want %q", tabs[0].Title, "hermes@hermes: /tmp")
@@ -121,13 +124,13 @@ func TestTuiosTabsFixtures(t *testing.T) {
 		t.Errorf("tab[0].Workspace = %q, want %q", tabs[0].Workspace, "1")
 	}
 	if tabs[0].Active {
-		t.Errorf("tab[0].Active = true, want false (the pick names the other window)")
+		t.Errorf("tab[0].Active = true, want false (win.Focused must lead over q.unit)")
 	}
 	if tabs[0].Status != nil {
 		t.Errorf("tab[0].Status = %+v, want nil (agent_state none)", tabs[0].Status)
 	}
 
-	// Blocked window: the picked, active unit, carried as blocked/permission.
+	// Blocked window: tuios's focused window, active and carried as blocked/permission.
 	if tabs[1].ID != buildID || !tabs[1].Active {
 		t.Errorf("tab[1] = %+v, want id=%s active", tabs[1], buildID)
 	}
@@ -144,6 +147,34 @@ func TestTuiosTabsFixtures(t *testing.T) {
 		if strings.HasPrefix(c, "tuios get-agent-state") && !strings.Contains(c, buildID) {
 			t.Errorf("forked get-agent-state for a non-blocked window: %q", c)
 		}
+	}
+
+	// With distinct cwds, the focused window's cwd wins over q.unit's cwd.
+	unfocusedDir := t.TempDir()
+	focusedDir := t.TempDir()
+	distinctBytes, err := json.Marshal(struct {
+		Windows []tuiosWindow `json:"windows"`
+	}{
+		Windows: []tuiosWindow{
+			{WindowID: "w-stale", DisplayName: "stale", Workspace: 1, Focused: false, Cwd: unfocusedDir, AgentState: "none"},
+			{WindowID: "w-live", DisplayName: "live", Workspace: 1, Focused: true, Cwd: focusedDir, AgentState: "none"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal distinct windows: %v", err)
+	}
+	withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+		return distinctBytes, nil
+	})
+	tabs, cwd, err = (tuiosMuxer{}).Tabs(context.Background(), muxQuery{shell: "tuios attach work", unit: "w-stale", needCwd: true})
+	if err != nil {
+		t.Fatalf("Tabs(distinct) err = %v", err)
+	}
+	if cwd != focusedDir {
+		t.Errorf("cwd = %q, want focused window dir %q", cwd, focusedDir)
+	}
+	if tabs[0].Active || !tabs[1].Active {
+		t.Errorf("active = [%v %v], want [false true]", tabs[0].Active, tabs[1].Active)
 	}
 }
 
@@ -189,12 +220,22 @@ func TestTuiosWindowStatusNoForkForNonBlocked(t *testing.T) {
 	if got == nil || *got != want {
 		t.Errorf("blocked status = %+v, want %+v", got, want)
 	}
+
+	// If get-agent-state returned a non-blocked state, do not graft its msg/kind onto blocked.
+	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"state":"working","message":"Compiling","program_status":[{"state":"working","msg":"Compiling"}]}`), nil
+	})
+	got = tuiosWindowStatus(ctx, "work", tuiosWindow{WindowID: "w", AgentState: "needs_input", AgentMessage: "Approve?"})
+	want = AgentStatus{State: "blocked", Msg: "Approve?"}
+	if got == nil || *got != want {
+		t.Errorf("blocked status with non-blocked full = %+v, want %+v", got, want)
+	}
 }
 
 // TestTuiosAgentStatusFoldsProgramStatus pins that the program_status records
-// are read through rawStatus and folded by priority, so a later blocked record
-// wins over an earlier working one; and that a hook-sourced state (no
-// program_status) is mapped from blocked_by.
+// and the collapsed state/blocked_by are folded together by priority, so a
+// blocked report from either source wins over a working one; and that the
+// verbatim `tuios_agent_state_none.json` fixture returns nil.
 func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 		return []byte(`{"state":"needs_input","blocked_by":"approval","message":"Approve?","program_status":[
@@ -208,6 +249,18 @@ func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 		t.Fatalf("tuiosAgentStatus = %+v, want %+v", got, want)
 	}
 
+	// Older working program_status must not beat a hook-sourced needs_input.
+	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"state":"needs_input","blocked_by":"approval","message":"Allow push?","program_status":[
+			{"state":"working","app":"build","msg":"Compiling"}
+		]}`), nil
+	})
+	got = tuiosAgentStatus(context.Background(), "work", "w")
+	want = AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow push?"}
+	if got == nil || *got != want {
+		t.Fatalf("tuiosAgentStatus (working program_status + hook blocked) = %+v, want %+v", got, want)
+	}
+
 	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
 		return []byte(`{"state":"needs_input","blocked_by":"auth","message":"Sign in","program_status":[]}`), nil
 	})
@@ -215,6 +268,15 @@ func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 	want = AgentStatus{State: "blocked", Kind: "auth", Msg: "Sign in"}
 	if got == nil || *got != want {
 		t.Fatalf("tuiosAgentStatus (hook) = %+v, want %+v", got, want)
+	}
+
+	// Verbatim capture for a plain window with state "none" returns nil.
+	noneBytes := readTuiosFixture(t, "tuios_agent_state_none.json")
+	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return noneBytes, nil
+	})
+	if got := tuiosAgentStatus(context.Background(), "work", "w"); got != nil {
+		t.Fatalf("tuiosAgentStatus(none fixture) = %+v, want nil", got)
 	}
 }
 
@@ -243,21 +305,109 @@ func TestTuiosStateMapping(t *testing.T) {
 
 func TestTuiosSessionFlag(t *testing.T) {
 	cases := map[string]string{
-		"tuios attach work":        "work",
-		"tuios attach -- work":     "work",
-		"tuios -s dev":             "dev",
-		"tuios --session dev":      "dev",
-		"tuios --session=dev":      "dev",
-		"tuios attach":             "",
-		"/usr/bin/tuios attach w2": "w2",
-		"tuios":                    "",
-		"herdr":                    "",
-		"":                         "",
+		"tuios attach work":                  "work",
+		"tuios attach -- work":               "work",
+		"tuios attach -- -work":              "-work",
+		"tuios attach --":                    "",
+		"tuios attach -d work":               "work",
+		"tuios attach --socket /tmp/x work":  "work",
+		"tuios attach --server s1 work":      "work",
+		"tuios attach --host build work":     "work",
+		"tuios attach --host=build work":     "work",
+		"tuios attach --theme nord -c work":  "work",
+		"tuios new --cwd /tmp --space s api": "api",
+		"tuios -s dev":                       "dev",
+		"tuios --session dev":                "dev",
+		"tuios --session=dev":                "dev",
+		"tuios attach":                       "",
+		"/usr/bin/tuios attach w2":           "w2",
+		"tuios":                              "",
+		"herdr":                              "",
+		"":                                   "",
 	}
 	for in, want := range cases {
 		if got := tuiosSessionFlag(in); got != want {
 			t.Errorf("tuiosSessionFlag(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// TestTuiosFocusedCwd verifies tuiosFocusedCwd reads the focused window's
+// directory, passes -s when a session is given, and returns "" on errors or
+// when no window is focused.
+func TestTuiosFocusedCwd(t *testing.T) {
+	listBytes := readTuiosFixture(t, "tuios_list_windows.json")
+	d1 := t.TempDir()
+	d2 := t.TempDir()
+	distinctBytes, err := json.Marshal(struct {
+		Windows []tuiosWindow `json:"windows"`
+	}{
+		Windows: []tuiosWindow{
+			{WindowID: "w1", Focused: false, Cwd: d1},
+			{WindowID: "w2", Focused: true, Cwd: d2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal distinct: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		session  string
+		out      []byte
+		runErr   error
+		wantCall string
+		wantCwd  string
+	}{
+		{
+			name:     "fixture with session",
+			session:  "work",
+			out:      listBytes,
+			wantCall: "tuios list-windows -s work --json",
+			wantCwd:  "/tmp",
+		},
+		{
+			name:     "focused window dir without session",
+			session:  "",
+			out:      distinctBytes,
+			wantCall: "tuios list-windows --json",
+			wantCwd:  d2,
+		},
+		{
+			name:     "no focused window",
+			session:  "work",
+			out:      []byte(`{"windows":[{"window_id":"w1","focused":false,"cwd":"/tmp"}]}`),
+			wantCall: "tuios list-windows -s work --json",
+			wantCwd:  "",
+		},
+		{
+			name:     "malformed json",
+			session:  "work",
+			out:      []byte(`{not json`),
+			wantCall: "tuios list-windows -s work --json",
+			wantCwd:  "",
+		},
+		{
+			name:     "command error",
+			session:  "work",
+			runErr:   errors.New("daemon down"),
+			wantCall: "tuios list-windows -s work --json",
+			wantCwd:  "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotCall string
+			withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+				gotCall = strings.TrimSpace(name + " " + strings.Join(args, " "))
+				return tc.out, tc.runErr
+			})
+			if got := tuiosFocusedCwd(context.Background(), tc.session); got != tc.wantCwd {
+				t.Errorf("tuiosFocusedCwd = %q, want %q", got, tc.wantCwd)
+			}
+			if gotCall != tc.wantCall {
+				t.Errorf("command = %q, want %q", gotCall, tc.wantCall)
+			}
+		})
 	}
 }
 
@@ -273,8 +423,8 @@ func TestTuiosTabActions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("select: %v", err)
 	}
-	if next != "win-2" {
-		t.Errorf("select nextUnit = %q, want %q", next, "win-2")
+	if next != "win-1" {
+		t.Errorf("select nextUnit = %q, want %q", next, "win-1")
 	}
 	if _, err := muxerTabAction(ctx, tu, "new", "", "", ""); err != nil {
 		t.Fatalf("new plain: %v", err)
