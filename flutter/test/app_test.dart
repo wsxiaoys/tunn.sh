@@ -28,7 +28,6 @@ void main() {
           NoNetworkTerminalRepository(),
         ),
         sftpRepository: NoNetworkSftpRepository(),
-        uploadManifestRepository: InMemoryUploadManifest(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),
       ),
     );

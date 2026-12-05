@@ -1,6 +1,5 @@
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/sftp/data/demo_sftp_repository.dart';
-import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/demo_ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
@@ -61,23 +60,6 @@ class _DemoTerminalPageState extends State<DemoTerminalPage> {
       workspace: _workspace,
       themeController: widget.themeController,
       sftpRepository: const DemoSftpRepository(),
-      uploadManifestRepository: const _DemoUploadManifestRepository(),
     );
   }
-}
-
-/// An upload manifest that keeps nothing: the demo's uploads are in-memory, so
-/// there is no cleanup ledger to persist.
-class _DemoUploadManifestRepository implements UploadManifestRepository {
-  const _DemoUploadManifestRepository();
-
-  @override
-  Future<List<UploadManifestEntry>> entriesFor(String hostId) async =>
-      const <UploadManifestEntry>[];
-
-  @override
-  Future<void> setEntries(
-    String hostId,
-    List<UploadManifestEntry> entries,
-  ) async {}
 }

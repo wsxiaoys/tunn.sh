@@ -36,7 +36,6 @@ void main() {
           workspace: workspace,
           themeController: themeController,
           sftpRepository: NoNetworkSftpRepository(),
-          uploadManifestRepository: InMemoryUploadManifest(),
         ),
       ),
     );
@@ -226,7 +225,6 @@ void main() {
           workspace: workspace,
           themeController: themeController,
           sftpRepository: NoNetworkSftpRepository(),
-          uploadManifestRepository: InMemoryUploadManifest(),
         ),
       ),
     );
@@ -307,7 +305,6 @@ void main() {
           workspace: workspace,
           themeController: themeController,
           sftpRepository: NoNetworkSftpRepository(),
-          uploadManifestRepository: InMemoryUploadManifest(),
         ),
       ),
     );
@@ -367,7 +364,6 @@ void main() {
             workspace: workspace,
             themeController: themeController,
             sftpRepository: NoNetworkSftpRepository(),
-            uploadManifestRepository: InMemoryUploadManifest(),
             onOpenBrowserUrl: opened.add,
           ),
         ),

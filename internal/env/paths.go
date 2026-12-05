@@ -55,10 +55,10 @@ func StateDir() string {
 	return filepath.Join(home, ".local", "state", "tunn.sh")
 }
 
-// DataDir is the user-data directory, which holds uploads (under
-// <DataDir>/uploads). TUNN_DATA wins verbatim, then $XDG_DATA_HOME/tunn.sh,
-// then ~/.local/share/tunn.sh. It returns "" when the home directory cannot be
-// resolved, so a node advertises no uploads root rather than a relative one.
+// DataDir is the user-data directory (e.g. durable host key). TUNN_DATA wins
+// verbatim, then $XDG_DATA_HOME/tunn.sh, then ~/.local/share/tunn.sh. It
+// returns "" when the home directory cannot be resolved, rather than a
+// relative path.
 func DataDir() string {
 	if d := os.Getenv("TUNN_DATA"); d != "" {
 		return d

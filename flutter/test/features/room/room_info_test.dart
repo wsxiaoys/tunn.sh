@@ -8,7 +8,7 @@ const _roomLine =
     '{"room":"ab12","self":"meng","nodes":['
     '{"name":"laptop","online":true,"platform":"darwin/arm64",'
     '"note":"my laptop","host_key":"ssh-ed25519 AAAAC3 test",'
-    '"uploads":"/Users/meng/.local/share/tunn.sh/uploads","shell":"herdr"},'
+    '"shell":"herdr"},'
     '{"name":"gpu","online":false,"note":"build box"}]}';
 
 void main() {
@@ -27,7 +27,6 @@ void main() {
       expect(laptop.platform, 'darwin/arm64');
       expect(laptop.note, 'my laptop');
       expect(laptop.hostKey, 'ssh-ed25519 AAAAC3 test');
-      expect(laptop.uploads, '/Users/meng/.local/share/tunn.sh/uploads');
       expect(laptop.shell, 'herdr');
 
       final gpu = info.nodes.last;
@@ -35,7 +34,6 @@ void main() {
       expect(gpu.online, isFalse);
       expect(gpu.platform, '');
       expect(gpu.hostKey, '');
-      expect(gpu.uploads, '');
       expect(gpu.shell, '');
     });
 
@@ -122,7 +120,6 @@ void main() {
             platform: 'darwin/arm64',
             note: 'my laptop',
             hostKey: 'ssh-ed25519 AAAAC3 test',
-            uploads: '/Users/meng/.local/share/tunn.sh/uploads',
             shell: 'zellij attach -c tunn',
           ),
           RoomNode(name: 'gpu', online: false),
@@ -143,7 +140,6 @@ void main() {
       expect(laptop.platform, 'darwin/arm64');
       expect(laptop.note, 'my laptop');
       expect(laptop.hostKey, 'ssh-ed25519 AAAAC3 test');
-      expect(laptop.uploads, '/Users/meng/.local/share/tunn.sh/uploads');
       expect(laptop.shell, 'zellij attach -c tunn');
       final gpu = copy.nodes.last;
       expect(gpu.name, 'gpu');
@@ -164,7 +160,6 @@ void main() {
             'platform': 'darwin/arm64',
             'note': 'my laptop',
             'host_key': 'ssh-ed25519 AAAAC3 test',
-            'uploads': '/Users/meng/.local/share/tunn.sh/uploads',
             'shell': 'herdr',
           },
           {
@@ -173,7 +168,6 @@ void main() {
             'platform': '',
             'note': 'build box',
             'host_key': '',
-            'uploads': '',
             'shell': '',
           },
         ],

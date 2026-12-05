@@ -26,7 +26,6 @@ void main() {
         themeController: ThemeController(InMemoryThemePreferences()),
         lockController: AppLockController(AlwaysAuthenticates()),
         sftpRepository: NoNetworkSftpRepository(),
-        uploadManifestRepository: InMemoryUploadManifest(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),
       ),
     );

@@ -114,7 +114,6 @@ void main() {
         lockController:
             lockController ?? AppLockController(AlwaysAuthenticates()),
         sftpRepository: NoNetworkSftpRepository(),
-        uploadManifestRepository: InMemoryUploadManifest(),
         browserStorage:
             browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
         socksProxy: proxy,

@@ -18,9 +18,7 @@ import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
-import 'package:conduit/features/sftp/data/secure_upload_manifest_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
-import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
@@ -76,7 +74,6 @@ void main() {
   final sftpRepository = DartSshSftpRepository(
     resolveBastionHost: resolveBastionHost,
   );
-  final uploadManifestRepository = SecureUploadManifestRepository(kvStore);
 
   // The Browser's bookmarks and recent URLs, so pinning a dev URL survives an
   // app restart.
@@ -112,7 +109,6 @@ void main() {
       terminalRepository: terminalRepository,
       workspaceController: workspaceController,
       sftpRepository: sftpRepository,
-      uploadManifestRepository: uploadManifestRepository,
       browserStorage: browserStorage,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
@@ -129,7 +125,6 @@ class TunnApp extends StatefulWidget {
     required this.terminalRepository,
     required this.workspaceController,
     required this.sftpRepository,
-    required this.uploadManifestRepository,
     required this.browserStorage,
     this.socksProxy,
     this.dialLibrary,
@@ -143,7 +138,6 @@ class TunnApp extends StatefulWidget {
   final SshTerminalRepository terminalRepository;
   final TerminalWorkspaceController workspaceController;
   final SftpRepository sftpRepository;
-  final UploadManifestRepository uploadManifestRepository;
 
   /// The Browser's bookmark / recent-URL persistence.
   final BrowserStorageRepository browserStorage;
@@ -255,7 +249,6 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 themeController: widget.themeController,
                 lockController: widget.lockController,
                 sftpRepository: widget.sftpRepository,
-                uploadManifestRepository: widget.uploadManifestRepository,
                 browserStorage: widget.browserStorage,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,

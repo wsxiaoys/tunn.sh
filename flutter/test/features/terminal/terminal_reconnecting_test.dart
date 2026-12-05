@@ -38,7 +38,6 @@ void main() {
           workspace: workspace,
           themeController: themeController,
           sftpRepository: NoNetworkSftpRepository(),
-          uploadManifestRepository: InMemoryUploadManifest(),
         ),
       ),
     );
