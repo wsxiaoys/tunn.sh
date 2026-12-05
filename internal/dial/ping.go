@@ -146,11 +146,7 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 	res := PingResult{Target: cfg.Target}
 	tr := cfg.Transport
 	if tr == nil {
-		cli := &sshCLI{sshCmd: cfg.sshCmd(), relay: cfg.Relay, target: cfg.Target, port: "22"}
-		// The ping diagnostics reuse the persistent signal stream exactly as
-		// `tunn dial` does, so consecutive pings share one warm proxy.
-		cli.signalOK = signalEnabled()
-		tr = cli
+		tr = &sshCLI{sshCmd: cfg.sshCmd(), relay: cfg.Relay, target: cfg.Target, port: "22"}
 	}
 	dt, ok := tr.(DiagTransport)
 	if !ok {

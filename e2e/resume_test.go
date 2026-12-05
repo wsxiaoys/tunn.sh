@@ -85,31 +85,10 @@ func (m *directMesh) resumeCallerHome(t *testing.T, switchFile, pidFile string) 
 		t.Fatal(err)
 	}
 
-	real, err := exec.LookPath("ssh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	shim := "#!/bin/sh\n" +
-		"REAL=" + shQuote(real) + "\n" +
-		"CFG=" + shQuote(cfgPath) + "\n" +
-		"SWITCH=" + shQuote(switchFile) + "\n" +
-		"PIDS=" + shQuote(pidFile) + "\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = punch ]; then\n" +
-		"    if [ -n \"$SWITCH\" ] && [ -f \"$SWITCH\" ]; then exec \"$REAL\" -F \"$CFG\" \"$@\"; fi\n" +
-		"    cat >/dev/null\n" +
-		"    printf '%s\\n' " + shQuote(resp) + "\n" +
-		"    exit 0\n" +
-		"  fi\n" +
-		"done\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = -W ]; then echo $$ >> \"$PIDS\"; fi\n" +
-		"done\n" +
-		"exec \"$REAL\" -F \"$CFG\" \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	markSignalOff(t, home)
+	writeSignalShimSSH(t, home, signalShimSpec{
+		FakePunchResp:   resp,
+		PunchSwitchFile: switchFile,
+	}, pidFile)
 	return home
 }
 
@@ -127,14 +106,15 @@ func (m *directMesh) startSSH(home, target, cmd string) *sshRun {
 	m.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	c := boundedCmd(ctx, filepath.Join(home, "bin", "ssh"), target, cmd)
-	env := append(os.Environ(),
+	c.Env = append(os.Environ(),
 		"HOME="+home,
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=",
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
+		"XDG_RUNTIME_DIR="+m.runtimeDir(),
+		"TUNN_SIGNAL_IDLE=60s",
 	)
-	c.Env = append(env, signalEnv(home)...)
 	var out, errb syncBuf
 	c.Stdout, c.Stderr = &out, &errb
 	if err := c.Start(); err != nil {

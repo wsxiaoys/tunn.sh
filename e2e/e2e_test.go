@@ -31,6 +31,10 @@ import (
 var serverBin, clientBin string
 
 func TestMain(m *testing.M) {
+	if os.Getenv(signalShimEnv) != "" {
+		runSignalShim()
+		os.Exit(0)
+	}
 	root, _ := filepath.Abs("..")
 	dir, err := os.MkdirTemp("", "tunn-e2e-bin")
 	if err != nil {

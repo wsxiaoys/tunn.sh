@@ -15,11 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
-	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
@@ -66,10 +64,6 @@ const (
 	// signalRequestTimeout bounds one request against the proxy (the op itself
 	// is bounded server-side by the punch/relay timeouts).
 	signalRequestTimeout = 20 * time.Second
-	// signalRetryCooldown is how long a process skips the signal path after it
-	// concludes the peer does not support it, so an old server is not handed a
-	// fresh ssh handshake per op.
-	signalRetryCooldown = 5 * time.Minute
 )
 
 // ── paths ───────────────────────────────────────────────────────────────────
@@ -154,30 +148,6 @@ var signalExecFn = func() (string, error) {
 	return exe, nil
 }
 
-// signalDownUntil is the unix-nano time before which this process skips the
-// signal path (the peer reported it unavailable). It bounds the cost of an old
-// server to one probe per cooldown instead of one ssh handshake per op.
-var signalDownUntil atomic.Int64
-
-// signalEnabled reports whether the process should attempt the signal path at
-// all. Windows is excluded (no Unix sockets, and the caller uses Setsid), and so
-// is a process that recently learned the peer does not support it, or that was
-// told not to with TUNN_SIGNAL=0.
-func signalEnabled() bool {
-	if !env.Bool("TUNN_SIGNAL", true) {
-		return false
-	}
-	if until := signalDownUntil.Load(); until != 0 && time.Now().UnixNano() < until {
-		return false
-	}
-	return true
-}
-
-// markSignalDown records that the signal path is unusable for a while.
-func markSignalDown() {
-	signalDownUntil.Store(time.Now().Add(signalRetryCooldown).UnixNano())
-}
-
 // signalPayload marshals an op payload to raw JSON; a nil payload is empty.
 func signalPayload(v any) (json.RawMessage, error) {
 	if v == nil {
@@ -191,9 +161,7 @@ func signalPayload(v any) (json.RawMessage, error) {
 }
 
 // signalRequest issues one signaling op to the relay through the local signal
-// proxy, spawning the proxy if none is warm. It returns proto.ErrSignalUnsupported
-// (and records the cooldown) whenever the signal path itself is unusable, so the
-// caller falls back to the legacy per-call ssh commands; an op that ran returns a
+// proxy, spawning the proxy if none is warm. An op that ran returns a
 // SignalResp whose OK reflects the application result.
 func signalRequest(ctx context.Context, relay, op, target string, payload any) (proto.SignalResp, error) {
 	raw, err := signalPayload(payload)
@@ -206,15 +174,9 @@ func signalRequest(ctx context.Context, relay, op, target string, payload any) (
 		return resp, nil
 	}
 	if err := spawnSignalProxy(relay, sock); err != nil {
-		markSignalDown()
-		return proto.SignalResp{}, proto.ErrSignalUnsupported
+		return proto.SignalResp{}, err
 	}
-	resp, err := signalRoundTrip(ctx, sock, req)
-	if err != nil {
-		markSignalDown()
-		return proto.SignalResp{}, proto.ErrSignalUnsupported
-	}
-	return resp, nil
+	return signalRoundTrip(ctx, sock, req)
 }
 
 // signalRoundTrip dials the proxy socket and exchanges one request/response.
@@ -238,7 +200,7 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 		return proto.SignalResp{}, err
 	}
 	if resp.Error == proto.SignalUnavailable {
-		return proto.SignalResp{}, proto.ErrSignalUnsupported
+		return proto.SignalResp{}, errors.New(proto.SignalUnavailable)
 	}
 	return resp, nil
 }

@@ -90,7 +90,7 @@ func startFakeRelay(t *testing.T, key ed25519.PrivateKey, ack bool, gate <-chan 
 	f.tr = &quic.Transport{Conn: pc}
 	ln, err := f.tr.Listen(&tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN},
+		NextProtos:   []string{proto.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
 	if err != nil {

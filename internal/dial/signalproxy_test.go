@@ -462,9 +462,6 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 // succeeds.
 func TestSignalRequestRespawns(t *testing.T) {
 	shortRuntimeDir(t)
-	t.Setenv("TUNN_SIGNAL", "1")
-	signalDownUntil.Store(0)
-	t.Cleanup(func() { signalDownUntil.Store(0) })
 
 	old := signalSpawnFn
 	t.Cleanup(func() { signalSpawnFn = old })
@@ -535,53 +532,6 @@ func waitForSignalGone(sock string) error {
 			return errors.New("socket still dialable")
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// TestSSHCLIResolveFallsBack proves graceful fallback: when the signal path is
-// unusable (here, the proxy cannot be spawned) Resolve transparently runs the
-// legacy per-call ssh.
-func TestSSHCLIResolveFallsBack(t *testing.T) {
-	shortRuntimeDir(t)
-	t.Setenv("TUNN_SIGNAL", "1")
-	t.Setenv("TUNN_SSH_443", "off")
-	signalDownUntil.Store(0)
-	t.Cleanup(func() { signalDownUntil.Store(0) })
-
-	old := signalSpawnFn
-	t.Cleanup(func() { signalSpawnFn = old })
-	signalSpawnFn = func(relay, sock string) error { return errors.New("no proxy") }
-
-	// A fake ssh that answers `resolve` with one JSON line.
-	dir := t.TempDir()
-	script := filepath.Join(dir, "ssh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' '{\"name\":\"gpu\",\"candidates\":[],\"host_key\":\"ssh-ed25519 AAA\"}'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	tr := newSSHCLI(Config{Relay: "tunn.sh", Target: "tunn.sh+gpu", SSH: []string{script}}, "22")
-	if !tr.signalOK {
-		t.Fatal("signal should be enabled before the first failure")
-	}
-	info, err := tr.Resolve(context.Background())
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	if info.Name != "gpu" || info.HostKey != "ssh-ed25519 AAA" {
-		t.Fatalf("Resolve legacy fallback = %+v", info)
-	}
-}
-
-// TestSignalDisabled proves TUNN_SIGNAL=0 turns the fast path off entirely.
-func TestSignalDisabled(t *testing.T) {
-	shortRuntimeDir(t)
-	t.Setenv("TUNN_SIGNAL", "0")
-	t.Setenv("TUNN_SSH_443", "off")
-	if signalEnabled() {
-		t.Fatal("signalEnabled() must be false with TUNN_SIGNAL=0")
-	}
-	tr := newSSHCLI(Config{Relay: "tunn.sh", Target: "tunn.sh+gpu", SSH: []string{"ssh"}}, "22")
-	if tr.signalOK {
-		t.Fatal("sshCLI.signalOK must be false with TUNN_SIGNAL=0")
 	}
 }
 

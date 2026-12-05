@@ -326,108 +326,68 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	if dl, ok := dctx.Deadline(); ok && dl.Before(dialDeadline) {
 		dialDeadline = dl
 	}
-	// If another candidate wins or timeout elapses while this one is blocked in
-	// the preface (WriteDirectHello / ReadDirectAck), close qconn immediately
-	// so drainRaces does not wait out prefaceTimeout.
+	// If another candidate wins or timeout elapses while this one is blocked
+	// opening the stream or awaiting the ack, close qconn immediately so
+	// drainRaces does not wait out prefaceTimeout.
 	stopCancel := context.AfterFunc(dctx, func() { _ = qconn.CloseWithError(0, "") })
-	if directRung3(qconn, tlsx) {
-		// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
-		// the node already routed the stream to its diagnostic handler; open it
-		// with no preface. A rejected 0-RTT attempt falls back to the 1-RTT
-		// connection (see openDirectRung3).
-		var pipe *quicPipe
-		qconn, pipe, err = openDirectRung3(dctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
-		if err != nil {
-			stopCancel()
-			_ = qconn.CloseWithError(0, "")
-			return nil, err
-		}
+	// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
+	// the node already routed the stream to its diagnostic handler; open it
+	// with no preface. A rejected 0-RTT attempt falls back to the 1-RTT
+	// connection (see openDirectRung3).
+	var pipe *quicPipe
+	qconn, pipe, err = openDirectRung3(dctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
+	if err != nil {
 		stopCancel()
-		stopPipe := context.AfterFunc(dctx, func() { _ = pipe.Close() })
-		if relay {
-			// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
-			// accepts the stream, then read the partner B's DirectAck, which R
-			// writes once both legs attach to the slot. Reading it proves the
-			// pairing end-to-end and clears it off the session stream. The ack
-			// carries B's flags, so a clear diag bit means B does not serve
-			// diagnostics.
-			_ = pipe.SetDeadline(dialDeadline)
-			if err := proto.WriteRelayLegOpen(pipe); err != nil {
-				stopPipe()
-				_ = pipe.Close()
-				return nil, err
-			}
-			flags, err := proto.ReadDirectAck(pipe)
-			if err != nil {
-				stopPipe()
-				_ = pipe.Close()
-				return nil, err
-			}
-			if flags&proto.DirectFlagDiag == 0 {
-				stopPipe()
-				_ = pipe.Close()
-				return nil, fmt.Errorf("%w: the node does not serve diagnostics", errUnsupported)
-			}
-		}
-		// QUIC OpenStreamSync is local: no STREAM frame goes on the wire until
-		// the first write. Send a zero-byte diag ping now so the node's
-		// AcceptStream(directPrefaceTimeout) completes and enters diag.Serve
-		// immediately — otherwise waiting on measureMu behind a long relay run
-		// (e.g. --count 32 or --bw) lets AcceptStream time out with
-		// Application error 0x0. The round-trip also verifies a 0-RTT
-		// candidate is actually reachable before reporting connect_ms.
-		dc := diag.NewConn(pipe)
+		_ = qconn.CloseWithError(0, "")
+		return nil, err
+	}
+	stopCancel()
+	stopPipe := context.AfterFunc(dctx, func() { _ = pipe.Close() })
+	if relay {
+		// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
+		// accepts the stream, then read the partner B's DirectAck, which R
+		// writes once both legs attach to the slot. Reading it proves the
+		// pairing end-to-end and clears it off the session stream. The ack
+		// carries B's flags, so a clear diag bit means B does not serve
+		// diagnostics.
 		_ = pipe.SetDeadline(dialDeadline)
-		if _, err := dc.Ping(nil); err != nil {
+		if err := proto.WriteRelayLegOpen(pipe); err != nil {
 			stopPipe()
 			_ = pipe.Close()
 			return nil, err
 		}
-		_ = pipe.SetDeadline(time.Time{})
-		if !stopPipe() {
+		flags, err := proto.ReadDirectAck(pipe)
+		if err != nil {
+			stopPipe()
 			_ = pipe.Close()
-			return nil, dctx.Err()
+			return nil, err
 		}
-		return &liveDiag{c: dc, cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
+		if flags&proto.DirectFlagDiag == 0 {
+			stopPipe()
+			_ = pipe.Close()
+			return nil, fmt.Errorf("%w: the node does not serve diagnostics", errUnsupported)
+		}
 	}
-	st, err := qconn.OpenStreamSync(dctx)
-	if err != nil {
-		stopCancel()
-		_ = qconn.CloseWithError(0, "")
+	// QUIC OpenStreamSync is local: no STREAM frame goes on the wire until
+	// the first write. Send a zero-byte diag ping now so the node's
+	// AcceptStream(directPrefaceTimeout) completes and enters diag.Serve
+	// immediately — otherwise waiting on measureMu behind a long relay run
+	// (e.g. --count 32 or --bw) lets AcceptStream time out with
+	// Application error 0x0. The round-trip also verifies a 0-RTT
+	// candidate is actually reachable before reporting connect_ms.
+	dc := diag.NewConn(pipe)
+	_ = pipe.SetDeadline(dialDeadline)
+	if _, err := dc.Ping(nil); err != nil {
+		stopPipe()
+		_ = pipe.Close()
 		return nil, err
 	}
-	_ = st.SetDeadline(dialDeadline)
-	if err := proto.WriteDirectHello(st, token, proto.DirectFlagDiag); err != nil {
-		stopCancel()
-		_ = st.Close()
-		_ = qconn.CloseWithError(0, "")
-		return nil, err
+	_ = pipe.SetDeadline(time.Time{})
+	if !stopPipe() {
+		_ = pipe.Close()
+		return nil, dctx.Err()
 	}
-	flags, err := proto.ReadDirectAck(st)
-	if err != nil {
-		stopCancel()
-		_ = st.Close()
-		_ = qconn.CloseWithError(0, "")
-		return nil, err
-	}
-	// On a peer-relay leg the ack carries the target B's own hello flags, so a
-	// clear bit means B does not serve diagnostics (an old node). On a plain
-	// direct leg the node echoes the request, so the bit is always set for a
-	// current node (an old node rejects the v3 preface at the ack read above).
-	if flags&proto.DirectFlagDiag == 0 {
-		stopCancel()
-		_ = st.Close()
-		_ = qconn.CloseWithError(0, "")
-		return nil, fmt.Errorf("%w: the node does not serve diagnostics", errUnsupported)
-	}
-	if !stopCancel() {
-		_ = st.Close()
-		_ = qconn.CloseWithError(0, "")
-		return nil, ctx.Err()
-	}
-	_ = st.SetDeadline(time.Time{})
-	pipe := &quicPipe{st: st, conn: qconn}
-	return &liveDiag{c: diag.NewConn(pipe), cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
+	return &liveDiag{c: dc, cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
 }
 
 // spray sends punch probes at cands for dur, so the caller's own NAT pinhole

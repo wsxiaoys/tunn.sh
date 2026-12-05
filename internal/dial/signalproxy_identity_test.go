@@ -133,10 +133,7 @@ func (f *signalFakeProxy) count() int {
 // After the fix B has its own proxy and is denied.
 func TestSignalProxyPerIdentity(t *testing.T) {
 	shortRuntimeDir(t)
-	t.Setenv("TUNN_SIGNAL", "1")
 	t.Setenv("TUNN_SSH_443", "off")
-	signalDownUntil.Store(0)
-	t.Cleanup(func() { signalDownUntil.Store(0) })
 
 	const homeA, homeB = "/tmp/identA", "/tmp/identB"
 	fake := &signalFakeProxy{}
@@ -175,10 +172,7 @@ func TestSignalProxyPerIdentity(t *testing.T) {
 // pay a fresh spawn (and handshake) per op.
 func TestSignalProxyReuseSameIdentity(t *testing.T) {
 	shortRuntimeDir(t)
-	t.Setenv("TUNN_SIGNAL", "1")
 	t.Setenv("TUNN_SSH_443", "off")
-	signalDownUntil.Store(0)
-	t.Cleanup(func() { signalDownUntil.Store(0) })
 
 	fake := &signalFakeProxy{}
 	fake.install(t, func(string) bool { return true })

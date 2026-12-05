@@ -1,11 +1,14 @@
 package dial
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -18,18 +21,18 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-// writeFakeSSH writes a stand-in `ssh`: it logs every invocation, answers
-// `punch` with punchResp (one JSON line), and, when `-W` is present, prints the
-// relay banner (so the readiness peek succeeds) and echoes stdin.
+// writeFakeSSH writes a stand-in `ssh` (for `-W` relay fallback) and installs
+// an in-process signal proxy (via signalSpawnFn) that answers `punch` with
+// punchResp and logs every invocation.
 func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log string) {
 	t.Helper()
+	shortRuntimeDir(t)
 	dir := t.TempDir()
 	ssh = filepath.Join(dir, "ssh")
 	log = filepath.Join(dir, "log")
 	body := "#!/bin/sh\n" +
 		"echo \"$@\" >> " + shQuote(log) + "\n" +
 		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = punch ]; then cat >/dev/null; printf '%s\\n' " + shQuote(punchResp) + "; exit 0; fi\n" +
 		"  if [ \"$a\" = -W ]; then\n"
 	if relayBanner {
 		body += "    printf 'SSH-2.0-fake\\r\\n'\n    cat\n    exit 0\n"
@@ -37,6 +40,48 @@ func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log st
 	body += "    exit 1\n  fi\ndone\nexit 1\n"
 	if err := os.WriteFile(ssh, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	oldSpawn := signalSpawnFn
+	t.Cleanup(func() { signalSpawnFn = oldSpawn })
+	signalSpawnFn = func(relay, sock string) error {
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			return err
+		}
+		upLocal, upRemote := net.Pipe()
+		t.Cleanup(func() {
+			_ = upRemote.Close()
+			_ = ln.Close()
+		})
+		go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+		go func() {
+			br := bufio.NewReader(upRemote)
+			for {
+				var req proto.SignalReq
+				if err := proto.ReadSignalReq(br, &req); err != nil {
+					return
+				}
+				f, _ := os.OpenFile(log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+				if f != nil {
+					_, _ = fmt.Fprintf(f, "signal %s %s\n", req.Op, req.Target)
+					_ = f.Close()
+				}
+				if req.Op == proto.SignalOpPunch {
+					_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
+						ID:      req.ID,
+						OK:      true,
+						Payload: json.RawMessage(punchResp),
+					})
+					continue
+				}
+				_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
+					ID:    req.ID,
+					OK:    false,
+					Error: "unsupported op in fake ssh",
+				})
+			}
+		}()
+		return nil
 	}
 	return ssh, log
 }
@@ -165,11 +210,6 @@ func TestSSHArgOrder(t *testing.T) {
 	}
 	if wIdx < 0 || hostIdx < 0 || wIdx >= hostIdx {
 		t.Fatalf("relayArgs = %v; want -W before host", rel)
-	}
-
-	pun := c.punchArgs()
-	if len(pun) < 3 || pun[len(pun)-3] != "tunn.sh" || pun[len(pun)-2] != "punch" || pun[len(pun)-1] != "tunn.sh+gpu" {
-		t.Fatalf("punchArgs = %v; want trailing [tunn.sh punch tunn.sh+gpu]", pun)
 	}
 }
 

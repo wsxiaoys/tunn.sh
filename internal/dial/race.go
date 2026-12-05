@@ -469,110 +469,61 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	if onConn != nil {
 		onConn(qconn)
 	}
-	if directRung3(qconn, tlsx) {
-		// Rung 3: the node already authenticated the token during the TLS
-		// handshake, so there is no preface to write. Open the stream (local,
-		// 0-RTT) and return it; rtt is the bare handshake.
-		rtt := time.Since(dialStart)
-		qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
-		if err != nil {
-			_ = qconn.CloseWithError(0, "")
-			return nil, err
-		}
-		if kind == "peer-relay" {
-			// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
-			// accepts the stream (QUIC sends nothing for an opened-but-unwritten
-			// stream), then read the partner's DirectAck, which R writes once
-			// both legs attach to the pairing slot. Reading the ack proves the
-			// pairing end-to-end and clears it off the session stream, but its
-			// timing is NOT an end-to-end RTT sample: when the target attached
-			// to R first, DirectAck only traverses caller ↔ R and omits the
-			// R ↔ target hop completely. Leave rtt at 0 so neither the UI nor
-			// upgrade selection mistakes caller ↔ R latency for end-to-end RTT;
-			// the resume engine measures true end-to-end RTT on OPEN/OK,
-			// REATTACH/CHALLENGE, and keepalive PING/PONG.
-			_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
-			if err := proto.WriteRelayLegOpen(pipe); err != nil {
-				_ = pipe.Close()
-				return nil, err
-			}
-			if _, err := proto.ReadDirectAck(pipe); err != nil {
-				_ = pipe.Close()
-				return nil, err
-			}
-			_ = pipe.SetDeadline(time.Time{})
-			return &winner{kind: kind, rw: pipe}, nil
-		}
-		w := &winner{kind: kind, rw: pipe, rtt: rtt}
-		if !qconn.ConnectionState().TLS.HandshakeComplete {
-			// A 0-RTT dial returns as soon as early data can be sent, so elapsed
-			// time is not a latency sample. The connect is already done — the
-			// caller's first byte went out in 0-RTT — so report the route's real
-			// RTT once the handshake settles instead of an instantaneous 0.
-			w.rttPending = true
-			w.handshakeDone = qconn.HandshakeComplete()
-			if pipe.early != nil {
-				w.earlySettled = pipe.early.settledCh()
-			}
-			go func() {
-				tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rttReportTimeout)
-				defer cancel()
-				select {
-				case <-qconn.HandshakeComplete():
-					r.reportRoute(&winner{kind: kind, rtt: time.Since(dialStart)})
-				case <-tctx.Done():
-				}
-			}()
-		}
-		return w, nil
-	}
-	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
-	st, err := qconn.OpenStreamSync(sctx)
-	cancel()
+	// Rung 3: the node already authenticated the token during the TLS
+	// handshake, so there is no preface to write. Open the stream (local,
+	// 0-RTT) and return it; rtt is the bare handshake.
+	rtt := time.Since(dialStart)
+	qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
 	}
-	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
-	// Time only the preface exchange, not the handshake before it. On a direct
-	// or direct-wan candidate this is an exact 1-RTT end-to-end sample on the
-	// already-established QUIC connection (WriteDirectHello → ReadDirectAck);
-	// on a peer-relay leg it waits out R's rendezvous with B, so it measures
-	// the true caller → B path once B is waiting, and at worst over-counts a
-	// not-yet-arrived B's signaling rather than adding a spurious handshake
-	// RTT. Either way it is comparable to the relay's 1-RTT resume PING/PONG.
-	start := time.Now()
-	if err := proto.WriteDirectHello(st, token, r.directFlags()); err != nil {
-		_ = st.Close()
-		_ = qconn.CloseWithError(0, "")
-		return nil, err
+	if kind == "peer-relay" {
+		// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
+		// accepts the stream (QUIC sends nothing for an opened-but-unwritten
+		// stream), then read the partner's DirectAck, which R writes once
+		// both legs attach to the pairing slot. Reading the ack proves the
+		// pairing end-to-end and clears it off the session stream, but its
+		// timing is NOT an end-to-end RTT sample: when the target attached
+		// to R first, DirectAck only traverses caller ↔ R and omits the
+		// R ↔ target hop completely. Leave rtt at 0 so neither the UI nor
+		// upgrade selection mistakes caller ↔ R latency for end-to-end RTT;
+		// the resume engine measures true end-to-end RTT on OPEN/OK,
+		// REATTACH/CHALLENGE, and keepalive PING/PONG.
+		_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
+		if err := proto.WriteRelayLegOpen(pipe); err != nil {
+			_ = pipe.Close()
+			return nil, err
+		}
+		if _, err := proto.ReadDirectAck(pipe); err != nil {
+			_ = pipe.Close()
+			return nil, err
+		}
+		_ = pipe.SetDeadline(time.Time{})
+		return &winner{kind: kind, rw: pipe}, nil
 	}
-	if _, err := proto.ReadDirectAck(st); err != nil {
-		_ = st.Close()
-		_ = qconn.CloseWithError(0, "")
-		return nil, err
+	w := &winner{kind: kind, rw: pipe, rtt: rtt}
+	if !qconn.ConnectionState().TLS.HandshakeComplete {
+		// A 0-RTT dial returns as soon as early data can be sent, so elapsed
+		// time is not a latency sample. The connect is already done — the
+		// caller's first byte went out in 0-RTT — so report the route's real
+		// RTT once the handshake settles instead of an instantaneous 0.
+		w.rttPending = true
+		w.handshakeDone = qconn.HandshakeComplete()
+		if pipe.early != nil {
+			w.earlySettled = pipe.early.settledCh()
+		}
+		go func() {
+			tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rttReportTimeout)
+			defer cancel()
+			select {
+			case <-qconn.HandshakeComplete():
+				r.reportRoute(&winner{kind: kind, rtt: time.Since(dialStart)})
+			case <-tctx.Done():
+			}
+		}()
 	}
-	_ = st.SetDeadline(time.Time{})
-	var rtt time.Duration
-	if kind != "peer-relay" {
-		rtt = time.Since(start)
-	}
-	return &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: rtt}, nil
-}
-
-// directRung3 reports whether a freshly dialed QUIC connection must be served
-// as tunn-direct/3 (no stream preface). A 0-RTT dial returns the connection as
-// soon as early data can be sent, BEFORE the ALPN is negotiated, so
-// NegotiatedProtocol is still empty on it; a cached session ticket exists only
-// because a previous tunn-direct/3 handshake minted it, so an early connection
-// carrying the token SNI is rung 3. A connection whose handshake is already
-// complete is decided from the negotiated ALPN.
-func directRung3(qconn *quic.Conn, tlsx *tls.Config) bool {
-	st := qconn.ConnectionState()
-	if st.TLS.NegotiatedProtocol == proto.DirectALPN3 {
-		return true
-	}
-	return !st.TLS.HandshakeComplete && tlsx.ServerName != ""
+	return w, nil
 }
 
 // openDirectRung3 opens the caller's first stream on a rung-3 direct

@@ -92,7 +92,7 @@ func parseHostKey(line string) (ed25519.PublicKey, error) {
 func pinTLS(hostPub ed25519.PublicKey) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN},
+		NextProtos:         []string{proto.DirectALPN3},
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) == 0 {
@@ -111,22 +111,15 @@ func pinTLS(hostPub ed25519.PublicKey) *tls.Config {
 	}
 }
 
-// pinTLSDirect builds the QUIC client TLS config for a DIRECT (LAN or WAN) dial.
-// It pins the node's host key exactly like pinTLS and additionally carries the
-// one-time punch token and the hello flags in the TLS 1.3 ServerName while
-// offering the rung-3 ALPN (tunn-direct/3) ahead of rung 2: a node that supports
-// rung 3 negotiates it and the connect is one RTT with no stream preface, while
-// an older node or a peer-relay leg negotiates rung 2 and the preface runs as
-// before. When the token is empty or too long to fit the ServerName label, it
-// returns the plain rung-2 config (no SNI) so the caller falls back cleanly.
+// pinTLSDirect builds the QUIC client TLS config for a direct (LAN, WAN, or
+// peer-relay) dial. It pins the node's host key and carries the one-time punch
+// token and hello flags in the TLS 1.3 ServerName over tunn-direct/3 so the
+// connect completes in one RTT with no stream preface.
 func pinTLSDirect(hostPub ed25519.PublicKey, token string, flags byte) *tls.Config {
 	c := pinTLS(hostPub)
-	sni := proto.EncodeDirectSNI(token, flags)
-	if sni == "" {
-		return c
+	if sni := proto.EncodeDirectSNI(token, flags); sni != "" {
+		c.ServerName = sni
 	}
-	c.ServerName = sni
-	c.NextProtos = []string{proto.DirectALPN3, proto.DirectALPN}
 	return c
 }
 

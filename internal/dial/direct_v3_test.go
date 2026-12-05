@@ -61,16 +61,15 @@ func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	v2 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN}, MinVersion: tls.VersionTLS13}
 	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN3}, MinVersion: tls.VersionTLS13}
 	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.Listen(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{proto.DirectALPN},
+		NextProtos:   []string{proto.DirectALPN3},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if !enableV3 || !hasALPN3(h.SupportedProtos) {
-				return v2, nil
+				return nil, errors.New("sim: unsupported ALPN")
 			}
 			tok, _, ok := proto.ParseDirectSNI(h.ServerName)
 			if !ok || (token != "" && tok != token) {
@@ -116,22 +115,7 @@ func (s *simV3) accept(token string, backend, diagBackend func(net.Conn)) {
 				return
 			}
 			ss := &simStream{Stream: st, conn: conn}
-			if conn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
-				_, flags, _ := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
-				if flags&proto.DirectFlagDiag != 0 && diagBackend != nil {
-					diagBackend(ss)
-					return
-				}
-				backend(ss)
-				return
-			}
-			tok, flags, err := proto.ReadDirectHello(st)
-			if err != nil || (token != "" && tok != token) {
-				return
-			}
-			if err := proto.WriteDirectAck(st, flags); err != nil {
-				return
-			}
+			_, flags, _ := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
 			if flags&proto.DirectFlagDiag != 0 && diagBackend != nil {
 				diagBackend(ss)
 				return
@@ -256,27 +240,6 @@ func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
 		_ = w.rw.Close()
 		t.Logf("rtt=%v rung3 connect=%v winner.rtt=%v", rtt, connect, w.rtt)
 	})
-
-	t.Run("rung2fallback", func(t *testing.T) {
-		sim := startSimV3(t, key, "tok-v2", false, d, 5*time.Second, echoBackend, nil)
-		cand.Port = sim.port
-		r := newProbeRunner(t, d)
-		w, connect := probeOnce(t, r, cand, "direct", "tok-v2", pinTLSDirect(pub, "tok-v2", 0))
-		if connect <= bound {
-			t.Fatalf("rung-2 fallback connect = %v; want > 1.6×RTT (%v)", connect, bound)
-		}
-		setDeadline(t, w)
-		if _, err := w.rw.Write([]byte("ping\n")); err != nil {
-			t.Fatalf("write over fallback stream: %v", err)
-		}
-		buf := make([]byte, 16)
-		n, err := w.rw.Read(buf)
-		if err != nil || string(buf[:n]) != "ping\n" {
-			t.Fatalf("fallback echo = %q, %v", buf[:n], err)
-		}
-		_ = w.rw.Close()
-		t.Logf("rtt=%v rung2 fallback connect=%v", rtt, connect)
-	})
 }
 
 // TestProbeQUICRung3RejectsBadToken proves the new caller's rung-3 dial fails
@@ -328,35 +291,24 @@ func pingRunner(t *testing.T) *pinger {
 }
 
 // TestDialCandidateRung3 proves ping's dialCandidate takes the rung-3 path (no
-// preface, DirectFlagDiag in the handshake) against a rung-3 node, and still
-// falls back to the rung-2 hello/ack against a tunn-direct/2-only node.
+// preface, DirectFlagDiag in the handshake).
 func TestDialCandidateRung3(t *testing.T) {
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	diagBackend := func(c net.Conn) { _ = diag.Serve(c) }
 	const tok = "ping-tok"
 
-	for _, tc := range []struct {
-		name     string
-		enableV3 bool
-	}{
-		{"rung3", true},
-		{"rung2fallback", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sim := startSimV3(t, key, tok, tc.enableV3, 0, 5*time.Second, echoBackend, diagBackend)
-			p := pingRunner(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-			live, err := p.dialCandidate(ctx, cand, tok, pinTLSDirect(pub, tok, proto.DirectFlagDiag), 5*time.Second, false, false)
-			if err != nil {
-				t.Fatalf("dialCandidate: %v", err)
-			}
-			defer live.close()
-			if _, err := live.c.Ping([]byte("hi")); err != nil {
-				t.Fatalf("ping over %s: %v", tc.name, err)
-			}
-		})
+	sim := startSimV3(t, key, tok, true, 0, 5*time.Second, echoBackend, diagBackend)
+	p := pingRunner(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	live, err := p.dialCandidate(ctx, cand, tok, pinTLSDirect(pub, tok, proto.DirectFlagDiag), 5*time.Second, false, false)
+	if err != nil {
+		t.Fatalf("dialCandidate: %v", err)
+	}
+	defer live.close()
+	if _, err := live.c.Ping([]byte("hi")); err != nil {
+		t.Fatalf("ping over rung3: %v", err)
 	}
 }

@@ -42,12 +42,6 @@ var relayPoolIdle = 5 * time.Minute
 // relayPoolSweep is how often the reaper checks for idle connections.
 const relayPoolSweep = 30 * time.Second
 
-// signalProbeTimeout bounds the FIRST `signal` request on a connection: a relay
-// that accepts the exec but never answers (rather than rejecting the command or
-// closing the session) must not pin the caller. Once a response has arrived the
-// mux is known-good and requests take the op's own, longer bound.
-const signalProbeTimeout = 5 * time.Second
-
 // RelayPool shares warm relay SSH connections across RelayClient instances.
 //
 // The zero value is a usable, empty pool. The process-wide DefaultRelayPool is
@@ -148,7 +142,6 @@ type relayConn struct {
 
 	mu         sync.Mutex
 	mux        *relaySignalMux
-	noSignal   bool
 	lastUsed   time.Time
 	activeRefs int
 }
@@ -181,32 +174,19 @@ func (rc *relayConn) release() {
 	rc.mu.Unlock()
 }
 
-// ensureMux returns the connection's signal mux, opening it on first use. A
-// relay that rejects the `signal` exec marks the connection as non-signal so
-// every later call takes the single-shot fallback without re-probing.
+// ensureMux returns the connection's signal mux, opening it on first use.
 func (rc *relayConn) ensureMux() (*relaySignalMux, error) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	if rc.noSignal {
-		return nil, proto.ErrSignalUnsupported
-	}
 	if rc.mux != nil {
 		return rc.mux, nil
 	}
 	m, err := newRelaySignalMux(rc.client)
 	if err != nil {
-		rc.noSignal = true
-		return nil, proto.ErrSignalUnsupported
+		return nil, err
 	}
 	rc.mux = m
 	return m, nil
-}
-
-// markNoSignal records that this connection's relay does not serve `signal`.
-func (rc *relayConn) markNoSignal() {
-	rc.mu.Lock()
-	rc.noSignal = true
-	rc.mu.Unlock()
 }
 
 // close tears down the connection and its mux.
@@ -691,7 +671,6 @@ type relaySignalMux struct {
 	nextID  uint64
 	pending map[uint64]chan signalResult
 	dead    error
-	ok      bool // at least one response has arrived: `signal` is supported
 
 	writeMu  sync.Mutex
 	closeOne sync.Once
@@ -738,22 +717,11 @@ func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
 	return m, nil
 }
 
-// confirmed reports whether the relay has answered at least one request, so a
-// later EOF is a connection failure rather than "signal unsupported".
-func (m *relaySignalMux) confirmed() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.ok
-}
-
-// do issues one signaling op over the mux and waits for its response. ctx is the
-// bound on this request (it may be a shorter probe deadline than parent); parent
-// is the caller's own context, so a request that ends because the CALLER
-// abandoned it — rather than because the probe bound elapsed — is reported as
+// do issues one signaling op over the mux and waits for its response. A request
+// that ends because the caller's ctx was cancelled is reported as
 // errSessionAbandoned and removes its pending entry without touching the shared
-// session (the same no-drop guarantee the single-shot path gives the shared
-// connection).
-func (m *relaySignalMux) do(ctx, parent context.Context, op, target string, payload any) (proto.SignalResp, error) {
+// session.
+func (m *relaySignalMux) do(ctx context.Context, op, target string, payload any) (proto.SignalResp, error) {
 	raw, err := signalPayload(payload)
 	if err != nil {
 		return proto.SignalResp{}, err
@@ -785,15 +753,12 @@ func (m *relaySignalMux) do(ctx, parent context.Context, op, target string, payl
 			return proto.SignalResp{}, r.err
 		}
 		if r.resp.Error == proto.SignalUnavailable {
-			return proto.SignalResp{}, proto.ErrSignalUnsupported
+			return proto.SignalResp{}, errors.New(proto.SignalUnavailable)
 		}
 		return r.resp, nil
 	case <-ctx.Done():
 		m.remove(id)
-		if parent.Err() != nil {
-			return proto.SignalResp{}, fmt.Errorf("%w: %v", errSessionAbandoned, parent.Err())
-		}
-		return proto.SignalResp{}, ctx.Err()
+		return proto.SignalResp{}, fmt.Errorf("%w: %v", errSessionAbandoned, ctx.Err())
 	}
 }
 
@@ -816,10 +781,9 @@ func (m *relaySignalMux) readLoop() {
 	}
 }
 
-// dispatch delivers one response to its caller and marks the mux confirmed.
+// dispatch delivers one response to its caller.
 func (m *relaySignalMux) dispatch(resp proto.SignalResp) {
 	m.mu.Lock()
-	m.ok = true
 	ch, ok := m.pending[resp.ID]
 	if ok {
 		delete(m.pending, resp.ID)

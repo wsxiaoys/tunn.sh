@@ -1,6 +1,7 @@
 package dial
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -102,10 +103,24 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 	// The raw socket goes straight to the transport; punch pings arrive back
 	// through ReadNonQUICPacket (answerProbes), QUIC packets are decoded here.
 	tr := &quic.Transport{Conn: pc}
+	v3 := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{proto.DirectALPN3},
+		MinVersion:   tls.VersionTLS13,
+	}
 	ln, err := tr.Listen(&tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN},
+		NextProtos:   []string{proto.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			if token != "" {
+				tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+				if !ok || tok != token {
+					return nil, errors.New("sim: bad token")
+				}
+			}
+			return v3, nil
+		},
 	}, &quic.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -135,14 +150,15 @@ func (s *nodeSim) accept(token string, backend func(net.Conn)) {
 			if err != nil {
 				return
 			}
-			tok, flags, err := proto.ReadDirectHello(st)
-			if err != nil || (token != "" && tok != token) {
-				return
+			_, flags, _ := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
+			br := bufio.NewReader(st)
+			if peek, err := br.Peek(1); err == nil && peek[0] == proto.RelayLegOpen {
+				_, _ = br.ReadByte()
+				if err := proto.WriteDirectAck(st, flags); err != nil {
+					return
+				}
 			}
-			if err := proto.WriteDirectAck(st, flags); err != nil {
-				return
-			}
-			backend(&simStream{Stream: st, conn: conn})
+			backend(&simStream{Stream: st, r: br, conn: conn})
 		}(conn)
 	}
 }
@@ -194,7 +210,15 @@ func (s *nodeSim) close() {
 // simStream adapts a QUIC stream to net.Conn for the backend.
 type simStream struct {
 	*quic.Stream
+	r    io.Reader
 	conn *quic.Conn
+}
+
+func (s *simStream) Read(p []byte) (int, error) {
+	if s.r != nil {
+		return s.r.Read(p)
+	}
+	return s.Stream.Read(p)
 }
 
 func (s *simStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }

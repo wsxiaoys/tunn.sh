@@ -138,7 +138,7 @@ func newRelayTable(ttl time.Duration, max int) *relayTable {
 // is reached — the caller answers the server "relay busy".
 func (t *relayTable) install(tokA, tokB string, aC, bC []proto.Candidate) (*relaySlot, bool) {
 	if tokA == "" || tokB == "" || tokA == tokB ||
-		len(tokA) > proto.MaxDirectToken || len(tokB) > proto.MaxDirectToken {
+		len(tokA) > proto.MaxDirectSNIToken || len(tokB) > proto.MaxDirectSNIToken {
 		return nil, false
 	}
 	t.mu.Lock()

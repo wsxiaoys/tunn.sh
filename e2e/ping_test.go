@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,11 +94,10 @@ func (m *directMesh) pingEnv(home string, extraEnv []string, extra ...string) (p
 		"HOME=" + home,
 		"PATH=" + filepath.Join(home, "bin") + ":" + os.Getenv("PATH"),
 		"TUNN_CACHE=",
+		"XDG_RUNTIME_DIR=" + m.runtimeDir(),
+		"TUNN_SIGNAL_IDLE=60s",
 	}
 	env = append(env, extraEnv...)
-	// A shim home fakes the per-call `ssh punch`, which the persistent signal
-	// stream bypasses: force the legacy path there (see signalOffMark).
-	env = append(env, signalEnv(home)...)
 	c.Env = append(os.Environ(), env...)
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
@@ -129,28 +127,13 @@ func (m *directMesh) pingShimHome(t *testing.T) string {
 func (m *directMesh) pingShimHomeCands(t *testing.T, candsJSON string) string {
 	t.Helper()
 	home := m.callerHome("")
-	cfgPath := filepath.Join(home, ".ssh", "config")
-	real, err := exec.LookPath("ssh")
-	if err != nil {
-		t.Fatal(err)
-	}
 	impostorPub, err := os.ReadFile(m.newKey("impostor") + ".pub")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp := fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":%s}`,
 		strings.TrimSpace(string(impostorPub)), candsJSON)
-	shim := "#!/bin/sh\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = punch ]; then cat >/dev/null; printf '%s\\n' " + shQuote(resp) + "; exit 0; fi\n" +
-		"done\n" +
-		"exec " + shQuote(real) + " -F " + shQuote(cfgPath) + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// A shim home fakes the per-call `ssh punch`, which the signal stream
-	// bypasses: keep this home on the legacy path (see signalOffMark).
-	markSignalOff(t, home)
+	writeSignalShimSSH(t, home, signalShimSpec{FakePunchResp: resp}, "")
 	return home
 }
 
@@ -380,28 +363,7 @@ func fixedSTUNServer(t *testing.T, mapped netip.AddrPort) string {
 func (m *directMesh) pingCallerSymmetricShimHome(t *testing.T) string {
 	t.Helper()
 	home := m.callerHome("")
-	cfgPath := filepath.Join(home, ".ssh", "config")
-	real, err := exec.LookPath("ssh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	realSSH := shQuote(real) + " -F " + shQuote(cfgPath)
-	shim := "#!/bin/sh\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = resolve ]; then\n" +
-		"    " + realSSH + " \"$@\" | sed -e 's/\"nat\":\"[^\"]*\",//g' -e 's/^{/{\"nat\":\"cone\",/' -e 's/\"type\":\"host\"/\"type\":\"srflx\"/g'\n" +
-		"    exit $?\n" +
-		"  fi\n" +
-		"  if [ \"$a\" = punch ]; then\n" +
-		"    sed 's/\"candidates\":\\[[^]]*\\]/\"candidates\":[{\"type\":\"host\",\"host\":\"192.0.2.1\",\"port\":9}]/' | " + realSSH + " \"$@\" | sed 's/\"type\":\"host\"/\"type\":\"srflx\"/g'\n" +
-		"    exit $?\n" +
-		"  fi\n" +
-		"done\n" +
-		"exec " + realSSH + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	markSignalOff(t, home)
+	writeSignalShimSSH(t, home, signalShimSpec{SymmetricCaller: true, ConeResolve: true}, "")
 	return home
 }
 

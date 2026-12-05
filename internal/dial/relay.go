@@ -131,12 +131,6 @@ type sshCLI struct {
 	// without reading the node's banner (a resume caller speaks first, and the
 	// node never speaks first on a resume stream).
 	resumeFallback bool
-
-	// signalOK is whether the persistent signal path is usable (TUNN_SIGNAL=1
-	// and not recently learned unsupported). When set, resolve/punch/relay try
-	// the warm `_signal` proxy first and fall back to the per-call ssh on
-	// proto.ErrSignalUnsupported.
-	signalOK bool
 }
 
 // SetResumeFallback implements resumeFallbackTransport.
@@ -154,42 +148,23 @@ func newSSHCLI(cfg Config, port string) *sshCLI {
 	if pc, ok := ssh443Proxy(cfg); ok {
 		t.proxyCmd = pc
 	}
-	t.signalOK = signalEnabled()
 	return t
 }
 
-// useSignal reports whether this transport should try the persistent signal path
-// now: it is enabled (TUNN_SIGNAL, not Windows) and the process has not recently
-// learned the peer does not support it. Re-checking signalEnabled keeps a
-// concluded-unsupported peer from paying one ssh handshake per op.
-func (t *sshCLI) useSignal() bool { return t.signalOK && signalEnabled() }
-
-// StartPunch begins the punch signaling channel. With the signal path usable it
-// is a no-op that defers the exchange to the warm `_signal` proxy; otherwise it
-// starts the legacy `ssh <relay> punch` child.
+// StartPunch begins the punch signaling channel, deferring the exchange to the
+// warm `_signal` proxy.
 func (t *sshCLI) StartPunch(ctx context.Context) (RelayPunch, error) {
-	if t.useSignal() {
-		return &signalRelayPunch{t: t, ctx: ctx}, nil
-	}
-	return t.startPunchLegacy(ctx)
+	return &signalRelayPunch{t: t, ctx: ctx}, nil
 }
 
-// signalRelayPunch is a punch channel served by the signal proxy. Exchange
-// issues the punch over the proxy and, if the signal path turns out unusable
-// (an old server), transparently falls back to the legacy ssh punch.
+// signalRelayPunch is a punch channel served by the signal proxy.
 type signalRelayPunch struct {
 	t   *sshCLI
 	ctx context.Context
 }
 
 func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	if !p.t.useSignal() {
-		return p.t.punchLegacy(p.ctx, req)
-	}
 	resp, err := signalRequest(p.ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
-	if errors.Is(err, proto.ErrSignalUnsupported) {
-		return p.t.punchLegacy(p.ctx, req)
-	}
 	if err != nil {
 		return proto.PunchResp{}, err
 	}
@@ -205,150 +180,23 @@ func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error)
 
 func (p *signalRelayPunch) Close() error { return nil }
 
-// punchLegacy runs the legacy `ssh <relay> punch <target>` exchange: start the
-// child, write the PunchReq, read the PunchResp.
-func (t *sshCLI) punchLegacy(ctx context.Context, req proto.PunchReq) (proto.PunchResp, error) {
-	lp, err := t.startPunchLegacy(ctx)
-	if err != nil {
-		return proto.PunchResp{}, err
-	}
-	defer lp.Close()
-	return lp.Exchange(req)
-}
-
-// startPunchLegacy starts the `ssh <relay> punch <target>` child process.
-func (t *sshCLI) startPunchLegacy(ctx context.Context) (RelayPunch, error) {
-	pctx, cancel := context.WithTimeout(ctx, punchTimeout)
-	args := t.punchArgs()
-	cmd := exec.CommandContext(pctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	errb := &syncBuffer{}
-	cmd.Stderr = errb
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return nil, err
-	}
-	return &sshPunch{cmd: cmd, cancel: cancel, stdin: stdin, stdout: stdout, errb: errb}, nil
-}
-
-// sshPunch is the live `ssh <relay> punch <target>` process: its stdin carries
-// the PunchReq and its stdout the PunchResp.
-type sshPunch struct {
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	errb   *syncBuffer
-}
-
-func (p *sshPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	if err := proto.WritePunchLine(p.stdin, req); err != nil {
-		return proto.PunchResp{}, err
-	}
-	_ = p.stdin.Close()
-	var resp proto.PunchResp
-	err := proto.ReadPunchLine(p.stdout, &resp)
-	if err != nil {
-		if msg := strings.TrimSpace(p.errb.String()); msg != "" {
-			return resp, errors.New(msg)
-		}
-	}
-	return resp, err
-}
-
-// Close stops a punch process (whether or not Exchange ever ran). Killing the
-// ssh child does not kill the ControlMaster, so the relay fallback still reuses
-// the warm connection.
-func (p *sshPunch) Close() error {
-	if p.cancel != nil {
-		p.cancel()
-	}
-	_ = p.stdin.Close()
-	if p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-	}
-	go func() { _ = p.cmd.Wait() }()
-	return nil
-}
-
-// relaySignalTimeout bounds the peer-relay signaling exchange (ssh).
+// relaySignalTimeout bounds the peer-relay signaling exchange.
 const relaySignalTimeout = 8 * time.Second
 
-// Relay runs the in-room peer-relay signaling (`ssh <relay> relay <target>`):
-// with the signal path usable it issues the exchange over the warm `_signal`
-// proxy (reusing the one persistent stream); otherwise it falls back to the
-// per-call ssh exec below, sharing the ControlMaster the punch and fallback use
-// (zero extra handshake). Either way it writes one RelayReq line and reads one
-// RelayResp line, and a relay that answers on stderr and exits (a resolve
-// failure with no line) surfaces that message as the error.
+// Relay runs the in-room peer-relay signaling over the warm `_signal` proxy.
 func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
-	if t.useSignal() {
-		if resp, err := signalRequest(ctx, t.relay, proto.SignalOpRelay, t.target, req); err == nil {
-			if !resp.OK {
-				return proto.RelayResp{}, proto.NewSignalError(resp.Code, resp.Error)
-			}
-			var out proto.RelayResp
-			if err := json.Unmarshal(resp.Payload, &out); err != nil {
-				return proto.RelayResp{}, fmt.Errorf("relay: %w", err)
-			}
-			return out, nil
-		}
-	}
-	return t.relayLegacy(ctx, req)
-}
-
-// relayLegacy runs `ssh [opts] <host> relay <target>` over the ControlMaster the
-// punch and fallback share (zero extra handshake): it writes one RelayReq line
-// and reads one RelayResp line. A relay that answers on stderr and exits (a
-// resolve failure with no line) surfaces that message as the error.
-func (t *sshCLI) relayLegacy(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
-	rctx, cancel := context.WithTimeout(ctx, relaySignalTimeout)
-	args := t.relaySignalArgs()
-	cmd := exec.CommandContext(rctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
-	stdin, err := cmd.StdinPipe()
+	resp, err := signalRequest(ctx, t.relay, proto.SignalOpRelay, t.target, req)
 	if err != nil {
-		cancel()
 		return proto.RelayResp{}, err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return proto.RelayResp{}, err
+	if !resp.OK {
+		return proto.RelayResp{}, proto.NewSignalError(resp.Code, resp.Error)
 	}
-	errb := &syncBuffer{}
-	cmd.Stderr = errb
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return proto.RelayResp{}, err
+	var out proto.RelayResp
+	if err := json.Unmarshal(resp.Payload, &out); err != nil {
+		return proto.RelayResp{}, fmt.Errorf("relay: %w", err)
 	}
-	defer func() {
-		cancel()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		go func() { _ = cmd.Wait() }()
-	}()
-	var resp proto.RelayResp
-	if werr := proto.WriteRelayLine(stdin, req); werr != nil {
-		return resp, werr
-	}
-	_ = stdin.Close()
-	err = proto.ReadRelayLine(stdout, &resp)
-	if err != nil {
-		if msg := strings.TrimSpace(errb.String()); msg != "" {
-			return resp, errors.New(msg)
-		}
-	}
-	return resp, err
+	return out, nil
 }
 
 // DialRelay starts the relay fallback (`ssh -W`) and blocks until the path is
@@ -445,13 +293,6 @@ func (t *sshCLI) baseArgs(batch bool) []string {
 	return args
 }
 
-// punchArgs builds `ssh [opts] <host> punch <target>` (remote command after the
-// host).
-func (t *sshCLI) punchArgs() []string {
-	host, _ := splitRelay(t.relay)
-	return append(t.baseArgs(true), host, "punch", t.target)
-}
-
 // relayArgs builds `ssh [opts] -W <target>:<port> <host>`. `-W` is an ssh flag
 // and must precede <host> (BSD/macOS getopt stops parsing options at <host>).
 // A resume caller prefixes the target with the resume marker, so the relay
@@ -466,25 +307,11 @@ func (t *sshCLI) relayArgs() []string {
 	return append(t.baseArgs(false), "-W", dest+":"+t.port, host)
 }
 
-// relaySignalArgs builds `ssh [opts] <host> relay <target>` (remote command
-// after the host, like punch).
-func (t *sshCLI) relaySignalArgs() []string {
-	host, _ := splitRelay(t.relay)
-	return append(t.baseArgs(true), host, "relay", t.target)
-}
-
-// controlPath is the ControlMaster socket both ssh invocations share.
+// controlPath is the ControlMaster socket ssh invocations share.
 func (t *sshCLI) controlPath() string { return controlSocketPath() }
 
-// resolveTimeout bounds the resolve metadata lookup (ssh).
+// resolveTimeout bounds the resolve metadata lookup.
 const resolveTimeout = 8 * time.Second
-
-// resolveArgs builds `ssh [opts] <host> resolve <target>` (remote command after
-// the host, like punch), reusing the warm ControlMaster.
-func (t *sshCLI) resolveArgs() []string {
-	host, _ := splitRelay(t.relay)
-	return append(t.baseArgs(true), host, "resolve", t.target)
-}
 
 // diagArgs builds `ssh [opts] <host> diag <target>`: the relay proxies this
 // session's bytes to the node's StreamDiag, so a caller can run the
@@ -494,43 +321,17 @@ func (t *sshCLI) diagArgs() []string {
 	return append(t.baseArgs(true), host, "diag", t.target)
 }
 
-// Resolve asks the relay for the target's metadata: with the signal path usable
-// it issues the lookup over the warm `_signal` proxy; otherwise it runs
-// `ssh <relay> resolve <target>` and decodes the one JSON line. Either way a
-// relay that answers on stderr and exits (an unknown/offline/denied target with
-// no line) surfaces that message as the error.
+// Resolve asks the relay for the target's metadata over the warm `_signal` proxy.
 func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
-	if t.useSignal() {
-		if resp, err := signalRequest(ctx, t.relay, proto.SignalOpResolve, t.target, nil); err == nil {
-			if !resp.OK {
-				return proto.ResolveInfo{}, proto.NewSignalError(resp.Code, resp.Error)
-			}
-			var info proto.ResolveInfo
-			if err := json.Unmarshal(resp.Payload, &info); err != nil {
-				return proto.ResolveInfo{}, fmt.Errorf("resolve: %w", err)
-			}
-			return info, nil
-		}
-	}
-	return t.resolveLegacy(ctx)
-}
-
-// resolveLegacy runs `ssh <relay> resolve <target>` and decodes the one JSON
-// line.
-func (t *sshCLI) resolveLegacy(ctx context.Context) (proto.ResolveInfo, error) {
-	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(rctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.resolveArgs()...)...)
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(errb.String()); msg != "" {
-			return proto.ResolveInfo{}, errors.New(msg)
-		}
+	resp, err := signalRequest(ctx, t.relay, proto.SignalOpResolve, t.target, nil)
+	if err != nil {
 		return proto.ResolveInfo{}, err
 	}
+	if !resp.OK {
+		return proto.ResolveInfo{}, proto.NewSignalError(resp.Code, resp.Error)
+	}
 	var info proto.ResolveInfo
-	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &info); err != nil {
+	if err := json.Unmarshal(resp.Payload, &info); err != nil {
 		return proto.ResolveInfo{}, fmt.Errorf("resolve: %w", err)
 	}
 	return info, nil

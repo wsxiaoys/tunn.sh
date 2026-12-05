@@ -250,17 +250,11 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 		if first {
 			// First transport: the direct QUIC leg, exactly as a tunn dial
 			// direct session would open it.
-			conn := quicDial(t, dl, srv.hostPriv)
+			conn := quicDial(t, dl, srv.hostPriv, "resume-quic", proto.DirectFlagResume)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			st, err := conn.OpenStreamSync(ctx)
 			if err != nil {
-				return nil, err
-			}
-			if err := proto.WriteDirectHello(st, "resume-quic", proto.DirectFlagResume); err != nil {
-				return nil, err
-			}
-			if _, err := proto.ReadDirectAck(st); err != nil {
 				return nil, err
 			}
 			qc := conn
@@ -464,17 +458,11 @@ func TestResumeDirectSlowFirstByte(t *testing.T) {
 	}
 
 	dial := func() (net.Conn, error) {
-		conn := quicDial(t, dl, srv.hostPriv)
+		conn := quicDial(t, dl, srv.hostPriv, "slow-direct", proto.DirectFlagResume)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		st, err := conn.OpenStreamSync(ctx)
 		if err != nil {
-			return nil, err
-		}
-		if err := proto.WriteDirectHello(st, "slow-direct", proto.DirectFlagResume); err != nil {
-			return nil, err
-		}
-		if _, err := proto.ReadDirectAck(st); err != nil {
 			return nil, err
 		}
 		return &slowFirstWrite{Conn: &quicStreamConn{Stream: st, conn: conn}, d: 500 * time.Millisecond}, nil

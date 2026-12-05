@@ -62,9 +62,10 @@ func punch(t *testing.T, srv *innerServer, req proto.PunchReq) proto.PunchResp {
 	return resp
 }
 
-// quicDial opens a QUIC connection to the node's shared port, pinning the
-// server certificate's ed25519 key against the node's host key.
-func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey) *quic.Conn {
+// quicDialErr opens a tunn-direct/3 QUIC connection to the node's shared port,
+// pinning the server certificate's ed25519 key against the node's host key and
+// carrying token and flags in the TLS 1.3 ServerName.
+func quicDialErr(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) (*quic.Conn, error) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -73,7 +74,8 @@ func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey) *quic.C
 	tr := &quic.Transport{Conn: pc}
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN},
+		NextProtos:         []string{proto.DirectALPN3},
+		ServerName:         proto.EncodeDirectSNI(token, flags),
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			c, err := x509.ParseCertificate(raw[0])
@@ -91,32 +93,38 @@ func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey) *quic.C
 	defer cancel()
 	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tlsConf, &quic.Config{})
 	if err != nil {
-		t.Fatalf("quic dial: %v", err)
+		_ = tr.Close()
+		_ = pc.Close()
+		return nil, err
 	}
 	t.Cleanup(func() {
 		_ = conn.CloseWithError(0, "")
 		_ = tr.Close()
 		_ = pc.Close()
 	})
+	return conn, nil
+}
+
+// quicDial opens a tunn-direct/3 QUIC connection to the node's shared port,
+// failing the test if the dial fails.
+func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
+	t.Helper()
+	conn, err := quicDialErr(t, dl, hostPriv, token, flags)
+	if err != nil {
+		t.Fatalf("quic dial: %v", err)
+	}
 	return conn
 }
 
-// quicSSH runs the rung-2 preface on conn's first stream and completes the
-// inner SSH handshake with key.
-func quicSSH(t *testing.T, conn *quic.Conn, token string, hostPub ssh.PublicKey, key ssh.Signer) (*ssh.Client, error) {
+// quicSSH opens conn's first stream and completes the inner SSH handshake with
+// key.
+func quicSSH(t *testing.T, conn *quic.Conn, hostPub ssh.PublicKey, key ssh.Signer) (*ssh.Client, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
-	}
-	if err := proto.WriteDirectHello(st, token, 0); err != nil {
-		return nil, err
-	}
-	if _, err := proto.ReadDirectAck(st); err != nil {
-		_ = st.Close()
-		return nil, err
 	}
 	sc, chans, reqs, err := ssh.NewClientConn(&quicStreamConn{Stream: st, conn: conn}, "tunn.sh", &ssh.ClientConfig{
 		User:            "x",
@@ -146,7 +154,7 @@ func TestDirectQUICSSHSession(t *testing.T) {
 	if !r1.OK {
 		t.Fatalf("punch refused: %+v", r1)
 	}
-	if _, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), "tok-bad", srv.hostKey.PublicKey(), signer(t)); err == nil {
+	if _, err := quicSSH(t, quicDial(t, dl, srv.hostPriv, "tok-bad", 0), srv.hostKey.PublicKey(), signer(t)); err == nil {
 		t.Fatal("unauthorized key accepted over QUIC direct link")
 	}
 
@@ -158,7 +166,7 @@ func TestDirectQUICSSHSession(t *testing.T) {
 	if len(r2.Candidates) == 0 {
 		t.Fatal("punch resp carried no candidates")
 	}
-	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), "tok-good", srv.hostKey.PublicKey(), good)
+	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv, "tok-good", 0), srv.hostKey.PublicKey(), good)
 	if err != nil {
 		t.Fatalf("authorized quic ssh: %v", err)
 	}
@@ -169,13 +177,12 @@ func TestDirectQUICSSHSession(t *testing.T) {
 	}
 }
 
-// An unknown or empty punch token is refused at the preface: the stream is
-// closed before the ack.
+// An unknown or empty punch token is refused during the TLS handshake.
 func TestDirectQUICRejectsBadToken(t *testing.T) {
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	for _, tok := range []string{"", "not-a-recorded-token"} {
-		if _, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), tok, srv.hostKey.PublicKey(), signer(t)); err == nil {
+		if _, err := quicDialErr(t, dl, srv.hostPriv, tok, 0); err == nil {
 			t.Fatalf("token %q was accepted", tok)
 		}
 	}
@@ -190,7 +197,7 @@ func TestDirectQUICRevocation(t *testing.T) {
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
 	punch(t, srv, proto.PunchReq{Token: "revoke"})
-	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), "revoke", srv.hostKey.PublicKey(), k)
+	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv, "revoke", 0), srv.hostKey.PublicKey(), k)
 	if err != nil {
 		t.Fatal(err)
 	}

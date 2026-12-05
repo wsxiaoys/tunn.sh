@@ -478,7 +478,7 @@ func filterSrflx(cands []proto.Candidate) []proto.Candidate {
 func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN},
+		NextProtos:         []string{proto.DirectALPN3},
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) == 0 {
@@ -501,8 +501,6 @@ func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
 // the peer's host key exactly like directClientTLS and carries the one-time
 // token and the leg's flags in the TLS 1.3 ServerName (proto.EncodeDirectSNI)
 // while offering tunn-direct/3. cache, when non-nil, enables 0-RTT resumption.
-// When the token does not fit the ServerName it returns a rung-2 config (no
-// SNI) so the caller falls back to the stream preface.
 func directClientTLS3(hostPub ed25519.PublicKey, token string, flags byte, cache tls.ClientSessionCache) *tls.Config {
 	c := directClientTLS(hostPub)
 	sni := proto.EncodeDirectSNI(token, flags)
@@ -510,7 +508,6 @@ func directClientTLS3(hostPub ed25519.PublicKey, token string, flags byte, cache
 		return c
 	}
 	c.ServerName = sni
-	c.NextProtos = []string{proto.DirectALPN3, proto.DirectALPN}
 	if cache != nil {
 		c.ClientSessionCache = cache
 	}
