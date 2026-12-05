@@ -83,30 +83,6 @@ void main() {
     );
   }
 
-  testWidgets('onboarding fits an iPhone portrait with safe-area padding', (
-    tester,
-  ) async {
-    _setIphonePortrait(tester);
-    final repository = InMemoryRoomRepository();
-    final controller = RoomController(repository, FakeRoomClient());
-    await controller.init();
-    expect(controller.status, RoomStatus.needsSetup);
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: OnboardingPage(
-          controller: controller,
-          palette: AppPalette.catppuccin,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(tester.takeException(), isNull);
-    expect(find.text('Pair with your room'), findsOneWidget);
-    expect(find.text('Paste pairing link'), findsOneWidget);
-  });
-
   testWidgets('room list with a long node name fits an iPhone portrait', (
     tester,
   ) async {

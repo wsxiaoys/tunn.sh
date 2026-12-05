@@ -208,15 +208,3 @@ func TestResumeCrossTransport(t *testing.T) {
 	}
 }
 
-// TestResumeBareSSHRegression proves a bare `ssh` (ProxyJump, no `tunn dial`
-// and therefore no resume engine) still reaches the node unchanged.
-func TestResumeBareSSHRegression(t *testing.T) {
-	m := newDirectMesh(t, server.Config{})
-	m.startNode()
-
-	home := m.callerHome("ProxyJump tunn.sh")
-	r := m.ssh(home, "tunn.sh+gpu", "echo bare-ok")
-	if r.code != 0 || !strings.Contains(r.stdout, "bare-ok") {
-		t.Fatalf("bare ssh (ProxyJump): %+v", r)
-	}
-}

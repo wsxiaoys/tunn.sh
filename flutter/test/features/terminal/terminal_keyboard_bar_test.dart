@@ -884,33 +884,6 @@ void main() {
       expect(find.byKey(terminalTabAlertDotKey), findsNothing);
     });
 
-    testWidgets('hides on a plain shell, shows for a muxer with no tabs', (
-      tester,
-    ) async {
-      usePhoneViewport(tester);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-
-      // A plain shell (no muxer) never carries the tab chip, even with tabs.
-      final plain = _TabbedController(muxerValue: '', tabs: const [
-        TerminalTab(id: '1', title: 'a', active: true),
-      ]);
-      addTearDown(plain.dispose);
-      await tester.pumpWidget(
-        buildBar(plain, focusNode, onOpenTabs: () {}),
-      );
-      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
-
-      // A muxer with no tabs still shows the chip so the user can open the
-      // selector and create one (e.g. hc attach with zero terminals).
-      final empty = _TabbedController();
-      addTearDown(empty.dispose);
-      await tester.pumpWidget(
-        buildBar(empty, focusNode, onOpenTabs: () {}),
-      );
-      expect(find.byKey(terminalTabCountButtonKey), findsOneWidget);
-    });
-
     testWidgets('a horizontal drag over [N] scrolls without opening tabs', (
       tester,
     ) async {
@@ -1257,7 +1230,6 @@ class _BlockedController extends TerminalSessionController {
 /// exercised with tabs without a live node.
 class _TabbedController extends TerminalSessionController {
   _TabbedController({
-    this.muxerValue = 'zellij',
     List<TerminalTab> tabs = const [],
   }) : _tabsValue = tabs,
        super(
@@ -1265,7 +1237,6 @@ class _TabbedController extends TerminalSessionController {
          repository: NoNetworkTerminalRepository(),
        );
 
-  final String muxerValue;
   List<TerminalTab> _tabsValue;
 
   /// Replaces the tab list the way a `TermState` update would, then notifies.
@@ -1278,11 +1249,11 @@ class _TabbedController extends TerminalSessionController {
   bool get isConnected => true;
 
   @override
-  String get muxer => muxerValue;
+  String get muxer => 'zellij';
 
   @override
   List<TerminalTab> get tabs => _tabsValue;
 
   @override
-  bool get hasTabs => muxerValue.isNotEmpty && _tabsValue.isNotEmpty;
+  bool get hasTabs => _tabsValue.isNotEmpty;
 }

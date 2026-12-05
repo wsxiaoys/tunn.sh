@@ -767,13 +767,6 @@ func TestGraceTTLExpiry(t *testing.T) {
 	}
 }
 
-// TestAddrStrings guards that a session's LocalAddr/RemoteAddr render.
-func TestAddrStrings(t *testing.T) {
-	_, cl, _, _ := connect(t, ServerDefaults(), ClientDefaults())
-	_ = cl.Conn().LocalAddr().String()
-	_ = cl.Conn().RemoteAddr().String()
-}
-
 // TestSwapTransportByteExact proves a live transport swap is seamless: with
 // both directions streaming at full speed, SwapTransport hands the session to a
 // fresh transport mid-transfer and every byte arrives exactly once, in order,

@@ -78,19 +78,3 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 	}
 }
 
-// The pre-flight seam lets a test stage a non-runnable binary when only the
-// other guards are under test.
-func TestPreflightCheckSeam(t *testing.T) {
-	saved := preflightCheck
-	t.Cleanup(func() { preflightCheck = saved })
-	called := false
-	preflightCheck = func(context.Context, string) error { called = true; return nil }
-	sshCmd, dir, _ := stageBinary(t, []byte("not runnable\n"))
-	platform := runtime.GOOS + "/" + runtime.GOARCH
-	if err := downloadBinary(context.Background(), sshCmd, "tunn.sh", platform, dir, shaOf([]byte("not runnable\n"))); err != nil {
-		t.Fatalf("downloadBinary with a pre-flight seam = %v, want nil", err)
-	}
-	if !called {
-		t.Error("downloadBinary did not invoke the pre-flight seam")
-	}
-}

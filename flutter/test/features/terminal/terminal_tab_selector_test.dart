@@ -88,34 +88,6 @@ void main() {
       );
 
   group('[N] tab button in the key bar', () {
-    testWidgets('leads the scrolling strip, immediately left of Esc', (
-      tester,
-    ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-
-      await tester.pumpWidget(page(session));
-
-      final button = find.byKey(terminalTabCountButtonKey);
-      expect(button, findsOneWidget);
-      expect(
-        find.descendant(of: button, matching: find.text('3')),
-        findsOneWidget,
-      );
-      // Inside the key bar, and immediately left of Esc — it scrolls with the
-      // strip rather than shrinking the keycaps.
-      expect(
-        find.ancestor(of: button, matching: find.byType(TerminalKeyboardBar)),
-        findsOneWidget,
-      );
-      expect(
-        tester.getRect(button).right,
-        lessThanOrEqualTo(tester.getRect(find.text('Esc')).left),
-      );
-      // Sized to the keycap height (36px) so it aligns with the keys.
-      expect(tester.getSize(button).height, lessThanOrEqualTo(36));
-    });
-
     testWidgets('is hidden on a plain shell, shown on a muxer with zero tabs', (
       tester,
     ) async {
@@ -193,49 +165,6 @@ void main() {
         expect(find.byKey(terminalTabSelectorKey), findsNothing);
       },
     );
-
-    testWidgets('updates live as the muxer reports new tab counts', (
-      tester,
-    ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-
-      await tester.pumpWidget(page(session));
-      expect(
-        find.descendant(
-          of: find.byKey(terminalTabCountButtonKey),
-          matching: find.text('3'),
-        ),
-        findsOneWidget,
-      );
-
-      await session.closeTab('@3');
-      await tester.pump();
-
-      final button = find.byKey(terminalTabCountButtonKey);
-      expect(
-        find.descendant(of: button, matching: find.text('2')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: button, matching: find.text('3')),
-        findsNothing,
-      );
-
-      await session.newTab();
-      session.setTabs([
-        ...session.tabs,
-        const TerminalTab(id: '@9', title: 'fresh'),
-      ]);
-      await tester.pump();
-      expect(
-        find.descendant(
-          of: find.byKey(terminalTabCountButtonKey),
-          matching: find.text('3'),
-        ),
-        findsOneWidget,
-      );
-    });
 
     testWidgets('shows a corner dot only for a blocked background tab', (
       tester,

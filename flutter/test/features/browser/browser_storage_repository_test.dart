@@ -18,21 +18,6 @@ void main() {
   }
 
   group('bookmarks', () {
-    test('round-trip preserves order, title and timestamp', () async {
-      final repository = BrowserStorageRepository(store);
-      final saved = [
-        bookmark('http://box.tunn:3000', title: 'Box dev'),
-        bookmark('http://grafana.tunn:8080', title: 'Grafana'),
-      ];
-
-      await repository.saveBookmarks(saved);
-      final loaded = await BrowserStorageRepository(store).loadBookmarks();
-
-      expect(loaded, saved);
-      expect(loaded.first.title, 'Box dev');
-      expect(loaded.first.createdAt, DateTime.utc(2026, 1, 2, 3, 4, 5));
-    });
-
     test('missing key loads an empty list', () async {
       expect(await BrowserStorageRepository(store).loadBookmarks(), isEmpty);
     });

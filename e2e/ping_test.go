@@ -111,19 +111,10 @@ func (m *directMesh) pingEnv(home string, extraEnv []string, extra ...string) (p
 	return pj, res
 }
 
-// pingShimHome is a caller HOME whose `ssh` answers `punch` with a single
-// unreachable (TEST-NET-1) candidate — the symmetric-NAT case, so no direct
-// route can win — and delegates everything else (resolve, relay, diag) to the
-// real ssh. It proves the Peer Relay and relay routes are measured
-// independently of the direct ones.
-func (m *directMesh) pingShimHome(t *testing.T) string {
-	t.Helper()
-	return m.pingShimHomeCands(t, `[{"type":"host","host":"192.0.2.1","port":9}]`)
-}
-
-// pingShimHomeCands is pingShimHome with an explicit punch candidate list, so a
-// test can hand the caller several unreachable private host candidates ahead of
-// a working relay (the false-failure and stall this route used to have).
+// pingShimHomeCands is a caller HOME whose `ssh` answers `punch` with an
+// explicit candidate list (so a test can hand the caller unreachable private
+// host candidates ahead of a working peer relay) and delegates everything else
+// (resolve, relay, diag) to the real ssh.
 func (m *directMesh) pingShimHomeCands(t *testing.T, candsJSON string) string {
 	t.Helper()
 	home := m.callerHome("")
@@ -204,34 +195,6 @@ func TestPingBwJSON(t *testing.T) {
 	}
 }
 
-// TestPingPeerRelay proves the in-room Peer Relay route is measured on its own:
-// the direct punch is shimmed to an unreachable candidate (no LAN/WAN win), yet
-// the peer-relay route answers via the relay node R, and the relay is
-// still measured.
-func TestPingPeerRelay(t *testing.T) {
-	m := newDirectMesh(t, server.Config{})
-	rn := m.addRoomNode(t, "relay1")
-	m.startNode()
-	m.startRoomNode(t, rn)
-
-	home := m.pingShimHome(t)
-	pj, res := m.ping(home, "--count", "2")
-	if res.code != 0 {
-		t.Fatalf("tunn ping: %+v\n%s", res, res.stderr)
-	}
-	peer, ok := pj.routeByName("peer-relay")
-	if !ok || peer.Status != "ok" {
-		t.Fatalf("peer-relay = %+v; want ok (stderr: %s)", peer, res.stderr)
-	}
-	if !strings.HasPrefix(peer.Detail, "via ") {
-		t.Fatalf("peer-relay detail = %q; want \"via <R>\"", peer.Detail)
-	}
-	relay, _ := pj.routeByName("relay")
-	if relay.Status != "ok" {
-		t.Fatalf("relay = %+v; want ok", relay)
-	}
-}
-
 // TestPingRacesUnreachableCandidates is the timing regression for the stall this
 // route used to have: three unreachable private host candidates ahead of a
 // working peer relay R and the relay. The four routes still report, the
@@ -262,6 +225,9 @@ func TestPingRacesUnreachableCandidates(t *testing.T) {
 	peer, ok := pj.routeByName("peer-relay")
 	if !ok || peer.Status != "ok" {
 		t.Fatalf("peer-relay = %+v; want ok (stderr: %s)", peer, res.stderr)
+	}
+	if !strings.HasPrefix(peer.Detail, "via ") {
+		t.Fatalf("peer-relay detail = %q; want \"via <R>\"", peer.Detail)
 	}
 	relay, _ := pj.routeByName("relay")
 	if relay.Status != "ok" {

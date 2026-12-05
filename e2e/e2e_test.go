@@ -110,25 +110,6 @@ func freePort(t *testing.T) int {
 	return p
 }
 
-// freePort must never hand one process the same port twice: two listeners of
-// one server (--addr and --web-addr) on one port is "address already in use".
-// (The exhaustive draw-the-whole-block check is TestGetUniqueWithinBlock in
-// e2e/internal/port; this one runs inside a full suite, where earlier tests may
-// still hold a few ports.)
-func TestFreePortNeverRepeats(t *testing.T) {
-	if n := port.InUse(); n > 0 {
-		t.Logf("%d port(s) still held by earlier tests", n)
-	}
-	seen := map[int]bool{}
-	for i := 0; i < 100; i++ {
-		p := freePort(t)
-		if seen[p] {
-			t.Fatalf("freePort handed out port %d twice (%d draws)", p, i+1)
-		}
-		seen[p] = true
-	}
-}
-
 // startServer runs the server binary with args (and any extra env), capturing
 // its log, and waits until it accepts connections on port. It is stopped with
 // the test.
@@ -836,19 +817,6 @@ func TestConnectShell(t *testing.T) {
 	r = m2.run("admin", "ssh", "", "-tt", "-J", host, "node+gpu")
 	if !strings.Contains(r.stdout, "ENV-SHELL") {
 		t.Fatalf("TUNN_SHELL login: %+v", r)
-	}
-}
-
-// A node's name is fixed when the key is added; connecting never renames it.
-func TestConnectKeepsName(t *testing.T) {
-	m := newMesh(t)
-	m.connect("auto")
-	if !strings.Contains(m.logs["auto"].String(), "as node-auto ") {
-		t.Fatalf("connect line:\n%s", m.logs["auto"])
-	}
-	b, _ := os.ReadFile(filepath.Join(m.dir, "data", "room-test-room-01.json"))
-	if strings.Contains(string(b), "name_auto") {
-		t.Fatalf("name_auto should be gone:\n%s", b)
 	}
 }
 

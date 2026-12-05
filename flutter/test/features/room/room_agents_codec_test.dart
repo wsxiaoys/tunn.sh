@@ -79,8 +79,6 @@ void main() {
   final hostSeed = _hexDecode(fixture['host_seed']! as String);
   final recipientSeed = _hexDecode(fixture['recipient_seed']! as String);
   final roomId = fixture['room_id']! as String;
-  final plaintext = fixture['plaintext']! as String;
-  final expectedDek = _hexDecode(fixture['dek']! as String);
   final ct = fixture['ct']! as String;
   final sig = fixture['sig']! as String;
   final keys = (fixture['keys']! as Map<String, Object?>).map(
@@ -117,46 +115,6 @@ void main() {
   }
 
   group('golden vector (internal/proto/testdata/agents_envelope.json)', () {
-    test('recipient seed derives the SSH fingerprint present in keys', () {
-      final recipientSigning = ed.SigningKey.fromSeed(recipientSeed);
-      final recipientPub = Uint8List.fromList(
-        recipientSigning.verifyKey.asTypedList,
-      );
-      final fp = _sshFingerprint(recipientPub);
-
-      expect(keys.keys, hasLength(1));
-      expect(keys.keys.single, fp);
-      // Confirm X25519 private key derivation succeeds from the same 32B seed.
-      expect(PrivateKey.fromSeed(recipientSeed).length, 32);
-    });
-
-    test('verifies sig against host pub over room_id + ":" + ct', () {
-      final sigBytes = base64Decode(sig);
-      final message = Uint8List.fromList(utf8.encode('$roomId:$ct'));
-      final verified = ed.VerifyKey(
-        hostPub,
-      ).verify(signature: ed.Signature(sigBytes), message: message);
-
-      expect(verified, isTrue);
-    });
-
-    test('unseals keys.single with recipient X25519 private key to DEK', () {
-      final recipientX25519 = PrivateKey.fromSeed(recipientSeed);
-      final unsealedDek = SealedBox(
-        recipientX25519,
-      ).decrypt(base64Decode(keys.values.single));
-
-      expect(unsealedDek, expectedDek);
-    });
-
-    test('decrypts ct with DEK to UTF-8 plaintext', () {
-      final decrypted = SecretBox(
-        expectedDek,
-      ).decrypt(EncryptedMessage.fromList(base64Decode(ct)));
-
-      expect(utf8.decode(decrypted), plaintext);
-    });
-
     test('openRoomAgentsBlob decodes golden fixture end to end', () {
       final agents = openRoomAgentsBlob(
         blob: goldenBlob,

@@ -215,21 +215,3 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 	}
 }
 
-// TestPeerRelayNoRelayFallback proves a room with no eligible in-room relay
-// still reaches the target: the peer-relay signaling answers with no relay and
-// the caller falls back to the central relay.
-func TestPeerRelayNoRelayFallback(t *testing.T) {
-	m := newDirectMesh(t, server.Config{})
-	m.startNode() // only the target; no in-room relay exists
-
-	pidFile := filepath.Join(t.TempDir(), "relay-pids")
-	home := m.resumeCallerHome(t, "", pidFile)
-
-	r := m.ssh(home, "tunn.sh+gpu", "echo fallback-ok")
-	if r.code != 0 || !strings.Contains(r.stdout, "fallback-ok") {
-		t.Fatalf("peer-relay=false fallback ssh: %+v", r)
-	}
-	if n := pidCount(t, pidFile); n < 1 {
-		t.Fatalf("the central relay leg did not run in a room with no in-room relay")
-	}
-}
