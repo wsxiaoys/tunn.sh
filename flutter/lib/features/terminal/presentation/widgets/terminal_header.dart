@@ -213,8 +213,9 @@ class TerminalMetaRow extends StatelessWidget {
         ),
       );
     }
-    final cwd = session.cwd;
-    final branch = session.gitBranch;
+    final switching = session.isSwitchingTab;
+    final cwd = switching ? null : session.cwd;
+    final branch = switching ? null : session.gitBranch;
     // While the resume link is detached the cwd/stats polls time out and are
     // swallowed by design, so the last sample is frozen, not live: dim the row
     // and show the stats as unknown ("—") rather than presenting stale numbers

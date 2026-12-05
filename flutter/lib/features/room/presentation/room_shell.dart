@@ -662,7 +662,16 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       session.clearExpectedBlockedTab();
     }
     if (initialTabId != null && initialTabId.isNotEmpty) {
-      _scheduleTabJump(session, initialTabId);
+      String? initialTabTitle;
+      for (final agent in node.agents) {
+        if (agent.tab == initialTabId && agent.title.isNotEmpty) {
+          initialTabTitle = agent.title;
+          break;
+        }
+      }
+      _scheduleTabJump(session, initialTabId, title: initialTabTitle);
+    } else {
+      session.cancelTabSwitch();
     }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -674,9 +683,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         ),
       ),
     );
-    _cancelPendingTabJump(clearExpectedBlocked: true);
+    _cancelPendingTabJump(clearExpectedBlocked: true, clearTabSwitch: true);
     if (widget.workspaceController.sessions.contains(session)) {
       session.clearExpectedBlockedTab();
+      session.cancelTabSwitch();
     }
     _terminalPageOpen = false;
     if (mounted) {
@@ -684,16 +694,33 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     }
   }
 
-  void _scheduleTabJump(TerminalSessionController session, String tabId) {
-    _cancelPendingTabJump();
-    if (session.tabs.any((tab) => tab.id == tabId)) {
+  void _scheduleTabJump(
+    TerminalSessionController session,
+    String tabId, {
+    String? title,
+  }) {
+    _cancelPendingTabJump(clearTabSwitch: true);
+    if (session.isConnected &&
+        session.activeTab?.id == tabId &&
+        !session.isSwitchingTab) {
+      return;
+    }
+    session.beginTabSwitch(tabId, title: title);
+    if (session.isConnected && session.tabs.any((tab) => tab.id == tabId)) {
       unawaited(session.selectTab(tabId));
       return;
     }
+    if (session.isConnected) {
+      session.refreshState();
+    }
     void onSessionChanged() {
-      if (session.tabs.any((tab) => tab.id == tabId)) {
+      if (session.isConnected && session.tabs.any((tab) => tab.id == tabId)) {
         _cancelPendingTabJump();
-        unawaited(session.selectTab(tabId));
+        if (session.activeTab?.id == tabId) {
+          session.cancelTabSwitch();
+        } else {
+          unawaited(session.selectTab(tabId));
+        }
       }
     }
 
@@ -702,11 +729,17 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     session.addListener(onSessionChanged);
     _pendingJumpTimer = Timer(
       _tabJumpTimeout,
-      () => _cancelPendingTabJump(clearExpectedBlocked: true),
+      () => _cancelPendingTabJump(
+        clearExpectedBlocked: true,
+        clearTabSwitch: true,
+      ),
     );
   }
 
-  void _cancelPendingTabJump({bool clearExpectedBlocked = false}) {
+  void _cancelPendingTabJump({
+    bool clearExpectedBlocked = false,
+    bool clearTabSwitch = false,
+  }) {
     _pendingJumpTimer?.cancel();
     _pendingJumpTimer = null;
     final session = _pendingJumpSession;
@@ -720,6 +753,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       }
       if (clearExpectedBlocked) {
         session.clearExpectedBlockedTab();
+      }
+      if (clearTabSwitch) {
+        session.cancelTabSwitch();
       }
     }
   }
