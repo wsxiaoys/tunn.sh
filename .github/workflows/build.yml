@@ -3,11 +3,7 @@ name: build
 on:
   push:
     branches: [master]
-    paths-ignore:
-      - 'flutter/**'
   pull_request:
-    paths-ignore:
-      - 'flutter/**'
   workflow_dispatch:
 
 permissions:
@@ -19,7 +15,7 @@ concurrency:
 
 jobs:
   test:
-    name: test
+    name: go test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -28,5 +24,31 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: go test
-        run: go test ./... -count=1
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race ./... -count=1
+      - name: build libtunn (cgo)
+        run: CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libtunn.so ./cmd/libtunn
+      - name: release-ios script tests
+        run: sh flutter/tool/test_release_ios.sh
+
+  flutter:
+    name: flutter test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: flutter
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: flutter pub get
+        run: flutter pub get
+      - name: flutter analyze
+        run: flutter analyze --no-fatal-infos
+      - name: flutter test
+        run: flutter test
