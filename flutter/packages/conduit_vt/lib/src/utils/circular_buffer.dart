@@ -217,15 +217,15 @@ class IndexAwareCircularBuffer<T extends IndexedItem> {
     }
   }
 
-  /// Removes [count] elements starting at [index], shifting all elements after
-  /// [index] to the left.
-  ///
-  /// This method is cheap since it does not actually modify the list, but
-  /// instead just adjusts the start index and length.
+  /// Removes [count] elements from the start of the list.
   void trimStart(int count) {
+    if (count <= 0) return;
     if (count > _length) count = _length;
-    _startIndex += count;
-    _startIndex %= _array.length;
+    for (var i = 0; i < count; i++) {
+      _dropChild(i);
+    }
+    _startIndex = (_startIndex + count) % _array.length;
+    _absoluteStartIndex += count;
     _length -= count;
   }
 
@@ -235,13 +235,12 @@ class IndexAwareCircularBuffer<T extends IndexedItem> {
       _dropChild(i);
     }
 
+    _startIndex = 0;
+    _length = 0;
+
     var copyStart = 0;
     if (replacement.length > maxLength) {
       copyStart = replacement.length - maxLength;
-    }
-
-    for (var i = 0; i < copyStart; i++) {
-      _dropChild(i);
     }
 
     final copyLength = replacement.length - copyStart;
@@ -249,7 +248,6 @@ class IndexAwareCircularBuffer<T extends IndexedItem> {
       _adoptChild(i, replacement[copyStart + i]);
     }
 
-    _startIndex = 0;
     _length = copyLength;
   }
 
