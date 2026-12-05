@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -101,8 +102,11 @@ type Server struct {
 
 	relayURL string
 
-	stunPC   net.PacketConn
-	stunStop context.CancelFunc
+	stunPC    net.PacketConn
+	stunStop  context.CancelFunc
+	meshStop  func()
+	sweepStop func()
+	stopOnce  sync.Once
 
 	clients *clientSet
 	callers *callerSessions // the live ssh -J sessions this edge granted
@@ -119,6 +123,19 @@ type live struct {
 	peers     *interedge.Pool     // nil without Config.EdgeAddr
 	edgeAddr  string              // Config.EdgeAddr, resolved
 	desc      string              // the choice, for the startup log
+	stopMesh  func()              // cancels Redis mesh loops and closes the Redis client; nil for local
+}
+
+func (lv *live) close() {
+	if lv.interEdge != nil {
+		_ = lv.interEdge.Close()
+	}
+	if lv.peers != nil {
+		lv.peers.Close()
+	}
+	if lv.stopMesh != nil {
+		lv.stopMesh()
+	}
 }
 
 // openLive picks the store, mesh and pairing together by the one switch,
@@ -172,7 +189,13 @@ func openLive(cfg Config) (live, error) {
 			_ = c.Close()
 			return live{}, fmt.Errorf("inter-edge: %w", err)
 		}
-		_ = stop // the mesh runs until the process exits
+		var stopOnce sync.Once
+		lv.stopMesh = func() {
+			stopOnce.Do(func() {
+				stop()
+				_ = c.Close()
+			})
+		}
 		// A claimer waits on the mesh's change feed: an approval adds a
 		// member, a room.changed from whichever edge approved.
 		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
@@ -213,6 +236,17 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var s *Server
+	ok := false
+	defer func() {
+		if !ok {
+			if s != nil {
+				_ = s.Close()
+			} else {
+				lv.close()
+			}
+		}
+	}()
 	clients, err := loadClientSet(cfg.ClientPath, cfg.ClientsDir)
 	if err != nil {
 		return nil, err
@@ -221,7 +255,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.AppURL = DefaultAppURL
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
-	s := &Server{
+	s = &Server{
 		Mesh:      lv.mesh,
 		Pair:      lv.pair,
 		InterEdge: lv.interEdge,
@@ -231,11 +265,12 @@ func New(cfg Config) (*Server, error) {
 		Public:    ParsePublic(cfg.Public),
 		AppURL:    cfg.AppURL,
 		relayURL:  cfg.RelayURL,
+		meshStop:  lv.stopMesh,
 		clients:   clients,
 		callers:   newCallerSessions(lv.mesh.Store),
 	}
 	s.Mesh.OnRoomChanged(s.callers.recheck)
-	_ = s.callers.sweep(callerSweepInterval) // runs as long as the process, like the mesh
+	s.sweepStop = s.callers.sweep(callerSweepInterval)
 	// A node is told which client build the server serves for its platform;
 	// the node replaces itself when that differs from the running binary.
 	s.Mesh.SessionRate, s.Mesh.SessionBurst = cfg.SessionRate, cfg.SessionBurst
@@ -338,6 +373,7 @@ func New(cfg Config) (*Server, error) {
 	srv.LocalPortForwardingCallback = nil
 	srv.ReversePortForwardingCallback = nil
 	s.SSH = srv
+	ok = true
 	return s, nil
 }
 

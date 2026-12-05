@@ -140,6 +140,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 			return w, nil
 		default:
 		}
+		r.abortLosers(nil)
 		// Surface the relay's own message (an unknown/offline/denied target)
 		// when it has one, instead of hiding it behind the generic line.
 		if rerr := r.relayFailure(); rerr != nil {
@@ -147,6 +148,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 		}
 		return nil, fmt.Errorf("tunn.sh: no path to %s (no candidate answered and the relay failed)", r.cfg.Target)
 	case <-ctx.Done():
+		r.abortLosers(nil)
 		return nil, ctx.Err()
 	}
 }
@@ -428,11 +430,14 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		_ = w.rw.Close()
 		return
 	}
-	if !r.chosen.CompareAndSwap(nil, w) {
+	r.mu.Lock()
+	if r.aborted || !r.chosen.CompareAndSwap(nil, w) {
+		r.mu.Unlock()
 		_ = w.rw.Close()
 		return
 	}
 	a.w.Store(w)
+	r.mu.Unlock()
 	ch <- w
 }
 
@@ -947,7 +952,7 @@ func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate, token
 }
 
 func (r *runner) startRelay(ctx context.Context, ch chan<- *winner) {
-	if r.chosen.Load() != nil {
+	if ctx.Err() != nil || r.chosen.Load() != nil {
 		return
 	}
 	if start := r.cfg.startRelayFn; start != nil {
@@ -966,7 +971,7 @@ func (r *runner) startRelayTransport(ch chan<- *winner) {
 	a := r.register(dcancel)
 	r.count.launch()
 	r.count.relayStarted()
-	if r.chosen.Load() != nil {
+	if dctx.Err() != nil || r.chosen.Load() != nil {
 		dcancel()
 		r.count.finish()
 		return
@@ -986,11 +991,14 @@ func (r *runner) startRelayTransport(ch chan<- *winner) {
 			return
 		}
 		w := &winner{kind: "relay", rw: rw}
-		if !r.chosen.CompareAndSwap(nil, w) {
+		r.mu.Lock()
+		if r.aborted || !r.chosen.CompareAndSwap(nil, w) {
+			r.mu.Unlock()
 			_ = rw.Close()
 			return
 		}
 		a.w.Store(w)
+		r.mu.Unlock()
 		ch <- w
 	}()
 }
@@ -998,8 +1006,14 @@ func (r *runner) startRelayTransport(ch chan<- *winner) {
 func (r *runner) register(cancel context.CancelFunc) *attempt {
 	a := &attempt{cancel: cancel}
 	r.mu.Lock()
-	r.attempts = append(r.attempts, a)
+	aborted := r.aborted
+	if !aborted {
+		r.attempts = append(r.attempts, a)
+	}
 	r.mu.Unlock()
+	if aborted {
+		cancel()
+	}
 	return a
 }
 
@@ -1007,6 +1021,7 @@ func (r *runner) register(cancel context.CancelFunc) *attempt {
 func (r *runner) abortLosers(chosen *winner) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.aborted = true
 	for _, a := range r.attempts {
 		if w := a.w.Load(); w != nil && w == chosen {
 			continue

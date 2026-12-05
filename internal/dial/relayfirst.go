@@ -239,13 +239,16 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 			default:
 			}
 		case <-ctx.Done():
+			r.abortLosers(nil)
 			return nil, nil, ctx.Err()
 		}
+		r.abortLosers(nil)
 		if rerr := r.relayFailure(); rerr != nil {
 			return nil, nil, rerr
 		}
 		return nil, nil, fmt.Errorf("tunn.sh: no path to %s (no candidate answered and the relay failed)", r.cfg.Target)
 	case <-ctx.Done():
+		r.abortLosers(nil)
 		return nil, nil, ctx.Err()
 	}
 }
