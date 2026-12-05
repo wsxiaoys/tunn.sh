@@ -46,7 +46,81 @@ type SignalResp struct {
 	OK      bool            `json:"ok"`
 	Payload json.RawMessage `json:"payload,omitempty"`
 	Error   string          `json:"error,omitempty"`
+	Code    string          `json:"code,omitempty"`
 }
+
+// Structured error codes carried on SignalResp, PunchResp, and RelayResp so
+// callers classify server refusals without matching English error strings.
+const (
+	ErrCodeOffline     = "offline"     // target node is not connected
+	ErrCodeNotFound    = "not_found"   // target node does not exist in the room
+	ErrCodeDenied      = "denied"      // caller is not authorized to reach the target
+	ErrCodeNoRoom      = "no_room"     // caller key is not in any room
+	ErrCodeDeviceOnly  = "device_only" // browser/device-only key cannot run this op
+	ErrCodeBadTarget   = "bad_target"  // malformed target name
+	ErrCodeUnsupported = "unsupported" // node client is too old for the requested stream kind
+	ErrCodeNoRelay     = "no_relay"    // no eligible in-room peer relay available
+)
+
+// IsDefinitiveRefusalCode reports whether code represents a server refusal that
+// any alternate path to the same relay (`ssh -W`) would reject identically, so
+// the dialer can surface it immediately instead of spending a second relay
+// round trip. Transport failures, timeouts, unsupported stream kinds (old
+// node), and unavailable peer relays are NOT definitive refusals.
+func IsDefinitiveRefusalCode(code string) bool {
+	switch code {
+	case ErrCodeOffline, ErrCodeNotFound, ErrCodeDenied, ErrCodeNoRoom, ErrCodeDeviceOnly, ErrCodeBadTarget:
+		return true
+	default:
+		return false
+	}
+}
+
+// SignalError is a structured error returned by the relay on a signaling op
+// (resolve, punch, relay). Code is one of the ErrCode* constants (or empty for
+// an unclassified error) and Message is the server's human-readable text.
+type SignalError struct {
+	Code    string
+	Message string
+}
+
+func (e *SignalError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+// Is matches another *SignalError that carries the same non-empty Code, so
+// callers can classify structured refusals with errors.Is (for example
+// errors.Is(err, proto.ErrTargetDenied)) without inspecting English text.
+func (e *SignalError) Is(target error) bool {
+	t, ok := target.(*SignalError)
+	if !ok {
+		return false
+	}
+	return e.Code != "" && e.Code == t.Code
+}
+
+// NewSignalError builds a *SignalError from a wire code and human-readable
+// message.
+func NewSignalError(code, msg string) error {
+	return &SignalError{Code: code, Message: msg}
+}
+
+// ErrorCode returns the structured ErrCode* carried by err, or "" if err does
+// not wrap a *SignalError.
+func ErrorCode(err error) string {
+	var se *SignalError
+	if errors.As(err, &se) {
+		return se.Code
+	}
+	return ""
+}
+
+// ErrTargetDenied is the sentinel *SignalError for ErrCodeDenied, matched via
+// errors.Is(err, proto.ErrTargetDenied).
+var ErrTargetDenied = &SignalError{Code: ErrCodeDenied, Message: ErrDenied}
 
 // SignalUnavailable is the error a local signal proxy reports when the signal
 // path itself failed — it could not reach a signal-capable server, its upstream
@@ -142,6 +216,8 @@ type PunchResp struct {
 	OK bool `json:"ok"`
 	// Error is the reason when OK is false.
 	Error string `json:"error,omitempty"`
+	// Code is the structured ErrCode* classifying Error when OK is false.
+	Code string `json:"code,omitempty"`
 	// HostKey is the node's inner SSH host key (authorized_keys format), for
 	// the caller to pin the node's QUIC certificate.
 	HostKey string `json:"host_key,omitempty"`
@@ -212,6 +288,7 @@ type RelayOffer struct {
 type RelayResp struct {
 	OK     bool         `json:"ok"`
 	Error  string       `json:"error,omitempty"`
+	Code   string       `json:"code,omitempty"`
 	Relays []RelayOffer `json:"relays,omitempty"`
 }
 

@@ -472,6 +472,15 @@ type failure struct {
 	stderr string
 }
 
+// isSSHHostKeyFailure reports whether stderr captured from the external
+// OpenSSH `ssh` subprocess indicates a host key verification failure. OpenSSH
+// exits with status 255 for all connection and auth errors and exposes no
+// structured error code, so matching its canonical diagnostic text is the only
+// way to distinguish a host key failure from an offline node.
+func isSSHHostKeyFailure(stderr string) bool {
+	return strings.Contains(stderr, "Host key verification failed")
+}
+
 // classifyFailure maps a dial error to an actionable 502 page.
 func classifyFailure(t target, err error) failure {
 	f := failure{kind: failOther, node: t.node, port: t.port}
@@ -480,7 +489,7 @@ func classifyFailure(t target, err error) failure {
 		return f
 	}
 	f.stderr = de.Stderr
-	if strings.Contains(de.Stderr, "Host key verification failed") {
+	if isSSHHostKeyFailure(de.Stderr) {
 		f.kind = failHostKey
 		return f
 	}

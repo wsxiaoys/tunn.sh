@@ -39,19 +39,19 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	}
 	_, host, err := resolveTarget(args[0])
 	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		writePunchErr(sess, err)
 		return 1
 	}
 	t, err := s.Mesh.Resolve(sessionKey(sess), host)
 	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		writePunchErr(sess, err)
 		return 1
 	}
 	// Refuse an old node before touching the caller's stdin: the caller only
 	// writes its PunchReq once the stream is up, so a node that cannot serve
 	// StreamPunch must fail here, not after a read that never returns.
 	if !t.Serves(proto.StreamPunch) {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", mesh.Unsupported(proto.StreamPunch))
+		writePunchErr(sess, mesh.Unsupported(proto.StreamPunch))
 		return 1
 	}
 	// Read the caller's one-line PunchReq raw, so the relay stays a blind
@@ -65,7 +65,7 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	}
 	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
 	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		writePunchErr(sess, err)
 		return 1
 	}
 	defer stream.Close()
@@ -142,4 +142,17 @@ func readPunchReq(sess ssh.Session, timeout time.Duration) ([]byte, error) {
 		return nil, err
 	}
 	return append(line, '\n'), nil
+}
+
+// writePunchErr reports a single-shot punch refusal both as a structured
+// PunchResp line on stdout (so callers classify the refusal by Code without
+// parsing stderr) and as a human-readable line on stderr.
+func writePunchErr(sess ssh.Session, err error) {
+	msg := fmt.Sprintf("tunn.sh: %v", err)
+	_ = proto.WritePunchLine(sess, proto.PunchResp{
+		OK:    false,
+		Error: msg,
+		Code:  signalErrorCode(err),
+	})
+	fmt.Fprintln(sess.Stderr(), msg)
 }

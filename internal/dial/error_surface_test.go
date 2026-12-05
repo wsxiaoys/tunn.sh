@@ -82,39 +82,34 @@ func errSurfaceConfig(t *testing.T, tr RelayTransport) Config {
 }
 
 // TestDefinitiveRefusal pins which punch errors short-circuit the dial and which
-// still fall back to the relay.
+// still fall back to the relay. Classification is driven by structured
+// proto.ErrCode* values rather than English message matching.
 func TestDefinitiveRefusal(t *testing.T) {
 	cases := []struct {
-		msg  string
+		name string
+		err  error
 		want bool
 	}{
-		{`tunn.sh: no node "gpu2"; did you mean "gpu-2"?`, true},
-		{`tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`, true},
-		{`tunn.sh: gpu is offline`, true},
-		{`tunn.sh: node is offline`, true},
-		{`tunn.sh: permission denied`, true},
-		{`tunn.sh: permission denied (this key is not in a room)`, true},
-		{`tunn.sh: this key is browser device mac; it only works in the web app`, true},
-		{`tunn.sh: unknown target: use ssh -J tunn.sh <name>, or ssh tunn.sh+<name>`, true},
-		// Not refusals: an old server without punch, a flaky transport, a
-		// canceled dial. These must still fall back to the relay.
-		{`tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`, false},
-		{`ssh: connect to host relay port 22: connection timed out`, false},
-		{`exit status 255`, false},
-		{`context canceled`, false},
-		{``, false},
+		{"not_found", proto.NewSignalError(proto.ErrCodeNotFound, `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`), true},
+		{"offline", proto.NewSignalError(proto.ErrCodeOffline, `tunn.sh: gpu is offline`), true},
+		{"denied", proto.NewSignalError(proto.ErrCodeDenied, `tunn.sh: permission denied`), true},
+		{"no_room", proto.NewSignalError(proto.ErrCodeNoRoom, `tunn.sh: permission denied (this key is not in a room)`), true},
+		{"device_only", proto.NewSignalError(proto.ErrCodeDeviceOnly, `tunn.sh: this key is browser device mac; it only works in the web app`), true},
+		{"bad_target", proto.NewSignalError(proto.ErrCodeBadTarget, `tunn.sh: unknown target`), true},
+		// Not refusals: an old node without punch, no peer relay, a flaky
+		// transport, a canceled dial, or an unstructured plain string error.
+		{"unsupported", proto.NewSignalError(proto.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`), false},
+		{"no_relay", proto.NewSignalError(proto.ErrCodeNoRelay, `no peer relay available`), false},
+		{"unstructured_english_offline", errors.New(`tunn.sh: gpu is offline`), false},
+		{"timeout", errors.New(`ssh: connect to host relay port 22: connection timed out`), false},
+		{"exit_255", errors.New(`exit status 255`), false},
+		{"canceled", context.Canceled, false},
+		{"nil", nil, false},
 	}
 	for _, tc := range cases {
-		var err error
-		if tc.msg != "" {
-			err = errors.New(tc.msg)
+		if got := definitiveRefusal(tc.err); got != tc.want {
+			t.Errorf("definitiveRefusal(%s: %v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
-		if got := definitiveRefusal(err); got != tc.want {
-			t.Errorf("definitiveRefusal(%q) = %v, want %v", tc.msg, got, tc.want)
-		}
-	}
-	if definitiveRefusal(nil) {
-		t.Error("definitiveRefusal(nil) = true, want false")
 	}
 }
 
@@ -122,21 +117,24 @@ func TestDefinitiveRefusal(t *testing.T) {
 // returned verbatim and never spends a second relay dial: the exact server
 // message reaches the caller and DialRelay is never called.
 func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
-	for _, msg := range []string{
-		`tunn.sh: no node "gpu2"; did you mean "gpu-2"?`,
-		`tunn.sh: gpu is offline`,
-		`tunn.sh: permission denied`,
+	for _, tc := range []struct {
+		code string
+		msg  string
+	}{
+		{proto.ErrCodeNotFound, `tunn.sh: no node "gpu2"; did you mean "gpu-2"?`},
+		{proto.ErrCodeOffline, `tunn.sh: gpu is offline`},
+		{proto.ErrCodeDenied, `tunn.sh: permission denied`},
 	} {
-		t.Run(msg, func(t *testing.T) {
-			tr := &errSurfaceTransport{punchErr: errors.New(msg)}
+		t.Run(tc.code, func(t *testing.T) {
+			tr := &errSurfaceTransport{punchErr: proto.NewSignalError(tc.code, tc.msg)}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			err := Run(ctx, errSurfaceConfig(t, tr))
 			if err == nil {
-				t.Fatalf("Run returned nil; want the refusal %q", msg)
+				t.Fatalf("Run returned nil; want the refusal %q", tc.msg)
 			}
-			if err.Error() != msg {
-				t.Fatalf("Run error = %q, want %q", err.Error(), msg)
+			if err.Error() != tc.msg {
+				t.Fatalf("Run error = %q, want %q", err.Error(), tc.msg)
 			}
 			if n := tr.dials.Load(); n != 0 {
 				t.Fatalf("DialRelay called %d time(s); a definitive refusal must not dial the relay", n)
@@ -150,7 +148,7 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 // (an old server without punch) still falls back to the relay.
 func TestRunFallsBackToRelayOnTransportPunchError(t *testing.T) {
 	tr := &errSurfaceTransport{
-		punchErr: errors.New(`tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`),
+		punchErr: proto.NewSignalError(proto.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`),
 		relay:    eofDuplex{},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

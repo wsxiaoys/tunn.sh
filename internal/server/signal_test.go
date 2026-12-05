@@ -202,3 +202,99 @@ func TestCmdSignalEOFExits(t *testing.T) {
 		t.Fatal("cmdSignal did not return on EOF")
 	}
 }
+
+// TestCmdSignalErrorCodes verifies cmdSignal populates structured proto.ErrCode*
+// values on every refusal path (offline, not_found, denied, bad_target,
+// unsupported) and on RelayResp when no peer relay is available.
+func TestCmdSignalErrorCodes(t *testing.T) {
+	s, room, adminPK := punchServer(t)
+	// Add an offline node ("cpu") and an online old node ("old") without StreamPunch.
+	if _, err := s.Mesh.AddMember(room, testKey(t), "cpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	oldKey := testKey(t)
+	if _, err := s.Mesh.AddMember(room, oldKey, "old", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectNodeTunnel(t, s, oldKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
+	waitFor(t, "old online", func() bool { return len(s.Mesh.Online(room)) == 1 })
+
+	punchPayload, _ := json.Marshal(proto.PunchReq{Token: "tok", Version: 1})
+	relayPayload, _ := json.Marshal(proto.RelayReq{})
+
+	caller := &signalSession{pk: adminPK}
+	caller.writeSignalReq(t, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "cpu"})
+	caller.writeSignalReq(t, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve, Target: "nope"})
+	caller.writeSignalReq(t, proto.SignalReq{ID: 3, Op: proto.SignalOpResolve, Target: "bad name!"})
+	caller.writeSignalReq(t, proto.SignalReq{ID: 4, Op: proto.SignalOpPunch, Target: "cpu", Payload: punchPayload})
+	caller.writeSignalReq(t, proto.SignalReq{ID: 5, Op: proto.SignalOpPunch, Target: "old", Payload: punchPayload})
+	caller.writeSignalReq(t, proto.SignalReq{ID: 6, Op: proto.SignalOpRelay, Target: "old", Payload: relayPayload})
+	if code := s.cmdSignalWith(context.Background(), caller); code != 0 {
+		t.Fatalf("cmdSignal = %d", code)
+	}
+	byID := map[uint64]proto.SignalResp{}
+	for _, r := range caller.readSignalResps(t) {
+		byID[r.ID] = r
+	}
+	wantCodes := map[uint64]string{
+		1: proto.ErrCodeOffline,
+		2: proto.ErrCodeNotFound,
+		3: proto.ErrCodeBadTarget,
+		4: proto.ErrCodeOffline,
+		5: proto.ErrCodeUnsupported,
+	}
+	for id, want := range wantCodes {
+		r := byID[id]
+		if r.OK || r.Code != want {
+			t.Errorf("req %d: resp = %+v, want OK=false Code=%q", id, r, want)
+		}
+	}
+	if r := byID[6]; !r.OK {
+		t.Fatalf("req 6 (no peer relay): resp = %+v, want OK=true with RelayResp.Code", r)
+	} else {
+		var rr proto.RelayResp
+		if err := json.Unmarshal(r.Payload, &rr); err != nil || rr.OK || rr.Code != proto.ErrCodeNoRelay {
+			t.Errorf("req 6 payload = %s (%v), want RelayResp.Code=%q", r.Payload, err, proto.ErrCodeNoRelay)
+		}
+	}
+
+	// Stranger key gets ErrCodeDenied on resolve, punch, and relay.
+	strangerPK, _ := sessionKeyPair(t)
+	stranger := &signalSession{pk: strangerPK}
+	stranger.writeSignalReq(t, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "old"})
+	stranger.writeSignalReq(t, proto.SignalReq{ID: 2, Op: proto.SignalOpPunch, Target: "old", Payload: punchPayload})
+	stranger.writeSignalReq(t, proto.SignalReq{ID: 3, Op: proto.SignalOpRelay, Target: "old", Payload: relayPayload})
+	if code := s.cmdSignalWith(context.Background(), stranger); code != 0 {
+		t.Fatalf("stranger cmdSignal = %d", code)
+	}
+	for _, r := range stranger.readSignalResps(t) {
+		if r.OK || r.Code != proto.ErrCodeDenied {
+			t.Errorf("stranger req %d: resp = %+v, want OK=false Code=%q", r.ID, r, proto.ErrCodeDenied)
+		}
+	}
+
+	// Single-shot cmdPunch and cmdRelay also emit structured Code on stdout.
+	pSess := &punchSession{pk: adminPK}
+	if code := s.cmdPunch(pSess, []string{"cpu"}); code == 0 {
+		t.Fatal("cmdPunch(cpu) succeeded")
+	}
+	var pr proto.PunchResp
+	if err := proto.ReadPunchLine(&pSess.out, &pr); err != nil {
+		t.Fatalf("cmdPunch(cpu) stdout did not carry PunchResp: %v", err)
+	}
+	if pr.OK || pr.Code != proto.ErrCodeOffline {
+		t.Errorf("cmdPunch(cpu) PunchResp = %+v, want OK=false Code=%q", pr, proto.ErrCodeOffline)
+	}
+
+	rSess := &relaySession{pk: strangerPK}
+	if code := s.cmdRelay(rSess, []string{"old"}); code == 0 {
+		t.Fatal("cmdRelay(stranger) succeeded")
+	}
+	var rr proto.RelayResp
+	if err := proto.ReadRelayLine(&rSess.out, &rr); err != nil {
+		t.Fatalf("cmdRelay(stranger) stdout did not carry RelayResp: %v", err)
+	}
+	if rr.OK || rr.Code != proto.ErrCodeDenied {
+		t.Errorf("cmdRelay(stranger) RelayResp = %+v, want OK=false Code=%q", rr, proto.ErrCodeDenied)
+	}
+}

@@ -77,7 +77,7 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 		return 2
 	}
 	if _, _, err := resolveTarget(args[0]); err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		writeRelayErr(sess, err)
 		return 1
 	}
 	caller := sessionKey(sess)
@@ -85,7 +85,7 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 	// target fails without waiting on input (matching cmdPunch).
 	t, err := s.relayTarget(caller, args[0])
 	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		writeRelayErr(sess, err)
 		return 1
 	}
 	var req proto.RelayReq
@@ -127,7 +127,7 @@ func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req proto.RelayR
 	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
 	offers := s.setupRelays(caller, t, peers, req.Candidates)
 	if len(offers) == 0 {
-		return proto.RelayResp{Error: "no peer relay available"}
+		return proto.RelayResp{Error: "no peer relay available", Code: proto.ErrCodeNoRelay}
 	}
 	return proto.RelayResp{OK: true, Relays: offers}
 }
@@ -290,4 +290,16 @@ func (s *Server) writeRelayResp(sess ssh.Session, resp proto.RelayResp) int {
 		return 1
 	}
 	return 0
+}
+
+// writeRelayErr reports a single-shot relay refusal both as a structured
+// RelayResp line on stdout and as a human-readable line on stderr.
+func writeRelayErr(sess ssh.Session, err error) {
+	msg := fmt.Sprintf("tunn.sh: %v", err)
+	_ = proto.WriteRelayLine(sess, proto.RelayResp{
+		OK:    false,
+		Error: msg,
+		Code:  signalErrorCode(err),
+	})
+	fmt.Fprintln(sess.Stderr(), msg)
 }

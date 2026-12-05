@@ -3,6 +3,7 @@ package dial
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -60,9 +61,10 @@ func TestRunnerWarnPunchDenied(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{"signal denial", errors.New(proto.ErrDenied), true},
-		{"legacy stderr denial", errors.New("tunn.sh: " + proto.ErrDenied), true},
-		{"offline target", errors.New("node is offline"), false},
+		{"signal denial", proto.NewSignalError(proto.ErrCodeDenied, proto.ErrDenied), true},
+		{"wrapped signal denial", fmt.Errorf("punch: %w", proto.NewSignalError(proto.ErrCodeDenied, "tunn.sh: "+proto.ErrDenied)), true},
+		{"unstructured english denial", errors.New(proto.ErrDenied), false},
+		{"offline target", proto.NewSignalError(proto.ErrCodeOffline, "node is offline"), false},
 		{"unreachable candidate", errors.New("dial: connection refused"), false},
 		{"no error", nil, false},
 	}
