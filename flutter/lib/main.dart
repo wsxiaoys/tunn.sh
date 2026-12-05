@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/app_resume_coordinator.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -132,6 +133,7 @@ class TunnApp extends StatefulWidget {
     this.inboxAckRepository,
     this.socksProxy,
     this.dialLibrary,
+    this.resetRelay,
     this.roomWatch,
     super.key,
   });
@@ -155,7 +157,11 @@ class TunnApp extends StatefulWidget {
 
   /// The embedded dial engine, or null when this build has no engine. Used to
   /// drop pooled relay connections on a foreground resume.
-  final TunnDialLibrary? dialLibrary;
+  final TunnDialBackend? dialLibrary;
+
+  /// Optional override for dropping pooled relay connections on foreground
+  /// resume (used in tests to verify async resume ordering without FFI).
+  final Future<void> Function()? resetRelay;
 
   /// Live `info --json --watch` source, or null when the embedded engine is
   /// absent.
@@ -166,14 +172,38 @@ class TunnApp extends StatefulWidget {
 }
 
 class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
-  bool _wasBackgrounded = false;
+  late final AppResumeCoordinator _resumeCoordinator;
 
   @override
   void initState() {
     super.initState();
+    _resumeCoordinator = AppResumeCoordinator(
+      roomController: widget.roomController,
+      workspaceController: widget.workspaceController,
+      socksProxy: widget.socksProxy,
+      dialLibrary: widget.dialLibrary,
+      resetRelay: widget.resetRelay,
+    );
     WidgetsBinding.instance.addObserver(this);
     widget.themeController.addListener(_syncTerminalPreferences);
     _syncTerminalPreferences();
+  }
+
+  @override
+  void didUpdateWidget(covariant TunnApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.themeController != widget.themeController) {
+      oldWidget.themeController.removeListener(_syncTerminalPreferences);
+      widget.themeController.addListener(_syncTerminalPreferences);
+      _syncTerminalPreferences();
+    }
+    _resumeCoordinator.update(
+      roomController: widget.roomController,
+      workspaceController: widget.workspaceController,
+      socksProxy: widget.socksProxy,
+      dialLibrary: widget.dialLibrary,
+      resetRelay: widget.resetRelay,
+    );
   }
 
   void _syncTerminalPreferences() {
@@ -184,31 +214,14 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
-      _wasBackgrounded = true;
-      return;
-    }
-
-    if (state == AppLifecycleState.resumed) {
-      for (final session in widget.workspaceController.sessions) {
-        session.forceResize();
-      }
-      // Track backgrounding with a latch instead of checking the immediately
-      // preceding state: on iOS the resume sequence is paused -> inactive ->
-      // resumed, so the previous state at resumed is always inactive.
-      if (_wasBackgrounded) {
-        _wasBackgrounded = false;
-        unawaited(widget.roomController.refreshSilently());
-        unawaited(widget.workspaceController.handleAppResumed());
-      }
-    }
+    _resumeCoordinator.handleLifecycleState(state);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.themeController.removeListener(_syncTerminalPreferences);
+    _resumeCoordinator.dispose();
     super.dispose();
   }
 
@@ -260,7 +273,9 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 inboxAckRepository: widget.inboxAckRepository,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,
+                resetRelay: widget.resetRelay,
                 roomWatch: widget.roomWatch,
+                resumeCoordinator: _resumeCoordinator,
               );
             },
           ),

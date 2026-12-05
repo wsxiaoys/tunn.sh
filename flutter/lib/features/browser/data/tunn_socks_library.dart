@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
@@ -235,4 +236,17 @@ class TunnSocksLibrary implements TunnSocksBackend {
       _free(result);
     }
   }
+}
+
+/// Loads the embedded SOCKS5 engine inside a background isolate and calls
+/// `tunn_socks_reset` for [addr], so Go mutex acquisition, socket teardown,
+/// and TCP listener rebinding never block the UI thread.
+Future<String> isolateSocksReset(String addr) {
+  return Isolate.run(() {
+    final library = TunnSocksLibrary.tryLoad();
+    if (library == null) {
+      return '{"error":"the tunn socks engine is unavailable"}';
+    }
+    return library.reset(addr);
+  });
 }

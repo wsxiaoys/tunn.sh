@@ -1,0 +1,190 @@
+import 'dart:async';
+
+import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:flutter/widgets.dart';
+
+/// Returns true for lifecycle states representing an actual backgrounding
+/// (as opposed to transient [AppLifecycleState.inactive] overlays such as
+/// Control Center, Notification Center, Face ID, or system alerts).
+bool isBackgroundedLifecycleState(AppLifecycleState state) =>
+    state == AppLifecycleState.paused ||
+    state == AppLifecycleState.hidden ||
+    state == AppLifecycleState.detached;
+
+/// Coordinates app background/foreground transitions across the app root and
+/// `RoomShell` with a single observer and strict phase ordering:
+///
+/// - Transient `inactive -> resumed` transitions resize terminals but do NOT
+///   drop pooled relay/SOCKS5 sockets or stop/restart the room watch.
+/// - Real background (`paused`/`hidden`/`detached`) `-> resumed` transitions:
+///   1. Reset pooled relay (`tunn_relay_reset`) and SOCKS5 (`tunn_socks_reset`)
+///      connections off the UI isolate, and await completion.
+///   2. Refresh the room, reconnect dropped terminal sessions, and restart the
+///      room watch over the fresh relay connection.
+class AppResumeCoordinator {
+  AppResumeCoordinator({
+    required this.roomController,
+    required this.workspaceController,
+    this.socksProxy,
+    this.dialLibrary,
+    this.resetRelay,
+    AppLifecycleState? initialState,
+  }) {
+    final state = initialState ?? WidgetsBinding.instance.lifecycleState;
+    if (state != null && isBackgroundedLifecycleState(state)) {
+      _wasBackgrounded = true;
+      _isForeground = false;
+    }
+  }
+
+  RoomController roomController;
+  TerminalWorkspaceController workspaceController;
+  TunnSocksProxy? socksProxy;
+  TunnDialBackend? dialLibrary;
+  Future<void> Function()? resetRelay;
+
+  bool _wasBackgrounded = false;
+  bool _isForeground = true;
+  int _resumeGeneration = 0;
+  bool _disposed = false;
+
+  VoidCallback? _onBackground;
+  VoidCallback? _onResumedAfterReset;
+  void Function(TunnSocksEndpoint endpoint)? _onSocksEndpointChanged;
+
+  /// Whether the app is currently foregrounded and past any post-background
+  /// socket reset, so live room watching may run.
+  bool get isForeground => _isForeground;
+
+  /// Updates dependencies when the owning widget rebuilds with new instances.
+  void update({
+    required RoomController roomController,
+    required TerminalWorkspaceController workspaceController,
+    TunnSocksProxy? socksProxy,
+    TunnDialBackend? dialLibrary,
+    Future<void> Function()? resetRelay,
+  }) {
+    this.roomController = roomController;
+    this.workspaceController = workspaceController;
+    this.socksProxy = socksProxy;
+    this.dialLibrary = dialLibrary;
+    this.resetRelay = resetRelay;
+  }
+
+  /// Attaches shell hooks so `RoomShell` stops its watch on background, updates
+  /// browser tabs if a SOCKS5 reset rebound the loopback port, and restarts its
+  /// watch after Phase 1 resets complete.
+  void attachShell({
+    required VoidCallback onBackground,
+    required VoidCallback onResumedAfterReset,
+    required void Function(TunnSocksEndpoint endpoint) onSocksEndpointChanged,
+  }) {
+    _onBackground = onBackground;
+    _onResumedAfterReset = onResumedAfterReset;
+    _onSocksEndpointChanged = onSocksEndpointChanged;
+  }
+
+  void detachShell({
+    required VoidCallback onBackground,
+    required VoidCallback onResumedAfterReset,
+    required void Function(TunnSocksEndpoint endpoint) onSocksEndpointChanged,
+  }) {
+    if (identical(_onBackground, onBackground)) {
+      _onBackground = null;
+    }
+    if (identical(_onResumedAfterReset, onResumedAfterReset)) {
+      _onResumedAfterReset = null;
+    }
+    if (identical(_onSocksEndpointChanged, onSocksEndpointChanged)) {
+      _onSocksEndpointChanged = null;
+    }
+  }
+
+  void handleLifecycleState(AppLifecycleState state) {
+    if (_disposed) return;
+
+    if (isBackgroundedLifecycleState(state)) {
+      _wasBackgrounded = true;
+      _isForeground = false;
+      _resumeGeneration += 1;
+      _onBackground?.call();
+      return;
+    }
+
+    if (state == AppLifecycleState.resumed) {
+      for (final session in workspaceController.sessions) {
+        session.forceResize();
+      }
+      // Track backgrounding with a latch instead of checking the immediately
+      // preceding state: on iOS the resume sequence is paused -> inactive ->
+      // resumed, so the previous state at resumed is always inactive.
+      if (!_wasBackgrounded) {
+        return;
+      }
+      _wasBackgrounded = false;
+      final generation = ++_resumeGeneration;
+      unawaited(_resumeFromBackground(generation));
+    }
+  }
+
+  Future<void> _resumeFromBackground(int generation) async {
+    final resets = <Future<void>>[];
+
+    final customResetRelay = resetRelay;
+    final dial = dialLibrary;
+    if (customResetRelay != null) {
+      resets.add(_runSafely(customResetRelay));
+    } else if (dial != null) {
+      resets.add(_runSafely(() => resetRelayOffUiThread(dial)));
+    }
+
+    final proxy = socksProxy;
+    if (proxy != null && proxy.isRunning) {
+      final beforeAddr = proxy.endpoint?.addr;
+      resets.add(
+        _runSafely(() async {
+          final endpoint = await proxy.resetAsync();
+          if (_disposed || _resumeGeneration != generation) {
+            return;
+          }
+          if (beforeAddr != null && endpoint.addr != beforeAddr) {
+            _onSocksEndpointChanged?.call(endpoint);
+          }
+        }),
+      );
+    }
+
+    if (resets.isNotEmpty) {
+      await Future.wait(resets);
+    }
+
+    if (_disposed || _resumeGeneration != generation) {
+      return;
+    }
+
+    _isForeground = true;
+    unawaited(roomController.refreshSilently());
+    unawaited(workspaceController.handleAppResumed());
+    _onResumedAfterReset?.call();
+  }
+
+  Future<void> _runSafely(Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (_) {
+      // Non-fatal: a reset failure must not block room refresh, terminal
+      // reconnects, or restarting the watch stream.
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    _resumeGeneration += 1;
+    _onBackground = null;
+    _onResumedAfterReset = null;
+    _onSocksEndpointChanged = null;
+  }
+}

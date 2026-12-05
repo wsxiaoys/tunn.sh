@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 
 import 'package:conduit/core/app_failure.dart';
@@ -282,6 +283,67 @@ void main() {
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
 
       expect(proxy.reset, throwsA(isA<AppFailure>()));
+    });
+
+    test('resetAsync awaits an injected resetInvoker and updates endpoint', () async {
+      final backend = FakeTunnSocksBackend(_endpointReply);
+      final gate = Completer<String>();
+      final calls = <String>[];
+      final proxy = TunnSocksProxy(
+        backend,
+        resetInvoker: (addr) {
+          calls.add(addr);
+          return gate.future;
+        },
+      )..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+
+      final pending = proxy.resetAsync();
+      expect(calls, ['127.0.0.1:54321']);
+      expect(backend.resets, isEmpty);
+
+      gate.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+      final updated = await pending;
+      expect(updated.addr, '127.0.0.1:61234');
+      expect(proxy.endpoint!.addr, '127.0.0.1:61234');
+    });
+
+    test('resetAsync does not resurrect endpoint if stopped while in flight', () async {
+      final backend = FakeTunnSocksBackend(_endpointReply);
+      final gate = Completer<String>();
+      final proxy = TunnSocksProxy(
+        backend,
+        resetInvoker: (_) => gate.future,
+      )..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+
+      final pending = proxy.resetAsync();
+      proxy.stop();
+      expect(proxy.isRunning, isFalse);
+
+      gate.complete('{"ok":true,"addr":"127.0.0.1:61234"}');
+      await pending;
+      expect(proxy.isRunning, isFalse);
+      expect(proxy.endpoint, isNull);
+    });
+
+    test('resetAsync falls back to backend.reset for non-FFI backends', () async {
+      final backend = FakeTunnSocksBackend(
+        _endpointReply,
+        resetReply: '{"ok":true,"addr":"127.0.0.1:60123"}',
+      );
+      final proxy = TunnSocksProxy(backend)
+        ..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+
+      final updated = await proxy.resetAsync();
+      expect(backend.resets, ['127.0.0.1:54321']);
+      expect(updated.addr, '127.0.0.1:60123');
+      expect(proxy.endpoint!.addr, '127.0.0.1:60123');
+    });
+
+    test('resetAsync refuses while stopped', () async {
+      final backend = FakeTunnSocksBackend(_endpointReply);
+      final proxy = TunnSocksProxy(backend);
+
+      await expectLater(proxy.resetAsync(), throwsA(isA<AppFailure>()));
     });
 
     test('stop is idempotent and a no-op before start', () {

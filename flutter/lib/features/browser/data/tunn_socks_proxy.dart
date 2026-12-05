@@ -158,16 +158,22 @@ Map<Object?, Object?> _decodeAck(String json) {
   return Map<Object?, Object?>.from(decoded);
 }
 
+/// Runs `tunn_socks_reset` for [addr] asynchronously (off the UI isolate in
+/// production, or via an injectable fake in tests).
+typedef SocksResetInvoker = Future<String> Function(String addr);
+
 /// The lifecycle of the app's single in-process SOCKS5 proxy: start it once for
 /// the current room, keep its node list current, drop pooled connections when
-/// the app returns to the foreground ([reset]), and stop it when browsing ends.
+/// the app returns to the foreground ([reset] / [resetAsync]), and stop it when
+/// browsing ends.
 ///
 /// The backend is injectable so Card 3 and the unit tests can drive the manager
 /// with a fake, with no native library present.
 class TunnSocksProxy {
-  TunnSocksProxy(this._backend);
+  TunnSocksProxy(this._backend, {this.resetInvoker});
 
   final TunnSocksBackend _backend;
+  final SocksResetInvoker? resetInvoker;
 
   TunnSocksEndpoint? _endpoint;
 
@@ -221,6 +227,31 @@ class TunnSocksProxy {
     final endpoint = _requireEndpoint('reset');
     final updated = parseTunnSocksReset(_backend.reset(endpoint.addr), endpoint);
     _endpoint = updated;
+    return updated;
+  }
+
+  /// Off-UI-isolate counterpart to [reset], used on foreground resume so Go
+  /// mutex acquisition, socket teardown, and TCP listener rebinding never block
+  /// the UI thread.
+  ///
+  /// Uses the injected reset invoker when provided, [isolateSocksReset] when
+  /// backed by the real FFI [TunnSocksLibrary], and calls [_backend.reset]
+  /// directly for non-FFI test doubles.
+  Future<TunnSocksEndpoint> resetAsync() async {
+    final endpoint = _requireEndpoint('reset');
+    final String reply;
+    final invoker = resetInvoker;
+    if (invoker != null) {
+      reply = await invoker(endpoint.addr);
+    } else if (_backend is TunnSocksLibrary) {
+      reply = await isolateSocksReset(endpoint.addr);
+    } else {
+      reply = _backend.reset(endpoint.addr);
+    }
+    final updated = parseTunnSocksReset(reply, endpoint);
+    if (identical(_endpoint, endpoint)) {
+      _endpoint = updated;
+    }
     return updated;
   }
 

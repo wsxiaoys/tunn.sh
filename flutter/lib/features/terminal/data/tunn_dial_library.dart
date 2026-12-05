@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 
@@ -499,4 +500,27 @@ class TunnDialLibrary implements TunnDialBackend {
       malloc.free(argC);
     }
   }
+}
+
+/// Loads the embedded engine inside a background isolate and calls
+/// `tunn_relay_reset`, so Go mutex acquisition and pooled socket teardown never
+/// block the UI thread. Returns null when the engine is absent.
+Future<String?> isolateResetRelay() {
+  return Isolate.run(() {
+    final library = TunnDialLibrary.tryLoad();
+    if (library == null) {
+      return null;
+    }
+    return library.resetRelay();
+  });
+}
+
+/// Drops pooled relay connections without blocking the UI thread when backed
+/// by the real FFI [TunnDialLibrary]; non-FFI [TunnDialBackend] test doubles
+/// run directly without spawning an isolate.
+Future<String?> resetRelayOffUiThread(TunnDialBackend backend) async {
+  if (backend is TunnDialLibrary) {
+    return isolateResetRelay();
+  }
+  return backend.resetRelay();
 }
