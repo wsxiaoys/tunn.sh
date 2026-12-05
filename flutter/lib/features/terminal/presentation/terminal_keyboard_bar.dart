@@ -75,8 +75,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   @override
   void initState() {
     super.initState();
-    _wasBlocked = widget.controller.activeTab?.status?.isBlocked ?? false;
-    _lastTabId = widget.controller.activeTab?.id;
+    _wasBlocked = widget.controller.isActiveTabBlocked;
+    _lastTabId = widget.controller.effectiveActiveTabId;
     widget.controller.addListener(_handleControllerChanged);
     _listenable = Listenable.merge([
       widget.controller,
@@ -91,8 +91,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       oldWidget.controller.removeListener(_handleControllerChanged);
       widget.controller.addListener(_handleControllerChanged);
       _dismissedBlockedKeypad = false;
-      _wasBlocked = widget.controller.activeTab?.status?.isBlocked ?? false;
-      _lastTabId = widget.controller.activeTab?.id;
+      _wasBlocked = widget.controller.isActiveTabBlocked;
+      _lastTabId = widget.controller.effectiveActiveTabId;
       _listenable = Listenable.merge([
         widget.controller,
         widget.controller.keyboard,
@@ -107,8 +107,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   }
 
   void _handleControllerChanged() {
-    final isBlocked = controller.activeTab?.status?.isBlocked ?? false;
-    final tabId = controller.activeTab?.id;
+    final isBlocked = controller.isActiveTabBlocked;
+    final tabId = controller.effectiveActiveTabId;
     if ((_wasBlocked && !isBlocked) || tabId != _lastTabId) {
       _dismissedBlockedKeypad = false;
     }
@@ -177,7 +177,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     return ListenableBuilder(
       listenable: _listenable,
       builder: (context, _) {
-        final isBlocked = controller.activeTab?.status?.isBlocked ?? false;
+        final isBlocked = controller.isActiveTabBlocked;
         final showBlockedKeypad =
             isBlocked &&
             !keyboardUp &&

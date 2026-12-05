@@ -140,6 +140,11 @@ class TerminalSessionController extends ChangeNotifier {
   int _pendingTabSeq = 0;
   static const _pendingTabIdPrefix = 'tunn-pending-tab:';
 
+  // Tab id opened from a blocked agent row on the Room screen; holds the
+  // blocked keypad immediately while the session connects or switches tabs
+  // until a live TermState snapshot confirms that tab's real status.
+  String? _expectedBlockedTabId;
+
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
   TerminalConnectionStatus get status => _status;
@@ -204,6 +209,39 @@ class TerminalSessionController extends ChangeNotifier {
   /// Whether the active shell is attached to a multiplexer (even if it
   /// currently reports zero tabs).
   bool get hasMuxer => muxer.isNotEmpty;
+
+  /// Whether the focused tab (or a pending jump to a known-blocked tab) is
+  /// waiting on user input.
+  bool get isActiveTabBlocked =>
+      (activeTab?.status?.isBlocked ?? false) ||
+      _expectedBlockedTabId != null;
+
+  /// The focused tab id, falling back to a pending blocked-tab jump while the
+  /// first TermState snapshot or tab switch is still in flight.
+  String? get effectiveActiveTabId => _expectedBlockedTabId ?? activeTab?.id;
+
+  /// Hints that [tabId] is being opened in a blocked state (e.g. tapped from a
+  /// blocked agent row on the Room page), so the quick-reply keypad renders on
+  /// frame 1 without flashing the compose/standard bar first. Cleared as soon
+  /// as live [TermState] confirms [tabId] as active (or absent), another tab
+  /// is selected, or [clearExpectedBlockedTab] is called.
+  void expectBlockedTab(String tabId) {
+    if (tabId.isEmpty || _expectedBlockedTabId == tabId) {
+      return;
+    }
+    _expectedBlockedTabId = tabId;
+    _notifyStatus();
+  }
+
+  /// Drops any pending blocked-tab hint (for example when a tab-jump timer
+  /// expires or the terminal page closes).
+  void clearExpectedBlockedTab() {
+    if (_expectedBlockedTabId == null) {
+      return;
+    }
+    _expectedBlockedTabId = null;
+    _notifyStatus();
+  }
 
   /// Whether the tab selector has anything to offer: a muxer with tabs.
   bool get hasTabs => hasMuxer && _tabs.isNotEmpty;
@@ -743,6 +781,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _clearNodeStatus() {
     _resetTabMutations();
+    _expectedBlockedTabId = null;
     _cwd = null;
     _gitBranch = null;
     _nodeStats = null;
@@ -864,6 +903,19 @@ class TerminalSessionController extends ChangeNotifier {
       _tabs = state.tabs;
       changed = true;
     }
+    if (applyTabs && _expectedBlockedTabId != null) {
+      final expectedId = _expectedBlockedTabId!;
+      final hasExpected = state.tabs.any((tab) => tab.id == expectedId);
+      final isExpectedActive = activeTab?.id == expectedId;
+      // Clear once live TermState confirms the expected tab is active (so its
+      // real status takes over) or proves that tab no longer exists. Keep the
+      // hint while the expected tab is present but not yet active (selectTab
+      // is still in flight).
+      if (!hasExpected || isExpectedActive) {
+        _expectedBlockedTabId = null;
+        changed = true;
+      }
+    }
     if (!listEquals(state.harnesses, _harnesses)) {
       _harnesses = state.harnesses;
       changed = true;
@@ -894,6 +946,9 @@ class TerminalSessionController extends ChangeNotifier {
     if (!_canRunTabAction || isPendingTabId(id)) {
       return false;
     }
+    if (_expectedBlockedTabId != null && _expectedBlockedTabId != id) {
+      _expectedBlockedTabId = null;
+    }
     // Optimistically move the highlight so a swipe or tap feels instant; the
     // node's reply (or the next poll) is the source of truth.
     if (_tabs.any((tab) => tab.id == id)) {
@@ -915,6 +970,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (!_canRunTabAction) {
       return false;
     }
+    _expectedBlockedTabId = null;
     if (_muxer.isNotEmpty) {
       final space = workspace ?? '';
       final agent = harness ?? '';
@@ -954,6 +1010,9 @@ class TerminalSessionController extends ChangeNotifier {
   Future<bool> closeTab(String id) async {
     if (!_canRunTabAction || isPendingTabId(id)) {
       return false;
+    }
+    if (_expectedBlockedTabId == id) {
+      _expectedBlockedTabId = null;
     }
     final index = _tabs.indexWhere((tab) => tab.id == id);
     if (index >= 0) {

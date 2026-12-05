@@ -585,6 +585,17 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     final session = widget.workspaceController.open(
       widget.roomController.hostFor(node),
     );
+    final expectBlocked =
+        initialTabId != null &&
+        initialTabId.isNotEmpty &&
+        node.agents.any(
+          (agent) => agent.tab == initialTabId && agent.status.isBlocked,
+        );
+    if (expectBlocked) {
+      session.expectBlockedTab(initialTabId);
+    } else {
+      session.clearExpectedBlockedTab();
+    }
     if (initialTabId != null && initialTabId.isNotEmpty) {
       _scheduleTabJump(session, initialTabId);
     }
@@ -598,7 +609,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         ),
       ),
     );
-    _cancelPendingTabJump();
+    _cancelPendingTabJump(clearExpectedBlocked: true);
+    if (widget.workspaceController.sessions.contains(session)) {
+      session.clearExpectedBlockedTab();
+    }
     _terminalPageOpen = false;
     if (mounted) {
       _syncRoomWatch();
@@ -621,10 +635,13 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _pendingJumpSession = session;
     _pendingJumpListener = onSessionChanged;
     session.addListener(onSessionChanged);
-    _pendingJumpTimer = Timer(_tabJumpTimeout, _cancelPendingTabJump);
+    _pendingJumpTimer = Timer(
+      _tabJumpTimeout,
+      () => _cancelPendingTabJump(clearExpectedBlocked: true),
+    );
   }
 
-  void _cancelPendingTabJump() {
+  void _cancelPendingTabJump({bool clearExpectedBlocked = false}) {
     _pendingJumpTimer?.cancel();
     _pendingJumpTimer = null;
     final session = _pendingJumpSession;
@@ -632,9 +649,13 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _pendingJumpSession = null;
     _pendingJumpListener = null;
     if (session != null &&
-        listener != null &&
         widget.workspaceController.sessions.contains(session)) {
-      session.removeListener(listener);
+      if (listener != null) {
+        session.removeListener(listener);
+      }
+      if (clearExpectedBlocked) {
+        session.clearExpectedBlockedTab();
+      }
     }
   }
 

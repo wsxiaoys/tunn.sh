@@ -94,20 +94,20 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   String _scopeKeyOf(TerminalSessionController session) =>
-      '${session.host.id}:${session.activeTab?.id ?? ''}';
+      '${session.host.id}:${session.effectiveActiveTabId ?? ''}';
 
   bool _effectiveInputLineMode(TerminalSessionController? session) {
     if (!_inputLineMode) {
       return false;
     }
-    final blocked = session?.activeTab?.status?.isBlocked ?? false;
+    final blocked = session?.isActiveTabBlocked ?? false;
     return !blocked || _allowInputLineWhileBlocked;
   }
 
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
     if (active == null) return;
-    final blocked = active.activeTab?.status?.isBlocked ?? false;
+    final blocked = active.isActiveTabBlocked;
     final scopeKey = _scopeKeyOf(active);
     if (_allowInputLineWhileBlocked &&
         (!blocked || scopeKey != _blockedScopeKey)) {
@@ -129,7 +129,7 @@ class _TerminalPageState extends State<TerminalPage> {
   void _focusTerminalIfDirect() {
     final active = widget.workspace.activeSession;
     if (!_effectiveInputLineMode(active) &&
-        !(active?.activeTab?.status?.isBlocked ?? false)) {
+        !(active?.isActiveTabBlocked ?? false)) {
       _focusNode.requestFocus();
     }
   }
@@ -199,7 +199,7 @@ class _TerminalPageState extends State<TerminalPage> {
   /// the user taps the terminal.
   void _handleKeyboardComposeToggle() {
     final active = widget.workspace.activeSession;
-    final blocked = active?.activeTab?.status?.isBlocked ?? false;
+    final blocked = active?.isActiveTabBlocked ?? false;
     if (_effectiveInputLineMode(active)) {
       setState(() {
         _inputLineMode = false;

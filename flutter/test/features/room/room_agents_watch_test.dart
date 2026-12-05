@@ -21,6 +21,7 @@ import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
@@ -120,13 +121,20 @@ class _FakeRoomWatchSource implements RoomWatchSource {
 }
 
 class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
-  _AuxTerminalSession(this.state);
+  _AuxTerminalSession(this.state, {this.fetchGate});
 
   TermState state;
+  final Completer<void>? fetchGate;
   final List<String> selectedTabs = [];
 
   @override
-  Future<TermState?> fetchState() async => state;
+  Future<TermState?> fetchState() async {
+    final gate = fetchGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+    return state;
+  }
 
   @override
   Future<TermState?> tabAction(
@@ -553,6 +561,170 @@ void main() {
       // Session selected pane-2.
       expect(workspace.activeSession, isNotNull);
       expect(fakeSession.selectedTabs, contains('pane-2'));
+    },
+  );
+
+  testWidgets(
+    'tapping a blocked agent row shows the blocked keypad before TermState arrives',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'pane-2',
+                  title: 'fix-bug',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final fetchGate = Completer<void>();
+      final fakeSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'fix-bug',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+        ),
+        fetchGate: fetchGate,
+      );
+      final repo = _SingleSessionRepo(fakeSession);
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: repo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          ),
+        ),
+      );
+      await settle(tester);
+      await openRoomTab(tester);
+
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // Before TermState arrives, the 12345 blocked keypad is already up —
+      // never flashing the standard/compose bar first.
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+      expect(find.byKey(keyboardBarToggleKey), findsNothing);
+
+      // Once TermState arrives and selectTab completes, the keypad stays up.
+      fetchGate.complete();
+      await settle(tester);
+
+      expect(fakeSession.selectedTabs, contains('pane-2'));
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'blocked keypad clears if live TermState reports the tapped tab unblocked',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'pane-2',
+                  title: 'fix-bug',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final fetchGate = Completer<void>();
+      final fakeSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'fix-bug',
+              status: AgentStatus(state: AgentState.working),
+            ),
+          ],
+        ),
+        fetchGate: fetchGate,
+      );
+      final repo = _SingleSessionRepo(fakeSession);
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: repo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          ),
+        ),
+      );
+      await settle(tester);
+      await openRoomTab(tester);
+
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+      fetchGate.complete();
+      await settle(tester);
+
+      expect(fakeSession.selectedTabs, contains('pane-2'));
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+      expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
     },
   );
 

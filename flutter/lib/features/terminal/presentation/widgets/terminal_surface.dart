@@ -174,7 +174,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               autofocus:
                   !widget.readOnly &&
                   widget.focusNode != null &&
-                  !(widget.session.activeTab?.status?.isBlocked ?? false),
+                  !widget.session.isActiveTabBlocked,
               readOnly: widget.readOnly,
               onTapUp:
                   (widget.onTapTerminal == null && widget.onTapUrl == null)
