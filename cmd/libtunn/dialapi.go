@@ -39,20 +39,23 @@ func dialStart(relay, target, port, user, keyPEM, hostKeyLine string) string {
 		return errorJSON(err)
 	}
 	var hostKey ssh.HostKeyCallback
+	var hostKeyPin string
 	if hostKeyLine != "" {
 		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
 		if err != nil {
 			return errorJSON(err)
 		}
 		hostKey = ssh.FixedHostKey(pub)
+		hostKeyPin = ssh.FingerprintSHA256(pub)
 	}
 	p, err := dialbridge.Start(dialbridge.Config{
-		Relay:   relay,
-		User:    user,
-		Target:  target,
-		Port:    port,
-		Signer:  signer,
-		HostKey: hostKey,
+		Relay:      relay,
+		User:       user,
+		Target:     target,
+		Port:       port,
+		Signer:     signer,
+		HostKey:    hostKey,
+		HostKeyPin: hostKeyPin,
 	})
 	if err != nil {
 		return errorJSON(err)

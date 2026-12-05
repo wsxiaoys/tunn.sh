@@ -53,11 +53,30 @@ const signalProbeTimeout = 5 * time.Second
 // The zero value is a usable, empty pool. The process-wide DefaultRelayPool is
 // what NewRelayClient uses unless a config names a private pool.
 type RelayPool struct {
-	mu      sync.Mutex
-	entries map[string]*relayConn
+	mu       sync.Mutex
+	entries  map[string]*relayConn
+	inflight map[string]*dialCall
+	gen      uint64
+	closed   bool
 
-	idleOnce sync.Once
+	stopReaper chan struct{}
+	reaperDone chan struct{}
 }
+
+// dialCall tracks one in-flight dialRelayClient for a single pool key so
+// concurrent callers for the same key share one handshake without holding
+// RelayPool.mu across the network.
+type dialCall struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	rc     *relayConn
+	err    error
+}
+
+var (
+	errRelayPoolClosed = errors.New("tunn.sh: relay pool closed")
+	errRelayPoolReset  = errors.New("tunn.sh: relay pool reset during dial")
+)
 
 // DefaultRelayPool returns the process-wide shared pool.
 func DefaultRelayPool() *RelayPool { return &defaultRelayPool }
@@ -84,11 +103,15 @@ func relayPoolKey(cfg RelayClientConfig) string {
 	if user == "" {
 		user = "tunn"
 	}
+	pin := hostKeyPinID(cfg.HostKey)
+	if cfg.HostKeyPin != "" {
+		pin = "pin:" + cfg.HostKeyPin
+	}
 	return strings.Join([]string{
 		net.JoinHostPort(host, port),
 		user,
 		signerFingerprint(cfg.Signer),
-		hostKeyPinID(cfg.HostKey),
+		pin,
 	}, "\x00")
 }
 
@@ -122,11 +145,11 @@ type relayConn struct {
 	key    string
 	client *ssh.Client
 
-	mu        sync.Mutex
-	mux       *relaySignalMux
-	noSignal  bool
-	lastUsed  time.Time
-	watchRefs int
+	mu         sync.Mutex
+	mux        *relaySignalMux
+	noSignal   bool
+	lastUsed   time.Time
+	activeRefs int
 }
 
 // touch marks the connection as recently used.
@@ -136,20 +159,22 @@ func (rc *relayConn) touch() {
 	rc.mu.Unlock()
 }
 
-// acquireWatch pins the connection as in use by an open RoomWatch, so the
-// idle reaper never closes it while the watch is live.
-func (rc *relayConn) acquireWatch() {
+// acquire pins the connection as in use by an active long-lived stream
+// (DialRelay, DialDiag, RoomWatch), so the idle reaper never closes it while
+// the stream is live.
+func (rc *relayConn) acquire() {
 	rc.mu.Lock()
-	rc.watchRefs++
+	rc.activeRefs++
 	rc.lastUsed = time.Now()
 	rc.mu.Unlock()
 }
 
-// releaseWatch drops the watch pin from acquireWatch.
-func (rc *relayConn) releaseWatch() {
+// release drops a pin from acquire and refreshes lastUsed so the idle window
+// starts after the stream closes.
+func (rc *relayConn) release() {
 	rc.mu.Lock()
-	if rc.watchRefs > 0 {
-		rc.watchRefs--
+	if rc.activeRefs > 0 {
+		rc.activeRefs--
 	}
 	rc.lastUsed = time.Now()
 	rc.mu.Unlock()
@@ -205,27 +230,47 @@ func (p *RelayPool) conns() map[string]*relayConn {
 	return p.entries
 }
 
-// startReaper arms the idle reaper once.
-func (p *RelayPool) startReaper() {
-	p.idleOnce.Do(func() {
-		go func() {
-			t := time.NewTicker(relayPoolSweep)
-			defer t.Stop()
-			for range t.C {
-				p.sweep()
-			}
-		}()
-	})
+// inflights lazily initializes the in-flight dial map. The caller holds p.mu.
+func (p *RelayPool) inflights() map[string]*dialCall {
+	if p.inflight == nil {
+		p.inflight = map[string]*dialCall{}
+	}
+	return p.inflight
 }
 
-// sweep closes every connection idle longer than relayPoolIdle.
+// startReaperLocked arms the idle reaper once. The caller holds p.mu.
+func (p *RelayPool) startReaperLocked() {
+	if p.closed || p.stopReaper != nil {
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	p.stopReaper = stop
+	p.reaperDone = done
+	go func() {
+		defer close(done)
+		t := time.NewTicker(relayPoolSweep)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				p.sweep()
+			case <-stop:
+				return
+			}
+		}
+	}()
+}
+
+// sweep closes every connection idle longer than relayPoolIdle that has no
+// active long-lived streams.
 func (p *RelayPool) sweep() {
 	cutoff := time.Now().Add(-relayPoolIdle)
 	p.mu.Lock()
 	var dead []*relayConn
 	for key, rc := range p.entries {
 		rc.mu.Lock()
-		idle := rc.watchRefs == 0 && rc.lastUsed.Before(cutoff)
+		idle := rc.activeRefs == 0 && rc.lastUsed.Before(cutoff)
 		rc.mu.Unlock()
 		if idle {
 			dead = append(dead, rc)
@@ -238,24 +283,87 @@ func (p *RelayPool) sweep() {
 	}
 }
 
-// get returns the pooled connection for cfg, dialing it on first use. The
-// dial runs under the pool lock so two concurrent callers reach one connection
-// (the cardinality the pool exists to guarantee).
+// get returns the pooled connection for cfg, dialing it on first use.
+// Concurrent callers for the same key coalesce onto one in-flight dial without
+// holding the pool mutex across the network, so dials for other keys, Reset,
+// drop, and sweep never block on a slow handshake.
 func (p *RelayPool) get(ctx context.Context, cfg RelayClientConfig, key string) (*relayConn, error) {
-	p.startReaper()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if rc := p.conns()[key]; rc != nil {
-		rc.touch()
-		return rc, nil
-	}
-	client, err := dialRelayClient(ctx, cfg)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rc := &relayConn{pool: p, key: key, client: client, lastUsed: time.Now()}
-	p.entries[key] = rc
-	return rc, nil
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errRelayPoolClosed
+	}
+	p.startReaperLocked()
+	if rc := p.conns()[key]; rc != nil {
+		rc.touch()
+		p.mu.Unlock()
+		return rc, nil
+	}
+	call := p.inflights()[key]
+	if call == nil {
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		call = &dialCall{
+			done:   make(chan struct{}),
+			cancel: dialCancel,
+		}
+		p.inflight[key] = call
+		gen := p.gen
+		go p.runDial(dialCtx, cfg, key, gen, call)
+	}
+	p.mu.Unlock()
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		call.rc.touch()
+		return call.rc, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// runDial performs the network handshake outside p.mu and publishes the result
+// to call. If Reset or Close ran while the dial was in flight, the newly dialed
+// client is closed immediately instead of being inserted into the pool.
+func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key string, gen uint64, call *dialCall) {
+	defer call.cancel()
+	client, err := dialRelayClient(ctx, cfg)
+	var rc *relayConn
+	if err == nil {
+		p.mu.Lock()
+		closed := p.closed
+		stale := closed || p.gen != gen
+		if !stale {
+			rc = &relayConn{pool: p, key: key, client: client, lastUsed: time.Now()}
+			p.conns()[key] = rc
+		}
+		if p.inflight[key] == call {
+			delete(p.inflight, key)
+		}
+		p.mu.Unlock()
+		if stale {
+			_ = client.Close()
+			if closed {
+				err = errRelayPoolClosed
+			} else {
+				err = errRelayPoolReset
+			}
+		}
+	} else {
+		p.mu.Lock()
+		if p.inflight[key] == call {
+			delete(p.inflight, key)
+		}
+		p.mu.Unlock()
+	}
+	call.rc = rc
+	call.err = err
+	close(call.done)
 }
 
 // cached returns the pooled connection for key without dialing, or nil.
@@ -279,16 +387,59 @@ func (p *RelayPool) drop(rc *relayConn) {
 	rc.close()
 }
 
-// Reset drops every pooled connection. An app calls it on foreground resume or
-// a network switch, when the cached sockets are likely half-open.
+// Reset drops every pooled connection and invalidates any in-flight dials. An
+// app calls it on foreground resume or a network switch, when the cached
+// sockets are likely half-open.
 func (p *RelayPool) Reset() {
 	p.mu.Lock()
+	p.gen++
 	conns := p.entries
 	p.entries = map[string]*relayConn{}
+	inflight := p.inflight
+	p.inflight = map[string]*dialCall{}
 	p.mu.Unlock()
+	for _, call := range inflight {
+		call.cancel()
+	}
 	for _, rc := range conns {
 		rc.close()
 	}
+}
+
+// Close stops the idle reaper goroutine, cancels any in-flight dials, and
+// closes all pooled connections. It is idempotent.
+func (p *RelayPool) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		done := p.reaperDone
+		p.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return nil
+	}
+	p.closed = true
+	p.gen++
+	conns := p.entries
+	p.entries = nil
+	inflight := p.inflight
+	p.inflight = nil
+	stop := p.stopReaper
+	done := p.reaperDone
+	p.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+	for _, call := range inflight {
+		call.cancel()
+	}
+	for _, rc := range conns {
+		rc.close()
+	}
+	return nil
 }
 
 // ── room info over the shared relay pool ────────────────────────────────────
@@ -449,8 +600,8 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		if err != nil {
 			return nil, false, err
 		}
-		rc.acquireWatch()
-		defer rc.releaseWatch()
+		rc.acquire()
+		defer rc.release()
 
 		sess, err := openWatchSession(ctx, cfg.Pool, rc)
 		if err != nil {

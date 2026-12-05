@@ -830,7 +830,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 									return
 								}
 								_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
-								_, _ = io.Copy(io.Discard, ch)
+								<-testDone
 								return
 							}
 						}()
@@ -1190,5 +1190,323 @@ func TestRoomWatchCancelDuringStart(t *testing.T) {
 	}
 	if _, _, err := rc.client.SendRequest("keepalive@test", true, nil); err != nil {
 		t.Fatalf("pooled connection is not live after cancel during Start: %v", err)
+	}
+}
+
+// TestRelayPoolDialRelaySurvivesIdleReap verifies that an active DialRelay
+// direct-tcpip stream pins its pooled relay connection against RelayPool.sweep
+// even past relayPoolIdle, and that once the stream closes, sweep reaps it.
+func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
+	orig := relayPoolIdle
+	relayPoolIdle = 40 * time.Millisecond
+	t.Cleanup(func() { relayPoolIdle = orig })
+
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(c net.Conn) {
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+	})
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	c := NewRelayClient(RelayClientConfig{
+		Relay:      fr.addr,
+		User:       "tunn",
+		Target:     "tunn.sh+gpu",
+		Port:       "22",
+		Signer:     testSigner(t),
+		HostKey:    ssh.FixedHostKey(fr.pub),
+		HostKeyPin: ssh.FingerprintSHA256(fr.pub),
+		Pool:       pool,
+	})
+
+	stream, err := c.DialRelay(t.Context())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+
+	// Wait well past relayPoolIdle and run sweep: the active stream must keep
+	// the pooled connection alive.
+	time.Sleep(100 * time.Millisecond)
+	pool.sweep()
+	if pool.cached(c.key) == nil {
+		t.Fatal("pooled connection was reaped while DialRelay stream was active")
+	}
+
+	// Verify the stream still passes data after sweep.
+	if _, err := stream.Write([]byte("ping")); err != nil {
+		t.Fatalf("stream write after sweep: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(stream, buf); err != nil {
+		t.Fatalf("stream read after sweep: %v", err)
+	}
+	if string(buf) != "ping" {
+		t.Fatalf("echo = %q, want %q", buf, "ping")
+	}
+
+	// Closing twice must be idempotent and release the pin exactly once.
+	_ = stream.Close()
+	_ = stream.Close()
+
+	// Once the stream is closed and the idle window elapses, sweep reaps it.
+	time.Sleep(60 * time.Millisecond)
+	pool.sweep()
+	if pool.cached(c.key) != nil {
+		t.Fatal("pooled connection was not reaped after DialRelay stream closed")
+	}
+}
+
+// TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset verifies that a stalled
+// network handshake on key A does not hold RelayPool.mu: a concurrent get on
+// key B and Reset() both complete immediately, and a dial that finishes after
+// Reset() is closed instead of being inserted into the pool.
+func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
+	// Stalling listener for key A: accepts TCP and never sends an SSH banner.
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stallLn.Close() })
+
+	acceptedA := make(chan struct{})
+	releaseA := make(chan struct{})
+	t.Cleanup(func() { close(releaseA) })
+	go func() {
+		c, err := stallLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		close(acceptedA)
+		<-releaseA
+	}()
+
+	// Fast fake relay for key B.
+	frB := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	signer := testSigner(t)
+
+	cA := NewRelayClient(RelayClientConfig{
+		Relay:  stallLn.Addr().String(),
+		Target: "tunn.sh+a",
+		Signer: signer,
+		Pool:   pool,
+	})
+	cB := NewRelayClient(RelayClientConfig{
+		Relay:      frB.addr,
+		Target:     "tunn.sh+b",
+		Signer:     signer,
+		HostKey:    ssh.FixedHostKey(frB.pub),
+		HostKeyPin: ssh.FingerprintSHA256(frB.pub),
+		Pool:       pool,
+	})
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	errA := make(chan error, 1)
+	go func() {
+		_, err := cA.connect(ctxA)
+		errA <- err
+	}()
+
+	select {
+	case <-acceptedA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow dial on key A to connect")
+	}
+
+	// Key B must succeed immediately while key A is stalled in handshake.
+	ctxB, cancelB := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelB()
+	if _, err := cB.connect(ctxB); err != nil {
+		t.Fatalf("connect on key B blocked or failed while key A was dialing: %v", err)
+	}
+
+	// Reset must not block on key A's in-flight dial.
+	resetDone := make(chan struct{})
+	go func() {
+		pool.Reset()
+		close(resetDone)
+	}()
+	select {
+	case <-resetDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Reset blocked on in-flight dial for key A")
+	}
+
+	// Caller A's context cancellation must also return promptly.
+	cancelA()
+	select {
+	case err := <-errA:
+		if err == nil {
+			t.Fatal("expected error from cancelled/reset dial on key A")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("cancelled get on key A did not return promptly")
+	}
+
+	// Verify that a dial that actually completes SSH handshake AFTER Reset()
+	// does NOT insert a stale connection into the pool.
+	gateLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { gateLn.Close() })
+	gateAccepted := make(chan struct{})
+	gateRelease := make(chan struct{})
+	go func() {
+		in, err := gateLn.Accept()
+		if err != nil {
+			return
+		}
+		defer in.Close()
+		close(gateAccepted)
+		<-gateRelease
+		out, err := net.Dial("tcp", frB.addr)
+		if err != nil {
+			return
+		}
+		defer out.Close()
+		go io.Copy(out, in)
+		_, _ = io.Copy(in, out)
+	}()
+
+	cC := NewRelayClient(RelayClientConfig{
+		Relay:      gateLn.Addr().String(),
+		Target:     "tunn.sh+c",
+		Signer:     signer,
+		HostKey:    ssh.FixedHostKey(frB.pub),
+		HostKeyPin: ssh.FingerprintSHA256(frB.pub),
+		Pool:       pool,
+	})
+	errC := make(chan error, 1)
+	go func() {
+		_, err := cC.connect(t.Context())
+		errC <- err
+	}()
+	select {
+	case <-gateAccepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for gated dial on key C")
+	}
+
+	// Reset while key C is in SSH handshake, then let the proxy forward the
+	// handshake to completion.
+	pool.Reset()
+	close(gateRelease)
+
+	select {
+	case err := <-errC:
+		if err == nil {
+			t.Fatal("expected error when Reset ran during in-flight dial")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("gated dial on key C did not finish")
+	}
+	if pool.cached(cC.key) != nil {
+		t.Fatal("stale connection from pre-Reset dial was inserted into pool")
+	}
+}
+
+// TestRelayPoolHostKeyPinPreventsCollision verifies that two configs with
+// different HostKeyPin values for the same (relay, user, signer) do not collide
+// in the pool, so a mismatched second pin is rejected rather than reusing the
+// first connection.
+func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	wrongPub := testSigner(t).PublicKey()
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	signer := testSigner(t)
+
+	good := NewRelayClient(RelayClientConfig{
+		Relay:      fr.addr,
+		User:       "tunn",
+		Target:     "tunn.sh+gpu",
+		Port:       "22",
+		Signer:     signer,
+		HostKey:    ssh.FixedHostKey(fr.pub),
+		HostKeyPin: ssh.FingerprintSHA256(fr.pub),
+		Pool:       pool,
+	})
+	bad := NewRelayClient(RelayClientConfig{
+		Relay:      fr.addr,
+		User:       "tunn",
+		Target:     "tunn.sh+gpu",
+		Port:       "22",
+		Signer:     signer,
+		HostKey:    ssh.FixedHostKey(wrongPub),
+		HostKeyPin: ssh.FingerprintSHA256(wrongPub),
+		Pool:       pool,
+	})
+
+	if good.key == bad.key {
+		t.Fatal("distinct HostKeyPin values collided in relayPoolKey")
+	}
+
+	if _, err := good.connect(t.Context()); err != nil {
+		t.Fatalf("good pin connect: %v", err)
+	}
+	if _, err := bad.connect(t.Context()); err == nil {
+		t.Fatal("mismatched HostKeyPin succeeded (reused pooled connection instead of verifying host key)")
+	}
+}
+
+// TestRelayPoolCloseStopsReaperAndClosesConns verifies that Close stops the
+// idle reaper goroutine, closes all pooled connections, is idempotent, and
+// rejects subsequent get calls.
+func TestRelayPoolCloseStopsReaperAndClosesConns(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	pool := &RelayPool{}
+	c := NewRelayClient(RelayClientConfig{
+		Relay:      fr.addr,
+		User:       "tunn",
+		Target:     "tunn.sh+gpu",
+		Port:       "22",
+		Signer:     testSigner(t),
+		HostKey:    ssh.FixedHostKey(fr.pub),
+		HostKeyPin: ssh.FingerprintSHA256(fr.pub),
+		Pool:       pool,
+	})
+
+	rc, err := c.connect(t.Context())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if pool.cached(c.key) == nil {
+		t.Fatal("expected pooled connection before Close")
+	}
+	pool.mu.Lock()
+	reaperDone := pool.reaperDone
+	pool.mu.Unlock()
+	if reaperDone == nil {
+		t.Fatal("expected reaper goroutine to be started")
+	}
+
+	if err := pool.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Reaper goroutine must have exited.
+	select {
+	case <-reaperDone:
+	default:
+		t.Fatal("reaper goroutine did not exit before Close returned")
+	}
+	if pool.cached(c.key) != nil {
+		t.Fatal("Close left connection cached")
+	}
+	if _, _, err := rc.client.SendRequest("keepalive@test", true, nil); err == nil {
+		t.Fatal("pooled ssh.Client is still open after Close")
+	}
+
+	// Close is idempotent.
+	if err := pool.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	// Subsequent get fails cleanly.
+	if _, err := c.connect(t.Context()); !errors.Is(err, errRelayPoolClosed) {
+		t.Fatalf("connect after Close = %v, want errRelayPoolClosed", err)
 	}
 }

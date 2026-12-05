@@ -105,8 +105,9 @@ type Config struct {
 	Relay        string              // relay ssh host (or host:port): "tunn.sh"
 	User         string              // ssh user for the relay and the nodes' inner sshd ("" => "tunn")
 	Signer       ssh.Signer          // the app's key
-	RelayHostKey ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
-	Nodes        []NodeEntry         // the room's nodes
+	RelayHostKey    ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
+	RelayHostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
+	Nodes           []NodeEntry         // the room's nodes
 	Log          io.Writer           // diagnostics; nil discards
 
 	// Dialer overrides how a node's inner sshd is reached. Nil selects the
@@ -165,7 +166,7 @@ func Start(cfg Config) (*Server, error) {
 		}
 		d = &dialer{
 			relay: cfg.Relay, user: sshUser(cfg.User),
-			signer: cfg.Signer, relayKey: cfg.RelayHostKey, log: cfg.Log,
+			signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin, log: cfg.Log,
 		}
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
