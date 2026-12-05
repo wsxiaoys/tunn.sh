@@ -112,36 +112,6 @@ func TestRelayPoolSignalMultiplex(t *testing.T) {
 	}
 }
 
-// TestRelayPoolSignalFallback: a relay that rejects the `signal` exec is
-// remembered, and resolve/punch fall back to the single-shot sessions
-// transparently.
-func TestRelayPoolSignalFallback(t *testing.T) {
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
-	fr.noSignal.Store(true)
-	pool := &RelayPool{}
-	c := NewRelayClient(RelayClientConfig{
-		Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22",
-		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := c.Resolve(ctx); err != nil {
-		t.Fatalf("Resolve on a non-signal relay: %v", err)
-	}
-	p, err := c.StartPunch(ctx)
-	if err != nil {
-		t.Fatalf("StartPunch: %v", err)
-	}
-	if _, err := p.Exchange(proto.PunchReq{Token: "t"}); err != nil {
-		t.Fatalf("Exchange on a non-signal relay: %v", err)
-	}
-	// resolve + punch each opened a single-shot session (2 total).
-	if got := fr.session.Load(); got < 2 {
-		t.Fatalf("single-shot sessions = %d, want >= 2 (fallback did not run)", got)
-	}
-}
-
 // TestRelayPoolResetDropsConnections: Reset severs every pooled connection, so
 // the next operation dials fresh (the foreground-resume / network-switch path).
 func TestRelayPoolResetDropsConnections(t *testing.T) {

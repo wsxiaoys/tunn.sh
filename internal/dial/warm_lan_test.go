@@ -43,17 +43,16 @@ func startWarmSim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, back
 	if err != nil {
 		t.Fatal(err)
 	}
-	v2 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN}, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true}
 	v3 := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{proto.DirectALPN3}, MinVersion: tls.VersionTLS13}
 	v3.SetSessionTicketKeys([][32]byte{ticketKey})
 	tr := &quic.Transport{Conn: real}
 	ln, err := tr.ListenEarly(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{proto.DirectALPN},
+		NextProtos:   []string{proto.DirectALPN3},
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			if !hasALPN3(h.SupportedProtos) {
-				return v2, nil
+				return nil, errors.New("warm sim: unsupported ALPN")
 			}
 			if tok, _, ok := proto.ParseDirectSNI(h.ServerName); ok && tok != "" {
 				return v3, nil

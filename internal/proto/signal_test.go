@@ -57,8 +57,8 @@ func TestSignalLineRoundTrip(t *testing.T) {
 		t.Fatal("over-long request line was accepted")
 	}
 	// The availability marker is distinct from an application error string.
-	if SignalUnavailable == "" || ErrSignalUnsupported == nil {
-		t.Fatal("signal error sentinels must be set")
+	if SignalUnavailable == "" {
+		t.Fatal("signal availability marker must be set")
 	}
 }
 

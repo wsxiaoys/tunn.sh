@@ -123,24 +123,16 @@ func ErrorCode(err error) string {
 var ErrTargetDenied = &SignalError{Code: ErrCodeDenied, Message: ErrDenied}
 
 // SignalUnavailable is the error a local signal proxy reports when the signal
-// path itself failed — it could not reach a signal-capable server, its upstream
-// died, or it never started. It is distinct from an application error (which
-// carries the server's own message), so a caller can tell "this op failed" from
-// "the signal path is unusable; fall back to the legacy per-call ssh".
+// path itself failed — it could not reach the server, its upstream died, or it
+// never started. It is distinct from an application error (which carries the
+// server's own message).
 const SignalUnavailable = "signal: unavailable"
 
 // ErrDenied is the relay's answer to an op it refuses on authorization grounds:
 // the caller's key is in no room, or the target is not one that caller may
-// reach (mesh.ErrDenied is this text, on the legacy stderr path and in a
-// SignalResp.Error). A caller matches it to report the fallback it has to make,
-// instead of relaying in silence.
+// reach (mesh.ErrDenied is this text, in a SignalResp.Error). A caller matches
+// it to report the fallback it has to make, instead of relaying in silence.
 const ErrDenied = "permission denied"
-
-// ErrSignalUnsupported is the typed error a caller returns when the signal path
-// is not usable: the remote server has no `signal` command (an old server), the
-// proxy could not be spawned, or the upstream signal stream died before it
-// answered. The caller then falls back to the legacy single-shot ssh commands.
-var ErrSignalUnsupported = errors.New("signal: unsupported")
 
 // WriteSignalReq writes req as one NDJSON line.
 func WriteSignalReq(w io.Writer, req SignalReq) error { return writeLine(w, req) }

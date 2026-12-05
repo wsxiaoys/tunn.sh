@@ -300,7 +300,7 @@ func TestOpenDirectRacesCandidates(t *testing.T) {
 
 	cands := append(blackholeCands(3), proto.Candidate{Type: "host", Host: "127.0.0.1", Port: node.port})
 	start := time.Now()
-	live, err := p.openDirect(context.Background(), cands, "tok", pinTLS(nodeKey.Public().(ed25519.PublicKey)), lanDialTimeout)
+	live, err := p.openDirect(context.Background(), cands, "tok", pinTLSDirect(nodeKey.Public().(ed25519.PublicKey), "tok", proto.DirectFlagDiag), lanDialTimeout)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("openDirect: %v", err)
@@ -706,7 +706,7 @@ func (p *wakePunch) Close() error { return nil }
 // a PunchResp that never comes.
 func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	key := testHostKey(t)
-	node := startTestNode(t, key, "", echoBackend)
+	node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
 	gate := make(chan struct{})
 	tr := &wakeNodeTransport{
 		hostKey:  node.hostKeyLine,
@@ -762,7 +762,7 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 // candidate loses, and the fresh one wins.
 func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
 	key := testHostKey(t)
-	node := startTestNode(t, key, "", echoBackend)
+	node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
 	tr := &wakeNodeTransport{
 		hostKey: node.hostKeyLine,
 		// The fresh PunchResp names the real node candidate; the caller's

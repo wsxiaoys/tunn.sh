@@ -25,13 +25,13 @@ import (
 // ── rung-3 (tunn-direct/3) direct handshake auth ─────────────────────────────
 
 // pinClientTLS builds the caller's QUIC TLS config: it pins the node's host key,
-// and — when v3 is set — offers tunn-direct/3 ahead of tunn-direct/2 with the
-// token and flags carried in the ServerName, exactly as dial.pinTLSDirect does.
-// The *testing.T variant fails the test on a dial error.
+// and — when v3 is set — offers tunn-direct/3 with the token and flags carried
+// in the ServerName, exactly as dial.pinTLSDirect does. When v3 is false it
+// offers the removed legacy "tunn-direct/2" ALPN with no SNI.
 func pinClientTLS(hostPriv ed25519.PrivateKey, v3 bool, token string, flags byte) *tls.Config {
 	cfg := &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN},
+		NextProtos:         []string{"tunn-direct/2"},
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			if len(raw) == 0 {
@@ -49,9 +49,9 @@ func pinClientTLS(hostPriv ed25519.PrivateKey, v3 bool, token string, flags byte
 		},
 	}
 	if v3 {
+		cfg.NextProtos = []string{proto.DirectALPN3}
 		if sni := proto.EncodeDirectSNI(token, flags); sni != "" {
 			cfg.ServerName = sni
-			cfg.NextProtos = []string{proto.DirectALPN3, proto.DirectALPN}
 		}
 	}
 	return cfg
@@ -373,23 +373,21 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 	}
 }
 
-// A rung-2-only caller (an old client, or a peer-relay leg) still connects to a
-// new node: the node negotiates tunn-direct/2 and the stream preface runs.
-func TestDirectV3FallsBackForV2Caller(t *testing.T) {
+// A legacy rung-2-only caller (tunn-direct/2) is rejected at the TLS handshake.
+func TestDirectV3RejectsV2Caller(t *testing.T) {
 	srv := newInnerServer(hostKey(t), `printf ok`)
-	good := signer(t)
-	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "v2-tok"}); !r.OK {
 		t.Fatalf("punch refused: %+v", r)
 	}
-	// v3=false: ALPN tunn-direct/2 only, no SNI — the old caller's config.
-	conn, _ := dialDirect(t, loopbackPacketConn(t), dl, pinClientTLS(srv.hostPriv, false, "", 0))
-	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, proto.DirectALPN)
-	}
-	if _, err := quicSSH(t, conn, "v2-tok", srv.hostKey.PublicKey(), good); err != nil {
-		t.Fatalf("rung-2 preface session: %v", err)
+	pc := loopbackPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+	if _, err := tr.Dial(ctx, addr, pinClientTLS(srv.hostPriv, false, "", 0), &quic.Config{}); err == nil {
+		t.Fatal("legacy tunn-direct/2 caller was accepted")
 	}
 }
 
@@ -475,41 +473,7 @@ func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 	if connect3 > bound {
 		t.Fatalf("rung-3 connect = %v; want < 1.6×RTT (%v) — the preface RTT was not saved", connect3, bound)
 	}
-
-	// Rung 2: the handshake plus the WriteDirectHello → ReadDirectAck round trip
-	// = ~2 RTT.
-	t2 := time.Now()
-	conn2, err := tr.Dial(dctx, addr, pinClientTLS(srv.hostPriv, false, "", 0), &quic.Config{})
-	if err != nil {
-		t.Fatalf("rung-2 dial: %v", err)
-	}
-	defer conn2.CloseWithError(0, "")
-	if got := conn2.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN {
-		t.Fatalf("negotiated ALPN = %q; want %q", got, proto.DirectALPN)
-	}
-	sctx2, scancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-	st2, err := conn2.OpenStreamSync(sctx2)
-	scancel2()
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	defer st2.Close()
-	_ = st2.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := proto.WriteDirectHello(st2, "rtt-v2", 0); err != nil {
-		t.Fatalf("hello: %v", err)
-	}
-	if _, err := proto.ReadDirectAck(st2); err != nil {
-		t.Fatalf("ack: %v", err)
-	}
-	connect2 := time.Since(t2)
-
-	if connect2 <= bound {
-		t.Fatalf("rung-2 connect = %v; want > 1.6×RTT (%v) — the preface must cost a round trip", connect2, bound)
-	}
-	if connect3 >= connect2 {
-		t.Fatalf("rung-3 connect (%v) is not faster than rung-2 (%v)", connect3, connect2)
-	}
-	t.Logf("rtt=%v rung3=%v rung2=%v", rtt, connect3, connect2)
+	t.Logf("rtt=%v rung3=%v", rtt, connect3)
 }
 
 // constSessionCache mirrors dial.ticketCache's host-key binding: it keeps one
@@ -624,57 +588,15 @@ func TestDirectV30RTT(t *testing.T) {
 	t.Logf("rtt=%v 0-RTT dial+echo=%v", rtt, elapsed)
 }
 
-// TestDirectV2IssuesNoSessionTickets pins the invariant directRung3 relies on:
-// only tunn-direct/3 mints session tickets, so a cached ticket always proves the
-// node served rung 3 (never the rung-2 leg, whose only token check is the stream
-// preface). It fails if v2 stops setting SessionTicketsDisabled.
-func TestDirectV2IssuesNoSessionTickets(t *testing.T) {
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirectOn(t, srv, loopbackPacketConn(t))
-
-	pc := loopbackPacketConn(t)
-	tr := &quic.Transport{Conn: pc}
-	t.Cleanup(func() {
-		_ = tr.Close()
-		_ = pc.Close()
-	})
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
-	cache := &constSessionCache{}
-
-	tls2 := pinClientTLS(srv.hostPriv, false, "", 0)
-	tls2.ClientSessionCache = cache
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := tr.Dial(ctx, addr, tls2, &quic.Config{})
-	if err != nil {
-		t.Fatalf("rung-2 dial: %v", err)
-	}
-	defer conn.CloseWithError(0, "")
-	select {
-	case <-conn.HandshakeComplete():
-	case <-ctx.Done():
-		t.Fatal("the rung-2 handshake never completed")
-	}
-	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN {
-		t.Fatalf("negotiated %q; want rung 2 (%q)", got, proto.DirectALPN)
-	}
-	// NewSessionTicket follows the handshake immediately: give it a moment to
-	// (not) arrive.
-	time.Sleep(300 * time.Millisecond)
-	if cache.loaded() {
-		t.Fatal("rung 2 issued a session ticket")
-	}
-}
-
 // ── ticket-only (warm LAN) resumption ────────────────────────────────────────
 
 // ticketClientTLS builds a caller TLS config for a ticket-only dial: the SNI is
 // proto.EncodeDirectTicketSNI(flags) (no punch token), the node's host key is
-// pinned, and both rung-3 and rung-2 ALPNs are offered.
+// pinned, and tunn-direct/3 is offered.
 func ticketClientTLS(hostPriv ed25519.PrivateKey, flags byte) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{proto.DirectALPN3, proto.DirectALPN},
+		NextProtos:         []string{proto.DirectALPN3},
 		MinVersion:         tls.VersionTLS13,
 		ServerName:         proto.EncodeDirectTicketSNI(flags),
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {

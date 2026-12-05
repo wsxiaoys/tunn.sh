@@ -24,22 +24,9 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	if err != nil {
 		return err
 	}
-	// Two server configs, picked per ClientHello. Rung 2 (DirectALPN, the stream
-	// preface that carries the token) serves an old caller's direct dial. Rung 3
-	// (DirectALPN3) is selected only when the ClientHello offers it AND its SNI
-	// decodes to a token this node just minted (a direct punch or a peer-relay
-	// leg) — or to the warm ticket-only name: the handshake auth then replaces
-	// the preface, saving a RTT.
-	v2 := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN},
-		MinVersion:   tls.VersionTLS13,
-		// Rung 2 issues no session tickets. Its callers never resume, and a
-		// ticket minted here would let the client later offer 0-RTT to a leg
-		// that has no GetConfigForClient backstop — keeping tickets exclusively
-		// on v3 means a cached ticket always proves the node served rung 3.
-		SessionTicketsDisabled: true,
-	}
+	// All direct and peer-relay legs speak tunn-direct/3 (DirectALPN3),
+	// carrying the one-time punch token (or warm ticket-only name) and hello
+	// flags in the TLS 1.3 ServerName.
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN3},
@@ -49,8 +36,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	// tickets minted on one tunn-direct/3 connection decrypt on the next (a
 	// 0-RTT resumption). crypto/tls auto-generates keys lazily per *tls.Config;
 	// with a per-connection clone (older quic-go / Go workarounds) that would
-	// seed a fresh key per handshake and no ticket would ever resume. Only v3
-	// mints tickets, so v2 stays ticket-free.
+	// seed a fresh key per handshake and no ticket would ever resume.
 	var ticketKey [32]byte
 	if _, err := rand.Read(ticketKey[:]); err != nil {
 		return err
@@ -63,21 +49,20 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	d.ticketMu.Unlock()
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{proto.DirectALPN},
+		NextProtos:   []string{proto.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			if !offersProto(hello.SupportedProtos, proto.DirectALPN3) {
-				return v2, nil
+				return nil, errors.New("direct: unsupported ALPN")
 			}
 			// A token SNI (EncodeDirectSNI) authorizes a fresh punch — a
 			// caller's direct or peer-relay leg, or a target B's peer-relay
 			// leg — and a ticket-only SNI (EncodeDirectTicketSNI) authorizes
-			// a warm resumption. Either selects rung 3. Validate WITHOUT
-			// consuming (valid, not use): an unauthenticated spoofed
-			// ClientHello must not burn a token before the handshake
-			// completes. handleQUIC3 consumes a direct token once the
-			// handshake is done, matches a relay token to its pairing slot,
-			// and enforces DidResume for the ticket-only name.
+			// a warm resumption. Validate WITHOUT consuming (valid, not use):
+			// an unauthenticated spoofed ClientHello must not burn a token
+			// before the handshake completes. handleQUIC consumes a direct
+			// token once the handshake is done, matches a relay token to its
+			// pairing slot, and enforces DidResume for the ticket-only name.
 			if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
 				if d.tokens.valid(tok) {
 					return v3, nil
@@ -131,79 +116,26 @@ func (d *directLink) acceptQUIC(ctx context.Context) {
 	}
 }
 
-// handleQUIC reads the first bidirectional stream's rung-2 preface, verifies
-// and consumes its one-time punch token, answers the ack, and hands the stream
-// to the inner SSH server. The stream carries the caller's own end-to-end SSH
-// session, tracked by the same setKeys revocation path as a relayed session.
-func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
-	defer func() { _ = conn.CloseWithError(0, "") }()
-	// Rung 3 carried the token and flags in the TLS handshake, so there is no
-	// stream preface to read: dispatch straight from the negotiated ALPN.
-	if conn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
-		d.handleQUIC3(ctx, conn)
-		return
-	}
-	sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
-	defer cancel()
-	st, err := conn.AcceptStream(sctx)
-	if err != nil {
-		return
-	}
-	_ = st.SetDeadline(time.Now().Add(d.prefaceTimeout))
-	tok, flags, err := proto.ReadDirectHello(st)
-	if err != nil {
-		_ = st.Close()
-		return
-	}
-	if !d.tokens.use(tok) {
-		// Rung 2 no longer carries peer-relay legs (they moved to rung 3), so
-		// an unknown token is refused outright.
-		_ = st.Close()
-		return
-	}
-	if err := proto.WriteDirectAck(st, flags); err != nil {
-		_ = st.Close()
-		return
-	}
-	d.signalPunch(tok)
-	_ = st.SetDeadline(time.Time{})
-	// The hello declares how the caller speaks the inner session: a diagnostic
-	// flag routes straight to the diagnostic handler; a resume flag routes to
-	// the resume engine (the stream's next bytes are the resume magic) so it
-	// can reattach over the relayed leg if the direct link drops; otherwise the
-	// raw inner sshd is served. Both the resume and the raw legs share the
-	// node's resume manager, which is what makes the cross-transport reattach
-	// work.
-	qc := &quicStreamConn{Stream: st, conn: conn}
-	switch {
-	case flags&proto.DirectFlagDiag != 0:
-		d.srv.serveDiag(qc)
-	case flags&proto.DirectFlagResume != 0:
-		d.srv.serveResume(qc, d.srv.resume)
-	default:
-		d.srv.serveConn(qc)
-	}
-}
-
-// handleQUIC3 serves a rung-3 direct connection. There are two SNI forms:
+// handleQUIC serves a tunn-direct/3 connection. There are two SNI forms:
 //
 //   - a token SNI (EncodeDirectSNI): the handshake authenticated a fresh punch
 //     token; the hello flags rode the same name.
 //   - a ticket-only SNI (EncodeDirectTicketSNI): a warm LAN dial with no punch
 //     at all. It is admitted ONLY when the TLS handshake resumed a prior
-//     rung-3 session (TLS.DidResume); otherwise the connection is closed
+//     tunn-direct/3 session (TLS.DidResume); otherwise the connection is closed
 //     without serving anything, so a caller with no ticket — or one whose
 //     ticket the node just invalidated via rotateTicketKey — cannot open a
 //     session.
 //
 // The punch token is validated during the TLS handshake (see startQUIC), so
-// there is no stream preface and no ack. We wait for the caller's first stream
-// BEFORE consuming a one-time token: ListenEarly.Accept returns before the
-// client completes the handshake, and callers race multiple candidates in
-// parallel with the same token, so consuming before AcceptStream would let a
-// half-open or losing candidate burn the token and reject every working
-// candidate.
-func (d *directLink) handleQUIC3(ctx context.Context, conn *quic.Conn) {
+// there is no stream preface and no ack for direct legs. We wait for the
+// caller's first stream BEFORE consuming a one-time token: ListenEarly.Accept
+// returns before the client completes the handshake, and callers race multiple
+// candidates in parallel with the same token, so consuming before AcceptStream
+// would let a half-open or losing candidate burn the token and reject every
+// working candidate.
+func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
+	defer func() { _ = conn.CloseWithError(0, "") }()
 	state := conn.ConnectionState()
 	tok, flags, ok := proto.ParseDirectSNI(state.TLS.ServerName)
 	ticketOnly := false

@@ -11,64 +11,40 @@ import (
 
 // ── direct-link preface ────────────────────────────────────────────────────
 
-// A direct link (caller → node, bypassing the relay) opens with a fixed
-// preface before any inner-SSH byte. Rung 2 carries the link over QUIC, so the
-// preface rides the first QUIC stream, in front of the inner SSH bytes: the
-// DirectMagic, a version byte, and a one-time punch token (see DirectVersion2
-// below). The version byte is what lets a future rung tell endpoints apart and
-// extend the framing in place.
+// A direct link (caller → node, bypassing the relay) runs over QUIC with ALPN
+// DirectALPN3 ("tunn-direct/3"), carrying the one-time punch token and hello
+// flags in the TLS 1.3 ServerName (EncodeDirectSNI / EncodeDirectTicketSNI).
+// Peer-relay legs additionally exchange a one-byte RelayLegOpen marker and a
+// DirectAck (DirectMagic + DirectVersion3 + flags) so the relay R pairs both
+// legs and forwards each peer's flags to the other.
 const (
-	// DirectMagic prefixes every direct-link preface, in both directions. It is
-	// long enough that a stray service on a candidate's port is not mistaken
-	// for a tunn node.
+	// DirectMagic prefixes every direct-link ack. It is long enough that a
+	// stray service on a candidate's port is not mistaken for a tunn node.
 	DirectMagic = "tunndir!"
 )
 
 // ErrDirectPreface is the error for a malformed, mismatched or unsupported
-// direct-link preface.
+// direct-link preface or ack.
 var ErrDirectPreface = errors.New("direct: bad preface")
 
-// ── direct-link preface, rung 2 (QUIC) ──────────────────────────────────────
-
-// DirectVersion2 is the rung-2 direct-link preface version. Rung 2 carries the
-// link over QUIC, so the preface rides the first QUIC stream, in front of the
-// inner SSH bytes. It extends the rung-1 preface (magic + version byte) with a
-// one-time punch token: DirectMagic + version(2) + a 2-byte big-endian token
-// length + the token. The token is empty for a LAN dial that did not punch, so
-// the framing is the same on both paths; the node admits the stream only when
-// the token is one it just handed the caller over the relay (StreamPunch).
-const DirectVersion2 = 2
-
-// DirectVersion3 extends the rung-2 preface with a one-byte flags field right
-// after the version, so a caller declares explicitly how it will speak the
-// inner stream instead of the node sniffing the first bytes against a timer
-// (which a high-latency link outpaced). DirectFlagResume means the caller
-// writes the ET resume magic as the first bytes after the ack; DirectFlagDiag
-// means it writes the internal/diag protocol there instead of an SSH session.
-// The flags ride both directions: the node echoes the caller's request in the
-// ack, and on the in-room peer-relay path the relay R copies the caller's flags
-// into the ack it sends the target B, so B routes the session without a timer
-// too. A reader accepts version 2 (no flags) and version 3 alike, so an old
-// caller's version-2 preface is served unchanged, and an ack it cannot answer
-// carries no flag bit (a pre-diag node or relay echoes 0), so a caller detects
-// an unsupported peer immediately.
+// DirectVersion3 is the wire version byte in a DirectAck (magic + version 3 +
+// flags). DirectFlagResume means the caller writes the ET resume magic as the
+// first inner-stream bytes; DirectFlagDiag means it writes the internal/diag
+// protocol there instead of an SSH session. On the in-room peer-relay path the
+// relay R copies the caller's flags into the ack it sends the target B (and
+// B's flags into the ack it sends the caller), so both ends route the session
+// without sniffing.
 const DirectVersion3 = 3
 
-// DirectFlagResume is the resume bit in a version-3 hello or ack: the sender's
-// peer will speak the ET resume magic as the first inner-stream bytes.
+// DirectFlagResume is the resume bit in a direct SNI or ack: the sender's peer
+// will speak the ET resume magic as the first inner-stream bytes.
 const DirectFlagResume = 1
 
-// DirectFlagDiag is the diagnostic bit in a version-3 hello or ack: the sender
-// will speak the internal/diag protocol as the first inner-stream bytes (an
+// DirectFlagDiag is the diagnostic bit in a direct SNI or ack: the sender will
+// speak the internal/diag protocol as the first inner-stream bytes (an
 // echo-ping and bandwidth session), so the node routes the stream straight to
-// its diagnostic handler and never to the inner sshd. A caller asks with it in
-// the hello and learns whether the peer supports diagnostics from the same bit
-// in the ack.
+// its diagnostic handler and never to the inner sshd.
 const DirectFlagDiag = 1 << 1
-
-// MaxDirectToken bounds the punch token a rung-2 preface may carry (the tokens
-// are 16–32 random bytes; the cap is generous, but finite).
-const MaxDirectToken = 128
 
 // RelayLegOpen is the single byte a peer-relay leg (caller A or target B) writes
 // immediately after opening its QUIC stream, before reading R's DirectAck. QUIC
@@ -97,77 +73,17 @@ func ReadRelayLegOpen(r io.Reader) error {
 	return nil
 }
 
-// WriteDirectHello writes the caller's direct-link preface: the magic, version
-// 3, the flags byte, and the token (length-prefixed so an empty token is
-// unambiguous). flags carries DirectFlagResume and/or DirectFlagDiag, the way
-// the caller will speak the inner stream.
-func WriteDirectHello(w io.Writer, token string, flags byte) error {
-	if len(token) > MaxDirectToken {
-		return fmt.Errorf("%w: token too long", ErrDirectPreface)
-	}
-	b := make([]byte, 0, len(DirectMagic)+4+len(token))
-	b = append(b, DirectMagic...)
-	b = append(b, DirectVersion3, flags, byte(len(token)>>8), byte(len(token)))
-	b = append(b, token...)
-	_, err := w.Write(b)
-	return err
-}
-
-// ReadDirectHello reads and validates a direct-link preface, returning its
-// token and the caller's flags (DirectFlagResume / DirectFlagDiag). A
-// version-2 preface (an old caller) carries no flags, so flags is 0. A wrong
-// magic, an unsupported version, or an over-long token is ErrDirectPreface.
-func ReadDirectHello(r io.Reader) (token string, flags byte, err error) {
-	var head [len(DirectMagic) + 1]byte
-	if _, err = io.ReadFull(r, head[:]); err != nil {
-		return "", 0, err
-	}
-	if string(head[:len(DirectMagic)]) != DirectMagic {
-		return "", 0, ErrDirectPreface
-	}
-	switch v := int(head[len(DirectMagic)]); v {
-	case DirectVersion2:
-	case DirectVersion3:
-		var f [1]byte
-		if _, err = io.ReadFull(r, f[:]); err != nil {
-			return "", 0, err
-		}
-		flags = f[0]
-	default:
-		return "", 0, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
-	}
-	var lb [2]byte
-	if _, err = io.ReadFull(r, lb[:]); err != nil {
-		return "", 0, err
-	}
-	n := int(lb[0])<<8 | int(lb[1])
-	if n > MaxDirectToken {
-		return "", 0, fmt.Errorf("%w: token too long", ErrDirectPreface)
-	}
-	if n > 0 {
-		tok := make([]byte, n)
-		if _, err = io.ReadFull(r, tok); err != nil {
-			return "", 0, err
-		}
-		token = string(tok)
-	}
-	return token, flags, nil
-}
-
-// WriteDirectAck writes the node's (or the relay's) answer to a direct-link
-// preface: the magic, version 3, and the flags byte. flags tells the reader how
-// its peer on this leg will speak the inner stream (echoed from the caller's
-// request on a plain direct leg; copied from the OTHER leg by the relay R, so
-// the target B learns the caller's intent); a peer that cannot serve a flagged
-// stream leaves the bit clear.
+// WriteDirectAck writes the relay's answer to a peer-relay leg: the magic,
+// version 3, and the flags byte. flags tells the reader how its peer on this
+// leg will speak the inner stream (copied from the OTHER leg by the relay R,
+// so the target B learns the caller's intent and the caller learns B's).
 func WriteDirectAck(w io.Writer, flags byte) error {
 	_, err := w.Write(append([]byte(DirectMagic), DirectVersion3, flags))
 	return err
 }
 
-// ReadDirectAck reads and validates a direct-link ack, returning the peer's
-// flags (DirectFlagResume / DirectFlagDiag). A version-2 ack (an old node)
-// carries no flags, so the result is 0.
+// ReadDirectAck reads and validates a version-3 direct-link ack, returning the
+// peer's flags (DirectFlagResume / DirectFlagDiag).
 func ReadDirectAck(r io.Reader) (flags byte, err error) {
 	var head [len(DirectMagic) + 1]byte
 	if _, err = io.ReadFull(r, head[:]); err != nil {
@@ -176,34 +92,21 @@ func ReadDirectAck(r io.Reader) (flags byte, err error) {
 	if string(head[:len(DirectMagic)]) != DirectMagic {
 		return 0, ErrDirectPreface
 	}
-	switch v := int(head[len(DirectMagic)]); v {
-	case DirectVersion2:
-	case DirectVersion3:
-		var f [1]byte
-		if _, err = io.ReadFull(r, f[:]); err != nil {
-			return 0, err
-		}
-		flags = f[0]
-	default:
+	if v := int(head[len(DirectMagic)]); v != DirectVersion3 {
 		return 0, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
 	}
-	return flags, nil
+	var f [1]byte
+	if _, err = io.ReadFull(r, f[:]); err != nil {
+		return 0, err
+	}
+	return f[0], nil
 }
 
-// DirectALPN is the ALPN the rung-2 direct link negotiates, versioned so a
-// future rung can tell endpoints apart. Both the node's QUIC listener and the
-// caller's QUIC dialer set it, so neither would talk to a foreign QUIC service
-// on the shared port.
-const DirectALPN = "tunn-direct/2"
-
 // DirectALPN3 is the direct-link ALPN that carries the punch token and the
-// hello flags inside the TLS 1.3 handshake instead of a stream preface, so a
-// direct QUIC connect completes in one RTT rather than two. A caller offers both
-// DirectALPN3 and DirectALPN; the node selects DirectALPN3 only when the
-// ClientHello's ServerName encodes a token it just minted (see EncodeDirectSNI)
-// and otherwise falls back to DirectALPN and the stream preface, so old callers
-// and nodes keep working. Peer-relay legs stay on DirectALPN so the in-room
-// relay R keeps echoing the caller's flags in the ack.
+// hello flags inside the TLS 1.3 handshake (see EncodeDirectSNI and
+// EncodeDirectTicketSNI), so a direct QUIC connect completes in one RTT (or
+// 0-RTT on resumption) with no stream preface. Both direct legs and in-room
+// peer-relay legs negotiate DirectALPN3.
 const DirectALPN3 = "tunn-direct/3"
 
 // MaxDirectSNIToken bounds the token EncodeDirectSNI can carry. The token is
@@ -227,8 +130,7 @@ const directSNISuffix = "tunn"
 // EncodeDirectSNI encodes a punch token and hello flags into a DNS-safe
 // ServerName: the hex token (split into ≤63-character labels when it is long),
 // a two-hex-digit flags byte, and the "tunn" suffix. It returns "" when the
-// token is empty, too long, or would overflow the DNS name limit, so a caller
-// with such a token keeps the DirectALPN stream preface instead.
+// token is empty, too long, or would overflow the DNS name limit.
 func EncodeDirectSNI(token string, flags byte) string {
 	if token == "" || len(token) > MaxDirectSNIToken {
 		return ""

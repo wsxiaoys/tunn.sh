@@ -3,15 +3,12 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
@@ -85,64 +82,6 @@ func TestProbeUpgradeFindsDirect(t *testing.T) {
 	}
 	if w.rtt <= 0 {
 		t.Fatalf("probeUpgrade rtt = %s, want a positive measurement", w.rtt)
-	}
-}
-
-// TestProbeRTTRExcludesHandshakeOverhead proves probeQUIC measures the
-// post-handshake preface round trip, not the QUIC + TLS handshake before it: a
-// dial that stalls for far longer than the loopback preface ack must not inflate
-// winner.rtt. This is what makes w.rtt comparable to the relay's 1-RTT
-// SampleRTT, so a faster path is no longer misread as 2–3× its true RTT.
-func TestProbeRTTRExcludesHandshakeOverhead(t *testing.T) {
-	key := testHostKey(t)
-	node := startTestNode(t, key, "", echoBackend)
-	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
-
-	r := newPeerRelayRunner(t, Config{
-		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 100 * time.Millisecond,
-		UpgradeWindow: 2 * time.Second,
-	}, tr)
-	r.resumeMode = true
-	r.cfg.learnPeer = func(context.Context) (peer, error) {
-		return peer{
-			resume:  true,
-			hostPub: key.Public().(ed25519.PublicKey),
-			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
-		}, nil
-	}
-
-	// Inject a slow handshake: dial for real, then stall before returning, the
-	// way a slow QUIC/TLS path would. The preface ack that follows is a fast
-	// loopback round trip, so a correctly-windowed rtt stays tiny.
-	const stall = 300 * time.Millisecond
-	realDial := r.tr.Dial
-	r.dialFn = func(ctx context.Context, addr net.Addr, cfg *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-		c, err := realDial(ctx, addr, cfg, qc)
-		if err != nil {
-			return nil, err
-		}
-		select {
-		case <-time.After(stall):
-		case <-ctx.Done():
-		}
-		return c, nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	w, err := r.probeUpgrade(ctx, true)
-	if err != nil {
-		t.Fatalf("probeUpgrade: %v", err)
-	}
-	if w == nil {
-		t.Fatal("probeUpgrade returned no winner")
-	}
-	defer w.rw.Close()
-	if w.kind != "direct" {
-		t.Fatalf("probeUpgrade kind = %q, want direct", w.kind)
-	}
-	if w.rtt >= stall {
-		t.Fatalf("winner.rtt = %s includes the %s handshake stall; it must measure only the preface round trip", w.rtt, stall)
 	}
 }
 

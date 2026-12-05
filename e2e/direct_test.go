@@ -395,7 +395,7 @@ func (m *directMesh) runtimeDir() string {
 		// whose path is already deep. Removed when the test ends; the detached
 		// `tunn _signal` proxy holding the socket exits on its own within
 		// TUNN_SIGNAL_IDLE (60s, set in ssh below).
-		rt, err := os.MkdirTemp("", "sigrt")
+		rt, err := os.MkdirTemp("/tmp", "sigrt")
 		if err != nil {
 			m.t.Fatal(err)
 		}
@@ -434,7 +434,7 @@ func (m *directMesh) sshEnv(home, target, cmd string, extraEnv []string) result 
 		"TUNN_SIGNAL_IDLE=60s",
 	)
 	env = append(env, extraEnv...)
-	c.Env = append(env, signalEnv(home)...)
+	c.Env = env
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
 	return finish(m.t, c, "ssh", []string{target, cmd}, &out, &errb)
@@ -444,29 +444,6 @@ func randSuffix() string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("%x", b)
-}
-
-// signalOffMark is the marker file a shim home carries when it fakes the
-// per-call `ssh punch`. The persistent signal stream multiplexes every op over
-// one `ssh signal`, which would bypass such a shim, so a home with this marker
-// runs with TUNN_SIGNAL=0 and stays on the legacy per-call path.
-const signalOffMark = ".tunn-signal-off"
-
-// markSignalOff writes the marker into a shim home.
-func markSignalOff(t *testing.T, home string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(home, signalOffMark), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// signalEnv returns the env override that keeps a shim home on the legacy
-// per-call ssh path (empty for a normal home).
-func signalEnv(home string) []string {
-	if _, err := os.Stat(filepath.Join(home, signalOffMark)); err == nil {
-		return []string{"TUNN_SIGNAL=0"}
-	}
-	return nil
 }
 
 // dialBlockProxy returns the ProxyCommand line of the dial managed block, so
@@ -518,29 +495,17 @@ func TestDirectFallbackUnreachable(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
-	// Shim `ssh` on PATH: answer `punch` with an unreachable (TEST-NET-1)
-	// candidate and a valid host key; every other invocation is the real ssh.
+	// Shim `ssh` on PATH: answer `punch` over `signal` with an unreachable
+	// (TEST-NET-1) candidate and a valid host key; every other invocation is
+	// the real ssh.
 	home := m.callerHome(dialProxy())
-	real, err := exec.LookPath("ssh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(home, ".ssh", "config")
 	impostorPub, err := os.ReadFile(m.newKey("impostor") + ".pub")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp := fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":[{"type":"host","host":"192.0.2.1","port":9}]}`,
 		strings.TrimSpace(string(impostorPub)))
-	shim := "#!/bin/sh\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = punch ]; then printf '%s\\n' '" + resp + "'; exit 0; fi\n" +
-		"done\n" +
-		"exec " + real + " -F '" + cfgPath + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	markSignalOff(t, home)
+	writeSignalShimSSH(t, home, signalShimSpec{FakePunchResp: resp}, "")
 
 	r := m.ssh(home, "tunn.sh+gpu", "echo fallback-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "fallback-ok") {
@@ -618,24 +583,7 @@ func TestDirectMultiEdge(t *testing.T) {
 func (m *directMesh) directCallerSymmetricShimHome(t *testing.T) string {
 	t.Helper()
 	home := m.callerHome(dialProxy())
-	cfgPath := filepath.Join(home, ".ssh", "config")
-	real, err := exec.LookPath("ssh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	realSSH := shQuote(real) + " -F " + shQuote(cfgPath)
-	shim := "#!/bin/sh\n" +
-		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = punch ]; then\n" +
-		"    sed 's/\"candidates\":\\[[^]]*\\]/\"candidates\":[{\"type\":\"host\",\"host\":\"192.0.2.1\",\"port\":9}]/' | " + realSSH + " \"$@\" | sed 's/\"type\":\"host\"/\"type\":\"srflx\"/g'\n" +
-		"    exit $?\n" +
-		"  fi\n" +
-		"done\n" +
-		"exec " + realSSH + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	markSignalOff(t, home)
+	writeSignalShimSSH(t, home, signalShimSpec{SymmetricCaller: true}, "")
 	return home
 }
 
