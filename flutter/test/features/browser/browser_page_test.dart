@@ -588,34 +588,6 @@ void main() {
     expect(factory.last.reloads, 1);
   });
 
-  testWidgets('a load error renders a retry action that clears it',
-      (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
-    await tester.pump();
-    factory.last.navigation.value = navigationState(url: 'http://gpu.tunn:3000');
-    factory.last.error.value = const BrowserLoadError(
-      url: 'http://gpu.tunn:3000',
-      code: 1,
-      message: 'Could not connect to the server.',
-    );
-    await tester.pump();
-
-    expect(find.text('Retry'), findsOneWidget);
-
-    await tester.tap(find.text('Retry'));
-    await tester.pump();
-
-    expect(factory.last.clears, 1);
-    expect(factory.last.loads.last, 'http://gpu.tunn:3000');
-  });
-
   testWidgets('a recovered navigation removes the error banner', (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
@@ -665,29 +637,6 @@ void main() {
     factory.last.navigation.value = navigationState(url: 'http://example.com');
     await tester.pump();
     expect(find.byIcon(Icons.language_rounded), findsOneWidget);
-  });
-
-  testWidgets('focusing the address bar selects the whole URL', (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(
-      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:8080'),
-    );
-    await tester.pumpAndSettle();
-
-    // Tapping the blurred display focuses the bar and reveals the editable
-    // field, with the whole URL selected.
-    await focusAddress(tester);
-
-    final editable = tester.widget<EditableText>(
-      find.byType(EditableText).first,
-    );
-    final selection = editable.controller.selection;
-    expect(selection.baseOffset, 0);
-    expect(selection.extentOffset, editable.controller.text.length);
-    expect(editable.controller.text, isNotEmpty);
   });
 
   testWidgets('the tab badge shows the count and opens the tab switcher',

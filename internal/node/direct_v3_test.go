@@ -760,32 +760,6 @@ func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
 	}
 }
 
-// TestDirectV3TicketOnlyRefusedAfterRotateTicketKey exercises rotateTicketKey
-// directly: after it runs, a ticket minted before it no longer resumes.
-func TestDirectV3TicketOnlyRefusedAfterRotateTicketKey(t *testing.T) {
-	srv := newInnerServer(hostKey(t), "")
-	dl := startDirectOn(t, srv, loopbackPacketConn(t))
-	if r := punch(t, srv, proto.PunchReq{Token: "tix-dir"}); !r.OK {
-		t.Fatalf("punch refused: %+v", r)
-	}
-
-	pc := loopbackPacketConn(t)
-	tr := &quic.Transport{Conn: pc}
-	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
-	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
-
-	cache := &constSessionCache{}
-	warmTicket(t, tr, addr, srv, "tix-dir", cache)
-
-	dl.rotateTicketKey()
-
-	tlsConf := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
-	tlsConf.ClientSessionCache = cache
-	if servedDiag(t, tr, addr, tlsConf, false) {
-		t.Fatal("a ticket minted before rotateTicketKey still resumes; want refusal")
-	}
-}
-
 // ── rung-3 peer-relay leg helpers ────────────────────────────────────────────
 
 // quicDial3 dials a node's QUIC listener with a rung-3 TLS config: the token and

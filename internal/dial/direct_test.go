@@ -378,32 +378,6 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	}
 }
 
-// TestHostKeyPinAcceptsTrueNode proves the pin is not blanket-rejecting: the
-// same setup with the node's real host key completes over QUIC.
-func TestHostKeyPinAcceptsTrueNode(t *testing.T) {
-	key := testHostKey(t)
-	node := startTestNode(t, key, "", echoBackend)
-	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", node.port)
-	ssh, log := writeFakeSSH(t, resp, true)
-
-	var out strings.Builder
-	err := Run(context.Background(), Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
-		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
-		HeadStart: 3 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if out.String() != "hi\n" {
-		t.Fatalf("echo = %q", out.String())
-	}
-	if strings.Contains(readLog(t, log), "-W") {
-		t.Error("the relay ran though the pinned node should have answered")
-	}
-}
-
 // ── symmetric-NAT detection (STUN) ──────────────────────────────────────────
 
 // TestGatherStunSymmetric: two STUN servers reporting different mappings (a

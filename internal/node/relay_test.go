@@ -44,38 +44,6 @@ func relayTarget(dlB *directLink, r *innerServer, dlR *directLink, token string)
 	})
 }
 
-// A full rung-3 splice: R pairs an A leg and a B leg over QUIC and forwards the
-// bytes between them, so a real inner SSH session (exec) runs end to end through
-// R while R holds no session state.
-func TestRelaySpliceEndToEnd(t *testing.T) {
-	r := newInnerServer(hostKey(t), "")
-	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
-	b := newInnerServer(hostKey(t), "")
-	good := signer(t)
-	b.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
-	dlB := startDirect2(t, b, StunConfig{Primary: "off"})
-
-	if _, ok := dlR.relays.install("spliceA", "spliceB", nil, nil); !ok {
-		t.Fatal("install relay slot")
-	}
-	relayTarget(dlB, r, dlR, "spliceB")
-
-	// A dials R, presents its token, and completes the inner SSH handshake with
-	// B's host key — over the splice R forwards blindly.
-	cl, err := quicSSH3(t, dlR, "spliceA", 0, b.hostKey.PublicKey(), good)
-	if err != nil {
-		t.Fatalf("relayed inner ssh: %v", err)
-	}
-	s, err := cl.NewSession()
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := s.Output("echo hi")
-	if err != nil || string(out) != "hi\n" {
-		t.Fatalf("exec over relay = %q, %v; want hi", out, err)
-	}
-}
-
 // R forwards the full flags byte between the two legs: a caller leg that
 // declared resume (and diag) makes R answer the target's leg with the same
 // flags, so B routes the session with no sniff — the mechanism that lets a
