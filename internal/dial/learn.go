@@ -208,6 +208,23 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 
 // ── peer discovery (punch) ──────────────────────────────────────────────────
 
+// wanDirectUsable reports whether the caller may race the node's WAN (srflx)
+// candidates in the session race. It mirrors routeWAN (ping_routes.go): a node
+// behind a symmetric NAT advertises no srflx candidate, so requiring a node
+// srflx already excludes symmetric nodes — there is nothing to spray at. A
+// caller may attempt direct-wan with its own srflx mapping, or, when it is
+// itself behind a symmetric NAT (srflx == nil, symmetric == true), by spraying
+// probes at the node's endpoint-independent mapping and relying on the node's
+// pong to the caller's observed source. A caller with no srflx that is NOT
+// symmetric (STUN disabled, failed, or NATUnknown) still skips, as before.
+//
+// The allowance is bounded by the node's NAT *filtering*: STUN's "cone" verdict
+// proves endpoint-independent mapping only, so a port-restricted-cone node
+// still drops the caller's first punch (no port prediction is attempted).
+func wanDirectUsable(nodeCands []proto.Candidate, srflx *proto.Candidate, symmetric bool) bool {
+	return hasCandidateType(nodeCands, "srflx") && (srflx != nil || symmetric)
+}
+
 // learnPeer runs the punch signaling over the relay and gathers the caller's
 // own srflx in parallel, returning the node's endpoint. Any failure means "no
 // direct link" and the race falls back to the relay.
@@ -301,7 +318,11 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 
 	// Cold early-punch hint. Usable when it names candidates we can dial early:
 	// host candidates (reachable on our own link regardless of our own srflx) or,
-	// when the caller itself has a non-symmetric srflx, srflx candidates.
+	// when the caller has a srflx mapping or is behind a symmetric NAT, srflx
+	// candidates (mirroring routeWAN: a symmetric caller sprays at the node's
+	// endpoint-independent mapping and relies on the node's pong to the observed
+	// source; STUN's "cone" proves EIM only, so a port-restricted-cone node
+	// still drops the caller's first punch).
 	var cached peer
 	hit := false
 	if cache != nil {
@@ -309,7 +330,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
 				host := candidatesOfType(e.Candidates, "host")
 				var wan []proto.Candidate
-				wanUsable := !symmetric && srflx != nil
+				wanUsable := srflx != nil || symmetric
 				if wanUsable {
 					wan = candidatesOfType(e.Candidates, "srflx")
 				}
@@ -441,7 +462,15 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 		return peer{}, fmt.Errorf("punch host key: %w", err)
 	}
 	p := peer{cands: res.resp.Candidates, hostPub: pub, resume: res.resp.Resume}
-	p.wan = !symmetric && srflx != nil && hasCandidateType(res.resp.Candidates, "srflx")
+	// Mirror routeWAN: a node behind a symmetric NAT advertises no srflx
+	// candidate, so hasCandidateType(..., "srflx") already excludes symmetric
+	// nodes. A symmetric caller (srflx == nil, symmetric == true) may still
+	// attempt direct-wan: it omits its per-destination srflx, sprays probes at
+	// the node's endpoint-independent mapping, and relies on the node's pong to
+	// the caller's observed source. STUN's "cone" verdict proves EIM only (not
+	// filtering), so a port-restricted-cone node still drops the caller's first
+	// punch.
+	p.wan = wanDirectUsable(res.resp.Candidates, srflx, symmetric)
 	if cache != nil {
 		cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 	}

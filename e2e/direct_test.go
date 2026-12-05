@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -407,6 +408,18 @@ func (m *directMesh) runtimeDir() string {
 // ssh runs `ssh <target> <cmd>` as the caller, with the wrapper ssh on PATH.
 func (m *directMesh) ssh(home, target, cmd string) result {
 	m.t.Helper()
+	return m.sshEnv(home, target, cmd, []string{
+		// The relay is a loopback edge, so there is no STUN server; disable the
+		// WAN gather so the dialer never tries the public default.
+		"TUNN_STUN=off",
+		"TUNN_STUN_SECONDARY=off",
+	})
+}
+
+// sshEnv is ssh with caller-supplied environment overrides (e.g. a pair of
+// local fake STUN servers to drive NAT classification).
+func (m *directMesh) sshEnv(home, target, cmd string, extraEnv []string) result {
+	m.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	c := boundedCmd(ctx, filepath.Join(home, "bin", "ssh"), target, cmd)
@@ -414,16 +427,13 @@ func (m *directMesh) ssh(home, target, cmd string) result {
 		"HOME="+home,
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=", // a clean cache: the dial binary is passed by absolute path
-		// The relay is a loopback edge, so there is no STUN server; disable the
-		// WAN gather so the dialer never tries the public default.
-		"TUNN_STUN=off",
-		"TUNN_STUN_SECONDARY=off",
 		// A private runtime dir (see runtimeDir), and a short idle timeout so
 		// the detached `tunn _signal` proxy this home spawns exits during
 		// cleanup instead of holding its socket for the default 4h.
 		"XDG_RUNTIME_DIR="+m.runtimeDir(),
 		"TUNN_SIGNAL_IDLE=60s",
 	)
+	env = append(env, extraEnv...)
 	c.Env = append(env, signalEnv(home)...)
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
@@ -596,6 +606,94 @@ func TestDirectMultiEdge(t *testing.T) {
 	}
 	if s := m.caller.Mesh.LiveStreams(); s.SplicedOut != 0 {
 		t.Fatalf("the caller's edge spliced %d stream(s); the direct link should not touch it", s.SplicedOut)
+	}
+}
+
+// directCallerSymmetricShimHome returns a caller HOME configured with
+// dialProxy() whose ssh shim forwards punch to the real server+node, rewriting:
+//   - caller's candidates -> an unusable TEST-NET-1 host candidate (so the
+//     node's own servePunch spray cannot reach the caller)
+//   - node's returned host candidates -> "srflx" (so no LAN/host candidate
+//     exists and the session can only go direct over direct-wan).
+func (m *directMesh) directCallerSymmetricShimHome(t *testing.T) string {
+	t.Helper()
+	home := m.callerHome(dialProxy())
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	real, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realSSH := shQuote(real) + " -F " + shQuote(cfgPath)
+	shim := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = punch ]; then\n" +
+		"    sed 's/\"candidates\":\\[[^]]*\\]/\"candidates\":[{\"type\":\"host\",\"host\":\"192.0.2.1\",\"port\":9}]/' | " + realSSH + " \"$@\" | sed 's/\"type\":\"host\"/\"type\":\"srflx\"/g'\n" +
+		"    exit $?\n" +
+		"  fi\n" +
+		"done\n" +
+		"exec " + realSSH + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	markSignalOff(t, home)
+	return home
+}
+
+// TestDirectWANCallerSymmetricNodeCone proves end-to-end that a caller behind a
+// symmetric NAT (no advertised srflx, unusable caller candidates) reaches a
+// cone node over the session race's direct-wan path: `ssh tunn.sh+gpu` driven
+// through the real `tunn dial` ProxyCommand succeeds with zero relay bytes.
+// Under the old gate (p.wan = !symmetric && srflx != nil && ...), the shim
+// leaves no usable direct candidate and the session falls back to the relay.
+func TestDirectWANCallerSymmetricNodeCone(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+	m.startNode()
+
+	stun1 := fixedSTUNServer(t, netip.AddrPortFrom(netip.MustParseAddr("198.51.100.1"), 40001))
+	stun2 := fixedSTUNServer(t, netip.AddrPortFrom(netip.MustParseAddr("198.51.100.1"), 40002))
+
+	home := m.directCallerSymmetricShimHome(t)
+	r := m.sshEnv(home, "tunn.sh+gpu", "echo direct-wan-ok", []string{
+		"TUNN_STUN=" + stun1,
+		"TUNN_STUN_SECONDARY=" + stun2,
+		// Exercise the sequential session race (race.go) so direct-wan gets its
+		// window ahead of the relay rather than racing a loopback relay in
+		// relayFirstRace.
+		"TUNN_RELAY_FIRST=0",
+	})
+	if r.code != 0 || !strings.Contains(r.stdout, "direct-wan-ok") {
+		t.Fatalf("direct-wan ssh: %+v", r)
+	}
+	m.assertRelayIdle(r.stderr)
+}
+
+// assertRelayIdle proves a session did NOT ride the central relay: the node's
+// relay byte counters must stay within directPunchBudget (the small punch
+// exchange a direct leg still carries through the relay). A single immediate
+// read is not enough — the edge accrues a relayed session's bytes only when its
+// copy goroutine finishes (see waitRelaySession), so a relayed session can read
+// as zero at the instant ssh returns and a dial that fell back to the relay
+// would pass. The node must also be found in the mesh: an empty lookup returns
+// a zero NodeInfo whose bytes would likewise read as idle.
+func (m *directMesh) assertRelayIdle(stderr string) {
+	m.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	seen := false
+	for {
+		if n, ok := m.node(); ok {
+			seen = true
+			if n.BytesIn > directPunchBudget || n.BytesOut > directPunchBudget {
+				m.t.Fatalf("the relay carried the session, not just the punch (in=%d out=%d)\nssh stderr:\n%s",
+					n.BytesIn, n.BytesOut, stderr)
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !seen {
+		m.t.Fatal("node not found in the mesh; cannot read the relay counters")
 	}
 }
 
