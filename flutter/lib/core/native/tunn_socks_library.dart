@@ -113,6 +113,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
   static TunnSocksLibrary? tryLoad({
     String? overridePath,
     bool? isIOS,
+    bool? isAndroid,
     DynamicLibrary Function()? processLibrary,
     DynamicLibrary Function(String path)? openLibrary,
     Map<String, String>? environment,
@@ -120,6 +121,7 @@ class TunnSocksLibrary implements TunnSocksBackend {
     tryBind,
     overridePath: overridePath,
     isIOS: isIOS,
+    isAndroid: isAndroid,
     processLibrary: processLibrary,
     openLibrary: openLibrary,
     environment: environment,

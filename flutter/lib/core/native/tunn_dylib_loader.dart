@@ -38,7 +38,8 @@ String consumeNativeUtf8(
 /// 2. On iOS (`isIOS ?? Platform.isIOS`): [processLibrary]
 ///    ([DynamicLibrary.process] by default), because the Go engine is statically
 ///    linked into `Runner.app`.
-/// 3. On other platforms: `@rpath/libtunn.dylib`,
+/// 3. On Android (`isAndroid ?? Platform.isAndroid`): `libtunn.so`.
+/// 4. On other platforms: `@rpath/libtunn.dylib`,
 ///    `${Directory.current.path}/macos/Frameworks/libtunn.dylib`, and
 ///    `${File(Platform.resolvedExecutable).parent.path}/../Frameworks/libtunn.dylib`.
 ///
@@ -48,11 +49,13 @@ T? openTunnDylib<T>(
   T? Function(DynamicLibrary lib, TunnFreeDart free) bind, {
   String? overridePath,
   bool? isIOS,
+  bool? isAndroid,
   DynamicLibrary Function()? processLibrary,
   DynamicLibrary Function(String path)? openLibrary,
   Map<String, String>? environment,
 }) {
   final ios = isIOS ?? Platform.isIOS;
+  final android = isAndroid ?? Platform.isAndroid;
   final open = openLibrary ?? DynamicLibrary.open;
   final env = environment ?? Platform.environment;
 
@@ -67,7 +70,7 @@ T? openTunnDylib<T>(
     return _tryOpen(processLibrary ?? DynamicLibrary.process, bind);
   }
 
-  for (final path in _dylibCandidates()) {
+  for (final path in _dylibCandidates(isAndroid: android)) {
     final result = _tryOpen(() => open(path), bind);
     if (result != null) {
       return result;
@@ -105,7 +108,11 @@ Iterable<String> _explicitCandidates(
   }
 }
 
-Iterable<String> _dylibCandidates() sync* {
+Iterable<String> _dylibCandidates({required bool isAndroid}) sync* {
+  if (isAndroid) {
+    yield 'libtunn.so';
+    return;
+  }
   yield '@rpath/libtunn.dylib';
   yield '${Directory.current.path}/macos/Frameworks/libtunn.dylib';
   final executable = File(Platform.resolvedExecutable).parent;

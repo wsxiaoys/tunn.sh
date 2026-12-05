@@ -503,6 +503,7 @@ class NativeBrowserView extends StatelessWidget {
     required this.proxyPass,
     this.initialUrl,
     this.isIOS,
+    this.isAndroid,
   });
 
   /// The controller bound to the created view; it receives navigation events.
@@ -524,13 +525,15 @@ class NativeBrowserView extends StatelessWidget {
   /// null to leave the view blank.
   final String? initialUrl;
 
-  /// Test-only override of the host platform check; null means "ask [Platform]".
+  /// Test-only overrides of the host platform checks; null means "ask [Platform]".
   final bool? isIOS;
+  final bool? isAndroid;
 
   @override
   Widget build(BuildContext context) {
     final ios = isIOS ?? Platform.isIOS;
-    if (ios) {
+    final android = isAndroid ?? Platform.isAndroid;
+    if (ios || android) {
       final params = <String, Object?>{
         'proxyHost': proxyHost,
         'proxyPort': proxyPort,
@@ -538,7 +541,15 @@ class NativeBrowserView extends StatelessWidget {
         'proxyPass': proxyPass,
         if (initialUrl != null) 'initialUrl': initialUrl,
       };
-      return UiKitView(
+      if (ios) {
+        return UiKitView(
+          viewType: nativeBrowserViewType,
+          onPlatformViewCreated: controller.attach,
+          creationParams: params,
+          creationParamsCodec: const StandardMessageCodec(),
+        );
+      }
+      return AndroidView(
         viewType: nativeBrowserViewType,
         onPlatformViewCreated: controller.attach,
         creationParams: params,

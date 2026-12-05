@@ -28,6 +28,7 @@ class TunnNativeLibrary {
   static TunnNativeLibrary? tryLoad({
     String? overridePath,
     bool? isIOS,
+    bool? isAndroid,
     DynamicLibrary Function()? processLibrary,
     DynamicLibrary Function(String path)? openLibrary,
     Map<String, String>? environment,
@@ -43,6 +44,7 @@ class TunnNativeLibrary {
       },
       overridePath: overridePath,
       isIOS: isIOS,
+      isAndroid: isAndroid,
       processLibrary: processLibrary,
       openLibrary: openLibrary,
       environment: environment,

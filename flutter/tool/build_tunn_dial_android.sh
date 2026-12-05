@@ -1,0 +1,83 @@
+#!/bin/sh
+# build_tunn_dial_android.sh — cross-compile the embedded Go `tunn dial` +
+# proxy engine (libtunn.so) for Android ABIs (arm64-v8a + x86_64) into
+# flutter/android/app/src/main/jniLibs/<abi>/libtunn.so.
+#
+# Checks both the 14 exported tunn_* C symbols and 16KB ELF LOAD alignment
+# required by Google Play.
+set -eu
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$script_dir/../.." && pwd)"
+out_base="$root/flutter/android/app/src/main/jniLibs"
+
+android_sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+  ndk="$ANDROID_NDK_HOME"
+else
+  ndk="$(ls -d "$android_sdk"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+fi
+if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+  echo "build_tunn_dial_android: Android NDK not found under $android_sdk/ndk" >&2
+  exit 1
+fi
+
+host_tag=""
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) host_tag="linux-x86_64" ;;
+  Darwin-*)     host_tag="darwin-x86_64" ;;
+  *) echo "unsupported host: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+esac
+
+toolchain="$ndk/toolchains/llvm/prebuilt/$host_tag/bin"
+api_level="${ANDROID_API_LEVEL:-24}"
+abis="${ANDROID_ABIS:-arm64-v8a x86_64}"
+
+want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+
+cd "$root"
+
+build_abi() {
+  abi="$1"
+  case "$abi" in
+    arm64-v8a) goarch="arm64"; cc="$toolchain/aarch64-linux-android${api_level}-clang" ;;
+    x86_64)    goarch="amd64"; cc="$toolchain/x86_64-linux-android${api_level}-clang" ;;
+    *) echo "unsupported ABI: $abi" >&2; exit 1 ;;
+  esac
+
+  dest="$out_base/$abi"
+  mkdir -p "$dest"
+  so="$dest/libtunn.so"
+
+  echo "building $so (GOOS=android GOARCH=$goarch)..."
+  CGO_ENABLED=1 GOOS=android GOARCH="$goarch" \
+    CC="$cc" \
+    CGO_LDFLAGS="-Wl,-z,max-page-size=16384" \
+    go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$so" ./cmd/libtunn
+  rm -f "$dest/libtunn.h"
+
+  # Check all 14 exported C symbols.
+  defined="$("$toolchain/llvm-nm" -D --defined-only "$so")"
+  missing=""
+  for sym in $want_symbols; do
+    printf '%s\n' "$defined" | grep -qE "[[:space:]]${sym}$" || missing="$missing $sym"
+  done
+  if [ -n "$missing" ]; then
+    echo "build_tunn_dial_android: $so missing symbols:$missing" >&2
+    exit 1
+  fi
+
+  # Check 16KB ELF LOAD segment alignment (0x4000 or greater).
+  bad_align="$("$toolchain/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { a = strtonum($NF); if (a < 16384) print $0 }')"
+  if [ -n "$bad_align" ]; then
+    echo "build_tunn_dial_android: $so has LOAD segment with <16KB alignment:" >&2
+    echo "$bad_align" >&2
+    exit 1
+  fi
+
+  echo "checked: $so (14 symbols, 16KB aligned, $(du -h "$so" | cut -f1))"
+}
+
+for abi in $abis; do
+  build_abi "$abi"
+done

@@ -2,6 +2,7 @@ package socks
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -57,8 +58,9 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 			Signer: d.signer, HostKey: d.relayKey, HostKeyPin: d.relayKeyPin,
 		}),
 	}
+	dialErrCh := make(chan error, 1)
 	go func() {
-		_ = dial.Run(ctx, cfg)
+		dialErrCh <- dial.Run(ctx, cfg)
 		_ = local.Close()
 	}()
 
@@ -72,6 +74,13 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 		cancel()
 		_ = remote.Close()
 		_ = local.Close()
+		select {
+		case derr := <-dialErrCh:
+			if derr != nil {
+				return nil, nil, fmt.Errorf("dial(relay=%s target=%s): %w (ssh: %v)", d.relay, target, derr, err)
+			}
+		default:
+		}
 		return nil, nil, err
 	}
 	return ssh.NewClient(sc, chans, reqs), release, nil

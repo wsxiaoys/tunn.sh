@@ -697,32 +697,27 @@ class _TerminalPageState extends State<TerminalPage>
     // and photos are one tap away. On iOS this is PHPicker (no photo
     // permission needed); arbitrary documents are still reachable from the
     // Files panel's own upload.
-    final FilePickerResult? result = await FilePicker.pickFiles(
+    final List<PlatformFile> picked = await FilePicker.pickFiles(
       type: FileType.image,
-      allowMultiple: true,
-      withReadStream: true,
     );
-    if (result == null || result.files.isEmpty) {
+    if (picked.isEmpty) {
       return null;
     }
     final files = <SftpUploadFile>[];
-    for (final file in result.files) {
-      final readStream = file.readStream;
+    for (final file in picked) {
+      final size = file.lengthSync() ?? await file.length() ?? 0;
       final path = file.path;
-      if (readStream == null && path == null) {
-        continue;
-      }
       files.add(
-        readStream == null
+        path != null
             ? SftpUploadFile.local(
-                localPath: path!,
+                localPath: path,
                 name: file.name,
-                size: file.size,
+                size: size,
               )
             : SftpUploadFile(
-                source: () => readStream,
+                source: file.readAsByteStream,
                 name: file.name,
-                size: file.size,
+                size: size,
               ),
       );
     }
