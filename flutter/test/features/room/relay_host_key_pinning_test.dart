@@ -4,6 +4,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
@@ -346,6 +347,147 @@ void main() {
       // Subsequent fetch: passes the pinned relayHostKey.
       await controller.refresh();
       expect(seenRelayHostKeys, ['', pinnedRelayKey]);
+    });
+
+    test('formatSshHostKeyFingerprint computes SHA256 fingerprint and handles fallbacks', () {
+      final blob = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+      final expectedDigest = base64Encode(
+        sha256.convert(blob).bytes,
+      ).replaceAll('=', '');
+      final line = 'ssh-ed25519 ${base64Encode(blob)} relay@tunn.sh';
+
+      expect(formatSshHostKeyFingerprint(line), 'SHA256:$expectedDigest');
+      expect(formatSshHostKeyFingerprint(''), '');
+      expect(formatSshHostKeyFingerprint('   '), '');
+      expect(
+        formatSshHostKeyFingerprint('ssh-ed25519 not-valid-base64!'),
+        'ssh-ed25519 not-valid-base64!',
+      );
+    });
+
+    test('isRelayHostKeyMismatchError matches mismatch messages case-insensitively', () {
+      expect(
+        isRelayHostKeyMismatchError('ssh: handshake failed: ssh: host key mismatch'),
+        isTrue,
+      );
+      expect(
+        isRelayHostKeyMismatchError('knownhosts: key mismatch'),
+        isTrue,
+      );
+      expect(
+        isRelayHostKeyMismatchError('Host key verification failed.'),
+        isTrue,
+      );
+      expect(
+        isRelayHostKeyMismatchError('HOSTKEY MISMATCH from relay'),
+        isTrue,
+      );
+
+      expect(isRelayHostKeyMismatchError(null), isFalse);
+      expect(isRelayHostKeyMismatchError(''), isFalse);
+      expect(isRelayHostKeyMismatchError('connection refused'), isFalse);
+      expect(isRelayHostKeyMismatchError('permission denied (publickey)'), isFalse);
+    });
+
+    test('isHostKeyMismatch requires both a pinned hostKey and a mismatch error', () async {
+      final mismatchError = const AppFailure(
+        'The relay refused the room request.',
+        'ssh: handshake failed: knownhosts: key mismatch',
+      );
+      final unrelatedError = const AppFailure(
+        'The relay refused the room request.',
+        'connection timed out',
+      );
+
+      // Pinned key + mismatch error -> true.
+      final pinnedRepo = InMemoryRoomRepository(
+        relay: const RelayConfig(hostKey: pinnedRelayKey),
+        paired: true,
+      );
+      final client = FakeRoomClient(error: mismatchError);
+      final controller = RoomController(pinnedRepo, client);
+      await controller.init();
+      expect(controller.status, RoomStatus.error);
+      expect(controller.isHostKeyMismatch, isTrue);
+
+      // Pinned key + unrelated error -> false.
+      client.error = unrelatedError;
+      await controller.refresh();
+      expect(controller.status, RoomStatus.error);
+      expect(controller.isHostKeyMismatch, isFalse);
+
+      // Empty hostKey + mismatch error -> false.
+      final unpinnedRepo = InMemoryRoomRepository(
+        relay: const RelayConfig(hostKey: ''),
+        paired: true,
+      );
+      final unpinnedController = RoomController(
+        unpinnedRepo,
+        FakeRoomClient(error: mismatchError),
+      );
+      await unpinnedController.init();
+      expect(unpinnedController.status, RoomStatus.error);
+      expect(unpinnedController.isHostKeyMismatch, isFalse);
+    });
+
+    test('clearRelayHostKey clears & persists hostKey, refreshes, and re-pins via TOFU', () async {
+      const rotatedRelayKey =
+          'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRotatedKey7890';
+      final seenRelayHostKeys = <String>[];
+      final nativeClient = NativeRoomClient(
+        invoke: ({
+          required String relay,
+          required String user,
+          required String keyPem,
+          required String relayHostKey,
+        }) async {
+          seenRelayHostKeys.add(relayHostKey);
+          if (relayHostKey == pinnedRelayKey) {
+            return jsonEncode({
+              'error': 'ssh: handshake failed: knownhosts: key mismatch',
+            });
+          }
+          return jsonEncode({
+            'output': jsonEncode({
+              'room': 'ab12',
+              'self': 'meng',
+              'nodes': [
+                {'name': 'gpu', 'online': true, 'host_key': nodeHostKey},
+              ],
+            }),
+            'relay_host_key': rotatedRelayKey,
+          });
+        },
+      );
+
+      final repo = InMemoryRoomRepository(
+        relay: const RelayConfig(hostKey: pinnedRelayKey),
+        paired: true,
+      );
+      final controller = RoomController(repo, nativeClient);
+
+      // Initial fetch fails with host-key mismatch against the old pinned key.
+      await controller.init();
+      expect(controller.status, RoomStatus.error);
+      expect(controller.isHostKeyMismatch, isTrue);
+      expect(seenRelayHostKeys, [pinnedRelayKey]);
+
+      // Track that hostKey is cleared and saved before refresh completes.
+      var observedCleared = false;
+      controller.addListener(() {
+        if (controller.relay.hostKey.isEmpty) {
+          observedCleared = true;
+        }
+      });
+
+      // Clearing the host key resets to '', refreshes with TOFU, and pins rotatedRelayKey.
+      await controller.clearRelayHostKey();
+      expect(observedCleared, isTrue);
+      expect(seenRelayHostKeys, [pinnedRelayKey, '']);
+      expect(controller.status, RoomStatus.ready);
+      expect(controller.isHostKeyMismatch, isFalse);
+      expect(controller.relay.hostKey, rotatedRelayKey);
+      expect(repo.relay.hostKey, rotatedRelayKey);
     });
   });
 

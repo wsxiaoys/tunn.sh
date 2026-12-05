@@ -70,6 +70,12 @@ class RoomController extends ChangeNotifier {
   RoomStatus get status => _status;
   String? get errorMessage => _errorMessage;
 
+  /// Whether the latest room fetch error is an SSH host-key mismatch against
+  /// a currently pinned relay host key.
+  bool get isHostKeyMismatch =>
+      _relay.hostKey.trim().isNotEmpty &&
+      isRelayHostKeyMismatchError(_errorMessage);
+
   /// The bastion every node session hops through.
   RoomTarget get relayHost => RoomTarget(
     id: roomRelayHostId,
@@ -183,6 +189,16 @@ class RoomController extends ChangeNotifier {
     _relay = effective;
     await _repository.saveRelay(effective);
     notifyListeners();
+  }
+
+  /// Clears the pinned relay SSH host key (the Flutter equivalent of
+  /// `ssh-keygen -R <host>`), persists the cleared config, and triggers a fresh
+  /// room fetch so the next connection performs TOFU and pins the new key.
+  Future<void> clearRelayHostKey() async {
+    _relay = _relay.copyWith(hostKey: '');
+    await _repository.saveRelay(_relay);
+    notifyListeners();
+    await _refresh();
   }
 
   Future<void> connect() => _refresh();
@@ -373,6 +389,17 @@ class RoomController extends ChangeNotifier {
     _status = RoomStatus.needsSetup;
     await _repository.saveCachedRoom(null);
   }
+}
+
+/// Whether [message] describes an SSH host-key verification mismatch from the
+/// relay connection (case-insensitive).
+bool isRelayHostKeyMismatchError(String? message) {
+  if (message == null || message.trim().isEmpty) return false;
+  final lower = message.toLowerCase();
+  return lower.contains('host key mismatch') ||
+      lower.contains('hostkey mismatch') ||
+      lower.contains('knownhosts: key mismatch') ||
+      lower.contains('host key verification failed');
 }
 
 /// The relay's SSH address from the pairing welcome's `jump` (`tunn.sh`,
