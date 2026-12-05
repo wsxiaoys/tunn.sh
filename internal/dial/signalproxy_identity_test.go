@@ -111,7 +111,7 @@ func (f *signalFakeProxy) install(t *testing.T, allow func(home string) bool) {
 				}
 				resp := proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"gpu","candidates":[],"host_key":"ssh-ed25519 AAA"}`)}
 				if !granted {
-					resp = proto.SignalResp{ID: r.ID, Error: proto.ErrDenied}
+					resp = proto.SignalResp{ID: r.ID, Error: proto.ErrDenied, Code: proto.ErrCodeDenied}
 				}
 				_ = proto.WriteSignalResp(upRemote, resp)
 			}
@@ -160,8 +160,8 @@ func TestSignalProxyPerIdentity(t *testing.T) {
 	if resp.OK {
 		t.Fatalf("identity B obtained a grant it is not entitled to: %+v", resp)
 	}
-	if resp.Error != proto.ErrDenied {
-		t.Fatalf("identity B resolve error = %q, want %q (denied by the relay)", resp.Error, proto.ErrDenied)
+	if resp.Error != proto.ErrDenied || resp.Code != proto.ErrCodeDenied {
+		t.Fatalf("identity B resolve error = %q (code %q), want %q (%q)", resp.Error, resp.Code, proto.ErrDenied, proto.ErrCodeDenied)
 	}
 
 	// Two identities, two authenticated streams.

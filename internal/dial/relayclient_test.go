@@ -7,11 +7,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1030,5 +1032,44 @@ func TestSetupClosesLateCloserOnTimeout(t *testing.T) {
 	case <-closer.closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("late-completing closer was not closed after setup timeout")
+	}
+}
+
+// TestRelayConnDead verifies relayConnDead classifies dead connections via
+// typed errors (io.EOF, io.ErrUnexpectedEOF, net.ErrClosed, syscall.EPIPE,
+// syscall.ECONNRESET, syscall.ECONNABORTED, net.Error) rather than English
+// substring matching, while leaving healthy-connection refusals and abandoned
+// sessions intact.
+func TestRelayConnDead(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"eof", io.EOF, true},
+		{"wrapped_eof", fmt.Errorf("read: %w", io.EOF), true},
+		{"unexpected_eof", io.ErrUnexpectedEOF, true},
+		{"net_closed", net.ErrClosed, true},
+		{"wrapped_net_closed", fmt.Errorf("write: %w", net.ErrClosed), true},
+		{"epipe", syscall.EPIPE, true},
+		{"wrapped_epipe", fmt.Errorf("write: %w", syscall.EPIPE), true},
+		{"econnreset", syscall.ECONNRESET, true},
+		{"wrapped_econnreset", fmt.Errorf("read: %w", syscall.ECONNRESET), true},
+		{"econnaborted", syscall.ECONNABORTED, true},
+		{"net_op_error", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true},
+		{"abandoned_session", errSessionAbandoned, false},
+		{"abandoned_wrapping_closed", fmt.Errorf("%w: %v", errSessionAbandoned, net.ErrClosed), false},
+		{"open_channel_refusal", &ssh.OpenChannelError{Reason: ssh.Prohibited, Message: "offline"}, false},
+		{"signal_refusal", proto.NewSignalError(proto.ErrCodeOffline, "gpu is offline"), false},
+		// Plain English strings without typed errors must not trigger dead-conn classification.
+		{"plain_string_broken_pipe", errors.New("broken pipe"), false},
+		{"plain_string_conn_reset", errors.New("connection reset by peer"), false},
+		{"plain_string_closed_conn", errors.New("use of closed network connection"), false},
+	}
+	for _, tc := range cases {
+		if got := relayConnDead(tc.err); got != tc.want {
+			t.Errorf("relayConnDead(%s: %v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
 	}
 }

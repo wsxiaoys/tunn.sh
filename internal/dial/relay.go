@@ -194,7 +194,7 @@ func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error)
 		return proto.PunchResp{}, err
 	}
 	if !resp.OK {
-		return proto.PunchResp{}, errors.New(resp.Error)
+		return proto.PunchResp{}, proto.NewSignalError(resp.Code, resp.Error)
 	}
 	var out proto.PunchResp
 	if err := json.Unmarshal(resp.Payload, &out); err != nil {
@@ -294,7 +294,7 @@ func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp
 	if t.useSignal() {
 		if resp, err := signalRequest(ctx, t.relay, proto.SignalOpRelay, t.target, req); err == nil {
 			if !resp.OK {
-				return proto.RelayResp{}, errors.New(resp.Error)
+				return proto.RelayResp{}, proto.NewSignalError(resp.Code, resp.Error)
 			}
 			var out proto.RelayResp
 			if err := json.Unmarshal(resp.Payload, &out); err != nil {
@@ -503,7 +503,7 @@ func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	if t.useSignal() {
 		if resp, err := signalRequest(ctx, t.relay, proto.SignalOpResolve, t.target, nil); err == nil {
 			if !resp.OK {
-				return proto.ResolveInfo{}, errors.New(resp.Error)
+				return proto.ResolveInfo{}, proto.NewSignalError(resp.Code, resp.Error)
 			}
 			var info proto.ResolveInfo
 			if err := json.Unmarshal(resp.Payload, &info); err != nil {

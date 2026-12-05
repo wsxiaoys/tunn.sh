@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 
 	"charm.land/ssh"
 
+	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 )
 
@@ -79,7 +81,7 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 	case proto.SignalOpResolve:
 		info, err := s.resolveInfo(key, req.Target)
 		if err != nil {
-			resp.Error = err.Error()
+			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			return resp
 		}
 		b, err := json.Marshal(info)
@@ -96,7 +98,7 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 		reqLine := append(append([]byte(nil), req.Payload...), '\n')
 		line, err := s.punchExchange(key, req.Target, reqLine)
 		if err != nil {
-			resp.Error = err.Error()
+			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			return resp
 		}
 		resp.OK, resp.Payload = true, line
@@ -111,7 +113,7 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 		}
 		rr, err := s.relaySignal(key, ip, req.Target, rreq)
 		if err != nil {
-			resp.Error = err.Error()
+			resp.Error, resp.Code = err.Error(), signalErrorCode(err)
 			return resp
 		}
 		b, err := json.Marshal(rr)
@@ -125,4 +127,23 @@ func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalR
 		resp.Error = fmt.Sprintf("unknown signal op %q", req.Op)
 	}
 	return resp
+}
+
+// signalErrorCode maps a server/mesh error to its structured proto.ErrCode*
+// value, or "" for an unclassified or transient error.
+func signalErrorCode(err error) string {
+	switch {
+	case errors.Is(err, mesh.ErrOffline):
+		return proto.ErrCodeOffline
+	case errors.Is(err, mesh.ErrUnknownNode):
+		return proto.ErrCodeNotFound
+	case errors.Is(err, mesh.ErrDenied):
+		return proto.ErrCodeDenied
+	case errors.Is(err, mesh.ErrBadTarget):
+		return proto.ErrCodeBadTarget
+	case errors.Is(err, mesh.ErrUnsupported):
+		return proto.ErrCodeUnsupported
+	default:
+		return ""
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -214,17 +215,17 @@ var relayAfterArm func()
 
 // relayConnDead reports whether err means the relay connection itself is gone —
 // the connection-level failures a network change produces (EOF, a closed or
-// reset TCP: "use of closed network connection", "broken pipe") — as opposed to
-// a relay-level refusal, where the relay answered and the connection is
-// healthy. Only the former may drop the cached connection: invalidating on a
-// refusal would turn one offline node into a re-dial storm.
+// reset TCP: net.ErrClosed, EPIPE, ECONNRESET, ECONNABORTED) — as opposed to a
+// relay-level refusal, where the relay answered and the connection is healthy.
+// Only the former may drop the cached connection: invalidating on a refusal
+// would turn one offline node into a re-dial storm.
 func relayConnDead(err error) bool {
 	if err == nil {
 		return false
 	}
 	// An abandoned session says nothing about the connection, whatever the read
-	// reported. Checked before the heuristics below so the wrapped cause's text
-	// is never re-read as a connection-level failure.
+	// reported. Checked before the heuristics below so the wrapped cause is
+	// never re-read as a connection-level failure.
 	if errors.Is(err, errSessionAbandoned) {
 		return false
 	}
@@ -233,17 +234,16 @@ func relayConnDead(err error) bool {
 	if errors.As(err, &oce) {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) {
 		return true
 	}
 	var ne net.Error
-	if errors.As(err, &ne) {
-		return true
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "use of closed network connection") ||
-		strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "connection reset by peer")
+	return errors.As(err, &ne)
 }
 
 // invalidate drops the pooled connection when an operation failed with a
@@ -508,7 +508,7 @@ func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
 		if resp, err := p.c.signalOp(rc, pctx, proto.SignalOpPunch, p.c.cfg.Target, req); err == nil {
 			if !resp.OK {
-				return proto.PunchResp{}, errors.New(resp.Error)
+				return proto.PunchResp{}, proto.NewSignalError(resp.Code, resp.Error)
 			}
 			var out proto.PunchResp
 			if err := json.Unmarshal(resp.Payload, &out); err != nil {
@@ -601,7 +601,7 @@ func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.Rela
 	return withRelay(c, ctx, func(rc *relayConn) (proto.RelayResp, error) {
 		if resp, err := c.signalOp(rc, ctx, proto.SignalOpRelay, c.cfg.Target, req); err == nil {
 			if !resp.OK {
-				return proto.RelayResp{}, errors.New(resp.Error)
+				return proto.RelayResp{}, proto.NewSignalError(resp.Code, resp.Error)
 			}
 			var out proto.RelayResp
 			if err := json.Unmarshal(resp.Payload, &out); err != nil {
@@ -776,7 +776,7 @@ func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.ResolveInfo, error) {
 		if resp, err := c.signalOp(rc, ctx, proto.SignalOpResolve, c.cfg.Target, nil); err == nil {
 			if !resp.OK {
-				return proto.ResolveInfo{}, errors.New(resp.Error)
+				return proto.ResolveInfo{}, proto.NewSignalError(resp.Code, resp.Error)
 			}
 			var info proto.ResolveInfo
 			if err := json.Unmarshal(resp.Payload, &info); err != nil {
