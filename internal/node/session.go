@@ -491,18 +491,27 @@ func (s *session) runProto(src protoSource) {
 			s.proto = nil
 		}
 		hangingUp := s.hangingUp
+		// If tabAction("select") requested a retarget, restart the pump on
+		// the newly picked unit instead of ending the session. Drain under
+		// s.mu: tabAction replaces the queued unit under the same lock, so an
+		// unlocked read could observe the channel in the transient gap
+		// between tabAction's <-s.protoSwitch and its s.protoSwitch <- next,
+		// take default:, and drop the whole session on a rapid double switch.
+		var nextUnit string
+		retarget := false
+		if !hangingUp {
+			select {
+			case nextUnit = <-switchCh:
+				retarget = true
+			default:
+			}
+		}
 		s.mu.Unlock()
 		_ = stream.Close()
 
-		// If tabAction("select") requested a retarget, restart the pump on the
-		// newly picked unit instead of ending the session.
-		select {
-		case nextUnit := <-switchCh:
-			if !hangingUp {
-				unit = nextUnit
-				continue
-			}
-		default:
+		if retarget {
+			unit = nextUnit
+			continue
 		}
 
 		if hangingUp || copyErr == nil || errors.Is(copyErr, io.EOF) {

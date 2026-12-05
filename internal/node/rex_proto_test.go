@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -713,5 +714,65 @@ func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
 		if !st1Closed {
 			t.Error("stale block:1 stream was not closed when discarded for retarget")
 		}
+	}
+}
+
+// TestSessionRunProtoConcurrentSelectNoDrop regresses the race where the
+// post-io.Copy drain of switchCh read s.protoSwitch outside s.mu. A rapid
+// double tabAction("select") leaves the channel momentarily empty between
+// tabAction's <-s.protoSwitch and its s.protoSwitch <- next (both under s.mu);
+// an unlocked drain could observe that gap, take default:, and call finish,
+// dropping the whole live session. The drain must be done under s.mu.
+func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
+	prev := runtime.GOMAXPROCS(16)
+	defer runtime.GOMAXPROCS(prev)
+
+	src := &fakeProtoSource{}
+	srv := newInnerServer(hostKey(t), "rex attach")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:  srv,
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 90, Rows: 30},
+		done: make(chan struct{}),
+	}
+	go sess.runProto(src)
+
+	waitStream := func(id string) {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			src.mu.Lock()
+			_, ok := src.streams[id]
+			src.mu.Unlock()
+			if ok {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for stream %s", id)
+	}
+	waitStream("block:1")
+
+	units := []string{"block:2", "block:3", "block:4"}
+	for i := 0; i < 20000; i++ {
+		a := units[i%len(units)]
+		b := units[(i+1)%len(units)]
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = sess.tabAction("select", a, "", "") }()
+		go func() { defer wg.Done(); _ = sess.tabAction("select", b, "", "") }()
+		wg.Wait()
+		select {
+		case <-sess.done:
+			t.Fatalf("runProto dropped the session at iteration %d (concurrent select %s/%s)", i, a, b)
+		default:
+		}
+	}
+
+	sess.hangup()
+	select {
+	case <-sess.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not finish after hangup")
 	}
 }
