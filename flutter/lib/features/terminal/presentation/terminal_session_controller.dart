@@ -201,8 +201,12 @@ class TerminalSessionController extends ChangeNotifier {
     return null;
   }
 
+  /// Whether the active shell is attached to a multiplexer (even if it
+  /// currently reports zero tabs).
+  bool get hasMuxer => muxer.isNotEmpty;
+
   /// Whether the tab selector has anything to offer: a muxer with tabs.
-  bool get hasTabs => _muxer.isNotEmpty && _tabs.isNotEmpty;
+  bool get hasTabs => hasMuxer && _tabs.isNotEmpty;
 
   /// Whether a tab other than the focused one has an agent blocked on the
   /// user — the `[N]` button's alert dot.

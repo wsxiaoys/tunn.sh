@@ -18,6 +18,75 @@ func (hcMuxer) Name() string { return "hc" }
 // a client that already picked a terminal supplies its address separately.
 func (hcMuxer) AttachCmd() string { return "hc attach" }
 
+// ensureAttachUnit implements attachUnitEnsurer: an interactive hc attach must
+// always land inside a concrete terminal, never hc's id-less picker. When hc
+// has no terminals yet, it creates one in the background (`hc run --bg`) and
+// re-lists. It then returns a concrete `<hc> attach <id>` command targeting
+// q.unit if it matches a listed terminal, else the first listed terminal. It
+// returns "" only on failure (or if the listing is still empty after create).
+func (h hcMuxer) ensureAttachUnit(ctx context.Context, q muxQuery) (string, error) {
+	tabs, _, err := h.Tabs(ctx, q)
+	if err != nil {
+		return "", nil
+	}
+	if len(tabs) == 0 {
+		if err := runMuxer(ctx, "hc", "run", "--bg"); err != nil {
+			return "", nil
+		}
+		tabs, _, err = h.Tabs(ctx, q)
+		if err != nil {
+			return "", nil
+		}
+	}
+	if len(tabs) == 0 {
+		return "", nil
+	}
+	id := ""
+	if q.unit != "" {
+		for _, t := range tabs {
+			if t.ID == q.unit {
+				id = t.ID
+				break
+			}
+		}
+	}
+	if id == "" {
+		id = tabs[0].ID
+	}
+	if id == "" {
+		return "", nil
+	}
+	return h.attachCommand(q, id), nil
+}
+
+// attachCommand implements attachRetargeter: it builds the shell command that
+// attaches to terminal id, preserving the program path from q.shell (defaulting
+// to "hc") and quoting id only when it is not a plain safe shell token.
+func (hcMuxer) attachCommand(q muxQuery, id string) string {
+	prog := "hc"
+	if fields := strings.Fields(q.shell); len(fields) > 0 {
+		prog = fields[0]
+	}
+	return prog + " attach " + shellQuoteToken(id)
+}
+
+// shellQuoteToken returns s unchanged when it consists solely of shell-safe
+// token characters, or wraps it in POSIX single quotes otherwise.
+func shellQuoteToken(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		safe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':' || c == '/' || c == '@' || c == '+' || c == '%'
+		if !safe {
+			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+	}
+	return s
+}
+
 // StripEnv drops hc's nesting markers (HC_TERMINAL_ID, HC_SCOPE, etc.) so a
 // child terminal started by a daemon running inside hc does not inherit the
 // parent terminal's identity.
@@ -109,8 +178,9 @@ func hcTerminalStatus(ctx context.Context, address string) *AgentStatus {
 	return raw.status()
 }
 
-// SelectTab is the identity: hc has no shared focus to move, so the session
-// simply remembers the client's picked terminal address.
+// SelectTab is the identity: hc has no shared focus verb, so the session
+// remembers the client's picked terminal address and retargets the live PTY
+// child via attachRetargeter.
 func (hcMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, error) {
 	return id, nil
 }

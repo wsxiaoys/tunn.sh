@@ -43,7 +43,8 @@ class TerminalKeyboardBar extends StatefulWidget {
   final bool keyboardUp;
 
   /// Opens the tab selector. The `[N]` button leads the scrolling strip while
-  /// the muxer reports tabs; null (or no tabs) renders nothing.
+  /// attached to a muxer (including with zero tabs); null or a plain shell
+  /// renders nothing.
   final VoidCallback? onOpenTabs;
 
   /// Hides the soft keyboard; null hides the dismiss button.
@@ -567,39 +568,63 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        // Nothing to switch to on a plain shell or an empty muxer: the button
-        // itself collapses, so the strip keeps its natural key widths.
-        if (!controller.hasTabs) {
+        // Nothing to open on a plain shell: the button itself collapses, so the
+        // strip keeps its natural key widths. A muxer with zero tabs (e.g. hc
+        // attach) still shows the chip so the user can reach "New tab".
+        if (!controller.hasMuxer) {
           return const SizedBox.shrink();
         }
         final count = controller.tabs.length;
+        final empty = count == 0;
         final alert = controller.hasBackgroundBlockedTab;
         final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
+        final foreground = palette.foregroundFor(brightness);
         return _KeySurface(
           color: terminalKeycapColor(palette, brightness),
           onPressed: onOpenTabs,
           child: Tooltip(
-            message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
+            message: empty
+                ? 'Tabs'
+                : alert
+                ? '$tabsLabel · a tab needs input'
+                : tabsLabel,
             child: Semantics(
               button: true,
-              label: alert
+              label: empty
+                  ? 'Tabs'
+                  : alert
                   ? 'Tabs, $count open, a tab needs input'
                   : 'Tabs, $count open',
               child: Container(
                 key: terminalTabCountButtonKey,
                 height: _keyHeight,
                 constraints: const BoxConstraints(minWidth: _iconKeyMinWidth),
+                padding: empty
+                    ? const EdgeInsets.symmetric(
+                        horizontal: _textKeyHorizontalPadding,
+                      )
+                    : null,
                 alignment: Alignment.center,
                 decoration: terminalKeycapDecoration(palette, brightness),
-                child: TerminalTabBadge(
-                  session: controller,
-                  palette: palette,
-                  brightness: brightness,
-                  foreground: palette.foregroundFor(brightness),
-                  // The ring matches the keycap, not the bar canvas, so the dot
-                  // cuts cleanly out of the keycap it sits on.
-                  ring: terminalKeycapColor(palette, brightness),
-                ),
+                child: empty
+                    ? Text(
+                        'Tabs',
+                        style: TextStyle(
+                          color: foreground,
+                          fontSize: 11,
+                          height: 1,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      )
+                    : TerminalTabBadge(
+                        session: controller,
+                        palette: palette,
+                        brightness: brightness,
+                        foreground: foreground,
+                        // The ring matches the keycap, not the bar canvas, so
+                        // the dot cuts cleanly out of the keycap it sits on.
+                        ring: terminalKeycapColor(palette, brightness),
+                      ),
               ),
             ),
           ),

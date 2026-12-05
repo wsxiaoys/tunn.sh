@@ -20,6 +20,54 @@ func (rexMuxer) Name() string { return "rex" }
 // and opens an in-process WebSocket stream instead of exec'ing the CLI.
 func (rexMuxer) AttachCmd() string { return "rex attach" }
 
+// ensureAttachUnit implements attachUnitEnsurer: scopes to the target session
+// (`rexSessionFlag(q.shell)`, or `Sessions[0]` from `rex ls --json` when
+// unset — matching rexResolveTarget). When that session has zero blocks (or
+// there are no sessions at all), it creates one (`rex run [-s <session>]
+// --focus=false`) so an interactive proto attach has a block to open. When the
+// target session already has a block — or on any error — it does nothing.
+// Always returns "" because rex attaches in-process.
+func (rexMuxer) ensureAttachUnit(ctx context.Context, q muxQuery) (string, error) {
+	sess := rexSessionFlag(q.shell)
+	if sess == "" {
+		out, err := runContext(ctx, "rex", "ls", "--json")
+		if err != nil {
+			return "", nil
+		}
+		var sessions struct {
+			Sessions []rexSessionRow `json:"sessions"`
+		}
+		if err := json.Unmarshal(out, &sessions); err != nil {
+			return "", nil
+		}
+		if len(sessions.Sessions) > 0 {
+			sess = sessions.Sessions[0].SessionID
+		}
+	}
+	if sess != "" {
+		bout, err := runContext(ctx, "rex", "block", "ls", "-s", sess, "--json")
+		if err != nil {
+			return "", nil
+		}
+		var blocks struct {
+			Blocks []rexBlockRow `json:"blocks"`
+		}
+		if err := json.Unmarshal(bout, &blocks); err != nil {
+			return "", nil
+		}
+		if len(blocks.Blocks) > 0 {
+			return "", nil
+		}
+	}
+	args := []string{"run"}
+	if sess != "" {
+		args = append(args, "-s", sess)
+	}
+	args = append(args, "--focus=false")
+	_ = runMuxer(ctx, "rex", args...)
+	return "", nil
+}
+
 // StripEnv drops rex's nesting markers (REX_SERVER, REX_BLOCK, REX_BIN_DIR,
 // etc.) so a child terminal started by a daemon running inside rex does not
 // inherit the parent block's identity.

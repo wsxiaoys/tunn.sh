@@ -54,6 +54,74 @@ func TestMuxersDropScreen(t *testing.T) {
 	}
 }
 
+// TestAttachUnitEnsurerRegistry pins which registered providers implement
+// attachUnitEnsurer: hc, tuios, and rex can attach with zero units and must
+// implement it; zellij (`attach -c`) and herdr already create on attach and
+// must NOT implement it.
+func TestAttachUnitEnsurerRegistry(t *testing.T) {
+	want := map[string]bool{
+		"hc":     true,
+		"tuios":  true,
+		"rex":    true,
+		"zellij": false,
+		"herdr":  false,
+	}
+	seen := make(map[string]bool, len(muxers))
+	for _, mp := range muxers {
+		name := mp.Name()
+		seen[name] = true
+		_, ok := mp.Muxer.(attachUnitEnsurer)
+		expected, known := want[name]
+		if !known {
+			t.Errorf("unexpected registered provider %q; update TestAttachUnitEnsurerRegistry", name)
+			continue
+		}
+		if ok != expected {
+			t.Errorf("provider %q implements attachUnitEnsurer = %v, want %v", name, ok, expected)
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("expected provider %q missing from muxers registry", name)
+		}
+	}
+}
+
+// TestAttachRetargeterRegistry pins which registered providers implement
+// attachRetargeter: only hc retargets by re-exec'ing its attach child;
+// herdr/zellij/tuios focus natively and rex retargets its in-process stream.
+func TestAttachRetargeterRegistry(t *testing.T) {
+	want := map[string]bool{
+		"hc":     true,
+		"herdr":  false,
+		"zellij": false,
+		"tuios":  false,
+		"rex":    false,
+	}
+	seen := make(map[string]bool, len(muxers))
+	for _, mp := range muxers {
+		name := mp.Name()
+		seen[name] = true
+		_, ok := mp.Muxer.(attachRetargeter)
+		expected, known := want[name]
+		if !known {
+			t.Errorf("unexpected registered provider %q; update TestAttachRetargeterRegistry", name)
+			continue
+		}
+		if ok != expected {
+			t.Errorf("provider %q implements attachRetargeter = %v, want %v", name, ok, expected)
+		}
+		if got := isAttachRetargeter(mp); got != expected {
+			t.Errorf("isAttachRetargeter(%q) = %v, want %v", name, got, expected)
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("expected provider %q missing from muxers registry", name)
+		}
+	}
+}
+
 func TestProgramName(t *testing.T) {
 	cases := map[string]string{
 		"herdr":                 "herdr",
@@ -70,12 +138,28 @@ func TestProgramName(t *testing.T) {
 	}
 }
 
-// withRun replaces the command runner for one test.
+// withRun replaces the command runners (both query and action) for one test.
 func withRun(t *testing.T, fn func(ctx context.Context, name string, args ...string) ([]byte, error)) {
 	t.Helper()
 	old := runContext
+	oldDir := runContextDir
 	runContext = fn
-	t.Cleanup(func() { runContext = old })
+	runContextDir = func(ctx context.Context, _ string, name string, args ...string) ([]byte, error) {
+		return fn(ctx, name, args...)
+	}
+	t.Cleanup(func() {
+		runContext = old
+		runContextDir = oldDir
+	})
+}
+
+// withRunDir replaces runContextDir for one test so callers can inspect the
+// working directory passed to muxer actions.
+func withRunDir(t *testing.T, fn func(ctx context.Context, dir, name string, args ...string) ([]byte, error)) {
+	t.Helper()
+	old := runContextDir
+	runContextDir = fn
+	t.Cleanup(func() { runContextDir = old })
 }
 
 func TestMuxerCwdNoMuxer(t *testing.T) {

@@ -417,3 +417,123 @@ func TestRexTabActionsResolveSessionFromBlocks(t *testing.T) {
 		t.Errorf("new ran %q, want %q", ran[len(ran)-1], wantNew)
 	}
 }
+
+// TestRexEnsureAttachUnit verifies rexMuxer.ensureAttachUnit: scopes to the
+// target session (explicit -s or Sessions[0]), creates one unfocused block
+// (`rex run [-s <session>] --focus=false`) when that session has zero blocks
+// (even if another session has blocks), avoids double `rex ls`, and creates
+// nothing when the target session already has a block or listing fails.
+func TestRexEnsureAttachUnit(t *testing.T) {
+	t.Run("explicit empty session creates block even when another session has blocks", func(t *testing.T) {
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" && args[2] == "-s" {
+				if args[3] == "session:empty" {
+					return []byte(`{"blocks":[]}`), nil
+				}
+				return []byte(`{"blocks":[{"block_id":"block:other","label":"other"}]}`), nil
+			}
+			if name == "rex" && len(args) > 0 && args[0] == "run" {
+				return nil, nil
+			}
+			t.Errorf("unexpected command: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "rex attach -s session:empty"})
+		if err != nil || got != "" {
+			t.Errorf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		want := []string{
+			"rex block ls -s session:empty --json",
+			"rex run -s session:empty --focus=false",
+		}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("zero blocks without session flag resolves Sessions[0] with single rex ls", func(t *testing.T) {
+		t.Setenv("REX_BLOCK", "")
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "rex" && len(args) > 0 && args[0] == "ls" {
+				return []byte(`{"sessions":[{"session_id":"session:auto","label":"auto"},{"session_id":"session:busy","label":"busy"}]}`), nil
+			}
+			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" && args[2] == "-s" {
+				if args[3] == "session:auto" {
+					return []byte(`{"blocks":[]}`), nil
+				}
+				return []byte(`{"blocks":[{"block_id":"block:busy","label":"busy"}]}`), nil
+			}
+			return nil, nil
+		})
+
+		got := ensureAttachUnit(context.Background(), rexMuxer{}, muxQuery{shell: "rex attach"})
+		if got != "" {
+			t.Errorf("ensureAttachUnit = %q, want empty", got)
+		}
+		want := []string{
+			"rex ls --json",
+			"rex block ls -s session:auto --json",
+			"rex run -s session:auto --focus=false",
+		}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("zero sessions creates a block without -s and with single rex ls", func(t *testing.T) {
+		t.Setenv("REX_BLOCK", "")
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "rex" && len(args) > 0 && args[0] == "ls" {
+				return []byte(`{"sessions":[]}`), nil
+			}
+			return nil, nil
+		})
+
+		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "rex attach"})
+		if err != nil || got != "" {
+			t.Errorf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		want := []string{
+			"rex ls --json",
+			"rex run --focus=false",
+		}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("explicit session with existing block does not create", func(t *testing.T) {
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" && args[2] == "-s" && args[3] == "session:demo" {
+				return []byte(`{"blocks":[{"block_id":"block:1","label":"shell"}]}`), nil
+			}
+			t.Errorf("unexpected command: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "rex attach -s session:demo"})
+		if err != nil || got != "" {
+			t.Errorf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		want := []string{"rex block ls -s session:demo --json"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("ls error does not create", func(t *testing.T) {
+		calls := withRunLog(t, func(string, []string) ([]byte, error) {
+			return nil, errors.New("rex server down")
+		})
+
+		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "rex attach"})
+		if err != nil || got != "" {
+			t.Errorf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		want := []string{"rex ls --json"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+}

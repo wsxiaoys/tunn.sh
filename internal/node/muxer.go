@@ -117,6 +117,59 @@ type protoSource interface {
 	source(ctx context.Context, q muxQuery, id string) (protoStream, error)
 }
 
+// attachUnitEnsurer is an optional capability on a Muxer that can attach with
+// ZERO units: hc's flat terminals, tuios's windows, rex's blocks. ensureAttachUnit
+// creates one unit when the target reports none, so an interactive attach lands in
+// a usable terminal instead of an empty picker, and returns the attach command to
+// exec ("" keeps AttachCmd unchanged — a CLI provider such as hc names the created
+// unit). It runs ONCE at attach, never on a state refresh, so closing the last unit
+// never respawns one. Providers that already create on attach (zellij's `attach -c`,
+// herdr) do not implement it.
+type attachUnitEnsurer interface {
+	ensureAttachUnit(ctx context.Context, q muxQuery) (string, error)
+}
+
+// ensureAttachUnit runs m's attach-time ensure step (unwrapping muxProvider) and
+// returns the attach-command override, or "" when m has no such capability or the
+// ensure step fails.
+func ensureAttachUnit(ctx context.Context, m Muxer, q muxQuery) string {
+	if mp, ok := m.(muxProvider); ok {
+		m = mp.Muxer
+	}
+	if e, ok := m.(attachUnitEnsurer); ok {
+		if cmd, err := e.ensureAttachUnit(ctx, q); err == nil && cmd != "" {
+			return cmd
+		}
+	}
+	return ""
+}
+
+// attachRetargeter is an optional Muxer capability for a provider whose
+// interactive attach names a unit in the exec'd child (hc's `hc attach <id>`).
+// Such a provider has no focus verb, so a tab select moves the live view by
+// ending that child and re-exec'ing the attach for the new unit in the same
+// session. Providers that focus natively (herdr/zellij/tuios) or retarget an
+// in-process stream (rex) do NOT implement it.
+type attachRetargeter interface {
+	attachCommand(q muxQuery, id string) string
+}
+
+// asAttachRetargeter unwraps a Muxer (including muxProvider) to
+// attachRetargeter, or returns nil when m does not implement it.
+func asAttachRetargeter(m Muxer) attachRetargeter {
+	if mp, ok := m.(muxProvider); ok {
+		m = mp.Muxer
+	}
+	r, _ := m.(attachRetargeter)
+	return r
+}
+
+// isAttachRetargeter reports whether m implements attachRetargeter (unwrapping
+// muxProvider).
+func isAttachRetargeter(m Muxer) bool {
+	return asAttachRetargeter(m) != nil
+}
+
 // environ returns the node's environment; a test replaces it.
 var environ = os.Environ
 
@@ -140,6 +193,24 @@ func nestingEnv(k string) bool {
 // runContext runs a muxer's query; a test replaces it.
 var runContext = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+// runContextDir runs a muxer action with an explicit working directory (when
+// dir != ""); a test replaces it.
+var runContextDir = func(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	return cmd.Output()
+}
+
+// homeDir returns the current user's home directory, or "" when unknown.
+func homeDir() string {
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
+	}
+	return ""
 }
 
 // activeMuxer returns the muxer this terminal runs: the program its --shell
@@ -247,10 +318,10 @@ func muxerTabAction(ctx context.Context, t term, action, id, workspace, harness 
 	return q.unit, fmt.Errorf("unknown tab action %q", action)
 }
 
-// runMuxer runs one muxer action, discarding its output; the error reaches the
-// client, so a failed action is not silent.
+// runMuxer runs one muxer action in $HOME, discarding its output; the error
+// reaches the client, so a failed action is not silent.
 func runMuxer(ctx context.Context, name string, args ...string) error {
-	_, err := runContext(ctx, name, args...)
+	_, err := runContextDir(ctx, homeDir(), name, args...)
 	return err
 }
 

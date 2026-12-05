@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // readHCFixture reads a verbatim CLI capture from testdata/hc/.
@@ -319,5 +321,379 @@ func TestHCTabActions(t *testing.T) {
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
+	}
+}
+
+// TestHCEnsureAttachUnit verifies hcMuxer.ensureAttachUnit and attachCommand:
+// when hc has zero terminals, interactive attach creates one and attaches to
+// it; when terminals already exist, it lands directly in a concrete terminal
+// (never hc's picker), honoring q.unit when listed else the first terminal; on
+// failure it falls back to empty; plain shells are returned unchanged with no
+// subprocesses.
+func TestHCEnsureAttachUnit(t *testing.T) {
+	t.Run("zero terminals creates one and attaches to it", func(t *testing.T) {
+		lsCalls := 0
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "hc" && len(args) > 0 && args[0] == "ls" {
+				lsCalls++
+				if lsCalls == 1 {
+					return []byte(`{"hidden_finished":0,"terminals":[]}`), nil
+				}
+				return []byte(`{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","state":"live"}]}`), nil
+			}
+			return nil, nil
+		})
+
+		got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach"})
+		if err != nil {
+			t.Fatalf("ensureAttachUnit err = %v", err)
+		}
+		if got != "hc attach t1" {
+			t.Errorf("ensureAttachUnit = %q, want %q", got, "hc attach t1")
+		}
+		want := []string{"hc ls --json", "hc run --bg", "hc ls --json"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("attachCommand unwraps hcMuxer and returns created attach cmd", func(t *testing.T) {
+		lsCalls := 0
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "hc" && len(args) > 0 && args[0] == "ls" {
+				lsCalls++
+				if lsCalls == 1 {
+					return []byte(`{"hidden_finished":0,"terminals":[]}`), nil
+				}
+				return []byte(`{"hidden_finished":0,"terminals":[{"address":"t7","agent":"sh","state":"live"}]}`), nil
+			}
+			return nil, nil
+		})
+
+		got := attachCommand(context.Background(), "hc attach")
+		if got != "hc attach t7" {
+			t.Errorf("attachCommand(\"hc attach\") = %q, want %q", got, "hc attach t7")
+		}
+		want := []string{"hc ls --json", "hc run --bg", "hc ls --json"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("non-empty listing lands in concrete unit without creating", func(t *testing.T) {
+		calls := withRunLog(t, func(string, []string) ([]byte, error) {
+			return []byte(`{"hidden_finished":0,"terminals":[` +
+				`{"address":"t1","agent":"sh","state":"live"},` +
+				`{"address":"t4","agent":"bash","state":"live"}]}`), nil
+		})
+
+		// No remembered pick -> first listed terminal.
+		got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach"})
+		if err != nil {
+			t.Fatalf("ensureAttachUnit err = %v", err)
+		}
+		if got != "hc attach t1" {
+			t.Errorf("ensureAttachUnit = %q, want %q", got, "hc attach t1")
+		}
+		if len(*calls) != 1 || (*calls)[0] != "hc ls --json" {
+			t.Errorf("calls = %q, want only [\"hc ls --json\"]", *calls)
+		}
+
+		// Remembered pick matching a listed terminal is honored.
+		got, err = (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach", unit: "t4"})
+		if err != nil {
+			t.Fatalf("ensureAttachUnit(unit=t4) err = %v", err)
+		}
+		if got != "hc attach t4" {
+			t.Errorf("ensureAttachUnit(unit=t4) = %q, want %q", got, "hc attach t4")
+		}
+
+		// Unknown remembered pick falls back to the first listed terminal.
+		got, err = (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach", unit: "t99"})
+		if err != nil {
+			t.Fatalf("ensureAttachUnit(unit=t99) err = %v", err)
+		}
+		if got != "hc attach t1" {
+			t.Errorf("ensureAttachUnit(unit=t99) = %q, want %q", got, "hc attach t1")
+		}
+
+		// Through attachCommand, returns the concrete attach command.
+		if cmd := attachCommand(context.Background(), "hc attach"); cmd != "hc attach t1" {
+			t.Errorf("attachCommand = %q, want %q", cmd, "hc attach t1")
+		}
+		// Preserves explicit hc path from q.shell.
+		if cmd := attachCommand(context.Background(), "/usr/local/bin/hc attach"); cmd != "/usr/local/bin/hc attach t1" {
+			t.Errorf("attachCommand(explicit path) = %q, want %q", cmd, "/usr/local/bin/hc attach t1")
+		}
+	})
+
+	t.Run("failures fall back to empty without error", func(t *testing.T) {
+		// Initial ls fails: no create attempted.
+		calls := withRunLog(t, func(string, []string) ([]byte, error) {
+			return nil, errors.New("hc daemon down")
+		})
+		if got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach"}); err != nil || got != "" {
+			t.Errorf("ensureAttachUnit(ls err) = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if len(*calls) != 1 || (*calls)[0] != "hc ls --json" {
+			t.Errorf("calls = %q, want only [\"hc ls --json\"]", *calls)
+		}
+
+		// Create fails: falls back cleanly.
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "hc" && len(args) > 0 && args[0] == "ls" {
+				return []byte(`{"hidden_finished":0,"terminals":[]}`), nil
+			}
+			return nil, errors.New("run failed")
+		})
+		if got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach"}); err != nil || got != "" {
+			t.Errorf("ensureAttachUnit(run err) = (%q, %v), want (\"\", nil)", got, err)
+		}
+
+		// Re-list after create still empty: falls back cleanly.
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "hc" && len(args) > 0 && args[0] == "ls" {
+				return []byte(`{"hidden_finished":0,"terminals":[]}`), nil
+			}
+			return nil, nil
+		})
+		if got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach"}); err != nil || got != "" {
+			t.Errorf("ensureAttachUnit(relist empty) = (%q, %v), want (\"\", nil)", got, err)
+		}
+	})
+
+	t.Run("plain shell returns unchanged and forks nothing", func(t *testing.T) {
+		calls := withRunLog(t, func(string, []string) ([]byte, error) {
+			t.Error("unexpected subprocess call for plain shell")
+			return nil, errors.New("unexpected")
+		})
+		for _, sh := range []string{"", "bash", "/bin/zsh"} {
+			if got := attachCommand(context.Background(), sh); got != sh {
+				t.Errorf("attachCommand(%q) = %q, want %q", sh, got, sh)
+			}
+		}
+		if len(*calls) != 0 {
+			t.Errorf("calls = %q, want none", *calls)
+		}
+	})
+}
+
+// TestHCAttachCommand verifies program-path preservation, empty-shell fallback,
+// and shell quoting of metacharacter terminal IDs.
+func TestHCAttachCommand(t *testing.T) {
+	cases := []struct {
+		shell string
+		id    string
+		want  string
+	}{
+		{"hc attach", "t1", "hc attach t1"},
+		{"/usr/local/bin/hc attach", "t1", "/usr/local/bin/hc attach t1"},
+		{"", "t1", "hc attach t1"},
+		{"hc attach", "t1;rm -rf /", "hc attach 't1;rm -rf /'"},
+		{"/usr/local/bin/hc attach", "t'1", `/usr/local/bin/hc attach 't'\''1'`},
+		{"hc attach", "t 1", "hc attach 't 1'"},
+	}
+	h := hcMuxer{}
+	for _, tc := range cases {
+		if got := h.attachCommand(muxQuery{shell: tc.shell}, tc.id); got != tc.want {
+			t.Errorf("attachCommand(shell=%q, id=%q) = %q, want %q", tc.shell, tc.id, got, tc.want)
+		}
+	}
+}
+
+// TestHCEnsureAttachUnitRunsInHomeDir verifies that creating a unit on attach
+// runs the muxer action with cmd.Dir == $HOME rather than inheriting the daemon
+// working directory.
+func TestHCEnsureAttachUnitRunsInHomeDir(t *testing.T) {
+	wantHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("os.UserHomeDir: %v", err)
+	}
+	lsCalls := 0
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "hc" && len(args) > 0 && args[0] == "ls" {
+			lsCalls++
+			if lsCalls == 1 {
+				return []byte(`{"hidden_finished":0,"terminals":[]}`), nil
+			}
+			return []byte(`{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","state":"live"}]}`), nil
+		}
+		return nil, nil
+	})
+	var gotDir, gotCmd string
+	withRunDir(t, func(_ context.Context, dir, name string, args ...string) ([]byte, error) {
+		gotDir = dir
+		gotCmd = strings.TrimSpace(name + " " + strings.Join(args, " "))
+		return nil, nil
+	})
+
+	cmd, err := (hcMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "hc attach"})
+	if err != nil {
+		t.Fatalf("ensureAttachUnit err = %v", err)
+	}
+	if cmd != "hc attach t1" {
+		t.Errorf("ensureAttachUnit = %q, want %q", cmd, "hc attach t1")
+	}
+	if gotCmd != "hc run --bg" {
+		t.Errorf("action = %q, want %q", gotCmd, "hc run --bg")
+	}
+	if gotDir != wantHome {
+		t.Errorf("runContextDir dir = %q, want %q", gotDir, wantHome)
+	}
+}
+
+// TestHCSelectRetargetsLivePTY verifies that runMuxAttach runs hc attach on a
+// real PTY, re-execs to the newly selected unit on tabAction("select", ...),
+// delivers subsequent input undropped to the new unit, and exits cleanly on
+// hangup.
+func TestHCSelectRetargetsLivePTY(t *testing.T) {
+	if !isAttachRetargeter(hcMuxer{}) {
+		t.Fatal("isAttachRetargeter(hcMuxer{}) = false, want true")
+	}
+
+	stubAbs := filepath.Join(t.TempDir(), "hc")
+	stub := "#!/bin/sh\necho \"[unit:${2}]\"\nwhile IFS= read -r line; do echo \"[unit:${2}]$line\"; done\n"
+	if err := os.WriteFile(stubAbs, []byte(stub), 0o755); err != nil {
+		t.Fatalf("write stub hc: %v", err)
+	}
+
+	ch := newFakeSSHChannel()
+	s := &session{
+		srv:  &innerServer{shell: stubAbs + " attach"},
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		s.hangup()
+		_ = ch.Close()
+		select {
+		case <-s.done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	first := customShell(stubAbs + " attach t1")
+	go s.runMuxAttach(hcMuxer{}, first)
+
+	waitOutput(t, ch, "[unit:t1]")
+	if err := s.tabAction("select", "t4", "", ""); err != nil {
+		t.Fatalf("tabAction(select, t4): %v", err)
+	}
+	waitOutput(t, ch, "[unit:t4]")
+
+	ch.feedInput("ping\n")
+	waitOutput(t, ch, "[unit:t4]ping")
+
+	s.mu.Lock()
+	selected := s.selectedUnit
+	s.mu.Unlock()
+	if selected != "t4" {
+		t.Errorf("selectedUnit = %q, want %q", selected, "t4")
+	}
+
+	s.hangup()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not finish after hangup")
+	}
+}
+
+// TestShellAttachBoundedContext verifies that session.shellAttach runs the
+// muxer ensure step under a context with a deadline bounded by stateTimeout.
+func TestShellAttachBoundedContext(t *testing.T) {
+	var gotCtx context.Context
+	withRun(t, func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		gotCtx = ctx
+		return []byte(`{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","state":"live"}]}`), nil
+	})
+
+	s := &session{srv: &innerServer{shell: "hc attach"}}
+	m, cmd := s.shellAttach()
+	if m == nil || m.Name() != "hc" {
+		t.Fatalf("shellAttach muxer = %v, want hc", m)
+	}
+	if cmd != "hc attach t1" {
+		t.Errorf("shellAttach cmd = %q, want %q", cmd, "hc attach t1")
+	}
+	if gotCtx == nil {
+		t.Fatal("runContext was not called")
+	}
+	deadline, ok := gotCtx.Deadline()
+	if !ok {
+		t.Fatal("ensure context has no deadline; want bounded by stateTimeout")
+	}
+	if rem := time.Until(deadline); rem <= 0 || rem > stateTimeout+time.Second {
+		t.Errorf("ensure deadline remaining = %v, want within (0, %v]", rem, stateTimeout+time.Second)
+	}
+}
+
+// discardSSHChannel is a minimal ssh.Channel stub for unit tests that only need
+// session.launch to run off-goroutine without a real SSH transport.
+type discardSSHChannel struct{}
+
+func (discardSSHChannel) Read([]byte) (int, error)                       { return 0, io.EOF }
+func (discardSSHChannel) Write(p []byte) (int, error)                    { return len(p), nil }
+func (discardSSHChannel) Close() error                                   { return nil }
+func (discardSSHChannel) CloseWrite() error                              { return nil }
+func (discardSSHChannel) SendRequest(string, bool, []byte) (bool, error) { return true, nil }
+func (discardSSHChannel) Stderr() io.ReadWriter                          { return discardRW{} }
+
+type discardRW struct{}
+
+func (discardRW) Read([]byte) (int, error)    { return 0, io.EOF }
+func (discardRW) Write(p []byte) (int, error) { return len(p), nil }
+
+// TestLaunchDoesNotBlockOnEnsure verifies that session.launch returns
+// immediately instead of running the muxer ensure step on the serve(reqs)
+// goroutine.
+func TestLaunchDoesNotBlockOnEnsure(t *testing.T) {
+	t.Setenv("SHELL", "/bin/true")
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	withRun(t, func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil, errors.New("released")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	s := &session{
+		srv:  &innerServer{shell: "hc attach"},
+		ch:   discardSSHChannel{},
+		kind: "shell",
+		pty:  &ptyRequest{Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		close(release)
+		select {
+		case <-s.done:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	launched := make(chan struct{})
+	go func() {
+		s.launch()
+		close(launched)
+	}()
+
+	select {
+	case <-launched:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("launch() blocked on muxer ensure instead of running it in the launched goroutine")
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ensure never ran in the launched goroutine")
 	}
 }

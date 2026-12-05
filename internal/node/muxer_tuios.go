@@ -24,6 +24,23 @@ func (tuiosMuxer) Name() string { return "tuios" }
 // none, so a reconnecting login comes back to the same session.
 func (tuiosMuxer) AttachCmd() string { return "tuios attach" }
 
+// ensureAttachUnit implements attachUnitEnsurer: when tuios reports zero
+// windows, it creates one (`tuios new-window [-s <session>]`) so an interactive
+// attach lands in a usable window. When windows already exist — or on any
+// error — it does nothing. Always returns "" to keep AttachCmd unchanged.
+func (t tuiosMuxer) ensureAttachUnit(ctx context.Context, q muxQuery) (string, error) {
+	tabs, _, err := t.Tabs(ctx, q)
+	if err != nil || len(tabs) > 0 {
+		return "", nil
+	}
+	args := []string{"new-window"}
+	if sess := tuiosSessionFlag(q.shell); sess != "" {
+		args = append(args, "-s", sess)
+	}
+	_ = runMuxer(ctx, "tuios", args...)
+	return "", nil
+}
+
 // StripEnv drops tuios's nesting markers (TUIOS_ENV, TUIOS_PANE_ID,
 // TUIOS_SESSION, TUIOS_SOCKET, ...) so a child terminal started by a daemon
 // running inside a tuios pane does not inherit the parent pane's identity.

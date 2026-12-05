@@ -112,7 +112,7 @@ void main() {
       expect(tester.getSize(button).height, lessThanOrEqualTo(36));
     });
 
-    testWidgets('is hidden on a plain shell and on a muxer with no tabs', (
+    testWidgets('is hidden on a plain shell, shown on a muxer with zero tabs', (
       tester,
     ) async {
       final plain = _TabsController(muxer: '', tabs: _zellijTabs);
@@ -123,7 +123,24 @@ void main() {
       final empty = _TabsController(muxer: 'zellij', tabs: const []);
       addTearDown(empty.dispose);
       await tester.pumpWidget(page(empty));
-      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
+      final button = find.byKey(terminalTabCountButtonKey);
+      expect(button, findsOneWidget);
+      expect(
+        find.descendant(of: button, matching: find.text('Tabs')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: button, matching: find.text('0')),
+        findsNothing,
+      );
+      final tooltip = tester.widget<Tooltip>(
+        find.ancestor(of: button, matching: find.byType(Tooltip)).first,
+      );
+      expect(tooltip.message, 'Tabs');
+      final semantics = tester.widget<Semantics>(
+        find.ancestor(of: button, matching: find.byType(Semantics)).first,
+      );
+      expect(semantics.properties.label, 'Tabs');
 
       // No `onOpenTabs` at all: the bar renders nothing even with tabs.
       final unbounded = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
@@ -131,6 +148,47 @@ void main() {
       await tester.pumpWidget(page(unbounded, tabsInBar: false));
       expect(find.byKey(terminalTabCountButtonKey), findsNothing);
     });
+
+    testWidgets(
+      'hc muxer with zero tabs opens the empty sheet and creates a new tab',
+      (tester) async {
+        final session = _TabsController(muxer: 'hc', tabs: const []);
+        addTearDown(session.dispose);
+        await tester.pumpWidget(page(session));
+
+        final button = find.byKey(terminalTabCountButtonKey);
+        expect(button, findsOneWidget);
+        expect(
+          find.descendant(of: button, matching: find.text('Tabs')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: button, matching: find.text('0')),
+          findsNothing,
+        );
+
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+
+        final sheet = find.byKey(terminalTabSelectorKey);
+        expect(sheet, findsOneWidget);
+        expect(
+          find.descendant(of: sheet, matching: find.text('No tabs')),
+          findsOneWidget,
+        );
+        expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
+
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabAgentKey));
+        await tester.pumpAndSettle();
+
+        expect(session.calls, [
+          (TerminalTabAction.newTab, null, null, 'claude'),
+        ]);
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+      },
+    );
 
     testWidgets('updates live as the muxer reports new tab counts', (
       tester,

@@ -493,3 +493,74 @@ func TestTuiosTabsEmptyAndError(t *testing.T) {
 		t.Error("Tabs succeeded on a failed list-windows, want error")
 	}
 }
+
+// TestTuiosEnsureAttachUnit verifies tuiosMuxer.ensureAttachUnit: zero windows
+// creates one window (passing -s when --shell names a session) and keeps the
+// attach command unchanged; an existing window or listing error creates nothing.
+func TestTuiosEnsureAttachUnit(t *testing.T) {
+	t.Run("zero windows creates one window without session", func(t *testing.T) {
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+				return []byte(`{"windows":[]}`), nil
+			}
+			return nil, nil
+		})
+
+		got := attachCommand(context.Background(), "tuios attach")
+		if got != "tuios attach" {
+			t.Errorf("attachCommand = %q, want %q", got, "tuios attach")
+		}
+		want := []string{"tuios list-windows --json", "tuios new-window"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("zero windows creates one window with session flag", func(t *testing.T) {
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+				return []byte(`{"windows":[]}`), nil
+			}
+			return nil, nil
+		})
+
+		got, err := (tuiosMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "tuios attach work"})
+		if err != nil || got != "" {
+			t.Errorf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		want := []string{"tuios list-windows -s work --json", "tuios new-window -s work"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("existing window does not create", func(t *testing.T) {
+		calls := withRunLog(t, func(string, []string) ([]byte, error) {
+			return []byte(`{"windows":[{"window_id":"w1","display_name":"sh","workspace":1,"focused":true}]}`), nil
+		})
+
+		got, err := (tuiosMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "tuios attach work"})
+		if err != nil || got != "" {
+			t.Errorf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		want := []string{"tuios list-windows -s work --json"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("list-windows error does not create", func(t *testing.T) {
+		calls := withRunLog(t, func(string, []string) ([]byte, error) {
+			return nil, errors.New("daemon down")
+		})
+
+		got, err := (tuiosMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "tuios attach"})
+		if err != nil || got != "" {
+			t.Errorf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		want := []string{"tuios list-windows --json"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("calls = %q, want %q", *calls, want)
+		}
+	})
+}

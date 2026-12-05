@@ -884,25 +884,31 @@ void main() {
       expect(find.byKey(terminalTabAlertDotKey), findsNothing);
     });
 
-    testWidgets('renders nothing on a plain shell or an empty muxer', (
+    testWidgets('hides on a plain shell, shows for a muxer with no tabs', (
       tester,
     ) async {
       usePhoneViewport(tester);
       final focusNode = FocusNode();
       addTearDown(focusNode.dispose);
 
-      for (final controller in [
-        _TabbedController(muxerValue: '', tabs: const [
-          TerminalTab(id: '1', title: 'a', active: true),
-        ]),
-        _TabbedController(),
-      ]) {
-        addTearDown(controller.dispose);
-        await tester.pumpWidget(
-          buildBar(controller, focusNode, onOpenTabs: () {}),
-        );
-        expect(find.byKey(terminalTabCountButtonKey), findsNothing);
-      }
+      // A plain shell (no muxer) never carries the tab chip, even with tabs.
+      final plain = _TabbedController(muxerValue: '', tabs: const [
+        TerminalTab(id: '1', title: 'a', active: true),
+      ]);
+      addTearDown(plain.dispose);
+      await tester.pumpWidget(
+        buildBar(plain, focusNode, onOpenTabs: () {}),
+      );
+      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
+
+      // A muxer with no tabs still shows the chip so the user can open the
+      // selector and create one (e.g. hc attach with zero terminals).
+      final empty = _TabbedController();
+      addTearDown(empty.dispose);
+      await tester.pumpWidget(
+        buildBar(empty, focusNode, onOpenTabs: () {}),
+      );
+      expect(find.byKey(terminalTabCountButtonKey), findsOneWidget);
     });
 
     testWidgets('a horizontal drag over [N] scrolls without opening tabs', (
