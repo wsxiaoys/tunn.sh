@@ -165,6 +165,9 @@ func TestHCTabsCwdAndFallbacks(t *testing.T) {
 		if len(tabs) != 2 || tabs[1].Title != "t2" || !tabs[1].Active {
 			t.Errorf("tabs = %+v", tabs)
 		}
+		if tabs[0].paneCwd != other || tabs[1].paneCwd != work {
+			t.Errorf("paneCwds = (%q, %q), want (%q, %q)", tabs[0].paneCwd, tabs[1].paneCwd, other, work)
+		}
 		if len(*calls) != 1 || (*calls)[0] != "hc ls --json" {
 			t.Errorf("calls = %v, want only hc ls --json", *calls)
 		}
@@ -223,8 +226,9 @@ func TestHCTabsCwdAndFallbacks(t *testing.T) {
 }
 
 // TestHCTabActions verifies SelectTab (identity, no subprocess), NewTab
-// (`hc run --bg [cmd]`, workspace ignored), and CloseTab (`hc kill <id>`).
+// (`hc run --bg [--cwd <dir>] [cmd]`), and CloseTab (`hc kill <id>`).
 func TestHCTabActions(t *testing.T) {
+	work := t.TempDir()
 	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
 	ctx := context.Background()
 	hc := term{shell: "hc attach", unit: "t1"}
@@ -241,13 +245,25 @@ func TestHCTabActions(t *testing.T) {
 		t.Errorf("select forked %v, want no subprocess", *calls)
 	}
 
-	// NewTab with empty harness starts the machine's own shell; workspace is ignored.
+	// NewTab with empty harness starts the machine's own shell; non-path workspace is omitted.
 	next, err = muxerTabAction(ctx, hc, "new", "", "w1", "")
 	if err != nil {
 		t.Fatalf("new plain: %v", err)
 	}
 	if next != "" {
 		t.Errorf("new plain nextUnit = %q, want empty", next)
+	}
+
+	// NewTab with an existing directory workspace passes --cwd.
+	if _, err := muxerTabAction(ctx, hc, "new", "", work, ""); err != nil {
+		t.Fatalf("new plain with cwd: %v", err)
+	}
+	if _, err := muxerTabAction(ctx, hc, "new", "", work, "claude"); err != nil {
+		t.Fatalf("new claude with cwd: %v", err)
+	}
+	// Non-existent path workspace omits --cwd.
+	if _, err := muxerTabAction(ctx, hc, "new", "", "/no/such/directory/for/hc", ""); err != nil {
+		t.Fatalf("new missing dir: %v", err)
 	}
 
 	// NewTab with a harness passes its command as argv to `hc run --bg`.
@@ -292,6 +308,9 @@ func TestHCTabActions(t *testing.T) {
 	}
 
 	want := []string{
+		"hc run --bg",
+		"hc run --bg --cwd " + work,
+		"hc run --bg --cwd " + work + " claude",
 		"hc run --bg",
 		"hc run --bg claude",
 		"hc run --bg agy",

@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -785,4 +787,86 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	t.Run("hc propagates paneCwd workspace to proto.Agent", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "hc" && len(args) >= 2 && args[0] == "ls" {
+				return []byte(`{"terminals":[` +
+					`{"address":"t1","name":"api","cwd":` + strconv.Quote(dirA) + `,"state":"live","status":"working"},` +
+					`{"address":"t2","name":"web","cwd":` + strconv.Quote(dirB) + `,"state":"live","status":"done"}]}`), nil
+			}
+			return nil, errors.New("unexpected " + name)
+		})
+		tabs, err := sampleMuxerTabs(context.Background(), "hc attach")
+		if err != nil {
+			t.Fatalf("sampleMuxerTabs err = %v", err)
+		}
+		obs := newAgentObserver("hc attach", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		snap := obs.buildSnapshot(tabs)
+		if len(snap) != 2 {
+			t.Fatalf("len(snap) = %d, want 2: %+v", len(snap), snap)
+		}
+		if snap[0].Workspace != dirA || snap[0].WorkspaceLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] workspace = (%q, %q), want (%q, %q)", snap[0].Workspace, snap[0].WorkspaceLabel, dirA, filepath.Base(dirA))
+		}
+		if snap[1].Workspace != dirB || snap[1].WorkspaceLabel != filepath.Base(dirB) {
+			t.Errorf("snap[1] workspace = (%q, %q), want (%q, %q)", snap[1].Workspace, snap[1].WorkspaceLabel, dirB, filepath.Base(dirB))
+		}
+	})
+
+	t.Run("zellij propagates paneCwd workspace to proto.Agent", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "zellij" {
+				return []byte(`[{"tab_id":1,"tab_name":"agents","is_focused":true,"pane_cwd":` + strconv.Quote(dirA) + `,"status":{"state":"working"}}]`), nil
+			}
+			return nil, errors.New("unexpected " + name)
+		})
+		tabs, err := sampleMuxerTabs(context.Background(), "zellij attach -c tunn")
+		if err != nil {
+			t.Fatalf("sampleMuxerTabs err = %v", err)
+		}
+		obs := newAgentObserver("zellij attach -c tunn", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		snap := obs.buildSnapshot(tabs)
+		if len(snap) != 1 {
+			t.Fatalf("len(snap) = %d, want 1: %+v", len(snap), snap)
+		}
+		if snap[0].Workspace != dirA || snap[0].WorkspaceLabel != filepath.Base(dirA) {
+			t.Errorf("snap[0] workspace = (%q, %q), want (%q, %q)", snap[0].Workspace, snap[0].WorkspaceLabel, dirA, filepath.Base(dirA))
+		}
+	})
+
+	t.Run("herdr preserves native workspace in proto.Agent", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "herdr" && len(args) >= 2 {
+				switch args[0] + " " + args[1] {
+				case "tab list":
+					return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true}]}}`), nil
+				case "workspace list":
+					return []byte(`{"result":{"workspaces":[{"workspace_id":"w1","label":"backend"}]}}`), nil
+				case "pane list":
+					return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","focused":true,"cwd":` + strconv.Quote(dirA) + `,"status":{"state":"working"}}]}}`), nil
+				}
+			}
+			return nil, errors.New("unexpected " + name)
+		})
+		tabs, err := sampleMuxerTabs(context.Background(), "herdr")
+		if err != nil {
+			t.Fatalf("sampleMuxerTabs err = %v", err)
+		}
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		snap := obs.buildSnapshot(tabs)
+		if len(snap) != 1 || snap[0].Workspace != "w1" || snap[0].WorkspaceLabel != "backend" {
+			t.Errorf("herdr snap = %+v, want workspace=w1 label=backend", snap)
+		}
+	})
 }

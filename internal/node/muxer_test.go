@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -455,10 +456,14 @@ func TestTermStateContract(t *testing.T) {
 	if err := json.Unmarshal(got["tabs"], &tabs); err != nil {
 		t.Fatal(err)
 	}
-	if len(tabs) != 1 || len(tabs[0]) != 3 {
-		t.Fatalf("tabs = %s, want one tab of id/title/active", got["tabs"])
+	if len(tabs) != 1 || len(tabs[0]) != 5 {
+		t.Fatalf("tabs = %s, want one tab of id/title/workspace/workspace_label/active", got["tabs"])
 	}
-	if string(tabs[0]["id"]) != `"0"` || string(tabs[0]["title"]) != `"agents"` || string(tabs[0]["active"]) != "true" {
+	if string(tabs[0]["id"]) != `"0"` ||
+		string(tabs[0]["title"]) != `"agents"` ||
+		string(tabs[0]["workspace"]) != strconv.Quote(work) ||
+		string(tabs[0]["workspace_label"]) != strconv.Quote(filepath.Base(work)) ||
+		string(tabs[0]["active"]) != "true" {
 		t.Errorf("tab = %s", got["tabs"])
 	}
 	var gotHarnesses []HarnessInfo
@@ -931,4 +936,154 @@ func TestSampleMuxerTabsSkipsHerdrPaneCurrent(t *testing.T) {
 			t.Errorf("calls = %q, must not include `herdr pane current`", *calls)
 		}
 	}
+}
+
+func TestZellijTabsPaneCwd(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+	dirD := t.TempDir()
+
+	out := []byte(`[` +
+		// Tab 0: unfocused pane first (dirA), focused pane second (dirB) -> focused wins.
+		`{"tab_id":0,"tab_name":"focused-second","is_focused":false,"pane_cwd":` + strconv.Quote(dirA) + `},` +
+		`{"tab_id":0,"tab_name":"focused-second","is_focused":true,"pane_cwd":` + strconv.Quote(dirB) + `},` +
+		// Tab 1: unfocused tab with invalid cwd, then CwdAlt (dirC), then Cwd (dirD) -> first valid wins.
+		`{"tab_id":1,"tab_name":"unfocused","is_focused":false,"pane_cwd":"/no/such/path"},` +
+		`{"tab_id":1,"tab_name":"unfocused","is_focused":false,"cwd":` + strconv.Quote(dirC) + `},` +
+		`{"tab_id":1,"tab_name":"unfocused","is_focused":false,"pane_cwd":` + strconv.Quote(dirD) + `},` +
+		// Tab 2: no valid cwd -> paneCwd stays empty.
+		`{"tab_id":2,"tab_name":"no-cwd","is_focused":false,"pane_cwd":"/no/such/dir"}]`)
+
+	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	if cwd != dirB {
+		t.Fatalf("cwd = %q, want %q", cwd, dirB)
+	}
+	if len(tabs) != 3 {
+		t.Fatalf("len(tabs) = %d, want 3", len(tabs))
+	}
+	if tabs[0].paneCwd != dirB {
+		t.Errorf("tab[0].paneCwd = %q, want focused %q", tabs[0].paneCwd, dirB)
+	}
+	if tabs[1].paneCwd != dirC {
+		t.Errorf("tab[1].paneCwd = %q, want first valid %q", tabs[1].paneCwd, dirC)
+	}
+	if tabs[2].paneCwd != "" {
+		t.Errorf("tab[2].paneCwd = %q, want empty", tabs[2].paneCwd)
+	}
+
+	// Focused pane first must not be overwritten by a later unfocused pane in the same tab.
+	out2 := []byte(`[` +
+		`{"tab_id":0,"tab_name":"focused-first","is_focused":true,"pane_cwd":` + strconv.Quote(dirA) + `},` +
+		`{"tab_id":0,"tab_name":"focused-first","is_focused":false,"pane_cwd":` + strconv.Quote(dirB) + `}]`)
+	tabs2, _ := zellijTabsParse(zellijPanes(out2))
+	if len(tabs2) != 1 || tabs2[0].paneCwd != dirA {
+		t.Errorf("focused-first paneCwd = %+v, want %q", tabs2, dirA)
+	}
+}
+
+func TestZellijNewTabCwd(t *testing.T) {
+	work := t.TempDir()
+	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
+	ctx := context.Background()
+	zl := term{shell: "zellij attach -c tunn"}
+
+	// Existing directory workspace passes --cwd for both plain and harness tabs.
+	if _, err := muxerTabAction(ctx, zl, "new", "", work, ""); err != nil {
+		t.Fatalf("new plain with cwd: %v", err)
+	}
+	if _, err := muxerTabAction(ctx, zl, "new", "", work, "claude"); err != nil {
+		t.Fatalf("new claude with cwd: %v", err)
+	}
+	// Non-path or non-existent workspace omits --cwd.
+	if _, err := muxerTabAction(ctx, zl, "new", "", "w1F", ""); err != nil {
+		t.Fatalf("new non-path workspace: %v", err)
+	}
+	if _, err := muxerTabAction(ctx, zl, "new", "", "/no/such/directory/for/zellij", "codex"); err != nil {
+		t.Fatalf("new missing dir workspace: %v", err)
+	}
+
+	want := []string{
+		"zellij -s tunn action new-tab --cwd " + work,
+		"zellij -s tunn action new-tab --cwd " + work + " -- claude",
+		"zellij -s tunn action new-tab",
+		"zellij -s tunn action new-tab -- codex",
+	}
+	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+		t.Errorf("ran %q, want %q", *calls, want)
+	}
+}
+
+func TestApplyWorkspaceFallback(t *testing.T) {
+	tabs := []Tab{
+		// Fallback from paneCwd (with trailing slash cleaned).
+		{ID: "t1", Title: "api", paneCwd: "/work/repos/api/"},
+		// Root path handled cleanly.
+		{ID: "t2", Title: "root", paneCwd: "/"},
+		// Empty paneCwd leaves Workspace and WorkspaceLabel empty.
+		{ID: "t3", Title: "plain"},
+		// Native herdr workspace + label preserved.
+		{ID: "h1", Title: "herdr", Workspace: "w1", WorkspaceLabel: "backend", paneCwd: "/work/repos/api"},
+		// Native tuios workspace (empty label) preserved without overwriting label.
+		{ID: "u1", Title: "tuios", Workspace: "1", WorkspaceLabel: "", paneCwd: "/work/repos/api"},
+	}
+	applyWorkspaceFallback(tabs)
+
+	if tabs[0].Workspace != "/work/repos/api" || tabs[0].WorkspaceLabel != "api" {
+		t.Errorf("tab[0] = (%q, %q), want (/work/repos/api, api)", tabs[0].Workspace, tabs[0].WorkspaceLabel)
+	}
+	if tabs[1].Workspace != "/" || tabs[1].WorkspaceLabel != "/" {
+		t.Errorf("tab[1] = (%q, %q), want (/, /)", tabs[1].Workspace, tabs[1].WorkspaceLabel)
+	}
+	if tabs[2].Workspace != "" || tabs[2].WorkspaceLabel != "" {
+		t.Errorf("tab[2] = (%q, %q), want empty", tabs[2].Workspace, tabs[2].WorkspaceLabel)
+	}
+	if tabs[3].Workspace != "w1" || tabs[3].WorkspaceLabel != "backend" {
+		t.Errorf("herdr tab overwritten: (%q, %q)", tabs[3].Workspace, tabs[3].WorkspaceLabel)
+	}
+	if tabs[4].Workspace != "1" || tabs[4].WorkspaceLabel != "" {
+		t.Errorf("tuios tab overwritten: (%q, %q)", tabs[4].Workspace, tabs[4].WorkspaceLabel)
+	}
+}
+
+func TestTermStateWorkspaceFallback(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	t.Run("hc falls back to paneCwd", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "hc" && len(args) >= 2 && args[0] == "ls" {
+				return []byte(`{"terminals":[` +
+					`{"address":"t1","name":"api","cwd":` + strconv.Quote(dirA) + `,"state":"live"},` +
+					`{"address":"t2","name":"web","cwd":` + strconv.Quote(dirB) + `,"state":"live"}]}`), nil
+			}
+			return nil, errors.New("unexpected " + name)
+		})
+		st := termState(context.Background(), term{shell: "hc attach", unit: "t1"})
+		if len(st.Tabs) != 2 {
+			t.Fatalf("len(st.Tabs) = %d, want 2", len(st.Tabs))
+		}
+		if st.Tabs[0].Workspace != dirA || st.Tabs[0].WorkspaceLabel != filepath.Base(dirA) {
+			t.Errorf("tab[0] = (%q, %q), want (%q, %q)", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, dirA, filepath.Base(dirA))
+		}
+		if st.Tabs[1].Workspace != dirB || st.Tabs[1].WorkspaceLabel != filepath.Base(dirB) {
+			t.Errorf("tab[1] = (%q, %q), want (%q, %q)", st.Tabs[1].Workspace, st.Tabs[1].WorkspaceLabel, dirB, filepath.Base(dirB))
+		}
+	})
+
+	t.Run("tuios preserves native workspace", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+				return []byte(`{"windows":[{"window_id":"w1","display_name":"shell","workspace":2,"focused":true,"cwd":` + strconv.Quote(dirA) + `,"agent_state":"none"}]}`), nil
+			}
+			return nil, errors.New("unexpected " + name)
+		})
+		st := termState(context.Background(), term{shell: "tuios attach"})
+		if len(st.Tabs) != 1 {
+			t.Fatalf("len(st.Tabs) = %d, want 1", len(st.Tabs))
+		}
+		if st.Tabs[0].Workspace != "2" || st.Tabs[0].WorkspaceLabel != "" {
+			t.Errorf("tuios tab = (%q, %q), want (2, \"\")", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel)
+		}
+	})
 }
