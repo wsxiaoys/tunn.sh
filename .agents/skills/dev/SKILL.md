@@ -89,19 +89,29 @@ scripts/cast-to-gif.sh /tmp/demo.cast /tmp/demo.gif  # asciicast → GIF
 Give each actor (relay, admin TUI, joining node) its own tmux pane, then detach
 the client to finish. Keep it small (≲1–2 MB); `agg` already trims idle time.
 
-**Attach the GIF to the PR — do not commit binaries to the repo.** GitHub's own
-raw/release/gist URLs won't render inline in a PR body (camo fetches them
-unauthenticated and gets 404). Either drag the GIF into the PR body, or upload
-it to a public image host and embed the URL:
+**Attach screenshots or GIFs to the PR — do not commit binaries to the repo.**
+For Flutter UI changes, render before/after offscreen screenshots (e.g. via a
+temporary widget/golden render test) and attach them. Prefer hosting binaries in
+a **secret (private) GitHub Gist** rather than third-party image hosts — secret
+gist raw URLs are unguessable yet render inline through GitHub's image proxy
+(camo):
 
 ```sh
-curl -sF reqtype=fileupload -F fileToUpload=@/tmp/demo.gif https://catbox.moe/user/api.php   # permanent
-curl -sF 'files[]=@/tmp/demo.gif' 'https://uguu.se/upload?output=text'                        # 48 h
-curl -sF file=@/tmp/demo.gif https://x0.at                                                    # size-based expiry
+# 1. Create a secret gist (gh gist create is secret by default)
+GIST_URL=$(gh gist create -d "PR #<n> screenshots" /dev/null)
+GIST_ID=${GIST_URL##*/}
+
+# 2. Clone the gist repo, commit the PNG/GIF files, and push
+git clone "https://gist.github.com/${GIST_ID}.git" "/tmp/gist-${GIST_ID}"
+cp /tmp/before.png /tmp/after.png "/tmp/gist-${GIST_ID}/"
+git -C "/tmp/gist-${GIST_ID}" add before.png after.png
+git -C "/tmp/gist-${GIST_ID}" commit -m "Add PR screenshots"
+git -C "/tmp/gist-${GIST_ID}" push
+SHA=$(git -C "/tmp/gist-${GIST_ID}" rev-parse HEAD)
 ```
 
-Each prints a direct `image/gif` URL; embed it as
-`![demo](https://files.catbox.moe/<id>.gif)`.
+Embed each file in the PR body as
+`![after](https://gist.githubusercontent.com/<user>/<gist-id>/raw/<sha>/after.png)`.
 
 ### Merging (only when told)
 
