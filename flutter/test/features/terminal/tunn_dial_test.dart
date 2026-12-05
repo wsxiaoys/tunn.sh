@@ -453,7 +453,6 @@ void main() {
       name: 'tunn.sh',
       host: 'tunn.sh',
       port: 2222,
-      username: 'tunn.sh',
       privateKey: 'RELAY-KEY',
     );
     const node = RoomTarget(
@@ -461,7 +460,6 @@ void main() {
       name: 'gpu',
       host: 'tunn.sh+gpu',
       port: 22,
-      username: 'gpu',
       privateKey: 'NODE-KEY',
       bastionHostId: 'tunn.room.relay',
     );
@@ -506,7 +504,6 @@ void main() {
         name: 'nokey',
         host: 'tunn.sh+nokey',
         port: 22,
-        username: 'nokey',
         bastionHostId: 'tunn.room.relay',
       );
 

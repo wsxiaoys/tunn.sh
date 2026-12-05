@@ -10,7 +10,7 @@ class RoomTarget {
     required this.name,
     required this.host,
     required this.port,
-    required this.username,
+    this.username = '',
     this.privateKey = '',
     this.passphrase = '',
     this.connectionTimeoutSeconds = 15,
@@ -24,6 +24,10 @@ class RoomTarget {
   final String name;
   final String host;
   final int port;
+
+  /// Optional SSH username. tunn.sh authenticates by public key and leaves the
+  /// username intentionally unused (reserved for future use), so room targets
+  /// leave this empty.
   final String username;
   final String privateKey;
   final String passphrase;
