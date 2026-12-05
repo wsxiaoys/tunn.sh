@@ -74,12 +74,20 @@ operator values (team ids, host IPs, app domains), and secrets. Deploy and
 environment specifics stay operator-local, as the last line of this file says.
 Commit messages count too — a message outlives the change.
 
-### Demos (optional)
+### Visual checks & screenshots
 
-For a user-visible flow, do an ad-hoc **visual check**: run the real thing by
-hand and record a short **GIF** so reviewers can watch it too. This is the
-implementer's check — not test code. Drive a throwaway local relay with
-throwaway keys — never a real room or key:
+**Do this proactively — do not wait for the user to ask.** Attach screenshots or
+GIFs to the PR, and never commit binaries to the repo.
+
+- **Flutter UI / layout / rendering / scroll changes (required):** render
+  before/after offscreen screenshots (e.g. a temporary widget test using
+  `matchesGoldenFile` with `--update-goldens`, loading bundled fonts inside
+  `tester.runAsync` so text renders cleanly, then removing the temporary test
+  file) and embed them in a Before / After table in the PR body before
+  reporting the PR.
+- **TUI / CLI user-visible flows (optional):** run the real thing by hand and
+  record a short **GIF** so reviewers can watch it too. Drive a throwaway local
+  relay with throwaway keys — never a real room or key:
 
 ```sh
 scripts/rec-tmux.sh <session> /tmp/demo.cast         # record an attached tmux session
@@ -89,16 +97,14 @@ scripts/cast-to-gif.sh /tmp/demo.cast /tmp/demo.gif  # asciicast → GIF
 Give each actor (relay, admin TUI, joining node) its own tmux pane, then detach
 the client to finish. Keep it small (≲1–2 MB); `agg` already trims idle time.
 
-**Attach screenshots or GIFs to the PR — do not commit binaries to the repo.**
-For Flutter UI changes, render before/after offscreen screenshots (e.g. via a
-temporary widget/golden render test) and attach them. Prefer hosting binaries in
-a **secret (private) GitHub Gist** rather than third-party image hosts — secret
-gist raw URLs are unguessable yet render inline through GitHub's image proxy
-(camo):
+Prefer hosting binaries in a **secret (private) GitHub Gist** rather than
+third-party image hosts — secret gist raw URLs are unguessable yet render inline
+through GitHub's image proxy (camo):
 
 ```sh
-# 1. Create a secret gist (gh gist create is secret by default)
-GIST_URL=$(gh gist create -d "PR #<n> screenshots" /dev/null)
+# 1. Create a secret gist (gh gist create is secret by default; file must be non-empty)
+printf 'PR #<n> screenshots\n' > /tmp/gist-readme.md
+GIST_URL=$(gh gist create -d "PR #<n> screenshots" /tmp/gist-readme.md)
 GIST_ID=${GIST_URL##*/}
 
 # 2. Clone the gist repo, commit the PNG/GIF files, and push
