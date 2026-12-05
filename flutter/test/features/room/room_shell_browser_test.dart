@@ -159,7 +159,10 @@ void main() {
   }
 
   Future<void> resume(WidgetTester tester) async {
-    // A resumed edge is only valid from inactive; mirror the iOS sequence.
+    // Mirror the iOS background -> foreground sequence:
+    // inactive -> paused -> inactive -> resumed.
+    await sendLifecycle(tester, 'AppLifecycleState.inactive');
+    await sendLifecycle(tester, 'AppLifecycleState.paused');
     await sendLifecycle(tester, 'AppLifecycleState.inactive');
     await sendLifecycle(tester, 'AppLifecycleState.resumed');
   }
@@ -219,6 +222,22 @@ void main() {
 
     expect(backend.resets, ['127.0.0.1:54321']);
     // The listener the web view is bound to is untouched.
+    expect(proxy.endpoint!.addr, '127.0.0.1:54321');
+  });
+
+  testWidgets('a transient inactive -> resumed does not reset the proxy',
+      (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    await openBrowser(tester);
+    expect(proxy.isRunning, isTrue);
+
+    await sendLifecycle(tester, 'AppLifecycleState.inactive');
+    await sendLifecycle(tester, 'AppLifecycleState.resumed');
+
+    expect(backend.resets, isEmpty);
     expect(proxy.endpoint!.addr, '127.0.0.1:54321');
   });
 

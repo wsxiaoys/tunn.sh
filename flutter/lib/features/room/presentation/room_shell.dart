@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/app_resume_coordinator.dart';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
@@ -46,7 +47,9 @@ class RoomShell extends StatefulWidget {
     this.inboxAckRepository,
     this.socksProxy,
     this.dialLibrary,
+    this.resetRelay,
     this.roomWatch,
+    this.resumeCoordinator,
     this.netcheckProbe = const IsolateNetcheckProbe(),
     this.pingProbe = const IsolatePingProbe(),
     this.relayHostKey = '',
@@ -79,11 +82,19 @@ class RoomShell extends StatefulWidget {
   /// The embedded dial engine, or null when this build has no engine. A
   /// foreground resume drops its pooled relay connections so a half-open socket
   /// left by a suspend is not reused.
-  final TunnDialLibrary? dialLibrary;
+  final TunnDialBackend? dialLibrary;
+
+  /// Optional override for dropping pooled relay connections on foreground
+  /// resume (used in tests to verify async resume ordering without FFI).
+  final Future<void> Function()? resetRelay;
 
   /// Live `info --json --watch` source, or null to disable watching (tests and
   /// builds without the embedded engine).
   final RoomWatchSource? roomWatch;
+
+  /// App-wide resume lifecycle coordinator owned by [TunnApp], or null when
+  /// [RoomShell] is mounted standalone (in which case it owns its own).
+  final AppResumeCoordinator? resumeCoordinator;
 
   /// The local NAT/edge probe the Room info page runs. Injectable for tests.
   final NetcheckProbe netcheckProbe;
@@ -108,7 +119,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _browserPageOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
-  bool _appForeground = true;
+
+  AppResumeCoordinator? _ownedResumeCoordinator;
+  late AppResumeCoordinator _resumeCoordinator;
 
   int _selectedTab = 0;
   late final InboxAckRepository _ackRepository;
@@ -146,9 +159,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       storage: widget.browserStorage,
     );
     unawaited(_browserWorkspace.loadPersisted());
-    WidgetsBinding.instance.addObserver(this);
-    final lifecycle = WidgetsBinding.instance.lifecycleState;
-    _appForeground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _attachResumeCoordinator();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.roomController.init());
     });
@@ -167,6 +178,19 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       _syncSocksProxy();
       resyncWatch = true;
     }
+    if (oldWidget.resumeCoordinator != widget.resumeCoordinator) {
+      _detachResumeCoordinator();
+      _attachResumeCoordinator();
+      resyncWatch = true;
+    } else if (_ownedResumeCoordinator != null) {
+      _ownedResumeCoordinator!.update(
+        roomController: widget.roomController,
+        workspaceController: widget.workspaceController,
+        socksProxy: widget.socksProxy,
+        dialLibrary: widget.dialLibrary,
+        resetRelay: widget.resetRelay,
+      );
+    }
     if (oldWidget.roomWatch != widget.roomWatch ||
         oldWidget.relayHostKey != widget.relayHostKey) {
       resyncWatch = true;
@@ -180,11 +204,53 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   void dispose() {
     _cancelPendingTabJump();
     _stopRoomWatch();
-    WidgetsBinding.instance.removeObserver(this);
+    _detachResumeCoordinator();
     widget.roomController.removeListener(_onRoomControllerChanged);
     widget.socksProxy?.stop();
     _browserWorkspace.dispose();
     super.dispose();
+  }
+
+  void _attachResumeCoordinator() {
+    final parentCoordinator = widget.resumeCoordinator;
+    if (parentCoordinator != null) {
+      _resumeCoordinator = parentCoordinator;
+    } else {
+      final owned = AppResumeCoordinator(
+        roomController: widget.roomController,
+        workspaceController: widget.workspaceController,
+        socksProxy: widget.socksProxy,
+        dialLibrary: widget.dialLibrary,
+        resetRelay: widget.resetRelay,
+      );
+      _ownedResumeCoordinator = owned;
+      _resumeCoordinator = owned;
+      WidgetsBinding.instance.addObserver(this);
+    }
+    _resumeCoordinator.attachShell(
+      onBackground: _syncRoomWatch,
+      onResumedAfterReset: _syncRoomWatch,
+      onSocksEndpointChanged: _onSocksEndpointChanged,
+    );
+  }
+
+  void _detachResumeCoordinator() {
+    _resumeCoordinator.detachShell(
+      onBackground: _syncRoomWatch,
+      onResumedAfterReset: _syncRoomWatch,
+      onSocksEndpointChanged: _onSocksEndpointChanged,
+    );
+    final owned = _ownedResumeCoordinator;
+    if (owned != null) {
+      WidgetsBinding.instance.removeObserver(this);
+      owned.dispose();
+      _ownedResumeCoordinator = null;
+    }
+  }
+
+  void _onSocksEndpointChanged(TunnSocksEndpoint endpoint) {
+    if (!mounted) return;
+    unawaited(_browserWorkspace.updateProxyEndpoint(endpoint));
   }
 
   void _onRoomControllerChanged() {
@@ -258,24 +324,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // On iOS the resume sequence is paused -> inactive -> resumed; on the
-    // resumed edge the sockets the proxy pooled while backgrounded are stale,
-    // so drop them (keeping the loopback listener the web view is bound to).
-    if (state == AppLifecycleState.resumed) {
-      _appForeground = true;
-      _resetSocksPool();
-      // The relay connections the dial engine pooled while backgrounded are
-      // stale too: drop them so the next terminal open / room refresh dials on
-      // a fresh socket instead of stalling on a half-open one. A library that
-      // predates tunn_relay_reset is a no-op.
-      widget.dialLibrary?.resetRelay();
-      // Restart the watch over the fresh relay connection if visible.
-      _stopRoomWatch();
-      _syncRoomWatch();
-    } else {
-      _appForeground = false;
-      _syncRoomWatch();
-    }
+    _ownedResumeCoordinator?.handleLifecycleState(state);
   }
 
   bool get _isRoomPageVisible =>
@@ -285,7 +334,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       !_roomInfoPageOpen;
 
   bool get _shouldWatchRoom {
-    if (widget.roomWatch == null || !_isRoomPageVisible || !_appForeground) {
+    if (widget.roomWatch == null ||
+        !_isRoomPageVisible ||
+        !_resumeCoordinator.isForeground) {
       return false;
     }
     final controller = widget.roomController;
@@ -360,30 +411,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       unawaited(sub.cancel());
     }
     handle?.stop();
-  }
-
-  /// Re-establishes the proxy on a foreground resume: drops its pooled node
-  /// connections and stale loopback connections, and re-binds its listener (iOS
-  /// reclaimed a suspended process's listening socket). When the engine could
-  /// not reuse the loopback port, every live tab is re-pointed at the new one;
-  /// when the proxy is not running this is a no-op, and a bridge error is ignored
-  /// (the next request re-dials anyway).
-  void _resetSocksPool() {
-    final proxy = widget.socksProxy;
-    if (proxy == null || !proxy.isRunning) {
-      return;
-    }
-    final before = proxy.endpoint!.addr;
-    final TunnSocksEndpoint endpoint;
-    try {
-      endpoint = proxy.reset();
-    } catch (_) {
-      // Not fatal: the pooled sockets will be replaced on the next request.
-      return;
-    }
-    if (endpoint.addr != before) {
-      unawaited(_browserWorkspace.updateProxyEndpoint(endpoint));
-    }
   }
 
   /// Keeps the running proxy's node list in step with the room, and stops it
