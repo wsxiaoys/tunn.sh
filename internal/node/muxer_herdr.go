@@ -362,7 +362,7 @@ func herdrUnitFromPane(tb herdrParsedTab, p rawPaneStatus, idx, nPanes int, sele
 // never falls back to the opaque id. The chain, first non-empty wins: the
 // pane's own label; the pane's cleaned terminal title when it names something
 // (herdrPaneTitle); the tab's custom label (herdrCustomTabLabel); and finally
-// "Tab <place>". A tab holding more than one pane appends the pane's 1-based
+// the tab's bare place number. A tab holding more than one pane appends the pane's 1-based
 // index. Titles are normalized to a single line without truncating length —
 // clients truncate to their own available width.
 func herdrUnitTitle(tb herdrParsedTab, p *rawPaneStatus, idx, nPanes int) string {
@@ -377,11 +377,11 @@ func herdrUnitTitle(tb herdrParsedTab, p *rawPaneStatus, idx, nPanes int) string
 		base = herdrCustomTabLabel(tb)
 	}
 	if base == "" {
-		base = "Tab " + strconv.Itoa(herdrTabPlace(tb))
+		base = strconv.Itoa(herdrTabPlace(tb))
 	}
 	base = normalizeTabLabel(base)
 	if base == "" {
-		base = "Tab " + strconv.Itoa(herdrTabPlace(tb))
+		base = strconv.Itoa(herdrTabPlace(tb))
 	}
 	if nPanes > 1 {
 		base = fmt.Sprintf("%s · %d", base, idx+1)

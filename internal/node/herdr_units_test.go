@@ -58,9 +58,9 @@ func TestHerdrUnitsBuild(t *testing.T) {
 	if len(tabOnly) != 3 || tabOnly[0].ID != "w1:t1" {
 		t.Errorf("tab-only units = %+v, want one unit per tab", tabOnly)
 	}
-	// A unit nothing names still has a title: "Tab <place>".
+	// A unit nothing names still has a title: its bare place number.
 	bare := herdrUnitsBuild([]herdrParsedTab{{tab: Tab{ID: "w9:t9", Workspace: "w9"}}}, []rawPaneStatus{{PaneID: "w9:p1", TabID: "w9:t9"}}, "")
-	if len(bare) != 1 || bare[0].Title != "Tab 1" {
-		t.Errorf("bare unit = %+v, want title Tab 1", bare)
+	if len(bare) != 1 || bare[0].Title != "1" {
+		t.Errorf("bare unit = %+v, want title 1", bare)
 	}
 }

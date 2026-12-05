@@ -154,7 +154,7 @@ func TestTermStateHarnessesOmittedWithoutMuxer(t *testing.T) {
 func TestHerdrGenericTitleUsesHarnessLabel(t *testing.T) {
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "claude", TerminalTitleStripped: "Claude Code", Cwd: "/Users/x/tunn.sh"})
-	if len(got) != 1 || got[0] != "Tab 1" {
-		t.Errorf("Claude Code generic title -> %q, want [Tab 1]", got)
+	if len(got) != 1 || got[0] != "1" {
+		t.Errorf("Claude Code generic title -> %q, want [1]", got)
 	}
 }

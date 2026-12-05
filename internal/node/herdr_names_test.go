@@ -57,8 +57,8 @@ func TestHerdrUnitTitleRejectsFolderAndHome(t *testing.T) {
 	for _, title := range []string{"/Users/x/tunn.sh", "~/tunn.sh", "tunn.sh", "~"} {
 		got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t2", Title: "2"}, number: 2},
 			rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t2", TerminalTitleStripped: title, Cwd: "/Users/x/tunn.sh"})
-		if len(got) != 1 || got[0] != "Tab 2" {
-			t.Errorf("title %q -> %q, want [Tab 2]", title, got)
+		if len(got) != 1 || got[0] != "2" {
+			t.Errorf("title %q -> %q, want [2]", title, got)
 		}
 	}
 }
@@ -70,8 +70,8 @@ func TestHerdrUnitTitleRejectsGenericAgentTitle(t *testing.T) {
 	for _, title := range []string{"π", "π - tunn.sh", "pi", "π tunn.sh"} {
 		got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 			rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "pi", DisplayAgent: "π", TerminalTitleStripped: title, Cwd: "/Users/x/tunn.sh"})
-		if len(got) != 1 || got[0] != "Tab 1" {
-			t.Errorf("generic title %q -> %q, want [Tab 1]", title, got)
+		if len(got) != 1 || got[0] != "1" {
+			t.Errorf("generic title %q -> %q, want [1]", title, got)
 		}
 	}
 	// A title that also says something is kept.
@@ -83,12 +83,12 @@ func TestHerdrUnitTitleRejectsGenericAgentTitle(t *testing.T) {
 }
 
 // TestHerdrUnitTitleTabPlaceAndName: an unnamed herdr tab (its label is its
-// place) shows "Tab <place>"; a renamed tab shows its name.
+// place) shows its bare place number; a renamed tab shows its name.
 func TestHerdrUnitTitleTabPlaceAndName(t *testing.T) {
 	unnamed := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t2", Title: "2"}, number: 2},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t2"})
-	if len(unnamed) != 1 || unnamed[0] != "Tab 2" {
-		t.Errorf("unnamed tab titles = %q, want [Tab 2]", unnamed)
+	if len(unnamed) != 1 || unnamed[0] != "2" {
+		t.Errorf("unnamed tab titles = %q, want [2]", unnamed)
 	}
 	renamed := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t2", Title: "deploy"}, number: 2},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t2"})
