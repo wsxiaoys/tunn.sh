@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:conduit/features/room/domain/room_agents_codec.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 
 /// The tunn.sh room as `ssh tunn.sh info --json` reports it.
@@ -15,11 +17,7 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 /// JSON object is skipped, and a field the relay did not send falls back to a
 /// safe default, so a protocol addition never breaks an older client.
 class RoomInfo {
-  const RoomInfo({
-    required this.room,
-    required this.self,
-    required this.nodes,
-  });
+  const RoomInfo({required this.room, required this.self, required this.nodes});
 
   final String room;
   final String self;
@@ -73,6 +71,37 @@ class RoomInfo {
     'nodes': [for (final node in nodes) node.toJson()],
   };
 
+  /// Returns a copy of this room where every node with a sealed
+  /// [RoomNode.agentsBlob] has its [RoomNode.agents] populated by verifying,
+  /// unsealing, decrypting, and validating the blob against [identity].
+  ///
+  /// Any node whose blob fails verification/decryption or is not addressed to
+  /// [identity] yields an empty agent list (fail closed). Nodes without a blob
+  /// keep their existing [RoomNode.agents] (empty for JSON-parsed nodes).
+  RoomInfo withDecodedAgents(RoomIdentity identity) {
+    final seed = identitySeed32(identity);
+    return RoomInfo(
+      room: room,
+      self: self,
+      nodes: [
+        for (final node in nodes)
+          if (node.agentsBlob != null)
+            node.withAgents(
+              seed == null
+                  ? const <RoomAgent>[]
+                  : openRoomAgentsBlob(
+                      blob: node.agentsBlob!,
+                      roomId: room,
+                      hostKey: node.hostKey,
+                      recipientSeed: seed,
+                    ),
+            )
+          else
+            node,
+      ],
+    );
+  }
+
   static Map<String, Object?>? _tryDecodeObject(String line) {
     try {
       final decoded = jsonDecode(line);
@@ -86,9 +115,14 @@ class RoomInfo {
   }
 }
 
-/// One coding-agent tab reported by a node in `info --json` under
-/// `nodes[].agents[]` (the client-side twin of `internal/proto/proto.go`'s
-/// `Agent`). The relay carries only structured status metadata (no `msg`).
+/// One coding-agent tab inside a node's decrypted `nodes[].blob` payload
+/// (`{"agents":[…]}`) - the client-side twin of `internal/proto/proto.go`'s
+/// `Agent`.
+///
+/// It is never parsed straight from `info --json`: the relay carries the agent
+/// list sealed inside [RoomAgentsBlob], so instances are produced only by
+/// [openRoomAgentsBlob], after the blob has been verified and decrypted. The
+/// relay carries only structured status metadata (no `msg`).
 class RoomAgent {
   const RoomAgent({
     required this.tab,
@@ -120,37 +154,6 @@ class RoomAgent {
   AgentState get state => status.state;
   AgentBlockedKind? get kind => status.kind;
 
-  /// Parses one entry of `nodes[].agents[]`, or null when it lacks a usable
-  /// `tab` or carries an unknown `state`.
-  static RoomAgent? fromJson(Object? json) {
-    if (json is! Map) {
-      return null;
-    }
-    final tab = json['tab'];
-    if (tab is! String || tab.isEmpty) {
-      return null;
-    }
-    final state = AgentState.fromWire(json['state']);
-    if (state == null) {
-      return null;
-    }
-    final kind = state == AgentState.blocked
-        ? AgentBlockedKind.fromWire(json['kind'])
-        : null;
-    final title = json['title'];
-    final workspace = json['workspace'];
-    final workspaceLabel = json['workspace_label'];
-    final since = json['since'];
-    return RoomAgent(
-      tab: tab,
-      status: AgentStatus(state: state, kind: kind),
-      title: title is String ? title : '',
-      workspace: workspace is String ? workspace : '',
-      workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
-      since: since is String ? since : '',
-    );
-  }
-
   @override
   bool operator ==(Object other) =>
       other is RoomAgent &&
@@ -172,6 +175,55 @@ class RoomAgent {
       'since: $since)';
 }
 
+/// The sealed agent snapshot envelope attached to a node (`nodes[].blob`).
+///
+/// The relay trims [keys] to the single entry addressed to the caller (or omits
+/// `blob` entirely when the caller is not a recipient).
+class RoomAgentsBlob {
+  const RoomAgentsBlob({
+    required this.ct,
+    required this.sig,
+    required this.keys,
+  });
+
+  /// Base64-encoded `nonce(24) || XSalsa20-Poly1305(payload, DEK)`.
+  final String ct;
+
+  /// Base64-encoded Ed25519 signature by the node host key over `"$room:$ct"`.
+  final String sig;
+
+  /// Recipient fingerprint -> base64-encoded `crypto_box_seal(DEK, recipientX25519)`.
+  final Map<String, String> keys;
+
+  /// Parses `nodes[].blob`, or returns null if the object is absent or
+  /// malformed.
+  static RoomAgentsBlob? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final ct = json['ct'];
+    final sig = json['sig'];
+    final rawKeys = json['keys'];
+    if (ct is! String || sig is! String || rawKeys is! Map) {
+      return null;
+    }
+    final keys = <String, String>{};
+    for (final entry in rawKeys.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (key is! String || value is! String) {
+        return null;
+      }
+      keys[key] = value;
+    }
+    return RoomAgentsBlob(
+      ct: ct,
+      sig: sig,
+      keys: Map<String, String>.unmodifiable(keys),
+    );
+  }
+}
+
 /// One node in the room: its name and note always; its platform and host key
 /// while it is online.
 class RoomNode {
@@ -183,6 +235,7 @@ class RoomNode {
     this.hostKey = '',
     this.shell = '',
     this.agents = const [],
+    this.agentsBlob,
   });
 
   final String name;
@@ -201,18 +254,17 @@ class RoomNode {
   /// node).
   final String shell;
 
-  /// Coding agents currently reported by this node. Live-only: intentionally
-  /// omitted from [toJson] so the local cold-start cache never carries a stale
-  /// `blocked` badge.
+  /// Coding agents decoded from [agentsBlob] for rendering. Live-only:
+  /// intentionally omitted from [toJson] so the local cold-start cache never
+  /// carries a stale `blocked` badge.
   final List<RoomAgent> agents;
 
+  /// Raw sealed agent snapshot from `nodes[].blob`, awaiting verification and
+  /// decryption via [RoomInfo.withDecodedAgents]. Live-only: intentionally
+  /// omitted from [toJson].
+  final RoomAgentsBlob? agentsBlob;
+
   factory RoomNode.fromJson(Map<String, Object?> json) {
-    final rawAgents = json['agents'];
-    final agents = rawAgents is List
-        ? List<RoomAgent>.unmodifiable(
-            rawAgents.map(RoomAgent.fromJson).nonNulls,
-          )
-        : const <RoomAgent>[];
     return RoomNode(
       name: json['name'] as String? ?? '',
       online: json['online'] as bool? ?? false,
@@ -220,14 +272,26 @@ class RoomNode {
       note: json['note'] as String? ?? '',
       hostKey: json['host_key'] as String? ?? '',
       shell: json['shell'] as String? ?? '',
-      agents: agents,
+      agentsBlob: RoomAgentsBlob.fromJson(json['blob']),
     );
   }
 
+  /// Returns a copy of this node with [agents] replaced by the decoded list.
+  RoomNode withAgents(List<RoomAgent> agents) => RoomNode(
+    name: name,
+    online: online,
+    platform: platform,
+    note: note,
+    hostKey: hostKey,
+    shell: shell,
+    agents: List<RoomAgent>.unmodifiable(agents),
+    agentsBlob: agentsBlob,
+  );
+
   /// The inverse of [RoomNode.fromJson], using the relay's own keys.
   ///
-  /// Intentionally excludes [agents] so the local cold-start cache never
-  /// persists a stale agent state.
+  /// Intentionally excludes [agents] and [agentsBlob] (`blob`) so the local
+  /// cold-start cache never persists sealed or stale agent state.
   Map<String, Object?> toJson() => {
     'name': name,
     'online': online,
