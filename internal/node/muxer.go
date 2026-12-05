@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // muxQuery carries the per-terminal context a Muxer needs to answer queries
@@ -168,6 +169,25 @@ func asAttachRetargeter(m Muxer) attachRetargeter {
 // muxProvider).
 func isAttachRetargeter(m Muxer) bool {
 	return asAttachRetargeter(m) != nil
+}
+
+// sampleBudgeter is an optional provider capability: a muxer whose per-sample
+// cost is a fixed one-shot batch (rex's single `rex do` snapshot) may declare a
+// larger sampling budget than the shared stateTimeout.
+type sampleBudgeter interface{ sampleBudget() time.Duration }
+
+// muxerSampleBudget returns m's sampling budget (unwrapping muxProvider), or
+// stateTimeout when m does not implement sampleBudgeter.
+func muxerSampleBudget(m Muxer) time.Duration {
+	if mp, ok := m.(muxProvider); ok {
+		m = mp.Muxer
+	}
+	if b, ok := m.(sampleBudgeter); ok {
+		if d := b.sampleBudget(); d > 0 {
+			return d
+		}
+	}
+	return stateTimeout
 }
 
 // environ returns the node's environment; a test replaces it.

@@ -1,17 +1,26 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // rexMuxer drives rex (Superlogical), a headless terminal core. Unlike the TUI
 // muxers, rex has a flat block model for tunn.sh: its window/layout tree is
 // deliberately not mirrored, so every block is surfaced as a top-level unit
-// with an empty Workspace. Agent status comes from OSC 7501 via
-// `rex block call ... program_status`, never guessed from screen text.
+// with an empty Workspace. Agent status comes from OSC 7501 via `rex do`
+// (`program_status`), never guessed from screen text.
 type rexMuxer struct{}
+
+// rexSampleBudget bounds a single `rex do` snapshot poll, which enumerates
+// every session, block, and program_status record in one exec (within rex's
+// 10s CLI request timeout).
+const rexSampleBudget = 8 * time.Second
+
+func (rexMuxer) sampleBudget() time.Duration { return rexSampleBudget }
 
 func (rexMuxer) Name() string { return "rex" }
 
@@ -100,45 +109,135 @@ type rexBlockRow struct {
 	Label   string `json:"label"`
 }
 
-// Tabs lists rex's blocks across all sessions as flat units (empty Workspace).
-// `rex block ls --all --json` errors in rex 1.0.1 ("requires one session"), so
-// Tabs first enumerates sessions with `rex ls --json`, then lists each
-// session's blocks and queries each block's OSC 7501 program_status. Because
-// rex's own focus is deliberately dropped, Active simply follows the session's
-// remembered pick (q.unit).
+// rexSnapshotScript is run via `rex do -e <script> --json` to fetch every
+// session, block, and OSC 7501 program_status record in a single connection.
+const rexSnapshotScript = `-- tunn.sh agent-state snapshot for the rex node sampler.
+--
+-- Emitted in one "rex do -e <this> --json" exec so the poll costs one process
+-- and one connection regardless of block count (the per-block program_status
+-- fan-out it replaces was 1 + sessions + blocks serial CLI execs).
+--
+-- Contract:
+--   rex.call("session.list")               -> {sessions=[{session_id,label}]}
+--   rex.session.attach{session_id=sid}     -> REQUIRED before reading a session's
+--     view: without it rex.session.view fails "stream is not attached to session
+--     <sid>" (409/conflict). The attach leaves no lingering client once the
+--     script exits, so it is kept on purpose -- do not remove it.
+--   rex.session.view{session_id=sid}       -> {windows=[{layers=[{blocks=[...]}]}]}
+--   rex.block.call("com.superlogical.terminal","program_status",
+--                  {session_id=sid, block_id=bid}) -> {records=[...]}
+--
+-- rex.session_id / rex.block_id are nil in a standalone rex do run, so every id
+-- is passed explicitly. Every call returns (result, err); a failed per-block
+-- call degrades that block to no records (nil status), while a failed session
+-- enumeration raises so the node skips the poll instead of publishing a
+-- snapshot with every status missing.
+--
+-- Order is deterministic: the API's own arrays are walked with ipairs (never
+-- pairs over a map), so two identical polls produce byte-equal arrays.
+
+local sessions, serr = rex.call("session.list")
+if sessions == nil then
+  error("session.list failed: " .. tostring(serr))
+end
+
+local out = { sessions = {} }
+for _, s in ipairs(sessions.sessions or {}) do
+  local sid = s.session_id
+  local _, aerr = rex.session.attach({ session_id = sid })
+  if aerr then
+    error("attach " .. tostring(sid) .. " failed: " .. tostring(aerr))
+  end
+  local view, verr = rex.session.view({ session_id = sid })
+  if view == nil then
+    error("session.view " .. tostring(sid) .. " failed: " .. tostring(verr))
+  end
+  local entry = { session_id = sid, blocks = {} }
+  for _, w in ipairs(view.windows or {}) do
+    for _, l in ipairs(w.layers or {}) do
+      for _, b in ipairs(l.blocks or {}) do
+        local records = {}
+        local res = rex.block.call("com.superlogical.terminal", "program_status", {
+          session_id = sid,
+          block_id = b.block_id,
+        })
+        if res ~= nil and res.records ~= nil then
+          records = res.records
+        end
+        entry.blocks[#entry.blocks + 1] = {
+          block_id = b.block_id,
+          label = b.label,
+          records = records,
+        }
+      end
+    end
+  end
+  out.sessions[#out.sessions + 1] = entry
+end
+return out`
+
+// rexList decodes a JSON array while accepting Lua's empty-table serialization
+// (`{}`) and `null` as an empty slice.
+type rexList[T any] []T
+
+func (l *rexList[T]) UnmarshalJSON(b []byte) error {
+	t := bytes.TrimSpace(b)
+	if len(t) == 0 || string(t) == "null" || string(t) == "{}" {
+		*l = nil
+		return nil
+	}
+	var items []T
+	if err := json.Unmarshal(t, &items); err != nil {
+		return err
+	}
+	*l = items
+	return nil
+}
+
+type rexSnapshot struct {
+	Sessions rexList[rexSnapshotSession] `json:"sessions"`
+}
+
+type rexSnapshotSession struct {
+	SessionID string                    `json:"session_id"`
+	Blocks    rexList[rexSnapshotBlock] `json:"blocks"`
+}
+
+type rexSnapshotBlock struct {
+	BlockID string             `json:"block_id"`
+	Label   string             `json:"label"`
+	Records rexList[rawStatus] `json:"records"`
+}
+
+// Tabs lists rex's blocks across all sessions as flat units (empty Workspace)
+// in one `rex do` snapshot exec that enumerates sessions, views, and each
+// block's OSC 7501 program_status records. Because rex's own focus is
+// deliberately dropped, Active simply follows the session's remembered pick
+// (q.unit).
 func (rexMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
-	out, err := runContext(ctx, "rex", "ls", "--json")
+	out, err := runContext(ctx, "rex", "do", "-e", rexSnapshotScript, "--json")
 	if err != nil {
 		return nil, "", err
 	}
-	var sessions struct {
-		Sessions []rexSessionRow `json:"sessions"`
-	}
-	if err := json.Unmarshal(out, &sessions); err != nil {
+	var snap rexSnapshot
+	if err := json.Unmarshal(out, &snap); err != nil {
 		return nil, "", err
-	}
-	if len(sessions.Sessions) == 0 {
-		return nil, "", nil
 	}
 
 	var tabs []Tab
-	for _, sess := range sessions.Sessions {
-		bout, err := runContext(ctx, "rex", "block", "ls", "-s", sess.SessionID, "--json")
-		if err != nil {
-			return nil, "", err
-		}
-		var blocks struct {
-			Blocks []rexBlockRow `json:"blocks"`
-		}
-		if err := json.Unmarshal(bout, &blocks); err != nil {
-			return nil, "", err
-		}
-		for _, row := range blocks.Blocks {
+	for _, sess := range snap.Sessions {
+		for _, row := range sess.Blocks {
+			var status *AgentStatus
+			for _, rec := range row.Records {
+				if st := rec.status(); st != nil {
+					status = higherStatus(status, st)
+				}
+			}
 			tabs = append(tabs, Tab{
 				ID:     row.BlockID,
 				Title:  firstNonEmpty(row.Label, row.BlockID),
 				Active: q.unit != "" && row.BlockID == q.unit,
-				Status: rexBlockStatus(ctx, sess.SessionID, row.BlockID),
+				Status: status,
 			})
 		}
 	}
@@ -218,31 +317,6 @@ func rexFindBlockSession(ctx context.Context, blockID string) string {
 		}
 	}
 	return ""
-}
-
-// rexBlockStatus reads one block's OSC 7501 status
-// (`rex block call -s <session> -b <block> program_status`) and folds across
-// all records via higherStatus so a later higher-priority record (e.g.
-// blocked) is never hidden behind an earlier one. Returns nil if the lookup
-// fails, records is empty, or no record carries a valid status.
-func rexBlockStatus(ctx context.Context, sessionID, blockID string) *AgentStatus {
-	out, err := runContext(ctx, "rex", "block", "call", "-s", sessionID, "-b", blockID, "program_status")
-	if err != nil {
-		return nil
-	}
-	var resp struct {
-		Records []rawStatus `json:"records"`
-	}
-	if json.Unmarshal(out, &resp) != nil || len(resp.Records) == 0 {
-		return nil
-	}
-	var acc *AgentStatus
-	for _, rec := range resp.Records {
-		if st := rec.status(); st != nil {
-			acc = higherStatus(acc, st)
-		}
-	}
-	return acc
 }
 
 // SelectTab is the identity: rex's own focus is deliberately dropped, so the
