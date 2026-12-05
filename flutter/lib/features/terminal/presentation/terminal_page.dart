@@ -15,11 +15,9 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_opening_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
@@ -83,10 +81,6 @@ class _TerminalPageState extends State<TerminalPage> {
     super.initState();
     unawaited(WakelockPlus.enable());
     widget.workspace.addListener(_handleWorkspaceChanged);
-    // A session decides which view it opens in from this preference, so the
-    // workspace has to carry the current one before the first connect lands.
-    widget.themeController.addListener(_syncDefaultView);
-    _syncDefaultView();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusedSession = widget.workspace.activeSession;
       _focusTerminalIfDirect();
@@ -96,18 +90,10 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void dispose() {
     unawaited(WakelockPlus.disable());
-    widget.themeController.removeListener(_syncDefaultView);
     widget.workspace.removeListener(_handleWorkspaceChanged);
     _terminalScrollController.dispose();
     _focusNode.dispose();
     super.dispose();
-  }
-
-  /// Keeps the workspace's Default view preference in step with the Appearance
-  /// setting, so a terminal that opens — or one still waiting on its first
-  /// state poll — lands where the user asked.
-  void _syncDefaultView() {
-    widget.workspace.setDefaultView(widget.themeController.defaultView);
   }
 
   String _scopeKeyOf(TerminalSessionController session) =>
@@ -117,14 +103,14 @@ class _TerminalPageState extends State<TerminalPage> {
     if (!_inputLineMode) {
       return false;
     }
-    final blocked = session?.conversationStatus?.isBlocked ?? false;
+    final blocked = session?.activeTab?.status?.isBlocked ?? false;
     return !blocked || _allowInputLineWhileBlocked;
   }
 
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
     if (active == null) return;
-    final blocked = active.conversationStatus?.isBlocked ?? false;
+    final blocked = active.activeTab?.status?.isBlocked ?? false;
     final scopeKey = _scopeKeyOf(active);
     if (_allowInputLineWhileBlocked &&
         (!blocked || scopeKey != _blockedScopeKey)) {
@@ -140,20 +126,13 @@ class _TerminalPageState extends State<TerminalPage> {
     });
   }
 
-  void _scrollTerminalToBottom() {
-    if (!mounted || !_terminalScrollController.hasClients) return;
-    _terminalScrollController.jumpTo(
-      _terminalScrollController.position.maxScrollExtent,
-    );
-  }
-
   /// Focuses the terminal only in Direct keyboard mode; in Input line mode (or
   /// while a blocked agent owns the quick-reply keypad) the soft keyboard stays
   /// hidden so the terminal is fully visible.
   void _focusTerminalIfDirect() {
     final active = widget.workspace.activeSession;
     if (!_effectiveInputLineMode(active) &&
-        !(active?.conversationStatus?.isBlocked ?? false)) {
+        !(active?.activeTab?.status?.isBlocked ?? false)) {
       _focusNode.requestFocus();
     }
   }
@@ -223,8 +202,7 @@ class _TerminalPageState extends State<TerminalPage> {
   /// the user taps the terminal.
   void _handleKeyboardComposeToggle() {
     final active = widget.workspace.activeSession;
-    active?.cancelReturnToChat();
-    final blocked = active?.conversationStatus?.isBlocked ?? false;
+    final blocked = active?.activeTab?.status?.isBlocked ?? false;
     if (_effectiveInputLineMode(active)) {
       setState(() {
         _inputLineMode = false;
@@ -331,53 +309,6 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusTerminalIfDirect();
   }
 
-  /// Switches between the terminal and the Chat view. The terminal stays
-  /// mounted underneath, so the session, its size and scrollback are
-  /// untouched by the switch.
-  void _toggleChatView(TerminalSessionController session) {
-    _dismissKeyboard();
-    if (session.isChatView) {
-      session.cancelReturnToChat();
-      if (_allowInputLineWhileBlocked) {
-        setState(() {
-          _allowInputLineWhileBlocked = false;
-          _blockedScopeKey = null;
-        });
-      }
-      session.closeChatView();
-      _focusTerminalIfDirect();
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _scrollTerminalToBottom(),
-      );
-    } else {
-      if (_allowInputLineWhileBlocked) {
-        setState(() {
-          _allowInputLineWhileBlocked = false;
-          _blockedScopeKey = null;
-        });
-      }
-      session.openChatView();
-    }
-  }
-
-  void _openTerminalFromChat(TerminalSessionController session) {
-    _dismissKeyboard();
-    final blocked = session.conversationStatus?.isBlocked ?? false;
-    if (_allowInputLineWhileBlocked) {
-      setState(() {
-        _allowInputLineWhileBlocked = false;
-        _blockedScopeKey = null;
-      });
-    }
-    session.closeChatView(returnOnUnblock: blocked);
-    if (!blocked) {
-      _focusTerminalIfDirect();
-    }
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _scrollTerminalToBottom(),
-    );
-  }
-
   Future<void> _openFilesPanel(TerminalSessionController session) async {
     await showTerminalFilesPanel(
       context: context,
@@ -439,18 +370,6 @@ class _TerminalPageState extends State<TerminalPage> {
                     : _handleTerminalUrlTap,
               ),
             ),
-            // The opening view is not decided yet, so the surface is covered:
-            // the user sees the spinner and the host, never a blank terminal
-            // (and never a flash of the terminal before the Chat view opens).
-            if (activeSession.isOpeningViewPending)
-              Positioned.fill(
-                child: TerminalOpeningView(
-                  key: terminalOpeningViewKey,
-                  hostName: activeSession.host.name,
-                  palette: palette,
-                  brightness: brightness,
-                ),
-              ),
             // The resume link is detached but the session is
             // intact: a banner, not a takeover — the engine is
             // redialing, the shell keeps running, and the compose
@@ -549,7 +468,6 @@ class _TerminalPageState extends State<TerminalPage> {
             builder: (context, _) {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
-              final chatView = activeSession?.isChatView ?? false;
               if (activeSession == null) {
                 return TunnBackdrop(
                   palette: palette,
@@ -575,61 +493,17 @@ class _TerminalPageState extends State<TerminalPage> {
                       onOpenTabs: () =>
                           unawaited(_openTabSelector(activeSession)),
                       inputLineActive: inputLineActive,
-                      onToggleKeyboardCompose: chatView
-                          ? null
-                          : _handleKeyboardComposeToggle,
-                      onToggleChat: () => _toggleChatView(activeSession),
+                      onToggleKeyboardCompose: _handleKeyboardComposeToggle,
                     ),
                     Expanded(
-                      child: Stack(
-                        children: [
-                          // The terminal, its compose line and key bar stay
-                          // mounted and laid out under the Chat view, so
-                          // switching views never resizes the pty; they only
-                          // stop taking focus and pointers.
-                          ExcludeFocus(
-                            excluding: chatView,
-                            child: IgnorePointer(
-                              ignoring: chatView,
-                              child: Column(
-                                children: _buildTerminalPane(
-                                  activeSession,
-                                  palette,
-                                  brightness,
-                                  keyboardUp,
-                                  inputLineActive,
-                                ),
-                              ),
-                            ),
-                          ),
-                          if (chatView)
-                            Positioned.fill(
-                              child: TerminalConversationView(
-                                key: ValueKey('chat:${activeSession.host.id}'),
-                                session: activeSession,
-                                palette: palette,
-                                brightness: brightness,
-                                codeFontFamily: widget
-                                    .themeController
-                                    .terminalFont
-                                    .fontFamily,
-                                onOpenTerminal: () =>
-                                    _openTerminalFromChat(activeSession),
-                                onOpenTabs: () =>
-                                    unawaited(_openTabSelector(activeSession)),
-                                onOpenLink: widget.onOpenBrowserUrl == null
-                                    ? null
-                                    : _handleTerminalUrlTap,
-                                onUploadImage: (insert) => unawaited(
-                                  _openUploadFlow(
-                                    activeSession,
-                                    onInsert: insert,
-                                    focusTerminalAfter: false,
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
+                      child: Column(
+                        children: _buildTerminalPane(
+                          activeSession,
+                          palette,
+                          brightness,
+                          keyboardUp,
+                          inputLineActive,
+                        ),
                       ),
                     ),
                   ],

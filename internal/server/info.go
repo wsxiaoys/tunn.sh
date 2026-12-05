@@ -380,7 +380,7 @@ func formatAgentsLine(agents []proto.Agent) string {
 	}
 	parts := make([]string, 0, len(agents))
 	for _, a := range agents {
-		name := a.Harness
+		name := a.Title
 		if name == "" {
 			name = "agent"
 		}
@@ -388,11 +388,7 @@ func formatAgentsLine(agents []proto.Agent) string {
 		if a.State == "blocked" && a.Kind != "" {
 			state += "/" + a.Kind
 		}
-		if a.Title != "" {
-			parts = append(parts, fmt.Sprintf("%s (%s · %s)", name, state, a.Title))
-		} else {
-			parts = append(parts, fmt.Sprintf("%s (%s)", name, state))
-		}
+		parts = append(parts, fmt.Sprintf("%s (%s)", name, state))
 	}
 	return "  agents: " + strings.Join(parts, ", ")
 }

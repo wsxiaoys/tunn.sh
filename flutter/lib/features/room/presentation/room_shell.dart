@@ -445,7 +445,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       widget.roomController.hostFor(node),
     );
     if (initialTabId != null && initialTabId.isNotEmpty) {
-      session.showTerminalView();
       _scheduleTabJump(session, initialTabId);
     }
     await Navigator.of(context).push(

@@ -1237,7 +1237,14 @@ class _BlockedController extends TerminalSessionController {
   }
 
   @override
-  AgentStatus? get conversationStatus => _statusOverride;
+  TerminalTab? get activeTab => _statusOverride == null
+      ? null
+      : TerminalTab(
+          id: 'blocked-tab',
+          title: 'agent',
+          active: true,
+          status: _statusOverride,
+        );
 }
 
 /// A controller whose muxer state the test sets directly, so the bar can be

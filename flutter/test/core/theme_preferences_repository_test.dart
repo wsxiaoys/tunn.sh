@@ -303,25 +303,5 @@ void main() {
       final preferences = await repository.load();
       expect(preferences.terminalEnterSequence, TerminalEnterSequence.crlf);
     });
-
-    test('defaults the default view to Chat and persists changes', () async {
-      final storage = MemoryKvStore();
-      final repository = ThemePreferencesRepository(storage);
-
-      final defaults = await repository.load();
-      expect(defaults.defaultView, DefaultView.chat);
-
-      await repository.save(
-        const ThemePreferences(
-          themeMode: ThemeMode.dark,
-          palette: AppPalette.synthwave,
-          defaultView: DefaultView.terminal,
-        ),
-      );
-
-      final preferences = await repository.load();
-      expect(preferences.defaultView, DefaultView.terminal);
-      expect(await storage.read('tunn.default_view.v1'), 'terminal');
-    });
   });
 }

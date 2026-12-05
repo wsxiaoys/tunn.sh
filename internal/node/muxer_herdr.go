@@ -133,10 +133,6 @@ func (herdrMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, 
 	return "", nil
 }
 
-func (herdrMuxer) TabProcs(ctx context.Context, _ muxQuery, tb Tab) (int, []procInfo) {
-	return herdrPaneProcessInfo(ctx, tb.nativeID)
-}
-
 // herdrCwd asks herdr, whose `pane current` reports the focused pane's
 // live folder.
 func herdrCwd(ctx context.Context) string {
@@ -188,7 +184,7 @@ type herdrParsedTab struct {
 }
 
 // herdrAgentSession is the read-only native session reference herdr reports
-// on `pane list` when an integration has recorded the pane's transcript path
+// on `pane list` when an integration has recorded the pane's session file path
 // (e.g. {"agent":"pi","kind":"path","value":"/Users/.../.jsonl"}).
 type herdrAgentSession struct {
 	Agent string `json:"agent"`
@@ -224,7 +220,7 @@ type rawPaneStatus struct {
 // herdrPaneHarness returns the display harness name herdr reported on this
 // pane (from `agent` or `agent_session.agent`), or "" when none. Registered
 // agents are normalized to their canonical ID; unknown names pass through
-// lowercased for read-only display.
+// lowercased.
 func (p rawPaneStatus) herdrPaneHarness() string {
 	if h := displayHarness(p.Agent); h != "" {
 		return h
@@ -233,23 +229,6 @@ func (p rawPaneStatus) herdrPaneHarness() string {
 		return displayHarness(p.AgentSession.Agent)
 	}
 	return ""
-}
-
-// herdrSessionPath returns the direct transcript file path when herdr's
-// `agent_session` carries one (kind == "path").
-func (p rawPaneStatus) herdrSessionPath() string {
-	if p.AgentSession != nil && p.AgentSession.Kind == "path" && p.AgentSession.Value != "" {
-		return p.AgentSession.Value
-	}
-	return ""
-}
-
-// procID is the pane's process id, in whichever field the listing names it.
-func (p rawPaneStatus) procID() int {
-	if p.PID > 0 {
-		return p.PID
-	}
-	return p.PanePID
 }
 
 // herdrPickInFocus keeps a client's remembered pick honest. The client can only
@@ -365,23 +344,18 @@ func herdrUnitFromTab(tb herdrParsedTab, selected string) Tab {
 }
 
 // herdrUnitFromPane is the attach unit one pane contributes: the pane's label
-// chain names it, the pane supplies the id, folder, status and agent.
+// chain names it, the pane supplies the id, folder, and status.
 func herdrUnitFromPane(tb herdrParsedTab, p rawPaneStatus, idx, nPanes int, selected string) Tab {
 	id := firstNonEmpty(p.PaneID, p.TerminalID, tb.tab.ID)
-	u := Tab{
+	return Tab{
 		ID:             id,
 		Title:          herdrUnitTitle(tb, &p, idx, nPanes),
 		Workspace:      tb.tab.Workspace,
 		WorkspaceLabel: tb.tab.WorkspaceLabel,
 		Active:         herdrUnitActive(id, p.Focused, selected),
 		Status:         p.status(),
-		Harness:        p.herdrPaneHarness(),
-		sessionPath:    p.herdrSessionPath(),
-		nativeID:       p.PaneID,
 		paneCwd:        paneFolder(p),
 	}
-	u.panes = appendPanePID(u.panes, p.procID())
-	return u
 }
 
 // herdrUnitTitle names one attach unit; the title is never empty, so a client
@@ -453,13 +427,14 @@ func herdrTabPlace(tb herdrParsedTab) int {
 // agent's and the folder's words (a title like "π" or "π - tunn.sh" names
 // nothing).
 func herdrPaneTitle(p rawPaneStatus) string {
+	agent := firstNonEmpty(p.Agent, p.herdrPaneHarness())
 	raw := firstNonEmpty(p.TerminalTitleStripped, p.TerminalTitle, p.Title)
-	title := strings.TrimSpace(stripPaneChrome(raw, p.Agent))
+	title := strings.TrimSpace(stripPaneChrome(raw, agent))
 	if title == "" || isHomeTitle(title) {
 		return ""
 	}
 	title = shortPathTitle(title)
-	if herdrFolderTitle(title, p) || commandLine(title, p.Agent) || herdrGenericTitle(title, p) {
+	if herdrFolderTitle(title, p) || commandLine(title, agent) || herdrGenericTitle(title, p) {
 		return ""
 	}
 	return title
@@ -491,8 +466,8 @@ func herdrGenericTitle(title string, p rawPaneStatus) bool {
 	for _, w := range words(p.DisplayAgent) {
 		said[w] = true
 	}
-	if h := harnessByName(normalizeHarness(p.Agent)); h != nil {
-		for _, w := range words(h.Label()) {
+	if h := harnessByName(normalizeHarness(p.herdrPaneHarness())); h != nil {
+		for _, w := range words(h.label) {
 			said[w] = true
 		}
 	}
@@ -643,7 +618,6 @@ func herdrTabsParseErr(out []byte) ([]herdrParsedTab, error) {
 		stat := tb.status()
 		for _, p := range tb.Panes {
 			stat = higherStatus(stat, p.status())
-			tab.panes = appendPanePID(tab.panes, p.procID())
 		}
 		tab.Status = stat
 		tabs = append(tabs, herdrParsedTab{tab: tab, number: tb.Number})
@@ -702,44 +676,6 @@ func herdrMergeWorkspaceLabels(tabs []herdrParsedTab, labels map[string]string) 
 			tabs[i].tab.WorkspaceLabel = l
 		}
 	}
-}
-
-// herdrPaneProcessInfo queries `herdr pane process-info --pane <id>` for a
-// pane's shell pid and foreground processes when herdr did not already attach
-// a direct agent_session path.
-func herdrPaneProcessInfo(ctx context.Context, paneID string) (shellPID int, fg []procInfo) {
-	if paneID == "" {
-		return 0, nil
-	}
-	out, err := runContext(ctx, "herdr", "pane", "process-info", "--pane", paneID)
-	if err != nil {
-		return 0, nil
-	}
-	var got struct {
-		Result struct {
-			ProcessInfo struct {
-				ShellPID            int `json:"shell_pid"`
-				ForegroundProcesses []struct {
-					PID   int    `json:"pid"`
-					Name  string `json:"name"`
-					Argv0 string `json:"argv0"`
-					Cwd   string `json:"cwd"`
-				} `json:"foreground_processes"`
-			} `json:"process_info"`
-		} `json:"result"`
-	}
-	if json.Unmarshal(out, &got) != nil {
-		return 0, nil
-	}
-	pi := got.Result.ProcessInfo
-	for _, fp := range pi.ForegroundProcesses {
-		var argv []string
-		if fp.Argv0 != "" {
-			argv = append(argv, fp.Argv0)
-		}
-		fg = append(fg, procInfo{PID: fp.PID, Exe: fp.Name, Argv: argv, Cwd: fp.Cwd})
-	}
-	return pi.ShellPID, fg
 }
 
 // herdrFocusWalkMax bounds a walk to the picked pane: a split tree is finite

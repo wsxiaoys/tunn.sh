@@ -217,92 +217,6 @@ void main() {
     });
   });
 
-  group('TerminalTabCountButton (Chat composer)', () {
-    Widget standalone(_TabsController session, VoidCallback onPressed) =>
-        MaterialApp(
-          home: Scaffold(
-            body: Center(
-              child: TerminalTabCountButton(
-                session: session,
-                palette: palette,
-                brightness: brightness,
-                onPressed: onPressed,
-              ),
-            ),
-          ),
-        );
-
-    testWidgets('a borderless 44x48 tap target carrying TerminalTabBadge [N]', (
-      tester,
-    ) async {
-      final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
-      addTearDown(session.dispose);
-      var taps = 0;
-      await tester.pumpWidget(standalone(session, () => taps++));
-
-      final button = find.byKey(terminalTabCountButtonKey);
-      final size = tester.getSize(button);
-      // Matches the 48pt composer row height with a 44pt HIG hit target.
-      expect(size, const Size(44, 48));
-
-      // Carries the same [N] badge as the terminal key bar directly on the
-      // composer bar, with no outer shell or keycap.
-      expect(
-        find.descendant(of: button, matching: find.byType(Ink)),
-        findsNothing,
-      );
-      expect(
-        find.descendant(of: button, matching: find.byType(TerminalTabBadge)),
-        findsOneWidget,
-      );
-      final count = session.tabs.length;
-      expect(
-        find.descendant(of: button, matching: find.text('$count')),
-        findsOneWidget,
-      );
-
-      // The dot's cutout ring matches the composer bar's panel surface.
-      final dot = find.byKey(terminalTabAlertDotKey);
-      expect(find.descendant(of: button, matching: dot), findsOneWidget);
-      expect(
-        tester.widget<AgentStatusDot>(dot).ring,
-        palette.panelFor(brightness),
-      );
-      expect(tester.getRect(button).contains(tester.getCenter(dot)), isTrue);
-
-      await tester.tap(button);
-      expect(taps, 1);
-    });
-
-    testWidgets('one width for every count: 1, 9, 12, 99+', (tester) async {
-      Size? first;
-      for (final n in [1, 9, 12, 140]) {
-        final session = _TabsController(
-          muxer: 'herdr',
-          tabs: [
-            for (var i = 0; i < n; i++)
-              TerminalTab(id: 't$i', title: 'tab $i', active: i == 0),
-          ],
-        );
-        addTearDown(session.dispose);
-        await tester.pumpWidget(standalone(session, () {}));
-        final size = tester.getSize(find.byKey(terminalTabCountButtonKey));
-        first ??= size;
-        expect(size, first, reason: '$n tabs');
-        expect(find.text(n > 99 ? '99+' : '$n'), findsOneWidget);
-        expect(tester.takeException(), isNull);
-      }
-    });
-
-    testWidgets('collapses on a plain shell', (tester) async {
-      final session = _TabsController(muxer: '', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(standalone(session, () {}));
-      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
-      expect(find.byType(Ink), findsNothing);
-    });
-  });
-
   group('header', () {
     testWidgets('no longer carries [N] or a keyboard-hide glyph', (
       tester,
@@ -514,40 +428,12 @@ void main() {
       expect(session.calls, [(TerminalTabAction.newTab, null, '', 'claude')]);
     });
 
-    testWidgets('Agent prefers the focused tab\'s detected agent', (
-      tester,
-    ) async {
-      final session = _TabsController(
-        muxer: 'zellij',
-        tabs: const [
-          TerminalTab(id: '@1', title: 'pi', harness: 'pi'),
-          TerminalTab(id: '@2', title: 'codex', active: true, harness: 'codex'),
-        ],
-      );
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
-      await tester.pumpAndSettle();
-
-      // The focused tab's agent is the default, ahead of the alphabetical one.
-      expect(find.text('Codex'), findsOneWidget);
-      await tester.tap(find.byKey(terminalNewTabAgentKey));
-      await tester.pumpAndSettle();
-
-      expect(session.calls, [(TerminalTabAction.newTab, null, '', 'codex')]);
-    });
-
     testWidgets(
       'the Agent dropdown leads with the default, then alphabetical',
       (tester) async {
         final session = _TabsController(
           muxer: 'zellij',
-          tabs: const [
-            TerminalTab(id: '@1', title: 'pi', active: true, harness: 'pi'),
-          ],
+          tabs: _zellijTabs,
         );
         addTearDown(session.dispose);
         await tester.pumpWidget(page(session));
@@ -559,16 +445,17 @@ void main() {
         await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
         await tester.pumpAndSettle();
 
-        // The detected agent leads, the rest stay alphabetical, and the default
+        // The default agent leads, the rest stay alphabetical, and the default
         // carries the check.
         double dy(String harness) =>
             tester.getTopLeft(find.byKey(terminalNewTabHarnessKey(harness))).dy;
-        expect(dy('pi'), lessThan(dy('claude')));
-        expect(dy('claude'), lessThan(dy('codex')));
+        expect(dy('claude'), lessThan(dy('antigravity')));
+        expect(dy('antigravity'), lessThan(dy('codex')));
         expect(dy('codex'), lessThan(dy('opencode')));
+        expect(dy('opencode'), lessThan(dy('pi')));
         expect(
           find.descendant(
-            of: find.byKey(terminalNewTabHarnessKey('pi')),
+            of: find.byKey(terminalNewTabHarnessKey('claude')),
             matching: find.byIcon(Icons.check_rounded),
           ),
           findsOneWidget,
@@ -776,31 +663,9 @@ void main() {
   });
 
   group('defaultNewTabHarness', () {
-    test('prefers the focused tab, then any tab, then falls back to claude', () {
-      final focused = _TabsController(
-        muxer: 'zellij',
-        tabs: const [
-          TerminalTab(id: '@1', title: 'pi', harness: 'pi'),
-          TerminalTab(id: '@2', title: 'codex', active: true, harness: 'codex'),
-        ],
-      );
-      addTearDown(focused.dispose);
-      expect(defaultNewTabHarness(focused).harness, 'codex');
-
-      final anyTab = _TabsController(
-        muxer: 'zellij',
-        tabs: const [
-          TerminalTab(id: '@1', title: 'shell'),
-          TerminalTab(id: '@2', title: 'opencode', harness: 'opencode'),
-        ],
-      );
-      addTearDown(anyTab.dispose);
-      expect(defaultNewTabHarness(anyTab).harness, 'opencode');
-
+    test('falls back to claude when no availableHarnesses are advertised', () {
       final shell = _TabsController(muxer: '', tabs: const []);
       addTearDown(shell.dispose);
-      // The agent layer is muxer-only: with no muxer at all there is no
-      // detected agent, so the picker offers the first launchable one.
       expect(defaultNewTabHarness(shell).harness, 'claude');
 
       final none = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
@@ -808,23 +673,7 @@ void main() {
       expect(defaultNewTabHarness(none).harness, 'claude');
     });
 
-    test('ignores an agent the client cannot launch', () {
-      final session = _TabsController(
-        muxer: 'zellij',
-        tabs: const [
-          TerminalTab(
-            id: '@1',
-            title: 'gemini',
-            active: true,
-            harness: 'gemini',
-          ),
-        ],
-      );
-      addTearDown(session.dispose);
-      expect(defaultNewTabHarness(session).harness, 'claude');
-    });
-
-    test('uses node-advertised availableHarnesses when present', () {
+    test('uses the first node-advertised availableHarnesses entry when present', () {
       final advertised = _TabsController(
         muxer: 'zellij',
         tabs: _zellijTabs,
@@ -836,19 +685,6 @@ void main() {
       addTearDown(advertised.dispose);
       expect(defaultNewTabHarness(advertised).harness, 'codex');
       expect(defaultNewTabHarness(advertised).label, 'Codex');
-
-      final matchingTab = _TabsController(
-        muxer: 'zellij',
-        tabs: const [
-          TerminalTab(id: '@1', title: 'pi', active: true, harness: 'pi'),
-        ],
-        availableHarnesses: const [
-          TermHarness(id: 'codex', label: 'Codex'),
-          TermHarness(id: 'pi', label: 'Pi'),
-        ],
-      );
-      addTearDown(matchingTab.dispose);
-      expect(defaultNewTabHarness(matchingTab).harness, 'pi');
     });
 
     testWidgets(

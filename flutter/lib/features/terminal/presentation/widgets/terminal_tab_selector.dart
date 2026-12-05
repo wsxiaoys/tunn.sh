@@ -9,12 +9,6 @@ import 'package:flutter/services.dart';
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
 
-/// The Chat composer's `[N]` button: a borderless 44×48 tap target sitting
-/// flush on the composer bar, centred on a 24pt [TerminalTabBadge]. One fixed
-/// width for every count, so the field beside it never moves.
-const double _composerTabSlotWidth = 44;
-const double _composerTabSlotHeight = 48;
-
 /// The tab selector bottom sheet.
 const terminalTabSelectorKey = Key('terminalTabSelector');
 
@@ -131,9 +125,8 @@ class AgentStatusDot extends StatelessWidget {
 }
 
 /// The `[N]` badge itself: the muxer's tab count in a rounded square, plus the
-/// coral corner dot when a background tab's agent is blocked. Shared by the
-/// key bar's `[N]` keycap and the Chat composer's circular
-/// [TerminalTabCountButton].
+/// coral corner dot when a background tab's agent is blocked. Drawn by the
+/// key bar's `[N]` keycap.
 class TerminalTabBadge extends StatelessWidget {
   const TerminalTabBadge({
     required this.session,
@@ -159,8 +152,8 @@ class TerminalTabBadge extends StatelessWidget {
   /// The surface the badge sits on, used to cut the alert dot out cleanly.
   final Color ring;
 
-  /// The badge's box metrics. The key bar's `[N]` keeps the small defaults; the
-  /// Chat composer scales them up so the count matches its row.
+  /// The badge's box metrics. The key bar's `[N]` uses the small defaults; a
+  /// larger badge scales them up so the count matches its row.
   final double height;
   final double minWidth;
   final double radius;
@@ -212,85 +205,6 @@ class TerminalTabBadge extends StatelessWidget {
           ),
         ),
       ],
-    );
-  }
-}
-
-/// The Chat composer's `[N]`: a borderless tap target beside the input capsule
-/// carrying the same [TerminalTabBadge] as the terminal key bar, with no outer
-/// ring or shell around the badge.
-/// Renders nothing for a plain shell or a muxer with no tabs, so it never costs
-/// a pixel when there is nothing to switch to.
-class TerminalTabCountButton extends StatelessWidget {
-  const TerminalTabCountButton({
-    required this.session,
-    required this.palette,
-    required this.brightness,
-    required this.onPressed,
-    super.key,
-  });
-
-  final TerminalSessionController session;
-  final AppPalette palette;
-  final Brightness brightness;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    if (!session.hasTabs) {
-      return const SizedBox.shrink();
-    }
-    final foreground = Color.lerp(
-      palette.mutedForegroundFor(brightness),
-      palette.foregroundFor(brightness),
-      0.5,
-    )!;
-    final barSurface = palette.panelFor(brightness);
-    final alert = session.hasBackgroundBlockedTab;
-    final count = session.tabs.length;
-    final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
-    return Tooltip(
-      message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
-      child: Semantics(
-        button: true,
-        label: alert
-            ? 'Tabs, $count open, a tab needs input'
-            : 'Tabs, $count open',
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            key: terminalTabCountButtonKey,
-            onTap: onPressed,
-            customBorder: const CircleBorder(),
-            child: SizedBox(
-              width: _composerTabSlotWidth,
-              height: _composerTabSlotHeight,
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: FittedBox(
-                    // `99+` is the widest count; shrink if needed rather than
-                    // widening the slot.
-                    fit: BoxFit.scaleDown,
-                    child: TerminalTabBadge(
-                      session: session,
-                      palette: palette,
-                      brightness: brightness,
-                      foreground: foreground,
-                      ring: barSurface,
-                      height: 24,
-                      minWidth: 24,
-                      radius: 6.5,
-                      fontSize: 12.5,
-                      padding: 4.5,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -385,32 +299,10 @@ List<TerminalHarnessChoice> _harnessChoices(TerminalSessionController session) {
   return [for (final h in reported) TerminalHarnessChoice(h.id, h.label)];
 }
 
-/// The agent a new tab starts by default: the coding agent detected across the
-/// node's tabs — the focused tab first, then the rest in order — or the first
-/// available agent when none is detected.
+/// The agent a new tab starts by default: the first available agent.
 TerminalHarnessChoice defaultNewTabHarness(TerminalSessionController session) {
-  final choices = _harnessChoices(session);
-  final focused = session.activeTab?.harness ?? '';
-  if (focused.isNotEmpty) {
-    return _agentChoice(focused, choices);
-  }
-  for (final tab in session.tabs) {
-    if (tab.harness.isNotEmpty) {
-      return _agentChoice(tab.harness, choices);
-    }
-  }
-  return choices.first;
+  return _harnessChoices(session).first;
 }
-
-/// The dropdown entry for [harness], or the first agent when the node reports
-/// an agent the client cannot launch.
-TerminalHarnessChoice _agentChoice(
-  String harness,
-  List<TerminalHarnessChoice> choices,
-) => choices.firstWhere(
-  (choice) => choice.harness == harness,
-  orElse: () => choices.first,
-);
 
 /// Asks which harness to start in the new tab, returning its wire value (`''`
 /// for a plain shell, else an agent) or null when the picker is dismissed.

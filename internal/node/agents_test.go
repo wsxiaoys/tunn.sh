@@ -19,40 +19,35 @@ func TestAgentObserverSnapshotAndSince(t *testing.T) {
 	obs.now = func() time.Time { return now }
 
 	tabs := []Tab{
-		// Plain shell: omitted.
+		// Plain shell (no OSC 7501 status): omitted.
 		{ID: "shell-1", Title: "zsh"},
-		// Harness only, no OSC 7501 status: included with state=idle.
-		{ID: "p1", Title: "claude-tab", Workspace: "ws-1", WorkspaceLabel: "api", Harness: "claude"},
-		// OSC 7501 idle without harness: included.
-		{ID: "p2", Title: "custom", Status: &AgentStatus{State: "idle", Msg: "secret msg"}},
-		// Harness + blocked/permission with Msg: included, Msg omitted.
-		{ID: "p3", Title: "codex-tab", Harness: "codex", Status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "run rm -rf?"}},
+		// OSC 7501 idle with workspace label: included, Msg omitted.
+		{ID: "p1", Title: "claude-tab", Workspace: "ws-1", WorkspaceLabel: "api", Status: &AgentStatus{State: "idle", Msg: "secret msg"}},
+		// OSC 7501 blocked/permission with Msg: included, Msg omitted.
+		{ID: "p3", Title: "codex-tab", Status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "run rm -rf?"}},
 	}
 
 	got := obs.buildSnapshot(tabs)
-	if len(got) != 3 {
-		t.Fatalf("len(snapshot) = %d, want 3: %+v", len(got), got)
+	if len(got) != 2 {
+		t.Fatalf("len(snapshot) = %d, want 2: %+v", len(got), got)
 	}
-	if got[0].Tab != "p1" || got[0].Harness != "claude" || got[0].State != "idle" || got[0].Kind != "" || got[0].WorkspaceLabel != "api" || got[0].Since != "2026-12-04T12:00:00Z" {
+	if got[0].Tab != "p1" || got[0].State != "idle" || got[0].Kind != "" || got[0].WorkspaceLabel != "api" || got[0].Since != "2026-12-04T12:00:00Z" {
 		t.Errorf("got[0] = %+v", got[0])
 	}
-	if got[1].Tab != "p2" || got[1].Harness != "" || got[1].State != "idle" || got[1].Since != "2026-12-04T12:00:00Z" {
+	if got[1].Tab != "p3" || got[1].State != "blocked" || got[1].Kind != "permission" || got[1].Since != "2026-12-04T12:00:00Z" {
 		t.Errorf("got[1] = %+v", got[1])
-	}
-	if got[2].Tab != "p3" || got[2].Harness != "codex" || got[2].State != "blocked" || got[2].Kind != "permission" || got[2].Since != "2026-12-04T12:00:00Z" {
-		t.Errorf("got[2] = %+v", got[2])
 	}
 
 	// Advance clock by 5 minutes; title changes on p1, kind changes on p3.
 	now = now.Add(5 * time.Minute)
 	tabs[1].Title = "claude-renamed"
-	tabs[3].Status = &AgentStatus{State: "blocked", Kind: "question"}
+	tabs[2].Status = &AgentStatus{State: "blocked", Kind: "question"}
 	got2 := obs.buildSnapshot(tabs)
 	if got2[0].Since != "2026-12-04T12:00:00Z" {
 		t.Errorf("p1 since changed on title-only edit: %s", got2[0].Since)
 	}
-	if got2[2].Since != "2026-12-04T12:05:00Z" || got2[2].Kind != "question" {
-		t.Errorf("p3 since did not update on kind change: %+v", got2[2])
+	if got2[1].Since != "2026-12-04T12:05:00Z" || got2[1].Kind != "question" {
+		t.Errorf("p3 since did not update on kind change: %+v", got2[1])
 	}
 }
 
@@ -111,7 +106,7 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 
 	// Agent appears -> debounced snapshot with seq=2.
 	mu.Lock()
-	current = []Tab{{ID: "p1", Title: "work", Harness: "claude", Status: &AgentStatus{State: "working"}}}
+	current = []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}
 	mu.Unlock()
 
 	select {

@@ -1,5 +1,4 @@
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
@@ -28,21 +27,6 @@ abstract interface class SshSessionAux {
     String? id,
     String? workspace,
     String? harness,
-  });
-
-  /// The coding-agent conversation bound to tab [tabId] (empty: the active
-  /// tab) since [cursor]; null when the node is unreachable or does not know
-  /// the op.
-  Future<ConversationSnapshot?> fetchConversation({
-    String? tabId,
-    String? cursor,
-    String? sessionId,
-  });
-
-  /// Sends [text] to the agent on tab [tabId] as one submitted prompt.
-  Future<ConversationSendResult> sendConversationPrompt(
-    String text, {
-    String? tabId,
   });
 
   /// Runs one non-interactive command on the same SSH connection.

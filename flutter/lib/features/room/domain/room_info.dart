@@ -97,7 +97,6 @@ class RoomAgent {
     this.title = '',
     this.workspace = '',
     this.workspaceLabel = '',
-    this.harness = '',
     this.since = '',
   });
 
@@ -115,9 +114,6 @@ class RoomAgent {
 
   /// The workspace's human label; empty when unspecified.
   final String workspaceLabel;
-
-  /// The coding agent harness (`claude`, `codex`, `opencode`, `pi`, …).
-  final String harness;
 
   /// RFC3339 timestamp of the last state transition, or empty.
   final String since;
@@ -145,7 +141,6 @@ class RoomAgent {
     final title = json['title'];
     final workspace = json['workspace'];
     final workspaceLabel = json['workspace_label'];
-    final harness = json['harness'];
     final since = json['since'];
     return RoomAgent(
       tab: tab,
@@ -153,7 +148,6 @@ class RoomAgent {
       title: title is String ? title : '',
       workspace: workspace is String ? workspace : '',
       workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
-      harness: harness is String ? harness : '',
       since: since is String ? since : '',
     );
   }
@@ -166,18 +160,17 @@ class RoomAgent {
       other.title == title &&
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
-      other.harness == harness &&
       other.since == since;
 
   @override
   int get hashCode =>
-      Object.hash(tab, status, title, workspace, workspaceLabel, harness, since);
+      Object.hash(tab, status, title, workspace, workspaceLabel, since);
 
   @override
   String toString() =>
       'RoomAgent(tab: $tab, status: $status, title: $title, '
       'workspace: $workspace, workspaceLabel: $workspaceLabel, '
-      'harness: $harness, since: $since)';
+      'since: $since)';
 }
 
 /// One node in the room: its name and note always; its platform and host key

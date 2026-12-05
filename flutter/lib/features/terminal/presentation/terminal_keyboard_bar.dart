@@ -74,7 +74,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   @override
   void initState() {
     super.initState();
-    _wasBlocked = widget.controller.conversationStatus?.isBlocked ?? false;
+    _wasBlocked = widget.controller.activeTab?.status?.isBlocked ?? false;
     _lastTabId = widget.controller.activeTab?.id;
     widget.controller.addListener(_handleControllerChanged);
     _listenable = Listenable.merge([
@@ -90,7 +90,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       oldWidget.controller.removeListener(_handleControllerChanged);
       widget.controller.addListener(_handleControllerChanged);
       _dismissedBlockedKeypad = false;
-      _wasBlocked = widget.controller.conversationStatus?.isBlocked ?? false;
+      _wasBlocked = widget.controller.activeTab?.status?.isBlocked ?? false;
       _lastTabId = widget.controller.activeTab?.id;
       _listenable = Listenable.merge([
         widget.controller,
@@ -106,7 +106,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   }
 
   void _handleControllerChanged() {
-    final isBlocked = controller.conversationStatus?.isBlocked ?? false;
+    final isBlocked = controller.activeTab?.status?.isBlocked ?? false;
     final tabId = controller.activeTab?.id;
     if ((_wasBlocked && !isBlocked) || tabId != _lastTabId) {
       _dismissedBlockedKeypad = false;
@@ -176,7 +176,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     return ListenableBuilder(
       listenable: _listenable,
       builder: (context, _) {
-        final isBlocked = controller.conversationStatus?.isBlocked ?? false;
+        final isBlocked = controller.activeTab?.status?.isBlocked ?? false;
         final showBlockedKeypad =
             isBlocked &&
             !keyboardUp &&
@@ -282,7 +282,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   icon: Icons.keyboard_rounded,
                   color: palette.mutedForegroundFor(brightness),
                   onPressed: () {
-                    controller.cancelReturnToChat();
                     if (focusNode.canRequestFocus) {
                       focusNode.requestFocus();
                     }
@@ -367,7 +366,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   iconSize: _toggleIconSize,
                   color: palette.mutedForegroundFor(brightness),
                   onPressed: () {
-                    controller.cancelReturnToChat();
                     setState(() => _dismissedBlockedKeypad = true);
                   },
                 ),

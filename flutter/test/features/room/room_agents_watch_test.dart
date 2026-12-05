@@ -14,7 +14,6 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
-import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -90,19 +89,6 @@ class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
     }
     return state;
   }
-
-  @override
-  Future<ConversationSnapshot?> fetchConversation({
-    String? tabId,
-    String? cursor,
-    String? sessionId,
-  }) async => null;
-
-  @override
-  Future<ConversationSendResult> sendConversationPrompt(
-    String text, {
-    String? tabId,
-  }) async => const ConversationSendResult.refused('unused');
 
   @override
   Future<ExecOutput> exec(
@@ -432,7 +418,6 @@ void main() {
                 RoomAgent(
                   tab: 'pane-2',
                   title: 'fix-bug',
-                  harness: 'claude',
                   status: AgentStatus(
                     state: AgentState.blocked,
                     kind: AgentBlockedKind.permission,
@@ -452,12 +437,10 @@ void main() {
               id: 'pane-1',
               title: 'main',
               active: true,
-              harness: 'claude',
             ),
             TerminalTab(
               id: 'pane-2',
               title: 'fix-bug',
-              harness: 'claude',
               status: AgentStatus(
                 state: AgentState.blocked,
                 kind: AgentBlockedKind.permission,
@@ -498,16 +481,14 @@ void main() {
       // Watch was stopped while TerminalPage is pushed.
       expect(watchSource.handles.first.stopCount, 1);
 
-      // Session is forced into Terminal view (NOT Chat view) and selected pane-2.
-      final session = workspace.activeSession!;
-      expect(session.isChatView, isFalse);
-      expect(session.isOpeningViewPending, isFalse);
+      // Session selected pane-2.
+      expect(workspace.activeSession, isNotNull);
       expect(fakeSession.selectedTabs, contains('pane-2'));
     },
   );
 
   testWidgets(
-    'tapping an agent on an existing session in Chat view switches to Terminal view and selects the tab',
+    'tapping an agent on an existing session reuses the session and selects the tab',
     (tester) async {
       final repository = InMemoryRoomRepository(paired: true);
       final client = FakeRoomClient(
@@ -522,7 +503,6 @@ void main() {
                 RoomAgent(
                   tab: 'pane-2',
                   title: 'fix-bug',
-                  harness: 'claude',
                   status: AgentStatus(
                     state: AgentState.blocked,
                     kind: AgentBlockedKind.permission,
@@ -542,12 +522,10 @@ void main() {
               id: 'pane-1',
               title: 'main',
               active: true,
-              harness: 'claude',
             ),
             TerminalTab(
               id: 'pane-2',
               title: 'fix-bug',
-              harness: 'claude',
               status: AgentStatus(
                 state: AgentState.blocked,
                 kind: AgentBlockedKind.permission,
@@ -577,24 +555,21 @@ void main() {
       );
       await settle(tester);
 
-      // Open the node normally first so the session lands in Chat view.
+      // Open the node normally first.
       await tester.tap(
         find.byKey(const ValueKey('node-status-dot')),
       );
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
       final existingSession = workspace.activeSession!;
-      expect(existingSession.isChatView, isTrue);
 
-      // Return to the Room page while keeping the session alive in Chat view.
+      // Return to the Room page while keeping the session alive.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       expect(find.byType(TerminalPage), findsNothing);
-      expect(existingSession.isChatView, isTrue);
 
-      // Tap the agent row: reuses the existing session, exits Chat view, and
-      // selects pane-2.
+      // Tap the agent row: reuses the existing session and selects pane-2.
       await tester.tap(
         find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
       );
@@ -602,7 +577,6 @@ void main() {
 
       expect(find.byType(TerminalPage), findsOneWidget);
       expect(identical(workspace.activeSession, existingSession), isTrue);
-      expect(existingSession.isChatView, isFalse);
       expect(fakeSession.selectedTabs, ['pane-2']);
     },
   );
@@ -623,7 +597,6 @@ void main() {
                 RoomAgent(
                   tab: 'pane-2',
                   title: 'fix-bug',
-                  harness: 'claude',
                   status: AgentStatus(state: AgentState.working),
                 ),
               ],
@@ -640,7 +613,6 @@ void main() {
               id: 'pane-1',
               title: 'main',
               active: true,
-              harness: 'claude',
             ),
           ],
         ),
@@ -691,9 +663,8 @@ void main() {
             id: 'pane-1',
             title: 'main',
             active: true,
-            harness: 'claude',
           ),
-          TerminalTab(id: 'pane-2', title: 'fix-bug', harness: 'claude'),
+          TerminalTab(id: 'pane-2', title: 'fix-bug'),
         ],
       );
       await tester.pump(const Duration(seconds: 4));
@@ -721,7 +692,6 @@ void main() {
                 RoomAgent(
                   tab: 'pane-2',
                   title: 'fix-bug',
-                  harness: 'claude',
                   status: AgentStatus(state: AgentState.working),
                 ),
               ],
@@ -738,7 +708,6 @@ void main() {
               id: 'pane-1',
               title: 'main',
               active: true,
-              harness: 'claude',
             ),
           ],
         ),
@@ -785,9 +754,8 @@ void main() {
             id: 'pane-1',
             title: 'main',
             active: true,
-            harness: 'claude',
           ),
-          TerminalTab(id: 'pane-2', title: 'fix-bug', harness: 'claude'),
+          TerminalTab(id: 'pane-2', title: 'fix-bug'),
         ],
       );
       await tester.pump(const Duration(seconds: 4));

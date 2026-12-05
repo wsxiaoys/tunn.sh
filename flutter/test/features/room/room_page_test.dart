@@ -829,14 +829,12 @@ void main() {
                 tab: 'w1:p0',
                 title: '1',
                 workspaceLabel: 'backend',
-                harness: 'claude',
                 status: AgentStatus(state: AgentState.working),
               ),
               RoomAgent(
                 tab: 'w2:p0',
                 title: 'webapp',
                 workspaceLabel: 'webapp',
-                harness: 'codex',
                 status: AgentStatus(state: AgentState.working),
               ),
             ],
@@ -848,7 +846,6 @@ void main() {
               RoomAgent(
                 tab: 't-plain',
                 title: 'fix-tests',
-                harness: 'claude',
                 status: AgentStatus(state: AgentState.working),
               ),
             ],

@@ -43,8 +43,6 @@ func (t term) muxQuery(needCwd bool) muxQuery {
 //     tab's folder.
 //   - SelectTab / NewTab / CloseTab: drive the muxer's tabs from a client,
 //     returning the next remembered unit selection for the session.
-//   - TabProcs: returns the shell PID and foreground processes for a tab when
-//     Tabs did not already populate pane PIDs.
 type Muxer interface {
 	Name() string
 	AttachCmd() string
@@ -55,7 +53,6 @@ type Muxer interface {
 	SelectTab(ctx context.Context, q muxQuery, id string) (nextUnit string, err error)
 	NewTab(ctx context.Context, q muxQuery, workspace, harness string) (nextUnit string, err error)
 	CloseTab(ctx context.Context, q muxQuery, id string) (nextUnit string, err error)
-	TabProcs(ctx context.Context, q muxQuery, tb Tab) (shellPID int, fg []procInfo)
 }
 
 var muxers = []Muxer{herdrMuxer{}, zellijMuxer{}}
@@ -231,16 +228,12 @@ func (r rawStatus) status() *AgentStatus {
 	return nil
 }
 
-// appendPanePID records a pane's process id once, skipping the unknown ones a
-// listing may carry.
-func appendPanePID(pids []int, pid int) []int {
-	if pid <= 0 {
-		return pids
-	}
-	for _, p := range pids {
-		if p == pid {
-			return pids
+// firstNonEmpty returns the first non-empty string among ss, or "".
+func firstNonEmpty(ss ...string) string {
+	for _, s := range ss {
+		if s != "" {
+			return s
 		}
 	}
-	return append(pids, pid)
+	return ""
 }

@@ -61,10 +61,6 @@ class _ThemeSheet extends StatelessWidget {
                   const SizedBox(height: 10),
                   _ModeSelector(controller: controller),
                   const SizedBox(height: 22),
-                  const TunnSectionLabel('Default view'),
-                  const SizedBox(height: 10),
-                  _DefaultViewSelector(controller: controller),
-                  const SizedBox(height: 22),
                   const TunnSectionLabel('Terminal'),
                   const SizedBox(height: 10),
                   _TerminalAppearanceControls(controller: controller),
@@ -129,47 +125,6 @@ class _ModeSelector extends StatelessWidget {
       selected: {controller.themeMode},
       onSelectionChanged: (selection) =>
           controller.setThemeMode(selection.single),
-    );
-  }
-}
-
-class _DefaultViewSelector extends StatelessWidget {
-  const _DefaultViewSelector({required this.controller});
-
-  final ThemeController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        SegmentedButton<DefaultView>(
-          segments: [
-            for (final view in DefaultView.values)
-              ButtonSegment(
-                value: view,
-                icon: Icon(
-                  view == DefaultView.chat
-                      ? Icons.chat_bubble_outline_rounded
-                      : Icons.terminal_rounded,
-                ),
-                label: Text(view.label),
-              ),
-          ],
-          selected: {controller.defaultView},
-          onSelectionChanged: (selection) =>
-              controller.setDefaultView(selection.single),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          controller.defaultView.description,
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: colorScheme.onSurfaceVariant,
-          ),
-        ),
-      ],
     );
   }
 }

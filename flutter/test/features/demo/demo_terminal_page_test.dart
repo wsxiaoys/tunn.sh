@@ -1,12 +1,9 @@
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:flutter/material.dart';
@@ -27,21 +24,8 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   WakelockPlusPlatformInterface.instance = _NoopWakelock();
 
-  /// Loaded appearance preferences for the demo. The two terminal tests pin the
-  /// Default view to the terminal (the Chat view is exercised on its own below);
-  /// the demo's own default is Appearances's, which is Chat.
-  Future<ThemeController> loadedThemeController({
-    DefaultView defaultView = DefaultView.terminal,
-  }) async {
-    final controller = ThemeController(
-      InMemoryThemePreferences(
-        ThemePreferences(
-          themeMode: ThemeMode.system,
-          palette: AppPalette.catppuccin,
-          defaultView: defaultView,
-        ),
-      ),
-    );
+  Future<ThemeController> loadedThemeController() async {
+    final controller = ThemeController(InMemoryThemePreferences());
     await controller.load();
     return controller;
   }
@@ -96,23 +80,6 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
 
     expect(terminalText(tester), contains('uname -a'));
-  });
-
-  testWidgets('the demo opens in the Chat view when Default view is Chat', (
-    tester,
-  ) async {
-    final themeController = await loadedThemeController(
-      defaultView: DefaultView.chat,
-    );
-    await tester.pumpWidget(
-      MaterialApp(home: DemoTerminalPage(themeController: themeController)),
-    );
-    await settleDemo(tester);
-
-    // The demo's shell reports a coding agent, so chat-first lands in the Chat
-    // view; the terminal stays mounted underneath it.
-    expect(find.byType(TerminalConversationView), findsOneWidget);
-    expect(find.byType(TerminalSurface), findsOneWidget);
   });
 
   testWidgets('the room store is unchanged around the demo screen', (

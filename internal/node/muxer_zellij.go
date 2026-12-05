@@ -19,10 +19,6 @@ func (zellijMuxer) StripEnv(key string) bool {
 
 func (zellijMuxer) ChildEnv() []string { return nil }
 
-func (zellijMuxer) TabProcs(context.Context, muxQuery, Tab) (int, []procInfo) {
-	return 0, nil
-}
-
 // zellijSession extracts the target session name from a node --shell command,
 // or "" when the command does not name one.
 //
@@ -126,14 +122,6 @@ type zellijPane struct {
 	rawStatus
 }
 
-// procID is the pane's process id, in whichever field the listing names it.
-func (p zellijPane) procID() int {
-	if p.PID > 0 {
-		return p.PID
-	}
-	return p.PanePID
-}
-
 // paneStatus returns the pane's rolled-up AgentStatus, preferring Zellij
 // 0.46+'s program_status[] (normalizing PascalCase state/kind to lowercase)
 // and falling back to rawStatus for older shapes.
@@ -148,22 +136,6 @@ func (p zellijPane) paneStatus() *AgentStatus {
 		return stat
 	}
 	return p.rawStatus.status()
-}
-
-// paneHarness returns the display harness name reported on this pane,
-// checking program_status[].app first (normalizing registered agents and
-// passing unknown OSC 7501 app names through for read-only display) and
-// falling back to pane_command.
-func (p zellijPane) paneHarness() string {
-	for _, ps := range p.ProgramStatus {
-		if h := displayHarness(ps.App); h != "" {
-			return h
-		}
-	}
-	if fields := strings.Fields(p.PaneCommand); len(fields) > 0 {
-		return classifyProc(fields[0], fields)
-	}
-	return ""
 }
 
 // zellijPanes reads `zellij action list-panes --json`. Recent zellij prints a
@@ -206,8 +178,7 @@ func (zellijMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) 
 
 // zellijTabsParse folds zellij's non-plugin panes into tabs — one per tab_id,
 // in first-seen order — with each tab's OSC 7501 status rolled up from its
-// panes (blocked > error > working > done > idle), harness populated from
-// program_status[].app or pane_command when present, and returns the focused
+// panes (blocked > error > working > done > idle), and returns the focused
 // pane's folder. Zellij tabs have no workspace, so that field stays empty. A
 // zellij version that reports no status leaves every tab's status nil, never
 // guessed.
@@ -228,12 +199,6 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		if st := p.paneStatus(); st != nil {
 			tabs[i].Status = higherStatus(tabs[i].Status, st)
 		}
-		if tabs[i].Harness == "" {
-			if h := p.paneHarness(); h != "" {
-				tabs[i].Harness = h
-			}
-		}
-		tabs[i].panes = appendPanePID(tabs[i].panes, p.procID())
 		if !p.Focused {
 			continue
 		}

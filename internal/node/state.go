@@ -35,24 +35,9 @@ type Tab struct {
 	WorkspaceLabel string       `json:"workspace_label,omitempty"`
 	Active         bool         `json:"active"`
 	Status         *AgentStatus `json:"status,omitempty"`
-	// Harness names the coding agent detected in this tab ("claude",
-	// "codex", "opencode", "pi", "antigravity"), or is omitted when none
-	// is proven. Detection reads process metadata only — never a
-	// transcript file — so a state poll stays cheap.
-	Harness string `json:"harness,omitempty"`
 
-	// panes holds the tab's pane PIDs as the muxer reported them. It never
-	// reaches a client: it only feeds harness detection.
-	panes []int
-	// sessionPath is a direct transcript file path reported by the muxer
-	// (herdr's agent_session with kind="path"). Unexported; bypasses process
-	// tree / cwd guessing when set.
-	sessionPath string
-	// nativeID is the muxer's internal pane identifier, passed back to
-	// Muxer.TabProcs when Tabs did not populate pane PIDs.
-	nativeID string
-	// paneCwd is the tab's focused pane cwd, used as a fallback when
-	// resolving a session on non-Linux hosts.
+	// paneCwd is the tab's focused pane cwd, used to report the active
+	// unit's folder.
 	paneCwd string
 }
 
@@ -85,45 +70,18 @@ type tabRequest struct {
 // termState samples one terminal for a client's poll. The folder comes from
 // the muxer's tab listing when it can name one and from the terminal's own
 // process (procTermCwd) otherwise — the muxer is not asked a second time for
-// what its tab query already answered. Agent status and harness ride on the
-// muxer's tabs — the agent layer is muxer-only.
-//
-// The harness is filled from process metadata alone (never a transcript
-// file), so a poll stays cheap and never touches the disk for a conversation.
+// what its tab query already answered. Agent status rides on the muxer's
+// tabs — the agent layer is muxer-only.
 func termState(ctx context.Context, t term) TermState {
 	st := TermState{Stats: stats()}
 	q := t.muxQuery(true)
 	if m := activeMuxer(ctx, q); m != nil {
 		st.Muxer = m.Name()
 		st.Tabs, st.Cwd, _ = m.Tabs(ctx, q)
-		detectTabHarness(ctx, st.Tabs)
 		st.Harnesses = availableHarnesses()
 	}
 	if st.Cwd == "" {
 		st.Cwd = procTermCwd(ctx, t)
 	}
 	return st
-}
-
-// detectTabHarness fills each tab's Harness from the process trees of the
-// panes the muxer named. A tab whose panes the muxer did not name stays
-// unlabelled: an unproven harness is omitted, never guessed.
-func detectTabHarness(ctx context.Context, tabs []Tab) {
-	need := false
-	for i := range tabs {
-		if tabs[i].Harness == "" && len(tabs[i].panes) > 0 {
-			need = true
-			break
-		}
-	}
-	if !need {
-		return
-	}
-	snap := procSnapshot(ctx)
-	for i := range tabs {
-		if tabs[i].Harness != "" || len(tabs[i].panes) == 0 {
-			continue
-		}
-		tabs[i].Harness = detectHarness(snap, tabs[i].panes...)
-	}
 }

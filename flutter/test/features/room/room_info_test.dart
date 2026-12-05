@@ -69,7 +69,7 @@ void main() {
           '{"room":"ab12","self":"meng","nodes":['
           '{"name":"laptop","online":true,"agents":['
           '{"tab":"pane-1","title":"claude fix","workspace":"ws1",'
-          '"workspace_label":"backend","harness":"claude","state":"blocked",'
+          '"workspace_label":"backend","state":"blocked",'
           '"kind":"permission","since":"2026-12-04T12:00:00Z"},'
           '{"tab":"pane-2","title":"codex","state":"working","kind":"permission"},'
           '{"tab":"","title":"no-tab","state":"working"},'
@@ -87,7 +87,6 @@ void main() {
       expect(agents[0].title, 'claude fix');
       expect(agents[0].workspace, 'ws1');
       expect(agents[0].workspaceLabel, 'backend');
-      expect(agents[0].harness, 'claude');
       expect(agents[0].state, AgentState.blocked);
       expect(agents[0].kind, AgentBlockedKind.permission);
       expect(agents[0].since, '2026-12-04T12:00:00Z');

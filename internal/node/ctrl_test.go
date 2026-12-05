@@ -253,7 +253,7 @@ func TestCtrlStatePlainShellHasNoAgentStatus(t *testing.T) {
 	if err := json.Unmarshal([]byte(reply), &got); err != nil {
 		t.Fatalf("state reply not JSON: %v", err)
 	}
-	for _, key := range []string{"status", "harness", "muxer", "tabs"} {
+	for _, key := range []string{"status", "muxer", "tabs"} {
 		if _, ok := got[key]; ok {
 			t.Errorf("a plain shell reported %q: %s", key, reply)
 		}

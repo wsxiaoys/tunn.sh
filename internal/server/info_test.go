@@ -525,12 +525,12 @@ func TestWriteInfoAndJSONAgents(t *testing.T) {
 	}
 	agents := map[string][]proto.Agent{
 		"g": {
-			{Tab: "p1", Title: "train", Harness: "claude", State: "working", Since: "2026-12-04T12:00:00Z"},
-			{Tab: "p2", Title: "review", Harness: "codex", State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
+			{Tab: "p1", Title: "train", State: "working", Since: "2026-12-04T12:00:00Z"},
+			{Tab: "p2", Title: "review", State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
 		},
 		// Even if an offline key somehow appeared in the map, offline nodes must not show it.
 		"m": {
-			{Tab: "p9", Title: "stale", Harness: "claude", State: "idle", Since: "2026-12-04T11:00:00Z"},
+			{Tab: "p9", Title: "stale", State: "idle", Since: "2026-12-04T11:00:00Z"},
 		},
 	}
 
@@ -541,7 +541,7 @@ func TestWriteInfoAndJSONAgents(t *testing.T) {
 box   linux/amd64      ssh tunn.sh+box
 
 gpu   linux/amd64      ssh tunn.sh+gpu
-  agents: claude (working · train), codex (blocked/permission · review)
+  agents: train (working), review (blocked/permission)
 
 mac   offline
 `
@@ -695,7 +695,7 @@ func TestCmdInfoWatch(t *testing.T) {
 		Type: proto.TypeAgents,
 		Seq:  1,
 		Agents: []proto.Agent{{
-			Tab: "p1", Title: "fix", Harness: "claude", State: "working", Since: "2026-12-04T12:00:00Z",
+			Tab: "p1", Title: "fix", State: "working", Since: "2026-12-04T12:00:00Z",
 		}},
 	}); err != nil {
 		t.Fatal(err)

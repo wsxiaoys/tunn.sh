@@ -68,10 +68,10 @@ func newAgentObserver(shell string, log io.Writer) *agentObserver {
 	return o
 }
 
-// sampleMuxerTabs queries the configured muxer's tabs and detects harnesses
-// using the existing muxer sampling path. Returns nil, nil when the node has no
-// active muxer, and a non-nil error when the muxer command failed so the caller
-// skips the snapshot instead of dropping live since timestamps.
+// sampleMuxerTabs queries the configured muxer's tabs using the existing
+// muxer sampling path. Returns nil, nil when the node has no active muxer, and
+// a non-nil error when the muxer command failed so the caller skips the
+// snapshot instead of dropping live since timestamps.
 func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
 	q := muxQuery{shell: shell, needCwd: false}
 	m := activeMuxer(ctx, q)
@@ -82,7 +82,6 @@ func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
 	if err != nil {
 		return nil, err
 	}
-	detectTabHarness(ctx, tabs)
 	return tabs, nil
 }
 
@@ -110,25 +109,22 @@ func (o *agentObserver) control() *proto.Conn {
 }
 
 // buildSnapshot converts sampled muxer tabs into the contract's proto.Agent
-// slice: every tab with a detected harness OR a non-nil OSC 7501 status
-// (including idle). Per-tab since is updated only when state or kind changes.
-// AgentStatus.Msg is never included.
+// slice: every tab with a non-nil OSC 7501 status (including idle). Per-tab
+// since is updated only when state or kind changes. AgentStatus.Msg is never
+// included.
 func (o *agentObserver) buildSnapshot(tabs []Tab) []proto.Agent {
 	now := o.now().UTC()
 	out := make([]proto.Agent, 0)
 	seen := make(map[string]bool, len(tabs))
 
 	for _, tb := range tabs {
-		if tb.Harness == "" && tb.Status == nil {
+		if tb.Status == nil {
 			continue
 		}
-		state := "idle"
+		state := tb.Status.State
 		kind := ""
-		if tb.Status != nil {
-			state = tb.Status.State
-			if state == "blocked" {
-				kind = tb.Status.Kind
-			}
+		if state == "blocked" {
+			kind = tb.Status.Kind
 		}
 		seen[tb.ID] = true
 		prev, ok := o.since[tb.ID]
@@ -143,7 +139,6 @@ func (o *agentObserver) buildSnapshot(tabs []Tab) []proto.Agent {
 			Title:          tb.Title,
 			Workspace:      tb.Workspace,
 			WorkspaceLabel: tb.WorkspaceLabel,
-			Harness:        tb.Harness,
 			State:          state,
 			Kind:           kind,
 			Since:          at.Format(time.RFC3339),

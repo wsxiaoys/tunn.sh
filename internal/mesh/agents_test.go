@@ -31,7 +31,7 @@ func TestLocalDirectoryAgentsParity(t *testing.T) {
 
 	// Watch() wakes on a TypeAgents update.
 	w := m.Watch()
-	want := []proto.Agent{{Tab: "t1", Title: "build", Harness: "claude", State: "working", Since: "2026-12-04T12:00:00Z"}}
+	want := []proto.Agent{{Tab: "t1", Title: "build", State: "working", Since: "2026-12-04T12:00:00Z"}}
 	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 2, Agents: want}); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestLocalDirectoryAgentsParity(t *testing.T) {
 	}
 	// Valid seq=4 replaces snapshot.
 	w = m.Watch()
-	want2 := []proto.Agent{{Tab: "t1", Title: "build", Harness: "claude", State: "done", Since: "2026-12-04T12:05:00Z"}}
+	want2 := []proto.Agent{{Tab: "t1", Title: "build", State: "done", Since: "2026-12-04T12:05:00Z"}}
 	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 4, Agents: want2}); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 
 	wB := edgeB.Watch()
 	snap1 := []proto.Agent{{
-		Tab: "t1", Title: "api", Harness: "claude", State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z",
+		Tab: "t1", Title: "api", State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z",
 	}}
 	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAgents, Seq: 2, Agents: snap1}); err != nil {
 		t.Fatal(err)
@@ -183,7 +183,7 @@ func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
 		t.Fatal(err)
 	}
 	rkey := redisNodeAgentsKey(nodeKey)
-	snap := []proto.Agent{{Tab: "t1", Title: "work", Harness: "claude", State: "working", Since: "2026-12-04T12:00:00Z"}}
+	snap := []proto.Agent{{Tab: "t1", Title: "work", State: "working", Since: "2026-12-04T12:00:00Z"}}
 
 	// Sequence (a): Edge A holds E1 and writes agents; Edge B takes over with E2
 	// and never sends TypeAgents. Even if an older-epoch (E1) agents key exists
@@ -282,7 +282,7 @@ func TestRedisAgentsNoResurrectionAfterRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	rkey := redisNodeAgentsKey(nodeKey)
-	snap := []proto.Agent{{Tab: "t1", Title: "work", Harness: "claude", State: "working", Since: "2026-12-04T12:00:00Z"}}
+	snap := []proto.Agent{{Tab: "t1", Title: "work", State: "working", Since: "2026-12-04T12:00:00Z"}}
 
 	fn := connectLeased(t, edgeA, nodeKey)
 	defer fn.sess.Close()

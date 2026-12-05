@@ -99,7 +99,6 @@ class TerminalTab {
     this.workspaceLabel = '',
     this.active = false,
     this.status,
-    this.harness = '',
   });
 
   /// The muxer-native, opaque id that `select` / `close` address.
@@ -123,11 +122,6 @@ class TerminalTab {
   /// reports none.
   final AgentStatus? status;
 
-  /// The coding agent running in the tab (`claude`, `codex`, `opencode`,
-  /// `pi`, `antigravity`), or empty when none is detected. A non-empty harness
-  /// offers the Chat view.
-  final String harness;
-
   /// Parses one entry of the node's `tabs` list, or null when it carries no
   /// usable id.
   static TerminalTab? fromJson(Object? json) {
@@ -141,7 +135,6 @@ class TerminalTab {
     final title = json['title'];
     final workspace = json['workspace'];
     final workspaceLabel = json['workspace_label'];
-    final harness = json['harness'];
     return TerminalTab(
       id: id,
       title: title is String ? title : '',
@@ -149,7 +142,6 @@ class TerminalTab {
       workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
       active: json['active'] == true,
       status: AgentStatus.fromJson(json['status']),
-      harness: harness is String ? harness : '',
     );
   }
 
@@ -160,7 +152,6 @@ class TerminalTab {
     workspaceLabel: workspaceLabel,
     active: active ?? this.active,
     status: status,
-    harness: harness,
   );
 
   @override
@@ -171,8 +162,7 @@ class TerminalTab {
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
       other.active == active &&
-      other.status == status &&
-      other.harness == harness;
+      other.status == status;
 
   @override
   int get hashCode => Object.hash(
@@ -182,14 +172,13 @@ class TerminalTab {
     workspaceLabel,
     active,
     status,
-    harness,
   );
 
   @override
   String toString() =>
       'TerminalTab(id: $id, title: $title, workspace: $workspace, '
       'workspaceLabel: $workspaceLabel, '
-      'active: $active, status: $status, harness: $harness)';
+      'active: $active, status: $status)';
 }
 
 /// One launchable coding agent advertised by the node on [TermState.harnesses]:

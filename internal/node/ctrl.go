@@ -61,28 +61,11 @@ func (c *connState) tabAction(action, id, workspace, harness string) error {
 	return s.tabAction(action, id, workspace, harness)
 }
 
-// conversation answers one conversation request against the active shell.
-// With no shell there is nothing to read or write, so a fetch reports the
-// conversation unavailable and a send is refused.
-func (c *connState) conversation(ctx context.Context, req convReq) any {
-	c.mu.Lock()
-	s := c.shell
-	c.mu.Unlock()
-	if s == nil {
-		if req.Action == "send" {
-			return convSend{Error: "no active shell"}
-		}
-		return convFetch{}
-	}
-	return s.conversation(ctx, req)
-}
-
 // ctrlProvider is the terminal backing a JSON-lines control stream: either an
 // SSH connection's connState or a web session's webCtrl.
 type ctrlProvider interface {
 	state() TermState
 	tabAction(action, id, workspace, harness string) error
-	conversation(ctx context.Context, req convReq) any
 }
 
 // ctrlMaxLine bounds one control request line (64 KiB).
@@ -107,10 +90,6 @@ func serveCtrl(rw io.ReadWriteCloser, p ctrlProvider) {
 			ID        string `json:"id"`
 			Workspace string `json:"workspace"`
 			Harness   string `json:"harness"`
-			TabID     string `json:"tab_id"`
-			Cursor    string `json:"cursor"`
-			SessionID string `json:"session_id"`
-			Text      string `json:"text"`
 		}
 		if err := json.Unmarshal(line, &req); err != nil {
 			if !writeCtrl(rw, map[string]string{"error": "bad request"}) {
@@ -133,19 +112,6 @@ func serveCtrl(rw io.ReadWriteCloser, p ctrlProvider) {
 				continue
 			}
 			if !writeCtrl(rw, p.state()) {
-				return
-			}
-		case "conversation":
-			ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-			resp := p.conversation(ctx, convReq{
-				Action:    req.Action,
-				TabID:     req.TabID,
-				Cursor:    req.Cursor,
-				SessionID: req.SessionID,
-				Text:      req.Text,
-			})
-			cancel()
-			if !writeCtrl(rw, resp) {
 				return
 			}
 		default:

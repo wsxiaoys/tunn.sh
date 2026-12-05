@@ -375,7 +375,6 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 			Title:          "fix bug",
 			Workspace:      "ws-1",
 			WorkspaceLabel: "api",
-			Harness:        "claude",
 			State:          "blocked",
 			Kind:           "permission",
 			Since:          "2026-12-04T12:00:00Z",
@@ -393,7 +392,6 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 		`"title":"fix bug"`,
 		`"workspace":"ws-1"`,
 		`"workspace_label":"api"`,
-		`"harness":"claude"`,
 		`"state":"blocked"`,
 		`"kind":"permission"`,
 		`"since":"2026-12-04T12:00:00Z"`,
@@ -472,14 +470,12 @@ func TestSanitizeAgentsStripsControlBytes(t *testing.T) {
 			Title:          "build\nforged\x1b[31mred\x00\x7f!",
 			Workspace:      "ws\x1b-1\x7f",
 			WorkspaceLabel: "api\n\x00label",
-			Harness:        "clau\x1b[0mde\n\x00\x7f",
 			State:          "working",
 		},
 		{
-			Tab:     "pane-2",
-			Title:   "fix: build error",
-			Harness: "claude",
-			State:   "idle",
+			Tab:   "pane-2",
+			Title: "fix: build error",
+			State: "idle",
 		},
 	}
 
@@ -501,10 +497,7 @@ func TestSanitizeAgentsStripsControlBytes(t *testing.T) {
 	if a.WorkspaceLabel != "apilabel" {
 		t.Errorf("WorkspaceLabel = %q, want %q", a.WorkspaceLabel, "apilabel")
 	}
-	if a.Harness != "clau[0mde" {
-		t.Errorf("Harness = %q, want %q", a.Harness, "clau[0mde")
-	}
-	for _, field := range []string{a.Tab, a.Title, a.Workspace, a.WorkspaceLabel, a.Harness} {
+	for _, field := range []string{a.Tab, a.Title, a.Workspace, a.WorkspaceLabel} {
 		if strings.ContainsAny(field, "\n\x1b\x00\x7f") {
 			t.Errorf("field %q still contains control bytes", field)
 		}
@@ -561,14 +554,13 @@ func TestSanitizeAgentsValidatesPastCapAndSinceRFC3339(t *testing.T) {
 		Title:          "a\rb\u009bc",
 		Workspace:      "w\rs",
 		WorkspaceLabel: "l\rbl",
-		Harness:        "cl\raude",
 		State:          "idle",
 	}})
 	if !ok || len(got) != 1 {
 		t.Fatalf("SanitizeAgents(CR/C1) = (%+v, %v)", got, ok)
 	}
 	if got[0].Tab != "p1" || got[0].Title != "abc" || got[0].Workspace != "ws" ||
-		got[0].WorkspaceLabel != "lbl" || got[0].Harness != "claude" {
+		got[0].WorkspaceLabel != "lbl" {
 		t.Fatalf("CR/C1 not stripped cleanly: %+v", got[0])
 	}
 }

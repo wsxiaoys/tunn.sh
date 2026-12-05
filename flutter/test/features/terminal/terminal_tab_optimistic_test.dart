@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
@@ -127,8 +126,7 @@ void main() {
       expect(placeholder.active, isTrue);
       expect(placeholder.workspace, 'w1');
       expect(placeholder.workspaceLabel, 'web');
-      expect(placeholder.harness, 'claude');
-      expect(placeholder.title, isNotEmpty);
+      expect(placeholder.title, 'claude');
       expect(controller.activeTab, placeholder);
       expect(controller.tabs.where((tab) => tab.active), hasLength(1));
       expect(
@@ -155,7 +153,6 @@ void main() {
 
       unawaited(controller.newTab(harness: ''));
       expect(controller.tabs.last.title, 'New tab');
-      expect(controller.tabs.last.harness, '');
       expect(controller.tabs.last.workspace, '');
       session.releaseAllTabs();
       await _settle();
@@ -516,7 +513,6 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
             workspace: workspace ?? '',
             workspaceLabel: label,
             active: true,
-            harness: harness ?? '',
           ),
         ];
       case TerminalTabAction.close:
@@ -588,19 +584,6 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
 
   @override
   Future<void> close() async {}
-
-  @override
-  Future<ConversationSnapshot?> fetchConversation({
-    String? tabId,
-    String? cursor,
-    String? sessionId,
-  }) async => null;
-
-  @override
-  Future<ConversationSendResult> sendConversationPrompt(
-    String text, {
-    String? tabId,
-  }) async => const ConversationSendResult.refused('unsupported');
 
   @override
   Future<ExecOutput> exec(

@@ -541,9 +541,7 @@ class _AgentRow extends StatelessWidget {
     final color =
         agentStatusColor(agent.state, palette, brightness) ??
         theme.colorScheme.primary;
-    final tabLabel = agent.title.isNotEmpty
-        ? agent.title
-        : (agent.harness.isNotEmpty ? agent.harness : agent.tab);
+    final tabLabel = agent.title.isNotEmpty ? agent.title : agent.tab;
     final hasWorkspace = agent.workspaceLabel.isNotEmpty;
     final title = hasWorkspace
         ? (tabLabel.isNotEmpty && tabLabel != agent.workspaceLabel

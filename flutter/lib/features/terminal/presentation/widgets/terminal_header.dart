@@ -6,9 +6,6 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_sele
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// The header's Chat / Terminal view toggle.
-const terminalChatToggleKey = Key('terminalChatToggle');
-
 class TerminalHeader extends StatelessWidget {
   const TerminalHeader({
     required this.session,
@@ -19,7 +16,6 @@ class TerminalHeader extends StatelessWidget {
     this.onOpenTabs,
     this.inputLineActive = false,
     this.onToggleKeyboardCompose,
-    this.onToggleChat,
     super.key,
   });
 
@@ -45,20 +41,11 @@ class TerminalHeader extends StatelessWidget {
   /// button.
   final VoidCallback? onToggleKeyboardCompose;
 
-  /// Switches between the terminal and the Chat view. The button shows only
-  /// while the focused tab runs a coding agent, or while the Chat view is
-  /// open; null hides it.
-  final VoidCallback? onToggleChat;
-
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
     final route = session.tunnelRoute;
     final onOpenTabs = this.onOpenTabs;
-    final onToggleChat = this.onToggleChat;
-    final chatView = session.isChatView;
-    final showChatToggle =
-        onToggleChat != null && (chatView || session.activeHarness.isNotEmpty);
     final header = Container(
       // Web parity: no vertical padding — the 48px primary row and the 24px
       // meta row carry their own breathing room, so the header stays 72px tall.
@@ -120,14 +107,6 @@ class TerminalHeader extends StatelessWidget {
                         ? palette.accentFor(brightness)
                         : foreground,
                     onPressed: onToggleKeyboardCompose,
-                  ),
-                if (showChatToggle)
-                  _HeaderViewToggle(
-                    key: terminalChatToggleKey,
-                    chatView: chatView,
-                    palette: palette,
-                    brightness: brightness,
-                    onPressed: onToggleChat,
                   ),
                 if (onOpenFiles != null)
                   _HeaderButton(
@@ -500,80 +479,6 @@ class _HeaderButton extends StatelessWidget {
         minimumSize: const Size(40, 40),
         padding: EdgeInsets.zero,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-    );
-  }
-}
-
-/// The frame drawn inside the header's Chat / Terminal toggle.
-const terminalChatToggleFrameKey = Key('terminalChatToggleFrame');
-
-/// The header's Chat / Terminal view toggle: a compact outlined button (Ovis's
-/// narrow-screen `LensToggle` `is-outlined` treatment). It keeps the 40x40 tap
-/// target of the [_HeaderButton]s beside it but draws a filled, bordered frame
-/// around the glyph, so the view-mode switch reads apart from the unframed
-/// tool actions (Input line, Files). One icon, so it costs the title no more
-/// width than a plain action.
-class _HeaderViewToggle extends StatelessWidget {
-  const _HeaderViewToggle({
-    required this.chatView,
-    required this.palette,
-    required this.brightness,
-    required this.onPressed,
-    super.key,
-  });
-
-  /// Whether the Chat view is showing; the button then offers the terminal.
-  final bool chatView;
-  final AppPalette palette;
-  final Brightness brightness;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = palette.accentFor(brightness);
-    final surface = palette.panelElevatedFor(brightness);
-    // In the Chat view the frame takes a faint accent tint, so the non-default
-    // view is visible at a glance; the terminal state is a neutral surface.
-    final fill = chatView
-        ? Color.alphaBlend(accent.withValues(alpha: 0.14), surface)
-        : surface;
-    // The accent edge is drawn opaque: a translucent one washes out against the
-    // light canvas.
-    final edge = chatView ? accent : palette.borderFor(brightness);
-    return IconButton(
-      tooltip: chatView ? 'Terminal' : 'Chat',
-      color: chatView ? accent : palette.foregroundFor(brightness),
-      iconSize: 18,
-      icon: Container(
-        key: terminalChatToggleFrameKey,
-        width: 32,
-        height: 30,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: fill,
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: edge),
-        ),
-        // The bubble glyph's ink sits high in its em box; nudge the chat-state
-        // icon down so its mass is centred in the frame. The terminal glyph is
-        // already centred and stays put.
-        child: Transform.translate(
-          offset: Offset(0, chatView ? 0 : 1),
-          child: Icon(
-            chatView
-                ? Icons.terminal_rounded
-                : Icons.chat_bubble_outline_rounded,
-          ),
-        ),
-      ),
-      onPressed: onPressed,
-      style: IconButton.styleFrom(
-        fixedSize: const Size(40, 40),
-        minimumSize: const Size(40, 40),
-        padding: EdgeInsets.zero,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
     );
   }

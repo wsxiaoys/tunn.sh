@@ -98,16 +98,14 @@ MarkdownThemeData tunnMarkdownTheme(
   );
 }
 
-/// Markdown rendered the same way everywhere in the app: agent replies in
-/// the Chat view and documents in the file viewer.
+/// Markdown rendered for the terminal file viewer.
 ///
 /// Built on `markdown_engine_flutter`: GFM tables and task lists, footnotes,
 /// syntax-highlighted fences, TeX math, and Mermaid diagrams drawn natively
 /// (pure Dart, no WebView). CJK text wraps per character through the
 /// package's fast text path.
 ///
-/// When [data] grows (a streaming reply re-sent whole on each poll), only
-/// the changed tail is re-parsed.
+/// When [data] grows, only the changed tail is re-parsed.
 class TunnMarkdown extends StatefulWidget {
   const TunnMarkdown({
     required this.data,
@@ -135,8 +133,7 @@ class TunnMarkdown extends StatefulWidget {
   /// `javascript:` and friends are refused by the URL policy first.
   final ValueChanged<String>? onOpenLink;
 
-  /// Whether text can be selected. Off in chat, where a long press copies
-  /// the whole message.
+  /// Whether the rendered text can be selected.
   final bool selectable;
 
   /// Whether the view scrolls itself (lazily, for a long document) or lays

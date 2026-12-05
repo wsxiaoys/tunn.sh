@@ -9,13 +9,11 @@ import (
 	"testing"
 )
 
-// sameTab compares two tabs by their client-visible fields. Tab carries an
-// unexported pane process-id list that never reaches a client, so a Tab struct
-// literal is no longer comparable with ==.
+// sameTab compares two tabs by their client-visible fields.
 func sameTab(a, b Tab) bool {
 	return a.ID == b.ID && a.Title == b.Title && a.Workspace == b.Workspace &&
 		a.WorkspaceLabel == b.WorkspaceLabel &&
-		a.Active == b.Active && a.Harness == b.Harness && a.Status == b.Status
+		a.Active == b.Active && a.Status == b.Status
 }
 
 func TestNestingEnv(t *testing.T) {
@@ -879,22 +877,22 @@ func TestZellij046Fixture(t *testing.T) {
 		t.Fatalf("len(tabs) = %d, want 3: %+v", len(tabs), tabs)
 	}
 
-	// Tab 0: program_status[] rolls up Blocked/Permission over Working, app -> claude.
-	if tabs[0].ID != "0" || !tabs[0].Active || tabs[0].Harness != harnessClaude {
-		t.Errorf("tab 0 = %+v, want id=0 active harness=claude", tabs[0])
+	// Tab 0: program_status[] rolls up Blocked/Permission over Working.
+	if tabs[0].ID != "0" || !tabs[0].Active {
+		t.Errorf("tab 0 = %+v, want id=0 active", tabs[0])
 	}
 	if tabs[0].Status == nil || tabs[0].Status.State != "blocked" || tabs[0].Status.Kind != "permission" || tabs[0].Status.Msg != "Allow git push?" {
 		t.Errorf("tab 0 status = %+v, want blocked/permission", tabs[0].Status)
 	}
 
-	// Tab 1: empty program_status -> harness from pane_command, nil status.
-	if tabs[1].ID != "1" || tabs[1].Harness != harnessCodex || tabs[1].Status != nil {
-		t.Errorf("tab 1 = %+v, want id=1 harness=codex status=nil", tabs[1])
+	// Tab 1: empty program_status -> nil status.
+	if tabs[1].ID != "1" || tabs[1].Status != nil {
+		t.Errorf("tab 1 = %+v, want id=1 status=nil", tabs[1])
 	}
 
-	// Tab 3: node-wrapped pane_command -> claude, rawStatus fallback -> done.
-	if tabs[2].ID != "3" || tabs[2].Harness != harnessClaude {
-		t.Errorf("tab 2 = %+v, want id=3 harness=claude", tabs[2])
+	// Tab 3: rawStatus fallback -> done.
+	if tabs[2].ID != "3" {
+		t.Errorf("tab 2 = %+v, want id=3", tabs[2])
 	}
 	if tabs[2].Status == nil || tabs[2].Status.State != "done" {
 		t.Errorf("tab 2 status = %+v, want done fallback", tabs[2].Status)
@@ -925,7 +923,7 @@ func TestSampleMuxerTabsSkipsHerdrPaneCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sampleMuxerTabs err = %v", err)
 	}
-	if len(tabs) != 1 || tabs[0].Harness != harnessClaude || tabs[0].Status == nil || tabs[0].Status.State != "working" {
+	if len(tabs) != 1 || tabs[0].Status == nil || tabs[0].Status.State != "working" {
 		t.Fatalf("tabs = %+v", tabs)
 	}
 	for _, c := range *calls {
