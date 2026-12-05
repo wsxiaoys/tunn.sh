@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -271,10 +272,16 @@ func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() 
 		v   T
 		err error
 	}
-	ch := make(chan outcome, 1)
+	ch := make(chan outcome)
 	go func() {
 		v, err := fn()
-		ch <- outcome{v, err}
+		select {
+		case ch <- outcome{v, err}:
+		case <-sctx.Done():
+			if err == nil {
+				closeIfCloser(v)
+			}
+		}
 	}()
 	select {
 	case o := <-ch:
@@ -286,12 +293,27 @@ func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() 
 		// The caller's context ending means this request was abandoned, not
 		// that the connection stalled: keep the shared client (see this
 		// function's comment).
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && rc != nil && c != nil && c.cfg.Pool != nil {
 			c.cfg.Pool.drop(rc)
 		}
 		var zero T
 		return zero, sctx.Err()
 	}
+}
+
+// closeIfCloser closes v if it implements io.Closer (guarding against typed
+// nil pointers), so a setup step that completes after its caller already timed
+// out or cancelled does not leak an opened session, pipe, or channel.
+func closeIfCloser[T any](v T) {
+	cl, ok := any(v).(io.Closer)
+	if !ok || cl == nil {
+		return
+	}
+	rv := reflect.ValueOf(cl)
+	if rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return
+	}
+	_ = cl.Close()
 }
 
 // setupStep is setup for a connection-touching step that returns only an error
@@ -682,13 +704,9 @@ func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 			DestPort:   c.innerPort(),
 			OriginAddr: "127.0.0.1",
 		})
-		type opened struct {
-			ch   ssh.Channel
-			reqs <-chan *ssh.Request
-		}
-		oc, err := setup(c, ctx, rc, func() (opened, error) {
+		oc, err := setup(c, ctx, rc, func() (openedChannel, error) {
 			ch, reqs, err := rc.client.OpenChannel("direct-tcpip", payload)
-			return opened{ch: ch, reqs: reqs}, err
+			return openedChannel{ch: ch, reqs: reqs}, err
 		})
 		if err != nil {
 			return nil, err
@@ -696,6 +714,24 @@ func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 		go ssh.DiscardRequests(oc.reqs)
 		return &channelPipe{ch: oc.ch}, nil
 	})
+}
+
+// openedChannel bundles an OpenChannel result and implements io.Closer so
+// setup closes both the channel and its incoming request queue if the caller
+// already timed out or cancelled before OpenChannel returned.
+type openedChannel struct {
+	ch   ssh.Channel
+	reqs <-chan *ssh.Request
+}
+
+func (o openedChannel) Close() error {
+	if o.reqs != nil {
+		go ssh.DiscardRequests(o.reqs)
+	}
+	if o.ch != nil {
+		return o.ch.Close()
+	}
+	return nil
 }
 
 // channelPipe adapts an ssh.Channel (which has a half-close) to duplex.

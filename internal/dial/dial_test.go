@@ -3,12 +3,14 @@ package dial
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -347,5 +349,72 @@ func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
 	expandedLen := len(got) - 2 + 40 + 17
 	if expandedLen >= 104 {
 		t.Fatalf("controlPath %q expands to %d bytes (>= 104-byte macOS sun_path limit)", got, expandedLen)
+	}
+}
+
+// blockingRelayTransport records when DialRelay starts and blocks until its
+// detached context is cancelled (or an optional release channel fires).
+type blockingRelayTransport struct {
+	started   chan struct{}
+	ctxDone   chan struct{}
+	startOnce sync.Once
+	doneOnce  sync.Once
+}
+
+func (b *blockingRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return nil, errors.New("unused")
+}
+
+func (b *blockingRelayTransport) DialRelay(ctx context.Context) (duplex, error) {
+	b.startOnce.Do(func() { close(b.started) })
+	<-ctx.Done()
+	b.doneOnce.Do(func() { close(b.ctxDone) })
+	return nil, ctx.Err()
+}
+
+func (b *blockingRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay"}, nil
+}
+
+// TestRaceModeCancelAbortsDetachedRelay verifies that cancelling the race
+// context aborts an in-flight detached DialRelay transport rather than leaking
+// it.
+func TestRaceModeCancelAbortsDetachedRelay(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+	tr := &blockingRelayTransport{
+		started: make(chan struct{}),
+		ctxDone: make(chan struct{}),
+	}
+	r := &runner{
+		cfg:       Config{Target: "tunn.sh+gpu", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+		transport: tr,
+		count:     newCounter(),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := r.race(ctx, peer{})
+		errCh <- err
+	}()
+
+	select {
+	case <-tr.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DialRelay never started")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("race err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("race did not return after cancel")
+	}
+	select {
+	case <-tr.ctxDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("detached DialRelay context was not cancelled when race context ended")
 	}
 }

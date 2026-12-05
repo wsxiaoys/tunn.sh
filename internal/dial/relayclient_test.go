@@ -952,3 +952,83 @@ func TestRelayClientRefusalKeepsConn(t *testing.T) {
 		t.Fatalf("relay connections opened = %d, want 1 (a relay-level refusal must not invalidate)", got)
 	}
 }
+
+type trackingCloser struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newTrackingCloser() *trackingCloser {
+	return &trackingCloser{closed: make(chan struct{})}
+}
+
+func (c *trackingCloser) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+// TestSetupClosesLateCloserOnCancel verifies that if fn completes with a valid
+// io.Closer after the caller already cancelled ctx, setup closes it instead of
+// leaking it.
+func TestSetupClosesLateCloserOnCancel(t *testing.T) {
+	pool := &RelayPool{}
+	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "tunn.sh+gpu", Port: "22", Pool: pool})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	closer := newTrackingCloser()
+
+	go func() {
+		<-entered
+		cancel()
+	}()
+	v, err := setup(c, ctx, nil, func() (*trackingCloser, error) {
+		close(entered)
+		<-release
+		return closer, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("setup err = %v, want context.Canceled", err)
+	}
+	if v != nil {
+		t.Fatalf("setup returned non-nil value on cancel: %v", v)
+	}
+
+	close(release)
+	select {
+	case <-closer.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late-completing closer was not closed after setup cancellation")
+	}
+}
+
+// TestSetupClosesLateCloserOnTimeout verifies that if fn completes after the
+// caller's deadline expires, setup closes the returned io.Closer immediately.
+func TestSetupClosesLateCloserOnTimeout(t *testing.T) {
+	pool := &RelayPool{}
+	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "tunn.sh+gpu", Port: "22", Pool: pool})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	release := make(chan struct{})
+	closer := newTrackingCloser()
+
+	v, err := setup(c, ctx, nil, func() (io.Closer, error) {
+		<-release
+		return closer, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("setup err = %v, want context.DeadlineExceeded", err)
+	}
+	if v != nil {
+		t.Fatalf("setup returned non-nil value on timeout: %v", v)
+	}
+
+	close(release)
+	select {
+	case <-closer.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late-completing closer was not closed after setup timeout")
+	}
+}

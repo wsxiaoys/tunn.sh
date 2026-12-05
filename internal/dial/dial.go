@@ -261,6 +261,7 @@ type runner struct {
 
 	mu       sync.Mutex
 	attempts []*attempt
+	aborted  bool
 	chosen   atomic.Pointer[winner]
 	count    counter
 	// relayErr is the relay fallback's own failure for the current race, so a

@@ -123,6 +123,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 func (r *runner) resetRace() {
 	r.mu.Lock()
 	r.attempts = nil
+	r.aborted = false
 	r.mu.Unlock()
 	r.chosen.Store(nil)
 	r.earlyW = nil

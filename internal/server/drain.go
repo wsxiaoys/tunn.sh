@@ -57,7 +57,19 @@ func (s *Server) drain(timeout time.Duration) {
 	if n := s.Mesh.HeldNodes(); n > 0 {
 		log.Printf("drain: %d node lease(s) not released; they expire by TTL", n)
 	}
+	s.stopBackground()
 	log.Printf("drained in %s", time.Since(start).Round(time.Millisecond))
+}
+
+// Close immediately stops accepting new connections, closes active listeners
+// and connections, and terminates background loops (caller sweeper, STUN
+// server, and Redis mesh/client). It is safe to call more than once and on a
+// partially initialized Server.
+func (s *Server) Close() error {
+	s.stopAccepting()
+	s.closeAll()
+	s.stopBackground()
+	return nil
 }
 
 // stopAccepting closes the listeners only. An already canceled context makes
@@ -67,7 +79,9 @@ func (s *Server) drain(timeout time.Duration) {
 func (s *Server) stopAccepting() {
 	now, cancel := context.WithCancel(context.Background())
 	cancel()
-	_ = s.SSH.Shutdown(now)
+	if s.SSH != nil {
+		_ = s.SSH.Shutdown(now)
+	}
 	if s.Web != nil {
 		_ = s.Web.Shutdown(now)
 	}
@@ -75,7 +89,9 @@ func (s *Server) stopAccepting() {
 		_ = s.InterEdge.Close()
 	}
 	if s.stunPC != nil {
-		s.stunStop()
+		if s.stunStop != nil {
+			s.stunStop()
+		}
 		_ = s.stunPC.Close()
 	}
 }
@@ -83,11 +99,26 @@ func (s *Server) stopAccepting() {
 // closeAll ends every connection left: SSH (node tunnels, ssh -J callers,
 // the TUI), the relay's, and the sessions to peer edges.
 func (s *Server) closeAll() {
-	_ = s.SSH.Close()
+	if s.SSH != nil {
+		_ = s.SSH.Close()
+	}
 	if s.Web != nil {
 		_ = s.Web.Close()
 	}
 	if s.Peers != nil {
 		s.Peers.Close()
 	}
+}
+
+// stopBackground terminates the server's background loops (caller sweeper and
+// Redis mesh/client). Idempotent so Close and Drain can be called safely.
+func (s *Server) stopBackground() {
+	s.stopOnce.Do(func() {
+		if s.sweepStop != nil {
+			s.sweepStop()
+		}
+		if s.meshStop != nil {
+			s.meshStop()
+		}
+	})
 }

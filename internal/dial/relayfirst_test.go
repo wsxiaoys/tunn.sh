@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
@@ -613,4 +614,48 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// TestRelayFirstRaceCancelAbortsDetachedRelay verifies that cancelling ctx
+// while relayFirstRace has a detached DialRelay in flight aborts that relay
+// transport instead of leaking it.
+func TestRelayFirstRaceCancelAbortsDetachedRelay(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+	tr := &blockingRelayTransport{
+		started: make(chan struct{}),
+		ctxDone: make(chan struct{}),
+	}
+	r := &runner{
+		cfg:        Config{Target: "tunn.sh+gpu", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+		transport:  tr,
+		count:      newCounter(),
+		resumeMode: true,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := r.relayFirstRace(ctx, peer{})
+		errCh <- err
+	}()
+
+	select {
+	case <-tr.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DialRelay never started")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("relayFirstRace err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relayFirstRace did not return after cancel")
+	}
+	select {
+	case <-tr.ctxDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("detached DialRelay context was not cancelled when relayFirstRace context ended")
+	}
 }
