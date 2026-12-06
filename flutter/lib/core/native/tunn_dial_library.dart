@@ -249,11 +249,15 @@ class TunnDialLibrary implements TunnDialBackend {
     String? overridePath,
     bool? isIOS,
     DynamicLibrary Function()? processLibrary,
+    DynamicLibrary Function(String path)? openLibrary,
+    Map<String, String>? environment,
   }) => openTunnDylib(
     tryBind,
     overridePath: overridePath,
     isIOS: isIOS,
     processLibrary: processLibrary,
+    openLibrary: openLibrary,
+    environment: environment,
   );
 
   @override

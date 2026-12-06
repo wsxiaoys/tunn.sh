@@ -1,10 +1,11 @@
 import 'dart:async';
-import 'dart:ffi';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/native/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/native_test_helpers.dart';
 
 class FakeTunnSocksBackend implements TunnSocksBackend {
   FakeTunnSocksBackend(
@@ -369,20 +370,22 @@ void main() {
       var consulted = false;
       final library = TunnSocksLibrary.tryLoad(
         isIOS: true,
+        environment: const {},
         processLibrary: () {
           consulted = true;
-          return DynamicLibrary.process();
+          return libraryWithoutTunnSymbols();
         },
       );
       expect(consulted, isTrue);
-      // The test process carries no tunn_socks_* symbols, so the loader must
-      // degrade to null rather than throwing.
+      // A library carrying no tunn_socks_* symbols must degrade to null rather
+      // than throwing.
       expect(library, isNull);
     });
 
     test('iOS degrades to null when the process lookup throws', () {
       final library = TunnSocksLibrary.tryLoad(
         isIOS: true,
+        environment: const {},
         processLibrary: () => throw StateError('no process image'),
       );
       expect(library, isNull);
@@ -393,9 +396,11 @@ void main() {
       TunnSocksLibrary.tryLoad(
         isIOS: false,
         overridePath: '/nonexistent/libtunn.dylib',
+        environment: const {},
+        openLibrary: (_) => throw ArgumentError('missing dylib'),
         processLibrary: () {
           consulted = true;
-          return DynamicLibrary.process();
+          return libraryWithoutTunnSymbols();
         },
       );
       expect(consulted, isFalse);

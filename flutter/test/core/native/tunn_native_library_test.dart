@@ -1,21 +1,21 @@
 import 'dart:ffi';
-import 'dart:io';
 
 import 'package:conduit/core/native/tunn_native_library.dart';
+import 'package:conduit/core/ssh/ssh_client_factory.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
+import 'package:dartssh2/dartssh2.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// Returns a [DynamicLibrary] handle guaranteed not to export `tunn_*` symbols,
-/// even if another test in the same process already `dlopen`ed `libtunn.dylib`
-/// into the global symbol namespace.
-DynamicLibrary _libraryWithoutTunnSymbols() {
-  if (Platform.isMacOS) {
-    return DynamicLibrary.open('/usr/lib/libSystem.B.dylib');
-  }
-  if (Platform.isLinux) {
-    return DynamicLibrary.open('libc.so.6');
-  }
-  return DynamicLibrary.executable();
+import '../../support/native_test_helpers.dart';
+
+class _StubTunnDial implements TunnDial {
+  @override
+  Future<SSHSocket> connect(
+    TunnDialTarget target, {
+    required String keyPem,
+    required Duration timeout,
+  }) => throw UnimplementedError();
 }
 
 void main() {
@@ -45,6 +45,30 @@ void main() {
       expect(result, '{"ok":true}');
       expect(freedPtr, ptr);
     });
+
+    test('still frees the pointer when toDartString throws FormatException',
+        () {
+      // Invalid UTF-8 sequence (0xFF 0xFE) terminated by NUL.
+      final raw = malloc.allocate<Uint8>(3);
+      raw[0] = 0xFF;
+      raw[1] = 0xFE;
+      raw[2] = 0x00;
+      final ptr = raw.cast<Utf8>();
+      Pointer<Utf8>? freedPtr;
+
+      expect(
+        () => consumeNativeUtf8(
+          ptr,
+          (p) {
+            freedPtr = p;
+            malloc.free(p);
+          },
+          emptyError: '{"error":"empty"}',
+        ),
+        throwsA(isA<FormatException>()),
+      );
+      expect(freedPtr, ptr);
+    });
   });
 
   group('TunnNativeLibrary.tryLoad', () {
@@ -56,7 +80,7 @@ void main() {
         environment: const {},
         processLibrary: () {
           calls++;
-          return _libraryWithoutTunnSymbols();
+          return libraryWithoutTunnSymbols();
         },
       );
       expect(calls, 1);
@@ -81,7 +105,7 @@ void main() {
         openLibrary: (_) => throw ArgumentError('missing dylib'),
         processLibrary: () {
           calls++;
-          return _libraryWithoutTunnSymbols();
+          return libraryWithoutTunnSymbols();
         },
       );
       expect(calls, 1);
@@ -101,7 +125,7 @@ void main() {
         },
         processLibrary: () {
           processCalls++;
-          return _libraryWithoutTunnSymbols();
+          return libraryWithoutTunnSymbols();
         },
       );
       expect(native, isNull);
@@ -111,20 +135,9 @@ void main() {
 
     test('explicit overridePath takes precedence over iOS processLibrary when '
         'valid', () {
-      final candidates = <String>[
-        if (Platform.environment['TUNN_DIAL_LIB'] case final env?
-            when env.isNotEmpty)
-          env,
-        '${Directory.current.path}/macos/Frameworks/libtunn.dylib',
-      ];
-      String? existingDylib;
-      for (final path in candidates) {
-        if (File(path).existsSync()) {
-          existingDylib = path;
-          break;
-        }
-      }
+      final existingDylib = findBuiltLibtunnDylib();
       if (existingDylib == null) {
+        markTestSkipped('libtunn.dylib is not built in this environment');
         return;
       }
 
@@ -148,19 +161,99 @@ void main() {
   });
 
   group('openTunnDylib', () {
-    test('returns null when bind returns null for every candidate', () {
+    test('probes overridePath, then TUNN_DIAL_LIB, then iOS processLibrary',
+        () {
+      final attempted = <String>[];
       var processCalls = 0;
       final result = openTunnDylib<Object>(
-        (lib, free) => null,
+        (lib, free) => Object(),
+        overridePath: '/explicit/override.dylib',
+        environment: const {'TUNN_DIAL_LIB': '/env/libtunn.dylib'},
         isIOS: true,
-        environment: const {},
+        openLibrary: (path) {
+          attempted.add(path);
+          throw ArgumentError('missing: $path');
+        },
         processLibrary: () {
           processCalls++;
-          return _libraryWithoutTunnSymbols();
+          return libraryWithoutTunnSymbols();
         },
       );
-      expect(processCalls, 1);
       expect(result, isNull);
+      expect(attempted, ['/explicit/override.dylib', '/env/libtunn.dylib']);
+      expect(processCalls, 1);
+    });
+
+    test('ignores empty overridePath and empty TUNN_DIAL_LIB', () {
+      final attempted = <String>[];
+      var processCalls = 0;
+      final result = openTunnDylib<Object>(
+        (lib, free) => Object(),
+        overridePath: '',
+        environment: const {'TUNN_DIAL_LIB': ''},
+        isIOS: true,
+        openLibrary: (path) {
+          attempted.add(path);
+          throw ArgumentError('missing: $path');
+        },
+        processLibrary: () {
+          processCalls++;
+          return libraryWithoutTunnSymbols();
+        },
+      );
+      expect(result, isNull);
+      expect(attempted, isEmpty);
+      expect(processCalls, 1);
+    });
+
+    test('returns null when bind returns null for every candidate and falls '
+        'through when an earlier candidate declines', () {
+      final existingDylib = findBuiltLibtunnDylib();
+      if (existingDylib == null) {
+        markTestSkipped('libtunn.dylib is not built in this environment');
+        return;
+      }
+
+      var nullBindCalls = 0;
+      final allNull = openTunnDylib<String>(
+        (lib, free) {
+          nullBindCalls++;
+          return null;
+        },
+        overridePath: existingDylib,
+        environment: const {},
+        isIOS: true,
+        processLibrary: libraryWithoutTunnSymbols,
+      );
+      expect(allNull, isNull);
+      expect(nullBindCalls, 1);
+
+      var fallthroughBindCalls = 0;
+      final secondWins = openTunnDylib<String>(
+        (lib, free) {
+          fallthroughBindCalls++;
+          return fallthroughBindCalls == 1 ? null : 'bound-on-second';
+        },
+        overridePath: existingDylib,
+        environment: {'TUNN_DIAL_LIB': existingDylib},
+        isIOS: true,
+        processLibrary: libraryWithoutTunnSymbols,
+      );
+      expect(fallthroughBindCalls, 2);
+      expect(secondWins, 'bound-on-second');
+    });
+  });
+
+  group('configureDefaultTunnDial', () {
+    test('seeds the process-wide default dialer without lazy re-probing', () {
+      addTearDown(() => setDefaultTunnDialForTesting(null));
+
+      final stub = _StubTunnDial();
+      configureDefaultTunnDial(stub);
+      expect(defaultTunnDial(), same(stub));
+
+      configureDefaultTunnDial(null);
+      expect(defaultTunnDial(), isNull);
     });
   });
 }
