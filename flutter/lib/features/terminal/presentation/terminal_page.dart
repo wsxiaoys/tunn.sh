@@ -74,6 +74,9 @@ class _TerminalPageState extends State<TerminalPage> {
   // The current UNSENT compose draft, preserved across close so closing the
   // input line cannot lose it.
   String _composeDraft = '';
+  // Last (nodeId, cwd) recorded into recent folders, so 3s state polls don't
+  // redundantly re-run persistence.
+  String? _lastRecordedFolderKey;
 
   @override
   void initState() {
@@ -111,6 +114,19 @@ class _TerminalPageState extends State<TerminalPage> {
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
     if (active == null) return;
+    final cwd = active.cwd;
+    if (cwd != null && cwd.startsWith('/')) {
+      final folderKey = '${active.host.id}:$cwd';
+      if (folderKey != _lastRecordedFolderKey) {
+        _lastRecordedFolderKey = folderKey;
+        unawaited(
+          widget.themeController.recordTerminalRecentFolder(
+            active.host.id,
+            cwd,
+          ),
+        );
+      }
+    }
     final blocked = active.isActiveTabBlocked;
     final scopeKey = _scopeKeyOf(active);
     if (_allowInputLineWhileBlocked &&
@@ -320,11 +336,52 @@ class _TerminalPageState extends State<TerminalPage> {
       onHarnessSelected: (harness) {
         unawaited(widget.themeController.setTerminalLastHarness(harness));
       },
+      recentFolders: widget.themeController.terminalRecentFoldersFor(
+        session.host.id,
+      ),
+      onDirectorySelected: (dir) {
+        unawaited(
+          widget.themeController.recordTerminalRecentFolder(
+            session.host.id,
+            dir,
+          ),
+        );
+      },
+    );
+    _focusTerminalIfDirect();
+  }
+
+  Future<void> _openNewTabInDirectory(
+    TerminalSessionController session,
+    String directory,
+  ) async {
+    await showTerminalNewTabSheet(
+      context: context,
+      session: session,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+      initialDirectory: directory,
+      lastUsedHarness: widget.themeController.terminalLastHarness,
+      onHarnessSelected: (harness) {
+        unawaited(widget.themeController.setTerminalLastHarness(harness));
+      },
+      recentFolders: widget.themeController.terminalRecentFoldersFor(
+        session.host.id,
+      ),
+      onDirectorySelected: (dir) {
+        unawaited(
+          widget.themeController.recordTerminalRecentFolder(
+            session.host.id,
+            dir,
+          ),
+        );
+      },
     );
     _focusTerminalIfDirect();
   }
 
   Future<void> _openFilesPanel(TerminalSessionController session) async {
+    String? openTabDir;
     await showTerminalFilesPanel(
       context: context,
       session: session,
@@ -333,7 +390,12 @@ class _TerminalPageState extends State<TerminalPage> {
       onOpenLink: widget.onOpenBrowserUrl == null
           ? null
           : _handleTerminalUrlTap,
+      onOpenNewTabInDirectory: (dir) => openTabDir = dir,
     );
+    if (openTabDir != null && mounted) {
+      await _openNewTabInDirectory(session, openTabDir!);
+      return;
+    }
     _focusTerminalIfDirect();
   }
 

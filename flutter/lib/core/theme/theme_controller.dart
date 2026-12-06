@@ -1,6 +1,7 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:flutter/material.dart';
 
 class ThemeController extends ChangeNotifier {
@@ -16,6 +17,7 @@ class ThemeController extends ChangeNotifier {
   bool _terminalMouseInput = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
   String _terminalLastHarness = '';
+  Map<String, List<String>> _terminalRecentFolders = <String, List<String>>{};
 
   ThemeMode get themeMode => _themeMode;
   AppPalette get palette => _palette;
@@ -27,6 +29,16 @@ class ThemeController extends ChangeNotifier {
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
   String get terminalLastHarness => _terminalLastHarness;
 
+  /// Recently used folders for [nodeId] in MRU order.
+  List<String> terminalRecentFoldersFor(String nodeId) {
+    final key = nodeId.trim();
+    if (key.isEmpty) {
+      return const [];
+    }
+    final list = _terminalRecentFolders[key];
+    return list == null ? const [] : List.unmodifiable(list);
+  }
+
   Future<void> load() async {
     final preferences = await _repository.load();
     _themeMode = preferences.themeMode;
@@ -37,6 +49,10 @@ class ThemeController extends ChangeNotifier {
     _terminalMouseInput = preferences.terminalMouseInput;
     _terminalEnterSequence = preferences.terminalEnterSequence;
     _terminalLastHarness = preferences.terminalLastHarness;
+    _terminalRecentFolders = {
+      for (final entry in preferences.terminalRecentFolders.entries)
+        entry.key: List<String>.of(entry.value),
+    };
     notifyListeners();
   }
 
@@ -143,6 +159,44 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  /// Records [path] at the head of [nodeId]'s recent folders, ignoring
+  /// non-absolute or transient paths (`/tmp`, herdr worktrees, etc.).
+  Future<void> recordTerminalRecentFolder(String nodeId, String path) async {
+    final key = nodeId.trim();
+    final normalized = normalizeFolderPath(path);
+    if (key.isEmpty ||
+        normalized.isEmpty ||
+        isTransientFolderPath(normalized)) {
+      return;
+    }
+    final existing = _terminalRecentFolders[key] ?? const <String>[];
+    if (existing.isNotEmpty && existing.first == normalized) {
+      return;
+    }
+    final updated = <String>[
+      normalized,
+      for (final item in existing)
+        if (item != normalized) item,
+    ];
+    if (updated.length > maxTerminalRecentFoldersPerNode) {
+      updated.removeRange(maxTerminalRecentFoldersPerNode, updated.length);
+    }
+    // Move the updated node to the front so LRU eviction drops the oldest node.
+    final next = <String, List<String>>{key: updated};
+    for (final entry in _terminalRecentFolders.entries) {
+      if (entry.key == key) {
+        continue;
+      }
+      if (next.length >= maxTerminalRecentFolderNodes) {
+        break;
+      }
+      next[entry.key] = entry.value;
+    }
+    _terminalRecentFolders = next;
+    notifyListeners();
+    await _save();
+  }
+
   Future<void> _save() {
     return _repository.save(
       ThemePreferences(
@@ -154,6 +208,7 @@ class ThemeController extends ChangeNotifier {
         terminalMouseInput: _terminalMouseInput,
         terminalEnterSequence: _terminalEnterSequence,
         terminalLastHarness: _terminalLastHarness,
+        terminalRecentFolders: _terminalRecentFolders,
       ),
     );
   }

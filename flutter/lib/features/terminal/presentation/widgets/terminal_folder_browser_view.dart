@@ -1,0 +1,573 @@
+import 'dart:async';
+
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/sftp/domain/sftp_entry.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:flutter/material.dart';
+
+/// The in-sheet folder browser view.
+const terminalFolderBrowserViewKey = Key('terminalFolderBrowserView');
+
+/// Back button returning from the folder browser to the New tab view.
+const terminalFolderBrowserBackKey = Key('terminalFolderBrowserBack');
+
+/// Home button jumping the folder browser to the node's home directory.
+const terminalFolderBrowserHomeKey = Key('terminalFolderBrowserHome');
+
+/// Toggles the inline new-folder input inside the folder browser.
+const terminalFolderBrowserMkdirKey = Key('terminalFolderBrowserMkdir');
+
+/// Text field for creating a subfolder in the folder browser.
+const terminalFolderBrowserMkdirFieldKey = Key(
+  'terminalFolderBrowserMkdirField',
+);
+
+/// Confirms creating the subfolder in the folder browser.
+const terminalFolderBrowserMkdirConfirmKey = Key(
+  'terminalFolderBrowserMkdirConfirm',
+);
+
+/// Primary CTA selecting the currently browsed folder.
+const terminalFolderBrowserSelectKey = Key('terminalFolderBrowserSelect');
+
+/// A directory row inside the folder browser.
+Key terminalFolderBrowserRowKey(String path) =>
+    Key('terminalFolderBrowserRow:$path');
+
+/// The `..` parent row inside the folder browser.
+const terminalFolderBrowserParentKey = Key('terminalFolderBrowserParent');
+
+/// In-sheet directory picker backed by [TerminalSessionController.filesCache].
+///
+/// Renders only folders (and symlinks to folders), supports navigating up and
+/// to home, toggling dotfiles, and creating a new subfolder inline without
+/// stacking another modal dialog.
+class TerminalFolderBrowserView extends StatefulWidget {
+  const TerminalFolderBrowserView({
+    required this.session,
+    required this.palette,
+    required this.brightness,
+    required this.onBack,
+    required this.onSelect,
+    this.initialPath,
+    this.knownHome,
+    super.key,
+  });
+
+  final TerminalSessionController session;
+  final AppPalette palette;
+  final Brightness brightness;
+  final VoidCallback onBack;
+  final ValueChanged<String> onSelect;
+  final String? initialPath;
+  final String? knownHome;
+
+  @override
+  State<TerminalFolderBrowserView> createState() =>
+      _TerminalFolderBrowserViewState();
+}
+
+class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
+  late String _cwd;
+  String? _home;
+  List<SftpEntry>? _entries;
+  bool _busy = false;
+  String? _error;
+  bool _showHidden = false;
+
+  bool _creatingFolder = false;
+  bool _mkdirBusy = false;
+  String? _mkdirError;
+  final TextEditingController _mkdirController = TextEditingController();
+
+  TerminalFilesCache get _cache => widget.session.filesCache;
+
+  @override
+  void initState() {
+    super.initState();
+    _home = widget.knownHome;
+    final initial = widget.initialPath == null
+        ? ''
+        : normalizeFolderPath(widget.initialPath!);
+    _cwd = initial.isNotEmpty
+        ? initial
+        : ((_home != null && _home!.isNotEmpty) ? _home! : '/');
+    final cached = _cache.peekEntries(_cwd);
+    if (cached != null) {
+      _entries = cached.entries;
+    } else {
+      _busy = true;
+    }
+    unawaited(_init());
+  }
+
+  @override
+  void dispose() {
+    _mkdirController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _init() async {
+    try {
+      final home = await _cache.resolveHome();
+      if (!mounted) {
+        return;
+      }
+      var target = _cwd;
+      if (widget.initialPath == null ||
+          normalizeFolderPath(widget.initialPath!).isEmpty) {
+        target = home;
+      } else if (target != home &&
+          _cache.peekEntries(target) == null &&
+          !await _cache.isDirectory(target)) {
+        target = home;
+      }
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _home = home;
+        _cwd = target;
+      });
+      await _load(target);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _error = '$error';
+      });
+    }
+  }
+
+  Future<void> _load(String path, {bool force = false}) async {
+    final cached = force ? null : _cache.peekEntries(path);
+    if (cached != null) {
+      setState(() {
+        _entries = cached.entries;
+        _error = null;
+        _busy = false;
+      });
+    } else {
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
+    }
+    try {
+      final loaded = await _cache.loadEntries(path, force: force);
+      if (!mounted || _cwd != path) {
+        return;
+      }
+      setState(() {
+        _entries = loaded.entries;
+        _error = null;
+        _busy = false;
+      });
+    } catch (error) {
+      if (!mounted || _cwd != path) {
+        return;
+      }
+      setState(() {
+        _entries = null;
+        _error = '$error';
+        _busy = false;
+      });
+    }
+  }
+
+  Future<void> _navigate(String path) async {
+    final normalized = normalizeFolderPath(path);
+    if (normalized.isEmpty) {
+      return;
+    }
+    final cached = _cache.peekEntries(normalized);
+    setState(() {
+      _cwd = normalized;
+      _entries = cached?.entries;
+      _busy = cached == null;
+      _error = null;
+      _creatingFolder = false;
+      _mkdirError = null;
+      _mkdirController.clear();
+    });
+    await _load(normalized);
+  }
+
+  Future<void> _openEntry(SftpEntry entry) async {
+    if (entry.isDirectory) {
+      await _navigate(entry.path);
+      return;
+    }
+    if (entry.isSymlink && await _cache.isDirectory(entry.path)) {
+      await _navigate(entry.path);
+    }
+  }
+
+  Future<void> _createFolder() async {
+    if (_mkdirBusy) {
+      return;
+    }
+    final name = _mkdirController.text.trim();
+    if (name.isEmpty ||
+        name == '.' ||
+        name == '..' ||
+        name.contains('/')) {
+      setState(() => _mkdirError = 'Enter a folder name without "/"');
+      return;
+    }
+    final target = joinPath(_cwd, name);
+    setState(() {
+      _mkdirBusy = true;
+      _mkdirError = null;
+    });
+    try {
+      final sftp = await _cache.sharedSftp();
+      await sftp.makeDirectory(target);
+      if (!mounted) {
+        return;
+      }
+      await _cache.loadEntries(_cwd, force: true);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _mkdirBusy = false;
+        _creatingFolder = false;
+        _mkdirController.clear();
+      });
+      await _navigate(target);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _mkdirBusy = false;
+        _mkdirError = '$error';
+      });
+    }
+  }
+
+  String _displayPath(String path) => tildePath(path, _home ?? '');
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
+    final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+    final hairline = palette.hairlineFor(brightness);
+    final display = _displayPath(_cwd);
+
+    return Column(
+      key: terminalFolderBrowserViewKey,
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+          child: Row(
+            children: [
+              IconButton(
+                key: terminalFolderBrowserBackKey,
+                tooltip: 'Back',
+                visualDensity: VisualDensity.compact,
+                color: foreground,
+                icon: const Icon(Icons.chevron_left_rounded, size: 22),
+                onPressed: widget.onBack,
+              ),
+              Expanded(
+                child: Text(
+                  'Choose folder',
+                  style: TextStyle(
+                    color: foreground,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              if (_home != null && _home!.isNotEmpty)
+                IconButton(
+                  key: terminalFolderBrowserHomeKey,
+                  tooltip: 'Home',
+                  visualDensity: VisualDensity.compact,
+                  color: _cwd == _home ? accent : muted,
+                  icon: const Icon(Icons.home_outlined, size: 20),
+                  onPressed: () => unawaited(_navigate(_home!)),
+                ),
+              IconButton(
+                key: terminalFolderBrowserMkdirKey,
+                tooltip: 'New folder',
+                visualDensity: VisualDensity.compact,
+                color: _creatingFolder ? accent : muted,
+                icon: const Icon(Icons.create_new_folder_outlined, size: 20),
+                onPressed: () => setState(() {
+                  _creatingFolder = !_creatingFolder;
+                  _mkdirError = null;
+                  if (!_creatingFolder) {
+                    _mkdirController.clear();
+                  }
+                }),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 12, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  display,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: muted,
+                    fontFamily: 'monospace',
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: _showHidden
+                    ? 'Hide hidden folders'
+                    : 'Show hidden folders',
+                visualDensity: VisualDensity.compact,
+                color: muted,
+                iconSize: 18,
+                icon: Icon(
+                  _showHidden
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_rounded,
+                ),
+                onPressed: () => setState(() => _showHidden = !_showHidden),
+              ),
+            ],
+          ),
+        ),
+        if (_creatingFolder) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: terminalFolderBrowserMkdirFieldKey,
+                        controller: _mkdirController,
+                        autofocus: true,
+                        enabled: !_mkdirBusy,
+                        textInputAction: TextInputAction.done,
+                        onSubmitted: (_) => unawaited(_createFolder()),
+                        style: TextStyle(
+                          color: foreground,
+                          fontSize: 13,
+                          fontFamily: 'monospace',
+                        ),
+                        decoration: InputDecoration(
+                          hintText: 'New folder name',
+                          hintStyle: TextStyle(color: muted, fontSize: 13),
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: BorderSide(color: hairline),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: BorderSide(color: hairline),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: BorderSide(color: accent),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      key: terminalFolderBrowserMkdirConfirmKey,
+                      onPressed: _mkdirBusy
+                          ? null
+                          : () => unawaited(_createFolder()),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: accent,
+                        foregroundColor: palette.onAccentFor(brightness),
+                        minimumSize: const Size(0, 38),
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                      ),
+                      child: _mkdirBusy
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('Create'),
+                    ),
+                  ],
+                ),
+                if (_mkdirError != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    _mkdirError!,
+                    style: TextStyle(
+                      color: palette.dangerFor(brightness),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+        Divider(height: 1, color: hairline),
+        Flexible(child: _buildList(context)),
+        Divider(height: 1, color: hairline),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+            child: FilledButton(
+              key: terminalFolderBrowserSelectKey,
+              onPressed: () => widget.onSelect(_cwd),
+              style: FilledButton.styleFrom(
+                backgroundColor: accent,
+                foregroundColor: palette.onAccentFor(brightness),
+                minimumSize: const Size.fromHeight(44),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              child: Text(
+                'Use "$display"',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildList(BuildContext context) {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
+    final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    final accent = palette.accentFor(brightness);
+
+    if (_busy && _entries == null) {
+      return const Padding(
+        padding: EdgeInsets.all(28),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_error != null) {
+      return Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.folder_off_rounded, color: muted, size: 28),
+            const SizedBox(height: 8),
+            Text(
+              _error!,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: muted, fontSize: 13),
+            ),
+            const SizedBox(height: 10),
+            TextButton(
+              onPressed: () => unawaited(_load(_cwd, force: true)),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    }
+    final dirs = <SftpEntry>[
+      for (final entry in _entries ?? const <SftpEntry>[])
+        if ((entry.isDirectory || entry.isSymlink) &&
+            (_showHidden || !entry.name.startsWith('.')))
+          entry,
+    ];
+    final hasParent = _cwd != '/';
+    if (!hasParent && dirs.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.all(24),
+        child: Center(
+          child: Text(
+            'No subfolders',
+            style: TextStyle(color: muted, fontSize: 13),
+          ),
+        ),
+      );
+    }
+    return ListView(
+      shrinkWrap: true,
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      children: [
+        if (hasParent)
+          ListTile(
+            key: terminalFolderBrowserParentKey,
+            dense: true,
+            leading: Icon(
+              Icons.subdirectory_arrow_left_rounded,
+              size: 18,
+              color: muted,
+            ),
+            title: Text(
+              '..',
+              style: TextStyle(
+                color: foreground,
+                fontFamily: 'monospace',
+                fontSize: 13,
+              ),
+            ),
+            onTap: () => unawaited(_navigate(parentPath(_cwd))),
+          ),
+        if (dirs.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+            child: Text(
+              'No subfolders',
+              style: TextStyle(color: muted, fontSize: 13),
+            ),
+          )
+        else
+          for (final entry in dirs)
+            ListTile(
+              key: terminalFolderBrowserRowKey(entry.path),
+              dense: true,
+              leading: Icon(
+                Icons.folder_rounded,
+                size: 19,
+                color: entry.isDirectory ? accent : muted,
+              ),
+              title: Text(
+                entry.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: foreground, fontSize: 14),
+              ),
+              trailing: Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: muted,
+              ),
+              onTap: () => unawaited(_openEntry(entry)),
+            ),
+      ],
+    );
+  }
+}

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -345,5 +346,64 @@ void main() {
       final cleared = await repository.load();
       expect(cleared.terminalLastHarness, isEmpty);
     });
+
+    test(
+      'persists per-node recent folders, filters transient paths, and keeps MRU',
+      () async {
+        final storage = MemoryKvStore();
+        final repository = ThemePreferencesRepository(storage);
+
+        final defaults = await repository.load();
+        expect(defaults.terminalRecentFolders, isEmpty);
+
+        await repository.save(
+          const ThemePreferences(
+            themeMode: ThemeMode.dark,
+            palette: AppPalette.tunn,
+            terminalRecentFolders: {
+              'node-a': [
+                '/home/u/Projects/tunn.sh/',
+                '/tmp/scratch',
+                '/home/u/.herdr/worktrees/tunn/feat-1',
+                '/home/u/Projects/zealt',
+                '/home/u/Projects/tunn.sh',
+                'relative/ignored',
+              ],
+              'node-b': ['/srv/app'],
+            },
+          ),
+        );
+
+        final saved = await repository.load();
+        expect(saved.terminalRecentFolders, {
+          'node-a': ['/home/u/Projects/tunn.sh', '/home/u/Projects/zealt'],
+          'node-b': ['/srv/app'],
+        });
+
+        // ThemeController MRU promotion and persistence.
+        final controller = ThemeController(repository);
+        await controller.load();
+        expect(controller.terminalRecentFoldersFor('node-a'), [
+          '/home/u/Projects/tunn.sh',
+          '/home/u/Projects/zealt',
+        ]);
+
+        await controller.recordTerminalRecentFolder(
+          'node-a',
+          '/home/u/Projects/zealt/',
+        );
+        await controller.recordTerminalRecentFolder('node-a', '/tmp/ignored');
+        expect(controller.terminalRecentFoldersFor('node-a'), [
+          '/home/u/Projects/zealt',
+          '/home/u/Projects/tunn.sh',
+        ]);
+
+        final reloaded = await repository.load();
+        expect(reloaded.terminalRecentFolders['node-a'], [
+          '/home/u/Projects/zealt',
+          '/home/u/Projects/tunn.sh',
+        ]);
+      },
+    );
   });
 }

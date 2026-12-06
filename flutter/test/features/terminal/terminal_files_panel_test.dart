@@ -30,6 +30,7 @@ Future<void> _pumpPanel(
   double width = 400,
   double height = 700,
   TerminalFilesTab tab = TerminalFilesTab.browse,
+  ValueChanged<String>? onOpenNewTabInDirectory,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -43,6 +44,7 @@ Future<void> _pumpPanel(
               palette: AppPalette.catppuccin,
               brightness: Brightness.dark,
               initialTab: tab,
+              onOpenNewTabInDirectory: onOpenNewTabInDirectory,
             ),
           ),
         ),
@@ -159,6 +161,63 @@ void main() {
 
       expect(session.sent, ["'/home/u/my project' "]);
     });
+
+    testWidgets(
+      'shows + Tab in Browse path bar for cwd-capable muxers and passes current folder',
+      (tester) async {
+        final sftp = _FakeSftp(
+          home: '/home/u',
+          tree: {
+            '/home/u': [_dir('/home/u/zealt', 'zealt')],
+            '/home/u/zealt': [_file('/home/u/zealt/README.md', 'README.md')],
+          },
+        );
+        final rexSession = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: '/home/u',
+          muxerValue: 'rex',
+        );
+        addTearDown(rexSession.dispose);
+
+        String? openedDir;
+        await _pumpPanel(
+          tester,
+          session: rexSession,
+          onOpenNewTabInDirectory: (dir) => openedDir = dir,
+        );
+
+        await tester.tap(find.text('zealt'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalFilesOpenTabKey), findsOneWidget);
+
+        await tester.tap(find.byKey(terminalFilesOpenTabKey));
+        await tester.pumpAndSettle();
+        expect(openedDir, '/home/u/zealt');
+
+        // Hidden for non-cwd muxers (herdr) and plain shells.
+        final herdrSession = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: '/home/u',
+          muxerValue: 'herdr',
+        );
+        addTearDown(herdrSession.dispose);
+        await _pumpPanel(
+          tester,
+          session: herdrSession,
+          onOpenNewTabInDirectory: (_) {},
+        );
+        expect(find.byKey(terminalFilesOpenTabKey), findsNothing);
+
+        final plainSession = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+        addTearDown(plainSession.dispose);
+        await _pumpPanel(
+          tester,
+          session: plainSession,
+          onOpenNewTabInDirectory: (_) {},
+        );
+        expect(find.byKey(terminalFilesOpenTabKey), findsNothing);
+      },
+    );
 
     testWidgets('the hidden-files toggle lines up with the row actions', (
       tester,
@@ -816,6 +875,7 @@ class _FakeFilesSession extends TerminalSessionController {
   _FakeFilesSession({
     required this.sftp,
     this.cwdValue,
+    this.muxerValue = '',
     this.execResults = const {},
     this.execThrows = false,
     this.pendingExec = const {},
@@ -828,6 +888,7 @@ class _FakeFilesSession extends TerminalSessionController {
 
   final SftpSession sftp;
   final String? cwdValue;
+  final String muxerValue;
   final Map<String, ExecOutput> execResults;
   final bool execThrows;
 
@@ -853,6 +914,9 @@ class _FakeFilesSession extends TerminalSessionController {
 
   @override
   bool get isConnected => connected;
+
+  @override
+  String get muxer => muxerValue;
 
   @override
   String? get cwd => cwdValue;
