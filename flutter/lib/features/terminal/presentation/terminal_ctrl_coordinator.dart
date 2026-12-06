@@ -200,6 +200,7 @@ class TerminalCtrlCoordinator {
           app: agent.app,
           workspace: agent.workspace,
           workspaceLabel: agent.workspaceLabel,
+          cwd: agent.cwd,
           cwdLabel: agent.cwdLabel,
           status: status,
         ),

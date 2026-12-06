@@ -151,6 +151,7 @@ class RoomAgent {
     this.app = '',
     this.workspace = '',
     this.workspaceLabel = '',
+    this.cwd = '',
     this.cwdLabel = '',
     this.since = '',
   });
@@ -175,6 +176,9 @@ class RoomAgent {
   /// The workspace's human label; empty when unspecified.
   final String workspaceLabel;
 
+  /// The tab's tilde-collapsed working directory path, or empty when unknown.
+  final String cwd;
+
   /// Short directory label (e.g. basename of the tab's cwd), or empty.
   final String cwdLabel;
 
@@ -196,6 +200,7 @@ class RoomAgent {
       other.app == app &&
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
+      other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.since == since;
 
@@ -207,6 +212,7 @@ class RoomAgent {
     app,
     workspace,
     workspaceLabel,
+    cwd,
     cwdLabel,
     since,
   );
@@ -215,7 +221,7 @@ class RoomAgent {
   String toString() =>
       'RoomAgent(tab: $tab, status: $status, title: $title, app: $app, '
       'workspace: $workspace, workspaceLabel: $workspaceLabel, '
-      'cwdLabel: $cwdLabel, since: $since)';
+      'cwd: $cwd, cwdLabel: $cwdLabel, since: $since)';
 }
 
 /// The sealed agent snapshot envelope attached to a node (`nodes[].blob`).

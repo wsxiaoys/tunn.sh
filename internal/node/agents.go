@@ -301,6 +301,7 @@ func (o *agentObserver) buildSnapshot(tabs []Tab) []proto.Agent {
 			App:            tb.App,
 			Workspace:      tb.Workspace,
 			WorkspaceLabel: tb.WorkspaceLabel,
+			Cwd:            tb.Cwd,
 			CwdLabel:       tb.CwdLabel,
 			State:          state,
 			Kind:           kind,

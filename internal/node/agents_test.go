@@ -127,6 +127,7 @@ func TestAgentObserverSnapshotAndSince(t *testing.T) {
 			App:            "claude",
 			Workspace:      "ws-1",
 			WorkspaceLabel: "api",
+			Cwd:            "~/Projects/worker",
 			CwdLabel:       "worker",
 			Status: &AgentStatus{
 				State:    "working",
@@ -150,7 +151,7 @@ func TestAgentObserverSnapshotAndSince(t *testing.T) {
 		t.Fatalf("len(snapshot) = %d, want 2: %+v", len(got), got)
 	}
 	if got[0].Tab != "p1" || got[0].App != "claude" || got[0].State != "working" || got[0].Kind != "" ||
-		got[0].WorkspaceLabel != "api" || got[0].CwdLabel != "worker" ||
+		got[0].WorkspaceLabel != "api" || got[0].Cwd != "~/Projects/worker" || got[0].CwdLabel != "worker" ||
 		got[0].Msg != "Running tests" || !got[0].PrevMsg ||
 		got[0].Progress == nil || *got[0].Progress != 55 ||
 		got[0].Since != "2026-12-04T11:30:00Z" {

@@ -99,6 +99,7 @@ final class PushKeychainStoreTests: XCTestCase {
       app: "claude",
       workspace: "ws-1",
       workspaceLabel: "main",
+      cwd: "~/Projects/repo",
       cwdLabel: "repo",
       msg: "Approve tool call",
       since: "2026-12-06T12:00:00Z",

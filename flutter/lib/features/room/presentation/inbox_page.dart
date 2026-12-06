@@ -460,9 +460,13 @@ class _InboxEntryRow extends StatelessWidget {
       app: agent.app,
       status: agent.status,
       fallbackId: agent.tab,
+      cwd: agent.cwd,
+      cwdLabel: agent.cwdLabel,
+      workspaceLabel: agent.workspaceLabel,
     );
     final locationLabel = resolveAgentLocationLabel(
       workspaceLabel: agent.workspaceLabel,
+      cwd: agent.cwd,
       cwdLabel: agent.cwdLabel,
       primaryText: display.primaryText,
     );

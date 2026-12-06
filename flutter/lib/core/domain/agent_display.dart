@@ -1,4 +1,5 @@
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/paths/posix_paths.dart';
 
 final RegExp _bareNumberedTabPattern = RegExp(r'^\d+(?:\s*·\s*\d+)?$');
 final RegExp _numericWorkspacePattern = RegExp(r'^\d+$');
@@ -140,14 +141,20 @@ class AgentRowDisplay {
 /// Resolves the primary and secondary text slots for a tab or agent row.
 ///
 /// When the harness icon (`app`) is present and [title] is generic/redundant
-/// with [app] (or a bare numbered tab id) AND a status line exists, the status
-/// line is promoted to [AgentRowDisplay.primaryText] instead of repeating the
-/// app name.
+/// with [app] (or a bare numbered tab id):
+/// 1. If a status line exists, it is promoted to [AgentRowDisplay.primaryText].
+/// 2. Otherwise, if a folder name can be derived from [cwd], [cwdLabel], or a
+///    non-numeric [workspaceLabel], that folder name replaces the generic app
+///    title so the row identifies the project instead of repeating the icon.
+/// 3. Otherwise, falls back to the raw title / [fallbackId].
 AgentRowDisplay resolveAgentRowDisplay({
   required String title,
   required String app,
   required AgentStatus? status,
   required String fallbackId,
+  String cwd = '',
+  String cwdLabel = '',
+  String workspaceLabel = '',
 }) {
   final trimmedTitle = title.trim();
   final rawTitle = trimmedTitle.isNotEmpty ? trimmedTitle : fallbackId;
@@ -158,12 +165,22 @@ AgentRowDisplay resolveAgentRowDisplay({
   final isBlockedFallback =
       status != null && status.isBlocked && status.msg.isEmpty;
 
-  if (statusLine != null && isGenericAgentTitle(rawTitle, app)) {
-    return AgentRowDisplay(
-      primaryText: statusLine,
-      primaryIsPrevMsg: isPrevMsg,
-      primaryIsBlockedFallback: isBlockedFallback,
+  if (isGenericAgentTitle(rawTitle, app)) {
+    if (statusLine != null) {
+      return AgentRowDisplay(
+        primaryText: statusLine,
+        primaryIsPrevMsg: isPrevMsg,
+        primaryIsBlockedFallback: isBlockedFallback,
+      );
+    }
+    final cwdBasename = _fallbackCwdBasename(
+      cwd: cwd,
+      cwdLabel: cwdLabel,
+      workspaceLabel: workspaceLabel,
     );
+    if (cwdBasename.isNotEmpty) {
+      return AgentRowDisplay(primaryText: cwdBasename);
+    }
   }
   return AgentRowDisplay(
     primaryText: rawTitle,
@@ -173,25 +190,67 @@ AgentRowDisplay resolveAgentRowDisplay({
   );
 }
 
-/// Resolves the location label shown beside a node tag in Room / Inbox rows,
-/// combining [workspaceLabel] and [cwdLabel] without duplicating either or
-/// repeating [primaryText].
+String _fallbackCwdBasename({
+  required String cwd,
+  required String cwdLabel,
+  required String workspaceLabel,
+}) {
+  final trimmedCwd = cwd.trim();
+  if (trimmedCwd.isNotEmpty) {
+    return trimmedCwd == '~' ? '~' : baseName(trimmedCwd);
+  }
+  final trimmedCwdLabel = cwdLabel.trim();
+  if (trimmedCwdLabel.isNotEmpty) {
+    return trimmedCwdLabel;
+  }
+  final trimmedWs = workspaceLabel.trim();
+  if (trimmedWs.isNotEmpty && !_numericWorkspacePattern.hasMatch(trimmedWs)) {
+    return trimmedWs;
+  }
+  return '';
+}
+
+/// Resolves the location label shown beside a node tag in Room / Inbox rows.
+///
+/// When [cwd] is present, displays the Fish-shortened tilde path (optionally
+/// prefixed by a distinct non-numeric [workspaceLabel]) unless it exactly
+/// duplicates [primaryText]. Otherwise falls back to combining
+/// [workspaceLabel] and [cwdLabel] without duplicating either or repeating
+/// [primaryText].
 String resolveAgentLocationLabel({
   required String workspaceLabel,
   required String cwdLabel,
   required String primaryText,
+  String cwd = '',
 }) {
   final ws = workspaceLabel.trim();
-  final cwd = cwdLabel.trim();
+  final trimmedCwd = cwd.trim();
+  if (trimmedCwd.isNotEmpty) {
+    final pathDisplay = fishShortenPath(trimmedCwd);
+    final cwdBase = trimmedCwd == '~' ? '~' : baseName(trimmedCwd);
+    final String raw;
+    if (ws.isNotEmpty &&
+        !_numericWorkspacePattern.hasMatch(ws) &&
+        ws != cwdBase &&
+        ws != pathDisplay &&
+        ws != primaryText) {
+      raw = '$ws · $pathDisplay';
+    } else {
+      raw = pathDisplay;
+    }
+    return raw == primaryText ? '' : raw;
+  }
+
+  final label = cwdLabel.trim();
   final String raw;
   if (ws.isEmpty) {
-    raw = cwd;
-  } else if (cwd.isEmpty || cwd == ws) {
+    raw = label;
+  } else if (label.isEmpty || label == ws) {
     raw = ws;
   } else if (_numericWorkspacePattern.hasMatch(ws)) {
-    raw = cwd;
+    raw = label;
   } else {
-    raw = '$ws / $cwd';
+    raw = '$ws / $label';
   }
   return raw == primaryText ? '' : raw;
 }

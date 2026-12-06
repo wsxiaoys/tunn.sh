@@ -673,6 +673,7 @@ func TestSanitizeAgentsRichFieldsAndProgress(t *testing.T) {
 			Tab:      "t1",
 			Title:    "Fix auth",
 			App:      "claude\x1b[31m\n",
+			Cwd:      "~/Projects/\x00api\x7f/" + longUTF8,
 			CwdLabel: "api\x00\x7f" + longUTF8,
 			State:    "working",
 			Msg:      "Running\ntests\x00 " + longUTF8,
@@ -715,6 +716,9 @@ func TestSanitizeAgentsRichFieldsAndProgress(t *testing.T) {
 	if len(got[1].Msg) > MaxAgentFieldBytes || !strings.HasPrefix(got[1].Msg, "Runningtests ") {
 		t.Errorf("got[1].Msg = %q (%d B), want cleaned & truncated", got[1].Msg, len(got[1].Msg))
 	}
+	if len(got[1].Cwd) > MaxAgentFieldBytes || !strings.HasPrefix(got[1].Cwd, "~/Projects/api/") {
+		t.Errorf("got[1].Cwd = %q (%d B), want cleaned & truncated", got[1].Cwd, len(got[1].Cwd))
+	}
 	if len(got[1].CwdLabel) > MaxAgentFieldBytes || !strings.HasPrefix(got[1].CwdLabel, "api") {
 		t.Errorf("got[1].CwdLabel = %q (%d B), want cleaned & truncated", got[1].CwdLabel, len(got[1].CwdLabel))
 	}
@@ -747,6 +751,7 @@ func TestAgentsEqual(t *testing.T) {
 		App:            "claude",
 		Workspace:      "ws-1",
 		WorkspaceLabel: "api",
+		Cwd:            "~/Projects/sub",
 		CwdLabel:       "sub",
 		State:          "working",
 		Msg:            "Building",
@@ -760,6 +765,7 @@ func TestAgentsEqual(t *testing.T) {
 		App:            "claude",
 		Workspace:      "ws-1",
 		WorkspaceLabel: "api",
+		Cwd:            "~/Projects/sub",
 		CwdLabel:       "sub",
 		State:          "working",
 		Msg:            "Building",
@@ -787,6 +793,7 @@ func TestAgentsEqual(t *testing.T) {
 		"app":       func(a *Agent) { a.App = "codex" },
 		"msg":       func(a *Agent) { a.Msg = "Other" },
 		"prev_msg":  func(a *Agent) { a.PrevMsg = false },
+		"cwd":       func(a *Agent) { a.Cwd = "~/Projects/other" },
 		"cwd_label": func(a *Agent) { a.CwdLabel = "other" },
 	} {
 		cp := slices.Clone(same)

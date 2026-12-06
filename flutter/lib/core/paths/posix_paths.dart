@@ -167,3 +167,66 @@ Map<String, String> disambiguatedFolderLabels(
   }
   return out;
 }
+
+/// Fish-style path shortening: returns [path] trimmed with trailing slashes
+/// stripped (preserving `/` and `~`). When the result is at most [maxLength]
+/// characters, it is returned unchanged. Otherwise, all intermediate directory
+/// segments are abbreviated to their first Unicode rune (keeping leading dots
+/// plus the first following rune for hidden directories, and leaving bare `.` /
+/// `..` intact), while keeping any leading `~` or `/` prefix and the final
+/// segment intact.
+String fishShortenPath(String path, {int maxLength = 24}) {
+  var trimmed = path.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  while (trimmed.length > 1 && trimmed.endsWith('/')) {
+    trimmed = trimmed.substring(0, trimmed.length - 1);
+  }
+  if (trimmed == '/' || trimmed == '~' || trimmed.length <= maxLength) {
+    return trimmed;
+  }
+
+  final String prefix;
+  final String body;
+  if (trimmed.startsWith('~/')) {
+    prefix = '~/';
+    body = trimmed.substring(2);
+  } else if (trimmed.startsWith('/')) {
+    prefix = '/';
+    body = trimmed.substring(1);
+  } else {
+    prefix = '';
+    body = trimmed;
+  }
+
+  final segments = body
+      .split('/')
+      .where((segment) => segment.isNotEmpty)
+      .toList(growable: false);
+  if (segments.length <= 1) {
+    return '$prefix${segments.isEmpty ? '' : segments.single}';
+  }
+
+  final shortened = <String>[
+    for (var i = 0; i < segments.length - 1; i++)
+      _abbreviatePathSegment(segments[i]),
+    segments.last,
+  ];
+  return '$prefix${shortened.join('/')}';
+}
+
+String _abbreviatePathSegment(String segment) {
+  if (segment.isEmpty) {
+    return '';
+  }
+  var dotCount = 0;
+  while (dotCount < segment.length && segment.codeUnitAt(dotCount) == 0x2e) {
+    dotCount++;
+  }
+  if (dotCount == segment.length) {
+    return segment;
+  }
+  final firstRune = segment.substring(dotCount).runes.first;
+  return '${segment.substring(0, dotCount)}${String.fromCharCode(firstRune)}';
+}

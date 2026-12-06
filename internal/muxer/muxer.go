@@ -47,15 +47,17 @@ type AgentStatus struct {
 // without native workspaces (hc, zellij, rex). WorkspaceLabel is the
 // workspace's human label (from `herdr workspace list` for herdr, or the folder
 // basename for paneCwd-backed workspaces); it stays empty when neither applies,
-// so a client can fall back to Workspace. CwdLabel carries the folder basename
-// when it adds context beyond WorkspaceLabel and Workspace. Status is the tab's
-// rolled-up OSC 7501 agent status.
+// Cwd carries the tab's tilde-collapsed working directory when known (empty
+// otherwise). CwdLabel carries the folder basename when it adds context beyond
+// WorkspaceLabel and Workspace. Status is the tab's rolled-up OSC 7501 agent
+// status.
 type Tab struct {
 	ID             string       `json:"id"`
 	Title          string       `json:"title"`
 	App            string       `json:"app,omitempty"`
 	Workspace      string       `json:"workspace,omitempty"`
 	WorkspaceLabel string       `json:"workspace_label,omitempty"`
+	Cwd            string       `json:"cwd,omitempty"`
 	CwdLabel       string       `json:"cwd_label,omitempty"`
 	Active         bool         `json:"active"`
 	Status         *AgentStatus `json:"status,omitempty"`
@@ -418,16 +420,41 @@ func applyWorkspaceFallback(tabs []Tab) {
 	}
 }
 
-// applyCwdLabel populates CwdLabel from paneCwd when the folder basename adds
-// context beyond WorkspaceLabel and Workspace (for example tuios's numeric
-// workspaces or a herdr workspace whose pane is in a distinct directory). For
-// muxers whose WorkspaceLabel came from applyWorkspaceFallback (rex, hc,
-// zellij), lbl matches WorkspaceLabel so CwdLabel stays empty.
+// tildePath cleans cleanDir and replaces a leading home prefix with "~".
+// An empty cleanDir returns ""; an empty or "/" home leaves cleanDir as-is.
+func tildePath(cleanDir, home string) string {
+	if cleanDir == "" {
+		return ""
+	}
+	cleanDir = filepath.Clean(cleanDir)
+	if home != "" {
+		cleanHome := filepath.Clean(home)
+		if cleanHome != "/" {
+			if cleanDir == cleanHome {
+				return "~"
+			}
+			if strings.HasPrefix(cleanDir, cleanHome+"/") {
+				return "~" + cleanDir[len(cleanHome):]
+			}
+		}
+	}
+	return cleanDir
+}
+
+// applyCwdLabel populates Cwd (tilde-normalized from paneCwd) and CwdLabel
+// from paneCwd when the folder basename adds context beyond WorkspaceLabel and
+// Workspace (for example tuios's numeric workspaces or a herdr workspace whose
+// pane is in a distinct directory). For muxers whose WorkspaceLabel came from
+// applyWorkspaceFallback (rex, hc, zellij), lbl matches WorkspaceLabel so
+// CwdLabel stays empty while Cwd still carries the full tilde-collapsed path.
 func applyCwdLabel(tabs []Tab) {
 	home := homeDir()
 	for i := range tabs {
 		if tabs[i].paneCwd == "" {
 			continue
+		}
+		if tabs[i].Cwd == "" {
+			tabs[i].Cwd = tildePath(tabs[i].paneCwd, home)
 		}
 		lbl := workspaceLabelForDir(tabs[i].paneCwd, home)
 		if lbl != "" && lbl != tabs[i].WorkspaceLabel && lbl != tabs[i].Workspace {

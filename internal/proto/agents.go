@@ -20,6 +20,7 @@ type Agent struct {
 	App            string `json:"app,omitempty"`
 	Workspace      string `json:"workspace,omitempty"`
 	WorkspaceLabel string `json:"workspace_label,omitempty"`
+	Cwd            string `json:"cwd,omitempty"`
 	CwdLabel       string `json:"cwd_label,omitempty"`
 	State          string `json:"state"`
 	Kind           string `json:"kind,omitempty"`
@@ -152,7 +153,7 @@ func compareRankedAgents(a, b rankedAgent) int {
 // the node before sealing (the edge is a blind relay): checks every agent's
 // state, kind, progress (0..100), and RFC3339 since BEFORE sorting and capping
 // the list to MaxAgentsPerNode (32), then strips control bytes from and
-// truncates tab/title/app/workspace/workspace_label/cwd_label/msg to
+// truncates tab/title/app/workspace/workspace_label/cwd/cwd_label/msg to
 // MaxAgentFieldBytes (120 bytes, UTF-8 safe).
 //
 // Agents are sorted on a copy (the caller's slice is not mutated) by attention
@@ -208,6 +209,7 @@ func SanitizeAgents(in []Agent) ([]Agent, bool) {
 			App:            cleanAgentField(a.App, MaxAgentFieldBytes),
 			Workspace:      cleanAgentField(a.Workspace, MaxAgentFieldBytes),
 			WorkspaceLabel: cleanAgentField(a.WorkspaceLabel, MaxAgentFieldBytes),
+			Cwd:            cleanAgentField(a.Cwd, MaxAgentFieldBytes),
 			CwdLabel:       cleanAgentField(a.CwdLabel, MaxAgentFieldBytes),
 			State:          a.State,
 			Kind:           a.Kind,
@@ -240,6 +242,7 @@ func agentEqual(a, b Agent) bool {
 		a.App != b.App ||
 		a.Workspace != b.Workspace ||
 		a.WorkspaceLabel != b.WorkspaceLabel ||
+		a.Cwd != b.Cwd ||
 		a.CwdLabel != b.CwdLabel ||
 		a.State != b.State ||
 		a.Kind != b.Kind ||

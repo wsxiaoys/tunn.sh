@@ -13,6 +13,7 @@
       "app": "claude",
       "workspace": "ws-1",
       "workspace_label": "backend",
+      "cwd": "~/workspace/app",
       "cwd_label": "app",
       "active": true,
       "status": {

@@ -1162,5 +1162,73 @@ void main() {
         expect(pillOf('t-idle').color.a, lessThan(pillOf('t-work').color.a));
       },
     );
+
+    testWidgets(
+      'replaces generic harness title with cwd basename and renders Fish-shortened cwd',
+      (tester) async {
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-idle',
+                title: 'Antigravity',
+                app: 'antigravity',
+                workspaceLabel: 'tunn.sh',
+                cwd: '~/Projects/tunn.sh',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+              RoomAgent(
+                tab: 't-work',
+                title: 'Claude Code',
+                app: 'claude',
+                workspaceLabel: 'agent-cwd-fallback',
+                cwd: '~/Projects/tunn.sh.worktrees/agent-cwd-fallback',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        final idleRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-idle'),
+        );
+        expect(
+          find.descendant(of: idleRow, matching: find.text('tunn.sh')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: idleRow, matching: find.text('~/Projects/tunn.sh')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: idleRow, matching: find.text('Antigravity')),
+          findsNothing,
+        );
+
+        final workRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-work'),
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.text('agent-cwd-fallback')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: workRow,
+            matching: find.text('~/P/t/agent-cwd-fallback'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.text('Claude Code')),
+          findsNothing,
+        );
+      },
+    );
   });
 }

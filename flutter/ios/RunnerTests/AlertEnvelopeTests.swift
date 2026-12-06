@@ -250,6 +250,7 @@ final class AlertEnvelopeTests: XCTestCase {
       XCTAssertEqual(presentation.agent.app, vec.expectedAgent.app, vec.name)
       XCTAssertEqual(presentation.agent.workspace, vec.expectedAgent.workspace, vec.name)
       XCTAssertEqual(presentation.agent.workspaceLabel, vec.expectedAgent.workspaceLabel, vec.name)
+      XCTAssertEqual(presentation.agent.cwd, vec.expectedAgent.cwd, vec.name)
       XCTAssertEqual(presentation.agent.cwdLabel, vec.expectedAgent.cwdLabel, vec.name)
       XCTAssertEqual(presentation.agent.state, vec.expectedAgent.state, vec.name)
       XCTAssertEqual(presentation.agent.kind, vec.expectedAgent.kind, vec.name)
