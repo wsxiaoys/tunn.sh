@@ -111,7 +111,14 @@ func (d *resumeEntry) cut() {
 // transport is up.
 func runResumeClient(t *testing.T, d *resumeEntry) (*resume.Client, context.CancelFunc) {
 	t.Helper()
-	cl, err := resume.NewClient(d.dial, resume.ClientDefaults())
+	return runResumeClientWith(t, d, resume.ClientDefaults())
+}
+
+// runResumeClientWith starts a resume.Client over d using cfg and returns it
+// once its first transport is up.
+func runResumeClientWith(t *testing.T, d *resumeEntry, cfg resume.Config) (*resume.Client, context.CancelFunc) {
+	t.Helper()
+	cl, err := resume.NewClient(d.dial, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

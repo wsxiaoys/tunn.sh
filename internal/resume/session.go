@@ -215,6 +215,7 @@ type session struct {
 	pending []frame
 
 	lastRecv   time.Time
+	lastData   time.Time
 	detachedAt time.Time
 
 	// lastPingSent is when the most recent PING frame was written; a PONG
@@ -402,7 +403,9 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.connected = true
 	s.sentOffset = replayStart
 	s.trimLocked()
-	s.lastRecv = time.Now()
+	now := time.Now()
+	s.lastRecv = now
+	s.lastData = now
 	s.lastPingSent = time.Time{}
 	s.detachedAt = time.Time{}
 	s.broadcastLocked()
@@ -425,7 +428,9 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	s.tr = tr
 	s.connected = true
 	s.sentOffset = s.sendOffset
-	s.lastRecv = time.Now()
+	now := time.Now()
+	s.lastRecv = now
+	s.lastData = now
 	s.lastPingSent = time.Time{}
 	s.broadcastLocked()
 	cb := s.onConn
@@ -494,6 +499,14 @@ func (s *session) lastRecvTime() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastRecv
+}
+
+// lastDataTime returns the time the last data frame was received (or the
+// transport was installed).
+func (s *session) lastDataTime() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastData
 }
 
 // armProbe reports the current transport generation and whether a probe may be

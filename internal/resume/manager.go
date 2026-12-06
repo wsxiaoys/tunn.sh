@@ -114,9 +114,10 @@ func (m *Manager) SessionCount() int {
 }
 
 // BusySessions reports the number of sessions whose transport is live and that
-// carried a frame within window, plus the most recent such frame time (the zero
-// time when none). A detached session has no transport, so it is never busy and
-// never blocks a deferred node self-upgrade.
+// carried a data frame within window, plus the most recent such frame time (the
+// zero time when none). Control frames (PING/PONG) do not refresh the activity
+// clock, and a detached session has no transport, so neither blocks a deferred
+// node self-upgrade.
 func (m *Manager) BusySessions(window time.Duration) (int, time.Time) {
 	m.mu.Lock()
 	live := make([]*session, 0, len(m.sessions))
@@ -131,7 +132,7 @@ func (m *Manager) BusySessions(window time.Duration) (int, time.Time) {
 		if !s.isConnected() {
 			continue
 		}
-		t := s.lastRecvTime()
+		t := s.lastDataTime()
 		if now.Sub(t) >= window {
 			continue
 		}
