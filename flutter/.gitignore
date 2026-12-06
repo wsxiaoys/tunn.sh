@@ -34,6 +34,7 @@ app.*.map.json
 ios/Flutter/Generated.xcconfig
 # Personal signing overrides (Apple team id / bundle id) — never committed.
 ios/Flutter/Signing.xcconfig
+ios/Flutter/ReleaseSigning.xcconfig
 ios/Flutter/flutter_export_environment.sh
 ios/Flutter/Flutter.framework/
 ios/Flutter/App.framework/

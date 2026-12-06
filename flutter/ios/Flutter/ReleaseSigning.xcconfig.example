@@ -1,0 +1,18 @@
+// Example of the gitignored ReleaseSigning.xcconfig written by
+// scripts/release-ios.sh for a single archive run and removed when the run
+// ends, so the file is normally absent. Dev builds fall back to
+// SigningDefaults.xcconfig (Automatic).
+//
+// The effective key is TUNN_CODE_SIGN_STYLE: project.pbxproj sets
+// `CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"`, because a plain
+// `CODE_SIGN_STYLE` assignment in an xcconfig is overridden by the pbxproj's
+// own build setting.
+//
+// scripts/release-ios.sh owns this file: a real run deletes any existing copy
+// before it starts and removes its own when the run ends, so do not keep a
+// hand-made one here.
+
+TUNN_CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = Apple Distribution
+TUNN_APP_PROFILE_SPECIFIER = <App Store profile name>
+TUNN_NSE_PROFILE_SPECIFIER = <NotificationService App Store profile name>
