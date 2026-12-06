@@ -93,15 +93,15 @@ const terminalTabDegradedNoticeKey = Key('terminalTabDegradedNotice');
 /// The inline tab-action failure banner inside the tab sheet.
 const terminalTabActionErrorKey = Key('terminalTabActionError');
 
-/// The dot colour for an agent [state], or null for [AgentState.idle]: a
-/// resting agent draws nothing, so only states worth a glance carry colour.
+/// The chromatic accent colour for an attention-worthy agent [state], or null
+/// for passive states ([AgentState.working] and [AgentState.idle]) that do not
+/// need human attention and render in toned-down monochrome instead.
 Color? agentStatusColor(
   AgentState state,
   AppPalette palette,
   Brightness brightness,
 ) => switch (state) {
-  AgentState.idle => null,
-  AgentState.working => palette.terminalThemeFor(brightness).cyan,
+  AgentState.idle || AgentState.working => null,
   // Warm coral: urgent, but distinct from a hard error's red.
   AgentState.blocked => Color.lerp(
     palette.dangerFor(brightness),
@@ -112,20 +112,42 @@ Color? agentStatusColor(
   AgentState.error => palette.dangerFor(brightness),
 };
 
-/// A small solid status dot.
+/// The dot colour for an agent [state] in compact tab rows: chromatic for
+/// attention states ([AgentState.blocked], [AgentState.done],
+/// [AgentState.error]), muted monochrome for [AgentState.working], and null
+/// for [AgentState.idle] so resting tabs draw nothing.
+Color? agentStatusDotColor(
+  AgentState state,
+  AppPalette palette,
+  Brightness brightness,
+) =>
+    agentStatusColor(state, palette, brightness) ??
+    switch (state) {
+      AgentState.working => palette
+          .foregroundFor(brightness)
+          .withValues(alpha: 0.45),
+      AgentState.idle => null,
+      _ => null,
+    };
+
+/// A small status dot (solid by default, or a hollow ring when [outlined]).
 class AgentStatusDot extends StatelessWidget {
   const AgentStatusDot({
     required this.color,
     this.size = 8,
     this.ring,
+    this.outlined = false,
     super.key,
   });
 
   final Color color;
   final double size;
 
-  /// An optional outline that separates the dot from what it overlaps.
+  /// An optional outline that separates a solid dot from what it overlaps.
   final Color? ring;
+
+  /// Draws a hollow monochrome ring instead of a solid filled circle.
+  final bool outlined;
 
   @override
   Widget build(BuildContext context) {
@@ -134,9 +156,11 @@ class AgentStatusDot extends StatelessWidget {
       width: size,
       height: size,
       decoration: BoxDecoration(
-        color: color,
+        color: outlined ? Colors.transparent : color,
         shape: BoxShape.circle,
-        border: ring == null ? null : Border.all(color: ring, width: 1.5),
+        border: outlined
+            ? Border.all(color: color, width: 1.5)
+            : (ring == null ? null : Border.all(color: ring, width: 1.5)),
       ),
     );
   }
@@ -1822,7 +1846,7 @@ class _TabRow extends StatelessWidget {
     final status = tab.status;
     final dotColor = status == null
         ? null
-        : agentStatusColor(status.state, palette, brightness);
+        : agentStatusDotColor(status.state, palette, brightness);
     final display = resolveAgentRowDisplay(
       title: tab.title,
       app: tab.app,
@@ -1859,7 +1883,6 @@ class _TabRow extends StatelessWidget {
         : display.secondaryIsPrevMsg
         ? muted.withValues(alpha: 0.72)
         : muted;
-
     // A placeholder for a tab the node has not created yet has no muxer id to
     // close: it can be neither swiped away nor closed until the reply lands.
     final pending = TerminalSessionController.isPendingTabId(tab.id);

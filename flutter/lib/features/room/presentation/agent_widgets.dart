@@ -7,6 +7,7 @@ import 'package:conduit/features/browser/presentation/browser_workspace_controll
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/agent_display.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
@@ -157,7 +158,15 @@ class AgentListRow extends StatelessWidget {
       palette,
       theme.brightness,
     );
-    final displayColor = statusColor ?? scheme.onSurfaceVariant;
+    final isPassive = statusColor == null;
+    final isIdle = agent.state == AgentState.idle;
+    // Passive states (working / idle) do not need human attention, so they
+    // render in toned-down achromatic surface foreground shades rather than a
+    // semantic accent or palette-tinted muted token.
+    final pillColor =
+        statusColor ?? scheme.onSurface.withValues(alpha: isIdle ? 0.48 : 0.65);
+    final leadingDotColor =
+        statusColor ?? scheme.onSurface.withValues(alpha: isIdle ? 0.34 : 0.48);
     final display = resolveAgentRowDisplay(
       title: agent.title,
       app: agent.app,
@@ -180,7 +189,7 @@ class AgentListRow extends StatelessWidget {
         fontWeight: FontWeight.w500,
       );
     } else if (display.primaryIsBlockedFallback) {
-      titleStyle = baseTitleStyle?.copyWith(color: displayColor);
+      titleStyle = baseTitleStyle?.copyWith(color: pillColor);
     } else {
       titleStyle = null;
     }
@@ -193,17 +202,22 @@ class AgentListRow extends StatelessWidget {
     final pillLabel = display.primaryIsBlockedFallback
         ? 'Blocked'
         : agentStatusPillLabel(agent.status);
-    final pill = TunnStatusPill(label: pillLabel, color: displayColor);
+    final pill = TunnStatusPill(
+      label: pillLabel,
+      color: pillColor,
+      subtle: isPassive,
+      outlinedDot: isIdle,
+    );
 
     final leading = TunnIconWell(
       tint: statusColor,
       child: agent.app.isNotEmpty
-          ? AgentHarnessIcon(
-              harness: agent.app,
-              color: displayColor,
-              size: 18,
-            )
-          : AgentStatusDot(color: displayColor, size: 10),
+          ? AgentHarnessIcon(harness: agent.app, color: pillColor, size: 18)
+          : AgentStatusDot(
+              color: leadingDotColor,
+              size: 10,
+              outlined: isIdle,
+            ),
     );
 
     return Card(
@@ -265,7 +279,7 @@ class AgentListRow extends StatelessWidget {
                             color:
                                 agent.status.isBlocked &&
                                     !display.secondaryIsPrevMsg
-                                ? displayColor
+                                ? pillColor
                                 : display.secondaryIsPrevMsg
                                 ? scheme.onSurfaceVariant.withValues(
                                     alpha: 0.72,
