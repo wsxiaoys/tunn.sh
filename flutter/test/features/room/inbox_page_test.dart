@@ -150,7 +150,8 @@ void main() {
         findsOneWidget,
       );
 
-      // Read resolved row has no unread dot and shows concise "Working" pill.
+      // Read resolved row has no unread dot and retains its original "Done"
+      // alert pill even when the live agent has resumed working.
       final resolvedRow = find.byKey(
         const ValueKey('inbox-item:workstation-a:p-resolved'),
       );
@@ -164,8 +165,12 @@ void main() {
         findsNothing,
       );
       expect(
-        find.descendant(of: resolvedRow, matching: find.text('Working')),
+        find.descendant(of: resolvedRow, matching: find.text('Done')),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(of: resolvedRow, matching: find.text('Working')),
+        findsNothing,
       );
 
       // Filter bar shows Unread (1), and both compact AppBar actions are visible
@@ -544,6 +549,117 @@ void main() {
       );
       expect(find.descendant(of: r2, matching: find.text('Done')), findsOneWidget);
       expect(find.descendant(of: r2, matching: find.text('20m')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'resolved rows keep their original alert pill regardless of live state',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-done-working',
+              title: 'task-working',
+              status: AgentStatus(state: AgentState.working),
+              since: '2026-12-05T11:55:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-blk-idle',
+              title: 'task-idle',
+              status: AgentStatus(state: AgentState.idle),
+              since: '2026-12-05T11:54:00Z',
+            ),
+          ],
+        ),
+        RoomNode(name: 'workstation-b', online: false),
+      ]);
+
+      final entries = [
+        InboxEntry(
+          id: 'workstation-a:p-done-working:done:2026-12-05T11:30:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-done-working',
+          alertState: AgentState.done,
+          title: 'task-working',
+          since: '2026-12-05T11:30:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 30),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11, 55),
+        ),
+        InboxEntry(
+          id: 'workstation-a:p-blk-idle:blocked:2026-12-05T11:25:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-blk-idle',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          title: 'task-idle',
+          since: '2026-12-05T11:25:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 25),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11, 54),
+        ),
+        InboxEntry(
+          id: 'workstation-b:p-err-offline:error:2026-12-05T11:20:00Z',
+          nodeName: 'workstation-b',
+          tab: 'p-err-offline',
+          alertState: AgentState.error,
+          title: 'task-offline',
+          since: '2026-12-05T11:20:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 20),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11, 50),
+        ),
+        InboxEntry(
+          id: 'workstation-a:p-closed:done:2026-12-05T11:15:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-closed',
+          alertState: AgentState.done,
+          title: 'task-closed',
+          since: '2026-12-05T11:15:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 15),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11, 45),
+        ),
+      ];
+
+      await tester.pumpWidget(wrap(controller, entries: entries));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byKey(
+            const ValueKey('inbox-item:workstation-a:p-done-working'),
+          ),
+          matching: find.text('Done'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('inbox-item:workstation-a:p-blk-idle')),
+          matching: find.text('Needs permission'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(
+            const ValueKey('inbox-item:workstation-b:p-err-offline'),
+          ),
+          matching: find.text('Error'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('inbox-item:workstation-a:p-closed')),
+          matching: find.text('Done'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Working'), findsNothing);
+      expect(find.text('Idle'), findsNothing);
+      expect(find.text('Offline'), findsNothing);
+      expect(find.text('Resolved'), findsNothing);
     },
   );
 }

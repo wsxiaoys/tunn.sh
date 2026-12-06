@@ -50,7 +50,7 @@ Both live `RoomInfo` snapshots and iOS `NotificationService` decrypted push aler
 - `Inbox` / `Unread`: live `blocked` (oldest `since` first) → live `error` (newest first) → live `done` (newest first) → resolved reminders (newest `receivedAt` first).
 - `Archived`: newest `archivedAt ?? receivedAt` first.
 - Unread rows show an accent dot and stronger title weight; read rows have no dot and softer visual weight.
-- Resolved rows keep a subtle muted tint on the leading icon well and show a single concise muted status pill (`Working`, `Idle`, `Offline`, or `Resolved`).
+- Resolved rows keep a subtle muted tint on the leading icon well and retain their original alert status pill label in muted/outlined style.
 
 ---
 
