@@ -164,7 +164,8 @@ func tunn_socks_stop(cAddr *C.char) {
 
 // tunn_dial_free releases a string returned by tunn_dial_start,
 // tunn_dial_status, tunn_netcheck, tunn_ping, tunn_room_info,
-// tunn_room_watch_start, tunn_relay_reset or any tunn_socks_* call.
+// tunn_room_watch_start, tunn_relay_exec, tunn_relay_reset or any
+// tunn_socks_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
@@ -214,6 +215,26 @@ func tunn_room_watch_start(cRelay, cUser, cKey, cHostKey *C.char, port C.int64_t
 //export tunn_room_watch_stop
 func tunn_room_watch_stop(cID *C.char) {
 	roomWatchStop(C.GoString(cID))
+}
+
+// tunn_relay_exec runs a single command (such as `push register ...` or
+// `push unregister`) over the shared relay connection pool and returns its
+// stdout as a JSON envelope:
+//
+//	{"ok":true,"stdout":"..."}   on success
+//	{"ok":false,"error":"..."}   on failure
+//
+// It is BLOCKING (up to ~20s), so the caller must run it off its UI thread (a
+// background isolate). The caller owns the returned string and frees it with
+// tunn_dial_free.
+//
+//export tunn_relay_exec
+func tunn_relay_exec(cRelay, cUser, cKey, cHostKey, cCmd *C.char) *C.char {
+	return C.CString(relayExec(
+		C.GoString(cRelay), C.GoString(cUser),
+		C.GoString(cKey), C.GoString(cHostKey),
+		C.GoString(cCmd),
+	))
 }
 
 // tunn_relay_reset drops every pooled relay connection, so an app returning

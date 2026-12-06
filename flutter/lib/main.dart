@@ -14,6 +14,9 @@ import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart'
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/push/data/method_channel_push_service.dart';
+import 'package:conduit/features/push/data/native_push_relay_client.dart';
+import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
@@ -55,14 +58,27 @@ void main() {
   // list from `ssh tunn.sh info --json`, and a two-hop terminal for each
   // node. The relay is addressed as a bastion, so the existing bastion
   // machinery drives both hops.
+  late final PushController pushController;
   final RoomController roomController = RoomController(
-    SecureRoomRepository(secureStorage, kvStore, const Dartssh2SshKeyService()),
+    SecureRoomRepository(
+      secureStorage,
+      kvStore,
+      const Dartssh2SshKeyService(),
+      onClearIdentity: (identity, relay) =>
+          pushController.handleClearIdentity(identity, relay),
+    ),
     // Runs `info --json` over the embedded engine's pooled relay connection,
     // so a room refresh reuses the same warm relay connection a terminal open
     // uses. The engine is the only production room client: a build without it
     // fails loudly rather than falling back to a cold SSH handshake.
     NativeRoomClient(),
   );
+  pushController = PushController(
+    pushService: MethodChannelPushService(),
+    relayClient: NativePushRelayClient(),
+    roomController: roomController,
+  );
+  roomController.setOnUnpair(pushController.handleClearIdentity);
 
   RoomTarget? resolveBastionHost(String id) =>
       roomController.isRelayHost(id) ? roomController.relayHost : null;
@@ -119,6 +135,7 @@ void main() {
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
+      pushController: pushController,
     ),
   );
 }
@@ -137,6 +154,7 @@ class TunnApp extends StatefulWidget {
     this.dialLibrary,
     this.resetRelay,
     this.roomWatch,
+    this.pushController,
     super.key,
   });
 
@@ -169,6 +187,9 @@ class TunnApp extends StatefulWidget {
   /// absent.
   final RoomWatchSource? roomWatch;
 
+  /// Push registration, shared Keychain sync, and notification tap coordinator.
+  final PushController? pushController;
+
   @override
   State<TunnApp> createState() => _TunnAppState();
 }
@@ -185,6 +206,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       socksProxy: widget.socksProxy,
       dialLibrary: widget.dialLibrary,
       resetRelay: widget.resetRelay,
+      pushController: widget.pushController,
     );
     WidgetsBinding.instance.addObserver(this);
     widget.themeController.addListener(_syncTerminalPreferences);
@@ -205,6 +227,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       socksProxy: widget.socksProxy,
       dialLibrary: widget.dialLibrary,
       resetRelay: widget.resetRelay,
+      pushController: widget.pushController,
     );
   }
 
@@ -281,6 +304,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 resetRelay: widget.resetRelay,
                 roomWatch: widget.roomWatch,
                 resumeCoordinator: _resumeCoordinator,
+                pushController: widget.pushController,
                 relayHostKey: widget.roomController.relay.hostKey,
               );
             },

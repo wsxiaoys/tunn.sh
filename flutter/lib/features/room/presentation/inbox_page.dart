@@ -27,6 +27,9 @@ class InboxPage extends StatelessWidget {
     required this.onLock,
     required this.onDisconnect,
     this.browser,
+    this.showPushDeniedHint = false,
+    this.onOpenPushSettings,
+    this.onDismissPushDeniedHint,
     this.clock = DateTime.now,
     super.key,
   });
@@ -42,6 +45,16 @@ class InboxPage extends StatelessWidget {
   final VoidCallback onLock;
   final VoidCallback onDisconnect;
   final BrowserWorkspaceController? browser;
+
+  /// True when iOS push authorization is denied and the passive hint has not
+  /// been dismissed.
+  final bool showPushDeniedHint;
+
+  /// Opens this app's page in the iOS system Settings app.
+  final VoidCallback? onOpenPushSettings;
+
+  /// Dismisses the passive push-denied hint.
+  final VoidCallback? onDismissPushDeniedHint;
 
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
@@ -96,6 +109,12 @@ class InboxPage extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final projection = projectInbox(room, ackedSince);
     final now = clock();
+    final deniedHint = showPushDeniedHint
+        ? _PushDeniedHintBanner(
+            onOpenSettings: onOpenPushSettings,
+            onDismiss: onDismissPushDeniedHint,
+          )
+        : null;
 
     if (projection.items.isEmpty) {
       return RefreshIndicator(
@@ -106,10 +125,28 @@ class InboxPage extends StatelessWidget {
             physics: const AlwaysScrollableScrollPhysics(),
             child: ConstrainedBox(
               constraints: BoxConstraints(minHeight: constraints.maxHeight),
-              child: _InboxZeroState(
-                workingCount: projection.workingCount,
-                idleCount: projection.idleCount,
-                onOpenRoomTab: onOpenRoomTab,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  if (deniedHint != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        TunnSpace.lg,
+                        TunnSpace.md,
+                        TunnSpace.lg,
+                        0,
+                      ),
+                      child: deniedHint,
+                    )
+                  else
+                    const SizedBox.shrink(),
+                  _InboxZeroState(
+                    workingCount: projection.workingCount,
+                    idleCount: projection.idleCount,
+                    onOpenRoomTab: onOpenRoomTab,
+                  ),
+                  const SizedBox.shrink(),
+                ],
               ),
             ),
           ),
@@ -129,6 +166,10 @@ class InboxPage extends StatelessWidget {
           TunnSpace.xxl,
         ),
         children: [
+          if (deniedHint != null) ...[
+            deniedHint,
+            const SizedBox(height: TunnSpace.md),
+          ],
           for (final item in projection.items) ...[
             _InboxItemRow(
               item: item,
@@ -297,6 +338,74 @@ class _InboxZeroState extends StatelessWidget {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _PushDeniedHintBanner extends StatelessWidget {
+  const _PushDeniedHintBanner({
+    required this.onOpenSettings,
+    required this.onDismiss,
+  });
+
+  final VoidCallback? onOpenSettings;
+  final VoidCallback? onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Container(
+      key: const ValueKey('inbox-push-denied-hint'),
+      padding: const EdgeInsets.symmetric(
+        horizontal: TunnSpace.md,
+        vertical: TunnSpace.sm,
+      ),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(alpha: 0.6),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.notifications_off_outlined,
+            size: 18,
+            color: scheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: TunnSpace.sm),
+          Expanded(
+            child: Text(
+              'Alerts are off in iOS Settings.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          if (onOpenSettings != null)
+            TextButton(
+              key: const ValueKey('inbox-push-denied-settings'),
+              onPressed: onOpenSettings,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: TunnSpace.sm),
+              ),
+              child: const Text('Settings'),
+            ),
+          if (onDismiss != null)
+            IconButton(
+              key: const ValueKey('inbox-push-denied-dismiss'),
+              onPressed: onDismiss,
+              icon: const Icon(Icons.close_rounded, size: 18),
+              tooltip: 'Dismiss',
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            ),
+        ],
       ),
     );
   }

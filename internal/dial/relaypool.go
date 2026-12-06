@@ -439,6 +439,22 @@ func RoomInfo(ctx context.Context, cfg RelayClientConfig) ([]byte, error) {
 // and returns both the relay's raw JSON output and the server's observed (or
 // verified) host key in OpenSSH authorized_keys form.
 func RoomInfoWithHostKey(ctx context.Context, cfg RelayClientConfig) ([]byte, string, error) {
+	return relayExecWithHostKey(ctx, cfg, "info --json")
+}
+
+// RelayExec runs a single command (e.g. `push register ...` or
+// `push unregister`) on the pooled relay connection for cfg and returns its
+// stdout. It reuses DefaultRelayPool() when cfg.Pool is nil and retries once on
+// a connection-level failure, matching RoomInfoWithHostKey.
+func RelayExec(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, error) {
+	if strings.TrimSpace(cmd) == "" {
+		return nil, errors.New("relay: empty command")
+	}
+	out, _, err := relayExecWithHostKey(ctx, cfg, cmd)
+	return out, err
+}
+
+func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, string, error) {
 	if cfg.Pool == nil {
 		cfg.Pool = DefaultRelayPool()
 	}
@@ -458,7 +474,7 @@ func RoomInfoWithHostKey(ctx context.Context, cfg RelayClientConfig) ([]byte, st
 		defer sess.Close()
 		errb := &syncBuffer{}
 		sess.Stderr = errb
-		out, err := sess.Output("info --json")
+		out, err := sess.Output(cmd)
 		if err != nil {
 			// A reason on stderr is the relay's own answer (e.g. an unknown
 			// room): surface it rather than the bare exit error.

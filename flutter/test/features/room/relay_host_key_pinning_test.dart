@@ -75,6 +75,15 @@ class _RecordingDialBackend implements TunnDialBackend {
   }) => '{"error":"unused"}';
 
   @override
+  String relayExec({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  }) => '{"ok":false,"error":"unused"}';
+
+  @override
   String resetRelay() => '{"ok":true}';
 
   @override

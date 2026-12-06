@@ -22,6 +22,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.netcheckReply = '{}',
     this.pingReply = '{}',
     this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
+    this.relayExecReply = '{"ok":true,"stdout":""}',
     this.roomWatchStartReply = '{"id":"w1"}',
   });
 
@@ -30,12 +31,14 @@ class FakeTunnDialBackend implements TunnDialBackend {
   final String netcheckReply;
   String pingReply;
   String roomInfoReply;
+  String relayExecReply;
   String roomWatchStartReply;
   final starts = <Map<String, String>>[];
   final stops = <String>[];
   final statuses = <String>[];
   final netchecks = <String>[];
   final roomInfos = <Map<String, String>>[];
+  final relayExecs = <Map<String, String>>[];
   final pings = <Map<String, String>>[];
   final resets = <int>[];
   final roomWatchStarts = <Map<String, Object?>>[];
@@ -108,6 +111,24 @@ class FakeTunnDialBackend implements TunnDialBackend {
       'relayHostKey': relayHostKey,
     });
     return pingReply;
+  }
+
+  @override
+  String relayExec({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  }) {
+    relayExecs.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'cmd': cmd,
+    });
+    return relayExecReply;
   }
 
   @override
