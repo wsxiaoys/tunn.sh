@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
 import 'package:conduit/features/browser/domain/browser_storage.dart';
@@ -571,12 +572,7 @@ class _BrowserPageState extends State<BrowserPage>
   }
 
   void _showSnackBar(String message) {
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-      );
+    showTunnToast(context, message);
   }
 
   Future<void> _confirmClearSiteData() async {

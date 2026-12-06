@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:conduit/core/platform/external_url_opener.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -256,9 +257,7 @@ class _TerminalPageState extends State<TerminalPage> {
       }
       final opened = await openExternalUrl(resolvedUrl);
       if (!opened && mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Could not open link')));
+        showTunnToast(context, 'Could not open link');
       }
       return;
     }
@@ -266,9 +265,7 @@ class _TerminalPageState extends State<TerminalPage> {
     if (!mounted) {
       return;
     }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('URL copied')));
+    showTunnToast(context, 'URL copied');
   }
 
   /// The header's input-line toggle: shows the Input line when it is hidden,
@@ -366,9 +363,7 @@ class _TerminalPageState extends State<TerminalPage> {
       files = await _pickUploadFiles();
     } catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not read the selected files.')),
-        );
+        showTunnToast(context, 'Could not read the selected files.');
       }
       return;
     }

@@ -1,3 +1,4 @@
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -226,9 +227,7 @@ class _TerminalUploadSheetState extends State<TerminalUploadSheet> {
                 icon: const Icon(Icons.copy_rounded),
                 onPressed: () {
                   Clipboard.setData(ClipboardData(text: paths));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Remote paths copied.')),
-                  );
+                  showTunnToast(context, 'Remote paths copied.');
                 },
               ),
               const SizedBox(width: 6),

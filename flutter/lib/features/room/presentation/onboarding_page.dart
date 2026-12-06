@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/presentation/pairing_scanner_page.dart';
 import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
@@ -77,13 +78,10 @@ class _OnboardingPageState extends State<OnboardingPage> {
     if (!mounted) return;
     final text = data?.text?.trim() ?? '';
     if (text.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'The clipboard is empty. Copy the pairing link from '
-            'ssh tunn.sh first.',
-          ),
-        ),
+      showTunnToast(
+        context,
+        'The clipboard is empty. Copy the pairing link from '
+        'ssh tunn.sh first.',
       );
       return;
     }

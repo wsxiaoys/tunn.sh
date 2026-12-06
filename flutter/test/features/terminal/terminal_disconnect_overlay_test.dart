@@ -1,3 +1,4 @@
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:flutter/material.dart';
@@ -31,6 +32,7 @@ void main() {
       onReconnect: () => reconnected = true,
     );
 
+    expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
     expect(find.text('Connection lost'), findsOneWidget);
     expect(find.text('Reconnect'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsNothing);
@@ -44,6 +46,7 @@ void main() {
   ) async {
     await pumpOverlay(tester, isReconnecting: true);
 
+    expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
     expect(find.text('Reconnecting…'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(find.text('Reconnect'), findsNothing);
@@ -54,6 +57,7 @@ void main() {
   ) async {
     await pumpOverlay(tester, isReconnecting: false, failed: true);
 
+    expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
     expect(find.text("Couldn't connect"), findsOneWidget);
     expect(find.text('Connection lost'), findsNothing);
   });

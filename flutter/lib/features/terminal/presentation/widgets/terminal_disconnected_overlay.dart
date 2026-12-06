@@ -1,3 +1,4 @@
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/material.dart';
 
@@ -41,71 +42,41 @@ class TerminalDisconnectedOverlay extends StatelessWidget {
         ? 'The node could not be reached. A reconnect starts a fresh shell.'
         : 'The shell ended with the connection. A reconnect starts a fresh '
               'shell.';
-    return ColoredBox(
-      color: palette.terminalBackgroundFor(brightness).withValues(alpha: 0.82),
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Center(
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
-            constraints: const BoxConstraints(maxWidth: 340),
-            decoration: BoxDecoration(
-              color: palette.panelFor(brightness),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: palette.hairlineFor(brightness)),
+    final muted = palette.mutedForegroundFor(brightness);
+    final foreground = palette.foregroundFor(brightness);
+    return TunnSurfaceOverlay(
+      key: const ValueKey('terminal-disconnected-overlay'),
+      backgroundColor: palette
+          .terminalBackgroundFor(brightness)
+          .withValues(alpha: 0.88),
+      loading: isReconnecting,
+      spinnerColor: palette.accentFor(brightness),
+      indicator: isReconnecting
+          ? null
+          : Icon(
+              failed ? Icons.error_outline_rounded : Icons.link_off_rounded,
+              size: 28,
+              color: muted,
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (isReconnecting)
-                  SizedBox(
-                    width: 26,
-                    height: 26,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2.4,
-                      color: palette.accentFor(brightness),
-                    ),
-                  )
-                else
-                  Icon(
-                    failed
-                        ? Icons.error_outline_rounded
-                        : Icons.link_off_rounded,
-                    size: 30,
-                    color: palette.mutedForegroundFor(brightness),
-                  ),
-                const SizedBox(height: 14),
-                Text(
-                  title,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: palette.foregroundFor(brightness),
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  body,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: palette.mutedForegroundFor(brightness),
-                    fontSize: 12.5,
-                    height: 1.3,
-                  ),
-                ),
-                if (!isReconnecting) ...[
-                  const SizedBox(height: 16),
-                  FilledButton(
-                    onPressed: onReconnect,
-                    child: const Text('Reconnect'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
+      title: title,
+      titleStyle: TextStyle(
+        color: foreground,
+        fontSize: 15,
+        fontWeight: FontWeight.w600,
       ),
+      subtitle: body,
+      subtitleStyle: TextStyle(
+        color: muted,
+        fontSize: 12.5,
+        height: 1.35,
+      ),
+      actions: [
+        if (!isReconnecting)
+          FilledButton(
+            onPressed: onReconnect,
+            child: const Text('Reconnect'),
+          ),
+      ],
     );
   }
 }
