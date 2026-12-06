@@ -547,6 +547,191 @@ void main() {
       );
     });
 
+    test('unarchiving an auto-archived entry resets readAt for a fresh 1h grace window', () {
+      final resolvedAt = DateTime.utc(2026, 12, 5, 10);
+      final autoArchived = InboxEntry(
+        id: 'n1:t1:done:1',
+        nodeName: 'n1',
+        tab: 't1',
+        alertState: AgentState.done,
+        receivedAt: DateTime.utc(2026, 12, 5, 9, 50),
+        status: InboxItemStatus.archived,
+        readAt: DateTime.utc(2026, 12, 5, 10, 5),
+        resolvedAt: resolvedAt,
+        archivedAt: DateTime.utc(2026, 12, 5, 11, 5),
+      );
+
+      final unarchiveTime = DateTime.utc(2026, 12, 5, 12);
+      final restored = unarchiveInboxEntry(
+        [autoArchived],
+        autoArchived.id,
+        now: unarchiveTime,
+      );
+      expect(restored.single.status, InboxItemStatus.read);
+      expect(restored.single.readAt, unarchiveTime);
+      expect(restored.single.archivedAt, isNull);
+
+      // Immediately after unarchiving and 59m later -> stays read!
+      final immediate = applyInboxHousekeeping(restored, now: unarchiveTime);
+      expect(immediate.single.status, InboxItemStatus.read);
+      final beforeHour = applyInboxHousekeeping(
+        restored,
+        now: unarchiveTime.add(const Duration(minutes: 59)),
+      );
+      expect(beforeHour.single.status, InboxItemStatus.read);
+
+      // After another full hour -> auto-archives again.
+      final afterHour = applyInboxHousekeeping(
+        restored,
+        now: unarchiveTime.add(kInboxAutoArchiveAfter),
+      );
+      expect(afterHour.single.status, InboxItemStatus.archived);
+    });
+
+    test('resolved empty-since entry is not falsely projected as live when a new empty-since alert appears', () {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'New live alert',
+                status: AgentStatus(state: AgentState.blocked),
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final oldResolved = InboxEntry(
+        id: 'workstation-a:t-1:blocked:push:env-old',
+        nodeName: 'workstation-a',
+        tab: 't-1',
+        alertState: AgentState.blocked,
+        title: 'Old resolved alert',
+        receivedAt: DateTime.utc(2026, 12, 5, 11),
+        resolvedAt: DateTime.utc(2026, 12, 5, 11, 10),
+      );
+      final newLive = InboxEntry(
+        id: 'workstation-a:t-1:blocked:live',
+        nodeName: 'workstation-a',
+        tab: 't-1',
+        alertState: AgentState.blocked,
+        title: 'New live alert',
+        receivedAt: baseNow,
+      );
+
+      final projection = projectInbox(room, [oldResolved, newLive]);
+      final oldItem = projection.inboxItems.firstWhere(
+        (i) => i.entry.id == oldResolved.id,
+      );
+      final liveItem = projection.inboxItems.firstWhere(
+        (i) => i.entry.id == newLive.id,
+      );
+
+      expect(oldItem.isLiveAlert, isFalse);
+      expect(oldItem.canArchive, isTrue);
+      expect(liveItem.isLiveAlert, isTrue);
+      expect(liveItem.canArchive, isFalse);
+    });
+
+    test('per-tab auto-superseding archives older resolved reminders when a new alert arrives on the same tab', () {
+      const blockedRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'Deploy',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-05T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      const doneRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'Deploy',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-05T11:58:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final t0 = DateTime.utc(2026, 12, 5, 11, 50);
+      final t1 = DateTime.utc(2026, 12, 5, 11, 58);
+
+      var entries = reconcileInboxWithRoom(const [], blockedRoom, now: t0);
+      expect(entries, hasLength(1));
+
+      // New `done` arrives on the same tab -> prior `blocked` resolves and
+      // auto-archives into Archived while new `done` is the single Inbox item.
+      entries = reconcileInboxWithRoom(entries, doneRoom, now: t1);
+      final proj = projectInbox(doneRoom, entries);
+      expect(proj.inboxItems, hasLength(1));
+      expect(proj.inboxItems.single.entry.alertState, AgentState.done);
+      expect(proj.archivedItems, hasLength(1));
+      expect(proj.archivedItems.single.entry.alertState, AgentState.blocked);
+      expect(proj.archivedItems.single.entry.archivedAt, t1);
+    });
+
+    test('ingestDeliveredPushAlerts supersedes older resolved entries for the same tab', () {
+      final oldResolved = InboxEntry(
+        id: 'workstation-a:t-1:blocked:2026-12-05T11:30:00Z',
+        nodeName: 'workstation-a',
+        tab: 't-1',
+        alertState: AgentState.blocked,
+        since: '2026-12-05T11:30:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 11, 30),
+        resolvedAt: DateTime.utc(2026, 12, 5, 11, 35),
+      );
+      final newerPush = DeliveredPushAlert(
+        id: 'env-2',
+        room: 'room-1',
+        node: 'workstation-a',
+        tab: 't-1',
+        state: 'done',
+        since: '2026-12-05T11:50:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
+      );
+
+      final result = ingestDeliveredPushAlerts(
+        [oldResolved],
+        [newerPush],
+        roomId: 'room-1',
+        now: baseNow,
+      );
+      final superseded = result.firstWhere((e) => e.id == oldResolved.id);
+      final inserted = result.firstWhere(
+        (e) => e.alertState == AgentState.done,
+      );
+      expect(superseded.status, InboxItemStatus.archived);
+      expect(superseded.archivedAt, baseNow);
+      expect(inserted.status, InboxItemStatus.unread);
+    });
+
     test('auto-purges archived entries older than 7 days and caps archived count at 200', () {
       final expired = InboxEntry(
         id: 'n1:old:done:0',

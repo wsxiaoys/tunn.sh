@@ -351,6 +351,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       relayHostKey: widget.relayHostKey,
     );
 
+    if (oldWidget.roomController != widget.roomController ||
+        oldWidget.inboxRepository != widget.inboxRepository) {
+      _inboxCoordinator.sync();
+    }
     if (oldWidget.roomController != widget.roomController) {
       oldWidget.roomController.removeListener(_onRoomControllerChanged);
       widget.roomController.addListener(_onRoomControllerChanged);

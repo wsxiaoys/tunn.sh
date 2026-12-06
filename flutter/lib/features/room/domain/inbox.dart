@@ -414,7 +414,8 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
     final isLiveAlert =
         liveAgent != null &&
         liveAgent.state == entry.alertState &&
-        entry.since == liveAgent.effectiveSince.trim();
+        entry.since == liveAgent.effectiveSince.trim() &&
+        (entry.since.isNotEmpty || entry.resolvedAt == null);
     final item = InboxProjectionItem(
       entry: entry,
       liveNode: liveNode,
@@ -470,6 +471,7 @@ List<InboxEntry> reconcileInboxWithRoom(
     for (final entry in entries) entry.id: entry,
   };
   final matchedLiveIds = <String>{};
+  final activeLiveTabs = <String>{};
 
   for (final node in room.nodes) {
     if (!node.online) continue;
@@ -499,6 +501,7 @@ List<InboxEntry> reconcileInboxWithRoom(
       }
 
       matchedLiveIds.add(id);
+      activeLiveTabs.add('${node.name}:${agent.tab}');
       final existing = byId[id];
       if (existing != null) {
         byId[id] = existing.copyWith(
@@ -534,13 +537,24 @@ List<InboxEntry> reconcileInboxWithRoom(
     }
   }
 
-  final updated = <InboxEntry>[
-    for (final entry in byId.values)
-      if (!matchedLiveIds.contains(entry.id) && entry.resolvedAt == null)
-        entry.copyWith(resolvedAt: nowUtc)
-      else
-        entry,
-  ];
+  final updated = <InboxEntry>[];
+  for (final raw in byId.values) {
+    var entry = raw;
+    final isLive = matchedLiveIds.contains(entry.id);
+    if (!isLive && entry.resolvedAt == null) {
+      entry = entry.copyWith(resolvedAt: nowUtc);
+    }
+    if (!isLive &&
+        entry.status != InboxItemStatus.archived &&
+        entry.resolvedAt != null &&
+        activeLiveTabs.contains('${entry.nodeName}:${entry.tab}')) {
+      entry = entry.copyWith(
+        status: InboxItemStatus.archived,
+        archivedAt: nowUtc,
+      );
+    }
+    updated.add(entry);
+  }
 
   return applyInboxHousekeeping(updated, now: nowUtc);
 }
@@ -587,7 +601,7 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       if (hasLiveMatch) continue;
     }
 
-    byId[id] = InboxEntry(
+    final inserted = InboxEntry(
       id: id,
       nodeName: alert.node,
       tab: alert.tab,
@@ -604,6 +618,23 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       since: since,
       receivedAt: alert.receivedAt?.toUtc() ?? nowUtc,
     );
+    byId[id] = inserted;
+
+    // Supersede older non-archived resolved entries for the same (node, tab).
+    for (final key in byId.keys.toList()) {
+      if (key == id) continue;
+      final existing = byId[key]!;
+      if (existing.nodeName == inserted.nodeName &&
+          existing.tab == inserted.tab &&
+          existing.status != InboxItemStatus.archived &&
+          existing.resolvedAt != null &&
+          !existing.receivedAt.isAfter(inserted.receivedAt)) {
+        byId[key] = existing.copyWith(
+          status: InboxItemStatus.archived,
+          archivedAt: nowUtc,
+        );
+      }
+    }
   }
 
   return applyInboxHousekeeping(byId.values.toList(), now: nowUtc);
@@ -676,7 +707,7 @@ List<InboxEntry> unarchiveInboxEntry(
               )
             : entry.copyWith(
                 status: InboxItemStatus.read,
-                readAt: entry.readAt ?? nowUtc,
+                readAt: nowUtc,
                 clearArchivedAt: true,
               )
       else

@@ -18,7 +18,7 @@ final class NotificationService: UNNotificationServiceExtension {
           let keychain = SharedPushKeychain.decode(from: keychainData),
           let presentation = openAlert(envelope: envelope, keychain: keychain)
     else {
-      contentHandler(request.content)
+      finish(with: request.content)
       return
     }
 
@@ -38,12 +38,18 @@ final class NotificationService: UNNotificationServiceExtension {
     userInfo["tunn_target"] = presentation.target
     bestAttempt.userInfo = userInfo
 
-    contentHandler(bestAttempt)
+    finish(with: bestAttempt)
   }
 
   override func serviceExtensionTimeWillExpire() {
-    if let contentHandler = contentHandler, let originalContent = originalContent {
-      contentHandler(originalContent)
+    if let originalContent = originalContent {
+      finish(with: originalContent)
     }
+  }
+
+  private func finish(with content: UNNotificationContent) {
+    guard let handler = contentHandler else { return }
+    contentHandler = nil
+    handler(content)
   }
 }

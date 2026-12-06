@@ -8,6 +8,7 @@ import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -87,34 +88,68 @@ class _InboxPageState extends State<InboxPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Inbox'),
-        actions: buildRoomAppBarActions(
-          context: context,
-          controller: widget.controller,
-          hasOpenWork: widget.hasOpenWork,
-          onOpenAppearance: widget.onOpenAppearance,
-          onLock: widget.onLock,
-          onDisconnect: widget.onDisconnect,
-          bodyOwnsInitialLoading: true,
-        ),
-      ),
-      body: TunnBackdrop(
-        palette: widget.palette,
-        child: SafeArea(
-          child: ListenableBuilder(
-            listenable: widget.controller,
-            builder: (context, _) => _buildBody(context),
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        final room = widget.controller.room;
+        final projection = room == null
+            ? null
+            : projectInbox(room, widget.entries);
+        final showMarkAllRead =
+            projection != null &&
+            (_filter == InboxFilter.inbox || _filter == InboxFilter.unread) &&
+            projection.unreadCount > 0;
+        final showArchiveRead =
+            projection != null &&
+            _filter == InboxFilter.inbox &&
+            projection.hasArchivableReadItems;
+
+        return Scaffold(
+          appBar: AppBar(
+            title: const Text('Inbox'),
+            actions: [
+              if (showMarkAllRead)
+                IconButton(
+                  key: const ValueKey('inbox-mark-all-read'),
+                  icon: const Icon(Icons.done_all_rounded),
+                  tooltip: 'Mark all read',
+                  onPressed: widget.onMarkAllRead,
+                ),
+              if (showArchiveRead)
+                IconButton(
+                  key: const ValueKey('inbox-archive-read'),
+                  icon: const Icon(Icons.inventory_2_outlined),
+                  tooltip: 'Archive read',
+                  onPressed: widget.onArchiveRead,
+                ),
+              ...buildRoomAppBarActions(
+                context: context,
+                controller: widget.controller,
+                hasOpenWork: widget.hasOpenWork,
+                onOpenAppearance: widget.onOpenAppearance,
+                onLock: widget.onLock,
+                onDisconnect: widget.onDisconnect,
+                bodyOwnsInitialLoading: true,
+              ),
+            ],
           ),
-        ),
-      ),
+          body: TunnBackdrop(
+            palette: widget.palette,
+            child: SafeArea(
+              child: _buildBody(context, room: room, projection: projection),
+            ),
+          ),
+        );
+      },
     );
   }
 
-  Widget _buildBody(BuildContext context) {
-    final room = widget.controller.room;
-    if (room == null) {
+  Widget _buildBody(
+    BuildContext context, {
+    required RoomInfo? room,
+    required InboxProjection? projection,
+  }) {
+    if (room == null || projection == null) {
       if (widget.controller.status == RoomStatus.error) {
         return _InboxErrorState(
           message:
@@ -134,7 +169,6 @@ class _InboxPageState extends State<InboxPage> {
     }
 
     final colorScheme = Theme.of(context).colorScheme;
-    final projection = projectInbox(room, widget.entries);
     final visibleItems = projection.itemsFor(_filter);
     final now = widget.clock();
     final deniedHint = widget.showPushDeniedHint
@@ -143,12 +177,6 @@ class _InboxPageState extends State<InboxPage> {
             onDismiss: widget.onDismissPushDeniedHint,
           )
         : null;
-
-    final showMarkAllRead =
-        (_filter == InboxFilter.inbox || _filter == InboxFilter.unread) &&
-        projection.unreadCount > 0;
-    final showArchiveRead =
-        _filter == InboxFilter.inbox && projection.hasArchivableReadItems;
 
     final header = Column(
       mainAxisSize: MainAxisSize.min,
@@ -163,15 +191,6 @@ class _InboxPageState extends State<InboxPage> {
             }
           },
         ),
-        if (showMarkAllRead || showArchiveRead) ...[
-          const SizedBox(height: TunnSpace.xs),
-          _InboxActionBar(
-            showMarkAllRead: showMarkAllRead,
-            showArchiveRead: showArchiveRead,
-            onMarkAllRead: widget.onMarkAllRead,
-            onArchiveRead: widget.onArchiveRead,
-          ),
-        ],
         if (deniedHint != null) ...[
           const SizedBox(height: TunnSpace.sm),
           deniedHint,
@@ -206,7 +225,38 @@ class _InboxPageState extends State<InboxPage> {
                     idleCount: projection.idleCount,
                     onOpenRoomTab: widget.onOpenRoomTab,
                   ),
-                  const SizedBox.shrink(),
+                  if (widget.controller.errorMessage != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        TunnSpace.lg,
+                        0,
+                        TunnSpace.lg,
+                        TunnSpace.lg,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            widget.controller.errorMessage!,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: colorScheme.error),
+                          ),
+                          if (widget.controller.isHostKeyMismatch) ...[
+                            const SizedBox(height: TunnSpace.sm),
+                            RelayHostKeyMismatchNotice(
+                              onResetHostKey: () => unawaited(
+                                confirmResetRelayHostKey(
+                                  context,
+                                  widget.controller,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    )
+                  else
+                    const SizedBox.shrink(),
                 ],
               ),
             ),
@@ -355,55 +405,6 @@ class _InboxFilterBar extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _InboxActionBar extends StatelessWidget {
-  const _InboxActionBar({
-    required this.showMarkAllRead,
-    required this.showArchiveRead,
-    required this.onMarkAllRead,
-    required this.onArchiveRead,
-  });
-
-  final bool showMarkAllRead;
-  final bool showArchiveRead;
-  final VoidCallback onMarkAllRead;
-  final VoidCallback onArchiveRead;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.end,
-      children: [
-        if (showMarkAllRead)
-          TextButton(
-            key: const ValueKey('inbox-action-mark-all-read'),
-            onPressed: onMarkAllRead,
-            style: TextButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: TunnSpace.sm),
-              foregroundColor: scheme.onSurfaceVariant,
-              textStyle: theme.textTheme.labelMedium,
-            ),
-            child: const Text('Mark all read'),
-          ),
-        if (showArchiveRead)
-          TextButton(
-            key: const ValueKey('inbox-action-archive-read'),
-            onPressed: onArchiveRead,
-            style: TextButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: TunnSpace.sm),
-              foregroundColor: scheme.onSurfaceVariant,
-              textStyle: theme.textTheme.labelMedium,
-            ),
-            child: const Text('Archive read'),
-          ),
-      ],
     );
   }
 }
@@ -698,29 +699,19 @@ class _InboxEntryRow extends StatelessWidget {
   }
 
   static String _resolvedPillLabel(InboxProjectionItem item) {
-    final alert = switch (item.entry.alertState) {
-      AgentState.blocked => 'Blocked',
-      AgentState.error => 'Error',
-      AgentState.done => 'Done',
-      AgentState.working => 'Working',
-      AgentState.idle => 'Idle',
-    };
     final liveNode = item.liveNode;
     if (liveNode == null || !liveNode.online) {
-      return '$alert · Offline';
+      return 'Offline';
     }
     final liveAgent = item.liveAgent;
     if (liveAgent == null) {
-      return '$alert · Resolved';
+      return 'Resolved';
     }
-    final current = switch (liveAgent.state) {
+    return switch (liveAgent.state) {
       AgentState.working => 'Working',
       AgentState.idle => 'Idle',
-      AgentState.done => 'Done',
-      AgentState.error => 'Error',
-      AgentState.blocked => 'Blocked',
+      AgentState.done || AgentState.error || AgentState.blocked => 'Resolved',
     };
-    return '$alert · $current';
   }
 }
 
