@@ -499,7 +499,12 @@ func (c *fakeSSHChannel) CloseWrite() error { return nil }
 func (c *fakeSSHChannel) SendRequest(string, bool, []byte) (bool, error) {
 	return true, nil
 }
-func (c *fakeSSHChannel) Stderr() io.ReadWriter { return io.Discard.(io.ReadWriter) }
+func (c *fakeSSHChannel) Stderr() io.ReadWriter {
+	return struct {
+		io.Reader
+		io.Writer
+	}{bytes.NewReader(nil), io.Discard}
+}
 
 func waitOutput(t *testing.T, ch *fakeSSHChannel, want string) {
 	t.Helper()
@@ -1543,4 +1548,214 @@ func TestRunProtoRetargetsOnNewTab(t *testing.T) {
 	if stNewClosed {
 		t.Error("active stream was spuriously closed when new tab returned no block ID")
 	}
+}
+
+// unitProtoStream wraps fakeProtoStream to advertise its resolved unit ID via
+// protoUnit, matching rexStream.
+type unitProtoStream struct {
+	*replayingProtoStream
+}
+
+func (u *unitProtoStream) UnitID() string { return u.id }
+
+// fallbackProtoSource extends replayingProtoSource with protoUnit streams and
+// a controllable unitFallbacker implementation for testing close-tab and
+// spontaneous-EOF retargeting.
+type fallbackProtoSource struct {
+	replayingProtoSource
+	fallbackFn func(closedUnit string) string
+}
+
+func (s *fallbackProtoSource) source(ctx context.Context, q muxQuery, id string) (protoStream, error) {
+	ps, err := s.replayingProtoSource.source(ctx, q, id)
+	if err != nil {
+		return nil, err
+	}
+	return &unitProtoStream{replayingProtoStream: ps.(*replayingProtoStream)}, nil
+}
+
+func (s *fallbackProtoSource) fallbackUnit(_ context.Context, _ muxQuery, closedUnit string) string {
+	if s.fallbackFn == nil {
+		return ""
+	}
+	return s.fallbackFn(closedUnit)
+}
+
+// TestRunProtoRetargetsOnActiveClose covers the close-tab lifecycle for rex:
+// initial attach records the resolved unit ID; closing the active tab keeps
+// the SSH session alive and retargets onto the surviving neighbour even when
+// the dying block's stream hits EOF before `rex block close` exits; closing an
+// unrelated tab leaves the active stream untouched; a spontaneous block EOF
+// (e.g. `exit` in the shell) falls back to a surviving block; and closing the
+// last remaining tab ends the session cleanly.
+func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
+	t.Run("active_close_retargets_when_stream_eofs_mid_close", func(t *testing.T) {
+		withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+
+		src := &fallbackProtoSource{
+			replayingProtoSource: replayingProtoSource{
+				replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
+					return []byte("SCREEN[" + id + "]"), nil
+				},
+			},
+		}
+
+		// Simulate the real rex race: `rex block close block:1` terminates
+		// block:1's data stream BEFORE the CLI command returns.
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" {
+				return []byte(`{"blocks":[{"block_id":"block:1"},{"block_id":"block:2"},{"block_id":"block:3"}]}`), nil
+			}
+			if name == "rex" && len(args) >= 2 && args[0] == "block" && args[1] == "close" {
+				closedID := args[len(args)-1]
+				src.mu.Lock()
+				st := src.streams[closedID]
+				src.mu.Unlock()
+				if st != nil {
+					_ = st.pw.Close()
+				}
+				// Hold the CLI open briefly so runProto observes EOF while
+				// CloseTab is still in flight.
+				time.Sleep(40 * time.Millisecond)
+				return nil, nil
+			}
+			return nil, nil
+		})
+
+		srv := newInnerServer(hostKey(t), "rex attach -s session:demo")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			done: make(chan struct{}),
+		}
+		t.Cleanup(func() {
+			sess.hangup()
+			select {
+			case <-sess.done:
+			case <-time.After(2 * time.Second):
+			}
+		})
+		go sess.runProto(src)
+
+		// Initial attach (with empty selectedUnit) records block:1 via protoUnit.
+		waitOutput(t, ch, protoAttachReset+"SCREEN[block:1]")
+		sess.mu.Lock()
+		initialSelected := sess.selectedUnit
+		sess.mu.Unlock()
+		if initialSelected != "block:1" {
+			t.Fatalf("initial selectedUnit = %q, want %q", initialSelected, "block:1")
+		}
+
+		// Close active block:1 while block:2 and block:3 remain.
+		if err := sess.tabAction("close", "block:1", "", ""); err != nil {
+			t.Fatalf("tabAction close block:1: %v", err)
+		}
+		waitOutput(t, ch, protoSwitchReset+"SCREEN[block:2]")
+
+		select {
+		case <-sess.done:
+			t.Fatal("session dropped when closing active tab while other tabs remained")
+		default:
+		}
+
+		sess.mu.Lock()
+		selected := sess.selectedUnit
+		sess.mu.Unlock()
+		if selected != "block:2" {
+			t.Errorf("selectedUnit after active close = %q, want %q", selected, "block:2")
+		}
+
+		// Verify live I/O now flows on block:2.
+		ch.feedInput("ok")
+		waitOutput(t, ch, "[block:2]ok")
+
+		// Closing unrelated block:3 preserves block:2 and does not close its stream.
+		src.mu.Lock()
+		st2 := src.streams["block:2"]
+		src.mu.Unlock()
+		if err := sess.tabAction("close", "block:3", "", ""); err != nil {
+			t.Fatalf("tabAction close block:3: %v", err)
+		}
+		sess.mu.Lock()
+		selected = sess.selectedUnit
+		sess.mu.Unlock()
+		if selected != "block:2" {
+			t.Errorf("selectedUnit after unrelated close = %q, want %q", selected, "block:2")
+		}
+		st2.mu.Lock()
+		st2Closed := st2.closed
+		st2.mu.Unlock()
+		if st2Closed {
+			t.Error("unrelated close closed active block:2 stream")
+		}
+	})
+
+	t.Run("spontaneous_eof_falls_back_to_surviving_block", func(t *testing.T) {
+		var blocks []string
+		blocks = []string{"block:1", "block:2"}
+		src := &fallbackProtoSource{
+			replayingProtoSource: replayingProtoSource{
+				replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
+					return []byte("SCREEN[" + id + "]"), nil
+				},
+			},
+			fallbackFn: func(closedUnit string) string {
+				return neighbourUnit(blocks, closedUnit)
+			},
+		}
+
+		srv := newInnerServer(hostKey(t), "rex attach -s session:demo")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			done: make(chan struct{}),
+		}
+		t.Cleanup(func() {
+			sess.hangup()
+			select {
+			case <-sess.done:
+			case <-time.After(2 * time.Second):
+			}
+		})
+		go sess.runProto(src)
+
+		waitOutput(t, ch, protoAttachReset+"SCREEN[block:1]")
+
+		// Close block:1's write side so Read returns io.EOF (matching a real
+		// rex block closing after `exit` in the shell).
+		src.mu.Lock()
+		st1 := src.streams["block:1"]
+		src.mu.Unlock()
+		_ = st1.pw.Close()
+
+		waitOutput(t, ch, protoSwitchReset+"SCREEN[block:2]")
+		select {
+		case <-sess.done:
+			t.Fatal("session dropped on spontaneous EOF while block:2 remained")
+		default:
+		}
+		sess.mu.Lock()
+		selected := sess.selectedUnit
+		sess.mu.Unlock()
+		if selected != "block:2" {
+			t.Errorf("selectedUnit after spontaneous EOF = %q, want %q", selected, "block:2")
+		}
+
+		// Now block:2 is the last block; closing it ends the session cleanly.
+		blocks = nil
+		src.mu.Lock()
+		st2 := src.streams["block:2"]
+		src.mu.Unlock()
+		_ = st2.pw.Close()
+
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after last block exited")
+		}
+	})
 }

@@ -117,6 +117,13 @@ type protoReplayer interface {
 	Replay(ctx context.Context) ([]byte, error)
 }
 
+// protoUnit is an optional capability on a protoStream that reports the
+// concrete unit ID the stream resolved to (e.g. a rex block ID when attached
+// with an empty pick).
+type protoUnit interface {
+	UnitID() string
+}
+
 // protoSource is a provider capability for cores that supply a framed terminal
 // stream directly in-process instead of an interactive CLI client to exec.
 type protoSource interface {
@@ -124,6 +131,25 @@ type protoSource interface {
 	// An empty id lets the provider pick its default unit (e.g. hosted block
 	// or first block).
 	source(ctx context.Context, q muxQuery, id string) (protoStream, error)
+}
+
+// unitFallbacker is an optional capability for headless-core providers whose
+// per-unit stream or attach child exits when its unit terminates (rex, hc).
+// When the attached unit exits on its own (e.g. `exit` in the shell) rather
+// than via client hangup, the session asks fallbackUnit for a surviving unit
+// to attach to so the SSH session stays alive while other tabs remain.
+type unitFallbacker interface {
+	fallbackUnit(ctx context.Context, q muxQuery, closedUnit string) string
+}
+
+// asUnitFallbacker unwraps a Muxer (including muxProvider) to unitFallbacker,
+// or returns nil when m does not implement it.
+func asUnitFallbacker(m Muxer) unitFallbacker {
+	if mp, ok := m.(muxProvider); ok {
+		m = mp.Muxer
+	}
+	f, _ := m.(unitFallbacker)
+	return f
 }
 
 // attachUnitEnsurer is an optional capability on a Muxer that can attach with
@@ -439,4 +465,35 @@ func firstNonEmpty(ss ...string) string {
 		}
 	}
 	return ""
+}
+
+// neighbourUnit picks the surviving unit adjacent to closedID in ids (same
+// position if another unit follows, else the new last unit; or the first
+// surviving unit if closedID is already absent). Returns "" when no surviving
+// unit remains.
+func neighbourUnit(ids []string, closedID string) string {
+	idx := -1
+	remaining := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if id == closedID {
+			if idx < 0 {
+				idx = len(remaining)
+			}
+			continue
+		}
+		remaining = append(remaining, id)
+	}
+	if len(remaining) == 0 {
+		return ""
+	}
+	if idx < 0 {
+		return remaining[0]
+	}
+	if idx < len(remaining) {
+		return remaining[idx]
+	}
+	return remaining[len(remaining)-1]
 }

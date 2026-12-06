@@ -315,7 +315,7 @@ func TestHCTabActions(t *testing.T) {
 		t.Errorf("new fallback nextUnit = %q, want %q", next, "t1")
 	}
 
-	// CloseTab of a non-active terminal kills it and preserves the remembered pick.
+	// CloseTab of a non-active terminal kills it without listing and preserves q.unit.
 	next, err = muxerTabAction(ctx, hc, "close", "t4", "", "")
 	if err != nil {
 		t.Fatalf("close non-active: %v", err)
@@ -324,7 +324,8 @@ func TestHCTabActions(t *testing.T) {
 		t.Errorf("close non-active nextUnit = %q, want %q", next, "t1")
 	}
 
-	// CloseTab of the active (picked) terminal kills it and clears the remembered pick.
+	// CloseTab of the active (picked) terminal lists terminals to pick a
+	// surviving neighbour (empty when none remain) and kills it.
 	next, err = muxerTabAction(ctx, hc, "close", "t1", "", "")
 	if err != nil {
 		t.Fatalf("close active: %v", err)
@@ -347,6 +348,7 @@ func TestHCTabActions(t *testing.T) {
 		"hc run --bg --json agy",
 		"hc run --bg --json",
 		"hc kill t4",
+		"hc ls --json",
 		"hc kill t1",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
@@ -797,5 +799,89 @@ func TestLaunchDoesNotBlockOnEnsure(t *testing.T) {
 	case <-entered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("ensure never ran in the launched goroutine")
+	}
+}
+
+// TestHCCloseTabRetargetsLivePTY verifies that closing the active hc terminal
+// switches runMuxAttach onto a surviving neighbour instead of ending the SSH
+// session, and that closing the last terminal finishes cleanly.
+func TestHCCloseTabRetargetsLivePTY(t *testing.T) {
+	stubAbs := filepath.Join(t.TempDir(), "hc")
+	stub := "#!/bin/sh\necho \"[unit:${2}]\"\nwhile IFS= read -r line; do echo \"[unit:${2}]$line\"; done\n"
+	if err := os.WriteFile(stubAbs, []byte(stub), 0o755); err != nil {
+		t.Fatalf("write stub hc: %v", err)
+	}
+
+	var terminalsJSON string
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "hc" && len(args) > 0 && args[0] == "ls" {
+			return []byte(terminalsJSON), nil
+		}
+		return nil, nil
+	})
+
+	terminalsJSON = `{"terminals":[{"address":"t1"},{"address":"t2"}]}`
+	ch := newFakeSSHChannel()
+	s := &session{
+		srv:          &innerServer{shell: stubAbs + " attach"},
+		ch:           ch,
+		pty:          &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done:         make(chan struct{}),
+		selectedUnit: "t1",
+	}
+	t.Cleanup(func() {
+		s.hangup()
+		_ = ch.Close()
+		select {
+		case <-s.done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	go s.runMuxAttach(hcMuxer{}, customShell(stubAbs+" attach t1"))
+	waitOutput(t, ch, "[unit:t1]")
+
+	// Closing active t1 while t2 remains retargets onto t2 without ending the session.
+	if err := s.tabAction("close", "t1", "", ""); err != nil {
+		t.Fatalf("tabAction(close, t1): %v", err)
+	}
+	waitOutput(t, ch, "[unit:t2]")
+	select {
+	case <-s.done:
+		t.Fatal("session ended after closing active tab while another tab remained")
+	default:
+	}
+
+	ch.feedInput("alive\n")
+	waitOutput(t, ch, "[unit:t2]alive")
+
+	s.mu.Lock()
+	selected := s.selectedUnit
+	s.mu.Unlock()
+	if selected != "t2" {
+		t.Errorf("selectedUnit = %q, want %q", selected, "t2")
+	}
+
+	// Closing the last remaining terminal clears selectedUnit and lets the session end.
+	terminalsJSON = `{"terminals":[{"address":"t2"}]}`
+	if err := s.tabAction("close", "t2", "", ""); err != nil {
+		t.Fatalf("tabAction(close, t2): %v", err)
+	}
+	s.mu.Lock()
+	selected = s.selectedUnit
+	cmd := s.cmd
+	s.mu.Unlock()
+	if selected != "" {
+		t.Errorf("selectedUnit after last close = %q, want empty", selected)
+	}
+	// Simulate the killed terminal's attach process exiting (no terminals left).
+	terminalsJSON = `{"terminals":[]}`
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not finish after last terminal closed")
 	}
 }

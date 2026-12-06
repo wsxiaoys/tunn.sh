@@ -426,13 +426,13 @@ func TestRexTabActions(t *testing.T) {
 		t.Errorf("new fallback nextUnit = %q, want %q", next, "block:1")
 	}
 
-	// CloseTab closes the block in its session and clears the remembered pick.
+	// CloseTab of a non-active block closes it without listing and preserves q.unit.
 	next, err = muxerTabAction(ctx, rex, "close", "block:2", "", "")
 	if err != nil {
-		t.Fatalf("close: %v", err)
+		t.Fatalf("close non-active: %v", err)
 	}
-	if next != "" {
-		t.Errorf("close nextUnit = %q, want empty", next)
+	if next != "block:1" {
+		t.Errorf("close non-active nextUnit = %q, want %q", next, "block:1")
 	}
 
 	// Unknown harness fails before any subprocess is run.
@@ -450,6 +450,79 @@ func TestRexTabActions(t *testing.T) {
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
 	}
+}
+
+// TestRexCloseTabNeighbourSelection verifies CloseTab returns the surviving
+// neighbour when closing the active block (including across sessions when no
+// -s flag scopes the attach), returns "" when closing the last block, and
+// preserves q.unit when closing a non-active block.
+func TestRexCloseTabNeighbourSelection(t *testing.T) {
+	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+	ctx := context.Background()
+
+	t.Run("scoped session picks neighbour", func(t *testing.T) {
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" {
+				return []byte(`{"blocks":[{"block_id":"block:1"},{"block_id":"block:2"},{"block_id":"block:3"}]}`), nil
+			}
+			return nil, nil
+		})
+		rex := term{shell: "rex attach -s session:demo", unit: "block:1"}
+		next, err := muxerTabAction(ctx, rex, "close", "block:1", "", "")
+		if err != nil {
+			t.Fatalf("close active: %v", err)
+		}
+		if next != "block:2" {
+			t.Errorf("nextUnit = %q, want %q", next, "block:2")
+		}
+		want := []string{
+			"rex block ls -s session:demo --json",
+			"rex block close -s session:demo block:1",
+		}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("ran %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("closing last block returns empty", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" {
+				return []byte(`{"blocks":[{"block_id":"block:only"}]}`), nil
+			}
+			return nil, nil
+		})
+		rex := term{shell: "rex attach -s session:demo", unit: "block:only"}
+		next, err := muxerTabAction(ctx, rex, "close", "block:only", "", "")
+		if err != nil {
+			t.Fatalf("close last: %v", err)
+		}
+		if next != "" {
+			t.Errorf("nextUnit = %q, want empty", next)
+		}
+	})
+
+	t.Run("unscoped multi-session falls back to surviving session block", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			call := strings.TrimSpace(name + " " + strings.Join(args, " "))
+			switch call {
+			case "rex ls --json":
+				return []byte(`{"sessions":[{"session_id":"session:1"},{"session_id":"session:2"}]}`), nil
+			case "rex block ls -s session:1 --json":
+				return []byte(`{"blocks":[{"block_id":"block:1"}]}`), nil
+			case "rex block ls -s session:2 --json":
+				return []byte(`{"blocks":[{"block_id":"block:2"}]}`), nil
+			}
+			return nil, nil
+		})
+		rex := term{shell: "rex attach", unit: "block:1"}
+		next, err := muxerTabAction(ctx, rex, "close", "block:1", "", "")
+		if err != nil {
+			t.Fatalf("close cross-session: %v", err)
+		}
+		if next != "block:2" {
+			t.Errorf("nextUnit = %q, want %q", next, "block:2")
+		}
+	})
 }
 
 // TestRexTabActionsResolveSessionFromBlocks verifies review finding 3 when
@@ -485,8 +558,13 @@ func TestRexTabActionsResolveSessionFromBlocks(t *testing.T) {
 
 	ctx := context.Background()
 	rex := term{unit: bid}
-	if _, err := muxerTabAction(ctx, rex, "close", bid, "", ""); err != nil {
+	next, err := muxerTabAction(ctx, rex, "close", bid, "", "")
+	if err != nil {
 		t.Fatalf("close: %v", err)
+	}
+	wantNext := blocks.Blocks[1].BlockID
+	if next != wantNext {
+		t.Errorf("close nextUnit = %q, want %q", next, wantNext)
 	}
 	wantClose := "rex block close -s " + sid + " " + bid
 	if ran[len(ran)-1] != wantClose {

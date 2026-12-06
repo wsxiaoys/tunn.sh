@@ -833,6 +833,10 @@ func openRexStreamOnControl(ctx context.Context, ctrl *rexControl, sockPath, ses
 	}, nil
 }
 
+// UnitID implements protoUnit, returning the concrete rex block ID this stream
+// is attached to.
+func (s *rexStream) UnitID() string { return s.blockID }
+
 // AttachNotice implements protoNoticer, returning the fallback dim notice shown
 // to the client terminal if Replay fails.
 func (s *rexStream) AttachNotice() []byte {

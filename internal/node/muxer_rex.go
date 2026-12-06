@@ -104,8 +104,9 @@ type rexSessionRow struct {
 
 // rexBlockRow is one entry of `rex block ls -s <session> --json`.
 type rexBlockRow struct {
-	BlockID string `json:"block_id"`
-	Label   string `json:"label"`
+	BlockID     string `json:"block_id"`
+	Label       string `json:"label"`
+	CreatorName string `json:"creator_name"`
 }
 
 // rexSnapshotScript is run via `rex do -e <script> --json` to fetch every
@@ -537,15 +538,89 @@ func rexCreatedBlockID(out []byte) string {
 	return ""
 }
 
-// CloseTab closes the block via `rex block close [-s <session>] <id>`, scoped
-// to the session from --shell or the block's owning session when resolvable,
-// and clears the remembered pick.
-func (rexMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, error) {
-	args := []string{"block", "close"}
-	sess := rexSessionFlag(q.shell)
-	if sess == "" {
-		sess = rexFindBlockSession(ctx, id)
+// rexListSessionBlocks returns the ordered block IDs of sess via `rex block ls`,
+// preferring terminal blocks (matching rexResolveTarget) when present.
+func rexListSessionBlocks(ctx context.Context, sess string) []string {
+	bout, err := runContext(ctx, "rex", "block", "ls", "-s", sess, "--json")
+	if err != nil {
+		return nil
 	}
+	var blocks struct {
+		Blocks []rexBlockRow `json:"blocks"`
+	}
+	if json.Unmarshal(bout, &blocks) != nil || len(blocks.Blocks) == 0 {
+		return nil
+	}
+	termIDs := make([]string, 0, len(blocks.Blocks))
+	allIDs := make([]string, 0, len(blocks.Blocks))
+	for _, row := range blocks.Blocks {
+		if row.BlockID == "" {
+			continue
+		}
+		allIDs = append(allIDs, row.BlockID)
+		if row.CreatorName == "" || row.CreatorName == "com.superlogical.terminal" {
+			termIDs = append(termIDs, row.BlockID)
+		}
+	}
+	if len(termIDs) > 0 {
+		return termIDs
+	}
+	return allIDs
+}
+
+// rexLookupCloseTarget resolves the session owning id (from --shell or via
+// `rex ls` / `rex block ls`) and, when needFallback is true, also picks the
+// surviving neighbour block ID (or "" when no other block remains).
+func rexLookupCloseTarget(ctx context.Context, q muxQuery, id string, needFallback bool) (sess, nextUnit string) {
+	sess = rexSessionFlag(q.shell)
+	if sess != "" {
+		if !needFallback {
+			return sess, ""
+		}
+		return sess, neighbourUnit(rexListSessionBlocks(ctx, sess), id)
+	}
+	out, err := runContext(ctx, "rex", "ls", "--json")
+	if err != nil {
+		return "", ""
+	}
+	var sessions struct {
+		Sessions []rexSessionRow `json:"sessions"`
+	}
+	if json.Unmarshal(out, &sessions) != nil || len(sessions.Sessions) == 0 {
+		return "", ""
+	}
+	var allIDs []string
+	for _, s := range sessions.Sessions {
+		ids := rexListSessionBlocks(ctx, s.SessionID)
+		for _, bid := range ids {
+			if bid == id && sess == "" {
+				sess = s.SessionID
+			}
+		}
+		if !needFallback {
+			if sess != "" {
+				return sess, ""
+			}
+			continue
+		}
+		allIDs = append(allIDs, ids...)
+	}
+	if !needFallback {
+		return sess, ""
+	}
+	return sess, neighbourUnit(allIDs, id)
+}
+
+// CloseTab closes the block via `rex block close [-s <session>] <id>`, scoped
+// to the session from --shell or the block's owning session when resolvable.
+// Closing a non-active block preserves q.unit; closing the active block (or
+// when no pick is recorded yet) returns the surviving neighbour block ID (or
+// "" when no other block remains) so session.tabAction retargets runProto
+// instead of dropping the SSH session.
+func (rexMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, error) {
+	closingActive := q.unit == "" || id == q.unit
+	sess, nextUnit := rexLookupCloseTarget(ctx, q, id, closingActive)
+	args := []string{"block", "close"}
 	if sess != "" {
 		args = append(args, "-s", sess)
 	}
@@ -553,5 +628,17 @@ func (rexMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, er
 	if err := runMuxer(ctx, "rex", args...); err != nil {
 		return q.unit, err
 	}
-	return "", nil
+	if !closingActive {
+		return q.unit, nil
+	}
+	return nextUnit, nil
+}
+
+// fallbackUnit implements unitFallbacker: when the currently attached rex
+// block exits on its own (e.g. `exit` in the shell) while other blocks remain,
+// return a surviving block so runProto stays attached instead of dropping the
+// SSH session.
+func (rexMuxer) fallbackUnit(ctx context.Context, q muxQuery, closedUnit string) string {
+	_, nextUnit := rexLookupCloseTarget(ctx, q, closedUnit, true)
+	return nextUnit
 }
