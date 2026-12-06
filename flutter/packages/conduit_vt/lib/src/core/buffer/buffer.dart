@@ -39,6 +39,13 @@ class Buffer {
 
   int _cursorY = 0;
 
+  /// Whether the cursor has written into the last column (`viewWidth - 1`)
+  /// under auto-wrap mode (`DECAWM`) and the *next* printable character should
+  /// wrap onto the following line. Keeping this separate from [_cursorX]
+  /// preserves the invariant `0 <= _cursorX < viewWidth` so relative left
+  /// moves (`BS`, `CUB`) and `LF` behave identically to VT100/xterm/Ghostty.
+  bool _pendingWrap = false;
+
   late int _marginTop;
 
   late int _marginBottom;
@@ -46,6 +53,8 @@ class Buffer {
   var _savedCursorX = 0;
 
   var _savedCursorY = 0;
+
+  var _savedPendingWrap = false;
 
   final _savedCursorStyle = CursorStyle();
 
@@ -72,6 +81,9 @@ class Buffer {
   /// Vertical position of the cursor relative to the top-left cornor of the
   /// screen, starting from 0.
   int get cursorY => _cursorY;
+
+  /// Whether the cursor is in the VT100 delayed-wrap (last-column) state.
+  bool get pendingWrap => _pendingWrap;
 
   /// Index of the first line in the scroll region.
   int get marginTop => _marginTop;
@@ -110,23 +122,79 @@ class Buffer {
     codePoint = charset.translate(codePoint);
 
     final cellWidth = unicodeV11.wcwidth(codePoint);
-    if (_cursorX >= terminal.viewWidth) {
-      index();
-      setCursorX(0);
+    if (codePoint == 0 || cellWidth <= 0 || viewWidth <= 0) {
+      return;
+    }
+
+    if (cellWidth == 2) {
+      if (viewWidth < 2) {
+        _pendingWrap = false;
+        return;
+      }
+
+      if (_pendingWrap) {
+        _pendingWrap = false;
+        if (terminal.autoWrapMode) {
+          index();
+          setCursorX(0);
+          currentLine.isWrapped = true;
+        }
+      }
+
+      if (_cursorX == viewWidth - 1) {
+        if (!terminal.autoWrapMode) {
+          return;
+        }
+        _clearWideOverlap(currentLine, _cursorX);
+        currentLine.eraseCell(_cursorX, terminal.cursor);
+        index();
+        setCursorX(0);
+        currentLine.isWrapped = true;
+      }
+
+      final line = currentLine;
+      _clearWideOverlap(line, _cursorX);
+      _clearWideOverlap(line, _cursorX + 1);
+      line.setCell(_cursorX, codePoint, 2, terminal.cursor);
+      line.setCell(_cursorX + 1, 0, 0, terminal.cursor);
+
+      if (_cursorX + 2 < viewWidth) {
+        _cursorX += 2;
+      } else {
+        _cursorX = viewWidth - 1;
+        if (terminal.autoWrapMode) {
+          _pendingWrap = true;
+        }
+      }
+      return;
+    }
+
+    if (_pendingWrap) {
+      _pendingWrap = false;
       if (terminal.autoWrapMode) {
+        index();
+        setCursorX(0);
         currentLine.isWrapped = true;
       }
     }
 
     final line = currentLine;
-    line.setCell(_cursorX, codePoint, cellWidth, terminal.cursor);
+    _clearWideOverlap(line, _cursorX);
+    line.setCell(_cursorX, codePoint, 1, terminal.cursor);
 
-    if (_cursorX < viewWidth) {
+    if (_cursorX < viewWidth - 1) {
       _cursorX++;
+    } else if (terminal.autoWrapMode) {
+      _pendingWrap = true;
     }
+  }
 
-    if (cellWidth == 2) {
-      writeChar(0);
+  void _clearWideOverlap(BufferLine line, int col) {
+    if (col > 0 && line.getWidth(col - 1) == 2) {
+      line.eraseCell(col - 1, terminal.cursor);
+    }
+    if (line.getWidth(col) == 2 && col + 1 < line.length) {
+      line.eraseCell(col + 1, terminal.cursor);
     }
   }
 
@@ -139,8 +207,6 @@ class Buffer {
     if (_cursorX == 0 && currentLine.isWrapped) {
       currentLine.isWrapped = false;
       moveCursor(viewWidth - 1, -1);
-    } else if (_cursorX == viewWidth) {
-      moveCursor(-2, 0);
     } else {
       moveCursor(-1, 0);
     }
@@ -149,6 +215,7 @@ class Buffer {
   /// Erases the viewport from the cursor position to the end of the buffer,
   /// including the cursor position.
   void eraseDisplayFromCursor() {
+    _pendingWrap = false;
     eraseLineFromCursor();
 
     for (var i = absoluteCursorY + 1; i < height; i++) {
@@ -161,6 +228,7 @@ class Buffer {
   /// Erases the viewport from the top-left corner to the cursor, including the
   /// cursor.
   void eraseDisplayToCursor() {
+    _pendingWrap = false;
     eraseLineToCursor();
 
     for (var i = 0; i < _cursorY; i++) {
@@ -172,6 +240,7 @@ class Buffer {
 
   /// Erases the whole viewport.
   void eraseDisplay() {
+    _pendingWrap = false;
     for (var i = 0; i < viewHeight; i++) {
       final line = lines[i + scrollBack];
       line.isWrapped = false;
@@ -182,6 +251,7 @@ class Buffer {
   /// Erases the line from the cursor to the end of the line, including the
   /// cursor position.
   void eraseLineFromCursor() {
+    _pendingWrap = false;
     if (_cursorX == 0) {
       currentLine.isWrapped = false;
     }
@@ -191,18 +261,21 @@ class Buffer {
   /// Erases the line from the start of the line to the cursor, including the
   /// cursor.
   void eraseLineToCursor() {
+    _pendingWrap = false;
     currentLine.isWrapped = false;
-    currentLine.eraseRange(0, _cursorX, terminal.cursor);
+    currentLine.eraseRange(0, min(_cursorX + 1, viewWidth), terminal.cursor);
   }
 
   /// Erases the line at the current cursor position.
   void eraseLine() {
+    _pendingWrap = false;
     currentLine.isWrapped = false;
     currentLine.eraseRange(0, viewWidth, terminal.cursor);
   }
 
   /// Erases [count] cells starting at the cursor position.
   void eraseChars(int count) {
+    _pendingWrap = false;
     final start = _cursorX;
     currentLine.eraseRange(start, start + count, terminal.cursor);
   }
@@ -235,6 +308,7 @@ class Buffer {
   /// changing the column position. If the active position is at the bottom
   /// margin, a scroll up is performed.
   void index() {
+    _pendingWrap = false;
     if (isInVerticalMargin) {
       if (_cursorY == _marginBottom) {
         if (marginTop == 0 && !isAltBuffer) {
@@ -271,6 +345,7 @@ class Buffer {
 
   /// https://terminalguide.namepad.de/seq/a_esc_cm/
   void reverseIndex() {
+    _pendingWrap = false;
     if (isInVerticalMargin) {
       if (_cursorY == _marginTop) {
         scrollDown(1);
@@ -282,15 +357,13 @@ class Buffer {
     }
   }
 
-  void cursorGoForward() {
-    _cursorX = min(_cursorX + 1, viewWidth);
-  }
-
   void setCursorX(int cursorX) {
+    _pendingWrap = false;
     _cursorX = cursorX.clamp(0, viewWidth - 1);
   }
 
   void setCursorY(int cursorY) {
+    _pendingWrap = false;
     _cursorY = cursorY.clamp(0, viewHeight - 1);
   }
 
@@ -303,6 +376,7 @@ class Buffer {
   }
 
   void setCursor(int cursorX, int cursorY) {
+    _pendingWrap = false;
     var maxCursorY = viewHeight - 1;
 
     if (terminal.originMode) {
@@ -324,6 +398,7 @@ class Buffer {
   void saveCursor() {
     _savedCursorX = _cursorX;
     _savedCursorY = _cursorY;
+    _savedPendingWrap = _pendingWrap;
     _savedCursorStyle.foreground = terminal.cursor.foreground;
     _savedCursorStyle.background = terminal.cursor.background;
     _savedCursorStyle.attrs = terminal.cursor.attrs;
@@ -336,8 +411,9 @@ class Buffer {
 
   /// Restore cursor position, charmap and text attributes.
   void restoreCursor() {
-    _cursorX = _savedCursorX;
-    _cursorY = _savedCursorY;
+    _cursorX = _savedCursorX.clamp(0, viewWidth - 1);
+    _cursorY = _savedCursorY.clamp(0, viewHeight - 1);
+    _pendingWrap = _savedPendingWrap && _cursorX == viewWidth - 1;
     terminal.cursor.foreground = _savedCursorStyle.foreground;
     terminal.cursor.background = _savedCursorStyle.background;
     terminal.cursor.attrs = _savedCursorStyle.attrs;
@@ -364,7 +440,8 @@ class Buffer {
   }
 
   void deleteChars(int count) {
-    final start = _cursorX.clamp(0, viewWidth);
+    _pendingWrap = false;
+    final start = _cursorX.clamp(0, viewWidth - 1);
     count = min(count, viewWidth - start);
     currentLine.removeCells(start, count, terminal.cursor);
   }
@@ -380,6 +457,7 @@ class Buffer {
 
   /// Clears the viewport and scrollback buffer. Then fill with empty lines.
   void clear() {
+    _pendingWrap = false;
     lines.clear();
     for (int i = 0; i < viewHeight; i++) {
       lines.push(_newEmptyLine());
@@ -387,10 +465,12 @@ class Buffer {
   }
 
   void insertBlankChars(int count) {
+    _pendingWrap = false;
     currentLine.insertCells(_cursorX, count, terminal.cursor);
   }
 
   void insertLines(int count) {
+    _pendingWrap = false;
     if (!isInVerticalMargin) {
       return;
     }
@@ -421,6 +501,7 @@ class Buffer {
   /// the removed lines are shifted up. This only affects the scrollable region.
   /// Lines outside the scrollable region are not affected.
   void deleteLines(int count) {
+    _pendingWrap = false;
     if (!isInVerticalMargin) {
       return;
     }
@@ -442,6 +523,7 @@ class Buffer {
   }
 
   void resize(int oldWidth, int oldHeight, int newWidth, int newHeight) {
+    _pendingWrap = false;
     // 1. Adjust the height.
     if (newHeight > oldHeight) {
       // Grow larger

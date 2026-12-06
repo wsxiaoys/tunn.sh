@@ -219,7 +219,7 @@ class EscapeParser {
 
     // test whether the csi is a `CSI ? Ps ...` or `CSI Ps ...`
     final prefix = _queue.peek();
-    if (prefix >= Ascii.colon && prefix <= Ascii.questionMark) {
+    if (prefix >= Ascii.lessThan && prefix <= Ascii.questionMark) {
       _csi.prefix = prefix;
       _queue.consume();
     } else {
@@ -237,10 +237,9 @@ class EscapeParser {
       final char = _queue.consume();
 
       if (char == Ascii.semicolon) {
-        if (hasParam) {
-          _csi.params.add(param);
-        }
+        _csi.params.add(param);
         param = 0;
+        hasParam = true;
         continue;
       }
 
@@ -346,6 +345,7 @@ class EscapeParser {
 
     if (_csi.params.isNotEmpty) {
       y = _csi.params[0];
+      if (y == 0) y = 1;
     }
 
     handler.setCursorY(y - 1);
@@ -358,9 +358,14 @@ class EscapeParser {
     var row = 1;
     var col = 1;
 
-    if (_csi.params.length == 2) {
+    if (_csi.params.isNotEmpty) {
       row = _csi.params[0];
+      if (row == 0) row = 1;
+    }
+
+    if (_csi.params.length >= 2) {
       col = _csi.params[1];
+      if (col == 0) col = 1;
     }
 
     handler.setCursor(col - 1, row - 1);
@@ -655,8 +660,9 @@ class EscapeParser {
 
     if (_csi.params.isNotEmpty) {
       top = _csi.params[0];
+      if (top == 0) top = 1;
 
-      if (_csi.params.length == 2) {
+      if (_csi.params.length == 2 && _csi.params[1] > 0) {
         bottom = _csi.params[1] - 1;
       }
     }
@@ -1054,6 +1060,8 @@ class EscapeParser {
         return;
       case 2004:
         return handler.setBracketedPasteMode(enabled);
+      case 2026:
+        return handler.setSynchronizedOutputMode(enabled);
       default:
         return handler.setUnknownDecMode(mode, enabled);
     }
