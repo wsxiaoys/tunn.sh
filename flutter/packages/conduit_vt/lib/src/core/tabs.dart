@@ -20,11 +20,28 @@ class TabStops {
 
   /// Finds the next tab stop index, which satisfies [start] <= index < [end].
   int? find(int start, int end) {
+    if (start < 0) {
+      start = 0;
+    }
     if (start >= end) {
       return null;
     }
     end = min(end, _stops.length);
     for (var i = start; i < end; i++) {
+      if (_stops[i]) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  /// Finds the previous tab stop index, which satisfies 0 <= index <= [start].
+  int? findBackward(int start) {
+    if (start < 0) {
+      return null;
+    }
+    final limit = min(start, _stops.length - 1);
+    for (var i = limit; i >= 0; i--) {
       if (_stops[i]) {
         return i;
       }
@@ -38,14 +55,18 @@ class TabStops {
   /// See also:
   /// * [clearAt] which does the opposite.
   void setAt(int index) {
-    assert(index >= 0 && index < _kMaxColumns);
+    if (index < 0 || index >= _stops.length) {
+      return;
+    }
     _stops[index] = true;
   }
 
   /// Clears the tab stop at [index]. If there is no tab stop at [index], this
   /// method does nothing.
   void clearAt(int index) {
-    assert(index >= 0 && index < _kMaxColumns);
+    if (index < 0 || index >= _stops.length) {
+      return;
+    }
     _stops[index] = false;
   }
 
@@ -57,6 +78,9 @@ class TabStops {
 
   /// Returns true if there is a tab stop at [index].
   bool isSetAt(int index) {
+    if (index < 0 || index >= _stops.length) {
+      return false;
+    }
     return _stops[index];
   }
 

@@ -37,6 +37,8 @@ abstract class EscapeHandler {
 
   void designateCharset(int charset, int name);
 
+  void fullReset();
+
   void unkownEscape(int char);
 
   /* CSI */
@@ -54,6 +56,14 @@ abstract class EscapeHandler {
   void clearTabStopUnderCursor();
 
   void clearAllTabStops();
+
+  void resetTabStops();
+
+  void cursorForwardTab(int count);
+
+  void cursorBackwardTab(int count);
+
+  void softReset();
 
   void moveCursorX(int offset);
 
