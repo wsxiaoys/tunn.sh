@@ -44,6 +44,7 @@ type fakeRexBlock struct {
 	WindowLabel string
 	CreatorName string
 	Title       string
+	TitleOwner  *rexTitleOwner
 	Foreground  *rexSnapshotProcess
 	Child       *rexSnapshotProcess
 	Records     []map[string]any
@@ -561,7 +562,11 @@ func (fs *fakeRexServer) dispatch(clientID, method string, payload map[string]an
 		if b == nil {
 			return nil, map[string]any{"code": "not_found", "status": 404}
 		}
-		return map[string]any{"title": b.Title}, nil
+		res := map[string]any{"title": b.Title}
+		if b.TitleOwner != nil {
+			res["owner"] = b.TitleOwner
+		}
+		return res, nil
 
 	case "com.superlogical.terminal.process":
 		_, b := fs.findBlockLocked(str("block_id"))
@@ -1420,11 +1425,14 @@ func TestRexEnsureAttachUnit(t *testing.T) {
 	})
 }
 
-// TestRexBlockTitlePriority verifies the tab title fallback chain for rex
-// blocks: custom block label > terminal OSC title > custom window label >
-// foreground process > child process > raw label > block ID, ignoring Rex's
+// TestRexBlockTitlePriority verifies the unified tab title chain for rex
+// blocks: custom block label > cleaned meaningful terminal OSC title (skipping
+// stale shell-owned titles) > custom window label > canonical harness or
+// foreground/child process label > raw label > block ID, ignoring Rex's
 // default "shell", "Block <8-hex>", and "Window <8-hex>" labels.
 func TestRexBlockTitlePriority(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	cases := []struct {
 		name string
 		row  rexSnapshotBlock
@@ -1442,7 +1450,7 @@ func TestRexBlockTitlePriority(t *testing.T) {
 			want: "api",
 		},
 		{
-			name: "default shell label yields to terminal OSC title",
+			name: "default shell label strips user@host prefix and shortens path title when cwd differs",
 			row: rexSnapshotBlock{
 				BlockID:     "block:2",
 				Label:       "shell",
@@ -1450,7 +1458,32 @@ func TestRexBlockTitlePriority(t *testing.T) {
 				Title:       "  dev@workstation: ~/repo\nextra",
 				Foreground:  &rexSnapshotProcess{Name: "bash", Argv0: "-bash"},
 			},
-			want: "dev@workstation: ~/repo",
+			want: "repo",
+		},
+		{
+			name: "shell home title falls back to custom window label",
+			row: rexSnapshotBlock{
+				BlockID:     "block:2b",
+				Label:       "shell",
+				WindowLabel: "backend",
+				Title:       "dev@workstation: ~",
+				Foreground:  &rexSnapshotProcess{PID: 100, Name: "bash", Argv0: "-bash", Cwd: home},
+			},
+			want: "backend",
+		},
+		{
+			name: "stale shell-owned title yields to foreground coding agent",
+			row: rexSnapshotBlock{
+				BlockID:     "block:2c",
+				Label:       "shell",
+				WindowLabel: "Window 2c9adc7b",
+				Title:       "dev@workstation: ~",
+				TitleOwner:  &rexTitleOwner{PID: 100, Name: "bash"},
+				Agent:       "antigravity",
+				Child:       &rexSnapshotProcess{PID: 100, Name: "bash", Argv0: "-bash", Cwd: home},
+				Foreground:  &rexSnapshotProcess{PID: 200, Name: "agy", Argv0: "agy", Cwd: home},
+			},
+			want: "Antigravity",
 		},
 		{
 			name: "auto Block label yields to custom window label",
@@ -1463,14 +1496,14 @@ func TestRexBlockTitlePriority(t *testing.T) {
 			want: "logs",
 		},
 		{
-			name: "default shell and auto Window label yield to foreground process",
+			name: "default shell and auto Window label yield to canonical foreground harness",
 			row: rexSnapshotBlock{
 				BlockID:     "block:4",
 				Label:       "shell",
 				WindowLabel: "Window 2c9adc7b",
 				Foreground:  &rexSnapshotProcess{Name: "agy", Argv0: "agy"},
 			},
-			want: "agy",
+			want: "Antigravity",
 		},
 		{
 			name: "process label prefers script basename over interpreter argv0 and name",
@@ -1484,7 +1517,7 @@ func TestRexBlockTitlePriority(t *testing.T) {
 					Script: "/usr/local/bin/codex",
 				},
 			},
-			want: "codex",
+			want: "Codex",
 		},
 		{
 			name: "process label strips login shell dash and path from argv0",
@@ -1497,14 +1530,14 @@ func TestRexBlockTitlePriority(t *testing.T) {
 			want: "zsh",
 		},
 		{
-			name: "falls back to child process when foreground is absent",
+			name: "falls back to canonical child harness when foreground is absent",
 			row: rexSnapshotBlock{
 				BlockID:     "block:7",
 				Label:       "shell",
 				WindowLabel: "Window deadbeef",
 				Child:       &rexSnapshotProcess{Name: "claude"},
 			},
-			want: "claude",
+			want: "Claude Code",
 		},
 		{
 			name: "non-hex Window label is treated as custom",
@@ -1589,8 +1622,8 @@ func TestRexTabsCwdAndWorkspaceFallback(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
 	}
-	if tabs[0].Title != "agy" || tabs[0].Workspace != dirA || tabs[0].WorkspaceLabel != "alpha" || tabs[0].Active {
-		t.Errorf("tab[0] = %+v, want title=agy workspace=%q label=alpha active=false", tabs[0], dirA)
+	if tabs[0].Title != "Antigravity" || tabs[0].Workspace != dirA || tabs[0].WorkspaceLabel != "alpha" || tabs[0].Active {
+		t.Errorf("tab[0] = %+v, want title=Antigravity workspace=%q label=alpha active=false", tabs[0], dirA)
 	}
 	if tabs[1].Title != "editor" || tabs[1].Workspace != dirB || tabs[1].WorkspaceLabel != "beta" || !tabs[1].Active {
 		t.Errorf("tab[1] = %+v, want title=editor workspace=%q label=beta active=true", tabs[1], dirB)

@@ -96,6 +96,16 @@ func harnessByName(name string) *harness {
 	return nil
 }
 
+// harnessDisplayLabel returns the canonical human display label ("Claude Code",
+// "Antigravity", "Codex", "OpenCode", "Pi") for a known harness name or alias,
+// or "" when name is not a registered harness.
+func harnessDisplayLabel(name string) string {
+	if h := harnessByName(normalizeHarness(name)); h != nil {
+		return h.label
+	}
+	return ""
+}
+
 // harnessCommand is the shell command a harness name launches in a new tab.
 // An empty harness launches nothing (a plain shell); a registered harness
 // returns its cmd; any other name is an error (strict allowlist) so a tab is

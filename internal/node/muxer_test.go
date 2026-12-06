@@ -1158,11 +1158,15 @@ func TestZellijNewTabCwd(t *testing.T) {
 }
 
 func TestApplyWorkspaceFallback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	tabs := []Tab{
 		// Fallback from paneCwd (with trailing slash cleaned).
 		{ID: "t1", Title: "api", paneCwd: "/work/repos/api/"},
 		// Root path handled cleanly.
 		{ID: "t2", Title: "root", paneCwd: "/"},
+		// Home directory uses "~" as its human label while keeping the absolute Workspace path.
+		{ID: "tHome", Title: "Antigravity", paneCwd: home + "/"},
 		// Empty paneCwd leaves Workspace and WorkspaceLabel empty.
 		{ID: "t3", Title: "plain"},
 		// Native herdr workspace + label preserved.
@@ -1178,14 +1182,17 @@ func TestApplyWorkspaceFallback(t *testing.T) {
 	if tabs[1].Workspace != "/" || tabs[1].WorkspaceLabel != "/" {
 		t.Errorf("tab[1] = (%q, %q), want (/, /)", tabs[1].Workspace, tabs[1].WorkspaceLabel)
 	}
-	if tabs[2].Workspace != "" || tabs[2].WorkspaceLabel != "" {
-		t.Errorf("tab[2] = (%q, %q), want empty", tabs[2].Workspace, tabs[2].WorkspaceLabel)
+	if tabs[2].Workspace != home || tabs[2].WorkspaceLabel != "~" {
+		t.Errorf("tab[2] = (%q, %q), want (%q, ~)", tabs[2].Workspace, tabs[2].WorkspaceLabel, home)
 	}
-	if tabs[3].Workspace != "w1" || tabs[3].WorkspaceLabel != "backend" {
-		t.Errorf("herdr tab overwritten: (%q, %q)", tabs[3].Workspace, tabs[3].WorkspaceLabel)
+	if tabs[3].Workspace != "" || tabs[3].WorkspaceLabel != "" {
+		t.Errorf("tab[3] = (%q, %q), want empty", tabs[3].Workspace, tabs[3].WorkspaceLabel)
 	}
-	if tabs[4].Workspace != "1" || tabs[4].WorkspaceLabel != "" {
-		t.Errorf("tuios tab overwritten: (%q, %q)", tabs[4].Workspace, tabs[4].WorkspaceLabel)
+	if tabs[4].Workspace != "w1" || tabs[4].WorkspaceLabel != "backend" {
+		t.Errorf("herdr tab overwritten: (%q, %q)", tabs[4].Workspace, tabs[4].WorkspaceLabel)
+	}
+	if tabs[5].Workspace != "1" || tabs[5].WorkspaceLabel != "" {
+		t.Errorf("tuios tab overwritten: (%q, %q)", tabs[5].Workspace, tabs[5].WorkspaceLabel)
 	}
 }
 

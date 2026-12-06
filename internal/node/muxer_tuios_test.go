@@ -117,8 +117,8 @@ func TestTuiosTabsFixtures(t *testing.T) {
 	if tabs[0].ID != plainID {
 		t.Errorf("tab[0].ID = %q, want %q", tabs[0].ID, plainID)
 	}
-	if tabs[0].Title != "hermes@hermes: /tmp" {
-		t.Errorf("tab[0].Title = %q, want %q", tabs[0].Title, "hermes@hermes: /tmp")
+	if tabs[0].Title != "bash" {
+		t.Errorf("tab[0].Title = %q, want %q", tabs[0].Title, "bash")
 	}
 	if tabs[0].Workspace != "1" {
 		t.Errorf("tab[0].Workspace = %q, want %q", tabs[0].Workspace, "1")
