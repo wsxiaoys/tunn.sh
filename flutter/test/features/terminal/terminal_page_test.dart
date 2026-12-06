@@ -77,11 +77,19 @@ void main() {
   ) async {
     final session = await pumpInputLineTerminal(tester);
 
+    // When empty, the right button is Enter rather than Send.
+    expect(find.byTooltip('Enter'), findsOneWidget);
+    expect(find.byTooltip('Send'), findsNothing);
+
     await tester.enterText(find.byType(TextField), 'git status');
     await tester.pump();
+    expect(find.byTooltip('Send'), findsOneWidget);
+    expect(find.byTooltip('Enter'), findsNothing);
+
     await tester.tap(find.byTooltip('Insert without Enter'));
     await tester.pump();
     expect(session.sent.map(String.fromCharCodes), ['git status']);
+    expect(find.byTooltip('Enter'), findsOneWidget);
 
     await tester.enterText(find.byType(TextField), 'ls -la');
     await tester.pump();
@@ -94,7 +102,54 @@ void main() {
       'ls -la',
       '\r',
     ]);
+    expect(find.byTooltip('Enter'), findsOneWidget);
   });
+
+  testWidgets('empty compose Enter button sends CR without popping keyboard', (
+    tester,
+  ) async {
+    final session = await pumpInputLineTerminal(tester);
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.focusNode?.hasFocus ?? false, isFalse);
+
+    await tester.tap(find.byTooltip('Enter'));
+    await tester.pump();
+
+    expect(session.sent.map(String.fromCharCodes), ['\r']);
+    expect(field.focusNode?.hasFocus ?? false, isFalse);
+  });
+
+  testWidgets('submitting an empty compose field from the keyboard sends CR', (
+    tester,
+  ) async {
+    final session = await pumpInputLineTerminal(tester);
+
+    await tester.tap(find.byType(TextField));
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+
+    expect(session.sent.map(String.fromCharCodes), ['\r']);
+  });
+
+  testWidgets(
+    'keyboard bar Enter sends CR in compose mode without losing the draft',
+    (tester) async {
+      final session = await pumpInputLineTerminal(tester);
+
+      await tester.enterText(find.byType(TextField), 'partial');
+      await tester.pump();
+
+      await tester.tap(find.byKey(keyboardBarEnterKey));
+      await tester.pump();
+
+      expect(session.sent.map(String.fromCharCodes), ['\r']);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller?.text,
+        'partial',
+      );
+    },
+  );
 
   testWidgets('header keyboard/input-line toggle switches modes and keeps the '
       'draft', (tester) async {

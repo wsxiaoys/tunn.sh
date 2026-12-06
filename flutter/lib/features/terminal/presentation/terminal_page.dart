@@ -454,6 +454,7 @@ class _TerminalPageState extends State<TerminalPage> {
               _composeDraft = '';
             });
           },
+          onSendEnter: () => activeSession.sendKey(TerminalKey.enter),
           // Insert without Enter: raw text, no trailing CR, so it can
           // be completed before submitting (Web mobile's button).
           onInsert: activeSession.sendText,
@@ -631,6 +632,7 @@ class _ComposeInputBar extends StatefulWidget {
     required this.palette,
     required this.brightness,
     required this.onSend,
+    required this.onSendEnter,
     required this.onInsert,
     required this.onDraftChanged,
     required this.modifiersArmed,
@@ -643,6 +645,9 @@ class _ComposeInputBar extends StatefulWidget {
 
   /// Submits [text] as a line: the caller appends Enter.
   final ValueChanged<String> onSend;
+
+  /// Sends a bare Enter key without summoning the soft keyboard.
+  final VoidCallback onSendEnter;
 
   /// Sends [text] verbatim with no trailing Enter so it can be completed first
   /// (Web mobile's "Insert without Enter").
@@ -698,10 +703,15 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
     final text = _controller.text.replaceAll(RegExp(r'[\r\n]'), '');
     _controller.clear();
     if (text.isEmpty) {
+      widget.onSendEnter();
       return;
     }
     widget.onSend(text);
     _focusNode.requestFocus();
+  }
+
+  void _sendEnter() {
+    widget.onSendEnter();
   }
 
   void _insert() {
@@ -797,21 +807,30 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
             ),
             ValueListenableBuilder<TextEditingValue>(
               valueListenable: _controller,
-              builder: (context, value, _) => Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.subdirectory_arrow_right_rounded),
-                    tooltip: 'Insert without Enter',
-                    onPressed: value.text.trim().isEmpty ? null : _insert,
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.send_rounded),
-                    tooltip: 'Send',
-                    onPressed: _send,
-                  ),
-                ],
-              ),
+              builder: (context, value, _) {
+                final isEmpty = value.text
+                    .replaceAll(RegExp(r'[\r\n]'), '')
+                    .isEmpty;
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.subdirectory_arrow_right_rounded),
+                      tooltip: 'Insert without Enter',
+                      onPressed: value.text.trim().isEmpty ? null : _insert,
+                    ),
+                    IconButton(
+                      icon: Icon(
+                        isEmpty
+                            ? Icons.keyboard_return_rounded
+                            : Icons.send_rounded,
+                      ),
+                      tooltip: isEmpty ? 'Enter' : 'Send',
+                      onPressed: isEmpty ? _sendEnter : _send,
+                    ),
+                  ],
+                );
+              },
             ),
           ],
         ),

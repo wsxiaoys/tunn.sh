@@ -780,6 +780,14 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           onPressed: () => _sendKey(TerminalKey.tab),
           onLongPress: () => _sendKey(TerminalKey.tab, shift: true),
         );
+      case TerminalKeyboardAction.enter:
+        return _Key(
+          key: keyboardBarEnterKey,
+          icon: Icons.keyboard_return_rounded,
+          palette: palette,
+          brightness: brightness,
+          onPressed: () => _sendKey(TerminalKey.enter),
+        );
       case TerminalKeyboardAction.arrowUp:
       case TerminalKeyboardAction.arrowDown:
       case TerminalKeyboardAction.arrowLeft:
@@ -865,6 +873,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         _sendKey(TerminalKey.escape);
       case TerminalKeyboardAction.tab:
         _sendKey(TerminalKey.tab);
+      case TerminalKeyboardAction.enter:
+        _sendKey(TerminalKey.enter);
       case TerminalKeyboardAction.home:
         _sendKey(TerminalKey.home);
       case TerminalKeyboardAction.end:
@@ -1033,6 +1043,9 @@ const keyboardBarEdgeFadeKey = Key('keyboardBarEdgeFade');
 
 /// The Tab key (tap Tab, long-press Shift+Tab).
 const keyboardBarTabKey = Key('keyboardBarTab');
+
+/// The Enter key in the standard keyboard bar.
+const keyboardBarEnterKey = Key('keyboardBarEnter');
 
 /// Identifies the 2-row quick-reply keypad shown while an agent is blocked.
 const keyboardBarBlockedKeypadKey = Key('keyboardBarBlockedKeypad');

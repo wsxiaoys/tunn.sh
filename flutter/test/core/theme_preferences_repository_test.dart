@@ -30,32 +30,37 @@ void main() {
             TerminalKeyboardAction.escape,
             TerminalKeyboardAction.control,
             TerminalKeyboardAction.arrowDown,
-            // Upload is newer than the tracking set, so it is appended.
+            // Upload and Enter are newer than the tracking set, so they are appended.
             TerminalKeyboardAction.upload,
+            TerminalKeyboardAction.enter,
           ],
         );
       },
     );
 
-    test('a saved layout gains only the newly added Upload key', () async {
-      final storage = MemoryKvStore();
-      await storage.write(
-        'tunn.terminal_keyboard_actions.v1',
-        '[{"id":"builtIn:escape","kind":"builtIn","action":"escape"}]',
-      );
-      final repository = ThemePreferencesRepository(storage);
+    test(
+      'a saved layout gains only the newly added Upload and Enter keys',
+      () async {
+        final storage = MemoryKvStore();
+        await storage.write(
+          'tunn.terminal_keyboard_actions.v1',
+          '[{"id":"builtIn:escape","kind":"builtIn","action":"escape"}]',
+        );
+        final repository = ThemePreferencesRepository(storage);
 
-      final preferences = await repository.load();
+        final preferences = await repository.load();
 
-      expect(preferences.terminalKeyboardRows, [
-        const TerminalKeyboardRow(
-          items: [
-            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
-            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
-          ],
-        ),
-      ]);
-    });
+        expect(preferences.terminalKeyboardRows, [
+          const TerminalKeyboardRow(
+            items: [
+              TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+              TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
+              TerminalKeyboardItem.builtIn(TerminalKeyboardAction.enter),
+            ],
+          ),
+        ]);
+      },
+    );
 
     test('an untouched previous default loads as the slim default', () async {
       final storage = MemoryKvStore();
@@ -99,45 +104,52 @@ void main() {
       final preferences = await ThemePreferencesRepository(storage).load();
 
       // muxer / snippets / fullscreen no longer resolve and drop out; Upload is
-      // a live built-in again, so it survives in place.
+      // a live built-in again, so it survives in place, and Enter is appended.
       expect(
         preferences.terminalKeyboardRows.first.items.map((item) => item.action),
         [
           TerminalKeyboardAction.escape,
           TerminalKeyboardAction.upload,
           TerminalKeyboardAction.controlD,
+          TerminalKeyboardAction.enter,
         ],
       );
     });
 
-    test('an existing layout picks Upload up appended at the tail', () async {
-      final storage = MemoryKvStore();
-      await storage.write(
-        'tunn.terminal_keyboard_rows.v1',
-        jsonEncode([
-          {
-            'height': 50.0,
-            'items': [
-              {'id': '', 'kind': 'builtIn', 'action': 'escape'},
-              {'id': '', 'kind': 'builtIn', 'action': 'control'},
-            ],
-          },
-        ]),
-      );
+    test(
+      'an existing layout picks Upload and Enter up appended at the tail',
+      () async {
+        final storage = MemoryKvStore();
+        await storage.write(
+          'tunn.terminal_keyboard_rows.v1',
+          jsonEncode([
+            {
+              'height': 50.0,
+              'items': [
+                {'id': '', 'kind': 'builtIn', 'action': 'escape'},
+                {'id': '', 'kind': 'builtIn', 'action': 'control'},
+              ],
+            },
+          ]),
+        );
 
-      // No seen-actions pref is written, so the loader falls back to the
-      // pre-tracking set — which predates Upload — and appends it to the tail.
-      final preferences = await ThemePreferencesRepository(storage).load();
+        // No seen-actions pref is written, so the loader falls back to the
+        // pre-tracking set — which predates Upload and Enter — and appends them.
+        final preferences = await ThemePreferencesRepository(storage).load();
 
-      expect(
-        preferences.terminalKeyboardRows.first.items.map((item) => item.action),
-        [
-          TerminalKeyboardAction.escape,
-          TerminalKeyboardAction.control,
-          TerminalKeyboardAction.upload,
-        ],
-      );
-    });
+        expect(
+          preferences.terminalKeyboardRows.first.items.map(
+            (item) => item.action,
+          ),
+          [
+            TerminalKeyboardAction.escape,
+            TerminalKeyboardAction.control,
+            TerminalKeyboardAction.upload,
+            TerminalKeyboardAction.enter,
+          ],
+        );
+      },
+    );
 
     test('drops unknown built-ins from a saved layout', () async {
       final storage = MemoryKvStore();
@@ -158,7 +170,7 @@ void main() {
       );
 
       // A name that resolves to no action drops out cleanly; the surviving
-      // layout is intact, and the newer Upload key is appended at the tail.
+      // layout is intact, and the newer Upload and Enter keys are appended.
       final preferences = await ThemePreferencesRepository(storage).load();
 
       expect(
@@ -167,6 +179,7 @@ void main() {
           TerminalKeyboardAction.escape,
           TerminalKeyboardAction.control,
           TerminalKeyboardAction.upload,
+          TerminalKeyboardAction.enter,
         ],
       );
     });
