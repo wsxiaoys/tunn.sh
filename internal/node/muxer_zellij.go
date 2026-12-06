@@ -122,20 +122,56 @@ type zellijPane struct {
 	rawStatus
 }
 
-// paneStatus returns the pane's rolled-up AgentStatus, preferring Zellij
-// 0.46+'s program_status[] (normalizing PascalCase state/kind to lowercase)
-// and falling back to rawStatus for older shapes.
-func (p zellijPane) paneStatus() *AgentStatus {
+// paneStatusAndApp returns the pane's rolled-up AgentStatus and the winning
+// program_status app name (if any), preferring Zellij 0.46+'s program_status[]
+// (normalizing PascalCase state/kind to lowercase) and falling back to
+// rawStatus for older shapes.
+func (p zellijPane) paneStatusAndApp() (*AgentStatus, string) {
 	var stat *AgentStatus
+	app := ""
 	for _, ps := range p.ProgramStatus {
+		psApp := strings.TrimSpace(ps.App)
 		if st, ok := newAgentStatus(strings.ToLower(ps.State), strings.ToLower(ps.Kind), ps.Msg); ok {
-			stat = higherStatus(stat, &st)
+			next := higherStatus(stat, &st)
+			if next != stat && psApp != "" {
+				app = psApp
+			} else if app == "" && psApp != "" {
+				app = psApp
+			}
+			stat = next
+		} else if app == "" && psApp != "" {
+			app = psApp
 		}
 	}
 	if stat != nil {
-		return stat
+		return stat, app
 	}
-	return p.rawStatus.status()
+	return p.rawStatus.status(), app
+}
+
+// isZellijDefaultTabName reports whether name matches Zellij's auto-generated
+// "Tab #<N>" default label.
+func isZellijDefaultTabName(name string) bool {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(name), "Tab #")
+	if !ok || rest == "" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// zellijCommandLabel extracts a clean process name from a Zellij pane_command
+// (e.g. "/usr/local/bin/codex --full-auto" -> "codex", "-/bin/zsh" -> "zsh").
+func zellijCommandLabel(cmd string) string {
+	prog := strings.TrimPrefix(programName(strings.TrimPrefix(strings.TrimSpace(cmd), "-")), "-")
+	if prog == "" || prog == "." || prog == "/" {
+		return ""
+	}
+	return normalizeTabLabel(prog)
 }
 
 // zellijPanes reads `zellij action list-panes --json`. Recent zellij prints a
@@ -183,7 +219,15 @@ func (zellijMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) 
 // zellij version that reports no status leaves every tab's status nil, never
 // guessed.
 func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
-	var tabs []Tab
+	type tabAcc struct {
+		tab        Tab
+		rawTabName string
+		agent      string
+		focusedCmd string
+		firstCmd   string
+		rawCwd     string
+	}
+	var accs []tabAcc
 	at := map[int]int{}
 	cwd := ""
 	for _, p := range panes {
@@ -192,24 +236,67 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		}
 		i, ok := at[p.TabID]
 		if !ok {
-			tabs = append(tabs, Tab{ID: strconv.Itoa(p.TabID), Title: p.TabName})
-			i = len(tabs) - 1
+			accs = append(accs, tabAcc{
+				tab:        Tab{ID: strconv.Itoa(p.TabID)},
+				rawTabName: p.TabName,
+			})
+			i = len(accs) - 1
 			at[p.TabID] = i
 		}
-		if st := p.paneStatus(); st != nil {
-			tabs[i].Status = higherStatus(tabs[i].Status, st)
+		if st, app := p.paneStatusAndApp(); st != nil {
+			next := higherStatus(accs[i].tab.Status, st)
+			if next != accs[i].tab.Status && app != "" {
+				accs[i].agent = app
+			} else if accs[i].agent == "" && app != "" {
+				accs[i].agent = app
+			}
+			accs[i].tab.Status = next
+		} else if accs[i].agent == "" && app != "" {
+			accs[i].agent = app
+		}
+		if cmd := zellijCommandLabel(p.PaneCommand); cmd != "" {
+			if accs[i].firstCmd == "" {
+				accs[i].firstCmd = cmd
+			}
+			if p.Focused {
+				accs[i].focusedCmd = cmd
+			}
+		}
+		rawDir := firstNonEmpty(strings.TrimSpace(p.Cwd), strings.TrimSpace(p.CwdAlt))
+		if rawDir != "" && (p.Focused || accs[i].rawCwd == "") {
+			accs[i].rawCwd = rawDir
 		}
 		d := firstNonEmpty(dir(p.Cwd), dir(p.CwdAlt))
-		if d != "" && (p.Focused || tabs[i].paneCwd == "") {
-			tabs[i].paneCwd = d
+		if d != "" && (p.Focused || accs[i].tab.paneCwd == "") {
+			accs[i].tab.paneCwd = d
 		}
 		if !p.Focused {
 			continue
 		}
-		tabs[i].Active = true
+		accs[i].tab.Active = true
 		if d != "" {
 			cwd = d
 		}
+	}
+	home := homeDir()
+	tabs := make([]Tab, len(accs))
+	for i, a := range accs {
+		explicit := ""
+		if name := normalizeTabLabel(a.rawTabName); name != "" && !isZellijDefaultTabName(name) {
+			explicit = name
+		}
+		cmd := firstNonEmpty(a.focusedCmd, a.firstCmd)
+		rawCwd := firstNonEmpty(a.tab.paneCwd, a.rawCwd)
+		a.tab.Title = resolveTabTitle(tabLabelInput{
+			ExplicitName:   explicit,
+			Agent:          a.agent,
+			Foreground:     cmd,
+			Cwd:            rawCwd,
+			WorkspaceLabel: workspaceLabelForDir(rawCwd, home),
+			HomeDir:        home,
+			Fallback:       firstNonEmpty(a.rawTabName, a.tab.ID),
+		})
+		tabs[i] = a.tab
 	}
 	return tabs, cwd
 }

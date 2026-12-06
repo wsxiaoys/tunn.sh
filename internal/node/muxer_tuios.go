@@ -95,6 +95,7 @@ func (tuiosMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 		return nil, "", err
 	}
 	var got struct {
+		Shell   string        `json:"shell"`
 		Windows []tuiosWindow `json:"windows"`
 	}
 	if err := json.Unmarshal(out, &got); err != nil {
@@ -107,12 +108,13 @@ func (tuiosMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	tabs := make([]Tab, 0, len(got.Windows))
 	cwd := ""
 	for _, win := range got.Windows {
+		st, agent := tuiosWindowStatusAndAgent(ctx, sess, win)
 		tabs = append(tabs, Tab{
 			ID:        win.WindowID,
-			Title:     tuiosWindowTitle(win),
+			Title:     tuiosWindowTitle(win, got.Shell, agent),
 			Workspace: strconv.Itoa(win.Workspace),
 			Active:    win.Focused,
-			Status:    tuiosWindowStatus(ctx, sess, win),
+			Status:    st,
 			paneCwd:   dir(win.Cwd),
 		})
 		if q.needCwd && win.Focused {
@@ -122,16 +124,21 @@ func (tuiosMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	return tabs, cwd, nil
 }
 
-// tuiosWindowTitle names one unit; the title is never empty, so a client never
-// falls back to the opaque id. The display name tuios shows wins, then the
-// window's own name, its terminal title, and last the id. Titles are
-// normalized to a single line without truncating length.
-func tuiosWindowTitle(win tuiosWindow) string {
-	t := normalizeTabLabel(firstNonEmpty(win.DisplayName, win.CustomName, win.Title))
-	if t == "" {
-		return win.WindowID
-	}
-	return t
+// tuiosWindowTitle names one tuios window through the shared label pipeline:
+// explicit custom name first, then cleaned meaningful terminal title, then
+// canonical agent or shell name, and last the window ID.
+func tuiosWindowTitle(win tuiosWindow, shell, agent string) string {
+	rawCwd := strings.TrimSpace(win.Cwd)
+	shellName := strings.TrimPrefix(programName(strings.TrimPrefix(strings.TrimSpace(shell), "-")), "-")
+	return resolveTabTitle(tabLabelInput{
+		ExplicitName:  win.CustomName,
+		TerminalTitle: firstNonEmpty(win.Title, win.DisplayName),
+		Agent:         agent,
+		Shell:         shellName,
+		Cwd:           rawCwd,
+		HomeDir:       homeDir(),
+		Fallback:      win.WindowID,
+	})
 }
 
 // tuiosWindowStatus reads one window's agent status. `list-windows` carries
@@ -140,13 +147,20 @@ func tuiosWindowTitle(win tuiosWindow) string {
 // `tuios get-agent-state --json`, whose program_status records are read
 // through rawStatus so the kind (permission / question / auth) survives.
 func tuiosWindowStatus(ctx context.Context, session string, win tuiosWindow) *AgentStatus {
+	st, _ := tuiosWindowStatusAndAgent(ctx, session, win)
+	return st
+}
+
+func tuiosWindowStatusAndAgent(ctx context.Context, session string, win tuiosWindow) (*AgentStatus, string) {
 	state := tuiosState(win.AgentState)
 	if state == "" {
-		return nil
+		return nil, ""
 	}
-	kind, msg := "", win.AgentMessage
+	kind, msg, agent := "", win.AgentMessage, ""
 	if state == "blocked" {
-		if full := tuiosAgentStatus(ctx, session, win.WindowID); full != nil && full.State == "blocked" {
+		full, a := tuiosAgentStatusAndApp(ctx, session, win.WindowID)
+		agent = a
+		if full != nil && full.State == "blocked" {
 			kind = full.Kind
 			if full.Msg != "" {
 				msg = full.Msg
@@ -155,19 +169,25 @@ func tuiosWindowStatus(ctx context.Context, session string, win tuiosWindow) *Ag
 	}
 	st, ok := newAgentStatus(state, kind, msg)
 	if !ok {
-		return nil
+		return nil, agent
 	}
-	return &st
+	return &st, agent
+}
+
+type tuiosProgramStatus struct {
+	rawStatus
+	App string `json:"app"`
 }
 
 // tuiosAgentState is `tuios get-agent-state -w <window> --json`: the collapsed
 // agent state in tuios's vocabulary, the blocked kind as `blocked_by`, and the
 // OSC 7501 records themselves under `program_status`.
 type tuiosAgentState struct {
-	State         string      `json:"state"`
-	BlockedBy     string      `json:"blocked_by"`
-	Message       string      `json:"message"`
-	ProgramStatus []rawStatus `json:"program_status"`
+	State         string               `json:"state"`
+	BlockedBy     string               `json:"blocked_by"`
+	Message       string               `json:"message"`
+	HarnessID     string               `json:"harness_id"`
+	ProgramStatus []tuiosProgramStatus `json:"program_status"`
 }
 
 // tuiosAgentStatus reads one window's full agent state. The program_status
@@ -176,6 +196,11 @@ type tuiosAgentState struct {
 // either source is never hidden behind a working one. Returns nil when nothing
 // names a state on either path.
 func tuiosAgentStatus(ctx context.Context, session, window string) *AgentStatus {
+	st, _ := tuiosAgentStatusAndApp(ctx, session, window)
+	return st
+}
+
+func tuiosAgentStatusAndApp(ctx context.Context, session, window string) (*AgentStatus, string) {
 	args := []string{"get-agent-state", "-w", window}
 	if session != "" {
 		args = append(args, "-s", session)
@@ -183,22 +208,32 @@ func tuiosAgentStatus(ctx context.Context, session, window string) *AgentStatus 
 	args = append(args, "--json")
 	out, err := runContext(ctx, "tuios", args...)
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 	var resp tuiosAgentState
 	if json.Unmarshal(out, &resp) != nil {
-		return nil
+		return nil, ""
 	}
 	var acc *AgentStatus
+	app := strings.TrimSpace(resp.HarnessID)
 	for _, rec := range resp.ProgramStatus {
+		recApp := strings.TrimSpace(rec.App)
 		if st := rec.status(); st != nil {
-			acc = higherStatus(acc, st)
+			next := higherStatus(acc, st)
+			if next != acc && recApp != "" && app == "" {
+				app = recApp
+			} else if app == "" && recApp != "" {
+				app = recApp
+			}
+			acc = next
+		} else if app == "" && recApp != "" {
+			app = recApp
 		}
 	}
 	if st, ok := newAgentStatus(tuiosState(resp.State), tuiosKind(resp.BlockedBy), resp.Message); ok {
 		acc = higherStatus(acc, &st)
 	}
-	return acc
+	return acc, app
 }
 
 // tuiosState maps a tuios agent state to the OSC 7501 vocabulary the node

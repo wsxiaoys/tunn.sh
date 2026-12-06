@@ -165,16 +165,19 @@ func hcTerminalLive(t *hcTerminal) bool {
 	return t != nil && t.Address != "" && (t.State == "" || t.State == "live")
 }
 
-// hcTerminalTitle chooses a human-readable tab title for an hc terminal:
-// explicit user name, terminal OSC title, foreground process name, agent /
-// template label, argv[0] program name, and finally the terminal address.
+// hcTerminalTitle chooses a human-readable tab title for an hc terminal via
+// the shared label pipeline: explicit user name, cleaned meaningful OSC title,
+// canonical agent or foreground/argv[0] process name, and finally the terminal
+// address.
 func hcTerminalTitle(t *hcTerminal) string {
 	if t == nil {
 		return ""
 	}
 	fgName := ""
+	fgCwd := ""
 	if t.Foreground != nil {
 		fgName = normalizeTabLabel(strings.TrimPrefix(strings.TrimSpace(t.Foreground.Name), "-"))
+		fgCwd = strings.TrimSpace(t.Foreground.Cwd)
 	}
 	argvName := ""
 	if len(t.Argv) > 0 {
@@ -184,15 +187,20 @@ func hcTerminalTitle(t *hcTerminal) string {
 			}
 		}
 	}
-	return firstNonEmpty(
-		normalizeTabLabel(t.Name),
-		normalizeTabLabel(t.Title),
-		fgName,
-		normalizeTabLabel(t.Agent),
-		normalizeTabLabel(t.Template),
-		argvName,
-		t.Address,
-	)
+	rawCwd := firstNonEmpty(fgCwd, strings.TrimSpace(t.Cwd))
+	home := homeDir()
+	return resolveTabTitle(tabLabelInput{
+		ExplicitName:   t.Name,
+		TerminalTitle:  t.Title,
+		Agent:          firstNonEmpty(t.Agent, t.Template),
+		Foreground:     fgName,
+		Shell:          argvName,
+		Cwd:            rawCwd,
+		AltCwd:         strings.TrimSpace(t.Cwd),
+		WorkspaceLabel: workspaceLabelForDir(rawCwd, home),
+		HomeDir:        home,
+		Fallback:       t.Address,
+	})
 }
 
 // hcTerminalCwd prefers the live foreground process cwd over the initial cwd.

@@ -77,10 +77,16 @@ type rexSessionRow struct {
 }
 
 type rexSnapshotProcess struct {
+	PID    int    `json:"pid"`
 	Name   string `json:"name"`
 	Argv0  string `json:"argv0"`
 	Script string `json:"script"`
 	Cwd    string `json:"cwd"`
+}
+
+type rexTitleOwner struct {
+	PID  int    `json:"pid"`
+	Name string `json:"name"`
 }
 
 type rexSnapshotBlock struct {
@@ -88,6 +94,9 @@ type rexSnapshotBlock struct {
 	Label       string              `json:"label"`
 	WindowLabel string              `json:"window_label"`
 	Title       string              `json:"title"`
+	TitleOwner  *rexTitleOwner      `json:"title_owner,omitempty"`
+	Agent       string              `json:"agent,omitempty"`
+	Pwd         string              `json:"pwd,omitempty"`
 	Foreground  *rexSnapshotProcess `json:"foreground"`
 	Child       *rexSnapshotProcess `json:"child"`
 }
@@ -139,27 +148,64 @@ func rexProcessLabel(p *rexSnapshotProcess) string {
 	return ""
 }
 
-// rexBlockTitle chooses a human-readable tab title for a rex block:
-// custom block label (ignoring Rex's default "shell" / "Block <hex>"),
-// terminal OSC title, custom window label (ignoring "Window <hex>"),
-// foreground or child process name, and finally the raw label or block ID.
+// rexTitleIsStale reports whether row.Title was written by a shell process
+// that is no longer in the foreground (e.g. bash set "user@host: ~" before
+// launching a coding agent or editor that has not set its own OSC title).
+func rexTitleIsStale(row rexSnapshotBlock) bool {
+	if row.TitleOwner == nil || row.TitleOwner.PID <= 0 || row.Foreground == nil || row.Foreground.PID <= 0 {
+		return false
+	}
+	if row.TitleOwner.PID == row.Foreground.PID {
+		return false
+	}
+	if isShellName(row.TitleOwner.Name) {
+		return true
+	}
+	return row.Child != nil && row.TitleOwner.PID == row.Child.PID && isShellName(rexProcessLabel(row.Child))
+}
+
+// rexBlockRawCwd returns the block's reported working directory without
+// requiring it to exist on disk (so title deduplication also works in tests).
+func rexBlockRawCwd(row rexSnapshotBlock) string {
+	if row.Foreground != nil && strings.TrimSpace(row.Foreground.Cwd) != "" {
+		return strings.TrimSpace(row.Foreground.Cwd)
+	}
+	if row.Child != nil && strings.TrimSpace(row.Child.Cwd) != "" {
+		return strings.TrimSpace(row.Child.Cwd)
+	}
+	return strings.TrimSpace(row.Pwd)
+}
+
+// rexBlockTitle chooses a human-readable tab title for a rex block through the
+// shared label pipeline: custom block label (ignoring Rex's default "shell" /
+// "Block <hex>"), cleaned meaningful terminal OSC title (skipping stale
+// shell-owned titles), custom window label (ignoring "Window <hex>"),
+// canonical agent or foreground/child process label, and finally the raw label
+// or block ID.
 func rexBlockTitle(row rexSnapshotBlock) string {
+	explicit := ""
 	if lbl := normalizeTabLabel(row.Label); lbl != "" && !isRexDefaultBlockLabel(lbl) {
-		return lbl
+		explicit = lbl
 	}
-	if title := normalizeTabLabel(row.Title); title != "" {
-		return title
-	}
+	group := ""
 	if wlbl := normalizeTabLabel(row.WindowLabel); wlbl != "" && !isRexDefaultWindowLabel(wlbl) {
-		return wlbl
+		group = wlbl
 	}
-	if proc := rexProcessLabel(row.Foreground); proc != "" {
-		return proc
-	}
-	if proc := rexProcessLabel(row.Child); proc != "" {
-		return proc
-	}
-	return firstNonEmpty(normalizeTabLabel(row.Label), row.BlockID)
+	rawCwd := rexBlockRawCwd(row)
+	home := homeDir()
+	return resolveTabTitle(tabLabelInput{
+		ExplicitName:       explicit,
+		GroupName:          group,
+		TerminalTitle:      row.Title,
+		TerminalTitleStale: rexTitleIsStale(row),
+		Agent:              row.Agent,
+		Foreground:         rexProcessLabel(row.Foreground),
+		Shell:              rexProcessLabel(row.Child),
+		Cwd:                rawCwd,
+		WorkspaceLabel:     workspaceLabelForDir(rawCwd, home),
+		HomeDir:            home,
+		Fallback:           firstNonEmpty(normalizeTabLabel(row.Label), row.BlockID),
+	})
 }
 
 func rexBlockCwd(row rexSnapshotBlock) string {

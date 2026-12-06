@@ -311,15 +311,17 @@ func muxerTabs(ctx context.Context, m Muxer, q muxQuery) ([]Tab, string, error) 
 
 // applyWorkspaceFallback populates Workspace and WorkspaceLabel from paneCwd
 // when a muxer left Workspace empty. Tabs that already carry a native Workspace
-// (e.g. herdr, tuios) are preserved unchanged.
+// (e.g. herdr, tuios) are preserved unchanged. The user's home directory is
+// labelled "~" rather than the home directory's basename.
 func applyWorkspaceFallback(tabs []Tab) {
+	home := homeDir()
 	for i := range tabs {
 		if tabs[i].Workspace != "" || tabs[i].paneCwd == "" {
 			continue
 		}
 		clean := filepath.Clean(tabs[i].paneCwd)
 		tabs[i].Workspace = clean
-		tabs[i].WorkspaceLabel = filepath.Base(clean)
+		tabs[i].WorkspaceLabel = workspaceLabelForDir(clean, home)
 	}
 }
 

@@ -54,6 +54,16 @@ type rexHubSession struct {
 	blocks    []*rexHubBlock
 }
 
+type rexProgramStatusRecord struct {
+	rawStatus
+	App          string `json:"app"`
+	EffectiveApp string `json:"effective_app"`
+}
+
+func (r rexProgramStatusRecord) app() string {
+	return firstNonEmpty(strings.TrimSpace(r.EffectiveApp), strings.TrimSpace(r.App))
+}
+
 type rexHubBlock struct {
 	sessionID   string
 	blockID     string
@@ -61,10 +71,11 @@ type rexHubBlock struct {
 	windowLabel string
 	creatorName string
 	title       string
+	titleOwner  *rexTitleOwner
 	pwd         string
 	foreground  *rexSnapshotProcess
 	child       *rexSnapshotProcess
-	records     map[string]rawStatus
+	records     map[string]rexProgramStatusRecord
 }
 
 // rexHub maintains a single persistent, auto-reconnecting /api/control
@@ -331,8 +342,8 @@ func (hc *rexHubConn) handleBlockEvent(blockID, name string, payload json.RawMes
 	switch name {
 	case "program_status_changed":
 		var p struct {
-			ID     string    `json:"id"`
-			Record rawStatus `json:"record"`
+			ID     string                 `json:"id"`
+			Record rexProgramStatusRecord `json:"record"`
 		}
 		if json.Unmarshal(payload, &p) != nil {
 			return
@@ -340,7 +351,7 @@ func (hc *rexHubConn) handleBlockEvent(blockID, name string, payload json.RawMes
 		hc.hub.mu.Lock()
 		if b, ok := hc.hub.blocks[blockID]; ok {
 			if b.records == nil {
-				b.records = map[string]rawStatus{}
+				b.records = map[string]rexProgramStatusRecord{}
 			}
 			b.records[p.ID] = p.Record
 		}
@@ -363,7 +374,8 @@ func (hc *rexHubConn) handleBlockEvent(blockID, name string, payload json.RawMes
 
 	case "title_changed":
 		var p struct {
-			Title string `json:"title"`
+			Title string         `json:"title"`
+			Owner *rexTitleOwner `json:"owner"`
 		}
 		if json.Unmarshal(payload, &p) != nil {
 			return
@@ -371,6 +383,7 @@ func (hc *rexHubConn) handleBlockEvent(blockID, name string, payload json.RawMes
 		hc.hub.mu.Lock()
 		if b, ok := hc.hub.blocks[blockID]; ok {
 			b.title = p.Title
+			b.titleOwner = p.Owner
 		}
 		hc.hub.mu.Unlock()
 
@@ -659,10 +672,12 @@ func (h *rexHub) fetchBlockMetadata(ctx context.Context, ctrl *rexControl, b *re
 			return
 		}
 		var tr struct {
-			Title string `json:"title"`
+			Title string         `json:"title"`
+			Owner *rexTitleOwner `json:"owner"`
 		}
 		if json.Unmarshal(raw, &tr) == nil {
 			b.title = tr.Title
+			b.titleOwner = tr.Owner
 		}
 	}()
 	go func() {
@@ -689,17 +704,17 @@ func (h *rexHub) fetchBlockMetadata(ctx context.Context, ctrl *rexControl, b *re
 		var sr struct {
 			Records []struct {
 				ID string `json:"id"`
-				rawStatus
+				rexProgramStatusRecord
 			} `json:"records"`
 		}
 		if json.Unmarshal(raw, &sr) == nil && len(sr.Records) > 0 {
-			recs := make(map[string]rawStatus, len(sr.Records))
+			recs := make(map[string]rexProgramStatusRecord, len(sr.Records))
 			for i, rec := range sr.Records {
 				key := rec.ID
 				if _, dup := recs[key]; dup {
 					key = fmt.Sprintf("%s#%d", key, i)
 				}
-				recs[key] = rec.rawStatus
+				recs[key] = rec.rexProgramStatusRecord
 			}
 			b.records = recs
 		}
@@ -709,6 +724,10 @@ func (h *rexHub) fetchBlockMetadata(ctx context.Context, ctrl *rexControl, b *re
 
 func cloneRexHubBlock(b *rexHubBlock) *rexHubBlock {
 	cp := *b
+	if b.titleOwner != nil {
+		ow := *b.titleOwner
+		cp.titleOwner = &ow
+	}
 	if b.foreground != nil {
 		fg := *b.foreground
 		cp.foreground = &fg
@@ -718,7 +737,7 @@ func cloneRexHubBlock(b *rexHubBlock) *rexHubBlock {
 		cp.child = &ch
 	}
 	if len(b.records) > 0 {
-		cp.records = make(map[string]rawStatus, len(b.records))
+		cp.records = make(map[string]rexProgramStatusRecord, len(b.records))
 		for k, v := range b.records {
 			cp.records[k] = v
 		}
@@ -772,6 +791,7 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 		}
 		for _, b := range hs.blocks {
 			var status *AgentStatus
+			agentApp := ""
 			if len(b.records) > 0 {
 				keys := make([]string, 0, len(b.records))
 				for k := range b.records {
@@ -779,8 +799,18 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 				}
 				slices.Sort(keys)
 				for _, k := range keys {
-					if st := b.records[k].status(); st != nil {
-						status = higherStatus(status, st)
+					rec := b.records[k]
+					app := rec.app()
+					if st := rec.status(); st != nil {
+						next := higherStatus(status, st)
+						if next != status && app != "" {
+							agentApp = app
+						} else if agentApp == "" && app != "" {
+							agentApp = app
+						}
+						status = next
+					} else if agentApp == "" && app != "" {
+						agentApp = app
 					}
 				}
 			}
@@ -789,6 +819,9 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 				Label:       b.label,
 				WindowLabel: b.windowLabel,
 				Title:       b.title,
+				TitleOwner:  b.titleOwner,
+				Agent:       agentApp,
+				Pwd:         b.pwd,
 				Foreground:  b.foreground,
 				Child:       b.child,
 			}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -359,45 +358,30 @@ func herdrUnitFromPane(tb herdrParsedTab, p rawPaneStatus, idx, nPanes int, sele
 }
 
 // herdrUnitTitle names one attach unit; the title is never empty, so a client
-// never falls back to the opaque id. The chain, first non-empty wins: the
-// pane's own label; the pane's cleaned terminal title when it names something
-// (herdrPaneTitle); the tab's custom label (herdrCustomTabLabel); and finally
-// the tab's bare place number. A tab holding more than one pane appends the pane's 1-based
-// index. Titles are normalized to a single line without truncating length —
-// clients truncate to their own available width.
+// never falls back to the opaque id. It feeds herdr's signals into the shared
+// label pipeline (pane label > cleaned meaningful terminal title > custom tab
+// label > bare tab place number, keeping herdr's numbered-tab fallback). A tab
+// holding more than one pane appends the pane's 1-based index.
 func herdrUnitTitle(tb herdrParsedTab, p *rawPaneStatus, idx, nPanes int) string {
-	base := ""
+	in := tabLabelInput{
+		GroupName:           herdrCustomTabLabel(tb),
+		WorkspaceLabel:      tb.tab.WorkspaceLabel,
+		HomeDir:             homeDir(),
+		SkipProcessFallback: true,
+		Fallback:            strconv.Itoa(herdrTabPlace(tb)),
+	}
 	if p != nil {
-		base = strings.TrimSpace(p.Label)
-		if base == "" {
-			base = herdrPaneTitle(*p)
-		}
-	}
-	if base == "" {
-		base = herdrCustomTabLabel(tb)
-	}
-	if base == "" {
-		base = strconv.Itoa(herdrTabPlace(tb))
-	}
-	base = normalizeTabLabel(base)
-	if base == "" {
-		base = strconv.Itoa(herdrTabPlace(tb))
+		in.ExplicitName = p.Label
+		in.TerminalTitle = firstNonEmpty(p.TerminalTitleStripped, p.TerminalTitle, p.Title)
+		in.Agent = firstNonEmpty(p.Agent, p.herdrPaneHarness())
+		in.DisplayAgent = p.DisplayAgent
+		in.Cwd = p.ForegroundCwd
+		in.AltCwd = p.Cwd
 	}
 	if nPanes > 1 {
-		base = fmt.Sprintf("%s · %d", base, idx+1)
+		in.Suffix = fmt.Sprintf(" · %d", idx+1)
 	}
-	return base
-}
-
-// normalizeTabLabel takes the first non-blank line and collapses runs of
-// whitespace without truncating the title.
-func normalizeTabLabel(text string) string {
-	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == '\n' || r == '\r' }) {
-		if p := strings.Join(strings.Fields(part), " "); p != "" {
-			return p
-		}
-	}
-	return ""
+	return resolveTabTitle(in)
 }
 
 // herdrCustomTabLabel is the name a herdr tab was given, "" while herdr names
@@ -418,146 +402,6 @@ func herdrTabPlace(tb herdrParsedTab) int {
 		return tb.number
 	}
 	return 1
-}
-
-// herdrPaneTitle is the pane's terminal title when it names something. The
-// cleaned title — a shell's user@host prefix and the agent's glyph and spinner
-// stripped — is dropped when it only restates where the pane is: the pane's own
-// folder, home, the agent's own command line, or a title made only of the
-// agent's and the folder's words (a title like "π" or "π - tunn.sh" names
-// nothing).
-func herdrPaneTitle(p rawPaneStatus) string {
-	agent := firstNonEmpty(p.Agent, p.herdrPaneHarness())
-	raw := firstNonEmpty(p.TerminalTitleStripped, p.TerminalTitle, p.Title)
-	title := strings.TrimSpace(stripPaneChrome(raw, agent))
-	if title == "" || isHomeTitle(title) {
-		return ""
-	}
-	title = shortPathTitle(title)
-	if herdrFolderTitle(title, p) || commandLine(title, agent) || herdrGenericTitle(title, p) {
-		return ""
-	}
-	return title
-}
-
-// herdrFolderTitle reports whether a title merely restates the pane's folder
-// name, which says nothing a client does not already show.
-func herdrFolderTitle(title string, p rawPaneStatus) bool {
-	for _, path := range []string{p.ForegroundCwd, p.Cwd} {
-		if path != "" && title == folderName(path) {
-			return true
-		}
-	}
-	return false
-}
-
-// herdrGenericTitle reports whether a title is made only of words the pane
-// itself already says: its agent's name, the name herdr displays for it, and
-// its folder.
-func herdrGenericTitle(title string, p rawPaneStatus) bool {
-	named := words(title)
-	if len(named) == 0 {
-		return true
-	}
-	said := map[string]bool{}
-	for _, w := range words(p.Agent) {
-		said[w] = true
-	}
-	for _, w := range words(p.DisplayAgent) {
-		said[w] = true
-	}
-	if h := harnessByName(normalizeHarness(p.herdrPaneHarness())); h != nil {
-		for _, w := range words(h.label) {
-			said[w] = true
-		}
-	}
-	for _, path := range []string{p.Cwd, p.ForegroundCwd} {
-		if path == "" {
-			continue
-		}
-		for _, w := range words(folderName(path)) {
-			said[w] = true
-		}
-	}
-	for _, w := range named {
-		if said[w] {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// ── herdr pane names ───────────────────────────────────────────────────────
-
-// The bits herdr draws beside a terminal title and the shapes its own
-// shortener drops.
-var (
-	// A shell's "user@host:" prefix on a terminal title.
-	shellPrefixRE = regexp.MustCompile(`^[^:@\s]+@[^:@\s]+:`)
-	// Herdr's agent glyph and status spinner ("π ⠋").
-	agentChromeRE = regexp.MustCompile(`^π\s*[^\p{L}\p{N}\s]?\s*`)
-	// A title that is a path ("/…", "~/…", "C:\…") rather than a name.
-	pathTitleRE = regexp.MustCompile(`^(?:~$|~[\\/]|/|[A-Za-z]:[\\/])`)
-	// A title that is the home folder written out ("~").
-	homeTitleRE = regexp.MustCompile(`^~[\\/]?$`)
-	// A run of letters and numbers.
-	wordRE = regexp.MustCompile(`[\p{L}\p{N}]+`)
-)
-
-// stripPaneChrome removes a shell's user@host prefix and, for an agent pane,
-// herdr's glyph and spinner from a terminal title, then applies any harness-
-// specific cleanup.
-func stripPaneChrome(title, agent string) string {
-	s := shellPrefixRE.ReplaceAllString(title, "")
-	if agent == "" {
-		return s
-	}
-	s = agentChromeRE.ReplaceAllString(s, "")
-	return cleanHarnessTitle(s, agent)
-}
-
-// shortPathTitle shows a path title as its last folder ("/work/api" is "api");
-// any other title is left alone.
-func shortPathTitle(title string) string {
-	t := strings.TrimSpace(title)
-	if pathTitleRE.MatchString(t) {
-		return folderName(t)
-	}
-	return title
-}
-
-// folderName is a path's last folder, split on either platform's separator.
-func folderName(path string) string {
-	parts := strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' })
-	if len(parts) == 0 {
-		return path
-	}
-	return parts[len(parts)-1]
-}
-
-// isHomeTitle reports whether a title is a bare home folder ("~"), which names
-// no project.
-func isHomeTitle(title string) bool {
-	return homeTitleRE.MatchString(strings.TrimSpace(title))
-}
-
-// commandLine reports whether a title is the agent's own command line: its
-// first word is the agent, or a path to it.
-func commandLine(text, agent string) bool {
-	if agent == "" {
-		return false
-	}
-	fields := strings.Fields(text)
-	if len(fields) == 0 {
-		return false
-	}
-	return fields[0] == agent || strings.HasSuffix(fields[0], "/"+agent)
-}
-
-// words is a text's letters and numbers, lower-cased.
-func words(text string) []string {
-	return wordRE.FindAllString(strings.ToLower(text), -1)
 }
 
 // herdrUnitActive marks the unit the client selected, or — before any
