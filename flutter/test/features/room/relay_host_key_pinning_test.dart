@@ -609,6 +609,9 @@ void main() {
           client,
         );
 
+        final lockController = AppLockController(AlwaysAuthenticates());
+        await lockController.unlock();
+
         await tester.pumpWidget(
           MaterialApp(
             home: RoomShell(
@@ -618,7 +621,7 @@ void main() {
                 NoNetworkTerminalRepository(),
               ),
               themeController: ThemeController(InMemoryThemePreferences()),
-              lockController: AppLockController(AlwaysAuthenticates()),
+              lockController: lockController,
               sftpRepository: NoNetworkSftpRepository(),
               browserStorage: BrowserStorageRepository(MemoryKvStore()),
               socksProxy: socksProxy,
