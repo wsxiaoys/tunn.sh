@@ -1,4 +1,4 @@
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:flutter/foundation.dart';
 
 abstract interface class SshTerminalSession {

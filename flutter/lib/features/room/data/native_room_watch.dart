@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
+import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:flutter/foundation.dart';
 
 /// Matches [NativeRoomClient] and [NativeTunnDial] so the watch shares the

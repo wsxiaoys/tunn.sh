@@ -1,10 +1,10 @@
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/ssh/ssh_client_factory.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
-import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -12,7 +12,6 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_header.d
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';

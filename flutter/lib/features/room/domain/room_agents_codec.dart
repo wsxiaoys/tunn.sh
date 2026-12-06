@@ -1,8 +1,8 @@
 import 'dart:convert';
 
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';

@@ -1,6 +1,6 @@
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';

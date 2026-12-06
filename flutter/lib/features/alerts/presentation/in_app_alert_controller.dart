@@ -1,9 +1,9 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter/foundation.dart';
 
 /// Coordinates Phase 1 in-app online agent alerts from live [RoomInfo]

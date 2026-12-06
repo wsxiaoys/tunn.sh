@@ -1,7 +1,7 @@
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 
-export 'package:conduit/features/terminal/domain/agent_display.dart'
+export 'package:conduit/core/domain/agent_display.dart'
     show formatCompactRelativeTime;
 
 /// Stable local-ack key for an agent tab on a node.

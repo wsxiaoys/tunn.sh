@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:conduit/app_resume_coordinator.dart';
+import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/native/tunn_native_library.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -9,21 +11,18 @@ import 'package:conduit/features/app_lock/data/local_app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/foundation.dart';
@@ -82,19 +81,17 @@ void main() {
   final browserStorage = BrowserStorageRepository(kvStore);
   final inboxAckRepository = InboxAckRepository(kvStore);
 
-  // The embedded SOCKS5 engine that backs the standalone Browser, loaded from
-  // the same `libtunn` the dial bridge uses. When the symbols are missing (a
-  // build without the engine) the loader returns null and the Browser reports
-  // itself unavailable instead of crashing.
-  final socksLibrary = TunnSocksLibrary.tryLoad();
+  // The embedded Go engine (`libtunn`), probed once so both the SOCKS5 bridge
+  // and the dial / room-watch bridge share the same loaded library handle.
+  // Either handle is null when its symbols are absent (e.g. a build without
+  // the engine).
+  final nativeLibrary = TunnNativeLibrary.tryLoad();
+  final socksLibrary = nativeLibrary?.socks;
   final TunnSocksProxy? socksProxy = socksLibrary == null
       ? null
       : TunnSocksProxy(socksLibrary);
 
-  // The embedded dial engine, resolved once here so the foreground-resume path
-  // can drop its pooled relay connections (tunn_relay_reset) without loading the
-  // dylib again on the UI thread. Null when this build has no engine.
-  final dialLibrary = TunnDialLibrary.tryLoad();
+  final dialLibrary = nativeLibrary?.dial;
   final RoomWatchSource? roomWatch = dialLibrary == null
       ? null
       : NativeRoomWatch(dialLibrary);

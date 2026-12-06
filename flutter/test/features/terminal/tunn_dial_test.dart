@@ -3,11 +3,11 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
-import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
-import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
-import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/native/tunn_dial_library.dart';
+import 'package:conduit/core/ssh/native_tunn_dial.dart';
+import 'package:conduit/core/ssh/ssh_client_factory.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';

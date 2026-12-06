@@ -1,7 +1,7 @@
+import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:flutter/material.dart';
 
 class ThemeController extends ChangeNotifier {

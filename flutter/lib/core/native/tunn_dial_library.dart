@@ -1,7 +1,7 @@
 import 'dart:ffi';
-import 'dart:io';
 import 'dart:isolate';
 
+import 'package:conduit/core/native/tunn_native_library.dart';
 import 'package:ffi/ffi.dart';
 
 /// The native calls the embedded Go bridge exposes. It is an interface so a test
@@ -167,8 +167,9 @@ typedef _PingDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
     );
-typedef _FreeNative = Void Function(Pointer<Utf8>);
-typedef _FreeDart = void Function(Pointer<Utf8>);
+
+const String _emptyDialReplyError =
+    '{"error":"the tunn dial bridge returned nothing"}';
 
 /// The embedded Go `tunn dial` engine, exposed to dart:ffi through its C API:
 /// `tunn_dial_start` (returns `127.0.0.1:<port>`), `tunn_dial_stop`,
@@ -202,76 +203,33 @@ class TunnDialLibrary implements TunnDialBackend {
   final _StatusDart _status;
   final _NetcheckDart _netcheck;
   final _PingDart _ping;
-  final _FreeDart _free;
+  final TunnFreeDart _free;
 
   /// The room-info / relay-reset / room-watch symbols. Release builds gate
   /// every exported symbol together, so a library without them is not one this
-  /// client loads; [tryLoad] returns null and the caller reports the engine as
+  /// client loads; [tryBind] returns null and the caller reports the engine as
   /// unavailable rather than falling back to a second relay client.
   final _RoomInfoDart _roomInfo;
   final _ResetRelayDart _resetRelay;
   final _RoomWatchStartDart _roomWatchStart;
   final _RoomWatchStopDart _roomWatchStop;
 
-  /// Loads the bridge. An explicit [overridePath] (and `$TUNN_DIAL_LIB`) wins on
-  /// every platform, so tests and dev runs can point at a specific library.
-  ///
-  /// Then, on iOS, the process image is consulted via [processLibrary]
-  /// ([DynamicLibrary.process] by default): the Go engine is linked into
-  /// Runner.app there rather than side-loaded as a dylib. On other platforms the
-  /// `@rpath` bundle and dev-checkout candidates are tried with
-  /// [DynamicLibrary.open] as before.
-  ///
-  /// Returns null when nothing resolves (the caller then falls back to the relay
-  /// bastion), so a build without the engine still runs.
-  ///
-  /// [isIOS] and [processLibrary] exist only so a test can exercise the iOS path
-  /// on a host that is not iOS itself.
-  static TunnDialLibrary? tryLoad({
-    String? overridePath,
-    bool? isIOS,
-    DynamicLibrary Function()? processLibrary,
-  }) {
-    final ios = isIOS ?? Platform.isIOS;
-
-    for (final path in _explicitCandidates(overridePath)) {
-      final library = _openLibrary(() => DynamicLibrary.open(path));
-      if (library != null) {
-        return library;
-      }
-    }
-
-    if (ios) {
-      // The statically linked engine cannot be found by a path lookup; resolve
-      // it from the process image. Absent symbols mean a build without the Go
-      // engine, so fall back to the relay bastion.
-      return _openLibrary(processLibrary ?? DynamicLibrary.process);
-    }
-
-    for (final path in _dylibCandidates()) {
-      final library = _openLibrary(() => DynamicLibrary.open(path));
-      if (library != null) {
-        return library;
-      }
-    }
-    return null;
-  }
-
-  /// Resolves the ten C symbols from [open]; returns null (rather than
-  /// throwing) when the library cannot be loaded or a symbol is missing, so one
-  /// bad candidate does not abort the search.
-  static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {
+  /// Binds the dial bridge symbols from an already-opened [lib] using the
+  /// shared [free] function pointer. Returns null when any required symbol is
+  /// missing.
+  static TunnDialLibrary? tryBind(DynamicLibrary lib, TunnFreeDart free) {
     try {
-      final lib = open();
       return TunnDialLibrary._(
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
         lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
         lib.lookupFunction<_StatusNative, _StatusDart>('tunn_dial_status'),
         lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
         lib.lookupFunction<_PingNative, _PingDart>('tunn_ping'),
-        lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
+        free,
         lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>('tunn_room_info'),
-        lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>('tunn_relay_reset'),
+        lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>(
+          'tunn_relay_reset',
+        ),
         lib.lookupFunction<_RoomWatchStartNative, _RoomWatchStartDart>(
           'tunn_room_watch_start',
         ),
@@ -284,25 +242,19 @@ class TunnDialLibrary implements TunnDialBackend {
     }
   }
 
-  /// The explicit override and the `$TUNN_DIAL_LIB` env var, in that order.
-  static Iterable<String> _explicitCandidates(String? overridePath) sync* {
-    if (overridePath != null && overridePath.isNotEmpty) {
-      yield overridePath;
-    }
-    final env = Platform.environment['TUNN_DIAL_LIB'];
-    if (env != null && env.isNotEmpty) {
-      yield env;
-    }
-  }
-
-  /// The macOS-oriented `@rpath` / dev-checkout candidates, tried on every
-  /// non-iOS platform.
-  static Iterable<String> _dylibCandidates() sync* {
-    yield '@rpath/libtunn.dylib';
-    yield '${Directory.current.path}/macos/Frameworks/libtunn.dylib';
-    final executable = File(Platform.resolvedExecutable).parent;
-    yield '${executable.path}/../Frameworks/libtunn.dylib';
-  }
+  /// Loads the bridge by probing candidate `libtunn` locations via
+  /// [openTunnDylib]. Returns null when nothing resolves, so a build without
+  /// the engine still runs.
+  static TunnDialLibrary? tryLoad({
+    String? overridePath,
+    bool? isIOS,
+    DynamicLibrary Function()? processLibrary,
+  }) => openTunnDylib(
+    tryBind,
+    overridePath: overridePath,
+    isIOS: isIOS,
+    processLibrary: processLibrary,
+  );
 
   @override
   String start({
@@ -320,15 +272,11 @@ class TunnDialLibrary implements TunnDialBackend {
     final keyC = keyPem.toNativeUtf8();
     final hostKeyC = relayHostKey.toNativeUtf8();
     try {
-      final result = _start(relayC, targetC, portC, userC, keyC, hostKeyC);
-      if (result == nullptr) {
-        return '{"error":"the tunn dial bridge returned nothing"}';
-      }
-      try {
-        return result.toDartString();
-      } finally {
-        _free(result);
-      }
+      return consumeNativeUtf8(
+        _start(relayC, targetC, portC, userC, keyC, hostKeyC),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
     } finally {
       malloc
         ..free(relayC)
@@ -368,15 +316,11 @@ class TunnDialLibrary implements TunnDialBackend {
     final keyC = keyPem.toNativeUtf8();
     final hostKeyC = relayHostKey.toNativeUtf8();
     try {
-      final result = _roomInfo(relayC, userC, keyC, hostKeyC);
-      if (result == nullptr) {
-        return '{"error":"the tunn dial bridge returned nothing"}';
-      }
-      try {
-        return result.toDartString();
-      } finally {
-        _free(result);
-      }
+      return consumeNativeUtf8(
+        _roomInfo(relayC, userC, keyC, hostKeyC),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
     } finally {
       malloc
         ..free(relayC)
@@ -400,15 +344,11 @@ class TunnDialLibrary implements TunnDialBackend {
     final keyC = keyPem.toNativeUtf8();
     final hostKeyC = relayHostKey.toNativeUtf8();
     try {
-      final result = _ping(relayC, targetC, userC, keyC, hostKeyC);
-      if (result == nullptr) {
-        return '{"error":"the tunn dial bridge returned nothing"}';
-      }
-      try {
-        return result.toDartString();
-      } finally {
-        _free(result);
-      }
+      return consumeNativeUtf8(
+        _ping(relayC, targetC, userC, keyC, hostKeyC),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
     } finally {
       malloc
         ..free(relayC)
@@ -420,17 +360,11 @@ class TunnDialLibrary implements TunnDialBackend {
   }
 
   @override
-  String resetRelay() {
-    final result = _resetRelay();
-    if (result == nullptr) {
-      return '{"error":"the tunn dial bridge returned nothing"}';
-    }
-    try {
-      return result.toDartString();
-    } finally {
-      _free(result);
-    }
-  }
+  String resetRelay() => consumeNativeUtf8(
+    _resetRelay(),
+    _free,
+    emptyError: _emptyDialReplyError,
+  );
 
   @override
   String roomWatchStart({
@@ -446,22 +380,11 @@ class TunnDialLibrary implements TunnDialBackend {
     final keyC = keyPem.toNativeUtf8();
     final hostKeyC = relayHostKey.toNativeUtf8();
     try {
-      final result = _roomWatchStart(
-        relayC,
-        userC,
-        keyC,
-        hostKeyC,
-        port,
-        dartApi,
+      return consumeNativeUtf8(
+        _roomWatchStart(relayC, userC, keyC, hostKeyC, port, dartApi),
+        _free,
+        emptyError: _emptyDialReplyError,
       );
-      if (result == nullptr) {
-        return '{"error":"the tunn dial bridge returned nothing"}';
-      }
-      try {
-        return result.toDartString();
-      } finally {
-        _free(result);
-      }
     } finally {
       malloc
         ..free(relayC)
@@ -482,20 +405,15 @@ class TunnDialLibrary implements TunnDialBackend {
   }
 
   /// Calls a `char* f(char*)` export, copying the returned string and freeing
-  /// both it and the argument. A null return is surfaced as an error object so
-  /// the caller's parser degrades instead of dereferencing null.
+  /// both it and the argument.
   String _stringCall(_StatusDart fn, String arg) {
     final argC = arg.toNativeUtf8();
     try {
-      final result = fn(argC);
-      if (result == nullptr) {
-        return '{"error":"the tunn dial bridge returned nothing"}';
-      }
-      try {
-        return result.toDartString();
-      } finally {
-        _free(result);
-      }
+      return consumeNativeUtf8(
+        fn(argC),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
     } finally {
       malloc.free(argC);
     }

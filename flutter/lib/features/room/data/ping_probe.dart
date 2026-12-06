@@ -1,8 +1,8 @@
 import 'dart:isolate';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
-import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 
 /// Runs the `tunn ping` four-route RTT diagnostic against one node. It is a
 /// seam so a test — or a build without the embedded engine — can stand in for

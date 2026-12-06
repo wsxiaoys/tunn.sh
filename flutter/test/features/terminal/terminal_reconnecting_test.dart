@@ -1,5 +1,5 @@
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';

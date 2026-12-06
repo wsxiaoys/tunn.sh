@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/browser/data/tunn_socks_library.dart';
+import 'package:conduit/core/native/tunn_socks_library.dart';
 
 /// One room node the SOCKS5 proxy may route to, as the Go bridge takes it: the
 /// node's name and the inner SSH host key it must present (an `authorized_keys`

@@ -3,12 +3,13 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/ssh/native_tunn_dial.dart';
+import 'package:conduit/core/ssh/ssh_client_factory.dart';
+import 'package:conduit/core/ssh/ssh_error_formatter.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
-import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
-import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
 import 'package:conduit/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
@@ -16,7 +17,6 @@ import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/terminal_event.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 

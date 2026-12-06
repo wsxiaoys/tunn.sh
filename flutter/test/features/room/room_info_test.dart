@@ -1,7 +1,7 @@
 import 'dart:convert';
 
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _roomLine =

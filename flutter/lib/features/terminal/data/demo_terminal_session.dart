@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/features/sftp/data/demo_sftp_session.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:flutter/foundation.dart';
 
 /// The shell prompt the demo prints after the banner and after each command.

@@ -2,9 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
-import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/core/native/tunn_dial_library.dart';
+import 'package:conduit/core/ssh/native_tunn_dial.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// An opt-in end-to-end check that the embedded Go `dial` engine, driven
