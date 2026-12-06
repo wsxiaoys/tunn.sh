@@ -38,17 +38,20 @@ const (
 	rexSnapshotFinishTag = 6
 	rexSnapshotMaxBytes  = 256 * 1024 * 1024
 
-	rexAPCMaxBytes    = 1024 * 1024
-	rexDataReadLimit  = 64 * 1024 * 1024
-	rexRPCTimeout     = 10 * time.Second
-	rexDataTimeout    = 8 * time.Second
-	rexDetachTimeout  = 2 * time.Second
-	rexClientName    = "tunn.sh"
-	rexClientVersion = "0.1"
+	rexAPCMaxBytes      = 1024 * 1024
+	rexDataReadLimit    = 64 * 1024 * 1024
+	rexReplayChunkBytes = 256 * 1024 // JSON-encoded chunk cap per format/blob_read RPC (server cap 960 KiB)
+	rexReplayMaxBytes   = 512 * 1024 // cap total raw VT bytes replayed per attach/switch
+	rexReplayMaxChunks  = 64
+	rexRPCTimeout       = 10 * time.Second
+	rexDataTimeout      = 8 * time.Second
+	rexDetachTimeout    = 2 * time.Second
+	rexClientName       = "tunn.sh"
+	rexClientVersion    = "0.1"
 
-	// rexAttachNotice is emitted once at the start of an interactive rex attach
-	// (via rexStream.AttachNotice / protoNoticer) because GHOSTSNP snapshots are
-	// skipped rather than replayed.
+	// rexAttachNotice is emitted as a fallback (via rexStream.AttachNotice /
+	// protoNoticer) when VT screen replay via com.superlogical.terminal.format
+	// is unavailable or fails.
 	rexAttachNotice = "\x1b[2m[tunn.sh] rex attach: this block's existing screen contents are not replayed; run `rex capture` for its screen and scrollback.\x1b[0m\r\n"
 )
 
@@ -415,11 +418,9 @@ const (
 // rex.data.terminal.v1 stream, skipping opaque records until FINISH (tag == 6)
 // and retaining any trailing live VT bytes across message boundaries.
 //
-// Known limitation: the initial screen state encoded in the GHOSTSNP snapshot
-// is not reconstructed for the client terminal. A fresh or redrawn block works
-// normally; a block with prior scrollback starts blank until new output arrives.
-// rexStream.AttachNotice surfaces this limitation to the attaching user once
-// per stream (via protoNoticer in session.runProto).
+// Initial screen state is reconstructed separately via rexStream.Replay using
+// rex's com.superlogical.terminal.format (format="vt") RPC; rexStream.AttachNotice
+// serves as a fallback notice only if Replay fails.
 type rexSnapshotSkipper struct {
 	buf       []byte
 	phase     rexSnapshotPhase
@@ -832,10 +833,184 @@ func openRexStreamOnControl(ctx context.Context, ctrl *rexControl, sockPath, ses
 	}, nil
 }
 
-// AttachNotice implements protoNoticer, returning the one-time dim notice shown
-// to the client terminal before live VT output begins.
+// AttachNotice implements protoNoticer, returning the fallback dim notice shown
+// to the client terminal if Replay fails.
 func (s *rexStream) AttachNotice() []byte {
 	return []byte(rexAttachNotice)
+}
+
+// Replay implements protoReplayer by querying com.superlogical.terminal.format
+// (format="vt") on the stream's control connection, paginating through
+// com.superlogical.terminal.blob_read when needed and capping huge scrollback
+// to the trailing rexReplayMaxBytes while preserving leading terminal modes.
+func (s *rexStream) Replay(ctx context.Context) ([]byte, error) {
+	if s.ctrl == nil {
+		return nil, errors.New("rex: control connection not initialized")
+	}
+	callCtx, cancel := s.replayContext(ctx)
+	defer cancel()
+	return rexReplayBlock(callCtx, s.ctrl, s.sessionID, s.blockID, rexReplayChunkBytes, rexReplayMaxBytes)
+}
+
+// replayContext derives a context cancelled when either ctx or s.ctx ends,
+// returning a cleanup function the caller must defer.
+func (s *rexStream) replayContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if s.ctx == nil {
+		if ctx != nil {
+			return ctx, func() {}
+		}
+		return context.Background(), func() {}
+	}
+	if ctx == nil {
+		return s.ctx, func() {}
+	}
+	merged, cancel := context.WithCancel(s.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
+func rexReplayBlock(ctx context.Context, ctrl *rexControl, sessionID, blockID string, chunkBytes, maxBytes int) ([]byte, error) {
+	if chunkBytes <= 0 {
+		chunkBytes = rexReplayChunkBytes
+	}
+	if maxBytes <= 0 {
+		maxBytes = rexReplayMaxBytes
+	}
+	raw, err := ctrl.Call(ctx, "com.superlogical.terminal.format", map[string]any{
+		"session_id": sessionID,
+		"block_id":   blockID,
+		"args": map[string]any{
+			"format":                 "vt",
+			"extra_cursor":           true,
+			"extra_modes":            true,
+			"extra_style":            true,
+			"extra_scrolling_region": true,
+			"max_bytes":              chunkBytes,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var first struct {
+		Content string `json:"content"`
+		EOF     *bool  `json:"eof"`
+		ID      uint64 `json:"id"`
+		Total   int    `json:"total"`
+	}
+	if err := json.Unmarshal(raw, &first); err != nil {
+		return nil, fmt.Errorf("rex: decode format response: %w", err)
+	}
+	done := first.ID == 0 || (first.EOF != nil && *first.EOF)
+	if done {
+		if len(first.Content) > maxBytes {
+			prefix := rexLeadingModePrefix(first.Content)
+			tail := []byte(first.Content[len(first.Content)-maxBytes:])
+			return rexJoinTrimmedReplay(prefix, tail), nil
+		}
+		return []byte(first.Content), nil
+	}
+
+	// Huge scrollback: keep leading terminal mode toggles from the start of
+	// the formatted stream and jump straight to the trailing maxBytes window.
+	if first.Total > maxBytes {
+		prefix := rexLeadingModePrefix(first.Content)
+		tail, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, first.Total-maxBytes, first.Total, chunkBytes)
+		if err != nil {
+			return nil, err
+		}
+		return rexJoinTrimmedReplay(prefix, tail), nil
+	}
+
+	// Multi-chunk replay within budget: read the remainder sequentially.
+	rest, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, len(first.Content), first.Total, chunkBytes)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(first.Content)+len(rest))
+	out = append(out, first.Content...)
+	out = append(out, rest...)
+	if len(out) > maxBytes {
+		prefix := rexLeadingModePrefix(first.Content)
+		return rexJoinTrimmedReplay(prefix, out[len(out)-maxBytes:]), nil
+	}
+	return out, nil
+}
+
+func rexReadBlobRange(ctx context.Context, ctrl *rexControl, sessionID, blockID string, blobID uint64, startOffset, knownTotal, chunkBytes int) ([]byte, error) {
+	if startOffset < 0 {
+		startOffset = 0
+	}
+	var out []byte
+	offset := startOffset
+	for i := 0; i < rexReplayMaxChunks; i++ {
+		raw, err := ctrl.Call(ctx, "com.superlogical.terminal.blob_read", map[string]any{
+			"session_id": sessionID,
+			"block_id":   blockID,
+			"args": map[string]any{
+				"id":        blobID,
+				"offset":    offset,
+				"max_bytes": chunkBytes,
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		var chunk struct {
+			Data  string `json:"data"`
+			EOF   bool   `json:"eof"`
+			Total int    `json:"total"`
+		}
+		if err := json.Unmarshal(raw, &chunk); err != nil {
+			return nil, fmt.Errorf("rex: decode blob_read response: %w", err)
+		}
+		if len(chunk.Data) > 0 {
+			out = append(out, chunk.Data...)
+			offset += len(chunk.Data)
+		}
+		total := knownTotal
+		if chunk.Total > 0 {
+			total = chunk.Total
+		}
+		if chunk.EOF || len(chunk.Data) == 0 || (total > 0 && offset >= total) {
+			return out, nil
+		}
+	}
+	return out, nil
+}
+
+// rexLeadingModePrefix extracts leading CSI mode-set/reset sequences
+// (`ESC [ ... h` or `ESC [ ... l`, e.g. `?1049h`, `?2004h`, `?25l`) emitted
+// at the start of `com.superlogical.terminal.format` output before screen text.
+func rexLeadingModePrefix(s string) string {
+	i := 0
+	for i+2 < len(s) && s[i] == 0x1b && s[i+1] == '[' {
+		j := i + 2
+		for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
+			j++
+		}
+		if j >= len(s) || (s[j] != 'h' && s[j] != 'l') {
+			break
+		}
+		i = j + 1
+	}
+	return s[:i]
+}
+
+// rexJoinTrimmedReplay trims a tail slice to the next line boundary so we
+// never start mid-escape-sequence, then prepends leading mode toggles and SGR
+// reset.
+func rexJoinTrimmedReplay(prefix string, tail []byte) []byte {
+	if idx := bytes.IndexByte(tail, '\n'); idx >= 0 {
+		tail = tail[idx+1:]
+	}
+	out := make([]byte, 0, len(prefix)+len("\x1b[0m")+len(tail))
+	out = append(out, prefix...)
+	out = append(out, "\x1b[0m"...)
+	out = append(out, tail...)
+	return out
 }
 
 // Read returns live VT output bytes from the rex terminal block, skipping the

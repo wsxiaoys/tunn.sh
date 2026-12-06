@@ -1061,3 +1061,400 @@ func TestRunProtoHangupCancelsSourceContext(t *testing.T) {
 		}
 	})
 }
+
+func TestRexLeadingModePrefix(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"plain text", ""},
+		{"\x1b[0m\x1b[38;5;1mhello", ""},
+		{"\x1b[?2004h\r\nhello", "\x1b[?2004h"},
+		{"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[0mALT", "\x1b[?1049h\x1b[?25l\x1b[?2004h"},
+		{"\x1b[4h\x1b[?1hTOP\r\n", "\x1b[4h\x1b[?1h"},
+		{"\x1b[?2004", ""}, // truncated sequence is not consumed
+	}
+	for _, tc := range cases {
+		if got := rexLeadingModePrefix(tc.in); got != tc.want {
+			t.Errorf("rexLeadingModePrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func dialFakeRexControl(t *testing.T, handler func(method string, payload map[string]any) (any, any)) *rexControl {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols: []string{rexControlSubprotocol},
+		})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var hello rexControlHelloMsg
+		if json.Unmarshal(raw, &hello) != nil || hello.Type != "hello" {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"welcome","api_revision":11}`))
+
+		for {
+			_, raw, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID      string         `json:"id"`
+				Method  string         `json:"method"`
+				Payload map[string]any `json:"payload"`
+			}
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return
+			}
+			res, rpcErr := handler(req.Method, req.Payload)
+			resp, _ := json.Marshal(map[string]any{
+				"type":    "response",
+				"id":      req.ID,
+				"payload": res,
+				"error":   rpcErr,
+			})
+			if err := c.Write(ctx, websocket.MessageText, resp); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{rexControlSubprotocol},
+	})
+	if err != nil {
+		t.Fatalf("dial fake rex control: %v", err)
+	}
+	ctrl, err := rexControlHandshake(ctx, conn)
+	if err != nil {
+		t.Fatalf("handshake fake rex control: %v", err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+	return ctrl
+}
+
+func TestRexReplayBlock(t *testing.T) {
+	t.Run("single_chunk", func(t *testing.T) {
+		want := "\x1b[?2004h\x1b[0mhello\r\n\x1b[2;1H\x1b[0m"
+		var seenArgs map[string]any
+		ctrl := dialFakeRexControl(t, func(method string, payload map[string]any) (any, any) {
+			if method != "com.superlogical.terminal.format" {
+				t.Errorf("unexpected method %q", method)
+			}
+			seenArgs, _ = payload["args"].(map[string]any)
+			return map[string]any{
+				"content": want,
+				"eof":     true,
+				"total":   len(want),
+			}, nil
+		})
+		got, err := rexReplayBlock(context.Background(), ctrl, "session:1", "block:1", 4096, 8192)
+		if err != nil {
+			t.Fatalf("rexReplayBlock: %v", err)
+		}
+		if string(got) != want {
+			t.Fatalf("replay = %q, want %q", string(got), want)
+		}
+		if seenArgs["format"] != "vt" || seenArgs["extra_cursor"] != true ||
+			seenArgs["extra_modes"] != true || seenArgs["extra_style"] != true ||
+			seenArgs["extra_scrolling_region"] != true {
+			t.Errorf("unexpected format args: %+v", seenArgs)
+		}
+	})
+
+	t.Run("multi_chunk_blob_read", func(t *testing.T) {
+		full := "\x1b[?2004h\x1b[0mline1\r\nline2\r\nline3\x1b[3;6H\x1b[0m"
+		ctrl := dialFakeRexControl(t, func(method string, payload map[string]any) (any, any) {
+			args, _ := payload["args"].(map[string]any)
+			switch method {
+			case "com.superlogical.terminal.format":
+				return map[string]any{
+					"content": full[:12],
+					"id":      7,
+					"total":   len(full),
+				}, nil
+			case "com.superlogical.terminal.blob_read":
+				if args["id"] != float64(7) {
+					t.Errorf("blob_read id = %v, want 7", args["id"])
+				}
+				off := int(args["offset"].(float64))
+				end := off + 10
+				if end > len(full) {
+					end = len(full)
+				}
+				return map[string]any{
+					"id":    7,
+					"data":  full[off:end],
+					"total": len(full),
+					"eof":   end == len(full),
+				}, nil
+			default:
+				return nil, map[string]any{"code": "unknown"}
+			}
+		})
+		got, err := rexReplayBlock(context.Background(), ctrl, "session:1", "block:1", 10, 4096)
+		if err != nil {
+			t.Fatalf("rexReplayBlock: %v", err)
+		}
+		if string(got) != full {
+			t.Fatalf("replay = %q, want %q", string(got), full)
+		}
+	})
+
+	t.Run("huge_scrollback_tail_preserves_modes", func(t *testing.T) {
+		full := "\x1b[?2004h\x1b[?25l" +
+			"old-line-1\r\nold-line-2\r\nold-line-3\r\n" +
+			"recent-1\r\nrecent-2\x1b[2;9H\x1b[0m"
+		const maxBytes = 36
+		var blobOffsets []int
+		ctrl := dialFakeRexControl(t, func(method string, payload map[string]any) (any, any) {
+			args, _ := payload["args"].(map[string]any)
+			switch method {
+			case "com.superlogical.terminal.format":
+				return map[string]any{
+					"content": full[:20],
+					"id":      9,
+					"total":   len(full),
+				}, nil
+			case "com.superlogical.terminal.blob_read":
+				off := int(args["offset"].(float64))
+				blobOffsets = append(blobOffsets, off)
+				return map[string]any{
+					"id":    9,
+					"data":  full[off:],
+					"total": len(full),
+					"eof":   true,
+				}, nil
+			default:
+				return nil, map[string]any{"code": "unknown"}
+			}
+		})
+		got, err := rexReplayBlock(context.Background(), ctrl, "session:1", "block:1", 20, maxBytes)
+		if err != nil {
+			t.Fatalf("rexReplayBlock: %v", err)
+		}
+		if len(blobOffsets) != 1 || blobOffsets[0] != len(full)-maxBytes {
+			t.Fatalf("blob_read offsets = %v, want [%d]", blobOffsets, len(full)-maxBytes)
+		}
+		want := "\x1b[?2004h\x1b[?25l\x1b[0mrecent-1\r\nrecent-2\x1b[2;9H\x1b[0m"
+		if string(got) != want {
+			t.Fatalf("tail replay = %q, want %q", string(got), want)
+		}
+	})
+
+	t.Run("rpc_error", func(t *testing.T) {
+		ctrl := dialFakeRexControl(t, func(string, map[string]any) (any, any) {
+			return nil, map[string]any{"code": "not_implemented"}
+		})
+		if _, err := rexReplayBlock(context.Background(), ctrl, "session:1", "block:1", 4096, 8192); err == nil {
+			t.Fatal("expected error from format RPC")
+		}
+	})
+}
+
+type replayingProtoStream struct {
+	*fakeProtoStream
+	replayFunc func(ctx context.Context) ([]byte, error)
+	notice     []byte
+}
+
+func (r *replayingProtoStream) Replay(ctx context.Context) ([]byte, error) {
+	return r.replayFunc(ctx)
+}
+
+func (r *replayingProtoStream) AttachNotice() []byte {
+	return r.notice
+}
+
+type replayingProtoSource struct {
+	fakeProtoSource
+	replayFor func(id string, st *fakeProtoStream) ([]byte, error)
+	notice    []byte
+}
+
+func (s *replayingProtoSource) source(ctx context.Context, q muxQuery, id string) (protoStream, error) {
+	raw, err := s.fakeProtoSource.source(ctx, q, id)
+	if err != nil {
+		return nil, err
+	}
+	st := raw.(*fakeProtoStream)
+	return &replayingProtoStream{
+		fakeProtoStream: st,
+		replayFunc: func(rctx context.Context) ([]byte, error) {
+			return s.replayFor(st.id, st)
+		},
+		notice: s.notice,
+	}, nil
+}
+
+func TestSessionRunProtoReplayAndReset(t *testing.T) {
+	t.Run("attach_and_switch_replay_without_notice", func(t *testing.T) {
+		var resizeBeforeReplay sync.Map
+		src := &replayingProtoSource{
+			notice: []byte(rexAttachNotice),
+			replayFor: func(id string, st *fakeProtoStream) ([]byte, error) {
+				st.mu.Lock()
+				hasResize := len(st.sizes) > 0
+				st.mu.Unlock()
+				resizeBeforeReplay.Store(id, hasResize)
+				return []byte("SCREEN[" + id + "]\x1b[2;1H"), nil
+			},
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			done: make(chan struct{}),
+		}
+		go sess.runProto(src)
+
+		// Initial attach emits protoAttachReset (no CSI 3 J) + block:1 replay, no notice.
+		wantFirst := protoAttachReset + "SCREEN[block:1]\x1b[2;1H"
+		waitOutput(t, ch, wantFirst)
+		got1 := ch.output()
+		if !strings.HasPrefix(got1, wantFirst) {
+			t.Fatalf("initial attach output = %q, want prefix %q", got1, wantFirst)
+		}
+		if strings.Contains(got1, "\x1b[3J") {
+			t.Errorf("initial attach must not clear pre-SSH scrollback (CSI 3 J): %q", got1)
+		}
+		if strings.Contains(got1, rexAttachNotice) {
+			t.Errorf("successful replay must not emit fallback attach notice: %q", got1)
+		}
+		if v, _ := resizeBeforeReplay.Load("block:1"); v != true {
+			t.Error("expected Resize before Replay on block:1")
+		}
+
+		// Live output arrives after initial replay.
+		ch.feedInput("hi")
+		waitOutput(t, ch, "[block:1]hi")
+
+		// Switching to block:2 emits protoSwitchReset (including CSI 3 J) + block:2 replay.
+		if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+			t.Fatalf("tabAction select block:2: %v", err)
+		}
+		wantSwitch := protoSwitchReset + "SCREEN[block:2]\x1b[2;1H"
+		waitOutput(t, ch, wantSwitch)
+		got2 := ch.output()
+		if strings.Contains(got2, rexAttachNotice) {
+			t.Errorf("successful switch replay must not emit fallback notice: %q", got2)
+		}
+		if v, _ := resizeBeforeReplay.Load("block:2"); v != true {
+			t.Error("expected Resize before Replay on block:2")
+		}
+
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after hangup")
+		}
+	})
+
+	t.Run("replay_failure_resets_and_falls_back_to_notice", func(t *testing.T) {
+		src := &replayingProtoSource{
+			notice: []byte(rexAttachNotice),
+			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
+				return nil, errors.New("format unsupported")
+			},
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			done: make(chan struct{}),
+		}
+		go sess.runProto(src)
+
+		waitOutput(t, ch, protoAttachReset+rexAttachNotice)
+
+		if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+			t.Fatalf("tabAction select block:2: %v", err)
+		}
+		waitOutput(t, ch, protoSwitchReset+rexAttachNotice)
+
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after hangup")
+		}
+	})
+
+	t.Run("retarget_during_replay_skips_stale_output", func(t *testing.T) {
+		enteredB2 := make(chan struct{})
+		releaseB2 := make(chan struct{})
+		src := &replayingProtoSource{
+			notice: []byte(rexAttachNotice),
+			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
+				if id == "block:2" {
+					close(enteredB2)
+					<-releaseB2
+					return nil, context.Canceled
+				}
+				return []byte("SCREEN[" + id + "]"), nil
+			},
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			done: make(chan struct{}),
+		}
+		go sess.runProto(src)
+
+		waitOutput(t, ch, "SCREEN[block:1]")
+
+		if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+			t.Fatalf("select block:2: %v", err)
+		}
+		select {
+		case <-enteredB2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for block:2 Replay")
+		}
+
+		// Queue block:3 while block:2's Replay is still blocked, then unblock block:2.
+		if err := sess.tabAction("select", "block:3", "", ""); err != nil {
+			t.Fatalf("select block:3: %v", err)
+		}
+		close(releaseB2)
+
+		waitOutput(t, ch, protoSwitchReset+"SCREEN[block:3]")
+		got := ch.output()
+		if strings.Contains(got, rexAttachNotice) {
+			t.Errorf("aborted block:2 Replay must not emit fallback notice: %q", got)
+		}
+		if strings.Contains(got, "SCREEN[block:2]") {
+			t.Errorf("aborted block:2 Replay must not emit stale screen: %q", got)
+		}
+
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after hangup")
+		}
+	})
+}

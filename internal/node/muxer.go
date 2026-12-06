@@ -104,9 +104,17 @@ type protoStream interface {
 
 // protoNoticer is an optional capability on a protoStream that supplies a
 // one-time user-visible notice to write to the client terminal before live
-// stream output begins.
+// stream output begins (or as a fallback when protoReplayer fails).
 type protoNoticer interface {
 	AttachNotice() []byte
+}
+
+// protoReplayer is an optional capability on a protoStream that returns VT
+// escape sequences reconstructing the target terminal's existing screen and
+// scrollback (including modes, scrolling region, cursor position, and style)
+// after the stream has been resized to the client's dimensions.
+type protoReplayer interface {
+	Replay(ctx context.Context) ([]byte, error)
 }
 
 // protoSource is a provider capability for cores that supply a framed terminal
