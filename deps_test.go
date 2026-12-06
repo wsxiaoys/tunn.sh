@@ -45,6 +45,7 @@ func TestLibtunnDeps(t *testing.T) {
 		"tunn.sh/internal/node",
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",
+		"tunn.sh/internal/clientsync",
 		"github.com/redis/go-redis",
 		"github.com/charmbracelet/",
 		"github.com/coder/websocket",

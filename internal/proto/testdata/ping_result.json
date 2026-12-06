@@ -12,6 +12,8 @@
       "min_ms": 1.2,
       "avg_ms": 1.5,
       "p95_ms": 1.9,
+      "up_mbs": 142.5,
+      "down_mbs": 188.2,
       "connect_ms": 8.4
     },
     {
