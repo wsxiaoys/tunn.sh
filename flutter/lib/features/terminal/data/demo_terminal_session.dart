@@ -168,6 +168,15 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   }) async => null;
 
   @override
+  Future<void> focus() async {}
+
+  @override
+  Future<void> blur() async {}
+
+  @override
+  void resetCtrlBackoff() {}
+
+  @override
   Future<ExecOutput> exec(
     String command, {
     Duration timeout = const Duration(seconds: 8),

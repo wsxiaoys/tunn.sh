@@ -1,0 +1,619 @@
+import 'dart:async';
+
+import 'package:conduit/app_resume_coordinator.dart';
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:conduit_vt/conduit_vt.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
+
+import '../../support/test_doubles.dart';
+
+class _NoopWakelock extends WakelockPlusPlatformInterface {
+  @override
+  Future<void> toggle({required bool enable}) async {}
+
+  @override
+  Future<bool> get enabled async => false;
+}
+
+class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
+  _ControllableAuxSession({this.state});
+
+  TermState? state;
+  bool failTabActions = false;
+  bool alive = true;
+  int fetchCalls = 0;
+  int resetBackoffCalls = 0;
+  int focusCalls = 0;
+  int blurCalls = 0;
+  final List<(TerminalTabAction, String?, String?, String?)> tabCalls = [];
+  final Completer<void> _done = Completer<void>();
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
+  bool get isAlive => alive && !_done.isCompleted;
+
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  Future<void> send(List<int> data) async {}
+
+  @override
+  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
+
+  @override
+  Future<void> close() async {
+    alive = false;
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  @override
+  Future<TermState?> fetchState() async {
+    fetchCalls += 1;
+    return state;
+  }
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+    String? harness,
+  }) async {
+    tabCalls.add((action, id, workspace, harness));
+    if (failTabActions || state == null) {
+      return null;
+    }
+    return state;
+  }
+
+  @override
+  Future<void> focus() async {
+    focusCalls += 1;
+  }
+
+  @override
+  Future<void> blur() async {
+    blurCalls += 1;
+  }
+
+  @override
+  void resetCtrlBackoff() {
+    resetBackoffCalls += 1;
+  }
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+
+  @override
+  Future<SftpSession> openSftp() async => throw UnimplementedError();
+}
+
+String _terminalText(Terminal terminal) {
+  final lines = <String>[];
+  for (var i = 0; i < terminal.buffer.lines.length; i++) {
+    final text = terminal.buffer.lines[i].getText().trimRight();
+    if (text.isNotEmpty) {
+      lines.add(text);
+    }
+  }
+  return lines.join('\n');
+}
+
+const _sampleAgents = <RoomAgent>[
+  RoomAgent(
+    tab: 'pane-1',
+    title: 'claude · backend',
+    workspace: 'api',
+    workspaceLabel: 'API',
+    status: AgentStatus(
+      state: AgentState.blocked,
+      kind: AgentBlockedKind.permission,
+    ),
+  ),
+  // Duplicate tab id must be deduplicated cleanly.
+  RoomAgent(
+    tab: 'pane-1',
+    title: 'duplicate',
+    status: AgentStatus(state: AgentState.working),
+  ),
+  RoomAgent(
+    tab: 'pane-2',
+    title: 'codex · tests',
+    workspace: 'api',
+    workspaceLabel: 'API',
+    status: AgentStatus(state: AgentState.working),
+  ),
+];
+
+void main() {
+  const palette = AppPalette.catppuccin;
+  const brightness = Brightness.dark;
+
+  group('[N] tab button snapshot fallback & degraded UX', () {
+    testWidgets(
+      'ctrl dead + snapshot agents renders [N], opens sheet with degraded notice, and surfaces failure on select/new/close',
+      (tester) async {
+        final auxSession = _ControllableAuxSession();
+        final controller = TerminalSessionController(
+          host: buildHost('workstation-a'),
+          repository: ImmediateTerminalRepository(auxSession),
+          statePollInterval: const Duration(minutes: 5),
+          snapshotAgents: _sampleAgents,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+
+        // Control channel returned null, so controller falls back to
+        // deduplicated snapshot agents (2 unique tabs, active: false) and
+        // writes a one-shot degraded notice to the terminal buffer.
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.hasMuxer, isTrue);
+        expect(controller.tabs, hasLength(2));
+        expect(controller.tabs.map((t) => t.id), ['pane-1', 'pane-2']);
+        expect(controller.tabs.every((t) => !t.active), isTrue);
+        expect(controller.activeTab, isNull);
+        expect(
+          _terminalText(controller.terminal),
+          contains('control channel unavailable'),
+        );
+
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => Column(
+                  children: [
+                    const Spacer(),
+                    TerminalKeyboardBar(
+                      controller: controller,
+                      focusNode: focusNode,
+                      palette: palette,
+                      brightness: brightness,
+                      rows: defaultTerminalKeyboardRows,
+                      onOpenTabs: () => showTerminalTabSelector(
+                        context: context,
+                        session: controller,
+                        palette: palette,
+                        brightness: brightness,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+
+        // [2] button renders with blocked alert dot.
+        final tabButton = find.byKey(terminalTabCountButtonKey);
+        expect(tabButton, findsOneWidget);
+        expect(
+          find.descendant(of: tabButton, matching: find.text('2')),
+          findsOneWidget,
+        );
+        expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
+
+        // Open sheet: degraded notice and both snapshot tabs render.
+        await tester.tap(tabButton);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
+        expect(find.byKey(terminalTabDegradedNoticeKey), findsOneWidget);
+        expect(
+          find.text('Control channel unavailable · showing room snapshot'),
+          findsOneWidget,
+        );
+        expect(find.byKey(terminalTabRowKey('pane-1')), findsOneWidget);
+        expect(find.byKey(terminalTabRowKey('pane-2')), findsOneWidget);
+
+        // 1) Tap close while ctrl is down -> retries ctrl (resets backoff),
+        // stays in list, shows inline failure banner & terminal notice.
+        await tester.tap(find.byKey(terminalTabCloseKey('pane-2')));
+        await tester.pumpAndSettle();
+        expect(auxSession.resetBackoffCalls, greaterThanOrEqualTo(1));
+        expect(
+          auxSession.tabCalls.last,
+          (TerminalTabAction.close, 'pane-2', null, null),
+        );
+        expect(find.byKey(terminalTabActionErrorKey), findsOneWidget);
+        expect(
+          find.text('Could not close tab: control channel unavailable'),
+          findsOneWidget,
+        );
+        expect(find.byKey(terminalTabRowKey('pane-2')), findsOneWidget);
+        expect(
+          _terminalText(controller.terminal),
+          contains('[close tab failed: control channel unavailable]'),
+        );
+
+        // 2) Tap select while ctrl is down -> closes sheet, retries ctrl,
+        // reports visible SnackBar & terminal notice.
+        await tester.tap(find.byKey(terminalTabRowKey('pane-1')));
+        await tester.pumpAndSettle();
+        expect(
+          auxSession.tabCalls.last,
+          (TerminalTabAction.select, 'pane-1', null, null),
+        );
+        expect(
+          find.text('Could not switch tab: control channel unavailable'),
+          findsOneWidget,
+        );
+        expect(
+          _terminalText(controller.terminal),
+          contains('[tab switch failed: control channel unavailable]'),
+        );
+
+        // Dismiss the SnackBar and reopen sheet to test New tab.
+        ScaffoldMessenger.of(
+          tester.element(find.byType(Scaffold)),
+        ).clearSnackBars();
+        await tester.pumpAndSettle();
+
+        await tester.tap(tabButton);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('api')));
+        await tester.pumpAndSettle();
+        final shellChip = find.byKey(terminalNewTabHarnessKey(''));
+        await tester.ensureVisible(shellChip);
+        await tester.pumpAndSettle();
+        await tester.tap(shellChip);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabSubmitKey));
+        await tester.pumpAndSettle();
+
+        expect(
+          auxSession.tabCalls.last,
+          (TerminalTabAction.newTab, null, 'api', ''),
+        );
+        expect(
+          find.text('Could not create tab: control channel unavailable'),
+          findsOneWidget,
+        );
+        expect(
+          _terminalText(controller.terminal),
+          contains('[new tab failed: control channel unavailable]'),
+        );
+      },
+    );
+
+    testWidgets(
+      'plain shell (no live muxer and empty snapshot) still hides [N] button',
+      (tester) async {
+        final auxSession = _ControllableAuxSession(
+          state: const TermState(cwd: '/home/dev'),
+        );
+        final controller = TerminalSessionController(
+          host: buildHost('plain-shell'),
+          repository: ImmediateTerminalRepository(auxSession),
+          statePollInterval: const Duration(minutes: 5),
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+
+        expect(controller.hasMuxer, isFalse);
+        expect(controller.isUsingSnapshotTabs, isFalse);
+
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalKeyboardBar(
+                controller: controller,
+                focusNode: focusNode,
+                palette: palette,
+                brightness: brightness,
+                rows: defaultTerminalKeyboardRows,
+                onOpenTabs: () {},
+              ),
+            ),
+          ),
+        );
+
+        expect(find.byKey(terminalTabCountButtonKey), findsNothing);
+      },
+    );
+
+    test(
+      'live TermState supersedes snapshot tabs and rolls back optimistic mutation when ctrl degrades later',
+      () async {
+        final auxSession = _ControllableAuxSession();
+        final controller = TerminalSessionController(
+          host: buildHost('workstation-b'),
+          repository: ImmediateTerminalRepository(auxSession),
+          statePollInterval: const Duration(minutes: 5),
+          snapshotAgents: _sampleAgents,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.tabs, hasLength(2));
+
+        // Control channel recovers with live TermState -> authoritative.
+        auxSession.state = const TermState(
+          cwd: '/repo/app',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'live-1', active: true),
+            TerminalTab(id: 'pane-2', title: 'live-2'),
+            TerminalTab(id: 'pane-3', title: 'shell'),
+          ],
+        );
+        controller.refreshState();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(controller.isUsingSnapshotTabs, isFalse);
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(controller.muxer, 'herdr');
+        expect(controller.tabs, hasLength(3));
+        expect(controller.activeTab?.id, 'pane-1');
+
+        // Control channel degrades later -> optimistic newTab rolls back cleanly.
+        auxSession.state = null;
+        auxSession.failTabActions = true;
+        final created = await controller.newTab(harness: 'claude');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(created, isFalse);
+        expect(controller.tabs.map((t) => t.id), ['pane-1', 'pane-2', 'pane-3']);
+        expect(controller.activeTab?.id, 'pane-1');
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(controller.tabActionFailure, isNotNull);
+      },
+    );
+
+    test('TerminalWorkspaceController.syncRoomNodes updates open sessions', () async {
+      final auxSession = _ControllableAuxSession();
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(auxSession),
+      );
+      addTearDown(workspace.dispose);
+
+      workspace.syncRoomNodes([
+        const RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: _sampleAgents,
+        ),
+      ]);
+
+      final session = workspace.open(
+        buildHost('workstation-a').copyWith(
+          id: roomNodeHostId('workstation-a'),
+          name: 'workstation-a',
+        ),
+      );
+      await session.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(session.hasMuxer, isTrue);
+      expect(session.tabs, hasLength(2));
+
+      // Live room update shrinks to 1 agent -> reflected immediately.
+      workspace.syncRoomNodes([
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [_sampleAgents.first],
+        ),
+      ]);
+      expect(session.tabs, hasLength(1));
+      expect(session.tabs.single.id, 'pane-1');
+    });
+  });
+
+  group('Dynamic focus / blur signaling', () {
+    test('controller guards redundant focus/blur and re-sends focus after reconnect', () async {
+      final first = _ControllableAuxSession(
+        state: const TermState(cwd: '/repo', muxer: 'herdr'),
+      );
+      final second = _ControllableAuxSession(
+        state: const TermState(cwd: '/repo', muxer: 'herdr'),
+      );
+      var connectCount = 0;
+      final repo = CountingTerminalRepository((_) {
+        connectCount += 1;
+        return connectCount == 1 ? first : second;
+      });
+      final controller = TerminalSessionController(
+        host: buildHost('workstation-a'),
+        repository: repo,
+        statePollInterval: const Duration(minutes: 5),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // First focus sends once; repeated focus is a no-op.
+      controller.notifyFocus();
+      controller.notifyFocus();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(first.focusCalls, 1);
+      expect(first.blurCalls, 0);
+
+      // Pause/blur sends once; repeated blur is a no-op.
+      controller.handleAppPaused();
+      controller.notifyBlur();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(first.blurCalls, 1);
+
+      // Resume while alive resets ctrl backoff and sends focus once.
+      await controller.handleAppResumed();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(first.resetBackoffCalls, 1);
+      expect(first.focusCalls, 2);
+
+      // Simulate silent reconnect on resume after drop -> re-sends focus on new session.
+      first.alive = false;
+      await controller.handleAppResumed();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(second.focusCalls, 1);
+    });
+
+    test('workspace switching blurs previous session and focuses active session', () async {
+      final sessionA = _ControllableAuxSession(
+        state: const TermState(cwd: '/a'),
+      );
+      final sessionB = _ControllableAuxSession(
+        state: const TermState(cwd: '/b'),
+      );
+      final repo = CountingTerminalRepository(
+        (count) => count == 0 ? sessionA : sessionB,
+      );
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+
+      final ctrlA = workspace.open(buildHost('workstation-a'));
+      await ctrlA.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(sessionA.focusCalls, 1);
+      expect(sessionA.blurCalls, 0);
+
+      final ctrlB = workspace.open(buildHost('workstation-b'));
+      await ctrlB.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(sessionA.blurCalls, 1);
+      expect(sessionB.focusCalls, 1);
+
+      workspace.activate(ctrlA);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(sessionB.blurCalls, 1);
+      expect(sessionA.focusCalls, 2);
+    });
+
+    test('AppResumeCoordinator wires inactive/paused -> blur and resumed -> focus', () async {
+      final aux = _ControllableAuxSession(state: const TermState(cwd: '/repo'));
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(aux),
+      );
+      addTearDown(workspace.dispose);
+
+      final session = workspace.open(buildHost('workstation-a'));
+      await session.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(aux.focusCalls, 1);
+      expect(aux.blurCalls, 0);
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(),
+      );
+      final coordinator = AppResumeCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        initialState: AppLifecycleState.resumed,
+      );
+      addTearDown(coordinator.dispose);
+
+      // Transient inactive -> blurs once; resumed -> focuses once.
+      coordinator.handleLifecycleState(AppLifecycleState.inactive);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(aux.blurCalls, 1);
+
+      coordinator.handleLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(aux.focusCalls, 2);
+
+      // Full iOS background sequence: inactive -> paused -> inactive -> resumed
+      // sends exactly one blur and one focus.
+      coordinator.handleLifecycleState(AppLifecycleState.inactive);
+      coordinator.handleLifecycleState(AppLifecycleState.paused);
+      coordinator.handleLifecycleState(AppLifecycleState.inactive);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(aux.blurCalls, 2);
+
+      coordinator.handleLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(aux.focusCalls, 3);
+      expect(aux.resetBackoffCalls, 1);
+    });
+
+    testWidgets('tapping the terminal surface triggers notifyFocus', (tester) async {
+      final previousWakelock = WakelockPlusPlatformInterface.instance;
+      WakelockPlusPlatformInterface.instance = _NoopWakelock();
+      addTearDown(
+        () => WakelockPlusPlatformInterface.instance = previousWakelock,
+      );
+
+      final aux = _ControllableAuxSession(state: const TermState(cwd: '/repo'));
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(aux),
+      );
+      addTearDown(workspace.dispose);
+      final session = workspace.open(buildHost('workstation-a'));
+      await session.connect();
+
+      final theme = ThemeController(InMemoryThemePreferences());
+      addTearDown(theme.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: theme,
+            sftpRepository: NoNetworkSftpRepository(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // Blur externally, then tap the terminal surface to regain focus.
+      session.notifyBlur();
+      await tester.pump();
+      final focusBefore = aux.focusCalls;
+
+      await tester.tap(find.byType(TerminalView));
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(aux.focusCalls, focusBefore + 1);
+    });
+  });
+}

@@ -29,6 +29,20 @@ abstract interface class SshSessionAux {
     String? harness,
   });
 
+  /// Signals that the terminal gained focus (`{"op":"focus"}`) over
+  /// `tunn.ctrl:0` so dynamic multi-platform ownership (e.g. Rex) can follow.
+  /// Best-effort: older nodes that do not recognize the op ignore it.
+  Future<void> focus();
+
+  /// Signals that the terminal lost focus (`{"op":"blur"}`) over
+  /// `tunn.ctrl:0`. Best-effort: older nodes ignore it.
+  Future<void> blur();
+
+  /// Clears any control-channel retry backoff so the next `tunn.ctrl:0`
+  /// request attempts to open the channel immediately (e.g. on foreground
+  /// resume or an explicit user tab action).
+  void resetCtrlBackoff();
+
   /// Runs one non-interactive command on the same SSH connection.
   Future<ExecOutput> exec(
     String command, {

@@ -106,10 +106,16 @@ class AppResumeCoordinator {
   void handleLifecycleState(AppLifecycleState state) {
     if (_disposed) return;
 
+    if (state == AppLifecycleState.inactive) {
+      workspaceController.handleAppPaused();
+      return;
+    }
+
     if (isBackgroundedLifecycleState(state)) {
       _wasBackgrounded = true;
       _isForeground = false;
       _resumeGeneration += 1;
+      workspaceController.handleAppPaused();
       _onBackground?.call();
       return;
     }
@@ -122,6 +128,7 @@ class AppResumeCoordinator {
       // preceding state: on iOS the resume sequence is paused -> inactive ->
       // resumed, so the previous state at resumed is always inactive.
       if (!_wasBackgrounded) {
+        workspaceController.activeSession?.notifyFocus();
         return;
       }
       _wasBackgrounded = false;

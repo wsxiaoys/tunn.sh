@@ -36,24 +36,33 @@ class SshForwardChannelTransport implements TunnCtrlTransport {
 }
 
 /// Speaks the node's JSON-lines control protocol: one request object per line
-/// (`{"op":"state"}`, `{"op":"tab",...}`), one response object per line.
-/// Requests are serialized one at a time so concurrent callers can never
-/// interleave responses; a malformed line, an `{"error":...}` reply, EOF, or a
-/// timeout resolves the pending request with null and never throws.
+/// (`{"op":"state"}`, `{"op":"tab",...}`, `{"op":"focus"}`, `{"op":"blur"}`),
+/// one response object per line. Requests are serialized one at a time so
+/// concurrent callers can never interleave responses; a malformed line, an
+/// `{"error":...}` reply, EOF, or a timeout resolves the pending request with
+/// null and never throws.
 class TunnCtrlClient {
   TunnCtrlClient(
     this._transport, {
     this.requestTimeout = const Duration(seconds: 5),
+    this.onClosed,
   });
 
   final TunnCtrlTransport _transport;
   final Duration requestTimeout;
+
+  /// Invoked once when the client transitions to closed (EOF, stream error,
+  /// write error, or explicit [close]).
+  final void Function()? onClosed;
 
   final List<_PendingRequest> _queue = [];
   final List<int> _lineBuffer = [];
   StreamSubscription<List<int>>? _subscription;
   bool _busy = false;
   bool _closed = false;
+
+  /// Whether this client has been closed and can no longer carry requests.
+  bool get isClosed => _closed;
 
   /// The number of timed-out requests whose late replies are still expected on
   /// the ordered channel; each such reply is dropped so it cannot answer the
@@ -87,6 +96,20 @@ class TunnCtrlClient {
         if (harness != null && harness.isNotEmpty) 'harness': harness,
       }),
     );
+  }
+
+  /// Signals that the terminal gained focus (`{"op":"focus"}`). Best-effort:
+  /// swallows errors and `"unknown op"` replies from older nodes without
+  /// closing the control channel.
+  Future<void> focus() async {
+    await _request(const {'op': 'focus'});
+  }
+
+  /// Signals that the terminal lost focus (`{"op":"blur"}`). Best-effort:
+  /// swallows errors and `"unknown op"` replies from older nodes without
+  /// closing the control channel.
+  Future<void> blur() async {
+    await _request(const {'op': 'blur'});
   }
 
   TermState? _stateOf(Map<String, dynamic>? response) {
@@ -129,7 +152,9 @@ class TunnCtrlClient {
     try {
       _transport.send(utf8.encode('${jsonEncode(request.body)}\n'));
     } catch (_) {
-      _settle(null);
+      // A write error means the underlying channel is broken; close the client
+      // so the session clears it and re-opens `tunn.ctrl:0` on the next call.
+      unawaited(close());
     }
   }
 
@@ -207,6 +232,7 @@ class TunnCtrlClient {
       return;
     }
     _closed = true;
+    _busy = false;
     unawaited(_subscription?.cancel());
     _subscription = null;
     final pending = List<_PendingRequest>.of(_queue);
@@ -217,6 +243,7 @@ class TunnCtrlClient {
         request.completer.complete(null);
       }
     }
+    onClosed?.call();
   }
 
   /// Closes the channel and resolves any pending request with null.
@@ -237,4 +264,137 @@ class _PendingRequest {
   final Completer<Map<String, dynamic>?> completer =
       Completer<Map<String, dynamic>?>();
   Timer? timer;
+}
+
+/// Manages a lazily-opened [TunnCtrlClient] over `tunn.ctrl:0` with bounded
+/// exponential backoff on open failures (1s → 2s → 4s → 8s → 15s max) and
+/// automatic re-open after EOF, stream errors, or write errors. A transient
+/// `forwardLocal('tunn.ctrl', 0)` failure never permanently disables the
+/// control channel.
+class TunnCtrlChannel {
+  TunnCtrlChannel({
+    required this.openTransport,
+    this.initialRetryDelay = const Duration(seconds: 1),
+    this.maxRetryDelay = const Duration(seconds: 15),
+    this.requestTimeout = const Duration(seconds: 5),
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now;
+
+  final Future<TunnCtrlTransport> Function() openTransport;
+  final Duration initialRetryDelay;
+  final Duration maxRetryDelay;
+  final Duration requestTimeout;
+  final DateTime Function() _clock;
+
+  TunnCtrlClient? _client;
+  Future<TunnCtrlClient?>? _opening;
+  bool _closed = false;
+  int _retryAttempt = 0;
+  DateTime? _nextRetryAt;
+
+  /// Whether a backoff window is currently suppressing open retries.
+  bool get isBackedOff {
+    final next = _nextRetryAt;
+    return next != null && _clock().isBefore(next);
+  }
+
+  /// Clears retry backoff so the next control request attempts to open
+  /// `tunn.ctrl:0` immediately (e.g. on foreground resume or a user-initiated
+  /// tab action).
+  void resetBackoff() {
+    _retryAttempt = 0;
+    _nextRetryAt = null;
+  }
+
+  Future<TermState?> fetchState() async => (await _ctrl())?.fetchState();
+
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+    String? harness,
+  }) async => (await _ctrl())?.tabAction(
+    action,
+    id: id,
+    workspace: workspace,
+    harness: harness,
+  );
+
+  Future<void> focus() async {
+    try {
+      await (await _ctrl())?.focus();
+    } catch (_) {
+      // Best-effort.
+    }
+  }
+
+  Future<void> blur() async {
+    try {
+      await (await _ctrl())?.blur();
+    } catch (_) {
+      // Best-effort.
+    }
+  }
+
+  Future<TunnCtrlClient?> _ctrl() {
+    if (_closed) {
+      return Future<TunnCtrlClient?>.value();
+    }
+    final existing = _client;
+    if (existing != null) {
+      if (!existing.isClosed) {
+        return Future<TunnCtrlClient?>.value(existing);
+      }
+      _client = null;
+    }
+    if (isBackedOff) {
+      return Future<TunnCtrlClient?>.value();
+    }
+    return _opening ??= _open().whenComplete(() {
+      _opening = null;
+    });
+  }
+
+  Future<TunnCtrlClient?> _open() async {
+    try {
+      final transport = await openTransport();
+      if (_closed) {
+        unawaited(transport.close().catchError((Object _) {}));
+        return null;
+      }
+      late final TunnCtrlClient created;
+      created = TunnCtrlClient(
+        transport,
+        requestTimeout: requestTimeout,
+        onClosed: () {
+          if (identical(_client, created)) {
+            _client = null;
+          }
+        },
+      );
+      _client = created;
+      _retryAttempt = 0;
+      _nextRetryAt = null;
+      return created;
+    } catch (_) {
+      final shift = _retryAttempt.clamp(0, 10);
+      final rawDelay = initialRetryDelay * (1 << shift);
+      final delay = rawDelay > maxRetryDelay ? maxRetryDelay : rawDelay;
+      _retryAttempt += 1;
+      _nextRetryAt = _clock().add(delay);
+      return null;
+    }
+  }
+
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    final client = _client;
+    _client = null;
+    if (client != null) {
+      await client.close();
+    }
+  }
 }
