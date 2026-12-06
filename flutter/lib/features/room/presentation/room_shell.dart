@@ -19,6 +19,8 @@ import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
+import 'package:conduit/features/push/domain/push_models.dart';
+import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
@@ -56,6 +58,7 @@ class RoomShell extends StatefulWidget {
     this.resetRelay,
     this.roomWatch,
     this.resumeCoordinator,
+    this.pushController,
     this.netcheckProbe = const IsolateNetcheckProbe(),
     this.pingProbe = const IsolatePingProbe(),
     this.relayHostKey = '',
@@ -105,6 +108,10 @@ class RoomShell extends StatefulWidget {
   /// App-wide resume lifecycle coordinator owned by [TunnApp], or null when
   /// [RoomShell] is mounted standalone (in which case it owns its own).
   final AppResumeCoordinator? resumeCoordinator;
+
+  /// Optional push coordinator handling APNs registration, shared Keychain
+  /// sync, tap routing, and the passive denied-permission Inbox hint.
+  final PushController? pushController;
 
   /// The local NAT/edge probe the Room info page runs. Injectable for tests.
   final NetcheckProbe netcheckProbe;
@@ -159,6 +166,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
   bool _preparingTerminalSession = false;
+  PushTapPayload? _pendingPushTap;
 
   /// The room-wide Browser tabs, owned here so they outlive any single Browser
   /// page: navigating back to Room or Terminal keeps every tab alive, and they
@@ -185,9 +193,11 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _syncTerminalSnapshots();
     unawaited(_browserWorkspace.loadPersisted());
     _attachResumeCoordinator();
+    widget.pushController?.attachTapHandler(_handlePushTap);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _mountAlertOverlay();
+      widget.pushController?.start();
       unawaited(widget.roomController.init());
     });
     widget.roomController.addListener(_onRoomControllerChanged);
@@ -253,7 +263,13 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         socksProxy: widget.socksProxy,
         dialLibrary: widget.dialLibrary,
         resetRelay: widget.resetRelay,
+        pushController: widget.pushController,
       );
+    }
+    if (oldWidget.pushController != widget.pushController) {
+      oldWidget.pushController?.detachTapHandler(_handlePushTap);
+      widget.pushController?.attachTapHandler(_handlePushTap);
+      widget.pushController?.start();
     }
     if (oldWidget.roomWatch != widget.roomWatch ||
         oldWidget.relayHostKey != widget.relayHostKey) {
@@ -269,6 +285,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _cancelPendingTabJump();
     _stopRoomWatch();
     _detachResumeCoordinator();
+    widget.pushController?.detachTapHandler(_handlePushTap);
     _alertOverlayEntry?.remove();
     _alertOverlayEntry?.dispose();
     _alertOverlayEntry = null;
@@ -292,6 +309,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         socksProxy: widget.socksProxy,
         dialLibrary: widget.dialLibrary,
         resetRelay: widget.resetRelay,
+        pushController: widget.pushController,
       );
       _ownedResumeCoordinator = owned;
       _resumeCoordinator = owned;
@@ -335,6 +353,8 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   void _onLockControllerChanged() {
     if (!widget.lockController.isUnlocked) {
       _alertController.suspendForBackground(widget.roomController.room);
+    } else {
+      _flushPendingPushTap();
     }
     _syncRoomWatch();
   }
@@ -367,6 +387,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _syncInboxAcks();
     _syncInAppAlerts();
     _maybeAutoAckViewedDoneTab();
+    _flushPendingPushTap();
     _syncRoomWatch(
       allowBypassBackoff: widget.roomController.status == RoomStatus.ready,
     );
@@ -572,11 +593,18 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   void _onTapAlertBanner(AgentAlertEvent event) {
     _alertController.consumeAll();
     if (!mounted) return;
+    _navigateToAgentTarget(nodeName: event.nodeName, tab: event.tab);
+  }
+
+  /// Navigates to `(nodeName, tab)` when that node is still online in the
+  /// room, or falls back to the Inbox when the target is stale or missing.
+  /// Shared by the in-app alert banner and push notification taps.
+  void _navigateToAgentTarget({required String nodeName, required String tab}) {
     RoomNode? targetNode;
     final nodes = widget.roomController.room?.nodes;
     if (nodes != null) {
       for (final node in nodes) {
-        if (node.name == event.nodeName && node.online) {
+        if (node.name == nodeName && node.online) {
           targetNode = node;
           break;
         }
@@ -597,7 +625,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           clearExpectedBlocked: true,
           clearTabSwitch: true,
         );
-        _prepareTerminalSession(targetNode, initialTabId: event.tab);
+        _prepareTerminalSession(targetNode, initialTabId: tab);
       } finally {
         _preparingTerminalSession = false;
       }
@@ -606,7 +634,48 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       return;
     }
     Navigator.of(context).popUntil((route) => route.isFirst);
-    unawaited(_openTerminal(targetNode, initialTabId: event.tab));
+    unawaited(_openTerminal(targetNode, initialTabId: tab));
+  }
+
+  void _handlePushTap(PushTapPayload payload) {
+    _pendingPushTap = payload;
+    _flushPendingPushTap();
+  }
+
+  void _flushPendingPushTap() {
+    final payload = _pendingPushTap;
+    if (payload == null || !mounted || !widget.lockController.isUnlocked) {
+      return;
+    }
+    final status = widget.roomController.status;
+    final room = widget.roomController.room;
+    if (status == RoomStatus.loading ||
+        (status == RoomStatus.connecting && room == null)) {
+      return;
+    }
+    _pendingPushTap = null;
+    if (status == RoomStatus.needsSetup) {
+      return;
+    }
+    _alertController.consumeAll();
+    if (payload.hasTerminalTarget) {
+      _navigateToAgentTarget(nodeName: payload.node!, tab: payload.tab!);
+      final push = widget.pushController;
+      if (push != null) {
+        unawaited(
+          push.clearDeliveredNotifications(
+            node: payload.node,
+            tab: payload.tab,
+          ),
+        );
+      }
+    } else {
+      _navigateToInboxTab();
+      final push = widget.pushController;
+      if (push != null) {
+        unawaited(push.clearDeliveredNotifications());
+      }
+    }
   }
 
   void _onTapAlertOverflow() {
@@ -891,20 +960,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       body: IndexedStack(
         index: _selectedTab,
         children: [
-          InboxPage(
-            controller: controller,
-            workspace: widget.workspaceController,
-            palette: widget.themeController.palette,
-            ackedSince: _ackedSince,
-            onAck: _ackInboxItem,
-            onOpenTerminal: _openTerminal,
-            onOpenRoomTab: () => setState(() => _selectedTab = 1),
-            onOpenAppearance: _openAppearance,
-            onLock: _lock,
-            onDisconnect: _disconnect,
-            browser: _browserWorkspace,
-            clock: widget.clock,
-          ),
+          _buildInboxPage(controller),
           RoomPage(
             controller: controller,
             workspace: widget.workspaceController,
@@ -979,6 +1035,36 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildInboxPage(RoomController controller) {
+    final push = widget.pushController;
+    Widget buildPage({required bool showDeniedHint}) => InboxPage(
+      controller: controller,
+      workspace: widget.workspaceController,
+      palette: widget.themeController.palette,
+      ackedSince: _ackedSince,
+      onAck: _ackInboxItem,
+      onOpenTerminal: _openTerminal,
+      onOpenRoomTab: () => setState(() => _selectedTab = 1),
+      onOpenAppearance: _openAppearance,
+      onLock: _lock,
+      onDisconnect: _disconnect,
+      browser: _browserWorkspace,
+      showPushDeniedHint: showDeniedHint,
+      onOpenPushSettings: push == null
+          ? null
+          : () => unawaited(push.openSystemSettings()),
+      onDismissPushDeniedHint: push?.dismissDeniedHint,
+      clock: widget.clock,
+    );
+    if (push == null) {
+      return buildPage(showDeniedHint: false);
+    }
+    return ListenableBuilder(
+      listenable: push,
+      builder: (context, _) => buildPage(showDeniedHint: push.showDeniedHint),
     );
   }
 

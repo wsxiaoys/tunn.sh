@@ -40,12 +40,26 @@ enum PairingPhase {
 /// and the room screen render from, and it turns a [RoomNode] into the
 /// [RoomTarget] the terminal opens.
 class RoomController extends ChangeNotifier {
-  RoomController(this._repository, this._client, {PairingClient? pairingClient})
-    : _pairingClient = pairingClient ?? PairingClient();
+  RoomController(
+    this._repository,
+    this._client, {
+    PairingClient? pairingClient,
+    Future<void> Function(RoomIdentity? identity, RelayConfig relay)? onUnpair,
+  }) : _pairingClient = pairingClient ?? PairingClient(),
+       _onUnpair = onUnpair;
 
   final RoomRepository _repository;
   final RoomClient _client;
   final PairingClient _pairingClient;
+  Future<void> Function(RoomIdentity? identity, RelayConfig relay)? _onUnpair;
+
+  /// Registers a callback invoked on unpair (`disconnect` / `regenerateIdentity`)
+  /// with the outgoing identity and relay before local state is cleared.
+  void setOnUnpair(
+    Future<void> Function(RoomIdentity? identity, RelayConfig relay)? callback,
+  ) {
+    _onUnpair = callback;
+  }
 
   RelayConfig _relay = const RelayConfig();
   RoomIdentity? _identity;
@@ -165,6 +179,12 @@ class RoomController extends ChangeNotifier {
   /// Regenerates the identity (a fresh key the caller re-enrolls).
   Future<void> regenerateIdentity() async {
     cancelPairing();
+    final outgoingIdentity = _identity;
+    final outgoingRelay = _relay;
+    final onUnpair = _onUnpair;
+    if (onUnpair != null) {
+      unawaited(onUnpair(outgoingIdentity, outgoingRelay));
+    }
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);
     await _repository.saveCachedRoom(null);
@@ -178,6 +198,12 @@ class RoomController extends ChangeNotifier {
   /// state is persisted, so a relaunch stays on onboarding instead of probing
   /// the relay and reconnecting.
   Future<void> disconnect() async {
+    final outgoingIdentity = _identity;
+    final outgoingRelay = _relay;
+    final onUnpair = _onUnpair;
+    if (onUnpair != null) {
+      unawaited(onUnpair(outgoingIdentity, outgoingRelay));
+    }
     _room = null;
     _errorMessage = null;
     _status = RoomStatus.needsSetup;

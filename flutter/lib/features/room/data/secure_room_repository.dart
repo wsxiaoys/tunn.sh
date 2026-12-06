@@ -8,14 +8,21 @@ import 'package:conduit/features/room/domain/ssh_key.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+/// Callback invoked before [SecureRoomRepository.clearIdentity] deletes the
+/// stored identity, so push registration and the shared Keychain item can be
+/// torn down using the outgoing identity and relay.
+typedef ClearIdentityCallback =
+    Future<void> Function(RoomIdentity? identity, RelayConfig relay);
+
 /// Persists the room identity (the only secret) in the Keychain and the relay
 /// address plus paired flag in local storage.
 class SecureRoomRepository implements RoomRepository {
   const SecureRoomRepository(
     this._secureStorage,
     this._storage,
-    this._keyService,
-  );
+    this._keyService, {
+    this.onClearIdentity,
+  });
 
   static const _identityKey = 'tunn.room.identity.v1';
   static const _relayKey = 'tunn.room.relay.v1';
@@ -28,6 +35,7 @@ class SecureRoomRepository implements RoomRepository {
   final FlutterSecureStorage _secureStorage;
   final KvStore _storage;
   final SshKeyService _keyService;
+  final ClearIdentityCallback? onClearIdentity;
 
   @override
   Future<RoomIdentity?> loadIdentity() async {
@@ -60,6 +68,17 @@ class SecureRoomRepository implements RoomRepository {
 
   @override
   Future<void> clearIdentity() async {
+    final onClear = onClearIdentity;
+    if (onClear != null) {
+      final identity = await loadIdentity();
+      final relay = await loadRelay();
+      try {
+        await onClear(identity, relay);
+      } catch (_) {
+        // Best-effort: never block wiping local identity on a network/keychain
+        // error.
+      }
+    }
     await _secureStorage.delete(key: _identityKey);
     await _storage.write(_pairedKey, 'false');
     await _storage.delete(_roomCacheKey);

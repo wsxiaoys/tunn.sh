@@ -67,6 +67,24 @@ abstract interface class TunnDialBackend {
     required String relayHostKey,
   });
 
+  /// Runs a single command (e.g. `push register ...` or `push unregister`)
+  /// over the embedded engine's shared relay connection pool and returns its
+  /// raw JSON envelope:
+  ///
+  ///   `{"ok":true,"stdout":"..."}` on success
+  ///   `{"ok":false,"error":"..."}` on failure
+  ///
+  /// BLOCKING (up to ~20s), so the caller must run it off the UI thread (a
+  /// background isolate). [relayHostKey] is the relay's pinned
+  /// `authorized_keys` line, or `""` to accept any (matching [roomInfo]).
+  String relayExec({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  });
+
   /// Drops every pooled relay connection, so an app returning from the iOS
   /// background or switching networks does not stall on a half-open socket. The
   /// next dial / room-info call dials fresh. Returns `{"ok":true}`.
@@ -131,6 +149,22 @@ typedef _RoomInfoDart =
     );
 typedef _ResetRelayNative = Pointer<Utf8> Function();
 typedef _ResetRelayDart = Pointer<Utf8> Function();
+typedef _RelayExecNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef _RelayExecDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
 typedef _RoomWatchStartNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -175,7 +209,8 @@ const String _emptyDialReplyError =
 /// `tunn_dial_start` (returns `127.0.0.1:<port>`), `tunn_dial_stop`,
 /// `tunn_dial_status` (the live route), `tunn_netcheck` (the local NAT/edge
 /// check), `tunn_ping` (the four-route RTT diagnostic over the in-process relay
-/// client), and `tunn_dial_free`.
+/// client), `tunn_room_info`, `tunn_room_watch_start`, `tunn_room_watch_stop`,
+/// `tunn_relay_exec`, `tunn_relay_reset`, and `tunn_dial_free`.
 ///
 /// On macOS the engine ships as the `libtunn.dylib` built by `make dial-lib`
 /// and linked into the app bundle; it is loaded there with [DynamicLibrary.open].
@@ -193,6 +228,7 @@ class TunnDialLibrary implements TunnDialBackend {
     this._ping,
     this._free,
     this._roomInfo,
+    this._relayExec,
     this._resetRelay,
     this._roomWatchStart,
     this._roomWatchStop,
@@ -210,6 +246,7 @@ class TunnDialLibrary implements TunnDialBackend {
   /// client loads; [tryBind] returns null and the caller reports the engine as
   /// unavailable rather than falling back to a second relay client.
   final _RoomInfoDart _roomInfo;
+  final _RelayExecDart _relayExec;
   final _ResetRelayDart _resetRelay;
   final _RoomWatchStartDart _roomWatchStart;
   final _RoomWatchStopDart _roomWatchStop;
@@ -227,6 +264,7 @@ class TunnDialLibrary implements TunnDialBackend {
         lib.lookupFunction<_PingNative, _PingDart>('tunn_ping'),
         free,
         lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>('tunn_room_info'),
+        lib.lookupFunction<_RelayExecNative, _RelayExecDart>('tunn_relay_exec'),
         lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>(
           'tunn_relay_reset',
         ),
@@ -356,6 +394,35 @@ class TunnDialLibrary implements TunnDialBackend {
         ..free(userC)
         ..free(keyC)
         ..free(hostKeyC);
+    }
+  }
+
+  @override
+  String relayExec({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  }) {
+    final relayC = relay.toNativeUtf8();
+    final userC = user.toNativeUtf8();
+    final keyC = keyPem.toNativeUtf8();
+    final hostKeyC = relayHostKey.toNativeUtf8();
+    final cmdC = cmd.toNativeUtf8();
+    try {
+      return consumeNativeUtf8(
+        _relayExec(relayC, userC, keyC, hostKeyC, cmdC),
+        _free,
+        emptyError: _emptyDialReplyError,
+      );
+    } finally {
+      malloc
+        ..free(relayC)
+        ..free(userC)
+        ..free(keyC)
+        ..free(hostKeyC)
+        ..free(cmdC);
     }
   }
 

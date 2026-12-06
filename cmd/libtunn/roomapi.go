@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +64,32 @@ func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
 		reply["relay_host_key"] = observedHostKey
 	}
 	return jsonString(reply)
+}
+
+// relayExec implements tunn_relay_exec: it runs a single relay SSH command
+// (e.g. `push register ...` or `push unregister`) over the shared relay
+// connection pool and renders the reply the C API returns:
+//
+//	{"ok":true,"stdout":"..."}   on success
+//	{"ok":false,"error":"..."}   on failure
+//
+// It reuses DefaultRelayPool() so registration rides the same warm relay
+// *ssh.Client as roomInfo and terminal dials.
+func relayExec(relay, user, keyPEM, hostKeyLine, cmd string) string {
+	if strings.TrimSpace(cmd) == "" {
+		return jsonString(map[string]any{"ok": false, "error": "relay: empty command"})
+	}
+	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
+	if err != nil {
+		return jsonString(map[string]any{"ok": false, "error": err.Error()})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), roomInfoTimeout)
+	defer cancel()
+	out, err := dial.RelayExec(ctx, cfg, cmd)
+	if err != nil {
+		return jsonString(map[string]any{"ok": false, "error": err.Error()})
+	}
+	return jsonString(map[string]any{"ok": true, "stdout": string(out)})
 }
 
 // relayReset drops every pooled relay connection so an app returning from the

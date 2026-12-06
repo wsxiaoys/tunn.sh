@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/widgets.dart';
@@ -31,6 +32,7 @@ class AppResumeCoordinator {
     this.socksProxy,
     this.dialLibrary,
     this.resetRelay,
+    this.pushController,
     AppLifecycleState? initialState,
   }) {
     final state = initialState ?? WidgetsBinding.instance.lifecycleState;
@@ -45,6 +47,7 @@ class AppResumeCoordinator {
   TunnSocksProxy? socksProxy;
   TunnDialBackend? dialLibrary;
   Future<void> Function()? resetRelay;
+  PushController? pushController;
 
   bool _wasBackgrounded = false;
   bool _isForeground = true;
@@ -66,12 +69,14 @@ class AppResumeCoordinator {
     TunnSocksProxy? socksProxy,
     TunnDialBackend? dialLibrary,
     Future<void> Function()? resetRelay,
+    PushController? pushController,
   }) {
     this.roomController = roomController;
     this.workspaceController = workspaceController;
     this.socksProxy = socksProxy;
     this.dialLibrary = dialLibrary;
     this.resetRelay = resetRelay;
+    this.pushController = pushController;
   }
 
   /// Attaches shell hooks so `RoomShell` stops its watch on background, updates
@@ -175,6 +180,10 @@ class AppResumeCoordinator {
     _isForeground = true;
     unawaited(roomController.refreshSilently());
     unawaited(workspaceController.handleAppResumed());
+    final push = pushController;
+    if (push != null) {
+      unawaited(push.handleForegroundResume());
+    }
     _onResumedAfterReset?.call();
   }
 

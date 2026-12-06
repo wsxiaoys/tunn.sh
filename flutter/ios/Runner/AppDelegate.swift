@@ -84,6 +84,8 @@ import UserNotifications
 /// - `syncSharedPushKeychain(args)` -> `Bool` (writes JSON blob to shared keychain)
 /// - `clearSharedPushKeychain()` -> `Bool`
 /// - `clearDeliveredNotifications(args?)` -> `nil` (optional `node` / `tab` filters)
+/// - `clearBadge()` -> `nil`
+/// - `openSettings()` -> `Bool`
 ///
 /// Native -> Dart callbacks:
 /// - `onToken({"token": String, "env": "sandbox"|"prod"})`
@@ -196,6 +198,10 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       }
     case "clearDeliveredNotifications":
       clearDeliveredNotifications(arguments: call.arguments, result: result)
+    case "clearBadge":
+      clearBadge(result: result)
+    case "openSettings":
+      openSettings(result: result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -330,6 +336,26 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       }
       DispatchQueue.main.async {
         result(nil)
+      }
+    }
+  }
+
+  private func clearBadge(result: @escaping FlutterResult) {
+    UNUserNotificationCenter.current().setBadgeCount(0) { _ in
+      DispatchQueue.main.async {
+        result(nil)
+      }
+    }
+  }
+
+  private func openSettings(result: @escaping FlutterResult) {
+    guard let url = URL(string: UIApplication.openSettingsURLString) else {
+      result(false)
+      return
+    }
+    DispatchQueue.main.async {
+      UIApplication.shared.open(url, options: [:]) { opened in
+        result(opened)
       }
     }
   }

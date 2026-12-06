@@ -40,6 +40,7 @@ _tunn_ping
 _tunn_room_info
 _tunn_room_watch_start
 _tunn_room_watch_stop
+_tunn_relay_exec
 _tunn_relay_reset
 _tunn_socks_start
 _tunn_socks_update_nodes

@@ -443,3 +443,110 @@ func TestRoomInfoHostKeyPinning(t *testing.T) {
 		t.Fatalf("mismatched pin roomInfo = %v, want error", bad)
 	}
 }
+
+// TestRelayExec verifies that relayExec runs commands over the shared relay
+// pool, returns {"ok":true,"stdout":"..."} on success, and returns
+// {"ok":false,"error":"..."} on invalid inputs or relay failures.
+func TestRelayExec(t *testing.T) {
+	t.Cleanup(func() { dial.DefaultRelayPool().Reset() })
+
+	hostKeyPEM, wantHostKey := testKeyPEM(t)
+	hostSigner, err := ssh.ParsePrivateKey([]byte(hostKeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callerKeyPEM, _ := testKeyPEM(t)
+
+	// Input validation: empty command or bad private key fails with ok:false.
+	if got := decodeReply(t, relayExec("127.0.0.1:22", "tunn", callerKeyPEM, "", "   ")); got["ok"] != false || got["error"] == nil {
+		t.Fatalf("empty cmd relayExec = %v, want ok:false with error", got)
+	}
+	if got := decodeReply(t, relayExec("127.0.0.1:22", "tunn", "not-a-key", "", "push unregister")); got["ok"] != false || got["error"] == nil {
+		t.Fatalf("bad key relayExec = %v, want ok:false with error", got)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							_ = r.Reply(true, nil)
+							if strings.HasPrefix(p.Command, "push register ") {
+								_, _ = ch.Write([]byte("registered\n"))
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+							if p.Command == "push unregister" {
+								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+							_, _ = ch.Stderr().Write([]byte("unknown command\n"))
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	reg := decodeReply(t, relayExec(
+		ln.Addr().String(), "tunn.sh", callerKeyPEM, wantHostKey,
+		"push register --platform ios --env sandbox --token deadbeef",
+	))
+	if reg["ok"] != true || reg["stdout"] != "registered\n" {
+		t.Fatalf("push register relayExec = %v, want ok:true stdout registered", reg)
+	}
+
+	unreg := decodeReply(t, relayExec(
+		ln.Addr().String(), "tunn.sh", callerKeyPEM, wantHostKey,
+		"push unregister",
+	))
+	if unreg["ok"] != true || unreg["stdout"] != "" {
+		t.Fatalf("push unregister relayExec = %v, want ok:true empty stdout", unreg)
+	}
+
+	fail := decodeReply(t, relayExec(
+		ln.Addr().String(), "tunn.sh", callerKeyPEM, wantHostKey,
+		"bogus",
+	))
+	if fail["ok"] != false || fail["error"] != "unknown command" {
+		t.Fatalf("unknown cmd relayExec = %v, want ok:false unknown command", fail)
+	}
+}

@@ -243,6 +243,15 @@ class _WatchOnlyBackend implements TunnDialBackend {
   }) => throw UnimplementedError();
 
   @override
+  String relayExec({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  }) => throw UnimplementedError();
+
+  @override
   String ping({
     required String relay,
     required String target,
