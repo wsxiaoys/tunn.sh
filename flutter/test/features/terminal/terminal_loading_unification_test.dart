@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -25,6 +26,7 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
@@ -737,5 +739,134 @@ void main() {
         expect(find.textContaining('workspace-new'), findsWidgets);
       },
     );
+
+    testWidgets(
+      'TerminalFolderBrowserView surfaces Waiting for link to reconnect via TunnSurfaceOverlay',
+      (tester) async {
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.relay,
+            rtt: Duration(milliseconds: 300),
+            link: TunnelLink.down,
+          ),
+        );
+        addTearDown(route.dispose);
+        final listGate = Completer<List<SftpEntry>>();
+        final session = _ControllableAuxSession(
+          route: route,
+          sftpSession: _FakeSftpSession(listGate: listGate),
+          state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
+        );
+        final ctrl = TerminalSessionController(
+          host: buildHost('workstation-a'),
+          repository: _FnTerminalRepo((_) async => session),
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        addTearDown(ctrl.dispose);
+        await ctrl.connect();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                height: 500,
+                child: TerminalFolderBrowserView(
+                  session: ctrl,
+                  palette: AppPalette.tunn,
+                  brightness: Brightness.dark,
+                  onBack: () {},
+                  onSelect: (_) {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
+
+        // Link recovers while still listing: causal label clears cleanly.
+        route.value = const TunnelRoute(
+          kind: TunnelRouteKind.relay,
+          rtt: Duration(milliseconds: 300),
+          link: TunnelLink.up,
+        );
+        await tester.pump();
+        expect(find.text('Waiting for link to reconnect…'), findsNothing);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'TerminalFileViewer and TerminalDiffView use TunnSurfaceOverlay with linkReconnecting copy',
+      (tester) async {
+        final hangingSftp = _FakeSftpSession(
+          listGate: Completer<List<SftpEntry>>(),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalFileViewer(
+                sftp: _HangingReadSftpSession(hangingSftp),
+                path: '/home/dev/README.md',
+                name: 'README.md',
+                subtitle: '~',
+                palette: AppPalette.tunn,
+                brightness: Brightness.dark,
+                onBack: () {},
+                onInsert: (_) {},
+                linkReconnecting: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalDiffView(
+                path: '/home/dev/main.dart',
+                name: 'main.dart',
+                subtitle: '~',
+                text: null,
+                palette: AppPalette.tunn,
+                brightness: Brightness.dark,
+                onBack: () {},
+                onInsert: (_) {},
+                linkReconnecting: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
+      },
+    );
   });
+}
+
+class _HangingReadSftpSession extends _FakeSftpSession {
+  _HangingReadSftpSession(this._inner);
+  final _FakeSftpSession _inner;
+
+  @override
+  Future<List<SftpEntry>> list(String path) => _inner.list(path);
+
+  @override
+  Future<Uint8List> read(
+    String path, {
+    void Function(int bytesRead, int? total)? onProgress,
+  }) => Completer<Uint8List>().future;
 }

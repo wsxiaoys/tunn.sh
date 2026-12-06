@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
@@ -85,7 +86,10 @@ class InboxPage extends StatelessWidget {
               unawaited(confirmResetRelayHostKey(context, controller)),
         );
       }
-      return const Center(child: CircularProgressIndicator());
+      return const TunnSurfaceOverlay(
+        loading: true,
+        title: 'Connecting to your room…',
+      );
     }
 
     final colorScheme = Theme.of(context).colorScheme;
