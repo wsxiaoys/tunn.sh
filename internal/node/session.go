@@ -44,26 +44,19 @@ type session struct {
 	done    chan struct{}
 
 	// proto holds the active in-process terminal stream when the session is
-	// backed by a protoSource provider (e.g. rex) instead of a child process.
-	// protoSwitch carries a newly selected, created, or fallback unit ID from
-	// tabAction so runProto restarts the stream on the new block. protoCancel
-	// cancels an in-flight dial or close-wait in runProto/runMuxAttach when
+	// backed by a protoSource provider (e.g. rex, hc) instead of a child
+	// process. protoSwitch carries a newly selected, created, or fallback unit
+	// ID from tabAction so runProto restarts the stream on the new unit.
+	// protoCancel cancels an in-flight dial or close-wait in runProto when
 	// hangup fires. Guarded by mu.
 	proto       protoStream
 	protoSwitch chan string
 	protoCancel context.CancelFunc
 
-	// ptySwitch is the shell-attach analogue of protoSwitch: it carries a newly
-	// selected, created, or fallback unit ID from tabAction so runMuxAttach
-	// re-execs the provider's attach command for the new unit in the same
-	// session. Guarded by mu.
-	ptySwitch chan string
-
-	// closing and closingDone coordinate tabAction("close") with runProto and
-	// runMuxAttach: killing the active unit can close its stream or attach
-	// child before CloseTab returns and queues the surviving neighbour on
-	// protoSwitch/ptySwitch, so the pump waits for closingDone before treating
-	// the exit as session end. Guarded by mu.
+	// closing and closingDone coordinate tabAction("close") with runProto:
+	// killing the active unit can close its stream before CloseTab returns and
+	// queues the surviving neighbour on protoSwitch, so the pump waits for
+	// closingDone before treating the exit as session end. Guarded by mu.
 	closing     int
 	closingDone chan struct{}
 
@@ -387,14 +380,9 @@ func (s *session) shellAttach() (Muxer, string) {
 }
 
 // runShellAttach runs the bounded attach-time ensure off the serve(reqs)
-// goroutine, then hands off to runMuxAttach for attachRetargeter providers (hc)
-// or to run for everything else.
+// goroutine, then hands off to run.
 func (s *session) runShellAttach() {
-	m, cmd := s.shellAttach()
-	if isAttachRetargeter(m) {
-		s.runMuxAttach(m, customShell(cmd))
-		return
-	}
+	_, cmd := s.shellAttach()
 	s.run(customShell(cmd))
 }
 
@@ -505,9 +493,9 @@ const (
 	protoSwitchReset = protoResetModes + "\x1b[2J\x1b[3J\x1b[H"
 )
 
-// beginClose marks a tabAction("close") in flight so runProto / runMuxAttach
-// wait for its retarget decision instead of ending the session on the dying
-// unit's EOF. Must be paired with endCloseLocked under s.mu.
+// beginClose marks a tabAction("close") in flight so runProto waits for its
+// retarget decision instead of ending the session on the dying unit's EOF.
+// Must be paired with endCloseLocked under s.mu.
 func (s *session) beginClose() {
 	s.mu.Lock()
 	if s.closing == 0 {
@@ -532,8 +520,8 @@ func (s *session) endCloseLocked() {
 // tabAction("close") is currently in flight (and the session is not hanging up
 // and no retarget is already queued), it waits until that close finishes (or
 // ctx is cancelled) and re-checks switchCh — closing the race where killing
-// the active unit closes its stream or attach child before CloseTab returns
-// the surviving neighbour.
+// the active unit closes its stream before CloseTab returns the surviving
+// neighbour.
 func (s *session) awaitRetarget(ctx context.Context, switchCh <-chan string) (nextUnit string, retarget, hangingUp bool) {
 	for {
 		s.mu.Lock()
@@ -624,6 +612,12 @@ func (s *session) runProto(src protoSource) {
 	switched := false
 	for {
 		q := s.term().muxQuery(false)
+		s.mu.Lock()
+		if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
+			q.cols, q.rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
+			q.cellW, q.cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
+		}
+		s.mu.Unlock()
 		stream, err := src.source(ctx, q, unit)
 		if err != nil {
 			nextUnit, retarget, hangingUp := s.awaitRetarget(ctx, switchCh)
@@ -777,131 +771,6 @@ func (s *session) runProto(src protoSource) {
 	}
 }
 
-// runMuxAttach is the shell-attach analogue of runProto: it runs a provider's
-// attach child on the session's PTY and re-execs it whenever tabAction
-// ("select", "new", or "close") queues a new unit on ptySwitch, or when the
-// attached unit exits while other units remain.
-func (s *session) runMuxAttach(m Muxer, first *exec.Cmd) {
-	defer close(s.done)
-	defer s.closeAgent()
-	if s.cs != nil {
-		defer s.cs.clearShell(s)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	retargeter := asAttachRetargeter(m)
-	fallbacker := asUnitFallbacker(m)
-	switchCh := make(chan string, 1)
-	s.mu.Lock()
-	if s.hangingUp {
-		s.mu.Unlock()
-		s.finish(nil)
-		return
-	}
-	s.ptySwitch = switchCh
-	s.protoCancel = cancel
-	unit := s.selectedUnit
-	hasPty := s.pty != nil
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.ptySwitch = nil
-		s.protoCancel = nil
-		s.mu.Unlock()
-	}()
-
-	// Single reader goroutine for client keystrokes -> active PTY master.
-	if hasPty {
-		go func() {
-			buf := make([]byte, 4096)
-			for {
-				n, err := s.ch.Read(buf)
-				if n > 0 {
-					s.mu.Lock()
-					ptmx := s.ptmx
-					s.mu.Unlock()
-					if ptmx != nil {
-						_, _ = ptmx.Write(buf[:n])
-					}
-				}
-				if err != nil {
-					s.hangup()
-					return
-				}
-			}
-		}()
-	}
-
-	cmd := first
-	for {
-		s.mu.Lock()
-		if s.hangingUp {
-			s.mu.Unlock()
-			s.finish(nil)
-			return
-		}
-		if retargeter != nil {
-			select {
-			case next := <-switchCh:
-				s.mu.Unlock()
-				unit = next
-				cmd = customShell(retargeter.attachCommand(muxQuery{shell: s.srv.shell}, next))
-				continue
-			default:
-			}
-		}
-		p := s.pty
-		agentSock := s.agentSock
-		cmd.Env = buildEnv(s.env, p, agentSock, s.addrConn())
-		s.mu.Unlock()
-		if am := activeMuxer(context.Background(), muxQuery{shell: s.srv.shell}); am != nil {
-			cmd.Env = append(cmd.Env, am.ChildEnv()...)
-		}
-		if home, err := os.UserHomeDir(); err == nil {
-			cmd.Dir = home
-		}
-
-		if p == nil {
-			s.finish(s.runPipes(cmd))
-			return
-		}
-		err := s.runPty(cmd, p, true)
-
-		next, retarget, hangingUp := s.awaitRetarget(ctx, switchCh)
-		if retarget && retargeter != nil {
-			unit = next
-			cmd = customShell(retargeter.attachCommand(muxQuery{shell: s.srv.shell}, next))
-			continue
-		}
-		if !hangingUp && retargeter != nil && fallbacker != nil {
-			fbCtx, fbCancel := context.WithTimeout(ctx, stateTimeout)
-			fallback := fallbacker.fallbackUnit(fbCtx, s.term().muxQuery(false), unit)
-			fbCancel()
-			next, retarget, hangingUp = s.awaitRetarget(ctx, switchCh)
-			if retarget {
-				unit = next
-				cmd = customShell(retargeter.attachCommand(muxQuery{shell: s.srv.shell}, next))
-				continue
-			}
-			if !hangingUp && fallback != "" && fallback != unit {
-				s.mu.Lock()
-				if !s.hangingUp {
-					s.selectedUnit = fallback
-					unit = fallback
-					cmd = customShell(retargeter.attachCommand(muxQuery{shell: s.srv.shell}, fallback))
-					s.mu.Unlock()
-					continue
-				}
-				s.mu.Unlock()
-			}
-		}
-		s.finish(err)
-		return
-	}
-}
-
 // run executes cmd attached to the channel (through a PTY if requested) and
 // reports its exit status.
 func (s *session) run(cmd *exec.Cmd) {
@@ -924,7 +793,7 @@ func (s *session) run(cmd *exec.Cmd) {
 
 	var err error
 	if p != nil {
-		err = s.runPty(cmd, p, false)
+		err = s.runPty(cmd, p)
 	} else {
 		err = s.runPipes(cmd)
 	}
@@ -980,15 +849,13 @@ func (s *session) runPipes(cmd *exec.Cmd) error {
 	return err
 }
 
-func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, steady bool) error {
+func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	ptmx, err := startPty(cmd, &pty.Winsize{Cols: uint16(p.Cols), Rows: uint16(p.Rows)})
 	if err != nil {
 		return err
 	}
 	s.recordCmd(cmd, ptmx)
-	if !steady {
-		go func() { _, _ = io.Copy(ptmx, s.ch) }()
-	}
+	go func() { _, _ = io.Copy(ptmx, s.ch) }()
 	out := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(s.ch, ptmx)
@@ -1113,7 +980,6 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 	prev := s.selectedUnit
 	s.selectedUnit = next
 	var retarget protoStream
-	var retargetCmd *exec.Cmd
 	if next != "" && (action == "select" || ((action == "new" || action == "close") && next != prev)) {
 		if s.protoSwitch != nil {
 			// Replace any queued target and close the active stream so runProto
@@ -1124,16 +990,6 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 			}
 			s.protoSwitch <- next
 			retarget = s.proto
-		} else if s.ptySwitch != nil {
-			// Replace any queued target and hang up the active attach child so
-			// runMuxAttach immediately re-execs on the newly picked, created,
-			// or fallback unit.
-			select {
-			case <-s.ptySwitch:
-			default:
-			}
-			s.ptySwitch <- next
-			retargetCmd = s.cmd
 		}
 	}
 	if action == "close" {
@@ -1142,9 +998,6 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 	s.mu.Unlock()
 	if retarget != nil {
 		_ = retarget.Close()
-	}
-	if retargetCmd != nil && retargetCmd.Process != nil {
-		_ = syscall.Kill(-retargetCmd.Process.Pid, syscall.SIGHUP)
 	}
 	return nil
 }
@@ -1272,7 +1125,7 @@ func (s *session) signal(name string) {
 func (s *session) recordCmd(cmd *exec.Cmd, ptmx *os.File) {
 	s.mu.Lock()
 	s.cmd, s.ptmx = cmd, ptmx
-	pending := s.hangingUp || (s.ptySwitch != nil && len(s.ptySwitch) > 0)
+	pending := s.hangingUp
 	s.mu.Unlock()
 	if pending && cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)

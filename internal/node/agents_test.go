@@ -906,14 +906,11 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 
 	t.Run("hc propagates paneCwd workspace to proto.Agent", func(t *testing.T) {
-		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-			if name == "hc" && len(args) >= 2 && args[0] == "ls" {
-				return []byte(`{"terminals":[` +
-					`{"address":"t1","name":"api","cwd":` + strconv.Quote(dirA) + `,"state":"live","status":"working"},` +
-					`{"address":"t2","name":"web","cwd":` + strconv.Quote(dirB) + `,"state":"live","status":"done"}]}`), nil
-			}
-			return nil, errors.New("unexpected " + name)
-		})
+		srv := startFakeHCServer(t,
+			hcTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live", Status: &hcStatus{State: "working"}},
+			hcTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live", Status: &hcStatus{State: "done"}},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
 		tabs, err := sampleMuxerTabs(context.Background(), "hc attach")
 		if err != nil {
 			t.Fatalf("sampleMuxerTabs err = %v", err)
