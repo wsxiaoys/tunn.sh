@@ -260,6 +260,499 @@ void main() {
       );
       expect(extractTerminalUrlAt(terminal, const CellOffset(5, 1)), isNull);
     });
+
+    test('rejoins a 4-row soft-wrapped Google OAuth URL from every row', () {
+      terminal.resize(44, 10);
+      const expected =
+          'https://accounts.google.com/o/oauth2/v2/auth'
+          '?response_type=code&client_id=1234567890'
+          '&scope=openid+https://www.googleapis.com/auth/userinfo.email'
+          '&redirect_uri=http://localhost:8080/cb';
+      terminal.write('$expected\r\n');
+
+      expect(terminal.buffer.lines[1].isWrapped, isTrue);
+      expect(terminal.buffer.lines[2].isWrapped, isTrue);
+      expect(terminal.buffer.lines[3].isWrapped, isTrue);
+      for (var row = 0; row < 5; row++) {
+        expect(
+          extractTerminalUrlAt(terminal, CellOffset(2, row)),
+          expected,
+          reason: 'tap on soft-wrapped row $row should resolve the full URL',
+        );
+      }
+    });
+
+    test(
+      'merges nested https:// in Google OAuth scope= after + and %20',
+      () {
+        terminal.resize(52, 10);
+        // Wrap right after `+` and right after `%20` before embedded https://.
+        terminal.write(
+          '\x1b[1;1Hhttps://accounts.google.com/o/oauth2/v2/auth?scope=',
+        );
+        terminal.write(
+          '\x1b[2;1Hopenid+https://www.googleapis.com/auth/cloud-plat+',
+        );
+        terminal.write(
+          '\x1b[3;1Hhttps://www.googleapis.com/auth/userinfo.email%20',
+        );
+        terminal.write(
+          '\x1b[4;1Hhttps://www.googleapis.com/auth/userinfo.profile',
+        );
+
+        const expected =
+            'https://accounts.google.com/o/oauth2/v2/auth?scope='
+            'openid+https://www.googleapis.com/auth/cloud-plat+'
+            'https://www.googleapis.com/auth/userinfo.email%20'
+            'https://www.googleapis.com/auth/userinfo.profile';
+        for (var row = 0; row < 4; row++) {
+          expect(
+            extractTerminalUrlAt(terminal, CellOffset(4, row)),
+            expected,
+            reason: 'tap on row $row should resolve nested OAuth scopes',
+          );
+        }
+      },
+    );
+
+    test(
+      'merges nested https:// after , inside a query string but not outside',
+      () {
+        terminal.resize(48, 10);
+        terminal.write(
+          '\x1b[1;1Hhttps://auth.example.com/authorize?scope=openid,',
+        );
+        terminal.write(
+          '\x1b[2;1Hhttps://www.googleapis.com/auth/userinfo.email',
+        );
+
+        const expected =
+            'https://auth.example.com/authorize?scope=openid,'
+            'https://www.googleapis.com/auth/userinfo.email';
+        expect(extractTerminalUrlAt(terminal, const CellOffset(5, 0)), expected);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(5, 1)), expected);
+
+        // Outside a query string, comma-separated stacked URLs stay separate.
+        final other = Terminal()..resize(31, 10);
+        other.write('\x1b[1;1Hhttps://example.com/first-link,');
+        other.write('\x1b[2;1Hhttps://example.com/second-url');
+        expect(
+          extractTerminalUrlAt(other, const CellOffset(5, 0)),
+          'https://example.com/first-link',
+        );
+        expect(
+          extractTerminalUrlAt(other, const CellOffset(5, 1)),
+          'https://example.com/second-url',
+        );
+      },
+    );
+
+    test('rejoins a Google OAuth URL word-wrapped at -, /, ?, &, and .', () {
+      terminal.resize(60, 12);
+      // Each row breaks early at a delimiter with a large rightGap, while the
+      // next row's token could not fit in the remaining space.
+      terminal.write(
+        '\x1b[1;1Hhttps://accounts.google.',
+      ); // len 24, rightGap 35
+      terminal.write(
+        '\x1b[2;1Hcom/o/oauth2/v2/auth-endpoint-for-google-',
+      ); // len 41 > 35, rightGap 18
+      terminal.write(
+        '\x1b[3;1Hcloud-sdk-authentication/',
+      ); // len 25 > 18, rightGap 34
+      terminal.write(
+        '\x1b[4;1Hauthorize-interactive-browser-session?',
+      ); // len 38 > 34, rightGap 21
+      terminal.write(
+        '\x1b[5;1Hclient_id=1234567890-abcdef&',
+      ); // len 28 > 21, rightGap 31
+      terminal.write(
+        '\x1b[6;1Hredirect_uri=http://localhost:8080/cb',
+      ); // len 37 > 31
+
+      const expected =
+          'https://accounts.google.'
+          'com/o/oauth2/v2/auth-endpoint-for-google-'
+          'cloud-sdk-authentication/'
+          'authorize-interactive-browser-session?'
+          'client_id=1234567890-abcdef&'
+          'redirect_uri=http://localhost:8080/cb';
+      for (var row = 0; row < 6; row++) {
+        expect(
+          extractTerminalUrlAt(terminal, CellOffset(4, row)),
+          expected,
+          reason: 'tap on word-wrapped row $row should resolve full URL',
+        );
+      }
+    });
+
+    test(
+      'rejoins a URL inside a padded box wrapping before & or / with large rightGap',
+      () {
+        terminal.resize(56, 10);
+        // Box inner width = 52 (cols 1..52), leftMargin = 2.
+        terminal.write(
+          '\x1b[1;1H┌────────────────────────────────────────────────────┐',
+        );
+        terminal.write(
+          '\x1b[2;1H│  https://accounts.google.com/o/oauth2/v2/auth      │',
+        );
+        terminal.write(
+          '\x1b[3;1H│  ?client_id=1234567890-abcdefg                     │',
+        );
+        terminal.write(
+          '\x1b[4;1H│  &redirect_uri=http://localhost:8080/oauth2/cb     │',
+        );
+        terminal.write(
+          '\x1b[5;1H│  /callback/complete                                │',
+        );
+        terminal.write(
+          '\x1b[6;1H└────────────────────────────────────────────────────┘',
+        );
+
+        const expected =
+            'https://accounts.google.com/o/oauth2/v2/auth'
+            '?client_id=1234567890-abcdefg'
+            '&redirect_uri=http://localhost:8080/oauth2/cb'
+            '/callback/complete';
+        for (var row = 1; row <= 4; row++) {
+          expect(
+            extractTerminalUrlAt(terminal, CellOffset(5, row)),
+            expected,
+            reason: 'tap on boxed row $row should resolve full URL',
+          );
+        }
+        // Border cells return null.
+        expect(extractTerminalUrlAt(terminal, const CellOffset(0, 1)), isNull);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(53, 1)), isNull);
+      },
+    );
+
+    test(
+      'rejoins Claude Code tool output (indent 2 -> 5) and gcloud indent (9 -> 5)',
+      () {
+        terminal.resize(56, 10);
+        // Case A: Claude Code `  ⎿  ` tool output (indent 2 -> 5).
+        terminal.write(
+          '\x1b[1;1H  ⎿  https://accounts.google.com/o/oauth2/v2/auth?respo',
+        );
+        terminal.write(
+          '\x1b[2;1H     nse_type=code&client_id=1234567890&scope=openid',
+        );
+
+        const expectedA =
+            'https://accounts.google.com/o/oauth2/v2/auth?response_type=code'
+            '&client_id=1234567890&scope=openid';
+        expect(extractTerminalUrlAt(terminal, const CellOffset(8, 0)), expectedA);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(8, 1)), expectedA);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(2, 0)), isNull);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(2, 1)), isNull);
+
+        // Case B: gcloud 4-space indent inside Claude Code's 5-space tool
+        // output margin (indent 9 -> 5).
+        terminal.write('\x1b[4;1H  ⎿  Go to the following link in your browser:');
+        terminal.write(
+          '\x1b[5;1H         https://accounts.google.com/o/oauth2/v2/auth?',
+        );
+        terminal.write(
+          '\x1b[6;1H     client_id=1234567890&redirect_uri=http://localhos',
+        );
+        terminal.write(
+          '\x1b[7;1H     t:8080/callback&scope=openid',
+        );
+
+        const expectedB =
+            'https://accounts.google.com/o/oauth2/v2/auth?'
+            'client_id=1234567890&redirect_uri=http://localhost:8080/callback'
+            '&scope=openid';
+        expect(extractTerminalUrlAt(terminal, const CellOffset(12, 4)), expectedB);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(10, 5)), expectedB);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(10, 6)), expectedB);
+      },
+    );
+
+    test(
+      'rejoins a fixed-width 76-col TUI wrap inside a 120-col viewport from any row',
+      () {
+        terminal.resize(120, 10);
+        const r0 =
+            'https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=12';
+        const r1 =
+            '34567890-abcdefg.apps.googleusercontent.com&redirect_uri=http://localhost:80';
+        const r2 =
+            '80/callback&scope=openid+https://www.googleapis.com/auth/userinfo.email&stat';
+        const r3 = 'e=xyz12345';
+        expect(r0.length, 76);
+        expect(r1.length, 76);
+        expect(r2.length, 76);
+
+        terminal.write('\x1b[1;1H$r0');
+        terminal.write('\x1b[2;1H$r1');
+        terminal.write('\x1b[3;1H$r2');
+        terminal.write('\x1b[4;1H$r3');
+
+        const expected = '$r0$r1$r2$r3';
+        for (var row = 0; row < 4; row++) {
+          expect(
+            extractTerminalUrlAt(terminal, CellOffset(3, row)),
+            expected,
+            reason: 'tap on fixed-width row $row (including short final row) '
+                'should resolve full URL',
+          );
+        }
+      },
+    );
+
+    test(
+      'rejoins wrapped URLs inside ▎ quote bar, > blockquote, and | ASCII table',
+      () {
+        // 1) Left-bar quote `▎`
+        final quoteBar = Terminal()..resize(48, 10);
+        quoteBar.write(
+          '\x1b[1;1H  ▎ https://accounts.google.com/o/oauth2/v2/au',
+        );
+        quoteBar.write(
+          '\x1b[2;1H  ▎ th?client_id=1234567890&scope=openid',
+        );
+        const expected =
+            'https://accounts.google.com/o/oauth2/v2/auth'
+            '?client_id=1234567890&scope=openid';
+        expect(extractTerminalUrlAt(quoteBar, const CellOffset(6, 0)), expected);
+        expect(extractTerminalUrlAt(quoteBar, const CellOffset(6, 1)), expected);
+        expect(extractTerminalUrlAt(quoteBar, const CellOffset(2, 0)), isNull);
+
+        // 2) Markdown blockquote `>`
+        final blockquote = Terminal()..resize(46, 10);
+        blockquote.write(
+          '\x1b[1;1H> https://accounts.google.com/o/oauth2/v2/au',
+        );
+        blockquote.write(
+          '\x1b[2;1H> th?client_id=1234567890&scope=openid',
+        );
+        expect(
+          extractTerminalUrlAt(blockquote, const CellOffset(5, 0)),
+          expected,
+        );
+        expect(
+          extractTerminalUrlAt(blockquote, const CellOffset(5, 1)),
+          expected,
+        );
+        expect(
+          extractTerminalUrlAt(blockquote, const CellOffset(0, 0)),
+          isNull,
+        );
+
+        // 3) ASCII table `| ... |`
+        final table = Terminal()..resize(50, 10);
+        table.write('\x1b[1;1H+----------------------------------------------+');
+        table.write('\x1b[2;1H| https://accounts.google.com/o/oauth2/v2/au   |');
+        table.write('\x1b[3;1H| th?client_id=1234567890&scope=openid         |');
+        table.write('\x1b[4;1H+----------------------------------------------+');
+        expect(extractTerminalUrlAt(table, const CellOffset(5, 1)), expected);
+        expect(extractTerminalUrlAt(table, const CellOffset(5, 2)), expected);
+        expect(extractTerminalUrlAt(table, const CellOffset(0, 1)), isNull);
+        expect(extractTerminalUrlAt(table, const CellOffset(47, 1)), isNull);
+      },
+    );
+
+    test(
+      'rejoins a wrapped URL next to a right-edge scrollbar alternating █/│/space',
+      () {
+        terminal.resize(40, 10);
+        // Column 39 (0-indexed) is a TUI scrollbar alternating █, │, and space.
+        terminal.write('\x1b[1;1Hhttps://accounts.google.com/o/oauth2/v2█');
+        terminal.write('\x1b[2;1H/auth?client_id=1234567890&scope=openid│');
+        terminal.write('\x1b[3;1H+https://www.googleapis.com/auth/email  ');
+        terminal.write('\x1b[4;1H&state=xyz123                           ');
+
+        const expected =
+            'https://accounts.google.com/o/oauth2/v2'
+            '/auth?client_id=1234567890&scope=openid'
+            '+https://www.googleapis.com/auth/email'
+            '&state=xyz123';
+        for (var row = 0; row < 4; row++) {
+          expect(
+            extractTerminalUrlAt(terminal, CellOffset(4, row)),
+            expected,
+            reason: 'tap on scrollbar row $row should resolve full URL',
+          );
+        }
+        // Tapping directly on scrollbar cells returns null.
+        expect(extractTerminalUrlAt(terminal, const CellOffset(39, 0)), isNull);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(39, 1)), isNull);
+      },
+    );
+
+    test(
+      'rejoins deeply indented (>8 spaces) and label-aligned wrapped URLs',
+      () {
+        // Deeply indented (12 spaces)
+        final deep = Terminal()..resize(52, 10);
+        deep.write('\x1b[1;1H            https://accounts.google.com/o/oauth2/v2/');
+        deep.write('\x1b[2;1H            auth?client_id=1234567890&scope=openid');
+        const expected =
+            'https://accounts.google.com/o/oauth2/v2/'
+            'auth?client_id=1234567890&scope=openid';
+        expect(extractTerminalUrlAt(deep, const CellOffset(15, 0)), expected);
+        expect(extractTerminalUrlAt(deep, const CellOffset(15, 1)), expected);
+        expect(extractTerminalUrlAt(deep, const CellOffset(4, 1)), isNull);
+
+        // Label-aligned (`  Preview: https://...`)
+        final labeled = Terminal()..resize(52, 10);
+        labeled.write(
+          '\x1b[1;1H  Preview: https://accounts.google.com/o/oauth2/v2/',
+        );
+        labeled.write(
+          '\x1b[2;1H           auth?client_id=1234567890&scope=openid',
+        );
+        expect(extractTerminalUrlAt(labeled, const CellOffset(14, 0)), expected);
+        expect(extractTerminalUrlAt(labeled, const CellOffset(14, 1)), expected);
+        expect(extractTerminalUrlAt(labeled, const CellOffset(4, 0)), isNull);
+        expect(extractTerminalUrlAt(labeled, const CellOffset(4, 1)), isNull);
+      },
+    );
+
+    test(
+      'ignores stray │ in shell prompt or log so soft-wrapped URLs stay whole',
+      () {
+        terminal.resize(36, 10);
+        terminal.write(
+          '│ \$ curl https://accounts.google.com/o/oauth2/v2/auth?id=1\r\n',
+        );
+
+        const expected =
+            'https://accounts.google.com/o/oauth2/v2/auth?id=1';
+        expect(terminal.buffer.lines[1].isWrapped, isTrue);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(12, 0)), expected);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(4, 1)), expected);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(0, 0)), isNull);
+
+        // Even when an earlier log line also had `│` at the same column.
+        final logTerm = Terminal()..resize(36, 10);
+        logTerm.write('INFO │ boot complete\r\n');
+        logTerm.write(
+          'INFO │ https://accounts.google.com/o/oauth2/v2/auth?id=1\r\n',
+        );
+        expect(logTerm.buffer.lines[2].isWrapped, isTrue);
+        expect(extractTerminalUrlAt(logTerm, const CellOffset(12, 1)), expected);
+        expect(extractTerminalUrlAt(logTerm, const CellOffset(4, 2)), expected);
+      },
+    );
+
+    test('does not merge stacked URLs ending with /', () {
+      terminal.resize(30, 10);
+      terminal.write('\x1b[1;1Hhttps://example.com/dir-one/  ');
+      terminal.write('\x1b[2;1Hhttps://example.com/dir-two/  ');
+
+      expect(
+        extractTerminalUrlAt(terminal, const CellOffset(5, 0)),
+        'https://example.com/dir-one/',
+      );
+      expect(
+        extractTerminalUrlAt(terminal, const CellOffset(5, 1)),
+        'https://example.com/dir-two/',
+      );
+    });
+
+    test(
+      'does not over-join full-width URLs with prose sentences, closed '
+      'delimiters, or Key: labels',
+      () {
+        // 1) Full-width URL followed by Title-case prose sentence
+        final prose = Terminal()..resize(32, 10);
+        prose.write('\x1b[1;1Hhttps://example.com/auth/sign-in');
+        prose.write('\x1b[2;1HThen open your browser to finish');
+        expect(
+          extractTerminalUrlAt(prose, const CellOffset(5, 0)),
+          'https://example.com/auth/sign-in',
+        );
+        expect(extractTerminalUrlAt(prose, const CellOffset(2, 1)), isNull);
+
+        // 2) Sentence-punctuated URL followed by `Run make test` or `Done!`
+        final sentence = Terminal()..resize(30, 10);
+        sentence.write('\x1b[1;1HSee https://example.com/guide.');
+        sentence.write('\x1b[2;1HRun make test');
+        expect(
+          extractTerminalUrlAt(sentence, const CellOffset(8, 0)),
+          'https://example.com/guide',
+        );
+        expect(extractTerminalUrlAt(sentence, const CellOffset(1, 1)), isNull);
+
+        final exclaim = Terminal()..resize(30, 10);
+        exclaim.write('\x1b[1;1HSee https://example.com/guide.');
+        exclaim.write('\x1b[2;1HDone!');
+        expect(
+          extractTerminalUrlAt(exclaim, const CellOffset(8, 0)),
+          'https://example.com/guide',
+        );
+        expect(extractTerminalUrlAt(exclaim, const CellOffset(1, 1)), isNull);
+
+        // 3) Closed paren `(https://...)` followed by `Done!`
+        final paren = Terminal()..resize(32, 10);
+        paren.write('\x1b[1;1H(https://example.com/auth/login)');
+        paren.write('\x1b[2;1HDone!');
+        expect(
+          extractTerminalUrlAt(paren, const CellOffset(5, 0)),
+          'https://example.com/auth/login',
+        );
+        expect(extractTerminalUrlAt(paren, const CellOffset(1, 1)), isNull);
+
+        // 4) Closed bracket `[https://...]` and single-quoted `'https://...'`
+        final bracket = Terminal()..resize(32, 10);
+        bracket.write('\x1b[1;1H[https://example.com/auth/login]');
+        bracket.write('\x1b[2;1Hnext-token');
+        expect(
+          extractTerminalUrlAt(bracket, const CellOffset(5, 0)),
+          'https://example.com/auth/login',
+        );
+        expect(extractTerminalUrlAt(bracket, const CellOffset(1, 1)), isNull);
+
+        final quoted = Terminal()..resize(32, 10);
+        quoted.write("\x1b[1;1H'https://example.com/auth/login'");
+        quoted.write('\x1b[2;1Hnext-token');
+        expect(
+          extractTerminalUrlAt(quoted, const CellOffset(5, 0)),
+          'https://example.com/auth/login',
+        );
+        expect(extractTerminalUrlAt(quoted, const CellOffset(1, 1)), isNull);
+
+        // 5) `Key: ` label after full-width URL
+        final label = Terminal()..resize(32, 10);
+        label.write('\x1b[1;1Hhttps://example.com/auth/sign-in');
+        label.write('\x1b[2;1HStatus: 200 OK');
+        expect(
+          extractTerminalUrlAt(label, const CellOffset(5, 0)),
+          'https://example.com/auth/sign-in',
+        );
+        expect(extractTerminalUrlAt(label, const CellOffset(2, 1)), isNull);
+      },
+    );
+
+    test('strips unmatched trailing ] while keeping IPv6 brackets intact', () {
+      terminal.write('link [https://example.com/foo] done\r\n');
+      expect(
+        extractTerminalUrlAt(terminal, const CellOffset(10, 0)),
+        'https://example.com/foo',
+      );
+
+      final ipv6 = Terminal();
+      ipv6.write('http://[::1]:8080 and http://[::1]\r\n');
+      expect(
+        extractTerminalUrlAt(ipv6, const CellOffset(8, 0)),
+        'http://[::1]:8080',
+      );
+      expect(
+        extractTerminalUrlAt(ipv6, const CellOffset(25, 0)),
+        'http://[::1]',
+      );
+    });
+
+    test('rejects degenerate scheme-only URLs with no host', () {
+      terminal.write('bare https:// and http:/// and https://.\r\n');
+      expect(extractTerminalUrlAt(terminal, const CellOffset(6, 0)), isNull);
+      expect(extractTerminalUrlAt(terminal, const CellOffset(20, 0)), isNull);
+      expect(extractTerminalUrlAt(terminal, const CellOffset(33, 0)), isNull);
+    });
   });
 
   group('rewriteLoopbackForNode', () {
