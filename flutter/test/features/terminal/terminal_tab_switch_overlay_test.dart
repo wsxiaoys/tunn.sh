@@ -19,6 +19,7 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -33,6 +34,8 @@ class _SwitchableAuxSession implements SshTerminalSession, SshSessionAux {
   bool refuseTabActions = false;
   final List<Completer<TermState?>> pendingTabActions = [];
   final List<String> selectedTabs = [];
+  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
+  final List<String> commands = <String>[];
 
   final _stdout = StreamController<Uint8List>.broadcast();
   final _stderr = StreamController<Uint8List>.broadcast();
@@ -133,7 +136,11 @@ class _SwitchableAuxSession implements SshTerminalSession, SshSessionAux {
   Future<ExecOutput> exec(
     String command, {
     Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 1, stdout: '', stderr: '');
+  }) async {
+    commands.add(command);
+    return execResults[command] ??
+        const ExecOutput(exitCode: 1, stdout: '', stderr: '');
+  }
 
   @override
   Future<SftpSession> openSftp() =>
@@ -345,6 +352,224 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(controller.isSwitchingTab, isFalse);
     });
+
+    test('beginTabSwitch while connecting preserves target dir across wrong-tab initial poll and resolves branch after connect', () async {
+      final session = _SwitchableAuxSession(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'tab1',
+              title: 'api',
+              workspace: '/repo/tab1',
+              active: true,
+            ),
+            TerminalTab(
+              id: 'tab3',
+              title: 'deploy',
+              workspace: '/repo/tab3',
+            ),
+          ],
+        ),
+      );
+      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(exitCode: 0, stdout: 'release\n', stderr: '');
+
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: _SingleSessionRepo(session),
+        statePollInterval: const Duration(hours: 1),
+        cpuWarmupDelay: const Duration(hours: 1),
+        snapshotAgents: const [
+          RoomAgent(
+            tab: 'tab1',
+            title: 'api',
+            workspace: '/repo/tab1',
+            status: AgentStatus(state: AgentState.working),
+          ),
+          RoomAgent(
+            tab: 'tab3',
+            title: 'deploy',
+            workspace: '/repo/tab3',
+            status: AgentStatus(state: AgentState.working),
+          ),
+        ],
+      );
+      addTearDown(controller.dispose);
+
+      // Jump starts before connect: shows target tab3's path immediately.
+      controller.beginTabSwitch('tab3', title: 'deploy');
+      expect(controller.isSwitchingTab, isTrue);
+      expect(controller.cwd, '/repo/tab3');
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, isNull);
+
+      // Connect completes and initial poll reports tab1 active: must NOT
+      // overwrite target tab3's header directory with /repo/tab1.
+      await controller.connect();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.cwd, '/repo/tab3');
+      expect(controller.activeTab?.id, 'tab1');
+
+      // Now selectTab('tab3') runs -> starts branch resolution in parallel
+      // even though _cwd was already '/repo/tab3' from pre-connect switch.
+      session.holdTabActions = true;
+      final done = controller.selectTab('tab3');
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        session.commands,
+        [gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')],
+      );
+      expect(controller.gitBranch, 'release');
+
+      session.releaseNextTabAction(
+        overrideState: const TermState(
+          cwd: '/repo/tab3',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api', workspace: '/repo/tab1'),
+            TerminalTab(
+              id: 'tab3',
+              title: 'deploy',
+              workspace: '/repo/tab3',
+              active: true,
+            ),
+          ],
+        ),
+      );
+      expect(await done, isTrue);
+      expect(controller.cwd, '/repo/tab3');
+      expect(controller.gitBranch, 'release');
+      // Only one git call (not duplicated on reply).
+      expect(session.commands, hasLength(1));
+    });
+
+    test('beginTabSwitch when initial poll already has target tab active keeps cwd on cancelTabSwitch', () async {
+      final session = _SwitchableAuxSession(
+        state: const TermState(
+          cwd: '/repo/tab3',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab1', title: 'api'),
+            TerminalTab(
+              id: 'tab3',
+              title: 'deploy',
+              workspace: '/repo/tab3',
+              active: true,
+            ),
+          ],
+        ),
+      );
+      session.execResults[gitCmd('/repo/tab3', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
+
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: _SingleSessionRepo(session),
+        statePollInterval: const Duration(hours: 1),
+        cpuWarmupDelay: const Duration(hours: 1),
+        snapshotAgents: const [
+          RoomAgent(
+            tab: 'tab3',
+            title: 'deploy',
+            workspace: '/repo/tab3',
+            status: AgentStatus(state: AgentState.working),
+          ),
+        ],
+      );
+      addTearDown(controller.dispose);
+
+      controller.beginTabSwitch('tab3', title: 'deploy');
+      await controller.connect();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(controller.activeTab?.id, 'tab3');
+      expect(controller.cwd, '/repo/tab3');
+      expect(controller.gitBranch, 'main');
+
+      // ShellNavigationCoordinator cancels the switch because tab3 is already active.
+      controller.cancelTabSwitch();
+      expect(controller.isSwitchingTab, isFalse);
+      expect(controller.cwd, '/repo/tab3');
+      expect(controller.gitBranch, 'main');
+    });
+
+    test('cancelTabSwitch restores previous cwd and branch when switch never completed', () async {
+      final session = _SwitchableAuxSession(
+        state: const TermState(
+          cwd: '/repo/tab1',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'tab1',
+              title: 'api',
+              workspace: '/repo/tab1',
+              active: true,
+            ),
+            TerminalTab(
+              id: 'tab3',
+              title: 'deploy',
+              cwdLabel: 'deploy-dir',
+            ),
+          ],
+        ),
+      );
+      session.execResults[gitCmd('/repo/tab1', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(exitCode: 0, stdout: 'main\n', stderr: '');
+
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: _SingleSessionRepo(session),
+        statePollInterval: const Duration(hours: 1),
+        cpuWarmupDelay: const Duration(hours: 1),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.cwd, '/repo/tab1');
+      expect(controller.gitBranch, 'main');
+
+      controller.beginTabSwitch('tab3', title: 'deploy');
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, 'deploy-dir');
+      expect(controller.gitBranch, isNull);
+
+      controller.cancelTabSwitch();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isSwitchingTab, isFalse);
+      expect(controller.cwd, '/repo/tab1');
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, 'main');
+    });
+
+    test('connection failure clears pre-connect beginTabSwitch cwd and placeholder', () async {
+      final controller = TerminalSessionController(
+        host: buildHost('box'),
+        repository: NoNetworkTerminalRepository(),
+        snapshotAgents: const [
+          RoomAgent(
+            tab: 'tab3',
+            title: 'deploy',
+            cwdLabel: 'deploy-dir',
+            status: AgentStatus(state: AgentState.working),
+          ),
+        ],
+      );
+      addTearDown(controller.dispose);
+
+      controller.beginTabSwitch('tab3', title: 'deploy');
+      expect(controller.cwdPlaceholder, 'deploy-dir');
+      expect(controller.isSwitchingTab, isTrue);
+
+      await controller.connect();
+      expect(controller.status, TerminalConnectionStatus.failed);
+      expect(controller.isSwitchingTab, isFalse);
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, isNull);
+    });
   });
 
   group('AppShell -> TerminalPage tab-switch UX', () {
@@ -494,6 +719,154 @@ void main() {
           findsNothing,
         );
         expect(find.text('tab3-dir'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'tapping a Room agent row with known cwdLabel shows target folder in header immediately while switching',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final repository = InMemoryRoomRepository(paired: true);
+        final client = FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation',
+                online: true,
+                agents: [
+                  RoomAgent(
+                    tab: 'tab1',
+                    title: 'api-server',
+                    cwdLabel: 'tab1-dir',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                  RoomAgent(
+                    tab: 'tab3',
+                    title: 'deploy-job',
+                    cwdLabel: 'deploy-dir',
+                    status: AgentStatus(state: AgentState.working),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final controller = RoomController(repository, client);
+        final fakeSession = _SwitchableAuxSession(
+          state: const TermState(
+            cwd: '/workspace/tab1-dir',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'tab1',
+                title: 'api-server',
+                cwdLabel: 'tab1-dir',
+                active: true,
+              ),
+              TerminalTab(
+                id: 'tab3',
+                title: 'deploy-job',
+                cwdLabel: 'deploy-dir',
+              ),
+            ],
+          ),
+        );
+        final repo = _SingleSessionRepo(fakeSession);
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AppShell(
+              roomController: controller,
+              terminalRepository: repo,
+              workspaceController: workspace,
+              themeController: ThemeController(InMemoryThemePreferences()),
+              lockController: AppLockController(AlwaysAuthenticates()),
+              sftpRepository: NoNetworkSftpRepository(),
+              browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            ),
+          ),
+        );
+        await settle(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settle(tester);
+
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation:tab1')),
+        );
+        await settle(tester);
+        expect(
+          find.descendant(
+            of: find.byType(TerminalMetaRow),
+            matching: find.text('tab1-dir'),
+          ),
+          findsOneWidget,
+        );
+
+        Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+
+        fakeSession.holdTabActions = true;
+        await tester.tap(
+          find.byKey(const ValueKey('room-agent-row:workstation:tab3')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Target tab's cwdLabel appears immediately in the header while switching;
+        // stale tab1-dir is never shown.
+        expect(
+          find.descendant(
+            of: find.byType(TerminalMetaRow),
+            matching: find.text('deploy-dir'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(TerminalMetaRow),
+            matching: find.text('tab1-dir'),
+          ),
+          findsNothing,
+        );
+
+        fakeSession.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/workspace/deploy-dir',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(
+                id: 'tab1',
+                title: 'api-server',
+                cwdLabel: 'tab1-dir',
+              ),
+              TerminalTab(
+                id: 'tab3',
+                title: 'deploy-job',
+                cwdLabel: 'deploy-dir',
+                active: true,
+              ),
+            ],
+          ),
+        );
+        await tester.pump();
+        fakeSession.emitStdout('ready\r\n');
+        await tester.pump();
+        expect(
+          find.descendant(
+            of: find.byType(TerminalMetaRow),
+            matching: find.text('deploy-dir'),
+          ),
+          findsOneWidget,
+        );
       },
     );
   });

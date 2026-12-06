@@ -193,6 +193,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// report one (an older node, or no interactive shell).
   String? get cwd => _ctrl.cwd;
 
+  /// A non-path directory label shown in the header while [cwd] is not yet
+  /// known (for example `'~'` for a newly created tab without an explicit
+  /// absolute folder, or a target tab's `cwdLabel` during a switch).
+  String? get cwdPlaceholder => _ctrl.cwdPlaceholder;
+
   /// The git branch at [cwd], or null outside a repository / without git.
   String? get gitBranch => _ctrl.gitBranch;
 

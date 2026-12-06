@@ -483,6 +483,77 @@ void main() {
       expect(find.textContaining('cpu 99%', findRichText: true), findsOneWidget);
     });
 
+    testWidgets('shows cwdPlaceholder without copying on tap and keeps 59px header height', (
+      tester,
+    ) async {
+      final calls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            calls.add(call);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final connectedPlaceholder = _StubStatusController(
+        cwdPlaceholderValue: '~',
+      );
+      addTearDown(connectedPlaceholder.dispose);
+
+      await tester.pumpWidget(wrap(connectedPlaceholder));
+
+      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
+      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
+      expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+      expect(find.text('~'), findsOneWidget);
+      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+
+      await tester.tap(find.byIcon(Icons.folder_outlined));
+      await tester.pump();
+      expect(calls, isEmpty);
+      expect(find.text('Copied path'), findsNothing);
+
+      // Connecting with a known target tab placeholder (e.g. from Room/Inbox)
+      // shows the folder label while keeping stats as placeholders and 59px height.
+      final connectingPlaceholder = _StubStatusController(
+        connected: false,
+        cwdPlaceholderValue: 'deploy-job',
+      );
+      addTearDown(connectingPlaceholder.dispose);
+
+      await tester.pumpWidget(wrap(connectingPlaceholder));
+
+      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
+      expect(find.text('deploy-job'), findsOneWidget);
+      expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
+      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+    });
+
+    testWidgets('shows target tab cwd and branch while switching tabs', (
+      tester,
+    ) async {
+      final controller = _StubStatusController(
+        cwdValue: '/home/user/target-repo',
+        branchValue: 'feat/optimistic',
+        switchingTab: true,
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(wrap(controller));
+
+      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
+      expect(find.text('target-repo'), findsOneWidget);
+      expect(find.text('feat/optimistic'), findsOneWidget);
+    });
+
     test('statusBarBaseName returns the folder name', () {
       expect(statusBarBaseName('/home/user/project'), 'project');
       expect(statusBarBaseName('/home/user/project/'), 'project');
@@ -627,14 +698,18 @@ class _StubStatusController extends TerminalSessionController {
   _StubStatusController({
     this.connected = true,
     this.cwdValue,
+    this.cwdPlaceholderValue,
     this.branchValue,
     this.statsValue,
+    this.switchingTab = false,
   }) : super(host: buildHost('stub'), repository: NoNetworkTerminalRepository());
 
   final bool connected;
   final String? cwdValue;
+  final String? cwdPlaceholderValue;
   final String? branchValue;
   final NodeStats? statsValue;
+  final bool switchingTab;
 
   @override
   bool get isConnected => connected;
@@ -643,8 +718,14 @@ class _StubStatusController extends TerminalSessionController {
   String? get cwd => cwdValue;
 
   @override
+  String? get cwdPlaceholder => cwdPlaceholderValue;
+
+  @override
   String? get gitBranch => branchValue;
 
   @override
   NodeStats? get nodeStats => statsValue;
+
+  @override
+  bool get isSwitchingTab => switchingTab;
 }
