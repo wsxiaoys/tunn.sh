@@ -206,6 +206,35 @@ void main() {
       expect(tunnTargetForHost('tunn.sh+'), isNull);
       expect(tunnTargetForHost(''), isNull);
     });
+
+    test('explicit relayHost overrides the parsed host+node prefix', () {
+      final target = tunnTargetForHost(
+        'tunn.sh+gpu',
+        relayHost: 'relay.custom.internal',
+        relayPort: 2222,
+      );
+      expect(target, isNotNull);
+      expect(target!.relay, 'relay.custom.internal');
+      expect(target.relayAddress, 'relay.custom.internal:2222');
+      expect(target.target, 'tunn.sh+gpu');
+    });
+
+    test('blank or whitespace-only relayHost falls back to parsed prefix', () {
+      final empty = tunnTargetForHost('tunn.sh+gpu', relayHost: '');
+      final spaces = tunnTargetForHost('tunn.sh+gpu', relayHost: '   \t\n  ');
+      expect(empty!.relay, 'tunn.sh');
+      expect(spaces!.relay, 'tunn.sh');
+    });
+
+    test('trims leading and trailing whitespace from relayHost', () {
+      final target = tunnTargetForHost(
+        'tunn.sh+gpu',
+        relayHost: '  relay.example.net  ',
+      );
+      expect(target, isNotNull);
+      expect(target!.relay, 'relay.example.net');
+      expect(target.relayAddress, 'relay.example.net');
+    });
   });
 
   group('parseTunnDialStart', () {

@@ -13,6 +13,7 @@ import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
@@ -42,6 +43,7 @@ class TerminalSessionController extends ChangeNotifier {
     this.switchRedrawGrace = const Duration(milliseconds: 400),
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     List<RoomAgent> snapshotAgents = const [],
+    this.eventSink,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
     _enterSequence = enterSequence;
@@ -52,6 +54,7 @@ class TerminalSessionController extends ChangeNotifier {
   final RoomTarget host;
   final SshTerminalRepository repository;
   final NetworkConnectivity? connectivity;
+  final TerminalEventSink? eventSink;
 
   /// How often the terminal's state (cwd, node stats, muxer tabs) is refreshed
   /// over `tunn.ctrl:0` while connected — one request carries all three.
@@ -277,6 +280,9 @@ class TerminalSessionController extends ChangeNotifier {
     if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
       _maybeWarnCtrlDegraded();
     }
+    if (isUsingSnapshotTabs) {
+      _emitStateApplied();
+    }
     if (wasUsing || isUsingSnapshotTabs) {
       _notifyStatus();
     }
@@ -484,7 +490,10 @@ class TerminalSessionController extends ChangeNotifier {
 
     final generation = ++_connectionGeneration;
     _outputFilter.reset();
-    _status = TerminalConnectionStatus.connecting;
+    _setStatus(
+      TerminalConnectionStatus.connecting,
+      reason: _silentReconnect ? 'reconnect' : 'connect',
+    );
     if (!_silentReconnect) {
       terminal.write('Connecting to ${host.endpoint}...\r\n');
     }
@@ -504,7 +513,13 @@ class TerminalSessionController extends ChangeNotifier {
       _warnedNoLiveSession = false;
       _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
       _tunnelRouteListenable = session.tunnelRoute;
-      _tunnelRoute = _tunnelRouteListenable?.value;
+      final nextRoute = _tunnelRouteListenable?.value;
+      if (nextRoute != _tunnelRoute) {
+        _tunnelRoute = nextRoute;
+        if (nextRoute != null) {
+          _emitLink(nextRoute);
+        }
+      }
       _tunnelRouteListenable?.addListener(_handleTunnelRouteChanged);
 
       if (!_silentReconnect) {
@@ -539,7 +554,10 @@ class TerminalSessionController extends ChangeNotifier {
         if (_status == TerminalConnectionStatus.connected &&
             !_userDisconnected &&
             !_disconnecting) {
-          _status = TerminalConnectionStatus.disconnected;
+          _setStatus(
+            TerminalConnectionStatus.disconnected,
+            reason: 'stream_closed',
+          );
           _stopStatusPolling();
           _clearNodeStatus();
           unawaited(_resetFilesCache());
@@ -554,7 +572,10 @@ class TerminalSessionController extends ChangeNotifier {
         );
       }
 
-      _status = TerminalConnectionStatus.connected;
+      _setStatus(
+        TerminalConnectionStatus.connected,
+        reason: _silentReconnect ? 'reconnect' : 'connect',
+      );
       _hasLiveState = false;
       _ctrlDegraded = _aux == null;
       _warnedCtrlDegraded = false;
@@ -563,6 +584,9 @@ class TerminalSessionController extends ChangeNotifier {
       _cancelAutoReconnect();
       if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
         _maybeWarnCtrlDegraded();
+        if (isUsingSnapshotTabs) {
+          _emitStateApplied();
+        }
       }
       notifyListeners();
       _startStatusPolling();
@@ -593,9 +617,12 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _disconnecting = true;
-    await _closeSession();
+    await _closeSession(reason: 'user_disconnect');
     keyboard.clearModifiers();
-    _status = TerminalConnectionStatus.disconnected;
+    _setStatus(
+      TerminalConnectionStatus.disconnected,
+      reason: 'user_disconnect',
+    );
     if (!_silentReconnect && !_disposed) {
       terminal.write('\r\nDisconnected.\r\n');
       notifyListeners();
@@ -622,13 +649,13 @@ class TerminalSessionController extends ChangeNotifier {
   /// close must neither leave the controller advertising a live session (a
   /// `connected` status with a null `_session` silently swallows input) nor
   /// abort half-way and strand its caller.
-  Future<void> _closeSession() async {
+  Future<void> _closeSession({String? reason}) async {
     _connectionGeneration += 1;
     _focusSentForConnection = false;
 
     // Stop reporting a live session before the awaited work, so no listener can
     // observe "connected" with the session already gone.
-    _status = TerminalConnectionStatus.disconnected;
+    _setStatus(TerminalConnectionStatus.disconnected, reason: reason);
     _notifyStatus();
 
     _stopStatusPolling();
@@ -801,7 +828,7 @@ class TerminalSessionController extends ChangeNotifier {
     try {
       _disconnecting = true;
       try {
-        await _closeSession();
+        await _closeSession(reason: 'reconnect');
       } finally {
         // Unconditional: a throw from the teardown must not leave
         // _disconnecting latched. connect() and disconnect() both early-return
@@ -812,7 +839,7 @@ class TerminalSessionController extends ChangeNotifier {
       if (_disposed) {
         return;
       }
-      _status = TerminalConnectionStatus.disconnected;
+      _setStatus(TerminalConnectionStatus.disconnected, reason: 'reconnect');
       notifyListeners();
       await connect();
     } finally {
@@ -971,7 +998,7 @@ class TerminalSessionController extends ChangeNotifier {
     _stopStatusPolling();
     _clearNodeStatus();
     unawaited(_resetFilesCache());
-    _status = TerminalConnectionStatus.failed;
+    _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
     if (_userDisconnected) {
       terminal.write('\r\n$error\r\n');
       notifyListeners();
@@ -1039,8 +1066,12 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _markCtrlDegraded() {
     final wasDegraded = _ctrlDegraded;
+    final wasUsingSnapshot = isUsingSnapshotTabs;
     _ctrlDegraded = true;
     _maybeWarnCtrlDegraded();
+    if (!wasUsingSnapshot && isUsingSnapshotTabs) {
+      _emitStateApplied();
+    }
     if (!wasDegraded) {
       _notifyStatus();
     }
@@ -1242,6 +1273,7 @@ class TerminalSessionController extends ChangeNotifier {
       _harnesses = state.harnesses;
       changed = true;
     }
+    _emitStateApplied();
     if (changed) {
       _notifyStatus();
     }
@@ -1268,6 +1300,7 @@ class TerminalSessionController extends ChangeNotifier {
       if (_switchingTabId == id) {
         _clearTabSwitch(notify: true);
       }
+      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
       return false;
     }
     if (_aux == null) {
@@ -1275,6 +1308,7 @@ class TerminalSessionController extends ChangeNotifier {
         _clearTabSwitch(notify: false);
       }
       _reportTabActionFailure(TerminalTabAction.select, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
       return false;
     }
     if (_expectedBlockedTabId != null && _expectedBlockedTabId != id) {
@@ -1320,10 +1354,12 @@ class TerminalSessionController extends ChangeNotifier {
     String? harness,
   }) async {
     if (!isConnected) {
+      _emitTabAction(TerminalTabAction.newTab, ok: false);
       return false;
     }
     if (_aux == null) {
       _reportTabActionFailure(TerminalTabAction.newTab, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.newTab, ok: false);
       return false;
     }
     _expectedBlockedTabId = null;
@@ -1369,10 +1405,12 @@ class TerminalSessionController extends ChangeNotifier {
   /// focused tab; a refusal re-polls the tab back.
   Future<bool> closeTab(String id) async {
     if (!isConnected || isPendingTabId(id)) {
+      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
       return false;
     }
     if (_aux == null) {
       _reportTabActionFailure(TerminalTabAction.close, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
       return false;
     }
     if (_expectedBlockedTabId == id) {
@@ -1424,6 +1462,7 @@ class TerminalSessionController extends ChangeNotifier {
   }) async {
     final aux = _aux;
     if (aux == null || !isConnected) {
+      _emitTabAction(action, id: id, ok: false);
       return false;
     }
     if (_ctrlDegraded || isUsingSnapshotTabs) {
@@ -1448,6 +1487,7 @@ class TerminalSessionController extends ChangeNotifier {
       threw = true;
     }
     if (_disposed || !isConnected || epoch != _statusEpoch) {
+      _emitTabAction(action, id: id, ok: false);
       return false;
     }
     _inFlightTabActions -= 1;
@@ -1471,6 +1511,7 @@ class TerminalSessionController extends ChangeNotifier {
         );
         _reconcileTabs();
       }
+      _emitTabAction(action, id: id, ok: false);
       return false;
     }
     if (last) {
@@ -1488,6 +1529,7 @@ class TerminalSessionController extends ChangeNotifier {
         () => _clearTabSwitch(notify: true),
       );
     }
+    _emitTabAction(action, id: id, ok: true);
     return true;
   }
 
@@ -1549,6 +1591,65 @@ class TerminalSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _emit(String kind, Map<String, Object?> fields) {
+    final sink = eventSink;
+    if (sink == null) return;
+    try {
+      sink(
+        TerminalEvent(
+          timestamp: DateTime.now(),
+          kind: kind,
+          fields: fields,
+        ),
+      );
+    } catch (_) {}
+  }
+
+  void _setStatus(TerminalConnectionStatus next, {String? reason}) {
+    if (next == _status) {
+      return;
+    }
+    final prev = _status;
+    _status = next;
+    _emit('status', {
+      'from': prev.name,
+      'to': next.name,
+      'reason': reason,
+    });
+  }
+
+  void _emitLink(TunnelRoute route) {
+    final rttMs = route.rtt.inMilliseconds;
+    _emit('link', {
+      'route': route.kind,
+      'rtt_ms': rttMs > 0 ? rttMs : null,
+      'down': route.linkDown,
+    });
+  }
+
+  void _emitTabAction(
+    TerminalTabAction action, {
+    String? id,
+    required bool ok,
+  }) {
+    _emit('tab_action', {
+      'action': action.wireName,
+      'id': id,
+      'ok': ok,
+      'active_after': activeTab?.id,
+      'count_after': tabs.length,
+    });
+  }
+
+  void _emitStateApplied() {
+    _emit('state_applied', {
+      'muxer': _muxer,
+      'tab_count': tabs.length,
+      'active_tab': activeTab?.id,
+      'source': isUsingSnapshotTabs ? 'room_fallback' : 'ctrl',
+    });
+  }
+
   /// Repaints the header when the engine's live route changes (a background
   /// upgrade moves the session off the relay without any session event).
   void _handleTunnelRouteChanged() {
@@ -1557,6 +1658,9 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _tunnelRoute = next;
+    if (next != null) {
+      _emitLink(next);
+    }
     notifyListeners();
   }
 
@@ -1565,7 +1669,7 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _clearTabSwitch(notify: false);
-    _status = TerminalConnectionStatus.failed;
+    _setStatus(TerminalConnectionStatus.failed, reason: 'failure');
     if (!_silentReconnect) {
       terminal.write('\r\n$message\r\n');
     }
