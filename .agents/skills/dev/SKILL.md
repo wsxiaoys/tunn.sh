@@ -11,8 +11,9 @@ description: >-
 
 # Developing tunn.sh
 
-The loop: **request → (optional milestone) → worktree → [implement subagent ↔
-independent review subagent] until clean + QA gate → pull request.**
+The loop: **request → (optional milestone) → worktree → [implement subagent +
+visual checks → open/update PR → independent review subagent] until clean + QA
+gate → report PR.**
 
 ## 1. Accept the request
 
@@ -53,43 +54,12 @@ the worktree path) and let it run async; the parent does the review and the PR.
 
 Trivial edits — a doc line, a one-file fix — can be made inline.
 
-## 5. Independent review & QA gate
+## 5. Visual checks & open pull request (the default)
 
-Before opening (or merging) the PR on any non-trivial change, run two explicit
-checks — do not wait for the user to ask:
-
-### Independent review subagent (loop until clean)
-
-After implementation and unit tests pass, launch a **separate, fresh subagent**
-(not the implementer) against the worktree diff (`git diff master...HEAD`). Ask
-it to review critically for correctness, regressions, edge cases, boundary /
-dependency leaks, and missing tests.
-
-**Treat `implement subagent → review subagent` as a loop:** if the review finds
-real issues, fix them (via the implementer or inline for small tweaks), re-run
-tests, and run another independent review pass on the updated diff. Repeat until
-the review comes back clean with no blocking findings — do not open or merge the
-PR with unresolved review issues. Skip only for trivial doc or one-line edits.
-
-### Cross-stack QA (`qaharness`) decision
-
-Explicitly judge whether `e2e/qaharness` applies, and record the decision (pass
-summary or one-line skip reason) in the PR body:
-
-- **Run it** when the change touches the live end-to-end path: `internal/node`
-  (muxers, `sshd`, `session`, `ctrl`, `direct`, `resume`, `agents`),
-  `internal/dial`, `cmd/libtunn`, `internal/server` relay/info/watch, or client
-  transport / reconnect / control-channel layers.
-- **Skip it** for pure UI/layout work, docs, or isolated refactors with no live
-  transport, muxer, or end-to-end behavior change.
-
-Run it via `make qa` (supports `QA_MUXERS=hc,rex,herdr,tuios`,
-`QA_NETS=clean,slow`, `QA_RACE=1`) or `bin/qaharness` directly; the review
-subagent can run it as part of its pass.
-
-## 6. Pull request (the default)
-
-PR-first, unless the user explicitly says "commit and deploy" / "merge":
+PR-first, unless the user explicitly says "commit and deploy" / "merge".
+Prepare visual evidence (when applicable) and **open the PR before launching
+the independent review subagent**, so the reviewer can inspect the entire PR —
+code diff, PR description, and before/after screenshots — together:
 
 ```sh
 cd ../tunn.sh.worktrees/<name>
@@ -98,8 +68,8 @@ git push -u origin <branch>
 gh pr create --base master --title "..." --body "..."
 ```
 
-Report the PR URL and **stop** — no merge, no deploy. Keep the PR body honest
-about anything unverified.
+Keep the PR body honest about anything unverified. Do **not** report the PR as
+ready or merge until Step 6 passes clean.
 
 ### Nothing unpublished
 
@@ -112,15 +82,16 @@ Commit messages count too — a message outlives the change.
 
 ### Visual checks & screenshots
 
-**Do this proactively — do not wait for the user to ask.** Attach screenshots or
-GIFs to the PR, and never commit binaries to the repo.
+**Do this proactively before review — do not wait for the user to ask.** Attach
+screenshots or GIFs to the PR so both the independent review subagent and the
+user can inspect them, and never commit binaries to the repo.
 
 - **Flutter UI / layout / rendering / scroll changes (required):** render
   before/after offscreen screenshots (e.g. a temporary widget test using
   `matchesGoldenFile` with `--update-goldens`, loading bundled fonts inside
   `tester.runAsync` so text renders cleanly, then removing the temporary test
-  file) and embed them in a Before / After table in the PR body before
-  reporting the PR.
+  file) and embed them in a Before / After table in the PR body **before**
+  handing the PR to the review subagent.
 - **TUI / CLI user-visible flows (optional):** run the real thing by hand and
   record a short **GIF** so reviewers can watch it too. Drive a throwaway local
   relay with throwaway keys — never a real room or key:
@@ -154,6 +125,47 @@ SHA=$(git -C "/tmp/gist-${GIST_ID}" rev-parse HEAD)
 
 Embed each file in the PR body as
 `![after](https://gist.githubusercontent.com/<user>/<gist-id>/raw/<sha>/after.png)`.
+
+## 6. Independent review & QA gate (loop until clean)
+
+On any non-trivial change, run two explicit checks against the opened PR before
+reporting it ready (or merging) — do not wait for the user to ask:
+
+### Independent review subagent
+
+After unit tests pass, visual screenshots are captured (when applicable), and
+the PR is open, launch a **separate, fresh subagent** (not the implementer) and
+hand it the **entire PR** (PR number/URL, worktree diff `git diff master...HEAD`,
+and before/after screenshot paths/links). Ask it to review critically for
+correctness, regressions, visual issues, edge cases, boundary / dependency
+leaks, and missing tests.
+
+**Treat `implement/fix → update PR & screenshots → review subagent` as a loop:**
+if the review finds real code or visual issues, fix them (via the implementer or
+inline for small tweaks), re-run tests, refresh the PR (and before/after
+screenshots if visuals changed), and run another independent review pass. Repeat
+until the review comes back clean with no blocking findings — never report the
+PR ready or merge with unresolved review issues. Skip only for trivial doc or
+one-line edits.
+
+### Cross-stack QA (`qaharness`) decision
+
+Explicitly judge whether `e2e/qaharness` applies, and record the decision (pass
+summary or one-line skip reason) in the PR body:
+
+- **Run it** when the change touches the live end-to-end path: `internal/node`
+  (muxers, `sshd`, `session`, `ctrl`, `direct`, `resume`, `agents`),
+  `internal/dial`, `cmd/libtunn`, `internal/server` relay/info/watch, or client
+  transport / reconnect / control-channel layers.
+- **Skip it** for pure UI/layout work, docs, or isolated refactors with no live
+  transport, muxer, or end-to-end behavior change.
+
+Run it via `make qa` (supports `QA_MUXERS=hc,rex,herdr,tuios`,
+`QA_NETS=clean,slow`, `QA_RACE=1`) or `bin/qaharness` directly; the review
+subagent can run it as part of its pass.
+
+Once the review loop and QA gate are clean, report the PR URL and **stop** — no
+merge, no deploy.
 
 ### Merging (only when told)
 
