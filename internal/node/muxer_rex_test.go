@@ -1193,7 +1193,7 @@ func TestRexTabActions(t *testing.T) {
 	rex := term{shell: "rex attach -s session:demo", unit: "block:1"}
 
 	// SelectTab is identity and makes no RPCs or subprocesses.
-	next, err := muxerTabAction(ctx, rex, "select", "block:2", "", "")
+	next, err := muxerTabAction(ctx, rex, tabRequest{Action: "select", ID: "block:2"})
 	if err != nil || next != "block:2" {
 		t.Fatalf("select = (%q, %v), want (block:2, nil)", next, err)
 	}
@@ -1202,7 +1202,7 @@ func TestRexTabActions(t *testing.T) {
 	}
 
 	// NewTab with empty harness opens a plain shell window via session.new_window.
-	next, err = muxerTabAction(ctx, rex, "new", "", "not-a-dir", "")
+	next, err = muxerTabAction(ctx, rex, tabRequest{Action: "new", Cwd: "not-a-dir"})
 	if err != nil || next != "block:new-1" {
 		t.Fatalf("new plain = (%q, %v), want (block:new-1, nil)", next, err)
 	}
@@ -1213,7 +1213,7 @@ func TestRexTabActions(t *testing.T) {
 		{"antigravity", "agy", "block:new-3"},
 	} {
 		fs.clearCalls()
-		next, err = muxerTabAction(ctx, rex, "new", "", "ignored", tc.harness)
+		next, err = muxerTabAction(ctx, rex, tabRequest{Action: "new", Workspace: "ignored", Harness: tc.harness})
 		if err != nil || next != tc.wantUnit {
 			t.Fatalf("new %s = (%q, %v), want (%q, nil)", tc.harness, next, err, tc.wantUnit)
 		}
@@ -1241,14 +1241,14 @@ func TestRexTabActions(t *testing.T) {
 	}
 
 	// NewTab falls back to q.unit when server response carries no block ID.
-	next, err = muxerTabAction(ctx, rex, "new", "", "", "")
+	next, err = muxerTabAction(ctx, rex, tabRequest{Action: "new"})
 	if err != nil || next != "block:1" {
 		t.Fatalf("new fallback = (%q, %v), want (block:1, nil)", next, err)
 	}
 
 	// CloseTab of a non-active block calls block.close and preserves q.unit.
 	fs.clearCalls()
-	next, err = muxerTabAction(ctx, rex, "close", "block:2", "", "")
+	next, err = muxerTabAction(ctx, rex, tabRequest{Action: "close", ID: "block:2"})
 	if err != nil || next != "block:1" {
 		t.Fatalf("close non-active = (%q, %v), want (block:1, nil)", next, err)
 	}
@@ -1264,7 +1264,7 @@ func TestRexTabActions(t *testing.T) {
 
 	// Unknown harness fails before any RPC.
 	fs.clearCalls()
-	if _, err := muxerTabAction(ctx, rex, "new", "", "", "gpt"); err == nil {
+	if _, err := muxerTabAction(ctx, rex, tabRequest{Action: "new", Harness: "gpt"}); err == nil {
 		t.Error("rex accepted an unknown harness")
 	}
 	if len(fs.recordedCalls()) != 0 {
@@ -1291,7 +1291,7 @@ func TestRexCloseTabNeighbourSelection(t *testing.T) {
 		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
 
 		rex := term{shell: "rex attach -s session:demo", unit: "block:1"}
-		next, err := muxerTabAction(ctx, rex, "close", "block:1", "", "")
+		next, err := muxerTabAction(ctx, rex, tabRequest{Action: "close", ID: "block:1"})
 		if err != nil || next != "block:2" {
 			t.Fatalf("close active = (%q, %v), want (block:2, nil)", next, err)
 		}
@@ -1306,7 +1306,7 @@ func TestRexCloseTabNeighbourSelection(t *testing.T) {
 		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
 
 		rex := term{shell: "rex attach -s session:demo", unit: "block:only"}
-		next, err := muxerTabAction(ctx, rex, "close", "block:only", "", "")
+		next, err := muxerTabAction(ctx, rex, tabRequest{Action: "close", ID: "block:only"})
 		if err != nil || next != "" {
 			t.Fatalf("close last = (%q, %v), want (\"\", nil)", next, err)
 		}
@@ -1325,7 +1325,7 @@ func TestRexCloseTabNeighbourSelection(t *testing.T) {
 		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
 
 		rex := term{shell: "rex attach", unit: "block:1"}
-		next, err := muxerTabAction(ctx, rex, "close", "block:1", "", "")
+		next, err := muxerTabAction(ctx, rex, tabRequest{Action: "close", ID: "block:1"})
 		if err != nil || next != "block:2" {
 			t.Fatalf("close cross-session = (%q, %v), want (block:2, nil)", next, err)
 		}
@@ -1342,7 +1342,7 @@ func TestRexNewTabZeroSessions(t *testing.T) {
 	ctx := context.Background()
 	rex := term{shell: "rex attach"}
 
-	next, err := muxerTabAction(ctx, rex, "new", "", "", "claude")
+	next, err := muxerTabAction(ctx, rex, tabRequest{Action: "new", Harness: "claude"})
 	if err != nil || next != "block:init-1" {
 		t.Fatalf("new claude = (%q, %v), want (block:init-1, nil)", next, err)
 	}
@@ -1630,9 +1630,10 @@ func TestRexTabsCwdAndWorkspaceFallback(t *testing.T) {
 	}
 }
 
-// TestRexNewTabWorkspaceCwd verifies NewTab forwards an existing directory
-// workspace as options.cwd for both session.new_window and session.create.
-func TestRexNewTabWorkspaceCwd(t *testing.T) {
+// TestRexNewTabCwd verifies NewTab forwards an existing directory cwd as
+// options.cwd for both session.new_window and session.create, and ignores
+// Workspace even when it names an existing directory.
+func TestRexNewTabCwd(t *testing.T) {
 	workDir := t.TempDir()
 
 	t.Run("existing session", func(t *testing.T) {
@@ -1641,7 +1642,7 @@ func TestRexNewTabWorkspaceCwd(t *testing.T) {
 		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
 
 		rex := term{shell: "rex attach -s session:demo"}
-		if _, err := muxerTabAction(context.Background(), rex, "new", "", workDir, "claude"); err != nil {
+		if _, err := muxerTabAction(context.Background(), rex, tabRequest{Action: "new", Cwd: workDir, Harness: "claude"}); err != nil {
 			t.Fatalf("new with cwd: %v", err)
 		}
 		var saw bool
@@ -1662,12 +1663,33 @@ func TestRexNewTabWorkspaceCwd(t *testing.T) {
 		}
 	})
 
+	t.Run("workspace ignored", func(t *testing.T) {
+		fs := newFakeRexServer(t)
+		fs.addSession(&fakeRexSession{SessionID: "session:demo", Label: "demo"})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+
+		rex := term{shell: "rex attach -s session:demo"}
+		if _, err := muxerTabAction(context.Background(), rex, tabRequest{Action: "new", Workspace: workDir}); err != nil {
+			t.Fatalf("new with workspace only: %v", err)
+		}
+		for _, c := range fs.recordedCalls() {
+			if c.Method != "session.new_window" {
+				continue
+			}
+			layout, _ := c.Payload["layout"].(map[string]any)
+			blk, _ := layout["block"].(map[string]any)
+			if opts, ok := blk["options"].(map[string]any); ok && opts["cwd"] != nil {
+				t.Fatalf("session.new_window must ignore Workspace, got options=%+v", opts)
+			}
+		}
+	})
+
 	t.Run("zero sessions", func(t *testing.T) {
 		fs := newFakeRexServer(t)
 		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
 
 		rex := term{shell: "rex attach"}
-		if _, err := muxerTabAction(context.Background(), rex, "new", "", workDir, ""); err != nil {
+		if _, err := muxerTabAction(context.Background(), rex, tabRequest{Action: "new", Cwd: workDir}); err != nil {
 			t.Fatalf("new zero-session with cwd: %v", err)
 		}
 		var saw bool

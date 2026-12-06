@@ -158,6 +158,79 @@ void main() {
       await _settle();
     });
 
+    test(
+      'newTab placeholder groups by cwd for folder-grouped muxers and by workspace when both are set',
+      () async {
+        final rexSession = _GatedAuxSession(
+          muxer: 'rex',
+          tabs: const [
+            TerminalTab(
+              id: 'b1',
+              title: 'zsh',
+              workspace: '/work/alpha',
+              workspaceLabel: 'alpha',
+              active: true,
+            ),
+            TerminalTab(
+              id: 'b2',
+              title: 'vim',
+              workspace: '/work/beta',
+              workspaceLabel: 'beta',
+            ),
+          ],
+        );
+        final rexController = await _connected(rexSession);
+        rexSession.holdTabs = true;
+
+        final rexDone = rexController.newTab(
+          cwd: '/work/alpha',
+          harness: 'codex',
+        );
+        expect(rexController.tabs, hasLength(3));
+        expect(rexController.tabs[1].workspace, '/work/alpha');
+        expect(rexController.tabs[1].workspaceLabel, 'alpha');
+        expect(rexController.tabs[1].title, 'codex');
+        expect(rexSession.pendingTabs.single.$3, isNull);
+        expect(rexSession.pendingTabs.single.$4, '/work/alpha');
+        rexSession.releaseTab();
+        expect(await rexDone, isTrue);
+
+        final herdrSession = _GatedAuxSession(
+          muxer: 'herdr',
+          tabs: const [
+            TerminalTab(
+              id: '1',
+              title: 'a',
+              workspace: 'w1',
+              workspaceLabel: 'web',
+              active: true,
+            ),
+            TerminalTab(
+              id: '2',
+              title: 'b',
+              workspace: 'w2',
+              workspaceLabel: 'api',
+            ),
+          ],
+        );
+        final herdrController = await _connected(herdrSession);
+        herdrSession.holdTabs = true;
+
+        final herdrDone = herdrController.newTab(
+          workspace: 'w1',
+          cwd: '/work/alpha',
+          harness: 'claude',
+        );
+        expect(herdrController.tabs, hasLength(3));
+        expect(herdrController.tabs[1].workspace, 'w1');
+        expect(herdrController.tabs[1].workspaceLabel, 'web');
+        expect(herdrSession.pendingTabs.single.$3, 'w1');
+        expect(herdrSession.pendingTabs.single.$4, '/work/alpha');
+        herdrSession.releaseTab();
+        expect(await herdrDone, isTrue);
+      },
+    );
+
     test('a refused new tab rolls the placeholder back', () async {
       final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
@@ -458,7 +531,14 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
 
   final List<(TermState, Completer<TermState?>)> pendingStates = [];
   final List<
-    (TerminalTabAction, String?, String?, String?, Completer<TermState?>)
+    (
+      TerminalTabAction,
+      String?,
+      String?,
+      String?,
+      String?,
+      Completer<TermState?>,
+    )
   >
   pendingTabs = [];
 
@@ -470,14 +550,13 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   }
 
   void releaseTab({bool refuse = false}) {
-    final (action, id, workspace, harness, completer) = pendingTabs.removeAt(
-      0,
-    );
+    final (action, id, workspace, cwd, harness, completer) = pendingTabs
+        .removeAt(0);
     if (refuse) {
       completer.complete(null);
       return;
     }
-    _apply(action, id, workspace, harness);
+    _apply(action, id, workspace, cwd, harness);
     completer.complete(_state);
   }
 
@@ -491,17 +570,21 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action,
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   ) {
     switch (action) {
       case TerminalTabAction.select:
         tabs = [for (final tab in tabs) tab.copyWith(active: tab.id == id)];
       case TerminalTabAction.newTab:
-        final label = workspace == null
+        final space = (workspace != null && workspace.isNotEmpty)
+            ? workspace
+            : (cwd ?? '');
+        final label = space.isEmpty
             ? ''
             : tabs
                   .firstWhere(
-                    (tab) => tab.workspace == workspace,
+                    (tab) => tab.workspace == space,
                     orElse: () => const TerminalTab(id: '', title: ''),
                   )
                   .workspaceLabel;
@@ -510,7 +593,7 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
           TerminalTab(
             id: '${tabs.length + 1}',
             title: 'new',
-            workspace: workspace ?? '',
+            workspace: space,
             workspaceLabel: label,
             active: true,
           ),
@@ -545,17 +628,18 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   }) {
     if (failTabs) {
       throw StateError('the node dropped the tab action');
     }
     if (!holdTabs) {
-      _apply(action, id, workspace, harness);
+      _apply(action, id, workspace, cwd, harness);
       return Future.value(_state);
     }
     final completer = Completer<TermState?>();
-    pendingTabs.add((action, id, workspace, harness, completer));
+    pendingTabs.add((action, id, workspace, cwd, harness, completer));
     return completer.future;
   }
 

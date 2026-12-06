@@ -89,15 +89,15 @@ func (hcMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, erro
 // NewTab starts a new terminal via hcHub (`terminal.run` RPC), starting the
 // local core once via `hc server start` when no socket exists and HC_SOCKET is
 // unset. Returns the created terminal's address.
-func (hcMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
-	if _, err := harnessCommand(harness); err != nil {
+func (hcMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
+	if _, err := harnessCommand(opts.Harness); err != nil {
 		return q.unit, err
 	}
 	sock, err := hcEnsureSocket(ctx)
 	if err != nil {
 		return q.unit, err
 	}
-	return hcHubFor(sock).NewTab(ctx, q, workspace, harness)
+	return hcHubFor(sock).NewTab(ctx, q, opts.Cwd, opts.Harness)
 }
 
 // CloseTab ends the terminal's program via hcHub (`terminal.kill` RPC).

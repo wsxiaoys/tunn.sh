@@ -76,7 +76,7 @@ func herdrPickSession(t *testing.T, layout string) (*session, *[]string) {
 // do one direction at a time.
 func TestHerdrSelectWalksToThePickedPane(t *testing.T) {
 	s, calls := herdrPickSession(t, herdrLayoutM6)
-	if err := s.tabAction("select", "w1F:p6N", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w1F:p6N"}); err != nil {
 		t.Fatal(fmt.Sprintf("select: %v", err))
 	}
 	focusTab := "herdr tab focus w1F:t4K"
@@ -101,7 +101,7 @@ func TestHerdrSelectWalksToThePickedPane(t *testing.T) {
 // is the one herdr already has focused.
 func TestHerdrSelectLeavesAFocusedPickAlone(t *testing.T) {
 	s, calls := herdrPickSession(t, herdrLayoutN6)
-	if err := s.tabAction("select", "w1F:p6N", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w1F:p6N"}); err != nil {
 		t.Fatal(fmt.Sprintf("select: %v", err))
 	}
 	for _, c := range *calls {

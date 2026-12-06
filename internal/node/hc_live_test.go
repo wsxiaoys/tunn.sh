@@ -164,7 +164,7 @@ func TestHCLiveHubAndEvents(t *testing.T) {
 	}
 
 	// Verify NewTab creates a terminal in workDir via RPC and appears in Tabs.
-	tNew, err := (hcMuxer{}).NewTab(ctx, muxQuery{shell: "hc attach"}, workDir, "")
+	tNew, err := (hcMuxer{}).NewTab(ctx, muxQuery{shell: "hc attach"}, NewTabOpts{Cwd: workDir})
 	if err != nil || tNew == "" {
 		t.Fatalf("NewTab = (%q, %v)", tNew, err)
 	}
@@ -274,7 +274,7 @@ func TestHCLiveStreamAndRunProto(t *testing.T) {
 	waitOutput(t, ch, "LIVE_PING_1")
 
 	// Switch to t2: emits protoSwitchReset and delivers t2 output & input.
-	if err := s.tabAction("select", t2, "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "select", ID: t2}); err != nil {
 		t.Fatalf("tabAction(select, %s): %v", t2, err)
 	}
 	waitOutput(t, ch, protoSwitchReset)
@@ -283,7 +283,7 @@ func TestHCLiveStreamAndRunProto(t *testing.T) {
 	waitOutput(t, ch, "LIVE_PING_2")
 
 	// Close active t2 -> retargets seamlessly to t1 without dropping SSH session.
-	if err := s.tabAction("close", t2, "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "close", ID: t2}); err != nil {
 		t.Fatalf("tabAction(close, %s): %v", t2, err)
 	}
 	waitAttachedUnit := func(want string) {
@@ -316,7 +316,7 @@ func TestHCLiveStreamAndRunProto(t *testing.T) {
 
 	// Create a new tab via tabAction("new"), then exit it spontaneously:
 	// unitFallbacker must keep the SSH session alive by falling back to t1.
-	if err := s.tabAction("new", "", workDir, ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "new", Cwd: workDir}); err != nil {
 		t.Fatalf("tabAction(new): %v", err)
 	}
 	s.mu.Lock()

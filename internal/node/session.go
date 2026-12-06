@@ -959,17 +959,17 @@ func (s *session) blur() error {
 
 // tabAction drives the tab action on this session's muxer, or fails when
 // there is none. Like state, it holds ptmxMu across the muxer query.
-func (s *session) tabAction(action, id, workspace, harness string) error {
+func (s *session) tabAction(req tabRequest) error {
 	s.ptmxMu.RLock()
 	defer s.ptmxMu.RUnlock()
-	if action == "close" {
+	if req.Action == "close" {
 		s.beginClose()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
-	next, err := muxerTabAction(ctx, s.term(), action, id, workspace, harness)
+	next, err := muxerTabAction(ctx, s.term(), req)
 	if err != nil {
-		if action == "close" {
+		if req.Action == "close" {
 			s.mu.Lock()
 			s.endCloseLocked()
 			s.mu.Unlock()
@@ -980,7 +980,7 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 	prev := s.selectedUnit
 	s.selectedUnit = next
 	var retarget protoStream
-	if next != "" && (action == "select" || ((action == "new" || action == "close") && next != prev)) {
+	if next != "" && (req.Action == "select" || ((req.Action == "new" || req.Action == "close") && next != prev)) {
 		if s.protoSwitch != nil {
 			// Replace any queued target and close the active stream so runProto
 			// immediately re-opens on the newly picked, created, or fallback unit.
@@ -992,7 +992,7 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 			retarget = s.proto
 		}
 	}
-	if action == "close" {
+	if req.Action == "close" {
 		s.endCloseLocked()
 	}
 	s.mu.Unlock()

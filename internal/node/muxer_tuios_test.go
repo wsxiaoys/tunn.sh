@@ -420,34 +420,41 @@ func TestTuiosFocusedCwd(t *testing.T) {
 // select, new-window (session- and workspace-scoped, harness after --) for a
 // new, and close-window for a close.
 func TestTuiosTabActions(t *testing.T) {
+	work := t.TempDir()
 	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
 	ctx := context.Background()
 	tu := term{shell: "tuios attach work", unit: "win-1"}
 
-	next, err := muxerTabAction(ctx, tu, "select", "win-2", "", "")
+	next, err := muxerTabAction(ctx, tu, tabRequest{Action: "select", ID: "win-2"})
 	if err != nil {
 		t.Fatalf("select: %v", err)
 	}
 	if next != "win-1" {
 		t.Errorf("select nextUnit = %q, want %q", next, "win-1")
 	}
-	if _, err := muxerTabAction(ctx, tu, "new", "", "", ""); err != nil {
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new"}); err != nil {
 		t.Fatalf("new plain: %v", err)
 	}
-	if _, err := muxerTabAction(ctx, tu, "new", "", "2", "claude"); err != nil {
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Workspace: "2", Harness: "claude"}); err != nil {
 		t.Fatalf("new claude: %v", err)
 	}
-	if _, err := muxerTabAction(ctx, tu, "new", "", "", "antigravity"); err != nil {
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Cwd: work}); err != nil {
+		t.Fatalf("new cwd only: %v", err)
+	}
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Workspace: "3", Cwd: work, Harness: "claude"}); err != nil {
+		t.Fatalf("new workspace+cwd+harness: %v", err)
+	}
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Cwd: "/no/such/tuios/dir", Harness: "antigravity"}); err != nil {
 		t.Fatalf("new antigravity: %v", err)
 	}
-	next, err = muxerTabAction(ctx, tu, "close", "win-2", "", "")
+	next, err = muxerTabAction(ctx, tu, tabRequest{Action: "close", ID: "win-2"})
 	if err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	if next != "" {
 		t.Errorf("close nextUnit = %q, want empty", next)
 	}
-	if _, err := muxerTabAction(ctx, tu, "new", "", "", "gpt"); err == nil {
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Harness: "gpt"}); err == nil {
 		t.Error("tuios accepted an unknown harness")
 	}
 
@@ -455,6 +462,8 @@ func TestTuiosTabActions(t *testing.T) {
 		"tuios focus-window -s work win-2",
 		"tuios new-window -s work",
 		"tuios new-window -s work --workspace 2 claude -- claude",
+		"tuios new-window -s work --cwd " + work,
+		"tuios new-window -s work --workspace 3 --cwd " + work + " claude -- claude",
 		"tuios new-window -s work antigravity -- agy",
 		"tuios close-window -s work win-2",
 	}

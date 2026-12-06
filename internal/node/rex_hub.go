@@ -848,9 +848,9 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	return tabs, cwd, nil
 }
 
-func rexShellBlockLayout(workspace, cmd string) map[string]any {
+func rexShellBlockLayout(cwd, cmd string) map[string]any {
 	opts := map[string]any{}
-	if d := dir(strings.TrimSpace(workspace)); d != "" {
+	if d := dir(strings.TrimSpace(cwd)); d != "" {
 		opts["cwd"] = d
 	}
 	if cmd != "" {
@@ -977,7 +977,7 @@ func (h *rexHub) listBlockIDs(scopeSession string) []string {
 // NewTab creates a new unfocused terminal window via session.new_window (or a
 // new session via session.create when no session exists yet) and returns the
 // created block ID.
-func (h *rexHub) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
+func (h *rexHub) NewTab(ctx context.Context, q muxQuery, cwd, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
@@ -992,7 +992,7 @@ func (h *rexHub) NewTab(ctx context.Context, q muxQuery, workspace, harness stri
 	if sess == "" {
 		sess = h.findBlockSession(ctx, hc, firstNonEmpty(q.unit, envLookup("REX_BLOCK")))
 	}
-	layout := rexShellBlockLayout(workspace, cmd)
+	layout := rexShellBlockLayout(cwd, cmd)
 
 	var raw json.RawMessage
 	if sess != "" {

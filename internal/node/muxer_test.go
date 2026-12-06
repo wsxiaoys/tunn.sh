@@ -375,14 +375,14 @@ func TestHerdrTabActions(t *testing.T) {
 	})
 	ctx := context.Background()
 	hd := term{shell: "herdr"}
-	for _, tc := range []struct{ action, id, ws string }{
-		{"select", "w1:p2", ""},
-		{"new", "", "w1"},
-		{"new", "", ""},
-		{"close", "w1:p1", ""},
+	for _, tc := range []tabRequest{
+		{Action: "select", ID: "w1:p2"},
+		{Action: "new", Workspace: "w1"},
+		{Action: "new"},
+		{Action: "close", ID: "w1:p1"},
 	} {
-		if _, err := muxerTabAction(ctx, hd, tc.action, tc.id, tc.ws, ""); err != nil {
-			t.Fatalf("%s %s: %v", tc.action, tc.id, err)
+		if _, err := muxerTabAction(ctx, hd, tc); err != nil {
+			t.Fatalf("%s %s: %v", tc.Action, tc.ID, err)
 		}
 	}
 	// A unit id is resolved to its tab (focus) and pane from a single
@@ -441,7 +441,7 @@ func TestNewTabHarness(t *testing.T) {
 				fn = func(string, []string) ([]byte, error) { return nil, nil }
 			}
 			calls := withRunLog(t, fn)
-			if _, err := muxerTabAction(context.Background(), term{shell: tc.shell}, "new", "", "w1F", tc.harness); err != nil {
+			if _, err := muxerTabAction(context.Background(), term{shell: tc.shell}, tabRequest{Action: "new", Workspace: "w1F", Harness: tc.harness}); err != nil {
 				t.Fatalf("new: %v", err)
 			}
 			if strings.Join(*calls, ", ") != strings.Join(tc.want, ", ") {
@@ -512,13 +512,13 @@ func TestZellijTabActions(t *testing.T) {
 	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
 	ctx := context.Background()
 	zl := term{shell: "zellij attach -c tunn"}
-	for _, tc := range []struct{ action, id string }{
-		{"select", "2"},
-		{"new", ""},
-		{"close", "2"},
+	for _, tc := range []tabRequest{
+		{Action: "select", ID: "2"},
+		{Action: "new"},
+		{Action: "close", ID: "2"},
 	} {
-		if _, err := muxerTabAction(ctx, zl, tc.action, tc.id, "", ""); err != nil {
-			t.Fatalf("%s: %v", tc.action, err)
+		if _, err := muxerTabAction(ctx, zl, tc); err != nil {
+			t.Fatalf("%s: %v", tc.Action, err)
 		}
 	}
 	want := []string{
@@ -537,19 +537,19 @@ func TestMuxerTabActionErrors(t *testing.T) {
 		return nil, nil
 	})
 	ctx := context.Background()
-	if _, err := muxerTabAction(ctx, term{shell: "bash -l"}, "select", "0", "", ""); err == nil {
+	if _, err := muxerTabAction(ctx, term{shell: "bash -l"}, tabRequest{Action: "select", ID: "0"}); err == nil {
 		t.Error("a plain shell accepted a tab action")
 	}
-	if _, err := muxerTabAction(ctx, term{shell: "zellij"}, "select", "", "", ""); err == nil {
+	if _, err := muxerTabAction(ctx, term{shell: "zellij"}, tabRequest{Action: "select"}); err == nil {
 		t.Error("select without an id was accepted")
 	}
-	if _, err := muxerTabAction(ctx, term{shell: "zellij"}, "nope", "0", "", ""); err == nil {
+	if _, err := muxerTabAction(ctx, term{shell: "zellij"}, tabRequest{Action: "nope", ID: "0"}); err == nil {
 		t.Error("an unknown action was accepted")
 	}
 	// An unknown harness must fail before any tab is created, whatever the
 	// muxer, so a mistyped name never leaves a dead tab behind.
 	for _, shell := range []string{"herdr", "zellij attach -c tunn"} {
-		if _, err := muxerTabAction(ctx, term{shell: shell}, "new", "", "w1F", "gpt"); err == nil {
+		if _, err := muxerTabAction(ctx, term{shell: shell}, tabRequest{Action: "new", Workspace: "w1F", Harness: "gpt"}); err == nil {
 			t.Errorf("%s accepted an unknown harness", shell)
 		}
 	}
@@ -672,12 +672,12 @@ func TestTabWireFields(t *testing.T) {
 	if _, ok := bare["workspace_label"]; ok {
 		t.Errorf("an unlabelled tab carried workspace_label: %s", b)
 	}
-	// The tab action request reads harness off both control channels.
+	// The tab action request reads workspace, cwd, and harness orthogonally.
 	var req tabRequest
-	if err := json.Unmarshal([]byte(`{"action":"new","workspace":"w1F","harness":"claude"}`), &req); err != nil {
+	if err := json.Unmarshal([]byte(`{"action":"new","workspace":"w1F","cwd":"/tmp/work","harness":"claude"}`), &req); err != nil {
 		t.Fatal(err)
 	}
-	if req.Harness != "claude" || req.Workspace != "w1F" {
+	if req.Action != "new" || req.Workspace != "w1F" || req.Cwd != "/tmp/work" || req.Harness != "claude" {
 		t.Errorf("tabRequest = %+v", req)
 	}
 }
@@ -925,14 +925,14 @@ func TestZellijSessionPropagation(t *testing.T) {
 	named := term{shell: "zellij attach -c work"}
 	_ = muxerCwd(ctx, named)
 	_, _, _ = (zellijMuxer{}).Tabs(ctx, named.muxQuery(true))
-	_, _ = muxerTabAction(ctx, named, "select", "1", "", "")
-	_, _ = muxerTabAction(ctx, named, "new", "", "", "claude")
-	_, _ = muxerTabAction(ctx, named, "close", "1", "", "")
+	_, _ = muxerTabAction(ctx, named, tabRequest{Action: "select", ID: "1"})
+	_, _ = muxerTabAction(ctx, named, tabRequest{Action: "new", Harness: "claude"})
+	_, _ = muxerTabAction(ctx, named, tabRequest{Action: "close", ID: "1"})
 
 	// Bare zellij (no session in --shell) omits -s.
 	bare := term{shell: "zellij"}
 	_ = muxerCwd(ctx, bare)
-	_, _ = muxerTabAction(ctx, bare, "select", "2", "", "")
+	_, _ = muxerTabAction(ctx, bare, tabRequest{Action: "select", ID: "2"})
 
 	want := []string{
 		"zellij -s work action list-panes --json",
@@ -1125,30 +1125,76 @@ func TestZellijTabsPaneCwd(t *testing.T) {
 	}
 }
 
+func TestHerdrNewTabWorkspaceAndCwd(t *testing.T) {
+	work := t.TempDir()
+	calls := withRunLog(t, func(string, []string) ([]byte, error) {
+		return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
+	})
+	ctx := context.Background()
+	hd := term{shell: "herdr"}
+
+	// Workspace only.
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Workspace: "w1F"}); err != nil {
+		t.Fatalf("new workspace only: %v", err)
+	}
+	// Cwd only.
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Cwd: work}); err != nil {
+		t.Fatalf("new cwd only: %v", err)
+	}
+	// Both workspace + cwd + harness together.
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Workspace: "w1F", Cwd: work, Harness: "claude"}); err != nil {
+		t.Fatalf("new workspace+cwd+harness: %v", err)
+	}
+	// Non-existent or relative cwd is ignored via dir().
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Workspace: "w1F", Cwd: "/no/such/directory/for/herdr"}); err != nil {
+		t.Fatalf("new missing cwd: %v", err)
+	}
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Cwd: "relative/path"}); err != nil {
+		t.Fatalf("new relative cwd: %v", err)
+	}
+
+	want := []string{
+		"herdr tab create --focus --workspace w1F",
+		"herdr tab create --focus --cwd " + work,
+		"herdr tab create --focus --workspace w1F --cwd " + work,
+		"herdr pane run w1F:p9 claude",
+		"herdr tab create --focus --workspace w1F",
+		"herdr tab create --focus",
+	}
+	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+		t.Errorf("ran %q, want %q", *calls, want)
+	}
+}
+
 func TestZellijNewTabCwd(t *testing.T) {
 	work := t.TempDir()
 	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
 	ctx := context.Background()
 	zl := term{shell: "zellij attach -c tunn"}
 
-	// Existing directory workspace passes --cwd for both plain and harness tabs.
-	if _, err := muxerTabAction(ctx, zl, "new", "", work, ""); err != nil {
+	// Existing directory cwd passes --cwd for both plain and harness tabs.
+	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Cwd: work}); err != nil {
 		t.Fatalf("new plain with cwd: %v", err)
 	}
-	if _, err := muxerTabAction(ctx, zl, "new", "", work, "claude"); err != nil {
+	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Cwd: work, Harness: "claude"}); err != nil {
 		t.Fatalf("new claude with cwd: %v", err)
 	}
-	// Non-path or non-existent workspace omits --cwd.
-	if _, err := muxerTabAction(ctx, zl, "new", "", "w1F", ""); err != nil {
-		t.Fatalf("new non-path workspace: %v", err)
+	// Workspace is ignored by zellij even if it names an existing directory.
+	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Workspace: work}); err != nil {
+		t.Fatalf("new workspace ignored: %v", err)
 	}
-	if _, err := muxerTabAction(ctx, zl, "new", "", "/no/such/directory/for/zellij", "codex"); err != nil {
-		t.Fatalf("new missing dir workspace: %v", err)
+	// Non-path or non-existent cwd omits --cwd.
+	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Cwd: "w1F"}); err != nil {
+		t.Fatalf("new non-path cwd: %v", err)
+	}
+	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Cwd: "/no/such/directory/for/zellij", Harness: "codex"}); err != nil {
+		t.Fatalf("new missing dir cwd: %v", err)
 	}
 
 	want := []string{
 		"zellij -s tunn action new-tab --cwd " + work,
 		"zellij -s tunn action new-tab --cwd " + work + " -- claude",
+		"zellij -s tunn action new-tab",
 		"zellij -s tunn action new-tab",
 		"zellij -s tunn action new-tab -- codex",
 	}

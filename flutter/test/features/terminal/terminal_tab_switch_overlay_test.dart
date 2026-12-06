@@ -94,6 +94,7 @@ class _SwitchableAuxSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   }) {
     if (action == TerminalTabAction.select && id != null) {

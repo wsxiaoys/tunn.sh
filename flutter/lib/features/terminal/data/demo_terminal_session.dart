@@ -164,6 +164,7 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   }) async => null;
 

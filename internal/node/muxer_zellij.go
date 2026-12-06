@@ -305,13 +305,13 @@ func (zellijMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string
 	return q.unit, runMuxer(ctx, "zellij", zellijArgs(q.shell, "go-to-tab-by-id", id)...)
 }
 
-func (zellijMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
-	cmd, err := harnessCommand(harness)
+func (zellijMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
+	cmd, err := harnessCommand(opts.Harness)
 	if err != nil {
 		return q.unit, err
 	}
 	args := []string{"new-tab"}
-	if d := dir(strings.TrimSpace(workspace)); d != "" {
+	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
 		args = append(args, "--cwd", d)
 	}
 	if cmd != "" {

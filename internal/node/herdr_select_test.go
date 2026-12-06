@@ -68,13 +68,13 @@ func TestHerdrStateFollowsTheClientPick(t *testing.T) {
 	if got := activeUnitOf(ctx, s); got != "w1F:pA" {
 		t.Error(fmt.Sprintf("no pick yet: active unit = %q, want herdr's focused pane w1F:pA", got))
 	}
-	if err := s.tabAction("select", "w1F:pB", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w1F:pB"}); err != nil {
 		t.Fatal(fmt.Sprintf("select: %v", err))
 	}
 	if got := activeUnitOf(ctx, s); got != "w1F:pB" {
 		t.Error(fmt.Sprintf("after the pick: active unit = %q, want w1F:pB", got))
 	}
-	if err := s.tabAction("close", "w1F:pB", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "close", ID: "w1F:pB"}); err != nil {
 		t.Fatal(fmt.Sprintf("close: %v", err))
 	}
 	if got := activeUnitOf(ctx, s); got != "w1F:pA" {

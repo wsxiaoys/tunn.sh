@@ -123,6 +123,7 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   }) async => _closed
       ? null
@@ -130,6 +131,7 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
           action,
           id: id,
           workspace: workspace,
+          cwd: cwd,
           harness: harness,
         );
 

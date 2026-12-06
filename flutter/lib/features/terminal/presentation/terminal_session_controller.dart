@@ -1305,14 +1305,20 @@ class TerminalSessionController extends ChangeNotifier {
     return _runTabAction(TerminalTabAction.select, id: id);
   }
 
-  /// Opens a new tab; [workspace] scopes it to a herdr workspace and
-  /// [harness] starts a coding agent in it (`claude` / `codex` / `opencode` /
-  /// `pi`), empty for a plain shell.
+  /// Opens a new tab; [workspace] scopes it to a native workspace (`herdr` /
+  /// `tuios`), [cwd] sets the starting directory, and [harness] starts a coding
+  /// agent in it (`claude` / `codex` / `opencode` / `pi` / `antigravity`),
+  /// empty for a plain shell.
   ///
   /// A focused placeholder tab appears at once (after the last tab of its
-  /// workspace) so the `[N]` count and the tab list move on the tap; the
-  /// node's reply replaces it with the real tab, a refusal re-polls it away.
-  Future<bool> newTab({String? workspace, String? harness}) async {
+  /// workspace/folder group) so the `[N]` count and the tab list move on the
+  /// tap; the node's reply replaces it with the real tab, a refusal re-polls
+  /// it away.
+  Future<bool> newTab({
+    String? workspace,
+    String? cwd,
+    String? harness,
+  }) async {
     if (!isConnected) {
       return false;
     }
@@ -1323,7 +1329,9 @@ class TerminalSessionController extends ChangeNotifier {
     _expectedBlockedTabId = null;
     _clearTabSwitch(notify: false);
     if (_muxer.isNotEmpty) {
-      final space = workspace ?? '';
+      final space = (workspace != null && workspace.isNotEmpty)
+          ? workspace
+          : (cwd ?? '');
       final agent = harness ?? '';
       var label = '';
       var insertAt = _tabs.length;
@@ -1349,6 +1357,7 @@ class TerminalSessionController extends ChangeNotifier {
     return _runTabAction(
       TerminalTabAction.newTab,
       workspace: workspace,
+      cwd: cwd,
       harness: harness,
     );
   }
@@ -1410,6 +1419,7 @@ class TerminalSessionController extends ChangeNotifier {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   }) async {
     final aux = _aux;
@@ -1430,6 +1440,7 @@ class TerminalSessionController extends ChangeNotifier {
         action,
         id: id,
         workspace: workspace,
+        cwd: cwd,
         harness: harness,
       );
     } catch (_) {

@@ -40,6 +40,7 @@ Future<void> _pumpPanel(
             width: width,
             height: height,
             child: TerminalFilesPanel(
+              key: ValueKey(session),
               session: session,
               palette: AppPalette.catppuccin,
               brightness: Brightness.dark,
@@ -194,16 +195,37 @@ void main() {
         await tester.pumpAndSettle();
         expect(openedDir, '/home/u/zealt');
 
-        // Hidden for non-cwd muxers (herdr) and plain shells.
-        final herdrSession = _FakeFilesSession(
+        // Shown for native-workspace muxers (herdr, tuios) since they also
+        // support --cwd orthogonally.
+        for (final muxer in const ['herdr', 'tuios']) {
+          final muxerSession = _FakeFilesSession(
+            sftp: sftp,
+            cwdValue: '/home/u',
+            muxerValue: muxer,
+          );
+          addTearDown(muxerSession.dispose);
+          String? muxerDir;
+          await _pumpPanel(
+            tester,
+            session: muxerSession,
+            onOpenNewTabInDirectory: (dir) => muxerDir = dir,
+          );
+          expect(find.byKey(terminalFilesOpenTabKey), findsOneWidget);
+          await tester.tap(find.byKey(terminalFilesOpenTabKey));
+          await tester.pumpAndSettle();
+          expect(muxerDir, '/home/u');
+        }
+
+        // Hidden for unknown muxers and plain shells.
+        final unknownSession = _FakeFilesSession(
           sftp: sftp,
           cwdValue: '/home/u',
-          muxerValue: 'herdr',
+          muxerValue: 'screen',
         );
-        addTearDown(herdrSession.dispose);
+        addTearDown(unknownSession.dispose);
         await _pumpPanel(
           tester,
-          session: herdrSession,
+          session: unknownSession,
           onOpenNewTabInDirectory: (_) {},
         );
         expect(find.byKey(terminalFilesOpenTabKey), findsNothing);

@@ -287,13 +287,20 @@ class TerminalTabSwipeDetector extends StatelessWidget {
   }
 }
 
-/// Whether [muxer] interprets `workspace` on `tab new` as a directory path
-/// (`--cwd`). Native-workspace muxers (`herdr`, `tuios`) expect their own
-/// workspace identifiers instead.
+/// Whether [muxer] supports starting a new tab in a chosen working directory
+/// (`--cwd`).
 bool muxerSupportsCwdNewTab(String muxer) => switch (muxer
     .trim()
     .toLowerCase()) {
-  'rex' || 'hc' || 'zellij' => true,
+  'herdr' || 'tuios' || 'rex' || 'hc' || 'zellij' => true,
+  _ => false,
+};
+
+/// Whether [muxer] has native workspaces (`--workspace`) orthogonal to `--cwd`.
+bool muxerSupportsNativeWorkspaces(String muxer) => switch (muxer
+    .trim()
+    .toLowerCase()) {
+  'herdr' || 'tuios' => true,
   _ => false,
 };
 
@@ -356,7 +363,7 @@ Future<void> showTerminalNewTabSheet({
       recentFolders: recentFolders,
       onDirectorySelected: onDirectorySelected,
       startOnNewTab: true,
-      initialNewTabWorkspace: initialDirectory,
+      initialNewTabDirectory: initialDirectory,
     ),
   );
 }
@@ -416,8 +423,8 @@ enum _TabSelectorView { tabs, newTab, browseFolder }
 /// Hosts three in-place views without stacking nested modals:
 /// 1. The live tab list (grouped by workspace/folder when present) with a
 ///    persistent bottom quick-launch bar (`Shell`, default agent, `New in…`).
-/// 2. The New tab view: flat launch-target chips (`Shell` + installed agents)
-///    plus directory input / recent folder chips (for cwd-capable muxers) or
+/// 2. The New tab view: flat launch-target chips (`Shell` + installed agents),
+///    directory input / recent folder chips (for cwd-capable muxers), and
 ///    native workspace chips (`herdr`, `tuios`).
 /// 3. The SFTP folder browser backed by [TerminalSessionController.filesCache].
 class TerminalTabSelectorSheet extends StatefulWidget {
@@ -430,7 +437,7 @@ class TerminalTabSelectorSheet extends StatefulWidget {
     this.recentFolders = const [],
     this.onDirectorySelected,
     this.startOnNewTab = false,
-    this.initialNewTabWorkspace,
+    this.initialNewTabDirectory,
     super.key,
   });
 
@@ -442,7 +449,7 @@ class TerminalTabSelectorSheet extends StatefulWidget {
   final List<String> recentFolders;
   final ValueChanged<String>? onDirectorySelected;
   final bool startOnNewTab;
-  final String? initialNewTabWorkspace;
+  final String? initialNewTabDirectory;
 
   @override
   State<TerminalTabSelectorSheet> createState() =>
@@ -458,10 +465,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     lastUsedHarness: widget.lastUsedHarness,
   ).harness;
 
-  // The raw workspace fallback handed in when entering New tab (e.g. '' on a
-  // flat zellij list or null when zero tabs exist), used if the directory field
-  // is left blank.
-  String? _fallbackWorkspace;
   String? _selectedNativeWorkspace;
   String? _home;
   bool _homeResolveStarted = false;
@@ -470,12 +473,17 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   final TextEditingController _dirController = TextEditingController();
 
   bool get _supportsCwd => muxerSupportsCwdNewTab(widget.session.muxer);
+  bool get _supportsNativeWorkspaces =>
+      muxerSupportsNativeWorkspaces(widget.session.muxer);
 
   @override
   void initState() {
     super.initState();
     if (widget.startOnNewTab) {
-      _prepareNewTab(workspace: widget.initialNewTabWorkspace);
+      _prepareNewTab(
+        workspace: _quickLaunchWorkspace(),
+        cwd: widget.initialNewTabDirectory,
+      );
     }
   }
 
@@ -526,21 +534,40 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   }
 
   String? _quickLaunchWorkspace() {
+    if (!_supportsNativeWorkspaces) {
+      return null;
+    }
     final activeWorkspace = widget.session.activeTab?.workspace;
     if (activeWorkspace != null && activeWorkspace.isNotEmpty) {
       return activeWorkspace;
     }
-    if (_supportsCwd) {
-      final cwd = widget.session.cwd;
-      if (cwd != null && cwd.startsWith('/')) {
-        return normalizeFolderPath(cwd);
-      }
-    }
-    return activeWorkspace;
+    return null;
   }
 
-  void _prepareNewTab({String? workspace}) {
-    _fallbackWorkspace = workspace;
+  String? _quickLaunchCwd() {
+    if (!_supportsCwd) {
+      return null;
+    }
+    if (!_supportsNativeWorkspaces) {
+      final activeWorkspace = widget.session.activeTab?.workspace ?? '';
+      if (activeWorkspace.startsWith('/')) {
+        final normalized = normalizeFolderPath(activeWorkspace);
+        if (normalized.isNotEmpty) {
+          return normalized;
+        }
+      }
+    }
+    final cwd = widget.session.cwd ?? '';
+    if (cwd.startsWith('/')) {
+      final normalized = normalizeFolderPath(cwd);
+      if (normalized.isNotEmpty) {
+        return normalized;
+      }
+    }
+    return null;
+  }
+
+  void _prepareNewTab({String? workspace, String? cwd}) {
     _userEditedDir = false;
     _selectedHarness = defaultNewTabHarness(
       widget.session,
@@ -548,24 +575,14 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     ).harness;
     if (_supportsCwd) {
       _ensureHomeResolved();
-      var initialDir = '';
-      if (workspace != null && workspace.startsWith('/')) {
-        initialDir = normalizeFolderPath(workspace);
-      } else {
-        final activeWs = widget.session.activeTab?.workspace ?? '';
-        if (activeWs.startsWith('/')) {
-          initialDir = normalizeFolderPath(activeWs);
-        } else {
-          final cwd = widget.session.cwd ?? '';
-          if (cwd.startsWith('/')) {
-            initialDir = normalizeFolderPath(cwd);
-          }
-        }
-      }
+      final initialDir = (cwd != null && cwd.startsWith('/'))
+          ? normalizeFolderPath(cwd)
+          : (_quickLaunchCwd() ?? '');
       _setDirectoryText(
         initialDir.isEmpty ? '' : tildePath(initialDir, _home ?? ''),
       );
-    } else {
+    }
+    if (_supportsNativeWorkspaces) {
       final groups = groupTerminalTabs(widget.session.tabs);
       final named = [
         for (final g in groups)
@@ -578,19 +595,25 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       } else if (named.isNotEmpty) {
         _selectedNativeWorkspace = named.first;
       } else {
-        _selectedNativeWorkspace = workspace;
+        _selectedNativeWorkspace = null;
       }
+    } else {
+      _selectedNativeWorkspace = null;
     }
   }
 
-  void _openNewTabView({String? workspace}) {
+  void _openNewTabView({String? workspace, String? cwd}) {
     setState(() {
-      _prepareNewTab(workspace: workspace);
+      _prepareNewTab(workspace: workspace, cwd: cwd);
       _view = _TabSelectorView.newTab;
     });
   }
 
-  void _launch({required String harness, required String? workspace}) {
+  void _launch({
+    required String harness,
+    required String? workspace,
+    required String? cwd,
+  }) {
     if (_submitting) {
       return;
     }
@@ -598,8 +621,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     if (harness.isNotEmpty) {
       widget.onHarnessSelected?.call(harness);
     }
-    if (_supportsCwd && workspace != null && workspace.startsWith('/')) {
-      final normalized = normalizeFolderPath(workspace);
+    if (_supportsCwd && cwd != null && cwd.startsWith('/')) {
+      final normalized = normalizeFolderPath(cwd);
       if (normalized.isNotEmpty) {
         widget.onDirectorySelected?.call(normalized);
       }
@@ -607,17 +630,19 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     Navigator.of(context).pop();
     unawaited(
-      _runNewTab(messenger, workspace: workspace, harness: harness),
+      _runNewTab(messenger, workspace: workspace, cwd: cwd, harness: harness),
     );
   }
 
   Future<void> _runNewTab(
     ScaffoldMessengerState? messenger, {
     required String? workspace,
+    required String? cwd,
     required String harness,
   }) async {
     final ok = await widget.session.newTab(
       workspace: workspace,
+      cwd: cwd,
       harness: harness,
     );
     if (!ok) {
@@ -653,14 +678,16 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   }
 
   void _submitNewTab() {
-    String? workspace;
-    if (_supportsCwd) {
-      final expanded = expandTildePath(_dirController.text, _home);
-      workspace = expanded.isNotEmpty ? expanded : _fallbackWorkspace;
-    } else {
-      workspace = _selectedNativeWorkspace ?? _fallbackWorkspace;
-    }
-    _launch(harness: _selectedHarness, workspace: workspace);
+    final workspace =
+        _supportsNativeWorkspaces &&
+            (_selectedNativeWorkspace?.isNotEmpty ?? false)
+        ? _selectedNativeWorkspace
+        : null;
+    final expanded = _supportsCwd
+        ? expandTildePath(_dirController.text, _home)
+        : '';
+    final cwd = expanded.isNotEmpty ? expanded : null;
+    _launch(harness: _selectedHarness, workspace: workspace, cwd: cwd);
   }
 
   bool get _canPopSheet {
@@ -703,9 +730,11 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       add(folder);
     }
     add(widget.session.cwd);
-    for (final tab in widget.session.tabs) {
-      if (tab.workspace.startsWith('/')) {
-        add(tab.workspace);
+    if (!_supportsNativeWorkspaces) {
+      for (final tab in widget.session.tabs) {
+        if (tab.workspace.startsWith('/')) {
+          add(tab.workspace);
+        }
       }
     }
     add(_home);
@@ -838,8 +867,12 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                           label: group.label,
                           palette: palette,
                           brightness: brightness,
-                          onNewTab: () =>
-                              _openNewTabView(workspace: group.workspace),
+                          onNewTab: () => _supportsNativeWorkspaces
+                              ? _openNewTabView(
+                                  workspace: group.workspace,
+                                  cwd: _quickLaunchCwd(),
+                                )
+                              : _openNewTabView(cwd: group.workspace),
                         ),
                       for (final tab in group.tabs)
                         _TabRow(
@@ -874,6 +907,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                       onTap: () => _launch(
                         harness: defaultAgent.harness,
                         workspace: _quickLaunchWorkspace(),
+                        cwd: _quickLaunchCwd(),
                       ),
                     ),
                   ),
@@ -881,8 +915,10 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                 const SizedBox(width: 8),
                 TextButton(
                   key: terminalTabSelectorNewTabKey,
-                  onPressed: () =>
-                      _openNewTabView(workspace: _quickLaunchWorkspace()),
+                  onPressed: () => _openNewTabView(
+                    workspace: _quickLaunchWorkspace(),
+                    cwd: _quickLaunchCwd(),
+                  ),
                   style: TextButton.styleFrom(
                     foregroundColor: foreground,
                     padding: const EdgeInsets.symmetric(
@@ -949,12 +985,12 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         ? expandTildePath(_dirController.text, _home)
         : '';
 
-    final groups = _supportsCwd
-        ? const <TerminalTabGroup>[]
-        : [
+    final nativeGroups = _supportsNativeWorkspaces
+        ? [
             for (final g in groupTerminalTabs(session.tabs))
               if (g.workspace.isNotEmpty) g,
-          ];
+          ]
+        : const <TerminalTabGroup>[];
 
     return Column(
       key: terminalNewTabViewKey,
@@ -1145,7 +1181,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                       ),
                     ),
                   ],
-                ] else if (groups.isNotEmpty) ...[
+                ],
+                if (_supportsNativeWorkspaces && nativeGroups.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   _SectionLabel('WORKSPACE', color: muted),
                   const SizedBox(height: 8),
@@ -1153,23 +1190,24 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                     scrollDirection: Axis.horizontal,
                     child: Row(
                       children: [
-                        for (var i = 0; i < groups.length; i += 1) ...[
+                        for (var i = 0; i < nativeGroups.length; i += 1) ...[
                           if (i > 0) const SizedBox(width: 8),
                           _ChoiceChip(
                             key: terminalNewTabWorkspaceKey(
-                              groups[i].workspace,
+                              nativeGroups[i].workspace,
                             ),
-                            label: groups[i].label.isNotEmpty
-                                ? groups[i].label
-                                : groups[i].workspace,
+                            label: nativeGroups[i].label.isNotEmpty
+                                ? nativeGroups[i].label
+                                : nativeGroups[i].workspace,
                             selected:
-                                _selectedNativeWorkspace == groups[i].workspace,
+                                _selectedNativeWorkspace ==
+                                nativeGroups[i].workspace,
                             compact: true,
                             palette: palette,
                             brightness: brightness,
                             onTap: () => setState(
                               () => _selectedNativeWorkspace =
-                                  groups[i].workspace,
+                                  nativeGroups[i].workspace,
                             ),
                           ),
                         ],

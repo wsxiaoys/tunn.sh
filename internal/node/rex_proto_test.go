@@ -420,7 +420,7 @@ func TestSessionProtoSourcePumpResizeAndRetarget(t *testing.T) {
 	}
 
 	// Retarget to block:2 via tabAction("select").
-	if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+	if err := sess.tabAction(tabRequest{Action: "select", ID: "block:2"}); err != nil {
 		t.Fatalf("tabAction select: %v", err)
 	}
 	// Wait briefly for runProto to open block:2.
@@ -683,7 +683,7 @@ func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
 	}
 
 	// Queue a retarget to block:2 while s.proto is nil, then let source() return.
-	if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+	if err := sess.tabAction(tabRequest{Action: "select", ID: "block:2"}); err != nil {
 		t.Fatalf("tabAction select: %v", err)
 	}
 	close(src.release)
@@ -768,8 +768,8 @@ func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
 		b := units[(i+1)%len(units)]
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); _ = sess.tabAction("select", a, "", "") }()
-		go func() { defer wg.Done(); _ = sess.tabAction("select", b, "", "") }()
+		go func() { defer wg.Done(); _ = sess.tabAction(tabRequest{Action: "select", ID: a}) }()
+		go func() { defer wg.Done(); _ = sess.tabAction(tabRequest{Action: "select", ID: b}) }()
 		wg.Wait()
 		select {
 		case <-sess.done:
@@ -1353,7 +1353,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		waitOutput(t, ch, "[block:1]hi")
 
 		// Switching to block:2 emits protoSwitchReset (including CSI 3 J) + block:2 replay.
-		if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+		if err := sess.tabAction(tabRequest{Action: "select", ID: "block:2"}); err != nil {
 			t.Fatalf("tabAction select block:2: %v", err)
 		}
 		wantSwitch := protoSwitchReset + "SCREEN[block:2]\x1b[2;1H"
@@ -1393,7 +1393,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 
 		waitOutput(t, ch, protoAttachReset+rexAttachNotice)
 
-		if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+		if err := sess.tabAction(tabRequest{Action: "select", ID: "block:2"}); err != nil {
 			t.Fatalf("tabAction select block:2: %v", err)
 		}
 		waitOutput(t, ch, protoSwitchReset+rexAttachNotice)
@@ -1432,7 +1432,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 
 		waitOutput(t, ch, "SCREEN[block:1]")
 
-		if err := sess.tabAction("select", "block:2", "", ""); err != nil {
+		if err := sess.tabAction(tabRequest{Action: "select", ID: "block:2"}); err != nil {
 			t.Fatalf("select block:2: %v", err)
 		}
 		select {
@@ -1442,7 +1442,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		}
 
 		// Queue block:3 while block:2's Replay is still blocked, then unblock block:2.
-		if err := sess.tabAction("select", "block:3", "", ""); err != nil {
+		if err := sess.tabAction(tabRequest{Action: "select", ID: "block:3"}); err != nil {
 			t.Fatalf("select block:3: %v", err)
 		}
 		close(releaseB2)
@@ -1504,7 +1504,7 @@ func TestRunProtoRetargetsOnNewTab(t *testing.T) {
 	waitOutput(t, ch, protoAttachReset+"SCREEN[block:1]")
 
 	// Creating a new tab should update selectedUnit and retarget runProto.
-	if err := sess.tabAction("new", "", "", ""); err != nil {
+	if err := sess.tabAction(tabRequest{Action: "new"}); err != nil {
 		t.Fatalf("tabAction new: %v", err)
 	}
 	waitOutput(t, ch, protoSwitchReset+"SCREEN[block:new]")
@@ -1532,7 +1532,7 @@ func TestRunProtoRetargetsOnNewTab(t *testing.T) {
 
 	// When rex output lacks a block ID, NewTab falls back to q.unit and must
 	// not tear down the active stream.
-	if err := sess.tabAction("new", "", "", ""); err != nil {
+	if err := sess.tabAction(tabRequest{Action: "new"}); err != nil {
 		t.Fatalf("tabAction new (empty id): %v", err)
 	}
 	sess.mu.Lock()
@@ -1652,7 +1652,7 @@ func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 		}
 
 		// Close active block:1 while block:2 and block:3 remain.
-		if err := sess.tabAction("close", "block:1", "", ""); err != nil {
+		if err := sess.tabAction(tabRequest{Action: "close", ID: "block:1"}); err != nil {
 			t.Fatalf("tabAction close block:1: %v", err)
 		}
 		waitOutput(t, ch, protoSwitchReset+"SCREEN[block:2]")
@@ -1678,7 +1678,7 @@ func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 		src.mu.Lock()
 		st2 := src.streams["block:2"]
 		src.mu.Unlock()
-		if err := sess.tabAction("close", "block:3", "", ""); err != nil {
+		if err := sess.tabAction(tabRequest{Action: "close", ID: "block:3"}); err != nil {
 			t.Fatalf("tabAction close block:3: %v", err)
 		}
 		sess.mu.Lock()

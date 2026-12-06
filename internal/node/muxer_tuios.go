@@ -392,11 +392,12 @@ func (tuiosMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string,
 }
 
 // NewTab opens a new window in the session from --shell (`tuios new-window`),
-// in the named workspace when one is given (tuios numbers its workspaces). A
-// non-empty harness runs that coding agent in the new window. Clears any
-// remembered unit pick so tuios's own focus leads again.
-func (tuiosMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
-	cmd, err := harnessCommand(harness)
+// in the named workspace when one is given (tuios numbers its workspaces) and
+// in opts.Cwd when it names an existing absolute directory. A non-empty harness
+// runs that coding agent in the new window. Clears any remembered unit pick so
+// tuios's own focus leads again.
+func (tuiosMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
+	cmd, err := harnessCommand(opts.Harness)
 	if err != nil {
 		return q.unit, err
 	}
@@ -404,11 +405,14 @@ func (tuiosMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness str
 	if sess := tuiosSessionFlag(q.shell); sess != "" {
 		args = append(args, "-s", sess)
 	}
-	if ws := strings.TrimSpace(workspace); ws != "" {
+	if ws := strings.TrimSpace(opts.Workspace); ws != "" {
 		args = append(args, "--workspace", ws)
 	}
+	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
+		args = append(args, "--cwd", d)
+	}
 	if cmd != "" {
-		args = append(args, harness, "--", cmd)
+		args = append(args, opts.Harness, "--", cmd)
 	}
 	if err := runMuxer(ctx, "tuios", args...); err != nil {
 		return q.unit, err
