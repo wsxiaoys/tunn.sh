@@ -253,6 +253,194 @@ void main() {
       expect(await client.fetchState(), isNull);
       expect(transport.closeCount, 1);
     });
+
+    test('focus and blur send wire ops and tolerate unknown op without closing', () async {
+      final focusDone = client.focus();
+      await pumpEventQueue();
+      expect(transport.sentLines, [jsonEncode({'op': 'focus'})]);
+      transport.respond('{"error":"unknown op"}\n');
+      await focusDone;
+      expect(client.isClosed, isFalse);
+
+      final blurDone = client.blur();
+      await pumpEventQueue();
+      expect(transport.sentLines.last, jsonEncode({'op': 'blur'}));
+      transport.respond('{"error":"unknown op"}\n');
+      await blurDone;
+      expect(client.isClosed, isFalse);
+
+      // The channel remains open for subsequent state requests.
+      final stateFuture = client.fetchState();
+      await pumpEventQueue();
+      transport.respond('{"cwd":"/srv/workstation-a"}\n');
+      expect((await stateFuture)?.cwd, '/srv/workstation-a');
+    });
+
+    test('write error closes the client and notifies onClosed', () async {
+      var closedCount = 0;
+      final broken = _FakeTransport()..throwOnSend = true;
+      final c = TunnCtrlClient(
+        broken,
+        requestTimeout: const Duration(milliseconds: 200),
+        onClosed: () => closedCount += 1,
+      );
+      addTearDown(c.close);
+
+      expect(await c.fetchState(), isNull);
+      expect(c.isClosed, isTrue);
+      expect(closedCount, 1);
+      expect(broken.closeCount, 1);
+    });
+
+    test('stream error closes the client and notifies onClosed', () async {
+      var closedCount = 0;
+      final failing = _FakeTransport();
+      final c = TunnCtrlClient(
+        failing,
+        requestTimeout: const Duration(milliseconds: 200),
+        onClosed: () => closedCount += 1,
+      );
+      addTearDown(c.close);
+
+      final future = c.fetchState();
+      await pumpEventQueue();
+      failing.fail(StateError('broken pipe'));
+      expect(await future, isNull);
+      expect(c.isClosed, isTrue);
+      expect(closedCount, 1);
+    });
+  });
+
+  group('TunnCtrlChannel', () {
+    test('retries failed opens with bounded exponential backoff and recovers', () async {
+      var now = DateTime.utc(2026);
+      var openAttempts = 0;
+      var shouldFail = true;
+      late _FakeTransport liveTransport;
+
+      final channel = TunnCtrlChannel(
+        openTransport: () async {
+          openAttempts += 1;
+          if (shouldFail) {
+            throw StateError('forwardLocal rejected');
+          }
+          liveTransport = _FakeTransport();
+          return liveTransport;
+        },
+        clock: () => now,
+      );
+      addTearDown(channel.close);
+
+      // Expected backoff sequence: 1s, 2s, 4s, 8s, 15s (capped), 15s.
+      const expectedDelays = [
+        Duration(seconds: 1),
+        Duration(seconds: 2),
+        Duration(seconds: 4),
+        Duration(seconds: 8),
+        Duration(seconds: 15),
+        Duration(seconds: 15),
+      ];
+      for (var i = 0; i < expectedDelays.length; i++) {
+        expect(await channel.fetchState(), isNull);
+        expect(openAttempts, i + 1);
+        expect(channel.isBackedOff, isTrue);
+
+        // Just before backoff expires: suppressed, no extra open attempt.
+        now = now.add(expectedDelays[i] - const Duration(milliseconds: 1));
+        expect(await channel.fetchState(), isNull);
+        expect(openAttempts, i + 1);
+
+        // Once backoff expires, the next call retries.
+        now = now.add(const Duration(milliseconds: 1));
+      }
+
+      // Now the node accepts tunn.ctrl:0 -> recovers cleanly, never latched.
+      shouldFail = false;
+      final stateFuture = channel.fetchState();
+      await pumpEventQueue();
+      expect(openAttempts, expectedDelays.length + 1);
+      expect(channel.isBackedOff, isFalse);
+      liveTransport.respond('{"cwd":"/repo","muxer":"herdr","tabs":[]}\n');
+      final state = await stateFuture;
+      expect(state?.muxer, 'herdr');
+      expect(state?.cwd, '/repo');
+    });
+
+    test('resetBackoff allows an immediate retry without waiting', () async {
+      final now = DateTime.utc(2026);
+      var openAttempts = 0;
+      var failFirst = true;
+      late _FakeTransport liveTransport;
+
+      final channel = TunnCtrlChannel(
+        openTransport: () async {
+          openAttempts += 1;
+          if (failFirst) {
+            failFirst = false;
+            throw StateError('transient');
+          }
+          liveTransport = _FakeTransport();
+          return liveTransport;
+        },
+        clock: () => now,
+      );
+      addTearDown(channel.close);
+
+      expect(await channel.fetchState(), isNull);
+      expect(openAttempts, 1);
+      expect(channel.isBackedOff, isTrue);
+
+      channel.resetBackoff();
+      expect(channel.isBackedOff, isFalse);
+
+      final future = channel.fetchState();
+      await pumpEventQueue();
+      expect(openAttempts, 2);
+      liveTransport.respond('{"cwd":"/recovered"}\n');
+      expect((await future)?.cwd, '/recovered');
+    });
+
+    test('re-opens automatically after EOF or write error on an open client', () async {
+      final transports = <_FakeTransport>[];
+      final channel = TunnCtrlChannel(
+        openTransport: () async {
+          final t = _FakeTransport();
+          transports.add(t);
+          return t;
+        },
+      );
+      addTearDown(channel.close);
+
+      // First transport opens and serves one state.
+      final f1 = channel.fetchState();
+      await pumpEventQueue();
+      expect(transports, hasLength(1));
+      transports[0].respond('{"cwd":"/first"}\n');
+      expect((await f1)?.cwd, '/first');
+
+      // EOF on first transport clears _client.
+      await transports[0].eof();
+      await pumpEventQueue();
+
+      // Next call automatically opens a second transport.
+      final f2 = channel.fetchState();
+      await pumpEventQueue();
+      expect(transports, hasLength(2));
+      transports[1].respond('{"cwd":"/second"}\n');
+      expect((await f2)?.cwd, '/second');
+
+      // Write error on second transport clears _client too.
+      transports[1].throwOnSend = true;
+      expect(await channel.fetchState(), isNull);
+      await pumpEventQueue();
+
+      // Next call automatically opens a third transport.
+      final f3 = channel.fetchState();
+      await pumpEventQueue();
+      expect(transports, hasLength(3));
+      transports[2].respond('{"cwd":"/third"}\n');
+      expect((await f3)?.cwd, '/third');
+    });
   });
 
   group('TermState', () {
@@ -479,12 +667,16 @@ class _FakeTransport implements TunnCtrlTransport {
   final List<int> _raw = <int>[];
   final List<String> sentLines = <String>[];
   int closeCount = 0;
+  bool throwOnSend = false;
 
   @override
   Stream<List<int>> get incoming => _incoming.stream;
 
   @override
   void send(List<int> data) {
+    if (throwOnSend) {
+      throw StateError('broken channel');
+    }
     _raw.addAll(data);
     while (true) {
       final newline = _raw.indexOf(0x0a);
@@ -506,6 +698,8 @@ class _FakeTransport implements TunnCtrlTransport {
   }
 
   void respond(String text) => _incoming.add(utf8.encode(text));
+
+  void fail(Object error) => _incoming.addError(error);
 
   Future<void> eof() => _incoming.close();
 }

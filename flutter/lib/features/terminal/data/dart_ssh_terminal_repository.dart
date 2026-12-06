@@ -79,11 +79,10 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
 
   bool _closed = false;
   bool _shellEnded = false;
-  TunnCtrlClient? _ctrlClient;
-  Future<TunnCtrlClient?>? _ctrlOpening;
-  // A node too old to accept `tunn.ctrl:0` rejects the forward; remember that
-  // so the status bar polls stop asking instead of spamming forwardLocal.
-  bool _ctrlUnsupported = false;
+  late final TunnCtrlChannel _ctrlChannel = TunnCtrlChannel(
+    openTransport: () async =>
+        SshForwardChannelTransport(await client.forwardLocal('tunn.ctrl', 0)),
+  );
 
   @override
   bool get isAlive => !_closed && !client.isClosed && !_shellEnded;
@@ -116,7 +115,8 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
   }
 
   @override
-  Future<TermState?> fetchState() async => (await _ctrl())?.fetchState();
+  Future<TermState?> fetchState() async =>
+      _closed ? null : _ctrlChannel.fetchState();
 
   @override
   Future<TermState?> tabAction(
@@ -124,12 +124,38 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
     String? id,
     String? workspace,
     String? harness,
-  }) async => (await _ctrl())?.tabAction(
-    action,
-    id: id,
-    workspace: workspace,
-    harness: harness,
-  );
+  }) async => _closed
+      ? null
+      : _ctrlChannel.tabAction(
+          action,
+          id: id,
+          workspace: workspace,
+          harness: harness,
+        );
+
+  @override
+  Future<void> focus() async {
+    if (_closed) {
+      return;
+    }
+    await _ctrlChannel.focus();
+  }
+
+  @override
+  Future<void> blur() async {
+    if (_closed) {
+      return;
+    }
+    await _ctrlChannel.blur();
+  }
+
+  @override
+  void resetCtrlBackoff() {
+    if (_closed) {
+      return;
+    }
+    _ctrlChannel.resetBackoff();
+  }
 
   @override
   Future<ExecOutput> exec(
@@ -180,38 +206,6 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
     return DartSshSftpSession(client: client, sftp: sftp, closeClient: false);
   }
 
-  /// The lazily-opened control channel, or null when the node does not support
-  /// it. Opening is attempted once; a failure is remembered for the session.
-  Future<TunnCtrlClient?> _ctrl() {
-    if (_closed || _ctrlUnsupported) {
-      return Future<TunnCtrlClient?>.value();
-    }
-    final existing = _ctrlClient;
-    if (existing != null) {
-      return Future<TunnCtrlClient?>.value(existing);
-    }
-    return _ctrlOpening ??= _openCtrl().whenComplete(() {
-      _ctrlOpening = null;
-    });
-  }
-
-  Future<TunnCtrlClient?> _openCtrl() async {
-    try {
-      final channel = await client.forwardLocal('tunn.ctrl', 0);
-      if (_closed) {
-        unawaited(channel.close());
-        return null;
-      }
-      final created = TunnCtrlClient(SshForwardChannelTransport(channel));
-      _ctrlClient = created;
-      return created;
-    } catch (_) {
-      // Older nodes reject the direct-tcpip target; degrade silently.
-      _ctrlUnsupported = true;
-      return null;
-    }
-  }
-
   @override
   Future<void> close() async {
     if (_closed) {
@@ -219,11 +213,7 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
     }
 
     _closed = true;
-    final ctrl = _ctrlClient;
-    _ctrlClient = null;
-    if (ctrl != null) {
-      unawaited(ctrl.close());
-    }
+    unawaited(_ctrlChannel.close());
     shell.close();
     client.close();
     await client.done;

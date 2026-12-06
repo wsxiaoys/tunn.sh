@@ -82,9 +82,11 @@ class _TerminalPageState extends State<TerminalPage> {
   void initState() {
     super.initState();
     unawaited(WakelockPlus.enable());
+    _focusNode.addListener(_handleFocusNodeChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusedSession = widget.workspace.activeSession;
+      _focusedSession?.notifyFocus();
       _lastScopeKey =
           _focusedSession == null ? null : _scopeKeyOf(_focusedSession!);
       _focusTerminalIfDirect();
@@ -94,10 +96,18 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void dispose() {
     unawaited(WakelockPlus.disable());
+    _focusNode.removeListener(_handleFocusNodeChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
+    _focusedSession?.notifyBlur();
     _terminalScrollController.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _handleFocusNodeChanged() {
+    if (_focusNode.hasFocus) {
+      widget.workspace.activeSession?.notifyFocus();
+    }
   }
 
   String _scopeKeyOf(TerminalSessionController session) =>
@@ -148,7 +158,9 @@ class _TerminalPageState extends State<TerminalPage> {
       });
     }
     if (active == _focusedSession) return;
+    _focusedSession?.notifyBlur();
     _focusedSession = active;
+    active.notifyFocus();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusTerminalIfDirect();
     });
@@ -439,9 +451,12 @@ class _TerminalPageState extends State<TerminalPage> {
                 focusNode: _focusNode,
                 scrollController: _terminalScrollController,
                 readOnly: inputLineActive,
-                onTapTerminal: inputLineActive
-                    ? _dismissKeyboard
-                    : null,
+                onTapTerminal: () {
+                  activeSession.notifyFocus();
+                  if (inputLineActive) {
+                    _dismissKeyboard();
+                  }
+                },
                 onTapUrl: widget.onOpenBrowserUrl == null
                     ? null
                     : _handleTerminalUrlTap,

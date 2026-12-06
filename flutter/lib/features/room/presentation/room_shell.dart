@@ -160,6 +160,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       storage: widget.browserStorage,
     );
     _syncBrowserNodes();
+    _syncTerminalSnapshots();
     unawaited(_browserWorkspace.loadPersisted());
     _attachResumeCoordinator();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -180,6 +181,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _syncBrowserNodes();
+          _syncTerminalSnapshots();
         }
       });
       _syncSocksProxy();
@@ -262,6 +264,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
 
   void _onRoomControllerChanged() {
     _syncBrowserNodes();
+    _syncTerminalSnapshots();
     _syncSocksProxy();
     _syncInboxAcks();
     _syncRoomWatch();
@@ -271,6 +274,14 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _browserWorkspace.updateNodes(
       widget.roomController.room?.nodes ?? const <RoomNode>[],
     );
+  }
+
+  void _syncTerminalSnapshots() {
+    final room = widget.roomController.room;
+    if (room == null) {
+      return;
+    }
+    widget.workspaceController.syncRoomNodes(room.nodes);
   }
 
   void _syncInboxAcks() {
@@ -649,6 +660,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _syncRoomWatch();
     final session = widget.workspaceController.open(
       widget.roomController.hostFor(node),
+      snapshotAgents: node.agents,
     );
     final expectBlocked =
         initialTabId != null &&
@@ -706,7 +718,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       return;
     }
     session.beginTabSwitch(tabId, title: title);
-    if (session.isConnected && session.tabs.any((tab) => tab.id == tabId)) {
+    if (session.isConnected &&
+        !session.isUsingSnapshotTabs &&
+        session.tabs.any((tab) => tab.id == tabId)) {
       unawaited(session.selectTab(tabId));
       return;
     }
@@ -714,13 +728,20 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       session.refreshState();
     }
     void onSessionChanged() {
-      if (session.isConnected && session.tabs.any((tab) => tab.id == tabId)) {
+      if (session.isConnected &&
+          !session.isUsingSnapshotTabs &&
+          session.tabs.any((tab) => tab.id == tabId)) {
         _cancelPendingTabJump();
         if (session.activeTab?.id == tabId) {
           session.cancelTabSwitch();
         } else {
           unawaited(session.selectTab(tabId));
         }
+      } else if (session.isConnected &&
+          session.isCtrlDegraded &&
+          session.isUsingSnapshotTabs) {
+        _cancelPendingTabJump();
+        unawaited(session.selectTab(tabId));
       }
     }
 

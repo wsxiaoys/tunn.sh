@@ -164,6 +164,15 @@ class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
 
   @override
   Future<SftpSession> openSftp() async => throw UnimplementedError();
+
+  @override
+  Future<void> focus() async {}
+
+  @override
+  Future<void> blur() async {}
+
+  @override
+  void resetCtrlBackoff() {}
 }
 
 class _SingleSessionRepo implements SshTerminalRepository {

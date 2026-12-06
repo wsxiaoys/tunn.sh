@@ -78,6 +78,12 @@ const terminalTabAlertDotKey = Key('terminalTabAlertDot');
 /// One tab's agent status dot in the sheet.
 Key terminalTabStatusDotKey(String id) => Key('terminalTabStatusDot:$id');
 
+/// The subtle degraded-control-channel notice banner inside the tab sheet.
+const terminalTabDegradedNoticeKey = Key('terminalTabDegradedNotice');
+
+/// The inline tab-action failure banner inside the tab sheet.
+const terminalTabActionErrorKey = Key('terminalTabActionError');
+
 /// The dot colour for an agent [state], or null for [AgentState.idle]: a
 /// resting agent draws nothing, so only states worth a glance carry colour.
 Color? agentStatusColor(
@@ -303,6 +309,7 @@ Future<void> showTerminalTabSelector({
   List<String> recentFolders = const [],
   ValueChanged<String>? onDirectorySelected,
 }) {
+  session.clearTabActionFailure();
   return showModalBottomSheet<void>(
     context: context,
     useSafeArea: true,
@@ -597,10 +604,52 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         widget.onDirectorySelected?.call(normalized);
       }
     }
+    final messenger = ScaffoldMessenger.maybeOf(context);
     Navigator.of(context).pop();
     unawaited(
-      widget.session.newTab(workspace: workspace, harness: harness),
+      _runNewTab(messenger, workspace: workspace, harness: harness),
     );
+  }
+
+  Future<void> _runNewTab(
+    ScaffoldMessengerState? messenger, {
+    required String? workspace,
+    required String harness,
+  }) async {
+    final ok = await widget.session.newTab(
+      workspace: workspace,
+      harness: harness,
+    );
+    if (!ok) {
+      _showFailureSnackBar(
+        messenger,
+        widget.session.tabActionFailure ??
+            'Could not create tab: control channel unavailable',
+      );
+    }
+  }
+
+  Future<void> _selectTab(BuildContext context, TerminalTab tab) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    Navigator.of(context).pop();
+    if (tab.active) {
+      return;
+    }
+    final ok = await widget.session.selectTab(tab.id);
+    if (!ok) {
+      _showFailureSnackBar(
+        messenger,
+        widget.session.tabActionFailure ??
+            'Could not switch tab: control channel unavailable',
+      );
+    }
+  }
+
+  void _showFailureSnackBar(ScaffoldMessengerState? messenger, String message) {
+    if (messenger == null || !messenger.mounted) {
+      return;
+    }
+    messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _submitNewTab() {
@@ -723,6 +772,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     final tabs = session.tabs;
     final groups = groupTerminalTabs(tabs);
     final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
+    final degraded = session.isCtrlDegraded || session.isUsingSnapshotTabs;
+    final actionError = session.tabActionFailure;
     final defaultAgent = defaultNewTabHarness(
       session,
       lastUsedHarness: widget.lastUsedHarness,
@@ -743,6 +794,30 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
             ),
           ),
         ),
+        if (degraded)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: _SheetStatusBanner(
+              key: terminalTabDegradedNoticeKey,
+              icon: Icons.sync_problem_rounded,
+              color: palette.warningFor(brightness),
+              textColor: muted,
+              message: session.isUsingSnapshotTabs
+                  ? 'Control channel unavailable · showing room snapshot'
+                  : 'Control channel unavailable · retrying',
+            ),
+          ),
+        if (actionError != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: _SheetStatusBanner(
+              key: terminalTabActionErrorKey,
+              icon: Icons.error_outline_rounded,
+              color: palette.dangerFor(brightness),
+              textColor: foreground,
+              message: actionError,
+            ),
+          ),
         Flexible(
           child: tabs.isEmpty
               ? Padding(
@@ -771,13 +846,10 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                           tab: tab,
                           palette: palette,
                           brightness: brightness,
-                          onSelect: () {
-                            Navigator.of(context).pop();
-                            if (!tab.active) {
-                              unawaited(session.selectTab(tab.id));
-                            }
-                          },
-                          onClose: () => unawaited(session.closeTab(tab.id)),
+                          confirmCloseBeforeDismiss:
+                              session.isUsingSnapshotTabs,
+                          onSelect: () => unawaited(_selectTab(context, tab)),
+                          onClose: () => session.closeTab(tab.id),
                         ),
                     ],
                   ],
@@ -1401,11 +1473,56 @@ class _WorkspaceHeader extends StatelessWidget {
   }
 }
 
+class _SheetStatusBanner extends StatelessWidget {
+  const _SheetStatusBanner({
+    required this.icon,
+    required this.color,
+    required this.textColor,
+    required this.message,
+    super.key,
+  });
+
+  final IconData icon;
+  final Color color;
+  final Color textColor;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 15, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                color: textColor,
+                fontSize: 12,
+                height: 1.25,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _TabRow extends StatelessWidget {
   const _TabRow({
     required this.tab,
     required this.palette,
     required this.brightness,
+    required this.confirmCloseBeforeDismiss,
     required this.onSelect,
     required this.onClose,
   });
@@ -1413,8 +1530,9 @@ class _TabRow extends StatelessWidget {
   final TerminalTab tab;
   final AppPalette palette;
   final Brightness brightness;
+  final bool confirmCloseBeforeDismiss;
   final VoidCallback onSelect;
-  final VoidCallback onClose;
+  final Future<bool> Function() onClose;
 
   @override
   Widget build(BuildContext context) {
@@ -1432,7 +1550,10 @@ class _TabRow extends StatelessWidget {
     return Dismissible(
       key: ValueKey('dismiss:${tab.id}'),
       direction: pending ? DismissDirection.none : DismissDirection.endToStart,
-      onDismissed: (_) => onClose(),
+      confirmDismiss: confirmCloseBeforeDismiss ? (_) => onClose() : null,
+      onDismissed: confirmCloseBeforeDismiss
+          ? null
+          : (_) => unawaited(onClose()),
       background: Container(
         alignment: Alignment.centerRight,
         padding: const EdgeInsets.only(right: 20),
@@ -1522,7 +1643,7 @@ class _TabRow extends StatelessWidget {
                   IconButton(
                     key: terminalTabCloseKey(tab.id),
                     tooltip: 'Close tab',
-                    onPressed: pending ? null : onClose,
+                    onPressed: pending ? null : () => unawaited(onClose()),
                     icon: Icon(Icons.close_rounded, size: 18, color: muted),
                   ),
                 ],

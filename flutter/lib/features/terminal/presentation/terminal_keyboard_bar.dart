@@ -577,24 +577,32 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         final count = controller.tabs.length;
         final empty = count == 0;
         final alert = controller.hasBackgroundBlockedTab;
+        final degraded =
+            controller.isUsingSnapshotTabs || controller.isCtrlDegraded;
         final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
+        final tooltipMessage = empty
+            ? 'Tabs'
+            : alert
+            ? '$tabsLabel · a tab needs input'
+            : degraded
+            ? '$tabsLabel · snapshot (control channel unavailable)'
+            : tabsLabel;
+        final semanticsLabel = empty
+            ? 'Tabs'
+            : alert
+            ? 'Tabs, $count open, a tab needs input'
+            : degraded
+            ? 'Tabs, $count open, control channel unavailable'
+            : 'Tabs, $count open';
         final foreground = palette.foregroundFor(brightness);
         return _KeySurface(
           color: terminalKeycapColor(palette, brightness),
           onPressed: onOpenTabs,
           child: Tooltip(
-            message: empty
-                ? 'Tabs'
-                : alert
-                ? '$tabsLabel · a tab needs input'
-                : tabsLabel,
+            message: tooltipMessage,
             child: Semantics(
               button: true,
-              label: empty
-                  ? 'Tabs'
-                  : alert
-                  ? 'Tabs, $count open, a tab needs input'
-                  : 'Tabs, $count open',
+              label: semanticsLabel,
               child: Container(
                 key: terminalTabCountButtonKey,
                 height: _keyHeight,

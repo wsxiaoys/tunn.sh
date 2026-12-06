@@ -559,6 +559,15 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
     return completer.future;
   }
 
+  @override
+  Future<void> focus() async {}
+
+  @override
+  Future<void> blur() async {}
+
+  @override
+  void resetCtrlBackoff() {}
+
   final Completer<void> _done = Completer<void>();
 
   @override
