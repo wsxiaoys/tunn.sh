@@ -26,6 +26,7 @@ import (
 //	tunn:room:<id>            the room, the same JSON as a room-<id>.json file
 //	tunn:key:<normalized key> the id of the room the key belongs to
 //	tunn:rooms                hash: room id → the room's revision
+//	tunn:push:<fp>            a paired app's PushEndpoint JSON (no TTL)
 //	tunn:events               the pub/sub channel room.changed is published on
 //
 // Every mutation runs under WATCH on the room and key-index keys it reads and
@@ -51,6 +52,7 @@ const (
 	redisRoomPrefix = "tunn:room:"
 	redisKeyPrefix  = "tunn:key:"
 	redisRoomsKey   = "tunn:rooms"
+	redisPushPrefix = "tunn:push:"
 
 	// RedisEvents is the pub/sub channel the edges share; the store publishes
 	// EventRoomChanged on it, the mesh the node events.
@@ -69,6 +71,7 @@ var errRedisContention = errors.New("store: redis: too many concurrent updates, 
 
 func redisRoomKey(id string) string { return redisRoomPrefix + id }
 func redisKeyKey(key string) string { return redisKeyPrefix + key }
+func redisPushKey(fp string) string { return redisPushPrefix + fp }
 
 // OpenRedis connects to the Redis at url (redis:// or rediss://) and checks
 // that it answers. Its room.changed events name no edge, so every edge
@@ -595,6 +598,11 @@ func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 	if err != nil {
 		return Member{}, err
 	}
+	if m.Kind == KindApp {
+		if fp := m.Fingerprint(); fp != "" {
+			_ = s.DeletePushEndpoint(fp)
+		}
+	}
 	return m, nil
 }
 
@@ -629,4 +637,49 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 		return Room{}, err
 	}
 	return *r, nil
+}
+
+// PutPushEndpoint stores a paired app's push endpoint under tunn:push:<fp>
+// with no expiration.
+func (s *Redis) PutPushEndpoint(ep PushEndpoint) error {
+	if ep.FP == "" {
+		return errors.New("store: push endpoint missing fingerprint")
+	}
+	b, err := json.Marshal(ep)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return s.c.Set(ctx, redisPushKey(ep.FP), b, 0).Err()
+}
+
+// GetPushEndpoint reads the push endpoint for fp. A missing key returns
+// ok=false and a nil error.
+func (s *Redis) GetPushEndpoint(fp string) (PushEndpoint, bool, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var b []byte
+	err := readWithRetry(ctx, func(ctx context.Context) (err error) {
+		b, err = s.c.Get(ctx, redisPushKey(fp)).Bytes()
+		return err
+	})
+	if errors.Is(err, redis.Nil) {
+		return PushEndpoint{}, false, nil
+	}
+	if err != nil {
+		return PushEndpoint{}, false, unavailable(err)
+	}
+	var ep PushEndpoint
+	if err := json.Unmarshal(b, &ep); err != nil {
+		return PushEndpoint{}, false, fmt.Errorf("push endpoint %s: %w", fp, err)
+	}
+	return ep, true, nil
+}
+
+// DeletePushEndpoint removes the push endpoint for fp. It is idempotent.
+func (s *Redis) DeletePushEndpoint(fp string) error {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return s.c.Del(ctx, redisPushKey(fp)).Err()
 }

@@ -4,7 +4,7 @@
 // server (internal/edgehttp) sharing the same mesh.
 //
 // Device keys may use the client surface of this SSH front door — the TUI,
-// `info`, `resolve`, `punch`, `relay`, `signal`, `diag` and `ssh -J`
+// `info`, `resolve`, `punch`, `relay`, `signal`, `diag`, `push` and `ssh -J`
 // (direct-tcpip) — but not the node and onboarding commands (connect,
 // download, ssh-config, skill, sync).
 package server
@@ -419,13 +419,14 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (mem store.Member, ok, refused 
 }
 
 // appCommands are the commands a paired app (the pairing link's client) may
-// run besides the TUI: the client discovery and dial surface, plus help. The
-// node and onboarding commands (connect, download, ssh-config, skill, sync)
-// are refused; an app may also open the TUI, and `ssh -J` to a node is
-// handleDirectTCPIP's. An ssh device (a key added from the TUI, kind "ssh") is
-// not limited here: it is the room owner's key, and it may also be a node.
+// run besides the TUI: the client discovery, dial, and push registration
+// surface, plus help. The node and onboarding commands (connect, download,
+// ssh-config, skill, sync) are refused; an app may also open the TUI, and
+// `ssh -J` to a node is handleDirectTCPIP's. An ssh device (a key added from
+// the TUI, kind "ssh") is not limited here: it is the room owner's key, and
+// it may also be a node.
 var appCommands = map[string]bool{
-	"info": true, "resolve": true, "punch": true, "relay": true, "signal": true, "diag": true,
+	"info": true, "resolve": true, "punch": true, "relay": true, "signal": true, "diag": true, "push": true,
 	"help": true, "--help": true, "-h": true,
 }
 
@@ -435,7 +436,7 @@ func refusedApp(sess ssh.Session, mem store.Member, args []string) bool {
 	if len(args) == 0 || appCommands[args[0]] {
 		return false
 	}
-	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app may open the TUI, run info, resolve, punch, relay, signal, diag, and ssh -J to a node)\n", mem.Name, args[0])
+	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app may open the TUI, run info, resolve, punch, relay, signal, diag, push, and ssh -J to a node)\n", mem.Name, args[0])
 	_ = sess.Exit(1)
 	return true
 }
@@ -477,6 +478,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdSignal(sess)
 	case "diag":
 		code = s.cmdDiag(sess, args[1:])
+	case "push":
+		code = s.cmdPush(sess, args[1:])
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
@@ -542,6 +545,8 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " ssh-config | sh", "install the ssh config block on this machine (once)"},
 		{c + " skill | sh", "install the agent skill for coding agents (once)"},
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
+		{c + " push register --platform ios --env <prod|sandbox> --token <hex>", "register an app's push token"},
+		{c + " push unregister", "remove an app's push token"},
 		{"ssh " + h + "+<name>", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh " + h + "+<name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
 		{"ssh -N -L <port>:127.0.0.1:<port> " + h + "+<name>", "forward a node's loopback port to your machine"},
