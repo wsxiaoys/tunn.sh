@@ -470,6 +470,26 @@ func (s *session) protoSource() protoSource {
 	return nil
 }
 
+const (
+	// protoResetModes restores common terminal modes that a previously viewed
+	// unit or TUI may have altered (alt screen, mouse/focus/paste/keypad/origin
+	// modes, cursor visibility, autowrap, scroll margins, SGR) before replaying
+	// a target screen. Every sequence is handled by both standard xterm-like
+	// terminals and tunn.sh's embedded conduit_vt.
+	protoResetModes = "\x1b[?1049l\x1b[?1047l" +
+		"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1007l\x1b[?2004l" +
+		"\x1b[?1l\x1b[?6l\x1b[?7h\x1b[?25h\x1b[?66l\x1b[4l" +
+		"\x1b[r\x1b[0m"
+
+	// protoAttachReset clears the visible screen and homes the cursor on first
+	// attach without wiping a desktop SSH client's pre-attach scrollback.
+	protoAttachReset = protoResetModes + "\x1b[2J\x1b[H"
+
+	// protoSwitchReset also clears scrollback (CSI 3 J) when switching units so
+	// the previous unit's scrollback never bleeds into the newly selected unit.
+	protoSwitchReset = protoResetModes + "\x1b[2J\x1b[3J\x1b[H"
+)
+
 // runProto pumps an in-process protoSource terminal stream onto the SSH
 // session channel without exec'ing a child process. Selecting a different unit
 // via tabAction("select") closes the current stream and restarts the pump on
@@ -528,6 +548,7 @@ func (s *session) runProto(src protoSource) {
 		}
 	}()
 
+	switched := false
 	for {
 		q := s.term().muxQuery(false)
 		stream, err := src.source(ctx, q, unit)
@@ -569,9 +590,46 @@ func (s *session) runProto(src protoSource) {
 			_ = stream.Resize(cols, rows)
 		}
 
-		if noticer, ok := stream.(protoNoticer); ok {
-			if notice := noticer.AttachNotice(); len(notice) > 0 {
-				_, _ = s.ch.Write(notice)
+		// Build any attach/switch preamble (terminal reset + screen replay or
+		// fallback notice) before pumping live output. Combining reset + replay
+		// into one write avoids a blank flash while a client's tab-switch scrim
+		// waits for the first stdout bytes.
+		var preamble []byte
+		if replayer, ok := stream.(protoReplayer); ok {
+			replay, rerr := replayer.Replay(ctx)
+			reset := protoAttachReset
+			if switched {
+				reset = protoSwitchReset
+			}
+			if rerr == nil {
+				preamble = make([]byte, 0, len(reset)+len(replay))
+				preamble = append(preamble, reset...)
+				preamble = append(preamble, replay...)
+			} else {
+				s.mu.Lock()
+				aborted := s.hangingUp || len(switchCh) > 0
+				s.mu.Unlock()
+				if !aborted {
+					preamble = append(preamble, reset...)
+					if noticer, ok := stream.(protoNoticer); ok {
+						preamble = append(preamble, noticer.AttachNotice()...)
+					}
+				}
+			}
+		} else {
+			if switched {
+				preamble = append(preamble, protoSwitchReset...)
+			}
+			if noticer, ok := stream.(protoNoticer); ok {
+				preamble = append(preamble, noticer.AttachNotice()...)
+			}
+		}
+		if len(preamble) > 0 {
+			s.mu.Lock()
+			aborted := s.hangingUp || len(switchCh) > 0
+			s.mu.Unlock()
+			if !aborted {
+				_, _ = s.ch.Write(preamble)
 			}
 		}
 
@@ -602,6 +660,7 @@ func (s *session) runProto(src protoSource) {
 
 		if retarget {
 			unit = nextUnit
+			switched = true
 			continue
 		}
 

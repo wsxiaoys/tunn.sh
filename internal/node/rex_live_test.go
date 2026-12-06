@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -362,4 +363,146 @@ func TestRexLiveSessionPath(t *testing.T) {
 	waitFor("30 110")
 
 	t.Logf("tunn.sh session path transcript:\n%s", got.String())
+}
+
+// TestRexLiveReplayAndSwitch spawns an isolated rex server and verifies that
+// session.runProto replays existing screen contents of idle blocks (normal and
+// alt-screen) on initial attach and tab switches without emitting the fallback
+// attach notice.
+func TestRexLiveReplayAndSwitch(t *testing.T) {
+	if os.Getenv("TUNN_REX_LIVE") != "1" {
+		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
+	}
+	if _, err := exec.LookPath("rex"); err != nil {
+		t.Skip("rex binary not in PATH")
+	}
+
+	// Keep the Unix socket path short (<104 bytes) by placing it under /tmp.
+	sockDir, err := os.MkdirTemp("/tmp", "rex-live-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	serverCmd := exec.Command("rex", "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
+	if err := serverCmd.Start(); err != nil {
+		t.Fatalf("start rex server: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = serverCmd.Process.Kill()
+		_ = serverCmd.Wait()
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	rexCLI := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command("rex", args...)
+		cmd.Env = append(os.Environ(), "REX_SERVER=unix://"+sockPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("rex %v failed: %v\n%s", args, err, string(out))
+		}
+		return out
+	}
+
+	// Block 1: normal screen with prior content, then idle.
+	newOut := rexCLI("new", "--json", "--", "/bin/sh", "-c", `printf '\033[31mBLOCK_ONE_PRIOR\033[0m\r\nready> '; sleep 15`)
+	var created struct {
+		SessionID      string `json:"session_id"`
+		InitialWindows []struct {
+			BlockIDs []string `json:"block_ids"`
+		} `json:"initial_windows"`
+	}
+	if err := json.Unmarshal(newOut, &created); err != nil || created.SessionID == "" || len(created.InitialWindows) == 0 || len(created.InitialWindows[0].BlockIDs) == 0 {
+		t.Fatalf("parse rex new output: %v\n%s", err, string(newOut))
+	}
+	sid := created.SessionID
+	bid1 := created.InitialWindows[0].BlockIDs[0]
+
+	// Block 2: alt-screen with prior content, then idle.
+	winOut := rexCLI("window", "new", "-s", sid, "--json", "--focus=false", "--", "/bin/sh", "-c", `printf '\033[?1049h\033[2J\033[3;4HBLOCK_TWO_ALT'; sleep 15`)
+	var createdWin struct {
+		BlockIDs []string `json:"block_ids"`
+	}
+	if err := json.Unmarshal(winOut, &createdWin); err != nil || len(createdWin.BlockIDs) == 0 {
+		t.Fatalf("parse rex window new output: %v\n%s", err, string(winOut))
+	}
+	bid2 := createdWin.BlockIDs[0]
+
+	// Wait briefly for both shells to finish their printf before attaching.
+	time.Sleep(300 * time.Millisecond)
+
+	withEnviron(t, []string{"REX_SERVER=unix://" + sockPath})
+	srv := newInnerServer(hostKey(t), "rex attach")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:          srv,
+		ch:           ch,
+		pty:          &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done:         make(chan struct{}),
+		selectedUnit: bid1,
+	}
+	go sess.runProto(rexMuxer{})
+
+	// 1. Initial attach replays idle block 1 with protoAttachReset and no notice.
+	waitOutput(t, ch, "BLOCK_ONE_PRIOR")
+	out1 := ch.output()
+	if !strings.HasPrefix(out1, protoAttachReset) {
+		t.Fatalf("initial output did not start with protoAttachReset: %q", out1)
+	}
+	if strings.Contains(out1, rexAttachNotice) {
+		t.Fatalf("unexpected fallback notice on initial attach: %q", out1)
+	}
+
+	// 2. Switch to idle alt-screen block 2: resets screen+scrollback and replays alt-screen.
+	if err := sess.tabAction("select", bid2, "", ""); err != nil {
+		t.Fatalf("select bid2: %v", err)
+	}
+	waitOutput(t, ch, "BLOCK_TWO_ALT")
+	out2 := ch.output()[len(out1):]
+	if !strings.Contains(out2, protoSwitchReset) {
+		t.Fatalf("switch to bid2 missing protoSwitchReset: %q", out2)
+	}
+	if !strings.Contains(out2, "\x1b[?1049h") {
+		t.Fatalf("switch to alt-screen bid2 missing ?1049h mode replay: %q", out2)
+	}
+	if strings.Contains(out2, rexAttachNotice) {
+		t.Fatalf("unexpected fallback notice on switch to bid2: %q", out2)
+	}
+
+	// 3. Switch back to idle block 1: leaves alt-screen via protoSwitchReset and replays block 1.
+	prevLen := len(ch.output())
+	if err := sess.tabAction("select", bid1, "", ""); err != nil {
+		t.Fatalf("select bid1: %v", err)
+	}
+	waitOutput(t, ch, "BLOCK_TWO_ALT")
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(ch.output()[prevLen:], "BLOCK_ONE_PRIOR") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out3 := ch.output()[prevLen:]
+	if !strings.Contains(out3, protoSwitchReset) || !strings.Contains(out3, "BLOCK_ONE_PRIOR") {
+		t.Fatalf("switch back to bid1 missing reset or replay: %q", out3)
+	}
+	if strings.Contains(out3, rexAttachNotice) {
+		t.Fatalf("unexpected fallback notice on switch back to bid1: %q", out3)
+	}
+
+	sess.hangup()
+	select {
+	case <-sess.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session did not finish after hangup")
+	}
 }
