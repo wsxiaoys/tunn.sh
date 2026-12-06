@@ -807,20 +807,37 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                IconButton(
+                TextButton(
                   key: terminalTabSelectorNewTabKey,
-                  tooltip: _supportsCwd ? 'New tab in folder' : 'New tab',
                   onPressed: () =>
                       _openNewTabView(workspace: _quickLaunchWorkspace()),
-                  color: foreground,
-                  iconSize: 20,
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 36,
-                    minHeight: 36,
+                  style: TextButton.styleFrom(
+                    foregroundColor: foreground,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    minimumSize: const Size(0, 36),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
-                  icon: const Icon(Icons.add_rounded),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _supportsCwd ? 'New in…' : 'New…',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: muted,
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
