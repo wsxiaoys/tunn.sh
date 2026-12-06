@@ -8,8 +8,6 @@ import (
 	"errors"
 	"sync"
 
-	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/dialbridge"
 )
@@ -34,28 +32,18 @@ var errUnknownDialProxy = errors.New("unknown proxy")
 // Keychain); hostKeyLine is the relay's public key in authorized_keys form (the
 // pin), or "" to accept any (not for production).
 func dialStart(relay, target, port, user, keyPEM, hostKeyLine string) string {
-	signer, err := ssh.ParsePrivateKey([]byte(keyPEM))
+	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	var hostKey ssh.HostKeyCallback
-	var hostKeyPin string
-	if hostKeyLine != "" {
-		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
-		if err != nil {
-			return errorJSON(err)
-		}
-		hostKey = ssh.FixedHostKey(pub)
-		hostKeyPin = ssh.FingerprintSHA256(pub)
-	}
 	p, err := dialbridge.Start(dialbridge.Config{
-		Relay:      relay,
-		User:       user,
+		Relay:      cfg.Relay,
+		User:       cfg.User,
 		Target:     target,
 		Port:       port,
-		Signer:     signer,
-		HostKey:    hostKey,
-		HostKeyPin: hostKeyPin,
+		Signer:     cfg.Signer,
+		HostKey:    cfg.HostKey,
+		HostKeyPin: cfg.HostKeyPin,
 	})
 	if err != nil {
 		return errorJSON(err)
@@ -109,7 +97,9 @@ func dialStatus(addr string) string {
 // dialStatusJSON renders the tunn_dial_status contract from a proxy's cached
 // route and link state. `state`/`route`/`rtt_ms` are unchanged by the link
 // state, so a client that only knows those three keys keeps working, and `link`
-// rides alongside them.
+// rides alongside them. `route` carries dial.Route.Kind ("direct",
+// "direct-wan", "peer-relay", "relay"), intentionally distinct from
+// tunn_ping's "direct-lan".
 func dialStatusJSON(rt dial.Route, hasRoute, linkUp, hasLink bool) string {
 	out := map[string]any{}
 	if hasRoute {

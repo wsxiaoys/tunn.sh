@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"sync"
 
-	"golang.org/x/crypto/ssh"
-
 	"tunn.sh/internal/socks"
 )
 
@@ -34,30 +32,20 @@ var errUnknownSocks = errors.New("unknown socks proxy")
 //
 //	[{"name":"laptop","host_key":"ssh-ed25519 AAAA..."}]
 func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
-	signer, err := ssh.ParsePrivateKey([]byte(keyPEM))
+	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
-	}
-	var hostKey ssh.HostKeyCallback
-	var hostKeyPin string
-	if hostKeyLine != "" {
-		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
-		if err != nil {
-			return errorJSON(err)
-		}
-		hostKey = ssh.FixedHostKey(pub)
-		hostKeyPin = ssh.FingerprintSHA256(pub)
 	}
 	nodes, err := parseNodes(nodesJSON)
 	if err != nil {
 		return errorJSON(err)
 	}
 	srv, err := socks.Start(socks.Config{
-		Relay:           relay,
-		User:            user,
-		Signer:          signer,
-		RelayHostKey:    hostKey,
-		RelayHostKeyPin: hostKeyPin,
+		Relay:           cfg.Relay,
+		User:            cfg.User,
+		Signer:          cfg.Signer,
+		RelayHostKey:    cfg.HostKey,
+		RelayHostKeyPin: cfg.HostKeyPin,
 		Nodes:           nodes,
 	})
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -44,10 +45,10 @@ func ensureRuntimeDir() (string, error) {
 	return dir, nil
 }
 
-// controlSocketPath is the shared ControlMaster socket path pattern (ssh's
+// ControlSocketPath is the shared ControlMaster socket path pattern (ssh's
 // %C), under runtimeDir(). `tunn _sync` reuses it so its background ssh reuses
 // the dial agent's warm master instead of opening a new handshake.
-func controlSocketPath() string {
+func ControlSocketPath() string {
 	dir, err := ensureRuntimeDir()
 	if err != nil {
 		// Fall back to a best-effort join: ssh will report a real error if the
@@ -63,6 +64,23 @@ func splitRelay(s string) (host, port string) {
 		return h, p
 	}
 	return s, ""
+}
+
+// tryLock takes a non-blocking exclusive flock on path. It returns a release
+// func and whether the lock was acquired.
+func tryLock(path string) (func(), bool) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return func() {}, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return func() {}, false
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, true
 }
 
 // ── TLS pinning ─────────────────────────────────────────────────────────────

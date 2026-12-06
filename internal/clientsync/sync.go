@@ -1,11 +1,11 @@
-// This file is `tunn _sync`: the caller-side background refresh that `tunn
-// dial` spawns once a punch succeeds. Over the relay's warm ControlMaster it
-// asks `ssh <relay> sync <os>/<arch>` what the current client build and room
-// skill are, then refreshes the client binary at $cache/tunn, the managed
-// ~/.ssh/config block and the room's agent skill. It is entirely best-effort
-// and never blocks or writes to the caller; a non-blocking flock, a cooldown
-// stamp and a failure backoff keep it cheap.
-package dial
+// Package clientsync implements `tunn _sync`: the caller-side background
+// refresh that `tunn dial` spawns once a punch succeeds. Over the relay's warm
+// ControlMaster it asks `ssh <relay> sync <os>/<arch>` what the current client
+// build and room skill are, then refreshes the client binary at $cache/tunn,
+// the managed ~/.ssh/config block and the room's agent skill. It is entirely
+// best-effort and never blocks or writes to the caller; a non-blocking flock, a
+// cooldown stamp and a failure backoff keep it cheap.
+package clientsync
 
 import (
 	"bytes"
@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
@@ -31,8 +33,8 @@ import (
 // 15m → 1h → 6h (see syncInterval).
 const syncSuccess = 6 * time.Hour
 
-// SyncConfig configures one `tunn _sync` run.
-type SyncConfig struct {
+// Config configures one `tunn _sync` run.
+type Config struct {
 	Relay    string   // relay ssh host (or host:port): "tunn.sh"
 	CacheDir string   // cache dir (binary); "" derives from TUNN_CACHE / ~/.cache/tunn.sh
 	StateDir string   // state dir (sync lock + stamp); "" derives from TUNN_STATE / ~/.local/state/tunn.sh
@@ -44,12 +46,12 @@ type SyncConfig struct {
 // execPath is os.Executable, a seam so tests can stand in an eligible binary.
 var execPath = os.Executable
 
-// RunSync refreshes the client binary, the managed ssh config block and the
+// Run refreshes the client binary, the managed ssh config block and the
 // room's agent skill from the relay. It returns nil when there is nothing to
 // do (another sync holds the lock, or the cooldown has not elapsed); every
 // failure writes a failure stamp and returns the wrapped error. It never
 // panics.
-func RunSync(ctx context.Context, cfg SyncConfig) error {
+func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
@@ -235,6 +237,14 @@ func eligible(cache string) bool {
 	return selfupdate.Eligible(cache, execPath)
 }
 
+// splitRelay splits an ssh host ("tunn.sh") from an optional port.
+func splitRelay(s string) (host, port string) {
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		return h, p
+	}
+	return s, ""
+}
+
 // syncBaseArgs matches the dial agent's ControlMaster options so the sync ssh
 // reuses the warm master: -T, a short connect timeout, ControlMaster=auto on
 // the same control path with ControlPersist=300, BatchMode, and -p for a
@@ -244,7 +254,7 @@ func syncBaseArgs(relay string) []string {
 		"-T",
 		"-o", "ConnectTimeout=5",
 		"-o", "ControlMaster=auto",
-		"-o", "ControlPath=" + controlSocketPath(),
+		"-o", "ControlPath=" + dial.ControlSocketPath(),
 		"-o", "ControlPersist=300",
 		"-o", "BatchMode=yes",
 	}

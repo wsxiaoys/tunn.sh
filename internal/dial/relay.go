@@ -308,7 +308,7 @@ func (t *sshCLI) relayArgs() []string {
 }
 
 // controlPath is the ControlMaster socket ssh invocations share.
-func (t *sshCLI) controlPath() string { return controlSocketPath() }
+func (t *sshCLI) controlPath() string { return ControlSocketPath() }
 
 // resolveTimeout bounds the resolve metadata lookup.
 const resolveTimeout = 8 * time.Second

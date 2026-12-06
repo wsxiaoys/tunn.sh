@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"tunn.sh/internal/clientsync"
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/ssh443"
@@ -29,7 +30,7 @@ func runSync(args []string, stderr io.Writer) int {
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
-	if err := dial.RunSync(context.Background(), dial.SyncConfig{
+	if err := clientsync.Run(context.Background(), clientsync.Config{
 		Relay:    *relay,
 		CacheDir: *cache,
 		StateDir: *state,

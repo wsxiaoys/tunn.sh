@@ -1,0 +1,29 @@
+{
+  "room": "calm-otter-42",
+  "self": "dev",
+  "nodes": [
+    {
+      "name": "workstation-a",
+      "online": true,
+      "platform": "linux/amd64",
+      "note": "primary dev box",
+      "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "nat": "endpoint-independent",
+      "shell": "herdr",
+      "region": "sjc",
+      "since": "2026-12-06T09:30:00Z",
+      "blob": {
+        "ct": "dGVzdC1jaXBoZXJ0ZXh0",
+        "sig": "dGVzdC1zaWduYXR1cmU=",
+        "keys": {
+          "SHA256:testfingerprint0000000000000000000000000000": "dGVzdC1zZWFsZWQtZGVr"
+        }
+      }
+    },
+    {
+      "name": "build-box",
+      "online": false,
+      "note": ""
+    }
+  ]
+}

@@ -108,8 +108,10 @@ const (
 
 // Route is the live path a dial session settled on. Kind is the UI vocabulary
 // the race assigns to a winner ("direct", "direct-wan", "peer-relay", "relay");
-// RTT is the candidate path's measured latency, 0 when unknown (the central
-// relay carries no measurement).
+// "direct" is intentionally distinct from `tunn ping`'s RouteLAN ("direct-lan"),
+// which qualifies LAN explicitly to contrast with "direct-wan" in the four-route
+// diagnostic table. RTT is the candidate path's measured latency, 0 when
+// unknown (the central relay carries no measurement).
 type Route struct {
 	Kind string
 	RTT  time.Duration

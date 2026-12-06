@@ -34,6 +34,9 @@ import (
 // (proto.StreamDiag) — so there is no route-specific diagnostic code.
 
 // Route names, as printed in the human table and in --json.
+// RouteLAN intentionally uses "direct-lan" (distinct from `tunn dial`'s live
+// Route.Kind "direct") so the four-route diagnostic table explicitly contrasts
+// LAN direct with WAN hole-punching ("direct-wan").
 const (
 	RouteLAN   = "direct-lan" // a host candidate (same LAN)
 	RouteWAN   = "direct-wan" // an srflx candidate via UDP hole punching

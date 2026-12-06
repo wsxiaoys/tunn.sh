@@ -10,7 +10,6 @@ import "C"
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 	"unsafe"
 
@@ -74,11 +73,7 @@ func tunn_netcheck(cRelay *C.char) *C.char {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	res := netcheck.Run(ctx, netcheck.Config{Relay: C.GoString(cRelay)})
-	b, err := json.Marshal(res)
-	if err != nil {
-		return result("", err)
-	}
-	return C.CString(string(b))
+	return C.CString(jsonString(res))
 }
 
 // tunn_ping runs `tunn ping` — the four-route RTT diagnostic (LAN direct, WAN
@@ -167,8 +162,9 @@ func tunn_socks_stop(cAddr *C.char) {
 	socksStop(C.GoString(cAddr))
 }
 
-// tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
-// tunn_ping or any tunn_socks_* call.
+// tunn_dial_free releases a string returned by tunn_dial_start,
+// tunn_dial_status, tunn_netcheck, tunn_ping, tunn_room_info,
+// tunn_room_watch_start, tunn_relay_reset or any tunn_socks_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
@@ -178,8 +174,8 @@ func tunn_dial_free(c *C.char) {
 // tunn_room_info runs `ssh <relay> info --json` over the shared relay
 // connection pool and returns the room as JSON:
 //
-//	{"output":"<raw room json>"}   on success
-//	{"error":"..."}                on failure
+//	{"output":"<raw room json>","relay_host_key":"ssh-ed25519 ..."}   on success
+//	{"error":"..."}                                                   on failure
 //
 // It warms the pool on the first call, so a later tunn_dial_start (a terminal
 // open) and the next room refresh reuse the same warm relay connection instead
@@ -228,15 +224,4 @@ func tunn_room_watch_stop(cID *C.char) {
 //export tunn_relay_reset
 func tunn_relay_reset() *C.char {
 	return C.CString(relayReset())
-}
-
-// result renders the JSON reply the C API returns.
-func result(addr string, err error) *C.char {
-	var b []byte
-	if err != nil {
-		b, _ = json.Marshal(map[string]string{"error": err.Error()})
-	} else {
-		b, _ = json.Marshal(map[string]string{"addr": addr})
-	}
-	return C.CString(string(b))
 }
