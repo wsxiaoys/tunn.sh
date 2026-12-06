@@ -1,19 +1,42 @@
 import Flutter
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private let pushBridge = TunnPushBridge()
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // Assign the notification center delegate before the first runloop turn so
+    // cold-launch notification taps are never dropped under SceneDelegate +
+    // FlutterImplicitEngineDelegate.
+    UNUserNotificationCenter.current().delegate = pushBridge
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+  ) {
+    pushBridge.handleDeviceToken(deviceToken)
+    super.application(application, didRegisterForRemoteNotificationsWithDeviceToken: deviceToken)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    didFailToRegisterForRemoteNotificationsWithError error: Error
+  ) {
+    super.application(application, didFailToRegisterForRemoteNotificationsWithError: error)
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     TunnBrowserWebView.register(with: engineBridge.pluginRegistry)
     registerExternalUrlChannel(with: engineBridge.pluginRegistry)
+    pushBridge.register(with: engineBridge.pluginRegistry)
   }
 
   /// `sh.tunn/external_url` (`lib/core/platform/external_url_opener.dart`):
@@ -47,6 +70,300 @@ import UIKit
           result(opened)
         }
       }
+    }
+  }
+}
+
+/// Bridges APNs registration, notification presentation/taps, and shared
+/// keychain writes over the `sh.tunn/push` MethodChannel.
+///
+/// Dart -> Native methods:
+/// - `requestPermission()` -> `{"granted": Bool, "status": String}`
+/// - `getStatus()` -> `{"status": String, "env": "sandbox"|"prod", "token"?: String}`
+/// - `getInitialNotification()` -> `[String: Any]?` (one-shot consume of cold-launch tap)
+/// - `syncSharedPushKeychain(args)` -> `Bool` (writes JSON blob to shared keychain)
+/// - `clearSharedPushKeychain()` -> `Bool`
+/// - `clearDeliveredNotifications(args?)` -> `nil` (optional `node` / `tab` filters)
+///
+/// Native -> Dart callbacks:
+/// - `onToken({"token": String, "env": "sandbox"|"prod"})`
+/// - `onNotificationTap(payload)`
+private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
+  private var channel: FlutterMethodChannel?
+  private var cachedToken: String?
+  private var pendingInitialNotification: [String: Any]?
+  private var initialNotificationConsumed = false
+
+  private var apnsEnvironment: String {
+    #if DEBUG
+      return "sandbox"
+    #else
+      return "prod"
+    #endif
+  }
+
+  func register(with registry: FlutterPluginRegistry) {
+    guard let registrar = registry.registrar(forPlugin: "TunnPush") else {
+      return
+    }
+    let channel = FlutterMethodChannel(
+      name: "sh.tunn/push",
+      binaryMessenger: registrar.messenger()
+    )
+    self.channel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handleMethodCall(call, result: result)
+    }
+  }
+
+  func handleDeviceToken(_ deviceToken: Data) {
+    let hexToken = deviceToken.map { String(format: "%02x", $0) }.joined()
+    cachedToken = hexToken
+    guard let channel = channel else { return }
+    let payload: [String: String] = [
+      "token": hexToken,
+      "env": apnsEnvironment,
+    ]
+    DispatchQueue.main.async {
+      channel.invokeMethod("onToken", arguments: payload)
+    }
+  }
+
+  // MARK: - UNUserNotificationCenterDelegate
+
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    // Suppress system banners whenever the app is foregrounded.
+    completionHandler([])
+  }
+
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    defer { completionHandler() }
+    guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
+      return
+    }
+    guard let payload = extractTapPayload(from: response.notification.request.content.userInfo)
+    else {
+      return
+    }
+    if initialNotificationConsumed, let channel = channel {
+      DispatchQueue.main.async {
+        channel.invokeMethod("onNotificationTap", arguments: payload)
+      }
+    } else {
+      pendingInitialNotification = payload
+    }
+  }
+
+  // MARK: - MethodChannel dispatch
+
+  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "requestPermission":
+      requestPermission(result: result)
+    case "getStatus":
+      getStatus(result: result)
+    case "getInitialNotification":
+      initialNotificationConsumed = true
+      let payload = pendingInitialNotification
+      pendingInitialNotification = nil
+      result(payload)
+    case "syncSharedPushKeychain":
+      syncSharedPushKeychain(arguments: call.arguments, result: result)
+    case "clearSharedPushKeychain":
+      let status = PushKeychainStore.clear()
+      if status == errSecSuccess {
+        result(true)
+      } else {
+        result(
+          FlutterError(
+            code: "keychain_clear_failed",
+            message: "SecItemDelete failed with status \(status)",
+            details: Int(status)
+          )
+        )
+      }
+    case "clearDeliveredNotifications":
+      clearDeliveredNotifications(arguments: call.arguments, result: result)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func requestPermission(result: @escaping FlutterResult) {
+    let center = UNUserNotificationCenter.current()
+    center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+      if let error = error {
+        DispatchQueue.main.async {
+          result(
+            FlutterError(
+              code: "permission_error",
+              message: error.localizedDescription,
+              details: nil
+            )
+          )
+        }
+        return
+      }
+      if granted {
+        DispatchQueue.main.async {
+          UIApplication.shared.registerForRemoteNotifications()
+        }
+      }
+      center.getNotificationSettings { settings in
+        let response: [String: Any] = [
+          "granted": granted,
+          "status": self.authorizationStatusString(settings.authorizationStatus),
+        ]
+        DispatchQueue.main.async {
+          result(response)
+        }
+      }
+    }
+  }
+
+  private func getStatus(result: @escaping FlutterResult) {
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      var response: [String: Any] = [
+        "status": self.authorizationStatusString(settings.authorizationStatus),
+        "env": self.apnsEnvironment,
+      ]
+      if let token = self.cachedToken {
+        response["token"] = token
+      }
+      DispatchQueue.main.async {
+        result(response)
+      }
+    }
+  }
+
+  private func syncSharedPushKeychain(arguments: Any?, result: @escaping FlutterResult) {
+    let data: Data?
+    if let jsonString = arguments as? String {
+      data = jsonString.data(using: .utf8)
+    } else if let typed = arguments as? FlutterStandardTypedData {
+      data = typed.data
+    } else if let dict = arguments as? [String: Any] {
+      if let blob = dict["blob"] as? String {
+        data = blob.data(using: .utf8)
+      } else if JSONSerialization.isValidJSONObject(dict) {
+        data = try? JSONSerialization.data(withJSONObject: dict)
+      } else {
+        data = nil
+      }
+    } else {
+      data = nil
+    }
+
+    guard let payloadData = data, !payloadData.isEmpty else {
+      result(
+        FlutterError(
+          code: "invalid_arguments",
+          message: "Expected shared push keychain JSON payload",
+          details: nil
+        )
+      )
+      return
+    }
+
+    let status = PushKeychainStore.writeData(payloadData)
+    if status == errSecSuccess {
+      result(true)
+    } else {
+      result(
+        FlutterError(
+          code: "keychain_write_failed",
+          message: "SecItem write failed with status \(status)",
+          details: Int(status)
+        )
+      )
+    }
+  }
+
+  private func clearDeliveredNotifications(arguments: Any?, result: @escaping FlutterResult) {
+    let args = arguments as? [String: Any]
+    let node = (args?["node"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    let tab = (args?["tab"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    let center = UNUserNotificationCenter.current()
+
+    if node == nil && tab == nil {
+      center.removeAllDeliveredNotifications()
+      result(nil)
+      return
+    }
+
+    center.getDeliveredNotifications { notifications in
+      let matchingIDs = notifications.compactMap { notification -> String? in
+        let content = notification.request.content
+        let target = content.userInfo["tunn_target"] as? [String: Any]
+        let targetNode = target?["node"] as? String
+        let targetTab = target?["tab"] as? String
+        let threadID = content.threadIdentifier
+
+        if let node = node, let tab = tab {
+          if (targetNode == node && targetTab == tab) || threadID == "\(node):\(tab)" {
+            return notification.request.identifier
+          }
+          return nil
+        }
+        if let node = node {
+          if targetNode == node || threadID.hasPrefix("\(node):") {
+            return notification.request.identifier
+          }
+          return nil
+        }
+        if let tab = tab {
+          if targetTab == tab {
+            return notification.request.identifier
+          }
+          return nil
+        }
+        return nil
+      }
+      if !matchingIDs.isEmpty {
+        center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+      }
+      DispatchQueue.main.async {
+        result(nil)
+      }
+    }
+  }
+
+  private func extractTapPayload(from userInfo: [AnyHashable: Any]) -> [String: Any]? {
+    if let target = userInfo["tunn_target"] as? [String: Any] {
+      return target
+    }
+    if let tunn = userInfo["tunn"] as? [String: Any] {
+      var fallback: [String: Any] = [:]
+      if let room = tunn["room"] as? String { fallback["room"] = room }
+      if let node = tunn["node"] as? String { fallback["node"] = node }
+      if let id = tunn["id"] as? String { fallback["id"] = id }
+      return fallback.isEmpty ? nil : fallback
+    }
+    return nil
+  }
+
+  private func authorizationStatusString(_ status: UNAuthorizationStatus) -> String {
+    switch status {
+    case .notDetermined:
+      return "notDetermined"
+    case .denied:
+      return "denied"
+    case .authorized:
+      return "authorized"
+    case .provisional:
+      return "provisional"
+    case .ephemeral:
+      return "ephemeral"
+    @unknown default:
+      return "unknown"
     }
   }
 }

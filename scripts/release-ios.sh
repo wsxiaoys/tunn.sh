@@ -55,6 +55,14 @@
 #   TUNN_IOS_PROFILE_UUID optional; when set, the profile installed under that
 #                         UUID is verified against TUNN_IOS_PROFILE_NAME instead
 #                         of resolving the profile by name.
+#   TUNN_IOS_NSE_PROFILE_NAME optional; the App Store provisioning profile for
+#                         the NotificationService extension
+#                         (<bundle>.NotificationService). When set alongside
+#                         TUNN_IOS_PROFILE_NAME, it is resolved-or-created and
+#                         written as a second entry in provisioningProfiles.
+#   TUNN_IOS_NSE_PROFILE_UUID optional; when set, the profile installed under
+#                         that UUID is verified against TUNN_IOS_NSE_PROFILE_NAME
+#                         instead of resolving the NSE profile by name.
 #   TUNN_IOS_UPLOADER     altool (default) or itms. See --help.
 #   TUNN_IOS_BUILD_NAME   overrides the build name (default: the part of
 #                         flutter/pubspec.yaml's `version:` before '+').
@@ -107,6 +115,14 @@ Environment:
   TUNN_IOS_PROFILE_UUID  optional; when set, the profile already installed under
                          this UUID is verified against TUNN_IOS_PROFILE_NAME
                          instead of resolving the profile by name.
+  TUNN_IOS_NSE_PROFILE_NAME  optional; the App Store provisioning profile for
+                         the NotificationService extension
+                         (<bundle>.NotificationService). When set alongside
+                         TUNN_IOS_PROFILE_NAME, it is resolved-or-created and
+                         added as a second entry in the manual export plist.
+  TUNN_IOS_NSE_PROFILE_UUID  optional; when set, the profile already installed
+                         under this UUID is verified against
+                         TUNN_IOS_NSE_PROFILE_NAME instead of resolving by name.
   TUNN_IOS_UPLOADER      uploader to use, one of:
                            altool  (default) xcrun altool --upload-app, the
                                    command Flutter's own `build ipa` output
@@ -154,9 +170,11 @@ plist=$flutter_dir/ios/ExportOptions.plist
 app_id=${TUNN_IOS_APP_ID:-}
 
 # The App Store profile to sign with. Unset takes the automatic Xcode path; when
-# set, both are operator values and stay out of the tree.
+# set, these are operator values and stay out of the tree.
 profile_name=${TUNN_IOS_PROFILE_NAME:-}
 profile_uuid=${TUNN_IOS_PROFILE_UUID:-}
+nse_profile_name=${TUNN_IOS_NSE_PROFILE_NAME:-}
+nse_profile_uuid=${TUNN_IOS_NSE_PROFILE_UUID:-}
 
 # Where Xcode looks for installed provisioning profiles.
 profile_dir="${HOME:-/tmp}/Library/MobileDevice/Provisioning Profiles"
@@ -296,13 +314,20 @@ read_bundle_id() {
 }
 
 # Write the signingStyle=manual export plist to $1, mapping bundle id $2 to the
-# profile named $3. Generated at run time into flutter/build/ios/ (gitignored)
-# because the profile name is an operator value that must not be committed;
-# flutter/ios/ExportOptions.plist stays the automatic variant.
+# profile named $3 (and optionally NSE bundle id $4 to profile $5). Generated at
+# run time into flutter/build/ios/ (gitignored) because profile names are
+# operator values that must not be committed; flutter/ios/ExportOptions.plist
+# stays the automatic variant.
 write_manual_plist() {
-	parent=$(dirname "$1")
+	out_plist=$1
+	app_bundle=$2
+	app_profile=$3
+	ext_bundle=${4:-}
+	ext_profile=${5:-}
+	parent=$(dirname "$out_plist")
 	mkdir -p "$parent"
-	cat > "$1" <<EOF
+	{
+		cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -313,8 +338,16 @@ write_manual_plist() {
 	<string>manual</string>
 	<key>provisioningProfiles</key>
 	<dict>
-		<key>$2</key>
-		<string>$3</string>
+		<key>$app_bundle</key>
+		<string>$app_profile</string>
+EOF
+		if [ -n "$ext_bundle" ] && [ -n "$ext_profile" ]; then
+			cat <<EOF
+		<key>$ext_bundle</key>
+		<string>$ext_profile</string>
+EOF
+		fi
+		cat <<'EOF'
 	</dict>
 	<key>uploadSymbols</key>
 	<true/>
@@ -325,19 +358,21 @@ write_manual_plist() {
 </dict>
 </plist>
 EOF
+	} > "$out_plist"
 }
 
-# Resolve-or-create the App Store profile with the App Store Connect API key
-# and write its content to $1; print the profile UUID on success. App Manager
-# scope can create profiles (POST /v1/profiles) — it only cannot use
-# cloud-managed distribution certificates, which is why this path exists. The
-# key is only ever a path in the environment; the program below never prints it.
+# Resolve-or-create the App Store profile for bundle id $3 named $2 with the App
+# Store Connect API key and write its content to $1; print the profile UUID on
+# success. App Manager scope can create profiles (POST /v1/profiles) — it only
+# cannot use cloud-managed distribution certificates, which is why this path
+# exists. The key is only ever a path in the environment; the program below
+# never prints it.
 fetch_profile() {
-	"$python" - "$1" "$profile_name" "$bundle" "$profile_uuid" <<'PY'
+	"$python" - "$1" "$2" "$3" "${4:-}" "${5:-TUNN_IOS_PROFILE_UUID}" <<'PY'
 import base64, json, os, subprocess, sys, time, urllib.error, urllib.request
 from urllib.parse import urlencode
 
-out, name, bundle_id, uuid_hint = sys.argv[1:5]
+out, name, bundle_id, uuid_hint, uuid_env = sys.argv[1:6]
 api = "https://api.appstoreconnect.apple.com/v1"
 key_id = os.environ["TUNN_ASC_KEY_ID"]
 issuer = os.environ["TUNN_ASC_KEY_ISSUER"]
@@ -447,7 +482,7 @@ if profile is None:
 attributes = profile["attributes"]
 uuid = attributes.get("uuid") or ""
 if uuid_hint and uuid and uuid != uuid_hint:
-    die("profile '%s' has UUID %s, not TUNN_IOS_PROFILE_UUID=%s" % (name, uuid, uuid_hint))
+    die("profile '%s' has UUID %s, not %s=%s" % (name, uuid, uuid_env, uuid_hint))
 content = attributes.get("profileContent")
 if not content:
     die("profile '%s' (%s) carries no content" % (name, profile["id"]))
@@ -458,10 +493,15 @@ print(uuid)
 PY
 }
 
-# Resolve-or-create the profile and install it where Xcode looks for it.
+# Resolve-or-create the profile $1 for bundle id $2 (optional UUID hint $3,
+# env var name $4) and install it where Xcode looks for it.
 install_profile() {
+	p_name=$1
+	p_bundle=$2
+	p_uuid=${3:-}
+	p_uuid_env=${4:-TUNN_IOS_PROFILE_UUID}
 	if [ "$dry_run" = 1 ]; then
-		echo "release-ios: DRY_RUN: resolve-or-create the App Store profile '$profile_name' with the API key and install it into '$profile_dir'"
+		echo "release-ios: DRY_RUN: resolve-or-create the App Store profile '$p_name' for '$p_bundle' with the API key and install it into '$profile_dir'"
 		return 0
 	fi
 	if ! command -v "$python" >/dev/null 2>&1; then
@@ -469,39 +509,42 @@ install_profile() {
 		exit 1
 	fi
 	raw=$tmp/profile.mobileprovision
-	if ! uuid=$(fetch_profile "$raw"); then
-		echo "release-ios: could not resolve or create the provisioning profile '$profile_name'" >&2
+	if ! uuid=$(fetch_profile "$raw" "$p_name" "$p_bundle" "$p_uuid" "$p_uuid_env"); then
+		echo "release-ios: could not resolve or create the provisioning profile '$p_name'" >&2
 		exit 1
 	fi
 	if [ -z "$uuid" ]; then
-		echo "release-ios: the profile API returned no UUID for '$profile_name'" >&2
+		echo "release-ios: the profile API returned no UUID for '$p_name'" >&2
 		exit 1
 	fi
 	mkdir -p "$profile_dir"
 	cp "$raw" "$profile_dir/$uuid.mobileprovision"
-	echo "release-ios: installed profile '$profile_name' ($uuid) into $profile_dir"
+	echo "release-ios: installed profile '$p_name' ($uuid) into $profile_dir"
 }
 
-# TUNN_IOS_PROFILE_UUID pins the profile instead of resolving it by name: verify
-# the installed one really is the named profile.
+# Pin a profile by UUID instead of resolving it by name: verify the installed
+# profile at $2 really is the named profile $1 (env var name $3).
 use_installed_profile() {
-	installed=$profile_dir/$profile_uuid.mobileprovision
+	p_name=$1
+	p_uuid=$2
+	p_uuid_env=${3:-TUNN_IOS_PROFILE_UUID}
+	installed=$profile_dir/$p_uuid.mobileprovision
 	if [ "$dry_run" = 1 ]; then
-		echo "release-ios: DRY_RUN: verify the profile installed at '$installed' is '$profile_name'"
+		echo "release-ios: DRY_RUN: verify the profile installed at '$installed' is '$p_name'"
 		return 0
 	fi
 	if [ ! -f "$installed" ]; then
-		echo "release-ios: TUNN_IOS_PROFILE_UUID=$profile_uuid: nothing installed at '$installed'" >&2
-		echo "release-ios: unset TUNN_IOS_PROFILE_UUID to resolve-or-create '$profile_name' with the API key" >&2
+		echo "release-ios: $p_uuid_env=$p_uuid: nothing installed at '$installed'" >&2
+		echo "release-ios: unset $p_uuid_env to resolve-or-create '$p_name' with the API key" >&2
 		exit 1
 	fi
 	security cms -D -i "$installed" > "$tmp/profile.plist" 2>/dev/null || true
 	installed_name=$(plutil -extract Name raw "$tmp/profile.plist" 2>/dev/null || true)
-	if [ "$installed_name" != "$profile_name" ]; then
-		echo "release-ios: the profile installed at '$installed' is '$installed_name', not '$profile_name'" >&2
+	if [ "$installed_name" != "$p_name" ]; then
+		echo "release-ios: the profile installed at '$installed' is '$installed_name', not '$p_name'" >&2
 		exit 1
 	fi
-	echo "release-ios: using the installed profile '$profile_name' ($profile_uuid)"
+	echo "release-ios: using the installed profile '$p_name' ($p_uuid)"
 }
 
 # Xcode writes its own distribution log; flutter's summary ("No Accounts",
@@ -528,12 +571,22 @@ if [ -n "$profile_name" ]; then
 		exit 1
 	fi
 	if [ -n "$profile_uuid" ]; then
-		use_installed_profile
+		use_installed_profile "$profile_name" "$profile_uuid" "TUNN_IOS_PROFILE_UUID"
 	else
-		install_profile
+		install_profile "$profile_name" "$bundle" "$profile_uuid" "TUNN_IOS_PROFILE_UUID"
+	fi
+	nse_bundle=
+	if [ -n "$nse_profile_name" ]; then
+		nse_bundle="${bundle}.NotificationService"
+		echo "release-ios: signing: manual NSE (profile '$nse_profile_name' for '$nse_bundle')"
+		if [ -n "$nse_profile_uuid" ]; then
+			use_installed_profile "$nse_profile_name" "$nse_profile_uuid" "TUNN_IOS_NSE_PROFILE_UUID"
+		else
+			install_profile "$nse_profile_name" "$nse_bundle" "$nse_profile_uuid" "TUNN_IOS_NSE_PROFILE_UUID"
+		fi
 	fi
 	plist=$flutter_dir/build/ios/ExportOptions.manual.plist
-	write_manual_plist "$plist" "$bundle" "$profile_name"
+	write_manual_plist "$plist" "$bundle" "$profile_name" "$nse_bundle" "$nse_profile_name"
 else
 	echo "release-ios: signing: automatic ($plist; set TUNN_IOS_PROFILE_NAME to sign through the API key instead)"
 fi

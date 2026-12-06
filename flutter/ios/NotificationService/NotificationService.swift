@@ -1,0 +1,41 @@
+import Foundation
+import UserNotifications
+
+final class NotificationService: UNNotificationServiceExtension {
+  private var contentHandler: ((UNNotificationContent) -> Void)?
+  private var originalContent: UNNotificationContent?
+
+  override func didReceive(
+    _ request: UNNotificationRequest,
+    withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
+  ) {
+    self.contentHandler = contentHandler
+    self.originalContent = request.content
+
+    guard let bestAttempt = request.content.mutableCopy() as? UNMutableNotificationContent,
+          let envelope = PushAlertEnvelope.from(userInfo: request.content.userInfo),
+          let keychainData = PushKeychainStore.readData(),
+          let keychain = SharedPushKeychain.decode(from: keychainData),
+          let presentation = openAlert(envelope: envelope, keychain: keychain)
+    else {
+      contentHandler(request.content)
+      return
+    }
+
+    bestAttempt.title = presentation.title
+    bestAttempt.subtitle = presentation.subtitle
+    bestAttempt.body = presentation.body
+    bestAttempt.threadIdentifier = presentation.threadIdentifier
+    var userInfo = bestAttempt.userInfo
+    userInfo["tunn_target"] = presentation.target
+    bestAttempt.userInfo = userInfo
+
+    contentHandler(bestAttempt)
+  }
+
+  override func serviceExtensionTimeWillExpire() {
+    if let contentHandler = contentHandler, let originalContent = originalContent {
+      contentHandler(originalContent)
+    }
+  }
+}
