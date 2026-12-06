@@ -145,6 +145,10 @@ abstract class EscapeHandler {
 
   void clearAltBuffer();
 
+  void enterAltBufferAndSaveCursor();
+
+  void exitAltBufferAndRestoreCursor();
+
   void setAppKeypadMode(bool enabled);
 
   void setReportFocusMode(bool enabled);

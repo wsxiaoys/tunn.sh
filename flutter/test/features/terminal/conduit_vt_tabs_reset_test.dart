@@ -42,6 +42,12 @@ void main() {
       t.write('a\tb');
       expect(t.cursorColumn, 12);
       expect(lineText(t, 2), 'a          b');
+
+      // Unsupported TBC parameter (CSI 2 g) leaves existing tab stops untouched.
+      t.write('\x1b[4;1H\x1b[2g');
+      t.write('p\tq');
+      expect(t.cursorColumn, 12);
+      expect(lineText(t, 3), 'p          q');
     });
 
     test('DECST8C (CSI ? 5 W) restores 8-column tab stops after TBC 3', () {
@@ -222,6 +228,31 @@ void main() {
       expect(t.cursorRow, 4);
       expect(t.cursorColumn, 9);
     });
+
+    test('malformed CSI sequences are safely ignored', () {
+      final t = createTerminal(cols: 20, rows: 10);
+      t.write('\x1b[5;10H\x1b[?7l');
+      expect(t.cursorRow, 4);
+      expect(t.cursorColumn, 9);
+      expect(t.autoWrapMode, isFalse);
+      expect(t.cursorVisibleMode, isTrue);
+
+      // Params after intermediate, prefix after params, and duplicate prefix.
+      t.write('\x1b[!1p\x1b[ 1A\x1b[1?H\x1b[??25l');
+      expect(t.cursorRow, 4);
+      expect(t.cursorColumn, 9);
+      expect(t.autoWrapMode, isFalse);
+      expect(t.cursorVisibleMode, isTrue);
+    });
+
+    test('multi-param SD (CSI Ps ; Ps T) is ignored without scrolling', () {
+      final t = createTerminal(cols: 10, rows: 3);
+      t.write('r0\r\nr1\r\nr2');
+      t.write('\x1b[1;2T');
+      expect(lineText(t, 0), 'r0');
+      expect(lineText(t, 1), 'r1');
+      expect(lineText(t, 2), 'r2');
+    });
   });
 
   group('DECSTR (CSI ! p) and RIS (ESC c)', () {
@@ -377,9 +408,38 @@ void main() {
       t.write('\x1b[4;1HA\x18\x1a\x1b[2b');
       expect(lineText(t, 3), 'AAA');
     });
+
+    test('ESC interruption and multi-chunk rollback in CSI, OSC, and ESC', () {
+      final t = createTerminal(cols: 20, rows: 6);
+      String? lastTitle;
+      t.onTitleChange = (title) => lastTitle = title;
+
+      // Move away from home first.
+      t.write('\x1b[4;10H');
+      expect(t.cursorRow, 3);
+      expect(t.cursorColumn, 9);
+
+      // OSC interrupted by ESC [ H split right after ESC across chunks.
+      t.write('\x1b]0;interrupted-title\x1b');
+      t.write('[H');
+      expect(lastTitle, isNull);
+      expect(t.cursorRow, 0);
+      expect(t.cursorColumn, 0);
+
+      // CSI interrupted by a new ESC [ 3 ; 5 H sequence across chunks.
+      t.write('\x1b[99');
+      t.write('\x1b[3;5H');
+      expect(t.cursorRow, 2);
+      expect(t.cursorColumn, 4);
+
+      // Double ESC followed by [H returns to (0, 0).
+      t.write('\x1b\x1b[H');
+      expect(t.cursorRow, 0);
+      expect(t.cursorColumn, 0);
+    });
   });
 
-  group('DECSET/DECRST 1049 and CSI 0 parameter defaults', () {
+  group('DECSET/DECRST 1049, charset restore, and CSI 0 parameter defaults', () {
     test('CSI ? 1049 h/l saves and restores cursor across alt buffer switch',
         () {
       final t = createTerminal(cols: 20, rows: 6);
@@ -400,6 +460,86 @@ void main() {
       expect(t.cursorColumn, 9);
       expect(t.cursor.isBold, isTrue);
       expect(lineText(t, 2), '     main');
+    });
+
+    test('CSI ? 1049 l on main buffer is a no-op (fresh and after save/cycle)',
+        () {
+      // Fresh terminal with no prior cursor save: defensive ?1049l must not
+      // teleport cursor or clobber SGR, hyperlink, or active charset.
+      final fresh = createTerminal(cols: 20, rows: 6);
+      fresh.write('\x1b[4;7H\x1b[1;31m\x1b]8;;https://example.com\x07\x1b(0');
+      final linkBefore = fresh.cursor.link;
+      expect(linkBefore, isNonZero);
+
+      fresh.write('\x1b[?1049l');
+      expect(fresh.isUsingAltBuffer, isFalse);
+      expect(fresh.cursorRow, 3);
+      expect(fresh.cursorColumn, 6);
+      expect(fresh.cursor.isBold, isTrue);
+      expect(fresh.cursor.foreground, isNonZero);
+      expect(fresh.cursor.link, linkBefore);
+      // DEC Special Graphics charset still active ('q' -> '─').
+      fresh.write('q');
+      expect(lineText(fresh, 3), '      \u2500');
+
+      // After an earlier ESC 7 and a completed 1049 h/l cycle, moving cursor
+      // and sending another defensive ?1049l must still be a no-op.
+      final cycled = createTerminal(cols: 20, rows: 6);
+      cycled.write('\x1b[2;3H\x1b7');
+      cycled.write('\x1b[?1049h\x1b[1;1Halt\x1b[?1049l');
+      cycled.write('\x1b[5;11H\x1b[1m\x1b]8;;https://example.com\x07\x1b(0');
+      final cycledLink = cycled.cursor.link;
+
+      cycled.write('\x1b[?1049l');
+      expect(cycled.isUsingAltBuffer, isFalse);
+      expect(cycled.cursorRow, 4);
+      expect(cycled.cursorColumn, 10);
+      expect(cycled.cursor.isBold, isTrue);
+      expect(cycled.cursor.link, cycledLink);
+      cycled.write('q');
+      expect(lineText(cycled, 4), '          \u2500');
+    });
+
+    test('duplicate CSI ? 1049 h on alt buffer preserves alt content and save',
+        () {
+      final t = createTerminal(cols: 20, rows: 6);
+      t.write('\x1b[4;8H\x1b[1m');
+      t.write('\x1b[?1049h\x1b[0m\x1b[2;3Halt-content');
+      expect(t.isUsingAltBuffer, isTrue);
+      expect(lineText(t, 1), '  alt-content');
+
+      // Second ?1049h while already on alt buffer must be a no-op.
+      t.write('\x1b[?1049h');
+      expect(t.isUsingAltBuffer, isTrue);
+      expect(lineText(t, 1), '  alt-content');
+      expect(t.cursorRow, 1);
+      expect(t.cursorColumn, 13);
+
+      // Leaving alt buffer still restores the original main-buffer cursor/style.
+      t.write('\x1b[?1049l');
+      expect(t.isUsingAltBuffer, isFalse);
+      expect(t.cursorRow, 3);
+      expect(t.cursorColumn, 7);
+      expect(t.cursor.isBold, isTrue);
+    });
+
+    test('Charset.restore does not alias saved charset map across restores',
+        () {
+      final t = createTerminal(cols: 20, rows: 4);
+      // Save cursor with G0 = ASCII (default).
+      t.write('\x1b[1;1H\x1b7');
+      // Switch G0 to DEC Special Graphics, then restore.
+      t.write('\x1b(0q');
+      expect(lineText(t, 0), '\u2500');
+
+      t.write('\x1b8\x1b[2;1H');
+      // Now mutate G0 to DEC Special Graphics after restore.
+      t.write('\x1b(0q');
+      expect(lineText(t, 1), '\u2500');
+
+      // A second restore must still restore ASCII (saved map was not mutated).
+      t.write('\x1b8\x1b[3;1Hq');
+      expect(lineText(t, 2), 'q');
     });
 
     test('CSI 0 L/M/P/S/T/X/@ each default 0 to 1', () {
@@ -450,9 +590,10 @@ void main() {
   });
 
   group('TerminalDebugger support for new commands', () {
-    test('records HTS, DECST8C, CHT, CBT, DECSTR, and RIS without error', () {
+    test('records HTS, DECST8C, CHT, CBT, DECSTR, RIS, and 1049 without error',
+        () {
       final debugger = TerminalDebugger();
-      debugger.write('\x1bH\x1b[?5W\x1b[2I\x1b[3Z\x1b[!p\x1bc');
+      debugger.write('\x1bH\x1b[?5W\x1b[2I\x1b[3Z\x1b[!p\x1bc\x1b[?1049h\x1b[?1049l');
 
       expect(
         debugger.commands.map((c) => c.explanation.single).toList(),
@@ -463,6 +604,8 @@ void main() {
           'cursorBackwardTab(3)',
           'softReset',
           'fullReset',
+          'enterAltBufferAndSaveCursor',
+          'exitAltBufferAndRestoreCursor',
         ],
       );
       expect(debugger.commands.every((c) => !c.error), isTrue);

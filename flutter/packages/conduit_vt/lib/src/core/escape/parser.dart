@@ -1299,12 +1299,9 @@ class EscapeParser {
         }
       case 1049:
         if (enabled) {
-          handler.saveCursor();
-          handler.clearAltBuffer();
-          handler.useAltBuffer();
+          handler.enterAltBufferAndSaveCursor();
         } else {
-          handler.useMainBuffer();
-          handler.restoreCursor();
+          handler.exitAltBufferAndRestoreCursor();
         }
         return;
       case 2004:

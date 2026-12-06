@@ -440,6 +440,16 @@ class _TerminalDebuggerHandler implements EscapeHandler {
   }
 
   @override
+  void enterAltBufferAndSaveCursor() {
+    onCommand('enterAltBufferAndSaveCursor');
+  }
+
+  @override
+  void exitAltBufferAndRestoreCursor() {
+    onCommand('exitAltBufferAndRestoreCursor');
+  }
+
+  @override
   void setAppKeypadMode(bool enabled) {
     onCommand('setAppKeypadMode($enabled)');
   }

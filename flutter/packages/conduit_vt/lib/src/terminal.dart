@@ -871,6 +871,25 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   }
 
   @override
+  void enterAltBufferAndSaveCursor() {
+    if (isUsingAltBuffer) {
+      return;
+    }
+    _mainBuffer.saveCursor();
+    _altBuffer.clear();
+    _buffer = _altBuffer;
+  }
+
+  @override
+  void exitAltBufferAndRestoreCursor() {
+    if (!isUsingAltBuffer) {
+      return;
+    }
+    _buffer = _mainBuffer;
+    _mainBuffer.restoreCursor();
+  }
+
+  @override
   void setAppKeypadMode(bool enabled) {
     _appKeypadMode = enabled;
   }
