@@ -109,8 +109,11 @@ with a generated `signingStyle=manual` plist. The manual plist is written at run
 time into `flutter/build/ios/`; `flutter/ios/ExportOptions.plist` (automatic) is
 left untouched. `TUNN_IOS_PROFILE_UUID` is optional: when set, the profile
 already installed under that UUID is verified against the name instead of being
-resolved by name. Both variables are operator values — unset by default, never
-committed.
+resolved by name. To also sign the `NotificationService` app extension manually,
+set `TUNN_IOS_NSE_PROFILE_NAME` (and optionally `TUNN_IOS_NSE_PROFILE_UUID`);
+the script resolves-or-creates that profile for `<bundle>.NotificationService`
+and adds a second entry to the generated manual plist. All four variables are
+operator values — unset by default, never committed.
 
 **No login, but the keychain still asks.** Removing the Apple-ID login does not
 remove macOS's per-key authorization, and an operator *will* be prompted unless it

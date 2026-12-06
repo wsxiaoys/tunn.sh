@@ -17,7 +17,8 @@ set -eu
 # and the suite reports failures that say nothing about the tree. Unset them all;
 # every case sets what it needs explicitly.
 for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_APP_ID \
-	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID TUNN_IOS_UPLOADER \
+	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID \
+	TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID TUNN_IOS_UPLOADER \
 	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL DRY_RUN \
 	FLUTTER XCRUN MAKE GIT UNAME PYTHON; do
 	unset "$v"
@@ -98,6 +99,7 @@ fi
 for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER \
 	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID \
 	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID \
+	TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID \
 	DRY_RUN altool itms; do
 	if grep -q "$v" "$work/help.out"; then ok "help documents $v"; else bad "help omits $v"; fi
 done
@@ -289,6 +291,36 @@ then
 	ok "the manual plist is valid XML with signingStyle=manual and the bundle-id mapping"
 else
 	bad "the manual plist is not the expected manual-signing plist"
+fi
+rm -f "$manual_plist"
+
+# --- 4e2. dual-profile manual signing with TUNN_IOS_NSE_PROFILE_NAME --------
+
+test_nse_profile=test-nse-app-store-profile
+if TUNN_TEST_LOG="$log" HOME="$home" \
+	TUNN_ASC_KEY_FILE="$keyfile" TUNN_ASC_KEY_ID="$keyid" TUNN_ASC_KEY_ISSUER="$issuer" \
+	TUNN_IOS_PROFILE_NAME="$test_profile" TUNN_IOS_NSE_PROFILE_NAME="$test_nse_profile" \
+	DRY_RUN=1 PATH="$bins:$PATH" \
+	sh "$script" > "$work/manual-nse.out" 2>&1; then
+	ok "DRY_RUN with TUNN_IOS_NSE_PROFILE_NAME set exits 0"
+else
+	bad "DRY_RUN with TUNN_IOS_NSE_PROFILE_NAME set exited non-zero"
+fi
+if python3 - "$manual_plist" "$bundle_id" "$test_profile" "$test_nse_profile" <<'PY'
+import plistlib, sys
+path, bundle, app_profile, nse_profile = sys.argv[1:5]
+doc = plistlib.load(open(path, "rb"))
+key = "provisioning" + "Profiles"
+want = {bundle: app_profile, bundle + ".NotificationService": nse_profile}
+if doc.get("signingStyle") != "manual":
+    raise SystemExit("signingStyle is %r" % doc.get("signingStyle"))
+if doc.get(key) != want:
+    raise SystemExit("mapping is %r, want %r" % (doc.get(key), want))
+PY
+then
+	ok "the dual-profile manual plist maps both Runner and NotificationService"
+else
+	bad "the dual-profile manual plist does not carry both profile mappings"
 fi
 rm -f "$manual_plist"
 
