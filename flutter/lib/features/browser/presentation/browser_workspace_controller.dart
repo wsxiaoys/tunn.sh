@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
+import 'package:conduit/features/browser/domain/browser_storage.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -329,7 +329,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
   BrowserWorkspaceController({
     required this.startProxy,
     BrowserWebViewDriver Function()? createDriver,
-    BrowserStorageRepository? storage,
+    BrowserStorage? storage,
   })  : _createDriver = createDriver ?? NativeBrowserController.new,
         _storage = storage,
         _maxRecent = storage?.maxRecent ?? defaultBrowserMaxRecent;
@@ -341,7 +341,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   /// Where the bookmarks and recents are kept, or null when this workspace does
   /// not persist (a test that only drives tabs).
-  final BrowserStorageRepository? _storage;
+  final BrowserStorage? _storage;
 
   final int _maxRecent;
   final List<String> _recent = <String>[];

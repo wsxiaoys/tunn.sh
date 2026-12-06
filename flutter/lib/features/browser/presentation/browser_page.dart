@@ -3,14 +3,20 @@ import 'dart:async';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
+import 'package:conduit/features/browser/domain/browser_storage.dart';
 import 'package:conduit/features/browser/presentation/browser_address_suggestions.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
 import 'package:conduit/features/browser/presentation/browser_surface_state.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
+import 'package:conduit/features/browser/presentation/widgets/browser_address_bar.dart';
+import 'package:conduit/features/browser/presentation/widgets/browser_find_bar.dart';
+import 'package:conduit/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
+import 'package:conduit/features/browser/presentation/widgets/browser_state_views.dart';
+import 'package:conduit/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart';
+import 'package:conduit/features/browser/presentation/widgets/browser_toolbar.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
@@ -18,6 +24,8 @@ import 'package:flutter/services.dart';
 
 export 'package:conduit/features/browser/presentation/browser_home_widgets.dart'
     show BrowserPortSheet, defaultBrowserPorts, showBrowserPortSheet;
+export 'package:conduit/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart'
+    show TabSwitcherSheet;
 
 /// The room-wide Browser: an editable address bar with submit-on-Enter, a thin
 /// progress line, back/forward controls, a bookmark star, a tab switcher, a
@@ -394,8 +402,10 @@ class _BrowserPageState extends State<BrowserPage>
     }
   }
 
-  List<RoomNode> get _onlineNodes =>
-      [for (final node in widget.workspace.nodes) if (node.online) node];
+  List<RoomNode> get _onlineNodes => [
+    for (final node in widget.workspace.nodes)
+      if (node.online) node,
+  ];
 
   void _submit(String value) {
     final url = normalizeBrowserUrl(
@@ -426,7 +436,7 @@ class _BrowserPageState extends State<BrowserPage>
     final node = await showModalBottomSheet<RoomNode>(
       context: context,
       showDragHandle: true,
-      builder: (context) => _NodesSheet(nodes: _onlineNodes),
+      builder: (context) => BrowserNodesSheet(nodes: _onlineNodes),
     );
     if (node == null) {
       return;
@@ -499,7 +509,7 @@ class _BrowserPageState extends State<BrowserPage>
         left: 0,
         right: 0,
         top: 0,
-        child: _AddressSuggestions(
+        child: BrowserAddressSuggestionsList(
           suggestions: suggestions,
           onSelect: _selectSuggestion,
         ),
@@ -522,11 +532,11 @@ class _BrowserPageState extends State<BrowserPage>
   /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
   Future<void> _openPageActions() async {
     final workspace = widget.workspace;
-    final action = await showModalBottomSheet<_PageAction>(
+    final action = await showModalBottomSheet<BrowserPageAction>(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (context) => _PageActionsSheet(
+      builder: (context) => BrowserPageActionsSheet(
         canCopyUrl: workspace.hasPage && workspace.url.isNotEmpty,
         canUsePage: workspace.hasPage,
         pageZoom: workspace.pageZoom,
@@ -541,21 +551,21 @@ class _BrowserPageState extends State<BrowserPage>
       return;
     }
     switch (action) {
-      case _PageAction.toggleStandalone:
+      case BrowserPageAction.toggleStandalone:
         workspace.setStandalone(!workspace.activeStandalone);
         _syncChrome();
-      case _PageAction.copyUrl:
+      case BrowserPageAction.copyUrl:
         await Clipboard.setData(ClipboardData(text: workspace.url));
         _showSnackBar('URL copied');
-      case _PageAction.findInPage:
+      case BrowserPageAction.findInPage:
         _openFindBar();
-      case _PageAction.zoomIn:
+      case BrowserPageAction.zoomIn:
         await workspace.zoomIn();
-      case _PageAction.zoomOut:
+      case BrowserPageAction.zoomOut:
         await workspace.zoomOut();
-      case _PageAction.resetZoom:
+      case BrowserPageAction.resetZoom:
         await workspace.resetZoom();
-      case _PageAction.clearSiteData:
+      case BrowserPageAction.clearSiteData:
         await _confirmClearSiteData();
     }
   }
@@ -692,7 +702,9 @@ class _BrowserPageState extends State<BrowserPage>
                           left: 0,
                           right: 0,
                           child: Center(
-                            child: _ChromeRevealStrip(onTap: _expandChrome),
+                            child: BrowserChromeRevealStrip(
+                              onTap: _expandChrome,
+                            ),
                           ),
                         ),
                     ],
@@ -760,125 +772,123 @@ class _BrowserPageState extends State<BrowserPage>
     // squeezed into a handful of points while the selection handles are up.
     final editing = _addressEditing;
     return AppBar(
-        // No leading button: leaving for the Room is the iOS edge swipe, so
-        // the address bar starts at the page's edge inset.
-        automaticallyImplyLeading: false,
-        titleSpacing: TunnSpace.md,
-        title: ListenableBuilder(
-          listenable: workspace,
-          builder: (context, _) => _AddressBar(
-            controller: _addressController,
-            focusNode: _addressFocus,
-            url: workspace.url,
-            accent: widget.palette.accentFor(Theme.of(context).brightness),
-            editing: editing,
-            onTap: _beginAddressEditing,
-            onSubmitted: _submit,
-            onChanged: _onAddressEdited,
-          ),
+      // No leading button: leaving for the Room is the iOS edge swipe, so
+      // the address bar starts at the page's edge inset.
+      automaticallyImplyLeading: false,
+      titleSpacing: TunnSpace.md,
+      title: ListenableBuilder(
+        listenable: workspace,
+        builder: (context, _) => BrowserAddressBar(
+          controller: _addressController,
+          focusNode: _addressFocus,
+          url: workspace.url,
+          accent: widget.palette.accentFor(Theme.of(context).brightness),
+          editing: editing,
+          onTap: _beginAddressEditing,
+          onSubmitted: _submit,
+          onChanged: _onAddressEdited,
         ),
-        actions: editing
-            ? [
-                // The compact `Cancel` that leaves the editing layout and
-                // restores the full chrome.
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: TextButton(
-                    key: const ValueKey('address-cancel'),
-                    onPressed: _endAddressEditing,
-                    style: TextButton.styleFrom(
-                      minimumSize: Size.zero,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    child: const Text('Cancel'),
+      ),
+      actions: editing
+          ? [
+              // The compact `Cancel` that leaves the editing layout and
+              // restores the full chrome.
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: TextButton(
+                  key: const ValueKey('address-cancel'),
+                  onPressed: _endAddressEditing,
+                  style: TextButton.styleFrom(
+                    minimumSize: Size.zero,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
                   ),
+                  child: const Text('Cancel'),
                 ),
-              ]
-            : [
-                ListenableBuilder(
-                  listenable: workspace,
-                  builder: (context, _) {
-                    final url = workspace.url;
-                    final bookmarked = workspace.isBookmarked(url);
-                    return IconButton(
-                      tooltip: bookmarked ? 'Remove bookmark' : 'Bookmark',
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        bookmarked
-                            ? Icons.star_rounded
-                            : Icons.star_border_rounded,
-                        color: bookmarked
-                            ? widget.palette.accentFor(
-                                Theme.of(context).brightness,
-                              )
-                            : null,
-                      ),
-                      onPressed: workspace.hasPage && url.isNotEmpty
-                          ? () => unawaited(
-                              workspace.toggleBookmark(
-                                url: url,
-                                title: workspace.title,
-                                iconDataUrl: workspace.activeTab?.favicon,
-                              ),
+              ),
+            ]
+          : [
+              ListenableBuilder(
+                listenable: workspace,
+                builder: (context, _) {
+                  final url = workspace.url;
+                  final bookmarked = workspace.isBookmarked(url);
+                  return IconButton(
+                    tooltip: bookmarked ? 'Remove bookmark' : 'Bookmark',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      bookmarked
+                          ? Icons.star_rounded
+                          : Icons.star_border_rounded,
+                      color: bookmarked
+                          ? widget.palette.accentFor(
+                              Theme.of(context).brightness,
                             )
                           : null,
-                    );
-                  },
-                ),
-                ListenableBuilder(
-                  listenable: workspace,
-                  builder: (context, _) {
-                    final surface = _surfaceState(workspace);
-                    final showStop = surface.showStopAction;
-                    return IconButton(
-                      tooltip: showStop ? 'Stop loading' : 'Reload page',
-                      visualDensity: VisualDensity.compact,
-                      icon: Icon(
-                        showStop
-                            ? Icons.close_rounded
-                            : Icons.refresh_rounded,
-                      ),
-                      onPressed: !workspace.hasPage
-                          ? null
-                          : () => unawaited(
-                              showStop ? _stopActive() : _reloadActive(),
+                    ),
+                    onPressed: workspace.hasPage && url.isNotEmpty
+                        ? () => unawaited(
+                            workspace.toggleBookmark(
+                              url: url,
+                              title: workspace.title,
+                              iconDataUrl: workspace.activeTab?.favicon,
                             ),
-                    );
-                  },
-                ),
-              ],
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(2),
-          child: ListenableBuilder(
-            listenable: workspace,
-            builder: (context, _) {
-              final surface = _surfaceState(workspace);
-              return SizedBox(
-                height: 2,
-                child: surface.showTopProgressBar
-                    ? LinearProgressIndicator(
-                        minHeight: 2,
-                        value: workspace.progress > 0 && workspace.progress < 1
-                            ? workspace.progress
-                            : null,
-                      )
-                    // At rest (or when a full-surface overlay or address-bar
-                    // dropdown is shown) the strip stays a calm hairline edge,
-                    // avoiding duplicate progress indicators.
-                    : Align(
-                        alignment: Alignment.bottomCenter,
-                        child: Divider(
-                          height: 1,
-                          color: Theme.of(context).colorScheme.outlineVariant,
-                        ),
+                          )
+                        : null,
+                  );
+                },
+              ),
+              ListenableBuilder(
+                listenable: workspace,
+                builder: (context, _) {
+                  final surface = _surfaceState(workspace);
+                  final showStop = surface.showStopAction;
+                  return IconButton(
+                    tooltip: showStop ? 'Stop loading' : 'Reload page',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      showStop ? Icons.close_rounded : Icons.refresh_rounded,
+                    ),
+                    onPressed: !workspace.hasPage
+                        ? null
+                        : () => unawaited(
+                            showStop ? _stopActive() : _reloadActive(),
+                          ),
+                  );
+                },
+              ),
+            ],
+      bottom: PreferredSize(
+        preferredSize: const Size.fromHeight(2),
+        child: ListenableBuilder(
+          listenable: workspace,
+          builder: (context, _) {
+            final surface = _surfaceState(workspace);
+            return SizedBox(
+              height: 2,
+              child: surface.showTopProgressBar
+                  ? LinearProgressIndicator(
+                      minHeight: 2,
+                      value: workspace.progress > 0 && workspace.progress < 1
+                          ? workspace.progress
+                          : null,
+                    )
+                  // At rest (or when a full-surface overlay or address-bar
+                  // dropdown is shown) the strip stays a calm hairline edge,
+                  // avoiding duplicate progress indicators.
+                  : Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Divider(
+                        height: 1,
+                        color: Theme.of(context).colorScheme.outlineVariant,
                       ),
-              );
-            },
-          ),
+                    ),
+            );
+          },
         ),
-      );
+      ),
+    );
   }
 
   BrowserSurfaceState _surfaceState(BrowserWorkspaceController workspace) {
@@ -924,7 +934,7 @@ class _BrowserPageState extends State<BrowserPage>
           titleKey: const ValueKey('browser-proxy-starting-label'),
         );
       case BrowserProxyStatus.unavailable:
-        return _UnavailableState(
+        return BrowserUnavailableState(
           message: workspace.unavailableMessage,
           onRetry: () => unawaited(workspace.ensureProxy()),
         );
@@ -968,7 +978,7 @@ class _BrowserPageState extends State<BrowserPage>
           children.add(
             Positioned.fill(
               key: const ValueKey('browser-connecting'),
-              child: _ConnectingOverlay(host: _connectingHost(active)),
+              child: BrowserConnectingOverlay(host: _connectingHost(active)),
             ),
           );
         }
@@ -978,12 +988,14 @@ class _BrowserPageState extends State<BrowserPage>
           // view's `url` is still nil), so fall back to the address the tab is
           // on — host extraction must never see "".
           final failingUrl = error.url.isNotEmpty ? error.url : active.url;
-          final offlineNode =
-              browserOfflineNodeName(failingUrl, workspace.nodes);
+          final offlineNode = browserOfflineNodeName(
+            failingUrl,
+            workspace.nodes,
+          );
           children.add(
             Positioned.fill(
               key: const ValueKey('browser-error'),
-              child: _LoadErrorView(
+              child: BrowserLoadErrorView(
                 title: browserLoadErrorTitle(
                   error,
                   workspace.nodes,
@@ -1010,7 +1022,7 @@ class _BrowserPageState extends State<BrowserPage>
               left: 0,
               right: 0,
               top: 0,
-              child: _FindInPageBar(
+              child: BrowserFindInPageBar(
                 controller: _findController,
                 focusNode: _findFocus,
                 result: _findResult,
@@ -1048,7 +1060,7 @@ class _BrowserPageState extends State<BrowserPage>
   Widget _tabView(BrowserTab tab, TunnSocksEndpoint? endpoint) {
     final native = tab.nativeController;
     if (native == null || endpoint == null) {
-      return const _UnsupportedBrowserBody();
+      return const UnsupportedBrowserBody();
     }
     return NativeBrowserView(
       controller: native,
@@ -1092,1372 +1104,38 @@ class _BrowserPageState extends State<BrowserPage>
           _switchAdjacentTab(-1);
         }
       },
-      child: _BrowserToolbar(
+      child: BrowserToolbar(
         slots: [
-          _ToolbarIconButton(
+          BrowserToolbarIconButton(
             tooltip: 'Back',
             icon: Icons.arrow_back_ios_new_rounded,
             onPressed: workspace.canGoBack
                 ? () => unawaited(workspace.activeTab!.goBack())
                 : null,
           ),
-          _ToolbarIconButton(
+          BrowserToolbarIconButton(
             tooltip: 'Forward',
             icon: Icons.arrow_forward_ios_rounded,
             onPressed: workspace.canGoForward
                 ? () => unawaited(workspace.activeTab!.goForward())
                 : null,
           ),
-          _ToolbarIconButton(
+          BrowserToolbarIconButton(
             key: const ValueKey('browser-home-button'),
             tooltip: 'Home',
             icon: Icons.home_outlined,
             onPressed: _exitToHub,
           ),
-          _TabCountButton(
+          BrowserTabCountButton(
             count: workspace.tabCount,
             onPressed: () => unawaited(_openTabSwitcher()),
           ),
-          _ToolbarIconButton(
+          BrowserToolbarIconButton(
             tooltip: 'More',
             icon: Icons.more_horiz_rounded,
             onPressed: () => unawaited(_openPageActions()),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// The actions the page-actions (`⋮`) sheet can pop.
-enum _PageAction {
-  toggleStandalone,
-  copyUrl,
-  findInPage,
-  zoomIn,
-  zoomOut,
-  resetZoom,
-  clearSiteData,
-}
-
-/// The compact `⋮` page-actions sheet: copy the current URL, find in page,
-/// step the page zoom up / down / back to 100%, enter or leave fullscreen, or
-/// clear the site data. Each tile pops
-/// its [_PageAction] (or is disabled when the page has nothing to act on).
-class _PageActionsSheet extends StatelessWidget {
-  const _PageActionsSheet({
-    required this.canCopyUrl,
-    required this.canUsePage,
-    required this.pageZoom,
-    required this.canZoomIn,
-    required this.canZoomOut,
-    required this.standalone,
-    required this.pageTitle,
-    required this.pageUrl,
-  });
-
-  /// The active page's title and URL, named in the sheet's header so the
-  /// actions say which page they act on (both empty without a page).
-  final String pageTitle;
-  final String pageUrl;
-
-  /// Whether there is a non-empty URL to copy.
-  final bool canCopyUrl;
-
-  /// Whether the active tab has a page (find / zoom / app need one).
-  final bool canUsePage;
-
-  /// The active tab's current page zoom (1.0 is 100%).
-  final double pageZoom;
-
-  /// Whether zooming in / out is still possible.
-  final bool canZoomIn;
-  final bool canZoomOut;
-
-  /// Whether the active tab is already in fullscreen (standalone) mode.
-  final bool standalone;
-
-  /// The zoom rendered as a whole percent, e.g. `100%`.
-  String get _zoomLabel => '${(pageZoom * 100).round()}%';
-
-  @override
-  Widget build(BuildContext context) {
-    final pageLabel = pageTitle.isNotEmpty
-        ? pageTitle
-        : (browserHostOf(pageUrl) ?? 'No page open');
-    return BrowserSheetBody(
-      scrollable: true,
-      children: [
-        BrowserSheetHeader(
-          leading: TunnIconWell.icon(Icons.language_rounded),
-          title: pageLabel,
-          subtitle: pageUrl.isEmpty ? null : formatBrowserDisplayUrl(pageUrl),
-        ),
-        _SheetActionTile(
-          enabled: canUsePage,
-          icon: Icons.link_rounded,
-          label: 'Copy URL',
-          onTap: canCopyUrl
-              ? () => Navigator.of(context).pop(_PageAction.copyUrl)
-              : null,
-        ),
-        _SheetActionTile(
-          enabled: canUsePage,
-          icon: Icons.search_rounded,
-          label: 'Find in page',
-          onTap: canUsePage
-              ? () => Navigator.of(context).pop(_PageAction.findInPage)
-              : null,
-        ),
-        _SheetActionTile(
-          enabled: canUsePage,
-          icon: Icons.text_fields_rounded,
-          label: 'Page zoom',
-          trailing: _ZoomStepper(
-            label: _zoomLabel,
-            canReset: canUsePage,
-            canZoomIn: canUsePage && canZoomIn,
-            canZoomOut: canUsePage && canZoomOut,
-            onZoomOut: () => Navigator.of(context).pop(_PageAction.zoomOut),
-            onReset: () => Navigator.of(context).pop(_PageAction.resetZoom),
-            onZoomIn: () => Navigator.of(context).pop(_PageAction.zoomIn),
-          ),
-          onTap: canUsePage
-              ? () => Navigator.of(context).pop(_PageAction.resetZoom)
-              : null,
-        ),
-        _SheetActionTile(
-          key: const ValueKey('page-action-standalone'),
-          enabled: canUsePage,
-          icon: standalone
-              ? Icons.fullscreen_exit_rounded
-              : Icons.fullscreen_rounded,
-          label: standalone ? 'Exit fullscreen' : 'Fullscreen',
-          onTap: canUsePage
-              ? () => Navigator.of(context).pop(_PageAction.toggleStandalone)
-              : null,
-        ),
-        const _SheetDivider(key: ValueKey('page-actions-divider')),
-        _SheetActionTile(
-          icon: Icons.delete_outline_rounded,
-          label: 'Clear site data',
-          labelKey: const ValueKey('clear-site-data-label'),
-          destructive: true,
-          onTap: () => Navigator.of(context).pop(_PageAction.clearSiteData),
-        ),
-      ],
-    );
-  }
-}
-
-/// The `A− / 100% / A+` page-zoom stepper: one bounded capsule holding two
-/// 40×40 controls around a compact, tappable percentage (which resets to 100%).
-class _ZoomStepper extends StatelessWidget {
-  const _ZoomStepper({
-    required this.label,
-    required this.canReset,
-    required this.canZoomIn,
-    required this.canZoomOut,
-    required this.onZoomOut,
-    required this.onReset,
-    required this.onZoomIn,
-  });
-
-  /// The zoom rendered as a whole percent, e.g. `100%`.
-  final String label;
-  final bool canReset;
-  final bool canZoomIn;
-  final bool canZoomOut;
-  final VoidCallback onZoomOut;
-  final VoidCallback onReset;
-  final VoidCallback onZoomIn;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return Container(
-      key: const ValueKey('page-zoom-stepper'),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLowest,
-        borderRadius: BorderRadius.circular(TunnRadius.control),
-        border: Border.all(color: scheme.outlineVariant),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _ZoomStepButton(
-            tooltip: 'Zoom out',
-            icon: Icons.text_decrease_rounded,
-            onPressed: canZoomOut ? onZoomOut : null,
-          ),
-          TextButton(
-            key: const ValueKey('page-zoom-reset'),
-            onPressed: canReset ? onReset : null,
-            style: TextButton.styleFrom(
-              foregroundColor: scheme.onSurface,
-              minimumSize: const Size(52, 40),
-              padding: const EdgeInsets.symmetric(horizontal: TunnSpace.xs),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              visualDensity: VisualDensity.compact,
-            ),
-            child: Text(
-              label,
-              key: const ValueKey('page-zoom-label'),
-              style: theme.textTheme.labelLarge?.copyWith(
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
-          ),
-          _ZoomStepButton(
-            tooltip: 'Zoom in',
-            icon: Icons.text_increase_rounded,
-            onPressed: canZoomIn ? onZoomIn : null,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// One 40×40 control of the [_ZoomStepper]'s bounded pill.
-class _ZoomStepButton extends StatelessWidget {
-  const _ZoomStepButton({
-    required this.tooltip,
-    required this.icon,
-    required this.onPressed,
-  });
-
-  final String tooltip;
-  final IconData icon;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    return IconButton(
-      tooltip: tooltip,
-      icon: Icon(icon, size: 20),
-      onPressed: onPressed,
-      style: IconButton.styleFrom(
-        minimumSize: const Size(40, 40),
-        padding: EdgeInsets.zero,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-    );
-  }
-}
-
-/// One action row in a browser sheet: a muted 22pt glyph, a 15pt label and an
-/// optional trailing widget, at one row height. [destructive]
-/// tints the glyph and label with the danger colour.
-class _SheetActionTile extends StatelessWidget {
-  const _SheetActionTile({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.enabled = true,
-    this.trailing,
-    this.destructive = false,
-    this.labelKey,
-    super.key,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback? onTap;
-  final bool enabled;
-  final Widget? trailing;
-  final bool destructive;
-  final Key? labelKey;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final danger = scheme.error;
-    return ListTile(
-      enabled: enabled,
-      minTileHeight: 52,
-      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-      horizontalTitleGap: TunnSpace.lg,
-      minLeadingWidth: 24,
-      leading: Icon(
-        icon,
-        size: 22,
-        color: destructive ? danger : scheme.onSurfaceVariant,
-      ),
-      title: Text(
-        label,
-        key: labelKey,
-        style: theme.textTheme.bodyLarge?.copyWith(
-          fontSize: 15,
-          color: destructive ? danger : null,
-        ),
-      ),
-      trailing: trailing,
-      onTap: onTap,
-    );
-  }
-}
-
-/// The hairline that separates groups inside a browser sheet, inset to the
-/// rows' content edges.
-class _SheetDivider extends StatelessWidget {
-  const _SheetDivider({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return const Padding(
-      padding: EdgeInsets.symmetric(vertical: TunnSpace.xs),
-      child: Divider(height: 1, indent: TunnSpace.lg, endIndent: TunnSpace.lg),
-    );
-  }
-}
-
-/// The inline find-in-page bar: a query field, the `active/total` match counter,
-/// previous/next steppers, and a close button.
-class _FindInPageBar extends StatelessWidget {
-  const _FindInPageBar({
-    required this.controller,
-    required this.focusNode,
-    required this.result,
-    required this.onChanged,
-    required this.onPrevious,
-    required this.onNext,
-    required this.onClose,
-  });
-
-  final TextEditingController controller;
-  final FocusNode focusNode;
-  final BrowserFindResult result;
-  final ValueChanged<String> onChanged;
-  final VoidCallback onPrevious;
-  final VoidCallback onNext;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    Widget step(String tooltip, IconData icon, VoidCallback onPressed) =>
-        IconButton(
-          tooltip: tooltip,
-          icon: Icon(icon, size: 22),
-          onPressed: onPressed,
-          style: IconButton.styleFrom(
-            fixedSize: const Size.square(40),
-            foregroundColor: scheme.onSurface,
-          ),
-        );
-    // The bar continues the top chrome: the canvas under a hairline, with the
-    // field on the same filled capsule as the address bar.
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: theme.scaffoldBackgroundColor,
-        border: Border(bottom: BorderSide(color: scheme.outlineVariant)),
-      ),
-      child: Material(
-        type: MaterialType.transparency,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(
-            TunnSpace.md,
-            TunnSpace.sm,
-            TunnSpace.xs,
-            TunnSpace.sm,
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  key: const ValueKey('find-in-page-field'),
-                  controller: controller,
-                  focusNode: focusNode,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  textInputAction: TextInputAction.search,
-                  onChanged: onChanged,
-                  onSubmitted: (_) => onNext(),
-                  style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    filled: true,
-                    fillColor: scheme.surfaceContainerHighest,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                    hintText: 'Find in page',
-                    prefixIcon: const Icon(Icons.search_rounded, size: 18),
-                    prefixIconConstraints: const BoxConstraints(minWidth: 36),
-                    suffixIcon: Padding(
-                      padding: const EdgeInsets.only(right: TunnSpace.md),
-                      child: Text(
-                        result.label,
-                        key: const ValueKey('find-in-page-counter'),
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                    suffixIconConstraints: const BoxConstraints(minWidth: 0),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(TunnRadius.control),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: TunnSpace.xs),
-              step(
-                'Previous match',
-                Icons.keyboard_arrow_up_rounded,
-                onPrevious,
-              ),
-              step('Next match', Icons.keyboard_arrow_down_rounded, onNext),
-              step('Close find', Icons.close_rounded, onClose),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The small capsule shown at the top of the page while the chrome is
-/// collapsed. Tapping it brings the top bar and the bottom toolbar back, so the
-/// chrome is always restorable — even on a page that cannot scroll.
-class _ChromeRevealStrip extends StatelessWidget {
-  const _ChromeRevealStrip({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(top: TunnSpace.sm),
-      child: Tooltip(
-        message: 'Show browser controls',
-        child: Material(
-          color: scheme.surfaceContainerHighest.withValues(alpha: 0.9),
-          shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            key: const ValueKey('chrome-reveal-strip'),
-            onTap: onTap,
-            child: SizedBox(
-              width: 48,
-              height: 24,
-              child: Icon(
-                Icons.keyboard_arrow_down_rounded,
-                size: 18,
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The browser's bottom toolbar: one row of equal slots, each centring a
-/// [_toolbarTarget]-square control, on the canvas under a hairline (the same
-/// surface as the top bar), above the home-indicator inset.
-class _BrowserToolbar extends StatelessWidget {
-  const _BrowserToolbar({required this.slots});
-
-  final List<Widget> slots;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: theme.scaffoldBackgroundColor,
-        border: Border(top: BorderSide(color: theme.colorScheme.outlineVariant)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: SizedBox(
-          height: 52,
-          child: Row(
-            children: [
-              for (final slot in slots) Expanded(child: Center(child: slot)),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The square tap target every bottom-toolbar control uses.
-const double _toolbarTarget = 44;
-
-/// The glyph size every bottom-toolbar control uses.
-const double _toolbarGlyph = 22;
-
-/// A plain bottom-toolbar icon control.
-class _ToolbarIconButton extends StatelessWidget {
-  const _ToolbarIconButton({
-    required this.tooltip,
-    required this.icon,
-    required this.onPressed,
-    super.key,
-  });
-
-  final String tooltip;
-  final IconData icon;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return IconButton(
-      tooltip: tooltip,
-      icon: Icon(icon, size: _toolbarGlyph),
-      onPressed: onPressed,
-      style: IconButton.styleFrom(
-        fixedSize: const Size.square(_toolbarTarget),
-        foregroundColor: scheme.onSurface,
-        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.28),
-      ),
-    );
-  }
-}
-
-/// The bottom-bar tab count: a small rounded square outlining the number of
-/// open tabs, drawn at the toolbar's glyph size so it sits level with the icon
-/// controls. Tapping it opens the [TabSwitcherSheet].
-class _TabCountButton extends StatelessWidget {
-  const _TabCountButton({required this.count, required this.onPressed});
-
-  final int count;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final foreground = theme.colorScheme.onSurface;
-    return Tooltip(
-      message: 'Tabs',
-      child: InkResponse(
-        onTap: onPressed,
-        radius: _toolbarTarget / 2,
-        child: SizedBox.square(
-          dimension: _toolbarTarget,
-          child: Center(
-            child: Container(
-              width: _toolbarGlyph,
-              height: _toolbarGlyph,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                border: Border.all(color: foreground, width: 1.6),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                count > 99 ? '∞' : '$count',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: foreground,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0,
-                  height: 1,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The mobile tab switcher: every open tab (title + host/URL, active tab
-/// highlighted, a close button each, swipe-left to close) and a `New tab`
-/// action, with a `Close all` action in the header. Closing a tab that had a
-/// URL offers a brief `Undo` SnackBar that reopens it in its old slot.
-class TabSwitcherSheet extends StatelessWidget {
-  const TabSwitcherSheet({
-    required this.workspace,
-    this.onNewTab,
-    super.key,
-  });
-
-  final BrowserWorkspaceController workspace;
-
-  /// Called when the user taps `New tab`, so the browser can return to the
-  /// Browser Hub with the address bar focused instead of creating a blank tab.
-  final VoidCallback? onNewTab;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    return ListenableBuilder(
-      listenable: workspace,
-      builder: (context, _) {
-        final tabs = workspace.tabs;
-        final activeId = workspace.activeTab?.id;
-        final count = workspace.tabCount;
-        final rowTitle = theme.textTheme.bodyLarge?.copyWith(
-          fontSize: 15,
-          fontWeight: FontWeight.w500,
-        );
-        return BrowserSheetBody(
-          children: [
-            BrowserSheetHeader(
-              title: 'Tabs',
-              subtitle: count == 0 ? null : '$count open',
-              // `Close all` is only meaningful with more than one tab open —
-              // with a single tab the row's own `×` says the same thing — and
-              // it is the destructive bulk action, so it is tinted with the
-              // danger colour rather than the accent.
-              trailing: count > 1
-                  ? TextButton(
-                      key: const ValueKey('close-all-tabs'),
-                      onPressed: () => unawaited(_closeAll(context)),
-                      // Compact; the sheet header's right inset lines the text
-                      // up with the rows' trailing `×` column.
-                      style: TextButton.styleFrom(
-                        foregroundColor: scheme.error,
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        minimumSize: Size.zero,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: TunnSpace.sm,
-                        ),
-                      ),
-                      child: const Text('Close all'),
-                    )
-                  : null,
-            ),
-            if (tabs.isEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  TunnSpace.lg,
-                  0,
-                  TunnSpace.lg,
-                  TunnSpace.md,
-                ),
-                child: Text(
-                  'No open tabs.',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
-              )
-            else
-              for (final tab in tabs)
-                Dismissible(
-                  key: ValueKey('dismiss-${tab.id}'),
-                  direction: DismissDirection.endToStart,
-                  onDismissed: (_) => unawaited(_closeTab(context, tab)),
-                  background: const BrowserRemoveBackground(
-                    alignment: Alignment.centerRight,
-                  ),
-                  child: ListTile(
-                    key: ValueKey('tab-row-${tab.id}'),
-                    minTileHeight: tunnRowMinHeight,
-                    // The right inset matches the header's, so every row's
-                    // trailing `×` sits in the same column as `Close all`.
-                    contentPadding: const EdgeInsets.only(
-                      left: TunnSpace.lg,
-                      right: TunnSpace.sm,
-                    ),
-                    horizontalTitleGap: TunnSpace.md,
-                    selected: tab.id == activeId,
-                    leading: TunnIconWell.icon(
-                      tab.id == activeId
-                          ? Icons.check_rounded
-                          : Icons.language_rounded,
-                      tint: tab.id == activeId ? scheme.primary : null,
-                    ),
-                    title: Text(
-                      _tabTitle(tab),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: tab.id == activeId
-                          ? rowTitle?.copyWith(
-                              color: scheme.primary,
-                              fontWeight: FontWeight.w600,
-                            )
-                          : rowTitle,
-                    ),
-                    // The URL is secondary information: always muted, even on
-                    // the accented active row, and stripped of its scheme.
-                    subtitle: Text(
-                      _tabSubtitle(tab),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                      ),
-                    ),
-                    onTap: () {
-                      workspace.switchTab(tab.id);
-                      Navigator.of(context).pop();
-                    },
-                    trailing: _TabCloseButton(
-                      onPressed: () => unawaited(_closeTab(context, tab)),
-                    ),
-                  ),
-                ),
-            const _SheetDivider(),
-            ListTile(
-              minTileHeight: tunnRowMinHeight,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: TunnSpace.lg,
-              ),
-              horizontalTitleGap: TunnSpace.md,
-              leading: TunnIconWell.icon(Icons.add_rounded),
-              title: Text('New tab', style: rowTitle),
-              onTap: () {
-                Navigator.of(context).pop();
-                if (onNewTab != null) {
-                  onNewTab!();
-                } else {
-                  workspace.newTab();
-                }
-              },
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  /// Closes [tab]. The switcher is dismissed so the page (and its `Undo`
-  /// SnackBar) is visible behind it; when the closed tab had a URL, a brief
-  /// `Undo` action reopens it at the slot it just left.
-  Future<void> _closeTab(BuildContext context, BrowserTab tab) async {
-    final url = tab.url;
-    final index = workspace.tabs.indexOf(tab);
-    final label = _tabTitle(tab);
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    Navigator.of(context).pop();
-    await workspace.closeTab(tab.id);
-    if (url.isEmpty) {
-      return;
-    }
-    messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text('Closed $label'),
-          action: SnackBarAction(
-            label: 'Undo',
-            onPressed: () => workspace.reopenTab(url: url, index: index),
-          ),
-        ),
-      );
-  }
-
-  /// Closes every tab. With more than one open, a brief confirmation guards the
-  /// bulk action; a single tab closes directly. The switcher is dismissed
-  /// afterwards.
-  Future<void> _closeAll(BuildContext context) async {
-    final count = workspace.tabCount;
-    if (count == 0) {
-      return;
-    }
-    final navigator = Navigator.of(context);
-    if (count > 1) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text('Close $count tabs?'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Close all'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) {
-        return;
-      }
-    }
-    navigator.pop();
-    await workspace.closeAllTabs();
-  }
-
-  static String _tabTitle(BrowserTab tab) => browserTabTitle(tab);
-
-  static String _tabSubtitle(BrowserTab tab) => browserTabSubtitle(tab);
-}
-
-/// The tab switcher's trailing close control: a 40×40 tap target whose glyph
-/// sits in the same right-edge column as the header's `Close all`.
-class _TabCloseButton extends StatelessWidget {
-  const _TabCloseButton({required this.onPressed});
-
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    return TunnRowAction(
-      tooltip: 'Close tab',
-      icon: Icons.close_rounded,
-      onPressed: onPressed,
-    );
-  }
-}
-
-/// The editable address bar.
-///
-/// While it is blurred it renders as a read-only, input-styled display of the
-/// current address in its clean host form ([formatBrowserDisplayUrl]) that
-/// ellipsizes at the right edge instead of hard-clipping mid-character; tapping
-/// it focuses the bar. While it is focused it becomes the editable field
-/// showing the full URL, with a clear button, so the whole bar is available for
-/// typing.
-///
-/// Its leading icon says where the current URL points: the room tunnel
-/// (`*.tunn`), a secure public site (`https://`), or the open web.
-class _AddressBar extends StatelessWidget {
-  const _AddressBar({
-    required this.controller,
-    required this.focusNode,
-    required this.url,
-    required this.accent,
-    required this.editing,
-    required this.onTap,
-    required this.onSubmitted,
-    required this.onChanged,
-  });
-
-  final TextEditingController controller;
-  final FocusNode focusNode;
-  final String url;
-  final Color accent;
-
-  /// Whether the bar is in its editable form (the page drives this, because the
-  /// field's focus node is not attached while the read-only display shows).
-  final bool editing;
-
-  /// Enters the editable form (tapping the read-only display).
-  final VoidCallback onTap;
-  final ValueChanged<String> onSubmitted;
-
-  /// Called when the user edits the field (never for a programmatic swap), so
-  /// the page can start filtering the suggestions.
-  final ValueChanged<String> onChanged;
-
-  bool get _isTunnel {
-    final host = browserHostOf(url);
-    return host != null && host.endsWith('.tunn');
-  }
-
-  IconData get _prefixIcon {
-    if (_isTunnel) {
-      return Icons.vpn_lock_rounded;
-    }
-    if (url.toLowerCase().startsWith('https://')) {
-      return Icons.lock_outline_rounded;
-    }
-    return Icons.language_rounded;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    // Rebuild on the text change, so the read-only display keeps in step with
-    // the active tab (and the clear button appears only while there is
-    // something to clear — a `SizedBox.shrink()` would still reserve the suffix
-    // constraint's width, which would keep clipping the port).
-    return ListenableBuilder(
-      listenable: controller,
-      builder: (context, _) {
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: editing ? _editableField(context) : _displayField(context),
-        );
-      },
-    );
-  }
-
-  /// The editing form: the full URL with a clear button, on the same filled
-  /// capsule as the display (the accent focus ring is the only change), tall
-  /// enough that the iOS selection handles stay clear of the border.
-  Widget _editableField(BuildContext context) {
-    final theme = Theme.of(context);
-    return TextField(
-      key: const ValueKey('address-field'),
-      controller: controller,
-      focusNode: focusNode,
-      // The field is only built once the user asks to edit, so it takes focus
-      // itself; the page's focus listener then selects the whole URL.
-      autofocus: true,
-      keyboardType: TextInputType.url,
-      textInputAction: TextInputAction.go,
-      autocorrect: false,
-      enableSuggestions: false,
-      onChanged: onChanged,
-      onSubmitted: onSubmitted,
-      style: _addressTextStyle(theme),
-      decoration: InputDecoration(
-        isDense: true,
-        filled: true,
-        fillColor: theme.colorScheme.surfaceContainerHighest,
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: TunnSpace.md,
-          vertical: 10,
-        ),
-        hintText: 'laptop:8080',
-        prefixIcon: Icon(
-          _prefixIcon,
-          size: 18,
-          color: _isTunnel ? accent : null,
-        ),
-        prefixIconConstraints: const BoxConstraints(minWidth: 38),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(TunnRadius.control),
-          borderSide: BorderSide.none,
-        ),
-        suffixIcon: controller.text.isEmpty
-            ? null
-            : IconButton(
-                tooltip: 'Clear',
-                icon: const Icon(Icons.cancel_rounded, size: 18),
-                onPressed: () {
-                  controller.clear();
-                  focusNode.requestFocus();
-                },
-              ),
-        suffixIconConstraints: const BoxConstraints(minWidth: 38),
-      ),
-    );
-  }
-
-  /// The address text style shared by the display and the editing field, so
-  /// the URL does not jump size when the bar is focused.
-  static TextStyle? _addressTextStyle(ThemeData theme) =>
-      theme.textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.3);
-
-  /// The read-only form: the address on a single line, on a filled capsule
-  /// (the same surface as the editing field). The line ellipsizes so
-  /// `host.tunn:port` never reads as a clipped half-glyph on a narrow phone.
-  /// Tapping it opens the editor.
-  Widget _displayField(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final text = controller.text;
-    final style = _addressTextStyle(theme);
-    return Material(
-      key: const ValueKey('address-display'),
-      color: scheme.surfaceContainerHighest,
-      borderRadius: BorderRadius.circular(TunnRadius.control),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Container(
-          height: 40,
-          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.md),
-          child: Row(
-            children: [
-              Icon(
-                _prefixIcon,
-                size: 18,
-                color: _isTunnel ? accent : scheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: TunnSpace.sm),
-              Expanded(
-                child: text.isEmpty
-                    ? Text(
-                        'laptop:8080',
-                        key: const ValueKey('address-display-hint'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: style?.copyWith(color: scheme.onSurfaceVariant),
-                      )
-                    : Text(
-                        text,
-                        key: const ValueKey('address-display-text'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: style,
-                      ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The address bar's autocomplete dropdown: the ranked suggestions, each a
-/// compact two-line row (an icon for its source, a primary line, a secondary
-/// line). Tapping a row calls [onSelect].
-class _AddressSuggestions extends StatelessWidget {
-  const _AddressSuggestions({
-    required this.suggestions,
-    required this.onSelect,
-  });
-
-  final List<BrowserAddressSuggestion> suggestions;
-  final ValueChanged<BrowserAddressSuggestion> onSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    // A sheet dropped from the top bar: the sheet surface, rounded at the
-    // bottom with the sheets' radius, over the scrim.
-    return Material(
-      color: theme.colorScheme.surfaceContainerHigh,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(bottom: Radius.circular(16)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 320),
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.symmetric(vertical: TunnSpace.xs),
-          children: [
-            for (final suggestion in suggestions)
-              ListTile(
-                key: ValueKey(
-                  'suggestion-${suggestion.kind.name}-${suggestion.url}',
-                ),
-                minTileHeight: 56,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: TunnSpace.lg,
-                ),
-                horizontalTitleGap: TunnSpace.md,
-                leading: TunnIconWell.icon(_iconFor(suggestion.kind), size: 32),
-                title: Text(
-                  suggestion.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
-                ),
-                subtitle: Text(
-                  suggestion.subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                onTap: () => onSelect(suggestion),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  static IconData _iconFor(BrowserSuggestionKind kind) {
-    switch (kind) {
-      case BrowserSuggestionKind.bookmark:
-        return Icons.star_rounded;
-      case BrowserSuggestionKind.recent:
-        return Icons.history_rounded;
-      case BrowserSuggestionKind.node:
-        return Icons.vpn_lock_rounded;
-    }
-  }
-}
-
-/// The shortcut list the load-error view's `Shortcuts` escape opens.
-class _NodesSheet extends StatelessWidget {
-  const _NodesSheet({required this.nodes});
-
-  final List<RoomNode> nodes;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return BrowserSheetBody(
-      scrollable: true,
-      children: [
-        const BrowserSheetHeader(
-          title: 'Shortcuts',
-          subtitle: 'Open a port on one of the room’s nodes',
-        ),
-        if (nodes.isEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              TunnSpace.lg,
-              0,
-              TunnSpace.lg,
-              TunnSpace.lg,
-            ),
-            child: Text(
-              'No nodes are online in this room yet.',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          )
-        else
-          for (final node in nodes)
-            ListTile(
-              minTileHeight: tunnRowMinHeight,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: TunnSpace.lg,
-              ),
-              horizontalTitleGap: TunnSpace.md,
-              leading: TunnIconWell.icon(Icons.computer_rounded),
-              title: Text(node.name, style: TunnListRow.titleStyleOf(context)),
-              subtitle: Text(
-                '${node.name}.tunn:<port>',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              trailing: Icon(
-                Icons.chevron_right_rounded,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              onTap: () => Navigator.of(context).pop(node),
-            ),
-      ],
-    );
-  }
-}
-
-/// The one layout every full-page browser state uses (load error, connecting,
-/// proxy unavailable): on the page canvas, a 56pt round badge, a title, an
-/// optional muted message, the actions, and an optional fine-print detail —
-/// always at the same spacing and type scale.
-class _BrowserStateView extends StatelessWidget {
-  const _BrowserStateView({
-    required this.badge,
-    required this.title,
-    this.titleKey,
-    this.message,
-    this.messageKey,
-    this.actions = const <Widget>[],
-    this.detail,
-    this.detailKey,
-    this.badgeColor,
-  });
-
-  /// The glyph (or spinner) inside the round badge.
-  final Widget badge;
-
-  /// Tints the badge (e.g. danger for a broken engine); null is neutral.
-  final Color? badgeColor;
-  final String title;
-  final Key? titleKey;
-  final String? message;
-  final Key? messageKey;
-  final List<Widget> actions;
-  final String? detail;
-  final Key? detailKey;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final message = this.message;
-    final detail = this.detail;
-    final tint = badgeColor;
-    return ColoredBox(
-      color: theme.scaffoldBackgroundColor,
-      child: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(
-            horizontal: TunnSpace.xxl,
-            vertical: TunnSpace.xl,
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 320),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 56,
-                  height: 56,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: tint != null
-                        ? tint.withValues(alpha: 0.12)
-                        : scheme.surfaceContainerHighest,
-                    border: Border.all(
-                      color: tint != null
-                          ? tint.withValues(alpha: 0.3)
-                          : scheme.outlineVariant,
-                    ),
-                  ),
-                  child: IconTheme.merge(
-                    data: IconThemeData(
-                      size: 26,
-                      color: tint ?? scheme.onSurfaceVariant,
-                    ),
-                    child: badge,
-                  ),
-                ),
-                const SizedBox(height: TunnSpace.lg),
-                Text(
-                  title,
-                  key: titleKey,
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.titleMedium,
-                ),
-                if (message != null && message.isNotEmpty) ...[
-                  const SizedBox(height: TunnSpace.sm),
-                  Text(
-                    message,
-                    key: messageKey,
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-                if (actions.isNotEmpty) ...[
-                  const SizedBox(height: TunnSpace.xl),
-                  for (var i = 0; i < actions.length; i++) ...[
-                    if (i > 0) const SizedBox(height: TunnSpace.sm),
-                    SizedBox(width: 200, child: actions[i]),
-                  ],
-                ],
-                if (detail != null && detail.isNotEmpty) ...[
-                  const SizedBox(height: TunnSpace.xl),
-                  Text(
-                    detail,
-                    key: detailKey,
-                    textAlign: TextAlign.center,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// The full-page load-failure state shown over the web view: the concise
-/// headline, the actionable hint, `Retry` plus a `Shortcuts` escape, and the muted
-/// technical detail, so a failed navigation is a calm page on the canvas rather
-/// than a blinding white `WKWebView`.
-class _LoadErrorView extends StatelessWidget {
-  const _LoadErrorView({
-    required this.title,
-    required this.hint,
-    required this.message,
-    required this.offline,
-    required this.onRetry,
-    required this.onNodes,
-  });
-
-  /// The concise headline, e.g. `Can't reach gpu.tunn` or `gpu is offline`.
-  final String title;
-
-  /// The actionable advice for the failure, or null when there is none.
-  final String? hint;
-
-  /// The technical error detail, shown muted beneath the actions.
-  final String message;
-
-  /// Whether the failing host is a room node the room reports as offline, which
-  /// swaps the icon from a generic unreachable page to a severed connection.
-  final bool offline;
-
-  final VoidCallback onRetry;
-  final VoidCallback onNodes;
-
-  @override
-  Widget build(BuildContext context) {
-    return _BrowserStateView(
-      badge: Icon(offline ? Icons.wifi_off_rounded : Icons.cloud_off_rounded),
-      title: title,
-      titleKey: const ValueKey('load-error-title'),
-      message: hint,
-      messageKey: const ValueKey('load-error-hint'),
-      actions: [
-        FilledButton.icon(
-          key: const ValueKey('load-error-retry'),
-          onPressed: onRetry,
-          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(46)),
-          icon: const Icon(Icons.refresh_rounded, size: 18),
-          label: const Text('Retry'),
-        ),
-        TextButton.icon(
-          key: const ValueKey('load-error-nodes'),
-          onPressed: onNodes,
-          style: TextButton.styleFrom(minimumSize: const Size.fromHeight(46)),
-          icon: const Icon(Icons.computer_rounded, size: 18),
-          label: const Text('Shortcuts'),
-        ),
-      ],
-      detail: message,
-      detailKey: const ValueKey('load-error-detail'),
-    );
-  }
-}
-
-/// The connecting state shown on a fresh load before the page has painted
-/// anything: the same badge with a spinner in it and `Connecting to <host>…`,
-/// so the viewport never looks like a frozen black screen.
-class _ConnectingOverlay extends StatelessWidget {
-  const _ConnectingOverlay({required this.host});
-
-  /// The host being dialed, or `""` when the tab has no host yet.
-  final String host;
-
-  @override
-  Widget build(BuildContext context) {
-    return TunnSurfaceOverlay(
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      loading: true,
-      framedIndicator: true,
-      title: host.isEmpty ? 'Connecting…' : 'Connecting to $host…',
-      titleKey: const ValueKey('connecting-label'),
-    );
-  }
-}
-
-/// The proxy could not start (native engine missing or a bridge error).
-class _UnavailableState extends StatelessWidget {
-  const _UnavailableState({required this.message, required this.onRetry});
-
-  final String message;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    return _BrowserStateView(
-      badge: const Icon(Icons.public_off_rounded),
-      badgeColor: Theme.of(context).colorScheme.error,
-      title: 'Browsing is unavailable',
-      message: message,
-      actions: [
-        FilledButton.icon(
-          onPressed: onRetry,
-          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(46)),
-          icon: const Icon(Icons.refresh_rounded, size: 18),
-          label: const Text('Retry'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Rendered where no native platform view is available (a test, or a build
-/// without the iOS `WKWebView` factory).
-class _UnsupportedBrowserBody extends StatelessWidget {
-  const _UnsupportedBrowserBody();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Center(
-      child: Text(
-        'Browsing is available on iOS.',
-        textAlign: TextAlign.center,
       ),
     );
   }

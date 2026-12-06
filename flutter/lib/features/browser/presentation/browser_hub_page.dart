@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/browser/domain/browser_storage.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
