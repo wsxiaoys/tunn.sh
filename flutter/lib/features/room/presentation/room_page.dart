@@ -10,7 +10,6 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 
 /// Callback to open a node's terminal, optionally jumping straight to a
@@ -78,10 +77,7 @@ class RoomPage extends StatelessWidget {
         palette: palette,
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: Listenable.merge([
-              controller,
-              workspace,
-            ]),
+            listenable: Listenable.merge([controller, workspace]),
             builder: (context, _) => _buildBody(context),
           ),
         ),
@@ -173,8 +169,11 @@ class RoomPage extends StatelessWidget {
             const TunnSectionLabel('Agents'),
             const SizedBox(height: TunnSpace.md),
             for (final entry in allAgents) ...[
-              _AgentRow(
-                node: entry.node,
+              AgentListRow(
+                rowKey: ValueKey(
+                  'room-agent-row:${entry.node.name}:${entry.agent.tab}',
+                ),
+                nodeName: entry.node.name,
                 agent: entry.agent,
                 palette: palette,
                 onTap: entry.node.online
@@ -333,10 +332,7 @@ class _NodeCard extends StatelessWidget {
         onLongPress: sessionLive
             ? () => unawaited(_confirmEndSession(context))
             : null,
-        leading: _NodeStatusIndicator(
-          online: online,
-          sessionLive: sessionLive,
-        ),
+        leading: _NodeStatusIndicator(online: online, sessionLive: sessionLive),
         title: node.name,
         subtitle: [
           online
@@ -394,69 +390,12 @@ List<_AgentEntry> _allAgents(RoomInfo room) {
   return entries;
 }
 
-class _AgentRow extends StatelessWidget {
-  const _AgentRow({
-    required this.node,
-    required this.agent,
-    required this.palette,
-    required this.onTap,
-  });
-
-  final RoomNode node;
-  final RoomAgent agent;
-  final AppPalette palette;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final statusColor = agentStatusColor(agent.state, palette, theme.brightness);
-    final displayColor = statusColor ?? scheme.onSurfaceVariant;
-    final tabLabel = agent.title.isNotEmpty ? agent.title : agent.tab;
-    final hasWorkspace = agent.workspaceLabel.isNotEmpty;
-    final title = hasWorkspace
-        ? (tabLabel.isNotEmpty && tabLabel != agent.workspaceLabel
-              ? '${agent.workspaceLabel}/$tabLabel'
-              : agent.workspaceLabel)
-        : tabLabel;
-    final subtitle = node.name;
-    return TunnListRow(
-      key: ValueKey('room-agent-row:${node.name}:${agent.tab}'),
-      onTap: onTap,
-      leading: TunnIconWell(
-        tint: statusColor,
-        child: AgentStatusDot(color: displayColor, size: 10),
-      ),
-      title: title,
-      subtitle: subtitle,
-      accessory: fittedAccessory(
-        context,
-        TunnStatusPill(
-          label: agentStatusLabel(agent.status),
-          color: displayColor,
-        ),
-      ),
-      trailing: [
-        if (onTap != null)
-          Icon(
-            Icons.chevron_right_rounded,
-            color: scheme.onSurfaceVariant,
-          ),
-      ],
-    );
-  }
-}
-
 /// The node card's leading well: the same machine glyph as Browser Home's
 /// node rows, with a status dot at its corner — gray offline, green online —
 /// and, for a node with a live session, the glyph switches to a terminal so
 /// the room list distinguishes "reachable" from "reachable and already open".
 class _NodeStatusIndicator extends StatelessWidget {
-  const _NodeStatusIndicator({
-    required this.online,
-    required this.sessionLive,
-  });
+  const _NodeStatusIndicator({required this.online, required this.sessionLive});
 
   final bool online;
   final bool sessionLive;
@@ -475,11 +414,7 @@ class _NodeStatusIndicator extends StatelessWidget {
             const TunnIconWell(
               key: ValueKey('node-session-badge'),
               tint: _online,
-              child: Icon(
-                Icons.terminal_rounded,
-                size: 20,
-                color: _online,
-              ),
+              child: Icon(Icons.terminal_rounded, size: 20, color: _online),
             )
           else
             TunnIconWell.icon(Icons.computer_rounded),

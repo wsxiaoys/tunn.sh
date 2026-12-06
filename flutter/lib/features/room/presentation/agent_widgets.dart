@@ -1,18 +1,18 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 
-/// A subtle muted pill tag showing a node's name, used in Inbox row subtitles
-/// and Room agent group headers instead of middot or slash separators.
+/// A subtle muted pill tag showing a node's name, used in Inbox and Room agent
+/// row subtitles instead of middot or slash separators.
 class NodeTagChip extends StatelessWidget {
-  const NodeTagChip({
-    required this.name,
-    this.onCard = false,
-    super.key,
-  });
+  const NodeTagChip({required this.name, this.onCard = false, super.key});
 
   final String name;
 
@@ -114,6 +114,85 @@ Widget fittedAccessory(BuildContext context, Widget child) {
       child: child,
     ),
   );
+}
+
+/// Shared list row for an agent across Inbox and Room's Agents section.
+///
+/// Renders the agent's title (falling back to its tab id) on the primary line,
+/// a [WorkspaceNodeTag] (omitting the workspace when it repeats the title) on
+/// the subtitle line, and the status pill (with optional compact relative time)
+/// in the fitted accessory slot.
+class AgentListRow extends StatelessWidget {
+  const AgentListRow({
+    required this.nodeName,
+    required this.agent,
+    required this.palette,
+    required this.onTap,
+    this.rowKey,
+    this.relativeTime = '',
+    super.key,
+  });
+
+  final String nodeName;
+  final RoomAgent agent;
+  final AppPalette palette;
+  final VoidCallback? onTap;
+  final Key? rowKey;
+  final String relativeTime;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final statusColor = agentStatusColor(
+      agent.state,
+      palette,
+      theme.brightness,
+    );
+    final displayColor = statusColor ?? scheme.onSurfaceVariant;
+    final title = agent.title.isNotEmpty ? agent.title : agent.tab;
+    final workspace = agent.workspaceLabel == title ? '' : agent.workspaceLabel;
+
+    final pill = TunnStatusPill(
+      label: agentStatusLabel(agent.status),
+      color: displayColor,
+    );
+    final accessoryChild = relativeTime.isEmpty
+        ? pill
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              pill,
+              const SizedBox(width: 6),
+              Text(
+                relativeTime,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          );
+
+    return TunnListRow(
+      key: rowKey,
+      onTap: onTap,
+      leading: TunnIconWell(
+        tint: statusColor,
+        child: AgentStatusDot(color: displayColor, size: 10),
+      ),
+      title: title,
+      subtitleWidget: WorkspaceNodeTag(
+        nodeName: nodeName,
+        workspace: workspace,
+        onCard: true,
+      ),
+      accessory: fittedAccessory(context, accessoryChild),
+      trailing: [
+        if (onTap != null)
+          Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant),
+      ],
+    );
+  }
 }
 
 enum RoomMenuAction { appearance, lock, disconnect }

@@ -128,11 +128,24 @@ void main() {
     await tester.pumpWidget(wrap(controller));
     await pumpBounded(tester);
 
+    final row = find.byKey(const ValueKey('room-agent-row:laptop:pane-1'));
+    expect(row, findsOneWidget);
     expect(
-      find.byKey(const ValueKey('room-agent-row:laptop:pane-1')),
+      find.descendant(of: row, matching: find.text('fix bug')),
       findsOneWidget,
     );
-    expect(find.text('api/fix bug'), findsOneWidget);
+    expect(
+      find.descendant(of: row, matching: find.text('api')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: row, matching: find.text('laptop')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: row, matching: find.textContaining('/')),
+      findsNothing,
+    );
   });
 
   testWidgets('tampered blob fails closed with no agent row and no crash', (

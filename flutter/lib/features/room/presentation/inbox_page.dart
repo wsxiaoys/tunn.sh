@@ -10,7 +10,6 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 
 /// Actionable agent inbox across all online nodes in the room.
@@ -179,55 +178,17 @@ class _InboxItemRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final scheme = Theme.of(context).colorScheme;
     final agent = item.agent;
-    final color =
-        agentStatusColor(agent.state, palette, theme.brightness) ??
-        scheme.primary;
-    final title = agent.title.isNotEmpty ? agent.title : agent.tab;
     final relativeTime = formatCompactRelativeTime(agent.since, now: now);
 
-    final row = TunnListRow(
-      key: ValueKey('inbox-item:${item.node.name}:${agent.tab}'),
+    final row = AgentListRow(
+      rowKey: ValueKey('inbox-item:${item.node.name}:${agent.tab}'),
+      nodeName: item.node.name,
+      agent: agent,
+      palette: palette,
+      relativeTime: relativeTime,
       onTap: onTap,
-      leading: TunnIconWell(
-        tint: color,
-        child: AgentStatusDot(color: color, size: 10),
-      ),
-      title: title,
-      subtitleWidget: WorkspaceNodeTag(
-        nodeName: item.node.name,
-        workspace: agent.workspaceLabel,
-        onCard: true,
-      ),
-      accessory: fittedAccessory(
-        context,
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TunnStatusPill(
-              label: agentStatusLabel(agent.status),
-              color: color,
-            ),
-            if (relativeTime.isNotEmpty) ...[
-              const SizedBox(width: 6),
-              Text(
-                relativeTime,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-      trailing: [
-        Icon(
-          Icons.chevron_right_rounded,
-          color: scheme.onSurfaceVariant,
-        ),
-      ],
     );
 
     final dismiss = onDismiss;
@@ -248,10 +209,7 @@ class _InboxItemRow extends StatelessWidget {
           color: scheme.surfaceContainerHigh,
           borderRadius: BorderRadius.circular(10),
         ),
-        child: Icon(
-          Icons.done_rounded,
-          color: scheme.onSurfaceVariant,
-        ),
+        child: Icon(Icons.done_rounded, color: scheme.onSurfaceVariant),
       ),
       child: row,
     );
