@@ -318,8 +318,9 @@ void main() {
       expect(pushService.drainDeliveredAlertsCalls, 1);
       expect(coordinator.entries, hasLength(2));
       final bg = coordinator.entries.firstWhere((e) => e.tab == 'tab-bg');
-      expect(bg.status, InboxItemStatus.unread);
+      expect(bg.status, InboxItemStatus.archived);
       expect(bg.resolvedAt, baseNow);
+      expect(bg.archivedAt, baseNow);
       expect(await repo.load('room-1'), hasLength(2));
     });
 

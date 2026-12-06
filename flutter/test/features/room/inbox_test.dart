@@ -313,9 +313,98 @@ void main() {
       expect(blk.status, InboxItemStatus.read);
       expect(blk.title, 'Updated title');
       expect(blk.resolvedAt, isNull);
-      expect(done.status, InboxItemStatus.read);
+      expect(done.status, InboxItemStatus.archived);
       expect(done.resolvedAt, t1);
+      expect(done.archivedAt, t1);
     });
+
+    test(
+      'auto-archives unread alerts when their tab resumes working while preserving manual unarchive and idle resolution',
+      () {
+        const initialRoom = RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 't-work',
+                  title: 'Working next',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                  ),
+                  since: '2026-12-05T11:50:00Z',
+                ),
+                RoomAgent(
+                  tab: 't-idle',
+                  title: 'Idle next',
+                  status: AgentStatus(state: AgentState.done),
+                  since: '2026-12-05T11:51:00Z',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        var entries = reconcileInboxWithRoom(
+          const [],
+          initialRoom,
+          now: baseNow,
+        );
+
+        const nextRoom = RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 't-work',
+                  title: 'Working next',
+                  status: AgentStatus(state: AgentState.working),
+                  since: '2026-12-05T12:01:00Z',
+                ),
+                RoomAgent(
+                  tab: 't-idle',
+                  title: 'Idle next',
+                  status: AgentStatus(state: AgentState.idle),
+                  since: '2026-12-05T12:01:00Z',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        final t1 = baseNow.add(const Duration(minutes: 1));
+        entries = reconcileInboxWithRoom(entries, nextRoom, now: t1);
+        final workEntry = entries.firstWhere((e) => e.tab == 't-work');
+        final idleEntry = entries.firstWhere((e) => e.tab == 't-idle');
+        expect(workEntry.status, InboxItemStatus.archived);
+        expect(workEntry.resolvedAt, t1);
+        expect(workEntry.archivedAt, t1);
+        expect(idleEntry.status, InboxItemStatus.unread);
+        expect(idleEntry.resolvedAt, t1);
+        expect(idleEntry.archivedAt, isNull);
+
+        // Manually unarchiving the entry while the tab is still working must
+        // not re-archive it on subsequent room snapshots.
+        final t2 = baseNow.add(const Duration(minutes: 2));
+        entries = unarchiveInboxEntry(entries, workEntry.id, now: t2);
+        entries = reconcileInboxWithRoom(
+          entries,
+          nextRoom,
+          now: baseNow.add(const Duration(minutes: 3)),
+        );
+        final restored = entries.firstWhere((e) => e.tab == 't-work');
+        expect(restored.status, InboxItemStatus.read);
+        expect(restored.archivedAt, isNull);
+      },
+    );
   });
 
   group('ingestDeliveredPushAlerts', () {

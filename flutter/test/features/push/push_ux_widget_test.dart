@@ -620,18 +620,28 @@ void main() {
       });
 
       expect(pushService.drainDeliveredAlertsCalls, greaterThanOrEqualTo(1));
+      // Because tab-9 has already resumed working, the drained background alert
+      // is auto-archived into Archived rather than cluttering active Inbox.
       expect(
         find.byKey(const ValueKey('inbox-item:workstation-a:tab-9')),
-        findsOneWidget,
+        findsNothing,
       );
-      expect(find.text('Working'), findsOneWidget);
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('nav-inbox-badge')),
           matching: find.text('1'),
         ),
+        findsNothing,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-archived')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-9')),
         findsOneWidget,
       );
+      expect(find.text('Error'), findsOneWidget);
+      expect(find.text('Working'), findsNothing);
     },
   );
 }

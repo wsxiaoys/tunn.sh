@@ -42,7 +42,7 @@ Both live `RoomInfo` snapshots and iOS `NotificationService` decrypted push aler
    - Swipe right (`startToEnd`): Toggle `Read` / `Unread` (in `Archived`, restores to `unread`).
    - AppBar icon actions: compact `Mark all read` (`done_all`) when unread > 0 in `Inbox`/`Unread` and `Archive read` (`inventory_2`) when resolved read items exist in `Inbox`, keeping cards immediately below the segmented filter bar.
 4. **Per-tab superseding, Auto-archive & Auto-purge:**
-   - **Per-tab auto-superseding:** When a new live alert (or newer push alert) arrives for `(node, tab)`, any older non-archived resolved reminders for the same `(node, tab)` are automatically archived so `Inbox` stays clean with at most one active reminder per tab while preserving full history in `Archived`.
+   - **Per-tab auto-superseding & resume-working auto-archive:** When a new live alert (or newer push alert) arrives for `(node, tab)`, or when an online agent on `(node, tab)` resumes `working`, any newly resolved non-archived reminder for the same `(node, tab)` is automatically archived so `Inbox` stays clean while preserving full history in `Archived` (manually unarchived reminders are preserved).
    - **Auto-archive:** `status == read` AND `resolvedAt != null` AND `now - max(readAt, resolvedAt) >= 1 hour` → `status = archived`, `archivedAt = now`.
    - **Auto-purge:** `archived` entries older than **7 days** (`now - (archivedAt ?? receivedAt) >= 7d`) are pruned, and total `archived` entries are capped at **200** (oldest dropped first).
 

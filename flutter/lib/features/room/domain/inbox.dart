@@ -460,6 +460,8 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
 ///   changing their `status`.
 /// - Entries no longer live in [room] have `resolvedAt` stamped to [now] (when
 ///   not already set).
+/// - Newly resolved entries whose `(node, tab)` has resumed `working` or
+///   emitted a newer live alert are automatically archived.
 /// - Runs [applyInboxHousekeeping] at the end.
 List<InboxEntry> reconcileInboxWithRoom(
   List<InboxEntry> entries,
@@ -473,10 +475,16 @@ List<InboxEntry> reconcileInboxWithRoom(
   final matchedLiveIds = <String>{};
   final activeLiveTabs = <String>{};
   final newlyLiveTabs = <String>{};
+  final workingTabs = <String>{};
 
   for (final node in room.nodes) {
     if (!node.online) continue;
     for (final agent in node.agents) {
+      final tabKey = '${node.name}:${agent.tab}';
+      if (agent.state == AgentState.working) {
+        workingTabs.add(tabKey);
+        continue;
+      }
       if (!isInboxAlertState(agent.state)) continue;
       final since = agent.effectiveSince.trim();
       var id = inboxEntryId(
@@ -502,7 +510,6 @@ List<InboxEntry> reconcileInboxWithRoom(
       }
 
       matchedLiveIds.add(id);
-      final tabKey = '${node.name}:${agent.tab}';
       activeLiveTabs.add(tabKey);
       final existing = byId[id];
       if (existing != null) {
@@ -549,11 +556,14 @@ List<InboxEntry> reconcileInboxWithRoom(
       entry = entry.copyWith(resolvedAt: nowUtc);
     }
     final tabKey = '${entry.nodeName}:${entry.tab}';
+    final supersededByNewAlert =
+        activeLiveTabs.contains(tabKey) &&
+        (newlyLiveTabs.contains(tabKey) || wasUnresolved);
+    final resumedWorking = workingTabs.contains(tabKey) && wasUnresolved;
     if (!isLive &&
         entry.status != InboxItemStatus.archived &&
         entry.resolvedAt != null &&
-        activeLiveTabs.contains(tabKey) &&
-        (newlyLiveTabs.contains(tabKey) || wasUnresolved)) {
+        (supersededByNewAlert || resumedWorking)) {
       entry = entry.copyWith(
         status: InboxItemStatus.archived,
         archivedAt: nowUtc,
