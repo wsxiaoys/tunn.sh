@@ -5,3 +5,4 @@
 // (Apple team id / bundle id). See Signing.xcconfig.example and ../README.md.
 #include "SigningDefaults.xcconfig"
 #include? "Signing.xcconfig"
+#include? "ReleaseSigning.xcconfig"

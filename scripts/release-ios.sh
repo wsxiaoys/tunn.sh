@@ -15,12 +15,14 @@
 #     ios/Flutter/Signing.xcconfig). Correct when Xcode is signed in to the team.
 #   * set   — the named App Store profile is resolved-or-created through the App
 #     Store Connect API key and installed into
-#     ~/Library/MobileDevice/Provisioning Profiles/, and the export is driven by
-#     a generated signingStyle=manual plist. This needs **no Xcode Apple-ID
-#     login**: the API key alone is enough, and an App Manager key can create
-#     profiles — it only cannot use *cloud-managed* distribution certificates,
-#     which is exactly what breaks the automatic path on a Mac whose Xcode has no
-#     signed-in account.
+#     ~/Library/MobileDevice/Provisioning Profiles/, the archive is forced to
+#     manual signing via a generated flutter/ios/Flutter/ReleaseSigning.xcconfig
+#     (removed on exit), and the export is driven by a generated
+#     signingStyle=manual plist. This needs **no Xcode Apple-ID login**: the API
+#     key alone is enough, and an App Manager key can create profiles — it only
+#     cannot use *cloud-managed* distribution certificates, which is exactly
+#     what breaks the automatic path on a Mac whose Xcode has no signed-in
+#     account.
 #
 # Two traps this works around, both of which bit the first TestFlight upload
 # (1.4.14 / build 424):
@@ -107,11 +109,13 @@ Environment:
   TUNN_IOS_PROFILE_NAME  the App Store provisioning profile to sign with. When
                          set, the profile is resolved-or-created with the API
                          key (POST /v1/profiles) and installed into
-                         ~/Library/MobileDevice/Provisioning Profiles/, and the
-                         export runs with signingStyle=manual. An operator
-                         value; unset by default, never committed. When unset,
-                         `flutter build ipa` signs automatically through this
-                         Mac's Xcode account, as before.
+                         ~/Library/MobileDevice/Provisioning Profiles/, the
+                         archive is forced to manual signing via a generated
+                         flutter/ios/Flutter/ReleaseSigning.xcconfig (removed on
+                         exit), and the export runs with signingStyle=manual. An
+                         operator value; unset by default, never committed. When
+                         unset, `flutter build ipa` signs automatically through
+                         this Mac's Xcode account, as before.
   TUNN_IOS_PROFILE_UUID  optional; when set, the profile already installed under
                          this UUID is verified against TUNN_IOS_PROFILE_NAME
                          instead of resolving the profile by name.
@@ -143,11 +147,13 @@ Environment:
 
   FLUTTER, XCRUN, MAKE, GIT, UNAME, PYTHON  override the tools taken from PATH.
 
-Signing: with TUNN_IOS_PROFILE_NAME unset the signing half of `flutter build
-ipa` relies on this Mac's Xcode being signed in to the Apple Developer team in
-ios/Flutter/Signing.xcconfig; set TUNN_IOS_PROFILE_NAME to sign through the App
-Store Connect API key instead and need no Xcode login. Either way the key
-authenticates the upload.
+Signing: with TUNN_IOS_PROFILE_NAME unset both archive and export rely on this
+Mac's Xcode being signed in to the Apple Developer team in
+ios/Flutter/Signing.xcconfig. Set TUNN_IOS_PROFILE_NAME (and optionally
+TUNN_IOS_NSE_PROFILE_NAME) to force manual signing for both the archive (via a
+generated, gitignored flutter/ios/Flutter/ReleaseSigning.xcconfig removed on
+exit) and the export (via a generated manual plist), needing no Xcode login.
+Either way the key authenticates the upload.
 EOF
 }
 
@@ -161,6 +167,7 @@ esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 flutter_dir=$root/flutter
 xcconfig=$flutter_dir/ios/Flutter
+generated_signing=$xcconfig/ReleaseSigning.xcconfig
 plist=$flutter_dir/ios/ExportOptions.plist
 
 # The App Store Connect *app record* id, used only to print a direct TestFlight
@@ -272,7 +279,7 @@ echo "release-ios: releasing $name ($number)"
 # --- staging dir ------------------------------------------------------------
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-ios.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"; [ "$dry_run" = 1 ] || rm -f "$generated_signing"' EXIT
 
 # /usr/bin must lead PATH for every Xcode step: a homebrew rsync ahead of it
 # (/opt/homebrew/bin/rsync, 3.5.x) turns Xcode's IPA copy step into
@@ -563,6 +570,34 @@ explain_export_failure() {
 	echo "release-ios: no IDEDistribution log found to explain the export failure" >&2
 }
 
+# Write the gitignored ReleaseSigning.xcconfig to force manual signing for the
+# archive pass. Removed on exit by the staging trap above.
+# CODE_SIGN_STYLE = Manual is inert on its own (project.pbxproj's own setting
+# overrides a base xcconfig) and is kept only to match intent;
+# TUNN_CODE_SIGN_STYLE is the key that actually takes effect.
+write_signing_xcconfig() {
+	app_profile=$1
+	ext_profile=${2:-}
+	if [ "$dry_run" = 1 ]; then
+		echo "release-ios: DRY_RUN: write $generated_signing (TUNN_CODE_SIGN_STYLE = Manual, CODE_SIGN_IDENTITY = Apple Distribution, TUNN_APP_PROFILE_SPECIFIER = $app_profile, TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile})"
+		return 0
+	fi
+	cat > "$generated_signing" <<EOF
+// Generated by scripts/release-ios.sh for one archive run; removed when
+// the run ends. Gitignored — do not commit, do not edit.
+CODE_SIGN_STYLE = Manual
+TUNN_CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = Apple Distribution
+TUNN_APP_PROFILE_SPECIFIER = $app_profile
+TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile}
+EOF
+}
+
+# Remove any stale ReleaseSigning.xcconfig from a crashed earlier run so it can
+# never silently force manual signing on the automatic path. A DRY_RUN touches
+# nothing on disk, so it leaves the file alone.
+[ "$dry_run" = 1 ] || rm -f "$generated_signing"
+
 if [ -n "$profile_name" ]; then
 	echo "release-ios: signing: manual (profile '$profile_name')"
 	bundle=$(read_bundle_id)
@@ -587,6 +622,8 @@ if [ -n "$profile_name" ]; then
 	fi
 	plist=$flutter_dir/build/ios/ExportOptions.manual.plist
 	write_manual_plist "$plist" "$bundle" "$profile_name" "$nse_bundle" "$nse_profile_name"
+	write_signing_xcconfig "$profile_name" "$nse_profile_name"
+	echo "release-ios: signing: archive forced to manual ($generated_signing)"
 else
 	echo "release-ios: signing: automatic ($plist; set TUNN_IOS_PROFILE_NAME to sign through the API key instead)"
 fi

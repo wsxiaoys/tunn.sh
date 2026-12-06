@@ -265,6 +265,11 @@ else
 fi
 cat "$work/manual.out" >> "$log"
 want "signing: manual (profile '$test_profile')" "says the manual signing path was taken"
+want "signing: archive forced to manual ($repo/flutter/ios/Flutter/ReleaseSigning.xcconfig)" "says the archive was forced to manual signing"
+want "$repo/flutter/ios/Flutter/ReleaseSigning.xcconfig" "DRY_RUN prints the ReleaseSigning.xcconfig path"
+want "TUNN_CODE_SIGN_STYLE = Manual" "DRY_RUN sets TUNN_CODE_SIGN_STYLE = Manual"
+want "CODE_SIGN_IDENTITY = Apple Distribution" "DRY_RUN sets CODE_SIGN_IDENTITY = Apple Distribution"
+want "TUNN_APP_PROFILE_SPECIFIER = $test_profile" "DRY_RUN sets TUNN_APP_PROFILE_SPECIFIER"
 want "--export-options-plist=$manual_plist" "passes the generated manual plist to flutter build ipa"
 if [ -f "$manual_plist" ]; then
 	ok "the manual ExportOptions.plist is generated at run time"
@@ -322,7 +327,84 @@ then
 else
 	bad "the dual-profile manual plist does not carry both profile mappings"
 fi
+if grep -q "TUNN_NSE_PROFILE_SPECIFIER = $test_nse_profile" "$work/manual-nse.out"; then
+	ok "DRY_RUN sets TUNN_NSE_PROFILE_SPECIFIER when NSE profile is given"
+else
+	bad "DRY_RUN did not set TUNN_NSE_PROFILE_SPECIFIER"
+fi
 rm -f "$manual_plist"
+
+# --- 4e3. automatic path leaves ReleaseSigning.xcconfig untouched -----------
+
+if grep -q "ReleaseSigning.xcconfig" "$work/dryrun.out"; then
+	bad "automatic path mentioned ReleaseSigning.xcconfig"
+else
+	ok "automatic path does not mention ReleaseSigning.xcconfig"
+fi
+if [ -e "$repo/flutter/ios/Flutter/ReleaseSigning.xcconfig" ]; then
+	bad "DRY_RUN created ReleaseSigning.xcconfig under flutter/ios/Flutter/"
+else
+	ok "DRY_RUN does not create ReleaseSigning.xcconfig"
+fi
+
+# --- 4e4. static-tree archive manual-signing wiring -------------------------
+
+xcconfig_dir=$repo/flutter/ios/Flutter
+pbxproj=$repo/flutter/ios/Runner.xcodeproj/project.pbxproj
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_sign_style=$(grep -cF 'CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)";' "$pbxproj" || true)
+if [ "$n_sign_style" = 4 ]; then
+	ok "project.pbxproj has 4 CODE_SIGN_STYLE = \"\$(TUNN_CODE_SIGN_STYLE)\" configs"
+else
+	bad "expected 4 CODE_SIGN_STYLE = \"\$(TUNN_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_sign_style"
+fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_app_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_APP_PROFILE_SPECIFIER)";' "$pbxproj" || true)
+if [ "$n_app_spec" = 2 ]; then
+	ok "project.pbxproj has 2 PROVISIONING_PROFILE_SPECIFIER = \"\$(TUNN_APP_PROFILE_SPECIFIER)\" configs"
+else
+	bad "expected 2 TUNN_APP_PROFILE_SPECIFIER entries in project.pbxproj, found $n_app_spec"
+fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_nse_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_NSE_PROFILE_SPECIFIER)";' "$pbxproj" || true)
+if [ "$n_nse_spec" = 2 ]; then
+	ok "project.pbxproj has 2 PROVISIONING_PROFILE_SPECIFIER = \"\$(TUNN_NSE_PROFILE_SPECIFIER)\" configs"
+else
+	bad "expected 2 TUNN_NSE_PROFILE_SPECIFIER entries in project.pbxproj, found $n_nse_spec"
+fi
+for k in TUNN_CODE_SIGN_STYLE TUNN_APP_PROFILE_SPECIFIER TUNN_NSE_PROFILE_SPECIFIER; do
+	if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$xcconfig_dir/SigningDefaults.xcconfig"; then
+		ok "SigningDefaults.xcconfig declares $k"
+	else
+		bad "SigningDefaults.xcconfig omits $k"
+	fi
+done
+for cfg in Debug.xcconfig Release.xcconfig; do
+	if grep -qF '#include? "ReleaseSigning.xcconfig"' "$xcconfig_dir/$cfg"; then
+		ok "$cfg includes ReleaseSigning.xcconfig"
+	else
+		bad "$cfg does not include ReleaseSigning.xcconfig"
+	fi
+done
+if [ -f "$xcconfig_dir/ReleaseSigning.xcconfig.example" ]; then
+	ok "ReleaseSigning.xcconfig.example exists"
+else
+	bad "ReleaseSigning.xcconfig.example is missing"
+fi
+# Keep operator profile names out of the tree (literals assembled at runtime).
+p_brand="tunn.sh"
+p_app="App Store"
+p_nse="Notification""Service"
+forbidden_pat="$p_brand $p_app|$p_brand $p_nse"
+if git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+	if git -C "$repo" grep -nE "$forbidden_pat" -- . >/dev/null 2>&1; then
+		bad "committed operator profile name found in tree"
+	else
+		ok "no committed operator profile name in tree"
+	fi
+else
+	ok "not a git work tree; skipping operator profile name check"
+fi
 
 # --- 4f. the Runner target's engine exports and strip style -----------------
 

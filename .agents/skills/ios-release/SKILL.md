@@ -50,18 +50,18 @@ Also needed:
   ID** shown above the key list. This key authenticates the **upload** and
   cloud-managed signing; it is not a signing certificate.
 - **A team** whose `DEVELOPMENT_TEAM` is set in the gitignored
-  `flutter/ios/Flutter/Signing.xcconfig`, and — on the automatic path — a signing
-  identity for that team in the login keychain. The `archive` step signs with
-  whatever Xcode's automatic signing resolves there: on a Mac with no Apple-ID
-  account that is a **development** identity (observed as `Apple Development`,
-  with an Xcode-managed team profile and `get-task-allow` true in the archive).
-  It is the **export** step that re-signs the app with the team's **Apple
-  Distribution** certificate and an **App Store** provisioning profile — that
-  profile is what the automatic path has Xcode create, and what setting
-  `TUNN_IOS_PROFILE_NAME` (see §1) resolves-or-creates through the API key and
-  names in a generated `signingStyle=manual` export plist instead. Either way the
-  archive half is unchanged, so the manual path removes the Apple-ID login, not
-  the need for a signing identity in the keychain.
+  `flutter/ios/Flutter/Signing.xcconfig`, and a signing identity for that team
+  in the login keychain. On the automatic path, `archive` signs with whatever
+  Xcode's automatic signing resolves there (often an `Apple Development`
+  identity and a cached Xcode-managed team profile) and `export` re-signs with
+  the team's **Apple Distribution** certificate and an **App Store**
+  provisioning profile. Setting `TUNN_IOS_PROFILE_NAME` (see §1) forces **both**
+  halves to manual signing: the archive signs manually with the **Apple
+  Distribution** identity in the keychain and the resolved-or-created App Store
+  profile, and the export uses a generated `signingStyle=manual` plist. The
+  manual path removes the Apple-ID login, not the need for the signing identity
+  in the keychain (the API key still only authenticates the upload and fetches
+  the profile).
 - **Not** the macOS client's **Developer ID Application** certificate — the one
   `make sign-clients` uses, with its p12. That certificate signs a Mac app
   distributed outside the App Store and **cannot** sign an iOS App Store build;
@@ -104,16 +104,23 @@ adds a direct TestFlight link to the output; the release works without it.
 signed in to the team. Set it to an App Store provisioning profile name instead
 and no Xcode login is needed: the script resolves that profile through the API
 key (creating it with an Apple Distribution certificate if it does not exist),
-installs it into `~/Library/MobileDevice/Provisioning Profiles/`, and exports
+installs it into `~/Library/MobileDevice/Provisioning Profiles/`, and drives
+**both** halves manually — it writes a gitignored
+`flutter/ios/Flutter/ReleaseSigning.xcconfig` (included by `Debug.xcconfig` and
+`Release.xcconfig`, removed when the run ends) that pins
+`CODE_SIGN_STYLE`/specifier per target so `xcodebuild archive` signs manually
+(`project.pbxproj` sets `CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"`, because
+a plain xcconfig assignment loses to the pbxproj's own setting), and exports
 with a generated `signingStyle=manual` plist. The manual plist is written at run
 time into `flutter/build/ios/`; `flutter/ios/ExportOptions.plist` (automatic) is
 left untouched. `TUNN_IOS_PROFILE_UUID` is optional: when set, the profile
 already installed under that UUID is verified against the name instead of being
 resolved by name. To also sign the `NotificationService` app extension manually,
 set `TUNN_IOS_NSE_PROFILE_NAME` (and optionally `TUNN_IOS_NSE_PROFILE_UUID`);
-the script resolves-or-creates that profile for `<bundle>.NotificationService`
-and adds a second entry to the generated manual plist. All four variables are
-operator values — unset by default, never committed.
+the script resolves-or-creates that profile for `<bundle>.NotificationService`,
+writes its specifier into `ReleaseSigning.xcconfig`, and adds a second entry to
+the generated manual plist. All four variables are operator values — unset by
+default, never committed.
 
 **No login, but the keychain still asks.** Removing the Apple-ID login does not
 remove macOS's per-key authorization, and an operator *will* be prompted unless it
@@ -211,8 +218,9 @@ Note the split inside `flutter build ipa`: its internal `xcodebuild archive` /
 `-exportArchive` pass `-allowProvisioningUpdates` but no `-authenticationKey*`
 flags, so on the default path **signing** relies on the Mac's Xcode being signed
 in to the team, while the API key authenticates the **upload**. With
-`TUNN_IOS_PROFILE_NAME` set the export half is driven by the manual plist and
-the installed profile, so the login is not needed at all.
+`TUNN_IOS_PROFILE_NAME` set, **both** halves are steered to manual signing —
+the archive via the generated `ReleaseSigning.xcconfig` and the export via the
+manual plist and installed profile — so the login is not needed at all.
 
 ## 4. TestFlight
 
@@ -268,6 +276,16 @@ plain-HTTP load, not a remote cleartext fetch — which is why
   `xcrun dyld_info -exports <Runner.app>/Runner | grep -c ' _tunn_'   # 9`
   (run it on the **archived** binary under `build/ios/archive/` — the iphoneos
   build under `build/ios/iphoneos/` is unstripped and always shows the symbols).
+- **Archive aborts with `No Accounts` / `Provisioning profile "iOS Team
+  Provisioning Profile: <bundle>" doesn't include the Push Notifications
+  capability` (or `doesn't include the aps-environment entitlement`).** The
+  app's App ID gained a capability (Push Notifications) and automatic signing on
+  a Mac with no signed-in Xcode account falls back to a cached Xcode-managed
+  team profile whose entitlements lag. Fix: set `TUNN_IOS_PROFILE_NAME` (and
+  `TUNN_IOS_NSE_PROFILE_NAME` for the extension), which forces the archive to
+  manual signing via `ReleaseSigning.xcconfig`. If an existing App Store profile
+  has gone `INVALID` after the capability change, re-create and install it
+  before re-running.
 - **Archive fails with no signing identity.** Nothing in the login keychain can
   sign for the team in `Signing.xcconfig`. Xcode → Settings → Accounts adds a
   development identity; the API key cannot substitute for this — it authenticates
