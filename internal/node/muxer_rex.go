@@ -474,8 +474,10 @@ func (rexMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, err
 // [--cwd <dir>] [-- COMMAND]` when no session exists yet. `rex run` requires
 // `-- COMMAND`, whereas `rex new` and `rex window new` default to the user's
 // shell when no command is given. When workspace names an existing directory
-// it is passed via --cwd (matching hc and zellij). Clears the remembered pick
-// so no stale selection lingers.
+// it is passed via --cwd (matching hc and zellij). Returns the newly created
+// block ID parsed from stdout so session.tabAction updates selectedUnit and
+// retargets the live protoStream to it (falling back to q.unit if stdout
+// cannot be decoded).
 func (rexMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
@@ -497,10 +499,42 @@ func (rexMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness strin
 	if cmd != "" {
 		args = append(args, "--", cmd)
 	}
-	if err := runMuxer(ctx, "rex", args...); err != nil {
+	out, err := runContextDir(ctx, homeDir(), "rex", args...)
+	if err != nil {
 		return q.unit, err
 	}
-	return "", nil
+	if id := rexCreatedBlockID(out); id != "" {
+		return id, nil
+	}
+	return q.unit, nil
+}
+
+// rexCreatedBlockID extracts the first created block ID from the JSON output
+// of either `rex window new --json` (`block_ids`) or `rex new --json`
+// (`initial_windows[].block_ids`), returning "" when none is present.
+func rexCreatedBlockID(out []byte) string {
+	var resp struct {
+		BlockIDs       []string `json:"block_ids"`
+		InitialWindows []struct {
+			BlockIDs []string `json:"block_ids"`
+		} `json:"initial_windows"`
+	}
+	if json.Unmarshal(out, &resp) != nil {
+		return ""
+	}
+	for _, id := range resp.BlockIDs {
+		if id != "" {
+			return id
+		}
+	}
+	for _, w := range resp.InitialWindows {
+		for _, id := range w.BlockIDs {
+			if id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // CloseTab closes the block via `rex block close [-s <session>] <id>`, scoped

@@ -358,11 +358,26 @@ func TestRexIncludedInShellPicker(t *testing.T) {
 }
 
 // TestRexTabActions verifies SelectTab (identity, no subprocess), session-scoped
-// NewTab (`rex window new -s <sess> --json --focus=false [-- cmd]`, workspace
-// ignored), and session-scoped CloseTab (`rex block close -s <sess> <id>`).
+// NewTab (`rex window new -s <sess> --json --focus=false [-- cmd]`, returning
+// the newly created block ID or falling back to q.unit on unparseable stdout),
+// and session-scoped CloseTab (`rex block close -s <sess> <id>`).
 func TestRexTabActions(t *testing.T) {
 	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
-	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
+	newOutputs := []string{
+		`{"window_id":"window:1","block_ids":["block:new-1"],"revision":2}`,
+		`{"window_id":"window:2","block_ids":["block:new-2"],"revision":3}`,
+		`{"window_id":"window:3","block_ids":["block:new-3"],"revision":4}`,
+		``, // malformed/empty fallback
+	}
+	newIdx := 0
+	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+		if name == "rex" && len(args) >= 2 && args[0] == "window" && args[1] == "new" {
+			out := newOutputs[newIdx]
+			newIdx++
+			return []byte(out), nil
+		}
+		return nil, nil
+	})
 	ctx := context.Background()
 	rex := term{shell: "rex attach -s session:demo", unit: "block:1"}
 
@@ -378,27 +393,37 @@ func TestRexTabActions(t *testing.T) {
 		t.Errorf("select forked %v, want no subprocess", *calls)
 	}
 
-	// NewTab with empty harness opens a plain shell window; workspace is ignored.
+	// NewTab with empty harness opens a plain shell window and returns its block ID.
 	next, err = muxerTabAction(ctx, rex, "new", "", "w1", "")
 	if err != nil {
 		t.Fatalf("new plain: %v", err)
 	}
-	if next != "" {
-		t.Errorf("new plain nextUnit = %q, want empty", next)
+	if next != "block:new-1" {
+		t.Errorf("new plain nextUnit = %q, want %q", next, "block:new-1")
 	}
 
-	// NewTab with a harness passes `-- <cmd>` to `rex window new -s <sess> --json --focus=false`.
-	for _, tc := range []struct{ harness, want string }{
-		{"claude", "rex window new -s session:demo --json --focus=false -- claude"},
-		{"antigravity", "rex window new -s session:demo --json --focus=false -- agy"},
+	// NewTab with a harness passes `-- <cmd>` to `rex window new -s <sess> --json --focus=false`
+	// and returns the newly created block ID.
+	for _, tc := range []struct{ harness, wantUnit string }{
+		{"claude", "block:new-2"},
+		{"antigravity", "block:new-3"},
 	} {
 		next, err = muxerTabAction(ctx, rex, "new", "", "ignored", tc.harness)
 		if err != nil {
 			t.Fatalf("new %s: %v", tc.harness, err)
 		}
-		if next != "" {
-			t.Errorf("new %s nextUnit = %q, want empty", tc.harness, next)
+		if next != tc.wantUnit {
+			t.Errorf("new %s nextUnit = %q, want %q", tc.harness, next, tc.wantUnit)
 		}
+	}
+
+	// NewTab falls back to q.unit when stdout carries no block ID.
+	next, err = muxerTabAction(ctx, rex, "new", "", "", "")
+	if err != nil {
+		t.Fatalf("new fallback: %v", err)
+	}
+	if next != "block:1" {
+		t.Errorf("new fallback nextUnit = %q, want %q", next, "block:1")
 	}
 
 	// CloseTab closes the block in its session and clears the remembered pick.
@@ -419,6 +444,7 @@ func TestRexTabActions(t *testing.T) {
 		"rex window new -s session:demo --json --focus=false",
 		"rex window new -s session:demo --json --focus=false -- claude",
 		"rex window new -s session:demo --json --focus=false -- agy",
+		"rex window new -s session:demo --json --focus=false",
 		"rex block close -s session:demo block:2",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
@@ -477,23 +503,33 @@ func TestRexTabActionsResolveSessionFromBlocks(t *testing.T) {
 }
 
 // TestRexNewTabZeroSessions verifies NewTab falls back to `rex new --json [-- cmd]`
-// when rex has no sessions yet.
+// when rex has no sessions yet and returns the initial window's created block ID.
 func TestRexNewTabZeroSessions(t *testing.T) {
 	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+	newOutputs := []string{
+		`{"session_id":"session:1","initial_windows":[{"window_id":"window:1","block_ids":["block:init-1"],"revision":1}]}`,
+		`{"session_id":"session:2","initial_windows":[{"window_id":"window:2","block_ids":["block:init-2"],"revision":1}]}`,
+	}
+	newIdx := 0
 	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
 		if name == "rex" && len(args) > 0 && args[0] == "ls" {
 			return []byte(`{"sessions":[]}`), nil
+		}
+		if name == "rex" && len(args) > 0 && args[0] == "new" {
+			out := newOutputs[newIdx]
+			newIdx++
+			return []byte(out), nil
 		}
 		return nil, nil
 	})
 	ctx := context.Background()
 	rex := term{shell: "rex attach"}
 
-	if next, err := muxerTabAction(ctx, rex, "new", "", "", ""); err != nil || next != "" {
-		t.Fatalf("new plain = (%q, %v), want (\"\", nil)", next, err)
+	if next, err := muxerTabAction(ctx, rex, "new", "", "", ""); err != nil || next != "block:init-1" {
+		t.Fatalf("new plain = (%q, %v), want (%q, nil)", next, err, "block:init-1")
 	}
-	if next, err := muxerTabAction(ctx, rex, "new", "", "", "claude"); err != nil || next != "" {
-		t.Fatalf("new claude = (%q, %v), want (\"\", nil)", next, err)
+	if next, err := muxerTabAction(ctx, rex, "new", "", "", "claude"); err != nil || next != "block:init-2" {
+		t.Fatalf("new claude = (%q, %v), want (%q, nil)", next, err, "block:init-2")
 	}
 
 	want := []string{

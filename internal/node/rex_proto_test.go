@@ -1458,3 +1458,89 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		}
 	})
 }
+
+// TestRunProtoRetargetsOnNewTab verifies that tabAction("new") for rex updates
+// selectedUnit to the created block ID, resets and retargets the live
+// protoStream onto the new block, and avoids a spurious restart when stdout
+// carries no block ID.
+func TestRunProtoRetargetsOnNewTab(t *testing.T) {
+	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+
+	newOut := `{"window_id":"window:2","block_ids":["block:new"],"revision":2}`
+	withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+		if name == "rex" && len(args) >= 2 && args[0] == "window" && args[1] == "new" {
+			return []byte(newOut), nil
+		}
+		return nil, nil
+	})
+
+	src := &replayingProtoSource{
+		replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
+			return []byte("SCREEN[" + id + "]"), nil
+		},
+	}
+	srv := newInnerServer(hostKey(t), "rex attach -s session:demo")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:  srv,
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	go sess.runProto(src)
+
+	waitOutput(t, ch, protoAttachReset+"SCREEN[block:1]")
+
+	// Creating a new tab should update selectedUnit and retarget runProto.
+	if err := sess.tabAction("new", "", "", ""); err != nil {
+		t.Fatalf("tabAction new: %v", err)
+	}
+	waitOutput(t, ch, protoSwitchReset+"SCREEN[block:new]")
+
+	sess.mu.Lock()
+	selected := sess.selectedUnit
+	sess.mu.Unlock()
+	if selected != "block:new" {
+		t.Errorf("selectedUnit = %q, want %q", selected, "block:new")
+	}
+
+	ch.feedInput("hi")
+	waitOutput(t, ch, "[block:new]hi")
+
+	src.mu.Lock()
+	st1 := src.streams["block:1"]
+	stNew := src.streams["block:new"]
+	src.mu.Unlock()
+	st1.mu.Lock()
+	st1Closed := st1.closed
+	st1.mu.Unlock()
+	if !st1Closed {
+		t.Error("block:1 stream was not closed on new-tab retarget")
+	}
+
+	// When rex output lacks a block ID, NewTab falls back to q.unit and must
+	// not tear down the active stream.
+	newOut = `{}`
+	if err := sess.tabAction("new", "", "", ""); err != nil {
+		t.Fatalf("tabAction new (empty json): %v", err)
+	}
+	sess.mu.Lock()
+	selected = sess.selectedUnit
+	sess.mu.Unlock()
+	if selected != "block:new" {
+		t.Errorf("selectedUnit after fallback = %q, want %q", selected, "block:new")
+	}
+	stNew.mu.Lock()
+	stNewClosed := stNew.closed
+	stNew.mu.Unlock()
+	if stNewClosed {
+		t.Error("active stream was spuriously closed when new tab returned no block ID")
+	}
+}
