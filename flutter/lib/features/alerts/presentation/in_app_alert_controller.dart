@@ -55,6 +55,7 @@ class InAppAlertController extends ChangeNotifier {
   void ingestSnapshot({
     required RoomStatus status,
     required RoomInfo? room,
+    bool suspended = false,
     bool suppressAll = false,
     bool Function(String nodeName, String tab)? isWatchingTarget,
   }) {
@@ -62,6 +63,17 @@ class InAppAlertController extends ChangeNotifier {
 
     if (status == RoomStatus.needsSetup) {
       reset();
+      return;
+    }
+
+    if (status == RoomStatus.loading) {
+      _hasBaseline = false;
+      _needsResumeBaseline = false;
+      _preBackgroundRoom = null;
+      _seenKeys.clear();
+      if (_clearActiveAlerts()) {
+        _notify();
+      }
       return;
     }
 
@@ -82,9 +94,24 @@ class InAppAlertController extends ChangeNotifier {
       }
     }
 
-    // Background -> foreground resume: ignore stale notifications still holding
-    // the pre-background RoomInfo instance, then seed baseline on the first
-    // fresh live snapshot without showing banners.
+    // While backgrounded or locked, never consume `_needsResumeBaseline` or
+    // emit banners. Keep `_preBackgroundRoom` pinned to the latest room seen
+    // while suspended so only a fresh post-resume snapshot establishes the new
+    // baseline.
+    if (suspended) {
+      if (_needsResumeBaseline) {
+        _preBackgroundRoom = room;
+      }
+      if (_clearActiveAlerts()) {
+        changed = true;
+      }
+      if (changed) _notify();
+      return;
+    }
+
+    // Background / lock -> foreground resume: ignore stale notifications still
+    // holding the pre-background RoomInfo instance, then seed baseline on the
+    // first fresh live snapshot without showing banners.
     if (_needsResumeBaseline) {
       if (_preBackgroundRoom != null && identical(room, _preBackgroundRoom)) {
         if (changed) _notify();
@@ -109,11 +136,19 @@ class InAppAlertController extends ChangeNotifier {
       return;
     }
 
-    // Collect currently online alertable agents in deterministic snapshot order.
+    // Collect currently online alertable agents in deterministic snapshot order
+    // and prune empty-`since` seen keys once an online agent leaves that state
+    // (so timestamp-less agents re-alert on blocked -> working -> blocked).
     final liveAlertable = <String, AgentAlertEvent>{};
     for (final node in room.nodes) {
       if (!node.online) continue;
       for (final agent in node.agents) {
+        if (agent.state != AgentState.blocked) {
+          _seenKeys.remove('${node.name}:${agent.tab}:blocked:');
+        }
+        if (agent.state != AgentState.error) {
+          _seenKeys.remove('${node.name}:${agent.tab}:error:');
+        }
         if (!isAlertableState(agent.state)) continue;
         final event = AgentAlertEvent.fromRoomAgent(
           nodeName: node.name,
@@ -124,11 +159,11 @@ class InAppAlertController extends ChangeNotifier {
     }
 
     // Self-healing: prune active alerts whose target is no longer an online
-    // blocked/error agent or whose state changed.
+    // blocked/error agent with the exact same transition key.
     final beforeCount = _activeAlerts.length;
     _activeAlerts.removeWhere((alert) {
       final live = liveAlertable[alert.targetKey];
-      return live == null || live.state != alert.state;
+      return live == null || live.dedupKey != alert.dedupKey;
     });
     if (_activeAlerts.length != beforeCount) {
       changed = true;

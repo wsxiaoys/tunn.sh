@@ -737,5 +737,167 @@ void main() {
       );
       expect(controller.isVisible, isFalse);
     });
+
+    test(
+      'in-flight snapshot arriving while suspended does not consume resume baseline',
+      () {
+        final controller = InAppAlertController();
+        addTearDown(controller.dispose);
+
+        final r1 = _room(
+          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+        );
+        controller.ingestSnapshot(status: RoomStatus.ready, room: r1);
+
+        // App backgrounds.
+        controller.suspendForBackground(r1);
+
+        // An in-flight pre-background refresh completes while still suspended.
+        final r2 = _room(
+          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+        );
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: r2,
+          suspended: true,
+        );
+        expect(controller.isVisible, isFalse);
+
+        // App resumes; first fresh post-resume snapshot carries an agent that
+        // became blocked while backgrounded -> silently re-baselines for Inbox.
+        final r3 = _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p-bg',
+                  state: AgentState.blocked,
+                  since: '2026-12-06T09:10:00Z',
+                ),
+              ],
+            ),
+          ],
+        );
+        controller.ingestSnapshot(status: RoomStatus.ready, room: r3);
+        expect(controller.isVisible, isFalse);
+
+        // Subsequent live alert after resume DOES fire.
+        final r4 = _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p-bg',
+                  state: AgentState.blocked,
+                  since: '2026-12-06T09:10:00Z',
+                ),
+                _agent(
+                  tab: 'p-live',
+                  state: AgentState.error,
+                  since: '2026-12-06T09:11:00Z',
+                ),
+              ],
+            ),
+          ],
+        );
+        controller.ingestSnapshot(status: RoomStatus.ready, room: r4);
+        expect(controller.currentAlert?.targetKey, 'workstation-a:p-live');
+      },
+    );
+
+    test(
+      'RoomStatus.loading resets baseline and empty-since agents re-alert after recovery',
+      () {
+        final controller = InAppAlertController();
+        addTearDown(controller.dispose);
+
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: const [RoomNode(name: 'workstation-a', online: true)],
+          ),
+        );
+
+        // Blocked agent with empty `since` alerts once.
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  _agent(tab: 'p1', state: AgentState.blocked, since: ''),
+                ],
+              ),
+            ],
+          ),
+        );
+        expect(controller.currentAlert?.targetKey, 'workstation-a:p1');
+        controller.dismiss();
+
+        // Transitions to working -> prunes empty-since blocked key.
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  _agent(tab: 'p1', state: AgentState.working, since: ''),
+                ],
+              ),
+            ],
+          ),
+        );
+
+        // Enters blocked again with empty `since` -> re-alerts!
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  _agent(tab: 'p1', state: AgentState.blocked, since: ''),
+                ],
+              ),
+            ],
+          ),
+        );
+        expect(controller.currentAlert?.targetKey, 'workstation-a:p1');
+
+        // RoomStatus.loading resets baseline (e.g. RoomController.init()).
+        controller.ingestSnapshot(status: RoomStatus.loading, room: null);
+        expect(controller.isVisible, isFalse);
+
+        // First ready snapshot after loading re-seeds silently.
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  _agent(
+                    tab: 'p2',
+                    state: AgentState.error,
+                    since: '2026-12-06T09:15:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        expect(controller.isVisible, isFalse);
+      },
+    );
   });
 }

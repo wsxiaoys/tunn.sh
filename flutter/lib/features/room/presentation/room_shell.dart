@@ -154,6 +154,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   late final InAppAlertController _alertController;
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
+  bool _preparingTerminalSession = false;
 
   /// The room-wide Browser tabs, owned here so they outlive any single Browser
   /// page: navigating back to Room or Terminal keeps every tab alive, and they
@@ -189,7 +190,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     widget.workspaceController.addListener(_onWorkspaceControllerChanged);
     widget.lockController.addListener(_onLockControllerChanged);
     _syncInboxAcks();
-    _syncInAppAlerts();
     _syncRoomWatch();
   }
 
@@ -197,6 +197,8 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   void didUpdateWidget(covariant RoomShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     var resyncWatch = false;
+    var deferAlertSync = false;
+    var deferOverlayRebuild = false;
     if (oldWidget.roomController != widget.roomController) {
       oldWidget.roomController.removeListener(_onRoomControllerChanged);
       widget.roomController.addListener(_onRoomControllerChanged);
@@ -207,7 +209,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         }
       });
       _syncSocksProxy();
-      _syncInAppAlerts();
+      deferAlertSync = true;
       resyncWatch = true;
     }
     if (oldWidget.workspaceController != widget.workspaceController) {
@@ -220,10 +222,21 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       oldWidget.lockController.removeListener(_onLockControllerChanged);
       widget.lockController.addListener(_onLockControllerChanged);
       resyncWatch = true;
-      _alertOverlayEntry?.markNeedsBuild();
+      deferOverlayRebuild = true;
     }
     if (oldWidget.themeController != widget.themeController) {
-      _alertOverlayEntry?.markNeedsBuild();
+      deferOverlayRebuild = true;
+    }
+    if (deferAlertSync || deferOverlayRebuild) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (deferAlertSync) {
+          _syncInAppAlerts();
+        }
+        if (deferOverlayRebuild) {
+          _alertOverlayEntry?.markNeedsBuild();
+        }
+      });
     }
     if (oldWidget.resumeCoordinator != widget.resumeCoordinator) {
       _detachResumeCoordinator();
@@ -317,24 +330,29 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
 
   void _onLockControllerChanged() {
     if (!widget.lockController.isUnlocked) {
-      _alertController.dismiss();
+      _alertController.suspendForBackground(widget.roomController.room);
     }
     _syncRoomWatch();
   }
 
-  void _onWorkspaceControllerChanged() {
-    if (_terminalPageOpen && !_browserPageOpen && !_roomInfoPageOpen) {
-      final session = widget.workspaceController.activeSession;
-      if (session != null) {
-        final watchedTab =
-            session.switchingTabId ??
-            session.activeTab?.id ??
-            session.effectiveActiveTabId;
-        if (watchedTab != null && watchedTab.isNotEmpty) {
-          _alertController.dismissTarget(session.host.name, watchedTab);
-        }
-      }
+  void _dismissWatchedTargetAlert() {
+    if (!_terminalPageOpen || _browserPageOpen || _roomInfoPageOpen) {
+      return;
     }
+    final session = widget.workspaceController.activeSession;
+    if (session == null) return;
+    final watchedTab =
+        session.switchingTabId ??
+        session.activeTab?.id ??
+        session.effectiveActiveTabId;
+    if (watchedTab != null && watchedTab.isNotEmpty) {
+      _alertController.dismissTarget(session.host.name, watchedTab);
+    }
+  }
+
+  void _onWorkspaceControllerChanged() {
+    if (_preparingTerminalSession) return;
+    _dismissWatchedTargetAlert();
     _maybeAutoAckViewedDoneTab();
   }
 
@@ -436,7 +454,8 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     final room = controller.room;
     if (room == null ||
         room.room.isEmpty ||
-        controller.status != RoomStatus.ready) {
+        controller.status != RoomStatus.ready ||
+        _acksLoadedForRoom != room.room) {
       return;
     }
     final session = widget.workspaceController.activeSession;
@@ -498,6 +517,8 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _alertController.ingestSnapshot(
       status: controller.status,
       room: controller.room,
+      suspended:
+          !_resumeCoordinator.isForeground || !widget.lockController.isUnlocked,
       suppressAll: _shouldSuppressAllAlerts,
       isWatchingTarget: _isWatchingAlertTarget,
     );
@@ -555,18 +576,23 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       _navigateToInboxTab();
       return;
     }
-    if (_terminalPageOpen) {
-      final terminalRoute = _terminalRoute;
-      if (terminalRoute != null && terminalRoute.isActive) {
-        Navigator.of(context).popUntil(
-          (route) => identical(route, terminalRoute) || route.isFirst,
-        );
-      }
-      _cancelPendingTabJump(
-        clearExpectedBlocked: true,
-        clearTabSwitch: true,
+    final terminalRoute = _terminalRoute;
+    if (_terminalPageOpen && terminalRoute != null && terminalRoute.isActive) {
+      Navigator.of(context).popUntil(
+        (route) => identical(route, terminalRoute) || route.isFirst,
       );
-      _prepareTerminalSession(targetNode, initialTabId: event.tab);
+      _preparingTerminalSession = true;
+      try {
+        _cancelPendingTabJump(
+          clearExpectedBlocked: true,
+          clearTabSwitch: true,
+        );
+        _prepareTerminalSession(targetNode, initialTabId: event.tab);
+      } finally {
+        _preparingTerminalSession = false;
+      }
+      _dismissWatchedTargetAlert();
+      _maybeAutoAckViewedDoneTab();
       return;
     }
     Navigator.of(context).popUntil((route) => route.isFirst);
@@ -954,7 +980,14 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     if (_terminalPageOpen) return;
     _terminalPageOpen = true;
     _syncRoomWatch();
-    final session = _prepareTerminalSession(node, initialTabId: initialTabId);
+    late final TerminalSessionController session;
+    _preparingTerminalSession = true;
+    try {
+      session = _prepareTerminalSession(node, initialTabId: initialTabId);
+    } finally {
+      _preparingTerminalSession = false;
+    }
+    _dismissWatchedTargetAlert();
     _maybeAutoAckViewedDoneTab();
     final route = MaterialPageRoute<void>(
       builder: (_) => TerminalPage(
@@ -1141,6 +1174,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     );
     _browserPageOpen = false;
     if (mounted) {
+      _dismissWatchedTargetAlert();
       _maybeAutoAckViewedDoneTab();
       _syncRoomWatch();
     }
@@ -1172,6 +1206,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     );
     _roomInfoPageOpen = false;
     if (mounted) {
+      _dismissWatchedTargetAlert();
       _maybeAutoAckViewedDoneTab();
       _syncRoomWatch();
     }
