@@ -566,7 +566,6 @@ class _FakeAuxSession extends _FakePlainSession implements SshSessionAux {
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,

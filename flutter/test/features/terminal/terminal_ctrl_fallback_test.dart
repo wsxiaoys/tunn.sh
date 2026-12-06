@@ -43,8 +43,7 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
   int resetBackoffCalls = 0;
   int focusCalls = 0;
   int blurCalls = 0;
-  final List<(TerminalTabAction, String?, String?, String?, String?)> tabCalls =
-      [];
+  final List<(TerminalTabAction, String?, String?, String?)> tabCalls = [];
   final Completer<void> _done = Completer<void>();
 
   @override
@@ -86,12 +85,11 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,
   }) async {
-    tabCalls.add((action, id, workspace, cwd, harness));
+    tabCalls.add((action, id, cwd, harness));
     if (failTabActions || state == null) {
       return null;
     }
@@ -256,7 +254,7 @@ void main() {
         expect(auxSession.resetBackoffCalls, greaterThanOrEqualTo(1));
         expect(
           auxSession.tabCalls.last,
-          (TerminalTabAction.close, 'pane-2', null, null, null),
+          (TerminalTabAction.close, 'pane-2', null, null),
         );
         expect(find.byKey(terminalTabActionErrorKey), findsOneWidget);
         expect(
@@ -275,7 +273,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           auxSession.tabCalls.last,
-          (TerminalTabAction.select, 'pane-1', null, null, null),
+          (TerminalTabAction.select, 'pane-1', null, null),
         );
         expect(
           find.text('Could not switch tab: control channel unavailable'),
@@ -306,7 +304,7 @@ void main() {
 
         expect(
           auxSession.tabCalls.last,
-          (TerminalTabAction.newTab, null, null, null, ''),
+          (TerminalTabAction.newTab, null, null, ''),
         );
         expect(
           find.text('Could not create tab: control channel unavailable'),

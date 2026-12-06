@@ -61,9 +61,8 @@ const (
 	// /api/data when the attached block closes.
 	rexDataCloseBlockClosed = websocket.StatusCode(4000)
 
-	// rexAttachNotice is emitted as a fallback (via rexStream.AttachNotice /
-	// protoNoticer) when VT screen replay via com.superlogical.terminal.format
-	// is unavailable or fails.
+	// rexAttachNotice is returned as a fallback by rexStream.Replay when VT
+	// screen replay via com.superlogical.terminal.format is unavailable or fails.
 	rexAttachNotice = "\x1b[2m[tunn.sh] rex attach: this block's existing screen contents are not replayed; run `rex capture` for its screen and scrollback.\x1b[0m\r\n"
 )
 
@@ -689,8 +688,8 @@ const (
 // and retaining any trailing live VT bytes across message boundaries.
 //
 // Initial screen state is reconstructed separately via rexStream.Replay using
-// rex's com.superlogical.terminal.format (format="vt") RPC; rexStream.AttachNotice
-// serves as a fallback notice only if Replay fails.
+// rex's com.superlogical.terminal.format (format="vt") RPC; Replay returns
+// rexAttachNotice as a fallback if formatting fails.
 type rexSnapshotSkipper struct {
 	buf       []byte
 	phase     rexSnapshotPhase
@@ -879,7 +878,7 @@ func (a *rexAPCStripper) Feed(in []byte) []byte {
 }
 
 // rexStream is a live bidirectional terminal stream to one rex block over
-// /api/control + /api/data. It implements protoStream, protoUnit, protoNoticer,
+// /api/control + /api/data. It implements protoStream, protoUnit,
 // protoReplayer, protoPixelResizer, and protoFocuser.
 type rexStream struct {
 	ctrl        *rexControl
@@ -1378,20 +1377,18 @@ func (s *rexStream) tryResumeData() bool {
 // is attached to.
 func (s *rexStream) UnitID() string { return s.blockID }
 
-// AttachNotice implements protoNoticer, returning the fallback dim notice shown
-// to the client terminal if Replay fails.
-func (s *rexStream) AttachNotice() []byte {
-	return []byte(rexAttachNotice)
-}
-
 // Replay implements protoReplayer by waiting for GHOSTSNP FINISH + initial
 // nonce-tagged resize APC on /api/data (bounded timeout), querying
 // com.superlogical.terminal.format (format="vt"), and discarding any live bytes
 // buffered before format finished so live output during attach/switch is never
-// duplicated.
+// duplicated. When replay is unavailable or fails (without cancellation), it
+// degrades to returning rexAttachNotice.
 func (s *rexStream) Replay(ctx context.Context) ([]byte, error) {
 	if s.ctrl == nil {
-		return nil, errors.New("rex: control connection not initialized")
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return []byte(rexAttachNotice), nil
 	}
 	callCtx, cancel := s.replayContext(ctx)
 	defer cancel()
@@ -1410,7 +1407,10 @@ func (s *rexStream) Replay(ctx context.Context) ([]byte, error) {
 
 	out, err := rexReplayBlock(callCtx, s.ctrl, s.sessionID, s.blockID, rexReplayChunkBytes, rexReplayMaxBytes)
 	if err != nil {
-		return nil, err
+		if callCtx.Err() != nil {
+			return nil, callCtx.Err()
+		}
+		return []byte(rexAttachNotice), nil
 	}
 
 	// Discard any live bytes buffered before format finished; bytes arriving

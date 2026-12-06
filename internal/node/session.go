@@ -395,7 +395,7 @@ func (s *session) shellAttach() (Muxer, string) {
 // that opts into in-session attach retargeting (see attachRetargeter).
 func (s *session) runShellAttach() {
 	m, cmd := s.shellAttach()
-	r := asAttachRetargeter(m)
+	r, _ := m.(attachRetargeter)
 	if r == nil {
 		s.run(customShell(cmd))
 		return
@@ -460,15 +460,6 @@ type noClose struct{ io.ReadWriter }
 
 func (noClose) Close() error { return nil }
 
-// asProtoSource unwraps a Muxer (including muxProvider) to protoSource.
-func asProtoSource(m Muxer) protoSource {
-	if mp, ok := m.(muxProvider); ok {
-		m = mp.Muxer
-	}
-	ps, _ := m.(protoSource)
-	return ps
-}
-
 // protoSource returns the protoSource provider for this interactive shell when
 // --shell names one (e.g. "rex attach"), or when the session is hosted inside
 // a protoSource core with an explicitly selected unit. Returning non-nil causes
@@ -480,14 +471,16 @@ func (s *session) protoSource() protoSource {
 		prog := programName(q.shell)
 		for _, m := range muxers {
 			if m.Name() == prog {
-				return asProtoSource(m)
+				ps, _ := m.Muxer.(protoSource)
+				return ps
 			}
 		}
 		return nil
 	}
 	if q.unit != "" {
 		if m := activeMuxer(context.Background(), q); m != nil {
-			return asProtoSource(m)
+			ps, _ := m.(protoSource)
+			return ps
 		}
 	}
 	return nil
@@ -692,10 +685,10 @@ func (s *session) runProto(src protoSource) {
 			}
 		}
 
-		// Build any attach/switch preamble (terminal reset + screen replay or
-		// fallback notice) before pumping live output. Combining reset + replay
-		// into one write avoids a blank flash while a client's tab-switch scrim
-		// waits for the first stdout bytes.
+		// Build any attach/switch preamble (terminal reset + screen replay)
+		// before pumping live output. Combining reset + replay into one write
+		// avoids a blank flash while a client's tab-switch scrim waits for the
+		// first stdout bytes.
 		var preamble []byte
 		if replayer, ok := stream.(protoReplayer); ok {
 			replay, rerr := replayer.Replay(ctx)
@@ -713,18 +706,10 @@ func (s *session) runProto(src protoSource) {
 				s.mu.Unlock()
 				if !aborted {
 					preamble = append(preamble, reset...)
-					if noticer, ok := stream.(protoNoticer); ok {
-						preamble = append(preamble, noticer.AttachNotice()...)
-					}
 				}
 			}
-		} else {
-			if switched {
-				preamble = append(preamble, protoSwitchReset...)
-			}
-			if noticer, ok := stream.(protoNoticer); ok {
-				preamble = append(preamble, noticer.AttachNotice()...)
-			}
+		} else if switched {
+			preamble = append(preamble, protoSwitchReset...)
 		}
 		if len(preamble) > 0 {
 			s.mu.Lock()

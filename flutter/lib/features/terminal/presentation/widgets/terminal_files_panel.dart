@@ -10,7 +10,6 @@ import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart
 import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 
 /// Button in the Browse path bar that opens the New tab sheet in the current
@@ -736,8 +735,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
             ),
           ),
           if (widget.onOpenNewTabInDirectory != null &&
-              widget.session.hasMuxer &&
-              muxerSupportsCwdNewTab(widget.session.muxer))
+              widget.session.muxer.isNotEmpty)
             IconButton(
               key: terminalFilesOpenTabKey,
               tooltip: 'New tab here',

@@ -415,16 +415,16 @@ func (f *fakeCtrlProvider) tabAction(req tabRequest) error {
 	return nil
 }
 
-// TestCtrlTabOrthogonalWorkspaceAndCwd verifies serveCtrl unmarshals workspace,
-// cwd, and harness orthogonally on {"op":"tab","action":"new",...}.
-func TestCtrlTabOrthogonalWorkspaceAndCwd(t *testing.T) {
+// TestCtrlTabCwdAndHarness verifies serveCtrl unmarshals cwd and harness on
+// {"op":"tab","action":"new",...}.
+func TestCtrlTabCwdAndHarness(t *testing.T) {
 	p := &fakeCtrlProvider{}
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	go serveCtrl(c2, p)
 
 	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
-	reply := client.send(t, `{"op":"tab","action":"new","workspace":"w1F","cwd":"/work/repo","harness":"claude"}`)
+	reply := client.send(t, `{"op":"tab","action":"new","cwd":"/work/repo","harness":"claude"}`)
 	var st TermState
 	if err := json.Unmarshal([]byte(reply), &st); err != nil {
 		t.Fatalf("reply not JSON: %q: %v", reply, err)
@@ -441,7 +441,7 @@ func TestCtrlTabOrthogonalWorkspaceAndCwd(t *testing.T) {
 	if len(p.reqs) != 2 {
 		t.Fatalf("reqs = %+v, want 2", p.reqs)
 	}
-	want0 := tabRequest{Action: "new", Workspace: "w1F", Cwd: "/work/repo", Harness: "claude"}
+	want0 := tabRequest{Action: "new", Cwd: "/work/repo", Harness: "claude"}
 	if p.reqs[0] != want0 {
 		t.Errorf("reqs[0] = %+v, want %+v", p.reqs[0], want0)
 	}
@@ -452,7 +452,7 @@ func TestCtrlTabOrthogonalWorkspaceAndCwd(t *testing.T) {
 }
 
 // TestCtrlTabPromptForwardsJSON verifies serveCtrl unmarshals "prompt" alongside
-// workspace/cwd/harness on tab requests and rejects prompts without a harness.
+// cwd/harness on tab requests and rejects prompts without a harness.
 func TestCtrlTabPromptForwardsJSON(t *testing.T) {
 	p := &fakeCtrlProvider{}
 	c1, c2 := net.Pipe()
@@ -460,16 +460,15 @@ func TestCtrlTabPromptForwardsJSON(t *testing.T) {
 	go serveCtrl(c2, p)
 
 	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
-	reply := client.send(t, `{"op":"tab","action":"new","workspace":"w1F","cwd":"/tmp/work","harness":"claude","prompt":"fix the tests\nplease"}`)
+	reply := client.send(t, `{"op":"tab","action":"new","cwd":"/tmp/work","harness":"claude","prompt":"fix the tests\nplease"}`)
 	if !strings.Contains(reply, `"muxer":"herdr"`) {
 		t.Fatalf("unexpected reply: %q", reply)
 	}
 	want := tabRequest{
-		Action:    "new",
-		Workspace: "w1F",
-		Cwd:       "/tmp/work",
-		Harness:   "claude",
-		Prompt:    "fix the tests\nplease",
+		Action:  "new",
+		Cwd:     "/tmp/work",
+		Harness: "claude",
+		Prompt:  "fix the tests\nplease",
 	}
 	if len(p.reqs) != 1 || p.reqs[0] != want {
 		t.Fatalf("forwarded = %+v, want [%+v]", p.reqs, want)

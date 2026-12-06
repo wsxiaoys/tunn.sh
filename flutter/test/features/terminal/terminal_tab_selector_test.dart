@@ -174,7 +174,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(session.calls, [
-          (TerminalTabAction.newTab, null, null, null, 'claude'),
+          (TerminalTabAction.newTab, null, null, 'claude'),
         ]);
         expect(find.byKey(terminalTabSelectorKey), findsNothing);
       },
@@ -280,7 +280,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(session.calls, [
-        (TerminalTabAction.select, '@3', null, null, null),
+        (TerminalTabAction.select, '@3', null, null),
       ]);
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
@@ -349,7 +349,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Switched in-place to the New tab view with flat launch chips,
-        // compact directory pill, native WORKSPACE chips, and prompt field.
+        // compact directory pill, and prompt field (no WORKSPACE chips).
         expect(find.byKey(terminalNewTabViewKey), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('')), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('claude')), findsOneWidget);
@@ -357,9 +357,7 @@ void main() {
         expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
         expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
         expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
-        expect(find.text('WORKSPACE'), findsOneWidget);
-        expect(find.byKey(terminalNewTabWorkspaceKey('webapp')), findsOneWidget);
-        expect(find.byKey(terminalNewTabWorkspaceKey('infra')), findsOneWidget);
+        expect(find.text('WORKSPACE'), findsNothing);
         expect(session.calls, isEmpty);
 
         await tester.tap(find.byKey(terminalNewTabSubmitKey));
@@ -369,7 +367,6 @@ void main() {
           (
             TerminalTabAction.newTab,
             null,
-            'webapp',
             '/home/u/Projects/tunn.sh',
             'claude',
           ),
@@ -379,7 +376,7 @@ void main() {
     );
 
     testWidgets(
-      'herdr allows picking a recent folder or browsing while switching native workspace',
+      'herdr allows picking a recent folder or browsing before launching',
       (tester) async {
         final sftp = _FakeSelectorSftp(
           home: '/home/u',
@@ -428,17 +425,14 @@ void main() {
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
-        // Expand directory to pick a recent folder, and switch native workspace from active `infra` to `webapp`.
+        // Expand directory to pick a recent folder, then browse to another folder.
         await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(terminalNewTabRecentDirKey('/home/u/Projects/zealt')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(terminalNewTabWorkspaceKey('webapp')));
-        await tester.pumpAndSettle();
 
-        // Also verify folder browsing preserves the chosen native workspace.
         await tester.tap(find.byKey(terminalNewTabBrowseKey));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalFolderBrowserParentKey));
@@ -457,7 +451,6 @@ void main() {
           (
             TerminalTabAction.newTab,
             null,
-            'webapp',
             '/home/u/Projects/api',
             'claude',
           ),
@@ -467,7 +460,7 @@ void main() {
     );
 
     testWidgets(
-      'tuios shows New in…, both DIRECTORY and WORKSPACE, and submits orthogonally',
+      'tuios shows New in… and DIRECTORY (no WORKSPACE) and submits cwd + harness',
       (tester) async {
         final session = _TabsController(
           muxer: 'tuios',
@@ -487,7 +480,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
-        expect(find.text('WORKSPACE'), findsOneWidget);
+        expect(find.text('WORKSPACE'), findsNothing);
         await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
         await tester.pumpAndSettle();
         expect(find.text('DIRECTORY'), findsOneWidget);
@@ -495,19 +488,17 @@ void main() {
           find.byKey(terminalNewTabDirectoryFieldKey),
           '/home/u/other',
         );
-        await tester.tap(find.byKey(terminalNewTabWorkspaceKey('2')));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalNewTabSubmitKey));
         await tester.pumpAndSettle();
 
         expect(session.calls, [
-          (TerminalTabAction.newTab, null, '2', '/home/u/other', 'claude'),
+          (TerminalTabAction.newTab, null, '/home/u/other', 'claude'),
         ]);
       },
     );
 
     testWidgets(
-      'unknown muxer shows New… and neither DIRECTORY nor WORKSPACE',
+      'any non-empty muxer shows New in… and DIRECTORY (no WORKSPACE)',
       (tester) async {
         final session = _TabsController(
           muxer: 'screen',
@@ -521,18 +512,17 @@ void main() {
         await tester.tap(find.byKey(terminalTabCountButtonKey));
         await tester.pumpAndSettle();
 
-        expect(find.text('New…'), findsOneWidget);
+        expect(find.text('New in…'), findsOneWidget);
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
-        expect(find.text('DIRECTORY'), findsNothing);
+        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
         expect(find.text('WORKSPACE'), findsNothing);
-        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
 
         await tester.tap(find.byKey(terminalNewTabSubmitKey));
         await tester.pumpAndSettle();
         expect(session.calls, [
-          (TerminalTabAction.newTab, null, null, null, 'claude'),
+          (TerminalTabAction.newTab, null, '/home/u/work', 'claude'),
         ]);
       },
     );
@@ -574,7 +564,6 @@ void main() {
       expect(session.calls.last, (
         TerminalTabAction.newTab,
         null,
-        null,
         '/home/u/Projects/tunn.sh',
         'codex',
       ));
@@ -604,7 +593,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(session.calls, [
-        (TerminalTabAction.newTab, null, null, null, 'codex'),
+        (TerminalTabAction.newTab, null, null, 'codex'),
       ]);
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
@@ -640,7 +629,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(session.calls, [
-        (TerminalTabAction.newTab, null, null, null, ''),
+        (TerminalTabAction.newTab, null, null, ''),
       ]);
     });
 
@@ -664,7 +653,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(session.calls, [
-        (TerminalTabAction.newTab, null, null, null, 'antigravity'),
+        (TerminalTabAction.newTab, null, null, 'antigravity'),
       ]);
     });
 
@@ -780,7 +769,6 @@ void main() {
           (
             TerminalTabAction.newTab,
             null,
-            null,
             '/home/u/Projects/zealt',
             'claude',
           ),
@@ -880,7 +868,6 @@ void main() {
           (
             TerminalTabAction.newTab,
             null,
-            null,
             '/home/u/Projects/sandbox',
             'claude',
           ),
@@ -901,7 +888,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(session.calls, [
-        (TerminalTabAction.close, '@1', null, null, null),
+        (TerminalTabAction.close, '@1', null, null),
       ]);
       expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
       expect(find.byKey(terminalTabRowKey('@1')), findsNothing);
@@ -922,7 +909,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(session.calls, [
-        (TerminalTabAction.close, '@3', null, null, null),
+        (TerminalTabAction.close, '@3', null, null),
       ]);
     });
   });
@@ -1006,7 +993,6 @@ void main() {
         '@3',
         null,
         null,
-        null,
       ));
 
       await tester.fling(
@@ -1018,7 +1004,6 @@ void main() {
       expect(session.calls.last, (
         TerminalTabAction.select,
         '@2',
-        null,
         null,
         null,
       ));
@@ -1131,7 +1116,6 @@ void main() {
           TerminalTabAction.newTab,
           null,
           null,
-          null,
           'codex',
         ));
 
@@ -1151,7 +1135,6 @@ void main() {
           TerminalTabAction.newTab,
           null,
           null,
-          null,
           'codex',
         ));
 
@@ -1168,7 +1151,6 @@ void main() {
         expect(lastHarness, 'codex');
         expect(session.calls.last, (
           TerminalTabAction.newTab,
-          null,
           null,
           null,
           '',
@@ -1209,7 +1191,7 @@ void main() {
         await tester.tap(find.byKey(terminalNewTabSubmitKey));
         await tester.pumpAndSettle();
         expect(session.calls, [
-          (TerminalTabAction.newTab, null, null, null, 'pi'),
+          (TerminalTabAction.newTab, null, null, 'pi'),
         ]);
       },
     );
@@ -1420,7 +1402,7 @@ void main() {
         await tester.tap(find.byKey(terminalNewTabSubmitKey));
         await tester.pumpAndSettle();
         expect(session.calls, [
-          (TerminalTabAction.newTab, null, null, '/home/u/repo', 'claude'),
+          (TerminalTabAction.newTab, null, '/home/u/repo', 'claude'),
         ]);
         expect(session.newTabPrompts, ['fix the failing test']);
       },
@@ -1450,7 +1432,6 @@ void main() {
           TerminalTabAction.newTab,
           null,
           null,
-          null,
           'claude',
         ));
         expect(session.newTabPrompts.last, isNull);
@@ -1472,7 +1453,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(session.calls.last, (
           TerminalTabAction.newTab,
-          null,
           null,
           null,
           '',
@@ -1528,7 +1508,7 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
         expect(find.byKey(terminalNewTabSubmitKey), findsOneWidget);
-        expect(find.text('WORKSPACE'), findsOneWidget);
+        expect(find.text('WORKSPACE'), findsNothing);
 
         await tester.pumpWidget(buildSheet(310));
         await tester.pumpAndSettle();
@@ -1945,21 +1925,6 @@ void main() {
     ]);
     expect(mixed.single.label, 'later');
   });
-
-  test('muxerSupportsCwdNewTab and muxerSupportsNativeWorkspaces are orthogonal', () {
-    for (final m in const ['herdr', 'tuios']) {
-      expect(muxerSupportsCwdNewTab(m), isTrue, reason: m);
-      expect(muxerSupportsNativeWorkspaces(m), isTrue, reason: m);
-    }
-    for (final m in const ['rex', 'hc', 'zellij']) {
-      expect(muxerSupportsCwdNewTab(m), isTrue, reason: m);
-      expect(muxerSupportsNativeWorkspaces(m), isFalse, reason: m);
-    }
-    for (final m in const ['screen', 'tmux', '']) {
-      expect(muxerSupportsCwdNewTab(m), isFalse, reason: m);
-      expect(muxerSupportsNativeWorkspaces(m), isFalse, reason: m);
-    }
-  });
 }
 
 const _zellijTabs = [
@@ -2067,8 +2032,7 @@ class _TabsController extends TerminalSessionController {
   final List<TermHarness> _availableHarnessesValue;
   final String? _cwdValue;
   final SftpSession? _sftpValue;
-  final List<(TerminalTabAction, String?, String?, String?, String?)> calls =
-      [];
+  final List<(TerminalTabAction, String?, String?, String?)> calls = [];
   final List<String?> newTabPrompts = [];
 
   @override
@@ -2116,7 +2080,7 @@ class _TabsController extends TerminalSessionController {
 
   @override
   Future<bool> selectTab(String id) async {
-    calls.add((TerminalTabAction.select, id, null, null, null));
+    calls.add((TerminalTabAction.select, id, null, null));
     _tabsValue = [
       for (final tab in _tabsValue) tab.copyWith(active: tab.id == id),
     ];
@@ -2126,19 +2090,18 @@ class _TabsController extends TerminalSessionController {
 
   @override
   Future<bool> newTab({
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,
   }) async {
-    calls.add((TerminalTabAction.newTab, null, workspace, cwd, harness));
+    calls.add((TerminalTabAction.newTab, null, cwd, harness));
     newTabPrompts.add(prompt);
     return true;
   }
 
   @override
   Future<bool> closeTab(String id) async {
-    calls.add((TerminalTabAction.close, id, null, null, null));
+    calls.add((TerminalTabAction.close, id, null, null));
     _tabsValue = [
       for (final tab in _tabsValue)
         if (tab.id != id) tab,

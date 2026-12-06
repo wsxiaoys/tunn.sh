@@ -123,9 +123,6 @@ func TestProtoSourceRegistry(t *testing.T) {
 		if ok != expected {
 			t.Errorf("provider %q implements protoSource = %v, want %v", name, ok, expected)
 		}
-		if got := asProtoSource(mp) != nil; got != expected {
-			t.Errorf("asProtoSource(%q) != nil = %v, want %v", name, got, expected)
-		}
 	}
 	for name := range want {
 		if !seen[name] {
@@ -158,9 +155,6 @@ func TestUnitFallbackerRegistry(t *testing.T) {
 		}
 		if ok != expected {
 			t.Errorf("provider %q implements unitFallbacker = %v, want %v", name, ok, expected)
-		}
-		if got := asUnitFallbacker(mp) != nil; got != expected {
-			t.Errorf("asUnitFallbacker(%q) != nil = %v, want %v", name, got, expected)
 		}
 	}
 	for name := range want {
@@ -389,7 +383,6 @@ func TestHerdrTabActions(t *testing.T) {
 	hd := term{shell: "herdr"}
 	for _, tc := range []tabRequest{
 		{Action: "select", ID: "w1:p2"},
-		{Action: "new", Workspace: "w1"},
 		{Action: "new"},
 		{Action: "close", ID: "w1:p1"},
 	} {
@@ -405,7 +398,6 @@ func TestHerdrTabActions(t *testing.T) {
 		"herdr pane list",
 		"herdr tab focus w1:t2",
 		"herdr pane layout --pane w1:p2",
-		"herdr tab create --focus --workspace w1",
 		"herdr tab create --focus",
 		"herdr pane list",
 		"herdr pane close w1:p1",
@@ -415,7 +407,7 @@ func TestHerdrTabActions(t *testing.T) {
 	}
 }
 
-// TestNewTabHarness drives {"action":"new","workspace":"w1F","harness":<h>}
+// TestNewTabHarness drives {"action":"new","harness":<h>}
 // through every muxer and pins the argv each one issues: herdr creates the
 // tab and runs the command in its root pane, and zellij passes it to new-tab.
 // An empty harness issues exactly the plain new-tab command each muxer issued
@@ -433,12 +425,12 @@ func TestNewTabHarness(t *testing.T) {
 		harness string
 		want    []string
 	}{
-		{"herdr plain", "herdr", herdrReply, "", []string{"herdr tab create --focus --workspace w1F"}},
-		{"herdr claude", "herdr", herdrReply, "claude", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 claude"}},
-		{"herdr codex", "herdr", herdrReply, "codex", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 codex"}},
-		{"herdr opencode", "herdr", herdrReply, "opencode", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 opencode"}},
-		{"herdr pi", "herdr", herdrReply, "pi", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 pi"}},
-		{"herdr antigravity", "herdr", herdrReply, "antigravity", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 agy"}},
+		{"herdr plain", "herdr", herdrReply, "", []string{"herdr tab create --focus"}},
+		{"herdr claude", "herdr", herdrReply, "claude", []string{"herdr tab create --focus", "herdr pane run w1F:p9 claude"}},
+		{"herdr codex", "herdr", herdrReply, "codex", []string{"herdr tab create --focus", "herdr pane run w1F:p9 codex"}},
+		{"herdr opencode", "herdr", herdrReply, "opencode", []string{"herdr tab create --focus", "herdr pane run w1F:p9 opencode"}},
+		{"herdr pi", "herdr", herdrReply, "pi", []string{"herdr tab create --focus", "herdr pane run w1F:p9 pi"}},
+		{"herdr antigravity", "herdr", herdrReply, "antigravity", []string{"herdr tab create --focus", "herdr pane run w1F:p9 agy"}},
 		{"zellij plain", zellijShell, nil, "", []string{"zellij -s tunn action new-tab"}},
 		{"zellij claude", zellijShell, nil, "claude", []string{"zellij -s tunn action new-tab -- claude"}},
 		{"zellij codex", zellijShell, nil, "codex", []string{"zellij -s tunn action new-tab -- codex"}},
@@ -453,7 +445,7 @@ func TestNewTabHarness(t *testing.T) {
 				fn = func(string, []string) ([]byte, error) { return nil, nil }
 			}
 			calls := withRunLog(t, fn)
-			if _, err := muxerTabAction(context.Background(), term{shell: tc.shell}, tabRequest{Action: "new", Workspace: "w1F", Harness: tc.harness}); err != nil {
+			if _, err := muxerTabAction(context.Background(), term{shell: tc.shell}, tabRequest{Action: "new", Harness: tc.harness}); err != nil {
 				t.Fatalf("new: %v", err)
 			}
 			if strings.Join(*calls, ", ") != strings.Join(tc.want, ", ") {
@@ -561,7 +553,7 @@ func TestMuxerTabActionErrors(t *testing.T) {
 	// An unknown harness must fail before any tab is created, whatever the
 	// muxer, so a mistyped name never leaves a dead tab behind.
 	for _, shell := range []string{"herdr", "zellij attach -c tunn"} {
-		if _, err := muxerTabAction(ctx, term{shell: shell}, tabRequest{Action: "new", Workspace: "w1F", Harness: "gpt"}); err == nil {
+		if _, err := muxerTabAction(ctx, term{shell: shell}, tabRequest{Action: "new", Harness: "gpt"}); err == nil {
 			t.Errorf("%s accepted an unknown harness", shell)
 		}
 	}
@@ -684,12 +676,12 @@ func TestTabWireFields(t *testing.T) {
 	if _, ok := bare["workspace_label"]; ok {
 		t.Errorf("an unlabelled tab carried workspace_label: %s", b)
 	}
-	// The tab action request reads workspace, cwd, and harness orthogonally.
+	// The tab action request reads cwd and harness.
 	var req tabRequest
-	if err := json.Unmarshal([]byte(`{"action":"new","workspace":"w1F","cwd":"/tmp/work","harness":"claude"}`), &req); err != nil {
+	if err := json.Unmarshal([]byte(`{"action":"new","cwd":"/tmp/work","harness":"claude"}`), &req); err != nil {
 		t.Fatal(err)
 	}
-	if req.Action != "new" || req.Workspace != "w1F" || req.Cwd != "/tmp/work" || req.Harness != "claude" {
+	if req.Action != "new" || req.Cwd != "/tmp/work" || req.Harness != "claude" {
 		t.Errorf("tabRequest = %+v", req)
 	}
 }
@@ -1139,7 +1131,7 @@ func TestZellijTabsPaneCwd(t *testing.T) {
 	}
 }
 
-func TestHerdrNewTabWorkspaceAndCwd(t *testing.T) {
+func TestHerdrNewTabCwd(t *testing.T) {
 	work := t.TempDir()
 	calls := withRunLog(t, func(string, []string) ([]byte, error) {
 		return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
@@ -1147,20 +1139,20 @@ func TestHerdrNewTabWorkspaceAndCwd(t *testing.T) {
 	ctx := context.Background()
 	hd := term{shell: "herdr"}
 
-	// Workspace only.
-	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Workspace: "w1F"}); err != nil {
-		t.Fatalf("new workspace only: %v", err)
+	// Plain new tab.
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new"}); err != nil {
+		t.Fatalf("new plain: %v", err)
 	}
 	// Cwd only.
 	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Cwd: work}); err != nil {
 		t.Fatalf("new cwd only: %v", err)
 	}
-	// Both workspace + cwd + harness together.
-	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Workspace: "w1F", Cwd: work, Harness: "claude"}); err != nil {
-		t.Fatalf("new workspace+cwd+harness: %v", err)
+	// Cwd + harness together.
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Cwd: work, Harness: "claude"}); err != nil {
+		t.Fatalf("new cwd+harness: %v", err)
 	}
 	// Non-existent or relative cwd is ignored via dir().
-	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Workspace: "w1F", Cwd: "/no/such/directory/for/herdr"}); err != nil {
+	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Cwd: "/no/such/directory/for/herdr"}); err != nil {
 		t.Fatalf("new missing cwd: %v", err)
 	}
 	if _, err := muxerTabAction(ctx, hd, tabRequest{Action: "new", Cwd: "relative/path"}); err != nil {
@@ -1168,11 +1160,11 @@ func TestHerdrNewTabWorkspaceAndCwd(t *testing.T) {
 	}
 
 	want := []string{
-		"herdr tab create --focus --workspace w1F",
+		"herdr tab create --focus",
 		"herdr tab create --focus --cwd " + work,
-		"herdr tab create --focus --workspace w1F --cwd " + work,
+		"herdr tab create --focus --cwd " + work,
 		"herdr pane run w1F:p9 claude",
-		"herdr tab create --focus --workspace w1F",
+		"herdr tab create --focus",
 		"herdr tab create --focus",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
@@ -1193,10 +1185,6 @@ func TestZellijNewTabCwd(t *testing.T) {
 	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Cwd: work, Harness: "claude"}); err != nil {
 		t.Fatalf("new claude with cwd: %v", err)
 	}
-	// Workspace is ignored by zellij even if it names an existing directory.
-	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Workspace: work}); err != nil {
-		t.Fatalf("new workspace ignored: %v", err)
-	}
 	// Non-path or non-existent cwd omits --cwd.
 	if _, err := muxerTabAction(ctx, zl, tabRequest{Action: "new", Cwd: "w1F"}); err != nil {
 		t.Fatalf("new non-path cwd: %v", err)
@@ -1208,7 +1196,6 @@ func TestZellijNewTabCwd(t *testing.T) {
 	want := []string{
 		"zellij -s tunn action new-tab --cwd " + work,
 		"zellij -s tunn action new-tab --cwd " + work + " -- claude",
-		"zellij -s tunn action new-tab",
 		"zellij -s tunn action new-tab",
 		"zellij -s tunn action new-tab -- codex",
 	}
@@ -1222,7 +1209,7 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 		return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
 	}
 
-	t.Run("herdr shell-quotes prompt safely with workspace and cwd", func(t *testing.T) {
+	t.Run("herdr shell-quotes prompt safely with cwd", func(t *testing.T) {
 		work := t.TempDir()
 		var gotArgs [][]string
 		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -1230,26 +1217,24 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 			return herdrReply(name, args)
 		})
 		if _, err := muxerTabAction(context.Background(), term{shell: "herdr"}, tabRequest{
-			Action:    "new",
-			Workspace: "w1F",
-			Cwd:       work,
-			Harness:   "claude",
-			Prompt:    "it's a --flag\nline 2",
+			Action:  "new",
+			Cwd:     work,
+			Harness: "claude",
+			Prompt:  "it's a --flag\nline 2",
 		}); err != nil {
 			t.Fatalf("herdr claude prompt: %v", err)
 		}
 		if _, err := muxerTabAction(context.Background(), term{shell: "herdr"}, tabRequest{
-			Action:    "new",
-			Workspace: "w1F",
-			Harness:   "antigravity",
-			Prompt:    "review PR",
+			Action:  "new",
+			Harness: "antigravity",
+			Prompt:  "review PR",
 		}); err != nil {
 			t.Fatalf("herdr agy prompt: %v", err)
 		}
 		if len(gotArgs) != 4 {
 			t.Fatalf("calls = %#v, want 4", gotArgs)
 		}
-		wantCreate1 := []string{"herdr", "tab", "create", "--focus", "--workspace", "w1F", "--cwd", work}
+		wantCreate1 := []string{"herdr", "tab", "create", "--focus", "--cwd", work}
 		wantRun1 := []string{"herdr", "pane", "run", "w1F:p9", "claude -- 'it'\\''s a --flag\nline 2'"}
 		wantRun2 := []string{"herdr", "pane", "run", "w1F:p9", "agy --prompt-interactive 'review PR'"}
 		if !slices.Equal(gotArgs[0], wantCreate1) {
@@ -1300,9 +1285,8 @@ func TestNewTabPromptHerdrAndZellij(t *testing.T) {
 		})
 		for _, shell := range []string{"herdr", "zellij attach -c tunn"} {
 			if _, err := muxerTabAction(context.Background(), term{shell: shell}, tabRequest{
-				Action:    "new",
-				Workspace: "w1F",
-				Prompt:    "fix tests",
+				Action: "new",
+				Prompt: "fix tests",
 			}); err == nil {
 				t.Errorf("%s accepted a prompt without harness", shell)
 			}

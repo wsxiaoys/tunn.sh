@@ -119,13 +119,12 @@ void main() {
       final controller = await _connected(session);
       session.holdTabs = true;
 
-      final done = controller.newTab(workspace: 'w1', harness: 'claude');
+      final done = controller.newTab(cwd: '/work/web', harness: 'claude');
       expect(controller.tabs, hasLength(3));
-      final placeholder = controller.tabs[1];
+      final placeholder = controller.tabs[2];
       expect(TerminalSessionController.isPendingTabId(placeholder.id), isTrue);
       expect(placeholder.active, isTrue);
-      expect(placeholder.workspace, 'w1');
-      expect(placeholder.workspaceLabel, 'web');
+      expect(placeholder.workspace, '/work/web');
       expect(placeholder.title, 'claude');
       expect(controller.activeTab, placeholder);
       expect(controller.tabs.where((tab) => tab.active), hasLength(1));
@@ -159,7 +158,7 @@ void main() {
     });
 
     test(
-      'newTab placeholder groups by cwd for folder-grouped muxers and by workspace when both are set',
+      'newTab placeholder groups by cwd for folder-grouped muxers',
       () async {
         final rexSession = _GatedAuxSession(
           muxer: 'rex',
@@ -190,44 +189,9 @@ void main() {
         expect(rexController.tabs[1].workspace, '/work/alpha');
         expect(rexController.tabs[1].workspaceLabel, 'alpha');
         expect(rexController.tabs[1].title, 'codex');
-        expect(rexSession.pendingTabs.single.$3, isNull);
-        expect(rexSession.pendingTabs.single.$4, '/work/alpha');
+        expect(rexSession.pendingTabs.single.$3, '/work/alpha');
         rexSession.releaseTab();
         expect(await rexDone, isTrue);
-
-        final herdrSession = _GatedAuxSession(
-          muxer: 'herdr',
-          tabs: const [
-            TerminalTab(
-              id: '1',
-              title: 'a',
-              workspace: 'w1',
-              workspaceLabel: 'web',
-              active: true,
-            ),
-            TerminalTab(
-              id: '2',
-              title: 'b',
-              workspace: 'w2',
-              workspaceLabel: 'api',
-            ),
-          ],
-        );
-        final herdrController = await _connected(herdrSession);
-        herdrSession.holdTabs = true;
-
-        final herdrDone = herdrController.newTab(
-          workspace: 'w1',
-          cwd: '/work/alpha',
-          harness: 'claude',
-        );
-        expect(herdrController.tabs, hasLength(3));
-        expect(herdrController.tabs[1].workspace, 'w1');
-        expect(herdrController.tabs[1].workspaceLabel, 'web');
-        expect(herdrSession.pendingTabs.single.$3, 'w1');
-        expect(herdrSession.pendingTabs.single.$4, '/work/alpha');
-        herdrSession.releaseTab();
-        expect(await herdrDone, isTrue);
       },
     );
 
@@ -536,7 +500,6 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
       String?,
       String?,
       String?,
-      String?,
       Completer<TermState?>,
     )
   >
@@ -550,13 +513,12 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   }
 
   void releaseTab({bool refuse = false}) {
-    final (action, id, workspace, cwd, harness, completer) = pendingTabs
-        .removeAt(0);
+    final (action, id, cwd, harness, completer) = pendingTabs.removeAt(0);
     if (refuse) {
       completer.complete(null);
       return;
     }
-    _apply(action, id, workspace, cwd, harness);
+    _apply(action, id, cwd, harness);
     completer.complete(_state);
   }
 
@@ -569,7 +531,6 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   void _apply(
     TerminalTabAction action,
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
   ) {
@@ -577,9 +538,7 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
       case TerminalTabAction.select:
         tabs = [for (final tab in tabs) tab.copyWith(active: tab.id == id)];
       case TerminalTabAction.newTab:
-        final space = (workspace != null && workspace.isNotEmpty)
-            ? workspace
-            : (cwd ?? '');
+        final space = cwd ?? '';
         final label = space.isEmpty
             ? ''
             : tabs
@@ -627,7 +586,6 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,
@@ -636,11 +594,11 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
       throw StateError('the node dropped the tab action');
     }
     if (!holdTabs) {
-      _apply(action, id, workspace, cwd, harness);
+      _apply(action, id, cwd, harness);
       return Future.value(_state);
     }
     final completer = Completer<TermState?>();
-    pendingTabs.add((action, id, workspace, cwd, harness, completer));
+    pendingTabs.add((action, id, cwd, harness, completer));
     return completer.future;
   }
 

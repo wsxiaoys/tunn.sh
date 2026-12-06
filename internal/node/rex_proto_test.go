@@ -889,86 +889,51 @@ func TestRexCaptureDoesNotClobberCommittedFixtures(t *testing.T) {
 	}
 }
 
-func TestRexStreamAttachNotice(t *testing.T) {
-	var stream protoStream = &rexStream{}
-	noticer, ok := stream.(protoNoticer)
-	if !ok {
-		t.Fatal("*rexStream does not implement protoNoticer")
-	}
-	notice := string(noticer.AttachNotice())
-	if notice == "" {
-		t.Fatal("rexStream.AttachNotice() returned empty string")
-	}
-	if notice != rexAttachNotice {
-		t.Errorf("rexStream.AttachNotice() = %q, want %q", notice, rexAttachNotice)
-	}
-	if !strings.HasPrefix(notice, "\x1b[2m") || !strings.HasSuffix(notice, "\x1b[0m\r\n") {
-		t.Errorf("notice should be dim ESC-wrapped and CRLF-terminated: %q", notice)
-	}
-	if !strings.Contains(notice, "rex capture") {
-		t.Errorf("notice should mention `rex capture`: %q", notice)
-	}
-}
+func TestRexStreamReplayFallbackNotice(t *testing.T) {
+	t.Run("nil_ctrl_returns_fallback_notice", func(t *testing.T) {
+		var stream protoStream = &rexStream{}
+		replayer, ok := stream.(protoReplayer)
+		if !ok {
+			t.Fatal("*rexStream does not implement protoReplayer")
+		}
+		got, err := replayer.Replay(context.Background())
+		if err != nil {
+			t.Fatalf("Replay(nil ctrl) err = %v, want nil", err)
+		}
+		notice := string(got)
+		if notice != rexAttachNotice {
+			t.Errorf("Replay(nil ctrl) = %q, want %q", notice, rexAttachNotice)
+		}
+		if !strings.HasPrefix(notice, "\x1b[2m") || !strings.HasSuffix(notice, "\x1b[0m\r\n") {
+			t.Errorf("notice should be dim ESC-wrapped and CRLF-terminated: %q", notice)
+		}
+		if !strings.Contains(notice, "rex capture") {
+			t.Errorf("notice should mention `rex capture`: %q", notice)
+		}
+	})
 
-type noticingProtoStream struct {
-	*fakeProtoStream
-	notice []byte
-}
+	t.Run("nil_ctrl_canceled_ctx_returns_error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var stream protoStream = &rexStream{}
+		if _, err := stream.(protoReplayer).Replay(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Replay(canceled) err = %v, want context.Canceled", err)
+		}
+	})
 
-func (n *noticingProtoStream) AttachNotice() []byte { return n.notice }
-
-type noticingProtoSource struct {
-	fakeProtoSource
-	notice []byte
-}
-
-func (s *noticingProtoSource) source(ctx context.Context, q muxQuery, id string) (protoStream, error) {
-	st, err := s.fakeProtoSource.source(ctx, q, id)
-	if err != nil {
-		return nil, err
-	}
-	return &noticingProtoStream{
-		fakeProtoStream: st.(*fakeProtoStream),
-		notice:          s.notice,
-	}, nil
-}
-
-func TestSessionRunProtoEmitsAttachNoticeFirst(t *testing.T) {
-	src := &noticingProtoSource{notice: []byte(rexAttachNotice)}
-	srv := newInnerServer(hostKey(t), "rex attach")
-	ch := newFakeSSHChannel()
-	sess := &session{
-		srv:  srv,
-		ch:   ch,
-		pty:  &ptyRequest{Term: "xterm-256color", Cols: 90, Rows: 30},
-		done: make(chan struct{}),
-	}
-
-	go sess.runProto(src)
-
-	// Wait for the notice to arrive before sending any input.
-	waitOutput(t, ch, rexAttachNotice)
-
-	// Send input and verify live/echoed output arrives strictly after the notice.
-	ch.feedInput("hello")
-	waitOutput(t, ch, "[block:1]hello")
-
-	got := ch.output()
-	if !strings.HasPrefix(got, rexAttachNotice) {
-		t.Fatalf("attach output did not start with notice:\ngot:  %q\nwant prefix: %q", got, rexAttachNotice)
-	}
-	noticeIdx := strings.Index(got, rexAttachNotice)
-	echoIdx := strings.Index(got, "[block:1]hello")
-	if noticeIdx != 0 || echoIdx < len(rexAttachNotice) {
-		t.Fatalf("expected notice at 0 before echoed output; noticeIdx=%d echoIdx=%d got=%q", noticeIdx, echoIdx, got)
-	}
-
-	sess.hangup()
-	select {
-	case <-sess.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("session did not finish after hangup")
-	}
+	t.Run("format_rpc_error_degrades_to_notice", func(t *testing.T) {
+		ctrl := dialFakeRexControl(t, func(string, map[string]any) (any, any) {
+			return nil, map[string]any{"code": "unsupported", "message": "format unavailable"}
+		})
+		rs := &rexStream{ctrl: ctrl, sessionID: "session:1", blockID: "block:1"}
+		got, err := rs.Replay(context.Background())
+		if err != nil {
+			t.Fatalf("Replay(format error) err = %v, want nil", err)
+		}
+		if string(got) != rexAttachNotice {
+			t.Errorf("Replay(format error) = %q, want %q", string(got), rexAttachNotice)
+		}
+	})
 }
 
 type ctxBlockingProtoSource struct {
@@ -1276,21 +1241,15 @@ func TestRexReplayBlock(t *testing.T) {
 type replayingProtoStream struct {
 	*fakeProtoStream
 	replayFunc func(ctx context.Context) ([]byte, error)
-	notice     []byte
 }
 
 func (r *replayingProtoStream) Replay(ctx context.Context) ([]byte, error) {
 	return r.replayFunc(ctx)
 }
 
-func (r *replayingProtoStream) AttachNotice() []byte {
-	return r.notice
-}
-
 type replayingProtoSource struct {
 	fakeProtoSource
 	replayFor func(id string, st *fakeProtoStream) ([]byte, error)
-	notice    []byte
 }
 
 func (s *replayingProtoSource) source(ctx context.Context, q muxQuery, id string) (protoStream, error) {
@@ -1304,7 +1263,6 @@ func (s *replayingProtoSource) source(ctx context.Context, q muxQuery, id string
 		replayFunc: func(rctx context.Context) ([]byte, error) {
 			return s.replayFor(st.id, st)
 		},
-		notice: s.notice,
 	}, nil
 }
 
@@ -1312,7 +1270,6 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 	t.Run("attach_and_switch_replay_without_notice", func(t *testing.T) {
 		var resizeBeforeReplay sync.Map
 		src := &replayingProtoSource{
-			notice: []byte(rexAttachNotice),
 			replayFor: func(id string, st *fakeProtoStream) ([]byte, error) {
 				st.mu.Lock()
 				hasResize := len(st.sizes) > 0
@@ -1374,11 +1331,10 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		}
 	})
 
-	t.Run("replay_failure_resets_and_falls_back_to_notice", func(t *testing.T) {
+	t.Run("replay_degradation_resets_and_emits_notice", func(t *testing.T) {
 		src := &replayingProtoSource{
-			notice: []byte(rexAttachNotice),
 			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
-				return nil, errors.New("format unsupported")
+				return []byte(rexAttachNotice), nil
 			},
 		}
 		srv := newInnerServer(hostKey(t), "rex attach")
@@ -1406,11 +1362,41 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		}
 	})
 
+	t.Run("replay_error_resets_without_dropping_session", func(t *testing.T) {
+		src := &replayingProtoSource{
+			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
+				return nil, errors.New("format unsupported")
+			},
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:  srv,
+			ch:   ch,
+			pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			done: make(chan struct{}),
+		}
+		go sess.runProto(src)
+
+		waitOutput(t, ch, protoAttachReset)
+
+		if err := sess.tabAction(tabRequest{Action: "select", ID: "block:2"}); err != nil {
+			t.Fatalf("tabAction select block:2: %v", err)
+		}
+		waitOutput(t, ch, protoSwitchReset)
+
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after hangup")
+		}
+	})
+
 	t.Run("retarget_during_replay_skips_stale_output", func(t *testing.T) {
 		enteredB2 := make(chan struct{})
 		releaseB2 := make(chan struct{})
 		src := &replayingProtoSource{
-			notice: []byte(rexAttachNotice),
 			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
 				if id == "block:2" {
 					close(enteredB2)

@@ -80,16 +80,14 @@ class TunnCtrlClient {
 
   /// Runs one tab [action] on the attached muxer (`{"op":"tab",...}`) and
   /// returns the node's updated state, or null on an `{"error":...}` reply or
-  /// any other failure. [id] addresses `select` / `close`; [workspace] scopes
-  /// a native workspace (`herdr` / `tuios`); [cwd] sets the starting directory
-  /// for `new`; [harness] starts a coding agent in it (`claude` / `codex` /
-  /// `opencode` / `pi` / `antigravity`), empty for a plain shell; [prompt]
-  /// sends an optional initial interactive prompt (trimmed, omitted when
-  /// empty). Optional fields are omitted when empty.
+  /// any other failure. [id] addresses `select` / `close`; [cwd] sets the
+  /// starting directory for `new`; [harness] starts a coding agent in it
+  /// (`claude` / `codex` / `opencode` / `pi` / `antigravity`), empty for a
+  /// plain shell; [prompt] sends an optional initial interactive prompt
+  /// (trimmed, omitted when empty). Optional fields are omitted when empty.
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,
@@ -100,7 +98,6 @@ class TunnCtrlClient {
         'op': 'tab',
         'action': action.wireName,
         if (id != null && id.isNotEmpty) 'id': id,
-        if (workspace != null && workspace.isNotEmpty) 'workspace': workspace,
         if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
         if (harness != null && harness.isNotEmpty) 'harness': harness,
         if (trimmedPrompt != null && trimmedPrompt.isNotEmpty)
@@ -392,7 +389,6 @@ class TunnCtrlChannel {
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,
@@ -405,7 +401,6 @@ class TunnCtrlChannel {
       return await client.tabAction(
         action,
         id: id,
-        workspace: workspace,
         cwd: cwd,
         harness: harness,
         prompt: prompt,

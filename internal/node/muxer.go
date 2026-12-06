@@ -33,15 +33,13 @@ func (t term) muxQuery(needCwd bool) muxQuery {
 }
 
 // NewTabOpts carries optional parameters for Muxer.NewTab.
-// Workspace names a native muxer workspace (herdr, tuios); Cwd is the
-// requested starting directory (applied when it names an existing absolute
-// directory); Harness names a coding agent to launch (empty for a plain shell);
-// Prompt is an optional initial interactive prompt for Harness.
+// Cwd is the requested starting directory (applied when it names an existing
+// absolute directory); Harness names a coding agent to launch (empty for a
+// plain shell); Prompt is an optional initial interactive prompt for Harness.
 type NewTabOpts struct {
-	Workspace string
-	Cwd       string
-	Harness   string
-	Prompt    string
+	Cwd     string
+	Harness string
+	Prompt  string
 }
 
 // Muxer is a terminal multiplexer the node knows how to detect, query, and
@@ -84,11 +82,23 @@ const (
 	kindSpeakCore muxKind = "speak-a-core"
 )
 
-// muxProvider pairs a Muxer implementation with its integration kind so every
-// registered backend must declare which kind it is.
+// muxProvider pairs a Muxer implementation with its integration kind and
+// optional static metadata so every registered backend declares its integration
+// boundary in one place.
 type muxProvider struct {
 	Muxer
-	kind muxKind
+	kind         muxKind
+	hostEnv      []string
+	sampleBudget time.Duration
+}
+
+// effectiveSampleBudget returns p's configured sampling budget, or stateTimeout
+// when p is nil or declares none.
+func (p *muxProvider) effectiveSampleBudget() time.Duration {
+	if p != nil && p.sampleBudget > 0 {
+		return p.sampleBudget
+	}
+	return stateTimeout
 }
 
 // muxers is the ordered registry of providers the node detects, queries, and
@@ -99,17 +109,17 @@ type muxProvider struct {
 // is a runtime that is itself an OSC 7501 mux). Recording kind per entry keeps
 // that boundary explicit whenever a provider is added.
 var muxers = []muxProvider{
-	{herdrMuxer{}, kindPipeTUI},
-	{zellijMuxer{}, kindPipeTUI},
-	{tuiosMuxer{}, kindPipeTUI},
-	{hcMuxer{}, kindSpeakCore},
-	{rexMuxer{}, kindSpeakCore},
+	{Muxer: herdrMuxer{}, kind: kindPipeTUI},
+	{Muxer: zellijMuxer{}, kind: kindPipeTUI},
+	{Muxer: tuiosMuxer{}, kind: kindPipeTUI},
+	{Muxer: hcMuxer{}, kind: kindSpeakCore},
+	{
+		Muxer:        rexMuxer{},
+		kind:         kindSpeakCore,
+		hostEnv:      []string{"REX_SERVER", "REX_BLOCK"},
+		sampleBudget: rexSampleBudget,
+	},
 }
-
-// hostedCore is a provider whose core runs the node's terminal inside itself:
-// the node recognises it from the markers the core sets in the environment of
-// every terminal it opens, even when the core ships no --shell client.
-type hostedCore interface{ hostEnv() []string }
 
 // protoStream is an in-process bidirectional terminal stream supplied by a
 // protoSource provider (e.g. rex over its terminal WebSocket, or hc over its
@@ -117,13 +127,6 @@ type hostedCore interface{ hostEnv() []string }
 type protoStream interface {
 	io.ReadWriteCloser
 	Resize(cols, rows uint16) error
-}
-
-// protoNoticer is an optional capability on a protoStream that supplies a
-// one-time user-visible notice to write to the client terminal before live
-// stream output begins (or as a fallback when protoReplayer fails).
-type protoNoticer interface {
-	AttachNotice() []byte
 }
 
 // protoReplayer is an optional capability on a protoStream that returns VT
@@ -174,16 +177,6 @@ type unitFallbacker interface {
 	fallbackUnit(ctx context.Context, q muxQuery, closedUnit string) string
 }
 
-// asUnitFallbacker unwraps a Muxer (including muxProvider) to unitFallbacker,
-// or returns nil when m does not implement it.
-func asUnitFallbacker(m Muxer) unitFallbacker {
-	if mp, ok := m.(muxProvider); ok {
-		m = mp.Muxer
-	}
-	f, _ := m.(unitFallbacker)
-	return f
-}
-
 // attachRetargeter is an optional capability on a pipe-a-TUI Muxer whose
 // exec'd attach client does not follow the muxer's own focus. A client that
 // selects another unit runs a plain focus change (Muxer.SelectTab) that moves
@@ -200,16 +193,6 @@ type attachRetargeter interface {
 	retargetCmd(ctx context.Context, q muxQuery) string
 }
 
-// asAttachRetargeter unwraps a Muxer (including muxProvider) to
-// attachRetargeter, or returns nil when m does not implement it.
-func asAttachRetargeter(m Muxer) attachRetargeter {
-	if mp, ok := m.(muxProvider); ok {
-		m = mp.Muxer
-	}
-	r, _ := m.(attachRetargeter)
-	return r
-}
-
 // attachUnitEnsurer is an optional capability on a Muxer that can attach with
 // ZERO units: hc's flat terminals, tuios's windows, rex's blocks. ensureAttachUnit
 // creates one unit when the target reports none, so an interactive attach lands in
@@ -221,38 +204,16 @@ type attachUnitEnsurer interface {
 	ensureAttachUnit(ctx context.Context, q muxQuery) (string, error)
 }
 
-// ensureAttachUnit runs m's attach-time ensure step (unwrapping muxProvider) and
-// returns the attach-command override, or "" when m has no such capability or the
-// ensure step fails.
+// ensureAttachUnit runs m's attach-time ensure step and returns the
+// attach-command override, or "" when m has no such capability or the ensure
+// step fails.
 func ensureAttachUnit(ctx context.Context, m Muxer, q muxQuery) string {
-	if mp, ok := m.(muxProvider); ok {
-		m = mp.Muxer
-	}
 	if e, ok := m.(attachUnitEnsurer); ok {
 		if cmd, err := e.ensureAttachUnit(ctx, q); err == nil && cmd != "" {
 			return cmd
 		}
 	}
 	return ""
-}
-
-// sampleBudgeter is an optional provider capability: a muxer whose per-sample
-// cost is a fixed one-shot batch (rex's single `rex do` snapshot) may declare a
-// larger sampling budget than the shared stateTimeout.
-type sampleBudgeter interface{ sampleBudget() time.Duration }
-
-// muxerSampleBudget returns m's sampling budget (unwrapping muxProvider), or
-// stateTimeout when m does not implement sampleBudgeter.
-func muxerSampleBudget(m Muxer) time.Duration {
-	if mp, ok := m.(muxProvider); ok {
-		m = mp.Muxer
-	}
-	if b, ok := m.(sampleBudgeter); ok {
-		if d := b.sampleBudget(); d > 0 {
-			return d
-		}
-	}
-	return stateTimeout
 }
 
 // environ returns the node's environment; a test replaces it.
@@ -298,16 +259,17 @@ func homeDir() string {
 	return ""
 }
 
-// activeMuxer returns the muxer this terminal runs: the program its --shell
-// command names, or — when the node ran that command through a login shell —
-// the program the node started, which may have exec'd into a muxer. nil for a
-// plain shell.
-func activeMuxer(ctx context.Context, q muxQuery) Muxer {
+// activeProvider returns the registered muxProvider this terminal runs: the
+// program its --shell command names, the program the node started (which may
+// have exec'd into a muxer), or a hosted core recognised from its hostEnv
+// markers. nil for a plain shell.
+func activeProvider(ctx context.Context, q muxQuery) *muxProvider {
 	shell := programName(q.shell)
 	head := ""
 	haveHead := false
-	for _, m := range muxers {
-		name := m.Name()
+	for i := range muxers {
+		p := &muxers[i]
+		name := p.Name()
 		if shell != name {
 			if !haveHead {
 				head, haveHead = headName(ctx, q.pid), true
@@ -316,7 +278,7 @@ func activeMuxer(ctx context.Context, q muxQuery) Muxer {
 				continue
 			}
 		}
-		return m
+		return p
 	}
 	if env := environ(); len(env) > 0 {
 		vals := make(map[string]string, len(env))
@@ -325,17 +287,23 @@ func activeMuxer(ctx context.Context, q muxQuery) Muxer {
 				vals[k] = v
 			}
 		}
-		for _, m := range muxers {
-			hc, ok := m.Muxer.(hostedCore)
-			if !ok {
-				continue
-			}
-			for _, k := range hc.hostEnv() {
+		for i := range muxers {
+			p := &muxers[i]
+			for _, k := range p.hostEnv {
 				if vals[k] != "" {
-					return m
+					return p
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// activeMuxer returns the unwrapped Muxer this terminal runs, or nil for a
+// plain shell.
+func activeMuxer(ctx context.Context, q muxQuery) Muxer {
+	if p := activeProvider(ctx, q); p != nil {
+		return p.Muxer
 	}
 	return nil
 }
@@ -549,10 +517,9 @@ func muxerTabAction(ctx context.Context, t term, req tabRequest) (string, error)
 			return q.unit, err
 		}
 		return m.NewTab(ctx, q, NewTabOpts{
-			Workspace: req.Workspace,
-			Cwd:       req.Cwd,
-			Harness:   req.Harness,
-			Prompt:    req.Prompt,
+			Cwd:     req.Cwd,
+			Harness: req.Harness,
+			Prompt:  req.Prompt,
 		})
 	case "close":
 		if req.ID == "" {

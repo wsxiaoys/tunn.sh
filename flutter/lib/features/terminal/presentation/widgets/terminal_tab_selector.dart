@@ -68,10 +68,6 @@ const terminalNewTabBrowseKey = Key('terminalNewTabBrowse');
 Key terminalNewTabRecentDirKey(String path) =>
     Key('terminalNewTabRecentDir:$path');
 
-/// One native workspace chip in the New tab view (`herdr`, `tuios`).
-Key terminalNewTabWorkspaceKey(String workspace) =>
-    Key('terminalNewTabWorkspace:$workspace');
-
 /// Primary submit button in the New tab view.
 const terminalNewTabSubmitKey = Key('terminalNewTabSubmit');
 
@@ -287,23 +283,6 @@ class TerminalTabSwipeDetector extends StatelessWidget {
   }
 }
 
-/// Whether [muxer] supports starting a new tab in a chosen working directory
-/// (`--cwd`).
-bool muxerSupportsCwdNewTab(String muxer) => switch (muxer
-    .trim()
-    .toLowerCase()) {
-  'herdr' || 'tuios' || 'rex' || 'hc' || 'zellij' => true,
-  _ => false,
-};
-
-/// Whether [muxer] has native workspaces (`--workspace`) orthogonal to `--cwd`.
-bool muxerSupportsNativeWorkspaces(String muxer) => switch (muxer
-    .trim()
-    .toLowerCase()) {
-  'herdr' || 'tuios' => true,
-  _ => false,
-};
-
 /// Opens the tab selector: the attached muxer's tabs as a bottom sheet, with
 /// in-sheet quick-launch, New tab configuration, and SFTP folder browsing.
 Future<void> showTerminalTabSelector({
@@ -471,7 +450,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     lastUsedHarness: widget.lastUsedHarness,
   ).harness;
 
-  String? _selectedNativeWorkspace;
   String? _home;
   bool _homeResolveStarted = false;
   bool _userEditedDir = false;
@@ -481,18 +459,13 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   final TextEditingController _dirController = TextEditingController();
   final TextEditingController _promptController = TextEditingController();
 
-  bool get _supportsCwd => muxerSupportsCwdNewTab(widget.session.muxer);
-  bool get _supportsNativeWorkspaces =>
-      muxerSupportsNativeWorkspaces(widget.session.muxer);
+  bool get _supportsCwd => widget.session.muxer.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
     if (widget.startOnNewTab) {
-      _prepareNewTab(
-        workspace: _quickLaunchWorkspace(),
-        cwd: widget.initialNewTabDirectory,
-      );
+      _prepareNewTab(cwd: widget.initialNewTabDirectory);
     }
     _promptController.addListener(_onPromptChanged);
   }
@@ -552,29 +525,9 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     );
   }
 
-  String? _quickLaunchWorkspace() {
-    if (!_supportsNativeWorkspaces) {
-      return null;
-    }
-    final activeWorkspace = widget.session.activeTab?.workspace;
-    if (activeWorkspace != null && activeWorkspace.isNotEmpty) {
-      return activeWorkspace;
-    }
-    return null;
-  }
-
   String? _quickLaunchCwd() {
     if (!_supportsCwd) {
       return null;
-    }
-    if (!_supportsNativeWorkspaces) {
-      final activeWorkspace = widget.session.activeTab?.workspace ?? '';
-      if (activeWorkspace.startsWith('/')) {
-        final normalized = normalizeFolderPath(activeWorkspace);
-        if (normalized.isNotEmpty) {
-          return normalized;
-        }
-      }
     }
     final cwd = widget.session.cwd ?? '';
     if (cwd.startsWith('/')) {
@@ -586,7 +539,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     return null;
   }
 
-  void _prepareNewTab({String? workspace, String? cwd}) {
+  void _prepareNewTab({String? cwd}) {
     _userEditedDir = false;
     _dirExpanded = false;
     _promptController.clear();
@@ -604,29 +557,11 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         initialDir.isEmpty ? '' : tildePath(initialDir, _home ?? ''),
       );
     }
-    if (_supportsNativeWorkspaces) {
-      final groups = groupTerminalTabs(widget.session.tabs);
-      final named = [
-        for (final g in groups)
-          if (g.workspace.isNotEmpty) g.workspace,
-      ];
-      if (workspace != null && workspace.isNotEmpty) {
-        _selectedNativeWorkspace = workspace;
-      } else if (widget.session.activeTab?.workspace.isNotEmpty == true) {
-        _selectedNativeWorkspace = widget.session.activeTab!.workspace;
-      } else if (named.isNotEmpty) {
-        _selectedNativeWorkspace = named.first;
-      } else {
-        _selectedNativeWorkspace = null;
-      }
-    } else {
-      _selectedNativeWorkspace = null;
-    }
   }
 
-  void _openNewTabView({String? workspace, String? cwd}) {
+  void _openNewTabView({String? cwd}) {
     setState(() {
-      _prepareNewTab(workspace: workspace, cwd: cwd);
+      _prepareNewTab(cwd: cwd);
       _view = _TabSelectorView.newTab;
     });
   }
@@ -651,7 +586,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
 
   void _launch({
     required String harness,
-    required String? workspace,
     required String? cwd,
     String? prompt,
   }) {
@@ -673,7 +607,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     unawaited(
       _runNewTab(
         messenger,
-        workspace: workspace,
         cwd: cwd,
         harness: harness,
         prompt: prompt,
@@ -683,13 +616,11 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
 
   Future<void> _runNewTab(
     ScaffoldMessengerState? messenger, {
-    required String? workspace,
     required String? cwd,
     required String harness,
     String? prompt,
   }) async {
     final ok = await widget.session.newTab(
-      workspace: workspace,
       cwd: cwd,
       harness: harness,
       prompt: prompt,
@@ -728,11 +659,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
 
   void _submitNewTab() {
     final harness = _effectiveHarness();
-    final workspace =
-        _supportsNativeWorkspaces &&
-            (_selectedNativeWorkspace?.isNotEmpty ?? false)
-        ? _selectedNativeWorkspace
-        : null;
     final expanded = _supportsCwd
         ? expandTildePath(_dirController.text, _home)
         : '';
@@ -743,7 +669,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         : trimmedPrompt;
     _launch(
       harness: harness,
-      workspace: workspace,
       cwd: cwd,
       prompt: prompt,
     );
@@ -789,13 +714,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       add(folder);
     }
     add(widget.session.cwd);
-    if (!_supportsNativeWorkspaces) {
-      for (final tab in widget.session.tabs) {
-        if (tab.workspace.startsWith('/')) {
-          add(tab.workspace);
-        }
-      }
-    }
     add(_home);
     if (out.length > 10) {
       return out.sublist(0, 10);
@@ -927,12 +845,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                           label: group.label,
                           palette: palette,
                           brightness: brightness,
-                          onNewTab: () => _supportsNativeWorkspaces
-                              ? _openNewTabView(
-                                  workspace: group.workspace,
-                                  cwd: _quickLaunchCwd(),
-                                )
-                              : _openNewTabView(cwd: group.workspace),
+                          onNewTab: () =>
+                              _openNewTabView(cwd: group.workspace),
                         ),
                       for (final tab in group.tabs)
                         _TabRow(
@@ -972,7 +886,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                       brightness: brightness,
                       onTap: () => _launch(
                         harness: defaultAgent.harness,
-                        workspace: _quickLaunchWorkspace(),
                         cwd: _quickLaunchCwd(),
                       ),
                     ),
@@ -982,7 +895,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                 TextButton(
                   key: terminalTabSelectorNewTabKey,
                   onPressed: () => _openNewTabView(
-                    workspace: _quickLaunchWorkspace(),
                     cwd: _quickLaunchCwd(),
                   ),
                   style: TextButton.styleFrom(
@@ -1057,12 +969,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
               ? tildePath(normalizeFolderPath(rawDirText), _home!)
               : rawDirText);
 
-    final nativeGroups = _supportsNativeWorkspaces
-        ? [
-            for (final g in groupTerminalTabs(session.tabs))
-              if (g.workspace.isNotEmpty) g,
-          ]
-        : const <TerminalTabGroup>[];
     final hasPrompt = _promptController.text.trim().isNotEmpty;
 
     return Column(
@@ -1380,39 +1286,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                       ),
                     ],
                   ],
-                ],
-                if (_supportsNativeWorkspaces && nativeGroups.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  _SectionLabel('WORKSPACE', color: muted),
-                  const SizedBox(height: 6),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        for (var i = 0; i < nativeGroups.length; i += 1) ...[
-                          if (i > 0) const SizedBox(width: 8),
-                          _ChoiceChip(
-                            key: terminalNewTabWorkspaceKey(
-                              nativeGroups[i].workspace,
-                            ),
-                            label: nativeGroups[i].label.isNotEmpty
-                                ? nativeGroups[i].label
-                                : nativeGroups[i].workspace,
-                            selected:
-                                _selectedNativeWorkspace ==
-                                nativeGroups[i].workspace,
-                            compact: true,
-                            palette: palette,
-                            brightness: brightness,
-                            onTap: () => setState(
-                              () => _selectedNativeWorkspace =
-                                  nativeGroups[i].workspace,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
                 ],
                 if (isAgent) ...[
                   const SizedBox(height: 12),
