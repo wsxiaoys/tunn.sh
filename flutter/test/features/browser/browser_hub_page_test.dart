@@ -101,12 +101,13 @@ void main() {
     expect(find.byKey(const ValueKey('browser-hub-address-input')), findsOneWidget);
     expect(find.text('OPEN TABS'), findsNothing);
     expect(find.text('BOOKMARKS'), findsNothing);
-    expect(find.text('NODES'), findsOneWidget);
+    expect(find.text('SHORTCUTS'), findsOneWidget);
     expect(find.text('laptop'), findsOneWidget);
+    expect(find.text('laptop.tunn:<port>'), findsOneWidget);
     expect(find.text('offline-box'), findsNothing);
     expect(find.text('RECENT'), findsOneWidget);
     expect(
-      find.text('Nothing yet — type an address above or pick a node.'),
+      find.text('Nothing yet — type an address above or pick a shortcut.'),
       findsOneWidget,
     );
   });
@@ -318,7 +319,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(ws.recentUrls, isEmpty);
     expect(
-      find.text('Nothing yet — type an address above or pick a node.'),
+      find.text('Nothing yet — type an address above or pick a shortcut.'),
       findsOneWidget,
     );
   });

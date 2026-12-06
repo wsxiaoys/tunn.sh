@@ -159,7 +159,7 @@ class BrowserNodeLaunchTile extends StatelessWidget {
       onTap: onTap,
       leading: TunnIconWell.icon(Icons.computer_rounded),
       title: node.name,
-      subtitle: node.platform.isEmpty ? 'online' : node.platform,
+      subtitle: '${node.name}.tunn:<port>',
       trailing: [
         SizedBox.square(
           key: ValueKey('node-trailing-${node.name}'),

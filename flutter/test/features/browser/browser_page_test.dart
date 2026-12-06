@@ -117,7 +117,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('browser-home-surface')), findsNothing);
-    expect(find.text('NODES'), findsNothing);
+    expect(find.text('SHORTCUTS'), findsNothing);
     expect(find.text('BOOKMARKS'), findsNothing);
     expect(find.text('RECENT'), findsNothing);
     expect(exitCalls, 0);

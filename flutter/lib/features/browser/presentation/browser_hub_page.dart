@@ -288,7 +288,7 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
               ],
             ),
           ...section(
-            label: 'Nodes',
+            label: 'Shortcuts',
             rows: [
               if (nodes.isEmpty)
                 emptyHint('No nodes are online in this room yet.')
@@ -311,7 +311,9 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
                   ),
             rows: [
               if (recents.isEmpty)
-                emptyHint('Nothing yet — type an address above or pick a node.')
+                emptyHint(
+                  'Nothing yet — type an address above or pick a shortcut.',
+                )
               else
                 for (final url in recents)
                   BrowserRecentTile(
