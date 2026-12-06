@@ -169,3 +169,37 @@ func TestWriteReportNoKnownGaps(t *testing.T) {
 		})
 	}
 }
+
+func TestScanNodeLogForFatalAndTimelinePreservation(t *testing.T) {
+	dir := t.TempDir()
+	cleanPath := filepath.Join(dir, "clean.log")
+	if err := os.WriteFile(cleanPath, []byte("connected as qa-node\n[harness] node process pid=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := scanNodeLogForFatal(cleanPath); len(got) != 0 {
+		t.Fatalf("clean log should have 0 fatals, got %v", got)
+	}
+
+	nodeLog := strings.Join([]string{
+		"==================",
+		"WARNING: DATA RACE",
+		"Read at 0x00c000123456 by goroutine 42:",
+		"panic: runtime error: invalid memory address",
+		"[harness] FATAL in node.log: WARNING: DATA RACE",
+		"[harness] node process pid=1 alive_before_teardown=true",
+		"[harness] session-log note: client_result=FAIL (exit=1)",
+	}, "\n") + "\n"
+	nodeLogPath := filepath.Join(dir, "node.log")
+	if err := os.WriteFile(nodeLogPath, []byte(nodeLog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fatals := scanNodeLogForFatal(nodeLogPath)
+	if len(fatals) != 2 {
+		t.Fatalf("expected 2 fatal matches (DATA RACE + panic), got %d: %v", len(fatals), fatals)
+	}
+
+	tl := strings.Join(buildTimeline(dir, 10), "\n")
+	if !strings.Contains(tl, "WARNING: DATA RACE") || !strings.Contains(tl, "panic: runtime error") {
+		t.Fatalf("timeline must preserve race/panic lines, got:\n%s", tl)
+	}
+}

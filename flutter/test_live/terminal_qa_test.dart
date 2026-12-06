@@ -8,6 +8,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
@@ -29,6 +30,7 @@ const _allScenarios = <String>[
   'switch-tab-replay',
   'close-active-tab',
   'ctrl-recover',
+  'chaos',
 ];
 
 const _validTunnelRouteKinds = <String>{
@@ -1196,5 +1198,462 @@ void main() {
         await harness.close();
       }
     }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 6: chaos (long-lived single-session churn + interleaved faults)
+  if (selected.contains('chaos')) {
+    test('chaos', () async {
+      final seedEnv = Platform.environment['QA_SEED']?.trim() ?? '';
+      final seed = int.tryParse(seedEnv) ??
+          (DateTime.now().millisecondsSinceEpoch & 0x7fffffff);
+      final stepsEnv = Platform.environment['QA_CHAOS_STEPS']?.trim() ?? '';
+      final steps = (int.tryParse(stepsEnv) ?? 16).clamp(4, 100);
+      final rng = Random(seed);
+
+      // Reset netfault to env.netProfile (or clean if drop/blackhole) so the
+      // long-lived session can connect cleanly before mid-flight faults run.
+      final baseNetProfile =
+          (env.netProfile == 'clean' || env.netProfile == 'slow')
+          ? env.netProfile
+          : 'clean';
+      if (env.faultCtrlUrl.isNotEmpty) {
+        try {
+          await _postFaultJson(
+            env.faultCtrlUrl,
+            '/profile',
+            <String, Object?>{'profile': baseNetProfile},
+          );
+        } catch (_) {}
+      }
+
+      final harness = await _QaSessionHarness.open(env, scenario: 'chaos');
+      final session = harness.session;
+      final log = harness.log;
+      final opCounts = <String, int>{};
+      void bumpOp(String name) => opCounts[name] = (opCounts[name] ?? 0) + 1;
+
+      Future<void> waitSettled({Duration timeout = const Duration(seconds: 15)}) {
+        return _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tabs.isNotEmpty &&
+                  session.activeTab != null &&
+                  session.tabs.every(
+                    (t) => !TerminalSessionController.isPendingTabId(t.id),
+                  )),
+          timeout: timeout,
+          description: '[chaos seed=$seed] tabs settled',
+        );
+      }
+
+      Future<void> verifyEcho(String marker, {required String context}) async {
+        final deadline = DateTime.now().add(
+          env.responseBudget + const Duration(seconds: 5),
+        );
+        session.sendText(_echoMarker(marker));
+        await _waitUntilDeadline(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(activeScreenText(session.terminal), marker),
+          deadline: deadline,
+          description: '[chaos seed=$seed] $marker ($context)',
+        );
+        expect(
+          harness.disconnectCount,
+          0,
+          reason: '[chaos seed=$seed] disconnected during $context',
+        );
+        expect(
+          session.isConnected,
+          isTrue,
+          reason: '[chaos seed=$seed] not connected during $context',
+        );
+        expect(
+          _vtHasMarker(activeScreenText(session.terminal), marker),
+          isTrue,
+          reason: '[chaos seed=$seed] $marker missing ($context)',
+        );
+        _assertTerminalBufferSane(
+          session.terminal,
+          context: 'chaos seed=$seed $context',
+        );
+      }
+
+      try {
+        log.log(
+          'step',
+          '[chaos] start seed=$seed steps=$steps muxer=${env.muxer} net=$baseNetProfile',
+          extra: {
+            'scenario': 'chaos',
+            'seed': seed,
+            'steps': steps,
+          },
+        );
+        // ignore: avoid_print
+        print('[chaos] seed=$seed steps=$steps muxer=${env.muxer} net=$baseNetProfile');
+
+        // -----------------------------------------------------------------
+        // Phase 1: Deterministic multi-op churn inside ONE long-lived session.
+        // Exercises select -> new -> close(active) and rapid double-switch
+        // back-to-back without reopening the SSH session.
+        // -----------------------------------------------------------------
+        final tabAId = (session.activeTab ?? session.tabs.first).id;
+        await verifyEcho('CHAOS_A0', context: 'phase1 initial tabA');
+
+        expect(await session.newTab(), isTrue, reason: 'phase1 newTab(B)');
+        await _waitUntil(
+          () =>
+              session.tabs.length >= 2 &&
+              session.activeTab != null &&
+              session.activeTab!.id != tabAId &&
+              !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: '[chaos seed=$seed] phase1 Tab B settled',
+        );
+        final tabBId = session.activeTab!.id;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        await verifyEcho('CHAOS_B0', context: 'phase1 tabB');
+
+        // select(A) -> newTab(C) -> closeTab(C): verifies retargeting on new &
+        // close after a prior select in the same session.
+        expect(await session.selectTab(tabAId), isTrue);
+        await _waitUntil(
+          () => session.activeTab?.id == tabAId,
+          timeout: const Duration(seconds: 15),
+          description: '[chaos seed=$seed] phase1 select(A)',
+        );
+        expect(await session.newTab(), isTrue, reason: 'phase1 newTab(C)');
+        await _waitUntil(
+          () =>
+              session.tabs.length >= 3 &&
+              session.activeTab != null &&
+              session.activeTab!.id != tabAId &&
+              session.activeTab!.id != tabBId &&
+              !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: '[chaos seed=$seed] phase1 Tab C settled',
+        );
+        final tabCId = session.activeTab!.id;
+        expect(await session.closeTab(tabCId), isTrue);
+        await _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              session.tabs.every((t) => t.id != tabCId),
+          timeout: const Duration(seconds: 15),
+          description: '[chaos seed=$seed] phase1 closeTab(C) settled',
+        );
+        expect(harness.disconnectCount, 0);
+        expect(session.isConnected, isTrue);
+
+        // Rapid double-switch: select(B) immediately followed by select(A)
+        // without waiting for B's replay to settle.
+        final sw1 = session.selectTab(tabBId);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        final sw2 = session.selectTab(tabAId);
+        await Future.wait(<Future<bool>>[sw1, sw2]);
+        await _waitUntil(
+          () => session.activeTab?.id == tabAId,
+          timeout: const Duration(seconds: 15),
+          description: '[chaos seed=$seed] phase1 rapid double-switch -> A',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        await verifyEcho('CHAOS_RAPID_OK', context: 'phase1 after rapid double-switch');
+
+        // -----------------------------------------------------------------
+        // Phase 2: Seeded random interleaved operations.
+        // -----------------------------------------------------------------
+        var faultInjected = false;
+        final faultStep = env.faultCtrlUrl.isNotEmpty
+            ? (steps ~/ 2).clamp(2, steps - 2)
+            : -1;
+
+        for (var step = 0; step < steps; step++) {
+          expect(
+            harness.disconnectCount,
+            0,
+            reason: '[chaos seed=$seed] unexpected disconnect before step $step',
+          );
+          expect(
+            session.isConnected,
+            isTrue,
+            reason: '[chaos seed=$seed] session not connected before step $step',
+          );
+
+          // Inject one mid-flight blackhole + drop overlapping a ctrl refresh.
+          if (step == faultStep && !faultInjected) {
+            faultInjected = true;
+            bumpOp('mid_flight_fault');
+            log.log(
+              'step',
+              '[chaos] step=$step mid_flight_fault (2.5s blackhole + drop)',
+              extra: {'scenario': 'chaos', 'seed': seed, 'step': step},
+            );
+            session.refreshState();
+            await _postFaultJson(
+              env.faultCtrlUrl,
+              '/profile',
+              <String, Object?>{'profile': 'blackhole', 'duration_ms': 2500},
+            );
+            await _postFaultJson(env.faultCtrlUrl, '/drop');
+            await Future<void>.delayed(const Duration(milliseconds: 2800));
+            await _postFaultJson(
+              env.faultCtrlUrl,
+              '/profile',
+              <String, Object?>{'profile': baseNetProfile},
+            );
+            session.refreshState();
+            await _waitUntil(
+              () =>
+                  session.status == TerminalConnectionStatus.disconnected ||
+                  session.status == TerminalConnectionStatus.failed ||
+                  (session.isConnected && !session.isCtrlDegraded),
+              timeout: const Duration(seconds: 25),
+              description: '[chaos seed=$seed] recovery after mid-flight fault',
+            );
+            await verifyEcho(
+              'CHAOS_FAULT_OK_$step',
+              context: 'step $step after mid-flight fault',
+            );
+            continue;
+          }
+
+          await waitSettled();
+          final tabs = session.tabs;
+          final activeId = session.activeTab?.id ?? tabs.first.id;
+          final roll = rng.nextInt(100);
+
+          if (roll < 20 && tabs.length < 4) {
+            // Create a new tab.
+            bumpOp('new_tab');
+            final prevCount = tabs.length;
+            log.log(
+              'tab_action',
+              '[chaos] step=$step newTab (prev=$prevCount)',
+              extra: {'scenario': 'chaos', 'seed': seed, 'step': step},
+            );
+            final ok = await session.newTab();
+            expect(ok, isTrue, reason: '[chaos seed=$seed] step $step newTab');
+            await _waitUntil(
+              () =>
+                  session.tabs.length > prevCount &&
+                  session.tabs.every(
+                    (t) => !TerminalSessionController.isPendingTabId(t.id),
+                  ),
+              timeout: const Duration(seconds: 15),
+              description: '[chaos seed=$seed] step $step newTab settled',
+            );
+          } else if (roll < 48 && tabs.length >= 2) {
+            // Single or rapid 2-hop tab switch.
+            final others = tabs.where((t) => t.id != activeId).toList();
+            final target1 = others[rng.nextInt(others.length)].id;
+            final doRapidDouble = rng.nextBool() && tabs.length >= 2;
+            if (doRapidDouble) {
+              bumpOp('rapid_double_switch');
+              final target2 = tabs[rng.nextInt(tabs.length)].id;
+              log.log(
+                'tab_action',
+                '[chaos] step=$step rapid_switch $target1 -> $target2',
+                extra: {'scenario': 'chaos', 'seed': seed, 'step': step},
+              );
+              final f1 = session.selectTab(target1);
+              await Future<void>.delayed(
+                Duration(milliseconds: rng.nextInt(60)),
+              );
+              final f2 = session.selectTab(target2);
+              await Future.wait(<Future<bool>>[f1, f2]);
+              await _waitUntil(
+                () => session.activeTab?.id == target2,
+                timeout: const Duration(seconds: 15),
+                description:
+                    '[chaos seed=$seed] step $step rapid_switch -> $target2',
+              );
+            } else {
+              bumpOp('select_tab');
+              log.log(
+                'tab_action',
+                '[chaos] step=$step selectTab($target1)',
+                extra: {'scenario': 'chaos', 'seed': seed, 'step': step},
+              );
+              expect(await session.selectTab(target1), isTrue);
+              await _waitUntil(
+                () => session.activeTab?.id == target1,
+                timeout: const Duration(seconds: 15),
+                description: '[chaos seed=$seed] step $step select($target1)',
+              );
+            }
+          } else if (roll < 62 && tabs.length >= 2) {
+            // Close a NON-active tab and verify active tab is preserved.
+            bumpOp('close_non_active');
+            final others = tabs.where((t) => t.id != activeId).toList();
+            final victim = others[rng.nextInt(others.length)].id;
+            log.log(
+              'tab_action',
+              '[chaos] step=$step closeNonActive($victim) active=$activeId',
+              extra: {'scenario': 'chaos', 'seed': seed, 'step': step},
+            );
+            expect(await session.closeTab(victim), isTrue);
+            await _waitUntil(
+              () => session.tabs.every((t) => t.id != victim),
+              timeout: const Duration(seconds: 15),
+              description:
+                  '[chaos seed=$seed] step $step closeNonActive($victim)',
+            );
+            expect(
+              session.activeTab?.id,
+              activeId,
+              reason:
+                  '[chaos seed=$seed] step $step closing non-active tab '
+                  '$victim must preserve active tab $activeId',
+            );
+          } else if (roll < 74 && tabs.length >= 2) {
+            // Close the ACTIVE tab and verify session survives & retargets.
+            bumpOp('close_active');
+            log.log(
+              'tab_action',
+              '[chaos] step=$step closeActive($activeId)',
+              extra: {'scenario': 'chaos', 'seed': seed, 'step': step},
+            );
+            expect(await session.closeTab(activeId), isTrue);
+            await _waitUntil(
+              () =>
+                  harness.disconnectCount > 0 ||
+                  !session.isConnected ||
+                  (session.tabs.every((t) => t.id != activeId) &&
+                      session.activeTab != null &&
+                      session.activeTab!.id != activeId),
+              timeout: const Duration(seconds: 15),
+              description:
+                  '[chaos seed=$seed] step $step closeActive($activeId)',
+            );
+          } else if (roll < 86) {
+            // Heavy burst output + long wrapped URL to exercise VT/transport.
+            bumpOp('heavy_burst');
+            final mark = 'CHAOS_BURST_${step}_OK';
+            session.sendText(
+              'seq 1 120 | sed "s/^/line-/" && '
+              'echo "https://example.com/very/long/path/segment/'
+              '0123456789abcdef0123456789abcdef/step-$step?q=chaos" && '
+              '${_echoMarker(mark)}',
+            );
+            await _waitUntil(
+              () =>
+                  harness.disconnectCount > 0 ||
+                  !session.isConnected ||
+                  _vtHasMarker(activeScreenText(session.terminal), mark),
+              timeout: const Duration(seconds: 15),
+              description: '[chaos seed=$seed] step $step heavy_burst $mark',
+            );
+            _assertTerminalBufferSane(
+              session.terminal,
+              context: 'chaos seed=$seed step=$step heavy_burst',
+            );
+          } else {
+            // Echo liveness check on current active tab.
+            bumpOp('echo_verify');
+            await verifyEcho('CHAOS_S${step}_OK', context: 'step $step echo');
+          }
+        }
+
+        // -----------------------------------------------------------------
+        // Phase 3: Global convergence & liveness oracle.
+        // -----------------------------------------------------------------
+        session.refreshState();
+        await _waitUntil(
+          () =>
+              session.isConnected &&
+              !session.isCtrlDegraded &&
+              session.tabs.isNotEmpty &&
+              session.activeTab != null &&
+              session.tabs.every(
+                (t) => !TerminalSessionController.isPendingTabId(t.id),
+              ),
+          timeout: const Duration(seconds: 15),
+          description: '[chaos seed=$seed] final convergence',
+        );
+
+        final finalMark = 'CHAOS_FINAL_OK_$seed';
+        await verifyEcho(finalMark, context: 'phase3 final liveness');
+        log.dumpVt('6_chaos_final', session.terminal);
+
+        final ctrlStateEvents = log.events
+            .where(
+              (e) =>
+                  e.kind == 'state_applied' &&
+                  e.fields['source'] == 'ctrl',
+            )
+            .toList();
+        expect(
+          ctrlStateEvents,
+          isNotEmpty,
+          reason: '[chaos seed=$seed] expected ctrl state_applied events',
+        );
+        final latestCtrlTabCount = ctrlStateEvents.last.fields['tab_count'];
+        expect(
+          latestCtrlTabCount,
+          session.tabs.length,
+          reason:
+              '[chaos seed=$seed] final tab count must match ctrl ground truth',
+        );
+        expect(
+          harness.disconnectCount,
+          0,
+          reason: '[chaos seed=$seed] expected zero disconnects during chaos',
+        );
+        expect(
+          harness.minTabCountAfterAttach,
+          greaterThanOrEqualTo(1),
+          reason: '[chaos seed=$seed] tab count must never drop to 0',
+        );
+
+        log.log(
+          'summary',
+          '[chaos] PASS seed=$seed steps=$steps tabs=${session.tabs.length} '
+              'disconnects=${harness.disconnectCount} ops=$opCounts',
+          extra: {
+            'scenario': 'chaos',
+            'seed': seed,
+            'steps': steps,
+            'tab_count': session.tabs.length,
+            'disconnect_count': harness.disconnectCount,
+            'ops': opCounts,
+          },
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_chaos', session.terminal);
+        log.log(
+          'assert_fail',
+          '[chaos seed=$seed] $err',
+          extra: {'scenario': 'chaos', 'seed': seed, 'ops': opCounts},
+        );
+        // ignore: avoid_print
+        print('[chaos] FAILED — repro with QA_SCENARIOS=chaos QA_SEED=$seed');
+        rethrow;
+      } finally {
+        if (env.faultCtrlUrl.isNotEmpty) {
+          try {
+            await _postFaultJson(
+              env.faultCtrlUrl,
+              '/profile',
+              <String, Object?>{'profile': baseNetProfile},
+            );
+          } catch (_) {}
+        }
+        // Tidy up extra tabs so subsequent runs start from a single tab.
+        if (session.isConnected && session.tabs.length > 1) {
+          final keepId = session.tabs.first.id;
+          final extras = session.tabs
+              .where((t) => t.id != keepId)
+              .map((t) => t.id)
+              .toList();
+          for (final id in extras) {
+            await harness.cleanupTabIfPresent(id);
+          }
+        }
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 4)));
   }
 }
