@@ -2162,7 +2162,7 @@ class _AddressSuggestions extends StatelessWidget {
   }
 }
 
-/// The node list the load-error view's `Nodes` escape opens.
+/// The shortcut list the load-error view's `Shortcuts` escape opens.
 class _NodesSheet extends StatelessWidget {
   const _NodesSheet({required this.nodes});
 
@@ -2175,8 +2175,8 @@ class _NodesSheet extends StatelessWidget {
       scrollable: true,
       children: [
         const BrowserSheetHeader(
-          title: 'Open a node',
-          subtitle: 'Browse a dev server on one of the room’s nodes',
+          title: 'Shortcuts',
+          subtitle: 'Open a port on one of the room’s nodes',
         ),
         if (nodes.isEmpty)
           Padding(
@@ -2204,7 +2204,7 @@ class _NodesSheet extends StatelessWidget {
               leading: TunnIconWell.icon(Icons.computer_rounded),
               title: Text(node.name, style: TunnListRow.titleStyleOf(context)),
               subtitle: Text(
-                node.platform.isEmpty ? 'online' : node.platform,
+                '${node.name}.tunn:<port>',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -2341,7 +2341,7 @@ class _BrowserStateView extends StatelessWidget {
 }
 
 /// The full-page load-failure state shown over the web view: the concise
-/// headline, the actionable hint, `Retry` plus a `Nodes` escape, and the muted
+/// headline, the actionable hint, `Retry` plus a `Shortcuts` escape, and the muted
 /// technical detail, so a failed navigation is a calm page on the canvas rather
 /// than a blinding white `WKWebView`.
 class _LoadErrorView extends StatelessWidget {
@@ -2391,7 +2391,7 @@ class _LoadErrorView extends StatelessWidget {
           onPressed: onNodes,
           style: TextButton.styleFrom(minimumSize: const Size.fromHeight(46)),
           icon: const Icon(Icons.computer_rounded, size: 18),
-          label: const Text('Nodes'),
+          label: const Text('Shortcuts'),
         ),
       ],
       detail: message,
