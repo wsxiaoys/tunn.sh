@@ -4,7 +4,7 @@
 # and Xcode installed; the same build is `make dial-lib` from the repo root.
 #
 # The macOS app loads the dylib at runtime through dart:ffi (see
-# lib/features/terminal/data/tunn_dial_library.dart) and, when it is present,
+# lib/core/native/tunn_native_library.dart) and, when it is present,
 # reaches a tunn.sh room node over the embedded Go dial engine (LAN direct /
 # WAN hole punching / relay fallback) instead of the relay bastion two-hop.
 set -eu

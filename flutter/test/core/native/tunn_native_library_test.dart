@@ -5,6 +5,19 @@ import 'package:conduit/core/native/tunn_native_library.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+/// Returns a [DynamicLibrary] handle guaranteed not to export `tunn_*` symbols,
+/// even if another test in the same process already `dlopen`ed `libtunn.dylib`
+/// into the global symbol namespace.
+DynamicLibrary _libraryWithoutTunnSymbols() {
+  if (Platform.isMacOS) {
+    return DynamicLibrary.open('/usr/lib/libSystem.B.dylib');
+  }
+  if (Platform.isLinux) {
+    return DynamicLibrary.open('libc.so.6');
+  }
+  return DynamicLibrary.executable();
+}
+
 void main() {
   group('consumeNativeUtf8', () {
     test('returns emptyError without calling free when ptr is nullptr', () {
@@ -40,9 +53,10 @@ void main() {
       var calls = 0;
       final native = TunnNativeLibrary.tryLoad(
         isIOS: true,
+        environment: const {},
         processLibrary: () {
           calls++;
-          return DynamicLibrary.process();
+          return _libraryWithoutTunnSymbols();
         },
       );
       expect(calls, 1);
@@ -52,6 +66,7 @@ void main() {
     test('iOS returns null when processLibrary throws', () {
       final native = TunnNativeLibrary.tryLoad(
         isIOS: true,
+        environment: const {},
         processLibrary: () => throw StateError('no process image'),
       );
       expect(native, isNull);
@@ -62,9 +77,11 @@ void main() {
       final native = TunnNativeLibrary.tryLoad(
         isIOS: true,
         overridePath: '/nonexistent/libtunn.dylib',
+        environment: const {},
+        openLibrary: (_) => throw ArgumentError('missing dylib'),
         processLibrary: () {
           calls++;
-          return DynamicLibrary.process();
+          return _libraryWithoutTunnSymbols();
         },
       );
       expect(calls, 1);
@@ -72,16 +89,24 @@ void main() {
     });
 
     test('non-iOS host does not consult processLibrary', () {
-      var calls = 0;
-      TunnNativeLibrary.tryLoad(
+      var processCalls = 0;
+      final attemptedPaths = <String>[];
+      final native = TunnNativeLibrary.tryLoad(
         isIOS: false,
         overridePath: '/nonexistent/libtunn.dylib',
+        environment: const {},
+        openLibrary: (path) {
+          attemptedPaths.add(path);
+          throw ArgumentError('missing dylib: $path');
+        },
         processLibrary: () {
-          calls++;
-          return DynamicLibrary.process();
+          processCalls++;
+          return _libraryWithoutTunnSymbols();
         },
       );
-      expect(calls, 0);
+      expect(native, isNull);
+      expect(processCalls, 0);
+      expect(attemptedPaths.first, '/nonexistent/libtunn.dylib');
     });
 
     test('explicit overridePath takes precedence over iOS processLibrary when '
@@ -107,6 +132,7 @@ void main() {
       final native = TunnNativeLibrary.tryLoad(
         isIOS: true,
         overridePath: existingDylib,
+        environment: const {},
         processLibrary: () {
           processCalls++;
           return DynamicLibrary.process();
@@ -127,9 +153,10 @@ void main() {
       final result = openTunnDylib<Object>(
         (lib, free) => null,
         isIOS: true,
+        environment: const {},
         processLibrary: () {
           processCalls++;
-          return DynamicLibrary.process();
+          return _libraryWithoutTunnSymbols();
         },
       );
       expect(processCalls, 1);

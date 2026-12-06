@@ -1,7 +1,7 @@
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:conduit/core/native/tunn_native_library.dart';
+import 'package:conduit/core/native/tunn_dylib_loader.dart';
 import 'package:ffi/ffi.dart';
 
 /// The native SOCKS5 calls the embedded Go bridge exposes. It is an interface so

@@ -8,7 +8,7 @@
 # the engine statically into Runner.app and resolves the exported C symbols
 # (tunn_dial_start / tunn_dial_stop / tunn_dial_status / tunn_netcheck /
 # tunn_dial_free / tunn_socks_*) at runtime through DynamicLibrary.process() —
-# see lib/features/terminal/data/tunn_dial_library.dart. Runner.xcodeproj is
+# see lib/core/native/tunn_native_library.dart. Runner.xcodeproj is
 # what makes that work, in two parts (the second is the one that is easy to
 # miss):
 #

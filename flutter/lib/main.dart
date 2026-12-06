@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:conduit/app_resume_coordinator.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/native/tunn_native_library.dart';
+import 'package:conduit/core/ssh/native_tunn_dial.dart';
+import 'package:conduit/core/ssh/ssh_client_factory.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -65,6 +67,24 @@ void main() {
   RoomTarget? resolveBastionHost(String id) =>
       roomController.isRelayHost(id) ? roomController.relayHost : null;
 
+  // The embedded Go engine (`libtunn`), probed once so the dial bridge,
+  // SOCKS5 bridge, and room-watch bridge all share the same loaded library
+  // handle. Seed the default SSH dialer here so SshClientFactory does not
+  // probe `libtunn` a second time on the main isolate.
+  final nativeLibrary = TunnNativeLibrary.tryLoad();
+  final socksLibrary = nativeLibrary?.socks;
+  final TunnSocksProxy? socksProxy = socksLibrary == null
+      ? null
+      : TunnSocksProxy(socksLibrary);
+
+  final dialLibrary = nativeLibrary?.dial;
+  configureDefaultTunnDial(
+    dialLibrary == null ? null : NativeTunnDial(dialLibrary),
+  );
+  final RoomWatchSource? roomWatch = dialLibrary == null
+      ? null
+      : NativeRoomWatch(dialLibrary);
+
   final terminalRepository = DartSshTerminalRepository(
     resolveBastionHost: resolveBastionHost,
   );
@@ -80,21 +100,6 @@ void main() {
   // app restart.
   final browserStorage = BrowserStorageRepository(kvStore);
   final inboxAckRepository = InboxAckRepository(kvStore);
-
-  // The embedded Go engine (`libtunn`), probed once so both the SOCKS5 bridge
-  // and the dial / room-watch bridge share the same loaded library handle.
-  // Either handle is null when its symbols are absent (e.g. a build without
-  // the engine).
-  final nativeLibrary = TunnNativeLibrary.tryLoad();
-  final socksLibrary = nativeLibrary?.socks;
-  final TunnSocksProxy? socksProxy = socksLibrary == null
-      ? null
-      : TunnSocksProxy(socksLibrary);
-
-  final dialLibrary = nativeLibrary?.dial;
-  final RoomWatchSource? roomWatch = dialLibrary == null
-      ? null
-      : NativeRoomWatch(dialLibrary);
 
   unawaited(themeController.load());
   // Load the TeX math font and prime the Mermaid registry off the UI thread,
