@@ -84,6 +84,7 @@ import UserNotifications
 /// - `syncSharedPushKeychain(args)` -> `Bool` (writes JSON blob to shared keychain)
 /// - `clearSharedPushKeychain()` -> `Bool`
 /// - `clearDeliveredNotifications(args?)` -> `nil` (optional `node` / `tab` filters)
+/// - `drainDeliveredAlerts()` -> `[[String: Any]]` (drains shared keychain inbox queue)
 /// - `clearBadge()` -> `nil`
 /// - `openSettings()` -> `Bool`
 ///
@@ -185,6 +186,7 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       syncSharedPushKeychain(arguments: call.arguments, result: result)
     case "clearSharedPushKeychain":
       let status = PushKeychainStore.clear()
+      _ = PushInboxQueueStore.clear()
       if status == errSecSuccess {
         result(true)
       } else {
@@ -196,6 +198,9 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
           )
         )
       }
+    case "drainDeliveredAlerts":
+      let alerts = PushInboxQueueStore.drainAll()
+      result(alerts.map { $0.toWireDictionary() })
     case "clearDeliveredNotifications":
       clearDeliveredNotifications(arguments: call.arguments, result: result)
     case "clearBadge":

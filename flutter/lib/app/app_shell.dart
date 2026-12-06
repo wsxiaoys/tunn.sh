@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/app/app_resume_coordinator.dart';
-import 'package:conduit/app/inbox_ack_coordinator.dart';
+import 'package:conduit/app/inbox_coordinator.dart';
 import 'package:conduit/app/room_watch_coordinator.dart';
 import 'package:conduit/app/shell_navigation_coordinator.dart';
 import 'package:conduit/app/socks_sync_coordinator.dart';
@@ -22,7 +22,7 @@ import 'package:conduit/features/browser/presentation/browser_workspace_controll
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
-import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
+import 'package:conduit/features/room/domain/inbox_repository.dart';
 import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_probe.dart';
@@ -57,7 +57,7 @@ class AppShell extends StatefulWidget {
     this.browserWorkspace,
     this.socksSyncCoordinator,
     this.alertController,
-    this.inboxAckRepository,
+    this.inboxRepository,
     this.socksProxy,
     this.dialLibrary,
     this.resetRelay,
@@ -97,9 +97,9 @@ class AppShell extends StatefulWidget {
   /// owns its own instance.
   final InAppAlertController? alertController;
 
-  /// Where per-room Inbox acknowledgements are persisted across app restarts.
-  /// Keeps acks in memory when omitted (e.g. in widget tests).
-  final InboxAckRepository? inboxAckRepository;
+  /// Where per-room Inbox reminders are persisted across app restarts.
+  /// Keeps entries in memory when omitted (e.g. in widget tests).
+  final InboxRepository? inboxRepository;
 
   /// Injectable clock for Inbox relative timestamps (for tests).
   final DateTime Function() clock;
@@ -167,7 +167,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late bool _ownsAlertController;
 
   late final RoomWatchCoordinator _watchCoordinator;
-  late final InboxAckCoordinator _inboxAckCoordinator;
+  late final InboxCoordinator _inboxCoordinator;
   late final ShellNavigationCoordinator _navigationCoordinator;
 
   OverlayEntry? _alertOverlayEntry;
@@ -232,7 +232,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       relayHostKey: widget.relayHostKey,
     );
 
-    _inboxAckCoordinator = InboxAckCoordinator(
+    _inboxCoordinator = InboxCoordinator(
       roomController: widget.roomController,
       workspaceController: widget.workspaceController,
       isTerminalActivelyViewed: () =>
@@ -241,7 +241,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           _terminalPageOpen &&
           !_browserPageOpen &&
           !_roomInfoPageOpen,
-      repository: widget.inboxAckRepository,
+      repository: widget.inboxRepository,
+      pushController: widget.pushController,
+      clock: widget.clock,
     );
 
     _navigationCoordinator = ShellNavigationCoordinator(
@@ -269,7 +271,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       openTerminal: _openTerminal,
       onTerminalTargetPrepared: () {
         _dismissWatchedTargetAlert();
-        _inboxAckCoordinator.maybeAutoAckViewedDoneTab();
+        _inboxCoordinator.maybeAutoReadViewedTab();
       },
     );
 
@@ -286,7 +288,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.roomController.addListener(_onRoomControllerChanged);
     widget.workspaceController.addListener(_onWorkspaceControllerChanged);
     widget.lockController.addListener(_onLockControllerChanged);
-    _inboxAckCoordinator.sync();
+    _inboxCoordinator.sync();
     _watchCoordinator.sync();
   }
 
@@ -330,10 +332,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       socksProxy: widget.socksProxy,
       relayHostKey: widget.relayHostKey,
     );
-    _inboxAckCoordinator.update(
+    _inboxCoordinator.update(
       roomController: widget.roomController,
       workspaceController: widget.workspaceController,
-      repository: widget.inboxAckRepository,
+      repository: widget.inboxRepository,
+      pushController: widget.pushController,
+      clock: widget.clock,
     );
     _navigationCoordinator.update(
       roomController: widget.roomController,
@@ -422,7 +426,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void dispose() {
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
-    _inboxAckCoordinator.dispose();
+    _inboxCoordinator.dispose();
     _detachResumeCoordinator();
     widget.pushController?.detachTapHandler(
       _navigationCoordinator.handlePushTap,
@@ -497,6 +501,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   void _handleAppResumedAfterReset() {
     _watchCoordinator.sync();
+    unawaited(_inboxCoordinator.drainDeliveredAlerts());
   }
 
   void _onLockControllerChanged() {
@@ -504,6 +509,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _alertController.suspendForBackground(widget.roomController.room);
     } else {
       _navigationCoordinator.flushPendingPushTap();
+      unawaited(_inboxCoordinator.drainDeliveredAlerts());
     }
     _watchCoordinator.sync();
   }
@@ -526,16 +532,16 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _onWorkspaceControllerChanged() {
     if (_navigationCoordinator.isPreparingTerminalSession) return;
     _dismissWatchedTargetAlert();
-    _inboxAckCoordinator.maybeAutoAckViewedDoneTab();
+    _inboxCoordinator.maybeAutoReadViewedTab();
   }
 
   void _onRoomControllerChanged() {
     _syncBrowserNodes();
     _syncTerminalSnapshots();
     _socksSyncCoordinator.sync();
-    _inboxAckCoordinator.sync();
+    _inboxCoordinator.sync();
     _syncInAppAlerts();
-    _inboxAckCoordinator.maybeAutoAckViewedDoneTab();
+    _inboxCoordinator.maybeAutoReadViewedTab();
     _navigationCoordinator.flushPendingPushTap();
     _watchCoordinator.sync(
       allowBypassBackoff: widget.roomController.status == RoomStatus.ready,
@@ -668,7 +674,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return ListenableBuilder(
       listenable: Listenable.merge([
         widget.roomController,
-        _inboxAckCoordinator,
+        _inboxCoordinator,
         _navigationCoordinator,
       ]),
       builder: (context, _) {
@@ -715,11 +721,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Widget _roomPage(RoomController controller) {
-    final room = controller.room;
     final selectedTab = _navigationCoordinator.selectedTab;
-    final inboxCount = room == null
-        ? 0
-        : projectInbox(room, _inboxAckCoordinator.ackedSince).items.length;
+    final inboxCount = _inboxCoordinator.badgeCount;
     return Scaffold(
       body: IndexedStack(
         index: selectedTab,
@@ -793,15 +796,38 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     );
   }
 
+  void _onOpenInboxItem(InboxProjectionItem item) {
+    _inboxCoordinator.markRead(item);
+    final node = item.liveNode;
+    if (node != null && node.online) {
+      unawaited(_openTerminal(node, initialTabId: item.entry.tab));
+      return;
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('${item.entry.nodeName} is offline'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
   Widget _buildInboxPage(RoomController controller) {
     final push = widget.pushController;
     Widget buildPage({required bool showDeniedHint}) => InboxPage(
       controller: controller,
       hasOpenWork: _hasOpenWork,
       palette: widget.themeController.palette,
-      ackedSince: _inboxAckCoordinator.ackedSince,
-      onAck: _inboxAckCoordinator.ack,
-      onOpenTerminal: _openTerminal,
+      entries: _inboxCoordinator.entries,
+      onMarkRead: _inboxCoordinator.markRead,
+      onMarkUnread: _inboxCoordinator.markUnread,
+      onArchive: _inboxCoordinator.archive,
+      onUnarchive: _inboxCoordinator.unarchive,
+      onMarkAllRead: _inboxCoordinator.markAllRead,
+      onArchiveRead: _inboxCoordinator.archiveReadResolved,
+      onOpenItem: _onOpenInboxItem,
       onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
       onOpenAppearance: _openAppearance,
       onLock: _lock,
@@ -832,7 +858,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       );
     });
     _dismissWatchedTargetAlert();
-    _inboxAckCoordinator.maybeAutoAckViewedDoneTab();
+    _inboxCoordinator.maybeAutoReadViewedTab();
     final route = MaterialPageRoute<void>(
       builder: (_) => TerminalPage(
         workspace: widget.workspaceController,
@@ -901,7 +927,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _browserPageOpen = false;
     if (mounted) {
       _dismissWatchedTargetAlert();
-      _inboxAckCoordinator.maybeAutoAckViewedDoneTab();
+      _inboxCoordinator.maybeAutoReadViewedTab();
     }
   }
 
@@ -931,7 +957,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _roomInfoPageOpen = false;
     if (mounted) {
       _dismissWatchedTargetAlert();
-      _inboxAckCoordinator.maybeAutoAckViewedDoneTab();
+      _inboxCoordinator.maybeAutoReadViewedTab();
     }
   }
 

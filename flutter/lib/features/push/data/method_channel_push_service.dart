@@ -166,6 +166,28 @@ class MethodChannelPushService implements PushService {
   }
 
   @override
+  Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
+    try {
+      final raw = await _channel.invokeMethod<List<Object?>>(
+        'drainDeliveredAlerts',
+      );
+      if (raw == null || raw.isEmpty) return const <DeliveredPushAlert>[];
+      final alerts = <DeliveredPushAlert>[];
+      for (final item in raw) {
+        final parsed = DeliveredPushAlert.fromWire(item);
+        if (parsed != null) {
+          alerts.add(parsed);
+        }
+      }
+      return alerts;
+    } on MissingPluginException {
+      return const <DeliveredPushAlert>[];
+    } on PlatformException {
+      return const <DeliveredPushAlert>[];
+    }
+  }
+
+  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;

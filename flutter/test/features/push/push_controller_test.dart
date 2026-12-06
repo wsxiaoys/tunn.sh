@@ -31,11 +31,15 @@ class FakePushService implements PushService {
       status: PushAuthorizationStatus.authorized,
     ),
     this.initialNotification,
-  });
+    List<DeliveredPushAlert>? deliveredAlerts,
+  }) : queuedDeliveredAlerts = List<DeliveredPushAlert>.from(
+         deliveredAlerts ?? const <DeliveredPushAlert>[],
+       );
 
   PushStatus status;
   PushPermissionResult permissionResult;
   PushTapPayload? initialNotification;
+  List<DeliveredPushAlert> queuedDeliveredAlerts;
   bool syncShouldSucceed = true;
 
   final StreamController<PushTokenEvent> tokenController =
@@ -49,6 +53,7 @@ class FakePushService implements PushService {
   int clearSharedKeychainCalls = 0;
   int clearBadgeCalls = 0;
   int openSettingsCalls = 0;
+  int drainDeliveredAlertsCalls = 0;
   final List<Map<String, Object?>> keychainSyncs = [];
   final List<Map<String, String?>> clearedDeliveries = [];
 
@@ -117,6 +122,14 @@ class FakePushService implements PushService {
   Future<bool> openSystemSettings() async {
     openSettingsCalls += 1;
     return true;
+  }
+
+  @override
+  Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
+    drainDeliveredAlertsCalls += 1;
+    final out = List<DeliveredPushAlert>.from(queuedDeliveredAlerts);
+    queuedDeliveredAlerts.clear();
+    return out;
   }
 
   @override

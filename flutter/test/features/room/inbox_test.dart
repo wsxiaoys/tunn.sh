@@ -1,19 +1,56 @@
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/room/data/inbox_ack_repository.dart';
+import 'package:conduit/features/push/domain/push_models.dart';
+import 'package:conduit/features/room/data/inbox_repository.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  group('projectInbox', () {
-    test('includes only blocked, error, done from online nodes and counts working/idle', () {
+  final baseNow = DateTime.utc(2026, 12, 5, 12, 0, 0);
+
+  group('inboxEntryId', () {
+    test('uses since when non-empty, pushEnvelopeId when since is empty, else live', () {
+      expect(
+        inboxEntryId(
+          nodeName: 'workstation-a',
+          tab: 't-1',
+          state: AgentState.blocked,
+          since: '2026-12-05T10:00:00Z',
+          pushEnvelopeId: 'env-1',
+        ),
+        'workstation-a:t-1:blocked:2026-12-05T10:00:00Z',
+      );
+      expect(
+        inboxEntryId(
+          nodeName: 'workstation-a',
+          tab: 't-1',
+          state: AgentState.error,
+          since: '  ',
+          pushEnvelopeId: 'env-9',
+        ),
+        'workstation-a:t-1:error:push:env-9',
+      );
+      expect(
+        inboxEntryId(
+          nodeName: 'workstation-a',
+          tab: 't-1',
+          state: AgentState.done,
+          since: '',
+        ),
+        'workstation-a:t-1:done:live',
+      );
+    });
+  });
+
+  group('reconcileInboxWithRoom & projectInbox', () {
+    test('adds online blocked/error/done as unread, ignores offline/working/idle, and counts working/idle', () {
       const room = RoomInfo(
-        room: 'ab12',
+        room: 'room-1',
         self: 'dev',
         nodes: [
           RoomNode(
-            name: 'laptop',
+            name: 'workstation-a',
             online: true,
             agents: [
               RoomAgent(
@@ -64,29 +101,36 @@ void main() {
                 status: AgentStatus(state: AgentState.blocked),
                 since: '2026-12-05T09:00:00Z',
               ),
-              RoomAgent(
-                tab: 't-off-work',
-                title: 'offline-working',
-                status: AgentStatus(state: AgentState.working),
-              ),
             ],
           ),
         ],
       );
 
-      final projection = projectInbox(room, const <String, String>{});
+      final entries = reconcileInboxWithRoom(
+        const <InboxEntry>[],
+        room,
+        now: baseNow,
+      );
+      final projection = projectInbox(room, entries);
 
       expect(
-        projection.items.map((e) => '${e.node.name}:${e.agent.tab}').toList(),
-        ['laptop:t-blk', 'laptop:t-err', 'laptop:t-done'],
+        projection.inboxItems
+            .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
+            .toList(),
+        ['workstation-a:t-blk', 'workstation-a:t-err', 'workstation-a:t-done'],
       );
+      expect(projection.unreadCount, 3);
+      expect(projection.badgeCount, 3);
       expect(projection.workingCount, 1);
       expect(projection.idleCount, 2);
+      expect(projection.inboxItems.first.canArchive, isFalse);
+      expect(projection.inboxItems[1].canArchive, isTrue);
+      expect(projection.inboxItems[2].canArchive, isTrue);
     });
 
-    test('orders blocked oldest-first, error newest-first, done newest-first, with deterministic tie-breakers', () {
+    test('orders live blocked oldest-first, error newest-first, done newest-first, resolved newest-receivedAt-first', () {
       const room = RoomInfo(
-        room: 'ab12',
+        room: 'room-1',
         self: 'dev',
         nodes: [
           RoomNode(
@@ -148,208 +192,479 @@ void main() {
         ],
       );
 
-      final projection = projectInbox(room, const <String, String>{});
+      final resolvedOlder = InboxEntry(
+        id: 'devbox:r-old:done:2026-12-05T07:00:00Z',
+        nodeName: 'devbox',
+        tab: 'r-old',
+        alertState: AgentState.done,
+        since: '2026-12-05T07:00:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 11, 10),
+        resolvedAt: DateTime.utc(2026, 12, 5, 11, 15),
+      );
+      final resolvedNewer = InboxEntry(
+        id: 'devbox:r-new:blocked:2026-12-05T07:30:00Z',
+        nodeName: 'devbox',
+        tab: 'r-new',
+        alertState: AgentState.blocked,
+        since: '2026-12-05T07:30:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
+        resolvedAt: DateTime.utc(2026, 12, 5, 11, 55),
+      );
+
+      final entries = reconcileInboxWithRoom(
+        [resolvedOlder, resolvedNewer],
+        room,
+        now: baseNow,
+      );
+      final projection = projectInbox(room, entries);
 
       expect(
-        projection.items.map((e) => '${e.node.name}:${e.agent.tab}').toList(),
+        projection.inboxItems
+            .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
+            .toList(),
         [
-          // blocked: oldest first, tie-broken by node name then tab
           'alpha:b-oldest',
           'alpha:b-tie',
           'zebra:b-tie',
           'zebra:b-new',
-          // error: newest first
           'zebra:e-new',
           'zebra:e-old',
-          // done: newest first, empty since after valid timestamps
           'zebra:d-new',
           'zebra:d-old',
           'alpha:d-empty-since',
+          'devbox:r-new',
+          'devbox:r-old',
         ],
       );
     });
 
-    test('filters acked done/error by exact since, invalidates on new since, and never filters blocked', () {
-      const room = RoomInfo(
-        room: 'ab12',
+    test('preserves read status across room updates, stamps resolvedAt on recovery, and counts live read blocked in badge', () {
+      const initialRoom = RoomInfo(
+        room: 'room-1',
         self: 'dev',
         nodes: [
           RoomNode(
-            name: 'laptop',
+            name: 'workstation-a',
             online: true,
             agents: [
               RoomAgent(
                 tab: 't-blk',
-                status: AgentStatus(state: AgentState.blocked),
-                since: '2026-12-05T10:00:00Z',
+                title: 'Original title',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  msg: 'Allow?',
+                ),
+                since: '2026-12-05T11:50:00Z',
               ),
               RoomAgent(
-                tab: 't-done-acked',
+                tab: 't-done',
+                title: 'Build',
                 status: AgentStatus(state: AgentState.done),
-                since: '2026-12-05T10:01:00Z',
-              ),
-              RoomAgent(
-                tab: 't-done-new-since',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-05T10:09:00Z',
-              ),
-              RoomAgent(
-                tab: 't-err-acked',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-05T10:02:00Z',
-              ),
-              RoomAgent(
-                tab: 't-err-new-since',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-05T10:08:00Z',
+                since: '2026-12-05T11:55:00Z',
               ),
             ],
           ),
         ],
       );
 
-      final ackedSince = {
-        inboxAckKey('laptop', 't-blk'): '2026-12-05T10:00:00Z',
-        inboxAckKey('laptop', 't-done-acked'): '2026-12-05T10:01:00Z',
-        inboxAckKey('laptop', 't-done-new-since'): '2026-12-05T10:00:00Z',
-        inboxAckKey('laptop', 't-err-acked'): '2026-12-05T10:02:00Z',
-        inboxAckKey('laptop', 't-err-new-since'): '2026-12-05T10:00:00Z',
-      };
+      var entries = reconcileInboxWithRoom(const [], initialRoom, now: baseNow);
+      entries = markAllInboxRead(entries, now: baseNow);
 
-      final projection = projectInbox(room, ackedSince);
+      // Live read blocked STILL counts toward badge; live read done does not.
+      final projRead = projectInbox(initialRoom, entries);
+      expect(projRead.unreadCount, 0);
+      expect(projRead.badgeCount, 1);
 
+      // Update metadata on blocked; move done to working.
+      const updatedRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'Updated title',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  msg: 'Allow updated?',
+                ),
+                since: '2026-12-05T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 't-done',
+                title: 'Build',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-05T12:01:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final t1 = baseNow.add(const Duration(minutes: 1));
+      entries = reconcileInboxWithRoom(entries, updatedRoom, now: t1);
+      final blk = entries.firstWhere((e) => e.tab == 't-blk');
+      final done = entries.firstWhere((e) => e.tab == 't-done');
+      expect(blk.status, InboxItemStatus.read);
+      expect(blk.title, 'Updated title');
+      expect(blk.resolvedAt, isNull);
+      expect(done.status, InboxItemStatus.read);
+      expect(done.resolvedAt, t1);
+    });
+  });
+
+  group('ingestDeliveredPushAlerts', () {
+    test('filters by room/state and deduplicates against existing live entries', () {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'Live blocker',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-05T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 't-empty',
+                title: 'Live empty since',
+                status: AgentStatus(state: AgentState.done),
+              ),
+            ],
+          ),
+        ],
+      );
+
+      var entries = reconcileInboxWithRoom(const [], room, now: baseNow);
+      entries = markAllInboxRead(entries, now: baseNow);
+
+      final alerts = [
+        // Duplicate of live t-1 (same canonical id) -> ignored
+        DeliveredPushAlert(
+          id: 'env-dup',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 't-1',
+          state: 'blocked',
+          kind: 'permission',
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 50, 5),
+        ),
+        // Duplicate of live empty-since t-empty -> ignored
+        DeliveredPushAlert(
+          id: 'env-empty-dup',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 't-empty',
+          state: 'done',
+          since: '',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 51),
+        ),
+        // Wrong room -> ignored
+        DeliveredPushAlert(
+          id: 'env-other-room',
+          room: 'room-other',
+          node: 'workstation-a',
+          tab: 't-9',
+          state: 'error',
+          since: '2026-12-05T11:52:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 52),
+        ),
+        // Non-alert state -> ignored
+        DeliveredPushAlert(
+          id: 'env-working',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 't-8',
+          state: 'working',
+          since: '2026-12-05T11:53:00Z',
+        ),
+        // New background alert whose agent already recovered -> inserted as unread!
+        DeliveredPushAlert(
+          id: 'env-bg',
+          room: 'room-1',
+          node: 'devbox',
+          tab: 't-bg',
+          state: 'error',
+          title: 'Migration failed',
+          app: 'codex',
+          msg: 'Exit code 1',
+          since: '2026-12-05T11:40:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 40, 2),
+        ),
+      ];
+
+      entries = ingestDeliveredPushAlerts(
+        entries,
+        alerts,
+        roomId: 'room-1',
+        now: baseNow,
+      );
+
+      expect(entries, hasLength(3));
+      final bg = entries.firstWhere((e) => e.tab == 't-bg');
+      expect(bg.status, InboxItemStatus.unread);
+      expect(bg.nodeName, 'devbox');
+      expect(bg.msg, 'Exit code 1');
+      expect(bg.receivedAt, DateTime.utc(2026, 12, 5, 11, 40, 2));
+      // Existing live entry preserved its read status.
       expect(
-        projection.items.map((e) => e.agent.tab).toList(),
-        ['t-blk', 't-err-new-since', 't-done-new-since'],
+        entries.firstWhere((e) => e.tab == 't-1').status,
+        InboxItemStatus.read,
       );
     });
   });
 
-  group('pruneAckedSince', () {
-    test('retains only live online done/error entries matching exact since', () {
-      const room = RoomInfo(
-        room: 'ab12',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'laptop',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'done-same',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-05T10:00:00Z',
-              ),
-              RoomAgent(
-                tab: 'err-same',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-05T10:01:00Z',
-              ),
-              RoomAgent(
-                tab: 'done-changed',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-05T10:05:00Z',
-              ),
-              RoomAgent(
-                tab: 'now-working',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-05T10:00:00Z',
-              ),
-              RoomAgent(
-                tab: 'now-blocked',
-                status: AgentStatus(state: AgentState.blocked),
-                since: '2026-12-05T10:00:00Z',
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'offline-node',
-            online: false,
-            agents: [
-              RoomAgent(
-                tab: 'done-offline',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-05T10:00:00Z',
-              ),
-            ],
-          ),
-        ],
+  group('lifecycle actions & housekeeping', () {
+    test('mark read/unread, archive/unarchive, markTabInboxEntriesRead, archiveReadResolved', () {
+      final e1 = InboxEntry(
+        id: 'n1:t1:done:2026-12-05T10:00:00Z',
+        nodeName: 'n1',
+        tab: 't1',
+        alertState: AgentState.done,
+        since: '2026-12-05T10:00:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 10, 0),
+        resolvedAt: DateTime.utc(2026, 12, 5, 10, 5),
+      );
+      final e2 = InboxEntry(
+        id: 'n1:t2:error:2026-12-05T10:01:00Z',
+        nodeName: 'n1',
+        tab: 't2',
+        alertState: AgentState.error,
+        since: '2026-12-05T10:01:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 10, 1),
       );
 
-      final acked = {
-        'laptop:done-same': '2026-12-05T10:00:00Z',
-        'laptop:err-same': '2026-12-05T10:01:00Z',
-        'laptop:done-changed': '2026-12-05T10:00:00Z',
-        'laptop:now-working': '2026-12-05T10:00:00Z',
-        'laptop:now-blocked': '2026-12-05T10:00:00Z',
-        'laptop:gone-tab': '2026-12-05T10:00:00Z',
-        'offline-node:done-offline': '2026-12-05T10:00:00Z',
-      };
+      var list = markTabInboxEntriesRead(
+        [e1, e2],
+        nodeName: 'n1',
+        tab: 't1',
+        now: baseNow,
+      );
+      expect(list[0].status, InboxItemStatus.read);
+      expect(list[0].readAt, baseNow);
+      expect(list[1].status, InboxItemStatus.unread);
 
-      expect(pruneAckedSince(room, acked), {
-        'laptop:done-same': '2026-12-05T10:00:00Z',
-        'laptop:err-same': '2026-12-05T10:01:00Z',
-      });
+      // Archive read+resolved only archives e1 (not unread/unresolved e2).
+      list = archiveReadResolvedInboxEntries(list, now: baseNow);
+      expect(list[0].status, InboxItemStatus.archived);
+      expect(list[0].archivedAt, baseNow);
+      expect(list[1].status, InboxItemStatus.unread);
+
+      // Unarchive as unread clears readAt and archivedAt.
+      list = unarchiveInboxEntry(list, e1.id, asUnread: true, now: baseNow);
+      expect(list[0].status, InboxItemStatus.unread);
+      expect(list[0].readAt, isNull);
+      expect(list[0].archivedAt, isNull);
+
+      // Mark read, archive, then unarchive as read.
+      list = markInboxEntryRead(list, e1.id, now: baseNow);
+      list = archiveInboxEntry(list, e1.id, now: baseNow);
+      list = unarchiveInboxEntry(list, e1.id, now: baseNow);
+      expect(list[0].status, InboxItemStatus.read);
+      expect(list[0].archivedAt, isNull);
+
+      // Mark unread restores unread.
+      list = markInboxEntryUnread(list, e1.id);
+      expect(list[0].status, InboxItemStatus.unread);
+      expect(list[0].readAt, isNull);
+    });
+
+    test('auto-archives read+resolved entries after 1h since max(readAt, resolvedAt)', () {
+      final readAt = DateTime.utc(2026, 12, 5, 10, 30);
+      final resolvedAt = DateTime.utc(2026, 12, 5, 10, 0);
+      final readAndResolved = InboxEntry(
+        id: 'n1:t1:done:1',
+        nodeName: 'n1',
+        tab: 't1',
+        alertState: AgentState.done,
+        receivedAt: DateTime.utc(2026, 12, 5, 9, 55),
+        status: InboxItemStatus.read,
+        readAt: readAt,
+        resolvedAt: resolvedAt,
+      );
+      final unreadResolved = InboxEntry(
+        id: 'n1:t2:done:2',
+        nodeName: 'n1',
+        tab: 't2',
+        alertState: AgentState.done,
+        receivedAt: DateTime.utc(2026, 12, 5, 9, 0),
+        resolvedAt: DateTime.utc(2026, 12, 5, 9, 5),
+      );
+      final readUnresolved = InboxEntry(
+        id: 'n1:t3:error:3',
+        nodeName: 'n1',
+        tab: 't3',
+        alertState: AgentState.error,
+        receivedAt: DateTime.utc(2026, 12, 5, 9, 0),
+        status: InboxItemStatus.read,
+        readAt: DateTime.utc(2026, 12, 5, 9, 5),
+      );
+
+      // 59m after max(readAt, resolvedAt) -> NOT yet auto-archived.
+      final before = applyInboxHousekeeping(
+        [readAndResolved, unreadResolved, readUnresolved],
+        now: DateTime.utc(2026, 12, 5, 11, 29),
+      );
+      expect(
+        before.firstWhere((e) => e.id == readAndResolved.id).status,
+        InboxItemStatus.read,
+      );
+
+      // 60m after max(readAt, resolvedAt) -> auto-archived; others untouched.
+      final atOneHour = DateTime.utc(2026, 12, 5, 11, 30);
+      final after = applyInboxHousekeeping(
+        [readAndResolved, unreadResolved, readUnresolved],
+        now: atOneHour,
+      );
+      expect(
+        after.firstWhere((e) => e.id == readAndResolved.id).status,
+        InboxItemStatus.archived,
+      );
+      expect(
+        after.firstWhere((e) => e.id == readAndResolved.id).archivedAt,
+        atOneHour,
+      );
+      expect(
+        after.firstWhere((e) => e.id == unreadResolved.id).status,
+        InboxItemStatus.unread,
+      );
+      expect(
+        after.firstWhere((e) => e.id == readUnresolved.id).status,
+        InboxItemStatus.read,
+      );
+    });
+
+    test('auto-purges archived entries older than 7 days and caps archived count at 200', () {
+      final expired = InboxEntry(
+        id: 'n1:old:done:0',
+        nodeName: 'n1',
+        tab: 'old',
+        alertState: AgentState.done,
+        receivedAt: baseNow.subtract(const Duration(days: 8)),
+        status: InboxItemStatus.archived,
+        archivedAt: baseNow.subtract(const Duration(days: 7)),
+      );
+      final recentArchived = List<InboxEntry>.generate(
+        210,
+        (i) => InboxEntry(
+          id: 'n1:tab-$i:done:$i',
+          nodeName: 'n1',
+          tab: 'tab-$i',
+          alertState: AgentState.done,
+          receivedAt: baseNow.subtract(Duration(minutes: 210 - i)),
+          status: InboxItemStatus.archived,
+          archivedAt: baseNow.subtract(Duration(minutes: 210 - i)),
+        ),
+      );
+
+      final result = applyInboxHousekeeping(
+        [expired, ...recentArchived],
+        now: baseNow,
+      );
+
+      expect(result.any((e) => e.id == expired.id), isFalse);
+      expect(result, hasLength(kInboxArchivedMaxCount));
+      // Newest entry (tab-209) kept; oldest overflow (tab-0..tab-9) dropped.
+      expect(result.any((e) => e.tab == 'tab-209'), isTrue);
+      expect(result.any((e) => e.tab == 'tab-0'), isFalse);
+      expect(result.any((e) => e.tab == 'tab-10'), isTrue);
     });
   });
 
   group('formatCompactRelativeTime', () {
-    final now = DateTime.utc(2026, 12, 5, 12, 0, 0);
-
     test('returns empty string for empty or invalid input', () {
-      expect(formatCompactRelativeTime('', now: now), '');
-      expect(formatCompactRelativeTime('not-a-timestamp', now: now), '');
+      expect(formatCompactRelativeTime('', now: baseNow), '');
+      expect(formatCompactRelativeTime('not-a-timestamp', now: baseNow), '');
     });
 
     test('formats sub-minute, minutes, hours, and days', () {
       expect(
-        formatCompactRelativeTime('2026-12-05T12:00:30Z', now: now),
+        formatCompactRelativeTime('2026-12-05T12:00:30Z', now: baseNow),
         'now',
       );
       expect(
-        formatCompactRelativeTime('2026-12-05T11:59:20Z', now: now),
+        formatCompactRelativeTime('2026-12-05T11:59:20Z', now: baseNow),
         'now',
       );
       expect(
-        formatCompactRelativeTime('2026-12-05T11:48:00Z', now: now),
+        formatCompactRelativeTime('2026-12-05T11:48:00Z', now: baseNow),
         '12m',
       );
       expect(
-        formatCompactRelativeTime('2026-12-05T10:00:00Z', now: now),
+        formatCompactRelativeTime('2026-12-05T10:00:00Z', now: baseNow),
         '2h',
       );
       expect(
-        formatCompactRelativeTime('2026-12-02T12:00:00Z', now: now),
+        formatCompactRelativeTime('2026-12-02T12:00:00Z', now: baseNow),
         '3d',
       );
     });
   });
 
-  group('InboxAckRepository', () {
-    test('persists and isolates ack maps per room', () async {
+  group('KvInboxRepository', () {
+    test('persists and isolates InboxEntry lists per room', () async {
       final store = MemoryKvStore();
-      final repo = KvInboxAckRepository(store);
+      final repo = KvInboxRepository(store);
 
       expect(await repo.load('room-a'), isEmpty);
 
-      await repo.save('room-a', {'laptop:p1': '2026-12-05T10:00:00Z'});
-      await repo.save('room-b', {'gpu:p2': '2026-12-05T11:00:00Z'});
+      final entryA = InboxEntry(
+        id: 'workstation-a:p1:blocked:2026-12-05T10:00:00Z',
+        nodeName: 'workstation-a',
+        tab: 'p1',
+        alertState: AgentState.blocked,
+        blockedKind: AgentBlockedKind.permission,
+        title: 'Approve PR',
+        app: 'claude',
+        workspace: 'ws-1',
+        workspaceLabel: 'api',
+        cwdLabel: 'server',
+        msg: 'Run tests?',
+        since: '2026-12-05T10:00:00Z',
+        receivedAt: baseNow,
+        status: InboxItemStatus.read,
+        readAt: baseNow,
+      );
+      final entryB = InboxEntry(
+        id: 'devbox:p2:done:2026-12-05T11:00:00Z',
+        nodeName: 'devbox',
+        tab: 'p2',
+        alertState: AgentState.done,
+        since: '2026-12-05T11:00:00Z',
+        receivedAt: baseNow,
+      );
 
-      expect(await repo.load('room-a'), {'laptop:p1': '2026-12-05T10:00:00Z'});
-      expect(await repo.load('room-b'), {'gpu:p2': '2026-12-05T11:00:00Z'});
+      await repo.save('room-a', [entryA]);
+      await repo.save('room-b', [entryB]);
 
-      await repo.save('room-a', const <String, String>{});
+      expect(await repo.load('room-a'), [entryA]);
+      expect(await repo.load('room-b'), [entryB]);
+
+      await repo.save('room-a', const <InboxEntry>[]);
       expect(await repo.load('room-a'), isEmpty);
-      expect(await repo.load('room-b'), {'gpu:p2': '2026-12-05T11:00:00Z'});
+      expect(await repo.load('room-b'), [entryB]);
 
-      await repo.save('room-b', const <String, String>{});
-      expect(await store.read(KvInboxAckRepository.acksKey), isNull);
+      await repo.save('room-b', const <InboxEntry>[]);
+      expect(await store.read(KvInboxRepository.storageKey), isNull);
     });
 
     test('degrades cleanly on malformed JSON', () async {
       final store = MemoryKvStore();
-      await store.write(KvInboxAckRepository.acksKey, '{not valid json');
-      final repo = KvInboxAckRepository(store);
+      await store.write(KvInboxRepository.storageKey, '{not valid json');
+      final repo = KvInboxRepository(store);
 
       expect(await repo.load('room-a'), isEmpty);
     });

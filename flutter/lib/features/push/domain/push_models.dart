@@ -173,3 +173,115 @@ class PushTapPayload {
   @override
   int get hashCode => Object.hash(node, tab, state, since, room, id);
 }
+
+/// A decrypted push alert persisted by the iOS NotificationService extension
+/// while the app was backgrounded or terminated, drained via
+/// `PushService.drainDeliveredAlerts()`.
+@immutable
+class DeliveredPushAlert {
+  const DeliveredPushAlert({
+    required this.id,
+    required this.room,
+    required this.node,
+    required this.tab,
+    required this.state,
+    this.kind,
+    this.title = '',
+    this.app = '',
+    this.workspace = '',
+    this.workspaceLabel = '',
+    this.cwdLabel = '',
+    this.msg = '',
+    this.since = '',
+    this.receivedAt,
+  });
+
+  final String id;
+  final String room;
+  final String node;
+  final String tab;
+  final String state;
+  final String? kind;
+  final String title;
+  final String app;
+  final String workspace;
+  final String workspaceLabel;
+  final String cwdLabel;
+  final String msg;
+  final String since;
+  final DateTime? receivedAt;
+
+  static DeliveredPushAlert? fromWire(Object? raw) {
+    if (raw is! Map) return null;
+    String str(String key) {
+      final v = raw[key];
+      return v is String ? v.trim() : '';
+    }
+
+    final id = str('id');
+    final room = str('room');
+    final node = str('node');
+    final tab = str('tab');
+    final state = str('state');
+    if (room.isEmpty || node.isEmpty || tab.isEmpty || state.isEmpty) {
+      return null;
+    }
+    final rawKind = str('kind');
+    final rawReceivedAt = str('received_at');
+    final receivedAt = rawReceivedAt.isEmpty
+        ? null
+        : DateTime.tryParse(rawReceivedAt)?.toUtc();
+    return DeliveredPushAlert(
+      id: id,
+      room: room,
+      node: node,
+      tab: tab,
+      state: state,
+      kind: rawKind.isEmpty ? null : rawKind,
+      title: str('title'),
+      app: str('app'),
+      workspace: str('workspace'),
+      workspaceLabel: str('workspace_label'),
+      cwdLabel: str('cwd_label'),
+      msg: str('msg'),
+      since: str('since'),
+      receivedAt: receivedAt,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is DeliveredPushAlert &&
+      other.id == id &&
+      other.room == room &&
+      other.node == node &&
+      other.tab == tab &&
+      other.state == state &&
+      other.kind == kind &&
+      other.title == title &&
+      other.app == app &&
+      other.workspace == workspace &&
+      other.workspaceLabel == workspaceLabel &&
+      other.cwdLabel == cwdLabel &&
+      other.msg == msg &&
+      other.since == since &&
+      other.receivedAt == receivedAt;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    room,
+    node,
+    tab,
+    state,
+    kind,
+    title,
+    app,
+    workspace,
+    workspaceLabel,
+    cwdLabel,
+    msg,
+    since,
+    receivedAt,
+  );
+}

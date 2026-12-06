@@ -22,6 +22,14 @@ final class NotificationService: UNNotificationServiceExtension {
       return
     }
 
+    _ = PushInboxQueueStore.enqueue(
+      DeliveredPushAlert.from(
+        envelope: envelope,
+        agent: presentation.agent,
+        receivedAt: Date()
+      )
+    )
+
     bestAttempt.title = presentation.title
     bestAttempt.subtitle = presentation.subtitle
     bestAttempt.body = presentation.body

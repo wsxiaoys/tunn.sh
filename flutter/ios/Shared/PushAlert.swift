@@ -109,6 +109,106 @@ struct PushAlertPresentation: Equatable {
   let agent: PushAlertAgent
 }
 
+/// Decrypted push alert persisted by the NotificationService extension into
+/// the shared Keychain inbox queue (`sh.tunn.push.inbox`) for the main app to
+/// drain into its persistent Inbox on launch or foreground resume.
+struct DeliveredPushAlert: Codable, Equatable {
+  let id: String
+  let room: String
+  let node: String
+  let tab: String
+  let state: String
+  let kind: String?
+  let title: String
+  let app: String
+  let workspace: String
+  let workspaceLabel: String
+  let cwdLabel: String
+  let msg: String
+  let since: String
+  let receivedAt: String
+
+  enum CodingKeys: String, CodingKey {
+    case id
+    case room
+    case node
+    case tab
+    case state
+    case kind
+    case title
+    case app
+    case workspace
+    case workspaceLabel = "workspace_label"
+    case cwdLabel = "cwd_label"
+    case msg
+    case since
+    case receivedAt = "received_at"
+  }
+
+  static func from(
+    envelope: PushAlertEnvelope,
+    agent: PushAlertAgent,
+    receivedAt: Date = Date()
+  ) -> DeliveredPushAlert {
+    DeliveredPushAlert(
+      id: envelope.id,
+      room: envelope.room,
+      node: envelope.node,
+      tab: agent.tab,
+      state: agent.state,
+      kind: agent.kind,
+      title: agent.title ?? "",
+      app: agent.app ?? "",
+      workspace: agent.workspace ?? "",
+      workspaceLabel: agent.workspaceLabel ?? "",
+      cwdLabel: agent.cwdLabel ?? "",
+      msg: agent.msg ?? "",
+      since: agent.since ?? "",
+      receivedAt: formatTimestamp(receivedAt)
+    )
+  }
+
+  func toWireDictionary() -> [String: Any] {
+    var dict: [String: Any] = [
+      "id": id,
+      "room": room,
+      "node": node,
+      "tab": tab,
+      "state": state,
+      "title": title,
+      "app": app,
+      "workspace": workspace,
+      "workspace_label": workspaceLabel,
+      "cwd_label": cwdLabel,
+      "msg": msg,
+      "since": since,
+      "received_at": receivedAt,
+    ]
+    if let kind = kind, !kind.isEmpty {
+      dict["kind"] = kind
+    }
+    return dict
+  }
+
+  static func formatTimestamp(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    return formatter.string(from: date)
+  }
+
+  static func parseTimestamp(_ value: String) -> Date? {
+    let withFrac = ISO8601DateFormatter()
+    withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = withFrac.date(from: value) {
+      return date
+    }
+    let plain = ISO8601DateFormatter()
+    plain.formatOptions = [.withInternetDateTime]
+    return plain.date(from: value)
+  }
+}
+
 private let alertDomainPrefix = "tunn-alert-v1:"
 private let alertDEKInfo = Data("tunn-alert-dek-v1".utf8)
 private let wrappedDEKByteLength = 32 + 12 + 32 + 16 // ephPub(32) || nonce(12) || dek(32) || tag(16)

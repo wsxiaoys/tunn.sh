@@ -7,8 +7,9 @@ import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/room/data/inbox_ack_repository.dart';
-import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
+import 'package:conduit/features/room/data/inbox_repository.dart';
+import 'package:conduit/features/room/domain/inbox.dart';
+import 'package:conduit/features/room/domain/inbox_repository.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -190,7 +191,7 @@ void main() {
     required TerminalWorkspaceController workspaceController,
     required SshTerminalRepository terminalRepository,
     required AppLockController lockController,
-    InboxAckRepository? ackRepository,
+    InboxRepository? inboxRepository,
     RoomWatchSource? roomWatch,
     Duration autoDismissAfter = const Duration(seconds: 5),
   }) async {
@@ -204,7 +205,7 @@ void main() {
           lockController: lockController,
           sftpRepository: NoNetworkSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          inboxAckRepository: ackRepository,
+          inboxRepository: inboxRepository,
           roomWatch: roomWatch,
           alertAutoDismissAfter: autoDismissAfter,
           clock: () => DateTime.utc(2026, 12, 6, 9, 10),
@@ -489,9 +490,9 @@ void main() {
   );
 
   testWidgets(
-    'swipe-up and auto-dismiss hide banner without acking Inbox items',
+    'swipe-up and auto-dismiss hide banner without marking Inbox items read',
     (tester) async {
-      final ackRepo = KvInboxAckRepository(MemoryKvStore());
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
       final client = _MutableRoomClient(_buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -509,7 +510,7 @@ void main() {
         workspaceController: workspace,
         terminalRepository: NoNetworkTerminalRepository(),
         lockController: lock,
-        ackRepository: ackRepo,
+        inboxRepository: inboxRepo,
       );
 
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
@@ -574,8 +575,13 @@ void main() {
       await settle(tester);
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
 
-      // Neither swipe-up nor auto-dismiss acked the Inbox items!
-      expect(await ackRepo.load('room-a'), isEmpty);
+      // Neither swipe-up nor auto-dismiss marked the Inbox items read!
+      final persisted = await inboxRepo.load('room-a');
+      expect(persisted, hasLength(2));
+      expect(
+        persisted.every((entry) => entry.status == InboxItemStatus.unread),
+        isTrue,
+      );
       await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
       await settle(tester);
       expect(
@@ -689,9 +695,9 @@ void main() {
   );
 
   testWidgets(
-    'viewing a done tab in TerminalPage auto-acks it in Inbox; error is NOT auto-acked',
+    'viewing a tab in TerminalPage auto-marks matching unread Inbox entries read',
     (tester) async {
-      final ackRepo = KvInboxAckRepository(MemoryKvStore());
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
       final client = _MutableRoomClient(
         _buildRoom(
           workstationAgents: const [
@@ -739,7 +745,7 @@ void main() {
         workspaceController: workspace,
         terminalRepository: repo,
         lockController: lock,
-        ackRepository: ackRepo,
+        inboxRepository: inboxRepo,
       );
 
       // Initially Inbox has both done and error (badge = 2).
@@ -752,8 +758,8 @@ void main() {
         findsOneWidget,
       );
 
-      // Open workstation-a from Room tab (NOT tapping the Inbox done row) ->
-      // TerminalPage lands on active tab `pane-done` and auto-acks it!
+      // Open workstation-a from Room tab -> TerminalPage lands on `pane-done`
+      // and auto-marks `pane-done` as read while `pane-err` stays unread.
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
       await settle(tester);
       await tester.tap(find.byKey(const ValueKey('node-status-dot')).first);
@@ -761,32 +767,44 @@ void main() {
       expect(find.byType(TerminalPage), findsOneWidget);
       expect(workspace.activeSession?.activeTab?.id, 'pane-done');
 
-      // Persisted ack contains ONLY pane-done.
-      expect(await ackRepo.load('room-a'), {
-        'workstation-a:pane-done': '2026-12-06T09:01:00Z',
-      });
+      final afterFirst = await inboxRepo.load('room-a');
+      expect(
+        afterFirst.firstWhere((e) => e.tab == 'pane-done').status,
+        InboxItemStatus.read,
+      );
+      expect(
+        afterFirst.firstWhere((e) => e.tab == 'pane-err').status,
+        InboxItemStatus.unread,
+      );
 
-      // Switch inside TerminalPage to `pane-err` -> error must NOT auto-ack!
+      // Switching to `pane-err` marks `pane-err` read once the tab switch finishes.
       await workspace.activeSession!.selectTab('pane-err');
+      await tester.pump(const Duration(milliseconds: 600));
       await settle(tester);
       expect(workspace.activeSession?.activeTab?.id, 'pane-err');
-      expect(await ackRepo.load('room-a'), {
-        'workstation-a:pane-done': '2026-12-06T09:01:00Z',
-      });
+      final afterSecond = await inboxRepo.load('room-a');
+      expect(
+        afterSecond.firstWhere((e) => e.tab == 'pane-err').status,
+        InboxItemStatus.read,
+      );
 
-      // Pop back to Inbox -> pane-done is gone, pane-err remains!
+      // Pop back to Inbox -> both remain visible in Inbox (as read), while
+      // Unread filter is empty.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await settle(tester);
       await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
       await settle(tester);
       expect(
         find.byKey(const ValueKey('inbox-item:workstation-a:pane-done')),
-        findsNothing,
+        findsOneWidget,
       );
       expect(
         find.byKey(const ValueKey('inbox-item:workstation-a:pane-err')),
         findsOneWidget,
       );
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-unread')));
+      await settle(tester);
+      expect(find.text('All caught up'), findsOneWidget);
     },
   );
 
@@ -964,9 +982,9 @@ void main() {
   );
 
   testWidgets(
-    'jumping straight to another tab on an existing session does not falsely auto-ack an unviewed done tab',
+    'jumping straight to another tab on an existing session does not falsely auto-read an unviewed done tab',
     (tester) async {
-      final ackRepo = KvInboxAckRepository(MemoryKvStore());
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
       final session = _AuxTerminalSession(
         const TermState(
           muxer: 'rex',
@@ -1015,7 +1033,7 @@ void main() {
         workspaceController: workspace,
         terminalRepository: termRepo,
         lockController: lock,
-        ackRepository: ackRepo,
+        inboxRepository: inboxRepo,
       );
 
       // Open workstation-a (connects session on pane-done), then go back home.
@@ -1061,8 +1079,12 @@ void main() {
       await settle(tester);
       expect(workspace.activeSession?.activeTab?.id, 'pane-2');
 
-      // `pane-done` must NOT have been falsely auto-acked!
-      expect(await ackRepo.load('room-a'), isEmpty);
+      // `pane-done` must NOT have been falsely auto-read!
+      final persisted = await inboxRepo.load('room-a');
+      expect(
+        persisted.firstWhere((e) => e.tab == 'pane-done').status,
+        InboxItemStatus.unread,
+      );
     },
   );
 
@@ -1141,9 +1163,9 @@ void main() {
   );
 
   testWidgets(
-    'in-flight done snapshot arriving while backgrounded or locked does NOT auto-ack active TerminalPage tab',
+    'in-flight done snapshot arriving while backgrounded or locked does NOT auto-read active TerminalPage tab',
     (tester) async {
-      final ackRepo = KvInboxAckRepository(MemoryKvStore());
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
       final initialRoom = _buildRoom(
         workstationAgents: const [
           RoomAgent(
@@ -1176,7 +1198,7 @@ void main() {
         workspaceController: workspace,
         terminalRepository: termRepo,
         lockController: lock,
-        ackRepository: ackRepo,
+        inboxRepository: inboxRepo,
       );
 
       // Open workstation-a:pane-1 in TerminalPage.
@@ -1222,8 +1244,12 @@ void main() {
       );
       await settle(tester);
 
-      // Must NOT have auto-acked while backgrounded!
-      expect(await ackRepo.load('room-a'), isEmpty);
+      // Must NOT have auto-read while backgrounded!
+      expect(
+        (await inboxRepo.load('room-a'))
+            .every((e) => e.status == InboxItemStatus.unread),
+        isTrue,
+      );
 
       // Resume to a working state (paused -> hidden -> inactive -> resumed),
       // then lock and deliver done while locked.
@@ -1248,8 +1274,14 @@ void main() {
       );
       await settle(tester);
 
-      // Must NOT have auto-acked while locked either!
-      expect(await ackRepo.load('room-a'), isEmpty);
+      // Must NOT have auto-read the new done entry while locked either!
+      final afterLock = await inboxRepo.load('room-a');
+      expect(
+        afterLock
+            .firstWhere((e) => e.since == '2026-12-06T09:06:00Z')
+            .status,
+        InboxItemStatus.unread,
+      );
     },
   );
 
@@ -1479,9 +1511,9 @@ void main() {
   );
 
   testWidgets(
-    'popping TerminalPage while a tab switch is in progress over a done tab does NOT falsely auto-ack the done tab',
+    'popping TerminalPage while a tab switch is in progress over a done tab does NOT falsely auto-read the done tab',
     (tester) async {
-      final ackRepo = KvInboxAckRepository(MemoryKvStore());
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
       final selectGate = Completer<void>();
       final session = _AuxTerminalSession(
         const TermState(
@@ -1534,7 +1566,7 @@ void main() {
         workspaceController: workspace,
         terminalRepository: termRepo,
         lockController: lock,
-        ackRepository: ackRepo,
+        inboxRepository: inboxRepo,
       );
 
       // Connect session on pane-done while still working, then exit.
@@ -1607,11 +1639,15 @@ void main() {
       expect(workspace.activeSession?.activeTab?.id, 'pane-done');
 
       // Pop TerminalPage BEFORE the target tab arrives: cancelTabSwitch() must
-      // NOT trigger _maybeAutoAckViewedDoneTab() while exiting!
+      // NOT trigger _maybeAutoReadViewedTab() while exiting!
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await settle(tester);
 
-      expect(await ackRepo.load('room-a'), isEmpty);
+      final persisted = await inboxRepo.load('room-a');
+      expect(
+        persisted.firstWhere((e) => e.tab == 'pane-done').status,
+        InboxItemStatus.unread,
+      );
     },
   );
 }

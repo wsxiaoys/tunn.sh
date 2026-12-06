@@ -1,0 +1,464 @@
+import 'dart:async';
+
+import 'package:conduit/app/inbox_coordinator.dart';
+import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/push/domain/push_models.dart';
+import 'package:conduit/features/push/domain/push_service.dart';
+import 'package:conduit/features/push/presentation/push_controller.dart';
+import 'package:conduit/features/room/data/inbox_repository.dart';
+import 'package:conduit/features/room/domain/inbox.dart';
+import 'package:conduit/features/room/domain/inbox_repository.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../features/push/push_controller_test.dart';
+import '../support/test_doubles.dart';
+
+class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
+  _AuxTerminalSession(this.state);
+
+  TermState state;
+
+  @override
+  Future<TermState?> fetchState() async => state;
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? cwd,
+    String? harness,
+    String? prompt,
+  }) async => state;
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
+
+  @override
+  Future<SftpSession> openSftp() async => throw UnimplementedError();
+
+  @override
+  Future<void> focus() async {}
+
+  @override
+  Future<void> blur() async {}
+
+  @override
+  void resetCtrlBackoff() {}
+}
+
+class _SingleSessionTerminalRepo implements SshTerminalRepository {
+  _SingleSessionTerminalRepo(this.session);
+
+  final FakeTerminalSession session;
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+  }) async => session;
+}
+
+class _DelayedInboxRepository implements InboxRepository {
+  final Completer<List<InboxEntry>> loadCompleter =
+      Completer<List<InboxEntry>>();
+  final List<List<InboxEntry>> saved = [];
+
+  @override
+  Future<List<InboxEntry>> load(String roomId) => loadCompleter.future;
+
+  @override
+  Future<void> save(String roomId, List<InboxEntry> entries) async {
+    saved.add(List<InboxEntry>.from(entries));
+  }
+}
+
+class _NoopPushRelayClient implements PushRelayClient {
+  @override
+  Future<void> registerToken({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    required String env,
+    required String token,
+  }) async {}
+
+  @override
+  Future<void> unregister({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) async {}
+}
+
+void main() {
+  final baseNow = DateTime.utc(2026, 12, 6, 12);
+
+  group('InboxCoordinator', () {
+    test('loads persisted entries, reconciles with room, supports manual actions, and clears on needsSetup', () async {
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+      final persistedDone = InboxEntry(
+        id: 'workstation-a:tab-old:done:2026-12-06T11:30:00Z',
+        nodeName: 'workstation-a',
+        tab: 'tab-old',
+        alertState: AgentState.done,
+        title: 'Old build',
+        since: '2026-12-06T11:30:00Z',
+        receivedAt: DateTime.utc(2026, 12, 6, 11, 30),
+        status: InboxItemStatus.read,
+        readAt: DateTime.utc(2026, 12, 6, 11, 35),
+      );
+      await repo.save('room-1', [persistedDone]);
+
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-blk',
+                title: 'Approve tool',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-06T11:55:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-err',
+                title: 'Tests failed',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-06T11:58:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final now = baseNow;
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+        clock: () => now,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(coordinator.entries, hasLength(3));
+      expect(coordinator.badgeCount, 2);
+
+      // tab-old was no longer live -> resolvedAt stamped.
+      final oldEntry = coordinator.entries.firstWhere(
+        (e) => e.tab == 'tab-old',
+      );
+      expect(oldEntry.resolvedAt, baseNow);
+
+      // Manual markRead / markUnread / archive (blocked cannot archive).
+      final proj = coordinator.project(room);
+      final blkItem = proj.inboxItems.firstWhere((i) => i.entry.tab == 'tab-blk');
+      final errItem = proj.inboxItems.firstWhere((i) => i.entry.tab == 'tab-err');
+
+      coordinator.archive(blkItem);
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-blk').status,
+        InboxItemStatus.unread,
+      );
+
+      coordinator.markAllRead();
+      // Live read blocked still counts toward badge!
+      expect(coordinator.badgeCount, 1);
+
+      coordinator.archiveReadResolved();
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-old').status,
+        InboxItemStatus.archived,
+      );
+
+      coordinator.unarchive(
+        coordinator.project(room).archivedItems.single,
+        asUnread: true,
+      );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-old').status,
+        InboxItemStatus.unread,
+      );
+
+      coordinator.archive(errItem);
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-err').status,
+        InboxItemStatus.archived,
+      );
+
+      // Disconnect -> needsSetup clears in-memory entries.
+      await roomController.disconnect();
+      coordinator.sync();
+      expect(coordinator.entries, isEmpty);
+      expect(coordinator.badgeCount, 0);
+    });
+
+    test('drains delivered push alerts and deduplicates against live entries', () async {
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-live',
+                title: 'Live blocker',
+                status: AgentStatus(state: AgentState.blocked),
+                since: '2026-12-06T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-bg',
+                title: 'Recovered worker',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:59:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = FakePushService(
+        deliveredAlerts: [
+          // Duplicate of live tab-live
+          DeliveredPushAlert(
+            id: 'env-dup',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-live',
+            state: 'blocked',
+            since: '2026-12-06T11:50:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2),
+          ),
+          // Background alert whose agent already recovered to working
+          DeliveredPushAlert(
+            id: 'env-bg',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-bg',
+            state: 'error',
+            title: 'Recovered worker',
+            msg: 'Build failed',
+            since: '2026-12-06T11:45:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 45, 2),
+          ),
+        ],
+      );
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(pushService.drainDeliveredAlertsCalls, 1);
+      expect(coordinator.entries, hasLength(2));
+      final bg = coordinator.entries.firstWhere((e) => e.tab == 'tab-bg');
+      expect(bg.status, InboxItemStatus.unread);
+      expect(bg.resolvedAt, baseNow);
+      expect(await repo.load('room-1'), hasLength(2));
+    });
+
+    test('maybeAutoReadViewedTab marks unread entries for active tab read only when terminal is actively viewed', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-done',
+                title: 'Finished',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-other',
+                title: 'Other',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-06T11:51:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+
+      final auxSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab-done', title: 'Finished', active: true),
+            TerminalTab(id: 'tab-other', title: 'Other'),
+          ],
+        ),
+      );
+      final workspace = TerminalWorkspaceController(
+        _SingleSessionTerminalRepo(auxSession),
+      );
+      addTearDown(workspace.dispose);
+      final session = workspace.open(roomController.hostFor(room.nodes.single));
+      await session.connect();
+      await Future<void>.delayed(Duration.zero);
+
+      var viewing = false;
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => viewing,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      expect(coordinator.badgeCount, 2);
+
+      // Not viewing -> stays unread.
+      coordinator.maybeAutoReadViewedTab();
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-done').status,
+        InboxItemStatus.unread,
+      );
+
+      // Actively viewing -> tab-done becomes read, tab-other stays unread.
+      viewing = true;
+      coordinator.maybeAutoReadViewedTab();
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-done').status,
+        InboxItemStatus.read,
+      );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-other').status,
+        InboxItemStatus.unread,
+      );
+    });
+
+    test('in-flight load merges entries without losing earlier persisted items', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-1',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final delayedRepo = _DelayedInboxRepository();
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: delayedRepo,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      final historical = InboxEntry(
+        id: 'workstation-a:tab-0:error:2026-12-06T11:00:00Z',
+        nodeName: 'workstation-a',
+        tab: 'tab-0',
+        alertState: AgentState.error,
+        since: '2026-12-06T11:00:00Z',
+        receivedAt: DateTime.utc(2026, 12, 6, 11),
+      );
+      delayedRepo.loadCompleter.complete([historical]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(coordinator.entries, hasLength(2));
+      expect(coordinator.entries.any((e) => e.tab == 'tab-0'), isTrue);
+      expect(coordinator.entries.any((e) => e.tab == 'tab-1'), isTrue);
+      expect(delayedRepo.saved, isNotEmpty);
+    });
+  });
+}
