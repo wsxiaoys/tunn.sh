@@ -11,8 +11,8 @@ description: >-
 
 # Developing tunn.sh
 
-The loop: **request → (optional milestone) → worktree → implement in a
-subagent → independent review & QA gate → pull request.**
+The loop: **request → (optional milestone) → worktree → [implement subagent ↔
+independent review subagent] until clean + QA gate → pull request.**
 
 ## 1. Accept the request
 
@@ -58,13 +58,18 @@ Trivial edits — a doc line, a one-file fix — can be made inline.
 Before opening (or merging) the PR on any non-trivial change, run two explicit
 checks — do not wait for the user to ask:
 
-### Independent review subagent
+### Independent review subagent (loop until clean)
 
 After implementation and unit tests pass, launch a **separate, fresh subagent**
 (not the implementer) against the worktree diff (`git diff master...HEAD`). Ask
 it to review critically for correctness, regressions, edge cases, boundary /
-dependency leaks, and missing tests. Fix real findings before reporting the PR.
-Skip only for trivial doc or one-line edits.
+dependency leaks, and missing tests.
+
+**Treat `implement subagent → review subagent` as a loop:** if the review finds
+real issues, fix them (via the implementer or inline for small tweaks), re-run
+tests, and run another independent review pass on the updated diff. Repeat until
+the review comes back clean with no blocking findings — do not open or merge the
+PR with unresolved review issues. Skip only for trivial doc or one-line edits.
 
 ### Cross-stack QA (`qaharness`) decision
 
