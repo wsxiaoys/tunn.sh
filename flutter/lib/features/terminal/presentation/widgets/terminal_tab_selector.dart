@@ -4,6 +4,7 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -28,9 +29,6 @@ const terminalTabSelectorKey = Key('terminalTabSelector');
 
 /// The sheet's footer action that opens the in-sheet New tab configurator.
 const terminalTabSelectorNewTabKey = Key('terminalTabSelectorNewTab');
-
-/// The sheet's footer 1-tap quick Plain shell button.
-const terminalTabSelectorQuickShellKey = Key('terminalTabSelectorQuickShell');
 
 /// The sheet's footer 1-tap quick default-Agent button.
 const terminalTabSelectorQuickAgentKey = Key('terminalTabSelectorQuickAgent');
@@ -720,7 +718,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
     final hairline = palette.hairlineFor(brightness);
 
     final tabs = session.tabs;
@@ -793,45 +790,26 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Row(
               children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      _QuickLaunchButton(
-                        key: terminalTabSelectorQuickShellKey,
-                        icon: Icons.terminal_rounded,
-                        label: 'Shell',
-                        palette: palette,
-                        brightness: brightness,
-                        onTap: () => _launch(
-                          harness: '',
-                          workspace: _quickLaunchWorkspace(),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: _QuickLaunchButton(
-                          key: terminalTabSelectorQuickAgentKey,
-                          icon: Icons.auto_awesome_rounded,
-                          label: defaultAgent.label,
-                          accented: true,
-                          palette: palette,
-                          brightness: brightness,
-                          onTap: () => _launch(
-                            harness: defaultAgent.harness,
-                            workspace: _quickLaunchWorkspace(),
-                          ),
-                        ),
-                      ),
-                    ],
+                Flexible(
+                  child: _QuickLaunchButton(
+                    key: terminalTabSelectorQuickAgentKey,
+                    harness: defaultAgent.harness,
+                    label: defaultAgent.label,
+                    palette: palette,
+                    brightness: brightness,
+                    onTap: () => _launch(
+                      harness: defaultAgent.harness,
+                      workspace: _quickLaunchWorkspace(),
+                    ),
                   ),
                 ),
-                const SizedBox(width: 6),
+                const Spacer(),
                 TextButton(
                   key: terminalTabSelectorNewTabKey,
                   onPressed: () =>
                       _openNewTabView(workspace: _quickLaunchWorkspace()),
                   style: TextButton.styleFrom(
-                    foregroundColor: accent,
+                    foregroundColor: foreground,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
                       vertical: 8,
@@ -846,11 +824,15 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                         _supportsCwd ? 'New in…' : 'New…',
                         style: const TextStyle(
                           fontSize: 13,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                       const SizedBox(width: 2),
-                      const Icon(Icons.chevron_right_rounded, size: 18),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: muted,
+                      ),
                     ],
                   ),
                 ),
@@ -868,7 +850,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
+    final canvas = palette.canvasFor(brightness);
     final hairline = palette.hairlineFor(brightness);
 
     final choices = _harnessChoices(session);
@@ -949,20 +931,16 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
-                      _ChoiceChip(
-                        key: terminalNewTabHarnessKey(''),
-                        icon: Icons.terminal_rounded,
-                        label: 'Shell',
-                        selected: effectiveHarness.isEmpty,
-                        palette: palette,
-                        brightness: brightness,
-                        onTap: () => setState(() => _selectedHarness = ''),
-                      ),
                       for (final choice in choices) ...[
-                        const SizedBox(width: 8),
                         _ChoiceChip(
                           key: terminalNewTabHarnessKey(choice.harness),
-                          icon: Icons.auto_awesome_rounded,
+                          leading: AgentHarnessIcon(
+                            harness: choice.harness,
+                            size: 15,
+                            color: effectiveHarness == choice.harness
+                                ? foreground
+                                : muted,
+                          ),
                           label: choice.label,
                           selected: effectiveHarness == choice.harness,
                           palette: palette,
@@ -970,7 +948,21 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                           onTap: () =>
                               setState(() => _selectedHarness = choice.harness),
                         ),
+                        const SizedBox(width: 8),
                       ],
+                      _ChoiceChip(
+                        key: terminalNewTabHarnessKey(''),
+                        leading: AgentHarnessIcon(
+                          harness: '',
+                          size: 15,
+                          color: effectiveHarness.isEmpty ? foreground : muted,
+                        ),
+                        label: 'Shell',
+                        selected: effectiveHarness.isEmpty,
+                        palette: palette,
+                        brightness: brightness,
+                        onTap: () => setState(() => _selectedHarness = ''),
+                      ),
                     ],
                   ),
                 ),
@@ -1018,7 +1010,9 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                             ),
                             focusedBorder: OutlineInputBorder(
                               borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(color: accent),
+                              borderSide: BorderSide(
+                                color: foreground.withValues(alpha: 0.55),
+                              ),
                             ),
                           ),
                         ),
@@ -1030,7 +1024,11 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                           FocusScope.of(context).unfocus();
                           setState(() => _view = _TabSelectorView.browseFolder);
                         },
-                        icon: const Icon(Icons.folder_open_rounded, size: 16),
+                        icon: Icon(
+                          Icons.folder_open_rounded,
+                          size: 16,
+                          color: muted,
+                        ),
                         label: const Text('Browse'),
                         style: OutlinedButton.styleFrom(
                           foregroundColor: foreground,
@@ -1117,8 +1115,8 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
               key: terminalNewTabSubmitKey,
               onPressed: _submitNewTab,
               style: FilledButton.styleFrom(
-                backgroundColor: accent,
-                foregroundColor: palette.onAccentFor(brightness),
+                backgroundColor: foreground,
+                foregroundColor: canvas,
                 minimumSize: const Size.fromHeight(44),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(10),
@@ -1165,60 +1163,53 @@ class _SectionLabel extends StatelessWidget {
 
 class _QuickLaunchButton extends StatelessWidget {
   const _QuickLaunchButton({
-    required this.icon,
+    required this.harness,
     required this.label,
     required this.palette,
     required this.brightness,
     required this.onTap,
-    this.accented = false,
     super.key,
   });
 
-  final IconData icon;
+  final String harness;
   final String label;
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback onTap;
-  final bool accented;
 
   @override
   Widget build(BuildContext context) {
-    final accent = palette.accentFor(brightness);
     final foreground = palette.foregroundFor(brightness);
-    final hairline = palette.hairlineFor(brightness);
+    final border = palette.borderFor(brightness);
     return Material(
-      color: accented
-          ? accent.withValues(alpha: 0.14)
-          : palette.panelElevatedFor(brightness),
+      color: palette.panelElevatedFor(brightness),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(8),
-        side: BorderSide(
-          color: accented ? accent.withValues(alpha: 0.5) : hairline,
-        ),
+        side: BorderSide(color: border),
       ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                icon,
-                size: 16,
-                color: accented ? accent : foreground,
+              AgentHarnessIcon(
+                harness: harness,
+                size: 15,
+                color: foreground,
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 7),
               Flexible(
                 child: Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    color: accented ? accent : foreground,
+                    color: foreground,
                     fontSize: 13,
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
@@ -1237,12 +1228,12 @@ class _ChoiceChip extends StatelessWidget {
     required this.palette,
     required this.brightness,
     required this.onTap,
-    this.icon,
+    this.leading,
     this.compact = false,
     super.key,
   });
 
-  final IconData? icon;
+  final Widget? leading;
   final String label;
   final bool selected;
   final bool compact;
@@ -1252,18 +1243,17 @@ class _ChoiceChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = palette.accentFor(brightness);
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
     final hairline = palette.hairlineFor(brightness);
     return Material(
       color: selected
-          ? accent.withValues(alpha: 0.16)
+          ? foreground.withValues(alpha: 0.14)
           : palette.panelElevatedFor(brightness),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(8),
         side: BorderSide(
-          color: selected ? accent : hairline,
+          color: selected ? foreground.withValues(alpha: 0.65) : hairline,
         ),
       ),
       clipBehavior: Clip.antiAlias,
@@ -1277,25 +1267,21 @@ class _ChoiceChip extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (icon != null) ...[
-                Icon(
-                  icon,
-                  size: 15,
-                  color: selected ? accent : muted,
-                ),
-                const SizedBox(width: 6),
+              if (leading != null) ...[
+                leading!,
+                const SizedBox(width: 7),
               ],
               Text(
                 label,
                 style: TextStyle(
-                  color: selected ? accent : foreground,
+                  color: selected ? foreground : muted,
                   fontSize: compact ? 12 : 13,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                 ),
               ),
               if (selected && !compact) ...[
                 const SizedBox(width: 5),
-                Icon(Icons.check_rounded, size: 15, color: accent),
+                Icon(Icons.check_rounded, size: 15, color: foreground),
               ],
             ],
           ),
@@ -1401,7 +1387,10 @@ class _WorkspaceHeader extends StatelessWidget {
             visualDensity: VisualDensity.compact,
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            icon: Icon(Icons.add_rounded, color: palette.accentFor(brightness)),
+            icon: Icon(
+              Icons.add_rounded,
+              color: palette.mutedForegroundFor(brightness),
+            ),
           ),
         ],
       ),
@@ -1426,7 +1415,6 @@ class _TabRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = palette.accentFor(brightness);
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
     final title = tab.title.isEmpty ? tab.id : tab.title;
@@ -1455,12 +1443,12 @@ class _TabRow extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 2),
         child: Material(
           color: tab.active
-              ? accent.withValues(alpha: 0.14)
+              ? foreground.withValues(alpha: 0.08)
               : Colors.transparent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
             side: tab.active
-                ? BorderSide(color: accent.withValues(alpha: 0.55))
+                ? BorderSide(color: foreground.withValues(alpha: 0.28))
                 : BorderSide.none,
           ),
           clipBehavior: Clip.antiAlias,
@@ -1477,7 +1465,7 @@ class _TabRow extends StatelessWidget {
                         ? Icons.radio_button_checked_rounded
                         : Icons.tab_rounded,
                     size: 18,
-                    color: tab.active ? accent : muted,
+                    color: tab.active ? foreground : muted,
                   ),
                   const SizedBox(width: 12),
                   Expanded(

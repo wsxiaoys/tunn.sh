@@ -320,9 +320,9 @@ void main() {
       await tester.pumpAndSettle();
 
       // The footer quick-launch bar stays visible even on a grouped list.
-      expect(find.byKey(terminalTabSelectorQuickShellKey), findsOneWidget);
       expect(find.byKey(terminalTabSelectorQuickAgentKey), findsOneWidget);
       expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
+      expect(find.text('Shell'), findsNothing);
 
       await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('webapp')));
       await tester.pumpAndSettle();
@@ -346,7 +346,7 @@ void main() {
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
 
-    testWidgets('footer quick buttons open Shell and default Agent in 1 tap', (
+    testWidgets('footer quick button opens default Agent in 1 tap (no Shell)', (
       tester,
     ) async {
       final session = _TabsController(
@@ -374,22 +374,10 @@ void main() {
         ),
       );
 
-      // 1-tap Shell in current folder.
+      // 1-tap default Agent (Codex) in current folder; Shell is not in the tab list footer.
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(terminalTabSelectorQuickShellKey));
-      await tester.pumpAndSettle();
-      expect(session.calls.last, (
-        TerminalTabAction.newTab,
-        null,
-        '/home/u/Projects/tunn.sh',
-        '',
-      ));
-      expect(lastHarness, 'codex');
-
-      // 1-tap default Agent (Codex) in current folder.
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+      expect(find.text('Shell'), findsNothing);
       await tester.tap(find.byKey(terminalTabSelectorQuickAgentKey));
       await tester.pumpAndSettle();
       expect(session.calls.last, (
@@ -398,10 +386,7 @@ void main() {
         '/home/u/Projects/tunn.sh',
         'codex',
       ));
-      expect(recordedDirs, [
-        '/home/u/Projects/tunn.sh',
-        '/home/u/Projects/tunn.sh',
-      ]);
+      expect(recordedDirs, ['/home/u/Projects/tunn.sh']);
     });
 
     testWidgets('the footer New in… opens flat chips and starts picked agent', (
@@ -428,7 +413,7 @@ void main() {
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
 
-    testWidgets('Shell chip starts plain shell and updates CTA label', (
+    testWidgets('Shell chip sits last after agents and updates CTA label', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
@@ -441,6 +426,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Start Claude Code'), findsOneWidget);
 
+      // Agents lead the launch chips; Shell sits at the end.
+      final piX = tester
+          .getTopLeft(find.byKey(terminalNewTabHarnessKey('pi')))
+          .dx;
+      final shellX = tester
+          .getTopLeft(find.byKey(terminalNewTabHarnessKey('')))
+          .dx;
+      expect(piX, lessThan(shellX));
+
+      await tester.ensureVisible(find.byKey(terminalNewTabHarnessKey('')));
       await tester.tap(find.byKey(terminalNewTabHarnessKey('')));
       await tester.pumpAndSettle();
       expect(find.text('Open Shell'), findsOneWidget);
@@ -739,7 +734,7 @@ void main() {
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
 
-      final button = tester.getRect(find.byKey(terminalTabSelectorQuickShellKey));
+      final button = tester.getRect(find.byKey(terminalTabSelectorQuickAgentKey));
       expect(viewportBottom(tester) - button.bottom, greaterThanOrEqualTo(34));
     });
 
@@ -920,10 +915,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(session.calls.last, (TerminalTabAction.newTab, null, '', 'codex'));
 
-        // Opening a plain shell does not overwrite the remembered agent.
+        // Opening a plain shell from New tab does not overwrite the remembered agent.
         await tester.tap(find.byKey(terminalTabCountButtonKey));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(terminalTabSelectorQuickShellKey));
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byKey(terminalNewTabHarnessKey('')));
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabSubmitKey));
         await tester.pumpAndSettle();
         expect(lastHarness, 'codex');
         expect(session.calls.last, (TerminalTabAction.newTab, null, '', ''));
