@@ -133,7 +133,7 @@ class RoomPage extends StatelessWidget {
     final allAgents = _allAgents(room);
     return RefreshIndicator(
       color: colorScheme.primary,
-      onRefresh: controller.refresh,
+      onRefresh: controller.pullRefresh,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(
           TunnSpace.lg,
@@ -144,18 +144,7 @@ class RoomPage extends StatelessWidget {
         children: [
           _RoomHeader(room: room, onTap: onOpenRoomInfo),
           const SizedBox(height: TunnSpace.xl),
-          Row(
-            children: [
-              const TunnSectionLabel('Nodes'),
-              const SizedBox(width: 8),
-              if (controller.status == RoomStatus.connecting)
-                const SizedBox(
-                  width: 13,
-                  height: 13,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-            ],
-          ),
+          const TunnSectionLabel('Nodes'),
           const SizedBox(height: TunnSpace.md),
           if (room.nodes.isEmpty)
             const _EmptyNodes()

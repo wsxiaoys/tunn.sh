@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -139,6 +140,8 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   // The connection state last seen from the session, so a false → true edge
   // (the session came back) re-runs `_init()`.
   bool _wasConnected = false;
+  bool _wasLinkReconnecting = false;
+  bool _manualRefreshing = false;
 
   late TerminalFilesTab _tab = widget.initialTab;
   bool _showHidden = false;
@@ -178,6 +181,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       _seedFromCache();
     }
     _wasConnected = widget.session.isConnected;
+    _wasLinkReconnecting = widget.session.linkReconnecting;
     widget.session.addListener(_onSessionChanged);
     unawaited(_init());
   }
@@ -197,7 +201,13 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   void _onSessionChanged() {
     final connected = widget.session.isConnected;
     final reconnected = connected && !_wasConnected;
+    final linkReconnecting = widget.session.linkReconnecting;
+    final linkChanged = linkReconnecting != _wasLinkReconnecting;
     _wasConnected = connected;
+    _wasLinkReconnecting = linkReconnecting;
+    if (linkChanged && mounted) {
+      setState(() {});
+    }
     if (!reconnected) {
       return;
     }
@@ -498,11 +508,35 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     unawaited(_reload());
   }
 
+  bool get _showsBodySpinner {
+    if (_fatalError != null) {
+      return false;
+    }
+    if (!_ready || _cwd == null) {
+      return true;
+    }
+    return switch (_tab) {
+      TerminalFilesTab.browse => _browseBusy && _entries == null,
+      TerminalFilesTab.changes => _changesBusy && _git == null,
+      TerminalFilesTab.docs => _docsBusy && _docs.isEmpty,
+    };
+  }
+
   void _refresh() {
     if (_retryInit()) {
       return;
     }
-    unawaited(_reload(force: true));
+    if (_manualRefreshing) {
+      return;
+    }
+    setState(() => _manualRefreshing = true);
+    unawaited(
+      _reload(force: true).whenComplete(() {
+        if (mounted) {
+          setState(() => _manualRefreshing = false);
+        }
+      }),
+    );
   }
 
   void _insertPath(String path) {
@@ -585,11 +619,12 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
               brightness: brightness,
             ),
           ),
-          IconButton(
+          TunnRefreshButton(
             tooltip: 'Refresh',
             color: foreground,
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.refresh_rounded),
+            busy: _manualRefreshing,
+            suppressed: _showsBodySpinner,
             onPressed: _refresh,
           ),
           IconButton(
@@ -604,12 +639,28 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     );
   }
 
+  Widget _loadingBody() {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
+    final waitingOnLink = widget.session.linkReconnecting;
+    return TunnSurfaceOverlay(
+      loading: true,
+      spinnerColor: palette.accentFor(brightness),
+      title: waitingOnLink ? 'Waiting for link to reconnect…' : '',
+      titleStyle: TextStyle(
+        color: palette.mutedForegroundFor(brightness),
+        fontSize: 13,
+        fontWeight: FontWeight.w500,
+      ),
+    );
+  }
+
   Widget _body(BuildContext context) {
     if (_fatalError != null) {
       return _emptyState(Icons.folder_off_rounded, _fatalError!);
     }
     if (!_ready || _cwd == null) {
-      return const Center(child: CircularProgressIndicator());
+      return _loadingBody();
     }
     switch (_tab) {
       case TerminalFilesTab.browse:
@@ -700,7 +751,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
 
   Widget _browseList(BuildContext context) {
     if (_browseBusy && _entries == null) {
-      return const Center(child: CircularProgressIndicator());
+      return _loadingBody();
     }
     final error = _browseError;
     if (error != null) {
@@ -756,7 +807,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   Widget _changesBody(BuildContext context) {
     final git = _git;
     if (_changesBusy && git == null) {
-      return const Center(child: CircularProgressIndicator());
+      return _loadingBody();
     }
     if (git == null) {
       return _emptyState(Icons.account_tree_outlined, 'Not a git repository');
@@ -929,7 +980,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
 
   Widget _docsBody(BuildContext context) {
     if (_docsBusy && _docs.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return _loadingBody();
     }
     if (_docs.isEmpty) {
       return _emptyState(Icons.description_outlined, 'No documents found');

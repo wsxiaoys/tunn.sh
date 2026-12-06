@@ -4,6 +4,7 @@ import 'package:conduit/app_resume_coordinator.dart';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
@@ -550,8 +551,20 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           case RoomStatus.connecting:
             final room = controller.room;
             if (room == null) {
+              if (controller.isFinishingPairing) {
+                return OnboardingPage(
+                  controller: controller,
+                  palette: widget.themeController.palette,
+                  onOpenDemo: tunnDemoEnabled
+                      ? () => unawaited(_openDemo())
+                      : null,
+                );
+              }
               return const Scaffold(
-                body: Center(child: CircularProgressIndicator()),
+                body: TunnSurfaceOverlay(
+                  loading: true,
+                  title: 'Connecting to your room…',
+                ),
               );
             }
             return _roomPage(controller);
@@ -727,7 +740,28 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     if (session.isConnected) {
       session.refreshState();
     }
+    void startJumpTimeoutIfConnected() {
+      if (_pendingJumpTimer != null || !session.isConnected) {
+        return;
+      }
+      _pendingJumpTimer = Timer(
+        _tabJumpTimeout,
+        () => _cancelPendingTabJump(
+          clearExpectedBlocked: true,
+          clearTabSwitch: true,
+        ),
+      );
+    }
+
     void onSessionChanged() {
+      if (session.status == TerminalConnectionStatus.failed ||
+          session.status == TerminalConnectionStatus.disconnected) {
+        _cancelPendingTabJump(
+          clearExpectedBlocked: true,
+          clearTabSwitch: true,
+        );
+        return;
+      }
       if (session.isConnected &&
           !session.isUsingSnapshotTabs &&
           session.tabs.any((tab) => tab.id == tabId)) {
@@ -742,19 +776,15 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           session.isUsingSnapshotTabs) {
         _cancelPendingTabJump();
         unawaited(session.selectTab(tabId));
+      } else {
+        startJumpTimeoutIfConnected();
       }
     }
 
     _pendingJumpSession = session;
     _pendingJumpListener = onSessionChanged;
     session.addListener(onSessionChanged);
-    _pendingJumpTimer = Timer(
-      _tabJumpTimeout,
-      () => _cancelPendingTabJump(
-        clearExpectedBlocked: true,
-        clearTabSwitch: true,
-      ),
-    );
+    startJumpTimeoutIfConnected();
   }
 
   void _cancelPendingTabJump({

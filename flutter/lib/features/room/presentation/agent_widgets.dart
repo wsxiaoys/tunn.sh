@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -209,10 +210,15 @@ List<Widget> buildRoomAppBarActions({
   BrowserWorkspaceController? browser,
 }) {
   return [
-    IconButton(
-      tooltip: 'Refresh',
-      onPressed: controller.refresh,
-      icon: const Icon(Icons.refresh_rounded),
+    ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) => TunnRefreshButton(
+        key: const ValueKey('room-appbar-refresh'),
+        tooltip: 'Refresh',
+        busy: controller.status == RoomStatus.connecting,
+        suppressed: controller.refreshTrigger == RefreshTrigger.pull,
+        onPressed: controller.refresh,
+      ),
     ),
     PopupMenuButton<RoomMenuAction>(
       onSelected: (action) {

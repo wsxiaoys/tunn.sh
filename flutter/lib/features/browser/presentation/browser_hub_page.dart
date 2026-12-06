@@ -185,7 +185,7 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
 
     return RefreshIndicator(
       color: scheme.primary,
-      onRefresh: widget.roomController.refresh,
+      onRefresh: widget.roomController.pullRefresh,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(

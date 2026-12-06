@@ -543,8 +543,8 @@ class TerminalSessionController extends ChangeNotifier {
           _stopStatusPolling();
           _clearNodeStatus();
           unawaited(_resetFilesCache());
-          notifyListeners();
           _scheduleAutoReconnect();
+          notifyListeners();
         }
       }, onError: _handleStreamError);
 
@@ -1553,6 +1553,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    _clearTabSwitch(notify: false);
     _status = TerminalConnectionStatus.failed;
     if (!_silentReconnect) {
       terminal.write('\r\n$message\r\n');

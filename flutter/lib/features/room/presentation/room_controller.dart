@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/features/room/data/pairing_client.dart';
 import 'package:conduit/features/room/data/pairing_link.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
@@ -50,6 +51,9 @@ class RoomController extends ChangeNotifier {
   RoomIdentity? _identity;
   RoomInfo? _room;
   RoomStatus _status = RoomStatus.loading;
+  RefreshTrigger _refreshTrigger = RefreshTrigger.none;
+  Future<void>? _refreshInFlight;
+  bool _finishingPairing = false;
   String? _errorMessage;
   PairingPhase _pairingPhase = PairingPhase.idle;
   String? _pairingFingerprint;
@@ -68,6 +72,12 @@ class RoomController extends ChangeNotifier {
   RoomIdentity? get identity => _identity;
   RoomInfo? get room => _room;
   RoomStatus get status => _status;
+  RefreshTrigger get refreshTrigger => _refreshTrigger;
+
+  /// True while pairing has just been approved and the initial room fetch is
+  /// still in flight, so [RoomShell] keeps [OnboardingPage] mounted instead of
+  /// flashing buttons or snapping to a blank bare-spinner screen.
+  bool get isFinishingPairing => _finishingPairing;
   String? get errorMessage => _errorMessage;
 
   /// Whether the latest room fetch error is an SSH host-key mismatch against
@@ -138,14 +148,17 @@ class RoomController extends ChangeNotifier {
       // while the Keychain retains the enrolled identity. Probe the relay
       // once before falling back to onboarding so an already-enrolled device
       // does not flash "Add this public key to your room".
-      await _refresh(fallbackToOnboardingOnDenial: true);
+      await _refresh(
+        fallbackToOnboardingOnDenial: true,
+        trigger: RefreshTrigger.initial,
+      );
       return;
     }
     // Stale-while-revalidate: render the last-known room straight away (the
-    // room page shows its inline refresh spinner while connecting) and let
-    // the relay fetch below replace it.
+    // AppBar refresh button shows its spinner while connecting) and let the
+    // relay fetch below replace it.
     _room = await _repository.loadCachedRoom();
-    await _refresh();
+    await _refresh(trigger: RefreshTrigger.initial);
   }
 
   /// Regenerates the identity (a fresh key the caller re-enrolls).
@@ -201,7 +214,7 @@ class RoomController extends ChangeNotifier {
     await _refresh();
   }
 
-  Future<void> connect() => _refresh();
+  Future<void> connect() => _refresh(trigger: RefreshTrigger.initial);
 
   /// Pairs this app's key with a room from a pairing link (scanned from the
   /// TUI's QR code or pasted), over the relay's `/v1/pair` WebSocket, then
@@ -248,14 +261,27 @@ class RoomController extends ChangeNotifier {
       return;
     }
     if (!identical(_pairing, session)) return;
-    _endPairing(null);
-    // A self-hosted relay names its SSH address in the welcome; the
-    // room is then fetched there.
-    final jump = parseJumpAddress(welcome.jump);
-    if (jump != null && jump.endpoint != _relay.endpoint) {
-      await setRelay(jump);
+    // Transition directly from pairing approval to room connecting without
+    // flashing the onboarding buttons while an optional jump relay is saved.
+    _pairing = null;
+    _pairingPhase = PairingPhase.idle;
+    _pairingFingerprint = null;
+    _pairingError = null;
+    _finishingPairing = true;
+    _status = RoomStatus.connecting;
+    notifyListeners();
+    try {
+      // A self-hosted relay names its SSH address in the welcome; the
+      // room is then fetched there.
+      final jump = parseJumpAddress(welcome.jump);
+      if (jump != null && jump.endpoint != _relay.endpoint) {
+        await setRelay(jump);
+      }
+      await connect();
+    } finally {
+      _finishingPairing = false;
+      notifyListeners();
     }
-    await connect();
   }
 
   /// Abandons the pairing in flight: the socket closes at once, so the relay
@@ -289,7 +315,13 @@ class RoomController extends ChangeNotifier {
     super.dispose();
   }
 
-  Future<void> refresh() => _refresh();
+  Future<void> refresh({RefreshTrigger trigger = RefreshTrigger.manual}) =>
+      _refresh(trigger: trigger);
+
+  /// Pull-to-refresh entry point: marks [refreshTrigger] as
+  /// [RefreshTrigger.pull] so [RefreshIndicator] owns the spinner and AppBar
+  /// refresh buttons stay quiet.
+  Future<void> pullRefresh() => _refresh(trigger: RefreshTrigger.pull);
 
   /// Applies one raw line from `info --json --watch`. Unparsable lines and
   /// `{"error":...}` notices are ignored so a stream end never puts the room
@@ -345,14 +377,39 @@ class RoomController extends ChangeNotifier {
     }
   }
 
-  Future<void> _refresh({bool fallbackToOnboardingOnDenial = false}) async {
+  Future<void> _refresh({
+    bool fallbackToOnboardingOnDenial = false,
+    RefreshTrigger trigger = RefreshTrigger.manual,
+  }) {
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final future = _runRefresh(
+      fallbackToOnboardingOnDenial: fallbackToOnboardingOnDenial,
+      trigger: trigger,
+    );
+    _refreshInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_refreshInFlight, future)) {
+        _refreshInFlight = null;
+      }
+    });
+  }
+
+  Future<void> _runRefresh({
+    required bool fallbackToOnboardingOnDenial,
+    required RefreshTrigger trigger,
+  }) async {
     final identity = _identity;
     if (identity == null) {
       _status = RoomStatus.needsSetup;
+      _refreshTrigger = RefreshTrigger.none;
       notifyListeners();
       return;
     }
     _status = RoomStatus.connecting;
+    _refreshTrigger = trigger;
     _errorMessage = null;
     notifyListeners();
     try {
@@ -378,6 +435,8 @@ class RoomController extends ChangeNotifier {
         _errorMessage = error.toString();
         _status = RoomStatus.error;
       }
+    } finally {
+      _refreshTrigger = RefreshTrigger.none;
     }
     notifyListeners();
   }
