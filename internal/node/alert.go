@@ -153,9 +153,15 @@ func (o *agentObserver) collectAlerts(snap []proto.Agent) []proto.Agent {
 	}
 	if !o.alertsSeeded {
 		for _, a := range snap {
-			if isAlertableState(a.State) && a.Since != "" {
-				o.seenAlerts[a.Tab] = alertTuple(a.State, a.Since)
+			if !isAlertableState(a.State) || a.Since == "" {
+				continue
 			}
+			san, ok := proto.SanitizeAgents([]proto.Agent{a})
+			if !ok || len(san) != 1 {
+				continue
+			}
+			a = san[0]
+			o.seenAlerts[a.Tab] = alertTuple(a.State, a.Since)
 		}
 		o.alertsSeeded = true
 		return nil
@@ -167,6 +173,11 @@ func (o *agentObserver) collectAlerts(snap []proto.Agent) []proto.Agent {
 		if !isAlertableState(a.State) || a.Since == "" {
 			continue
 		}
+		san, ok := proto.SanitizeAgents([]proto.Agent{a})
+		if !ok || len(san) != 1 {
+			continue
+		}
+		a = san[0]
 		tuple := alertTuple(a.State, a.Since)
 		live[a.Tab] = tuple
 		if o.seenAlerts[a.Tab] != tuple {
@@ -197,6 +208,17 @@ func (o *agentObserver) collectAlerts(snap []proto.Agent) []proto.Agent {
 	return ordered
 }
 
+// forgetAlerts rolls back the seenAlerts markers for alerts that were not
+// published, so the next collectAlerts re-emits them once the control stream is
+// healthy again. Only the marker matching the exact tuple is removed.
+func (o *agentObserver) forgetAlerts(alerts []proto.Agent) {
+	for _, a := range alerts {
+		if o.seenAlerts[a.Tab] == alertTuple(a.State, a.Since) {
+			delete(o.seenAlerts, a.Tab)
+		}
+	}
+}
+
 // sendAlerts seals and sends each alert in alerts as a TypeAlert frame on the
 // active control stream.
 func (o *agentObserver) sendAlerts(alerts []proto.Agent) {
@@ -205,9 +227,10 @@ func (o *agentObserver) sendAlerts(alerts []proto.Agent) {
 	}
 	ctrl, roomID, nodeName, recipients := o.snapshotMeta()
 	if ctrl == nil || len(o.hostPriv) != ed25519.PrivateKeySize {
+		o.forgetAlerts(alerts)
 		return
 	}
-	for _, agent := range alerts {
+	for i, agent := range alerts {
 		env, ok, err := sealAlertEnvelope(agent, o.hostPriv, roomID, nodeName, recipients)
 		if err != nil {
 			if o.log != nil {
@@ -222,6 +245,7 @@ func (o *agentObserver) sendAlerts(alerts []proto.Agent) {
 			Type:  proto.TypeAlert,
 			Alert: env,
 		}); err != nil {
+			o.forgetAlerts(alerts[i:])
 			if o.log != nil {
 				fmt.Fprintf(o.log, "tunn.sh: alert publish: %v\n", err)
 			}

@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -592,5 +593,206 @@ func TestCollectAlertsCoalescingOrderAndCap(t *testing.T) {
 	// Third tick emits nothing.
 	if third := obs.collectAlerts(snap); third != nil {
 		t.Fatalf("third = %+v, want nil", third)
+	}
+}
+
+func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const (
+		roomID   = "rollback-room"
+		nodeName = "mac-studio"
+	)
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.setRoom(roomID, nodeName)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+
+	// Seed empty baseline.
+	if got := obs.collectAlerts(nil); got != nil {
+		t.Fatalf("baseline = %+v, want nil", got)
+	}
+
+	snap := []proto.Agent{
+		{Tab: "p1", State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
+		{Tab: "p2", State: "blocked", Kind: "question", Since: "2026-12-04T12:02:00Z"},
+	}
+
+	// 1. No control stream (ctrl == nil): sendAlerts rolls back all markers.
+	alerts := obs.collectAlerts(snap)
+	if len(alerts) != 2 {
+		t.Fatalf("collectAlerts before nil send = %+v, want 2 alerts", alerts)
+	}
+	obs.sendAlerts(alerts)
+
+	// Next collectAlerts must still return both alerts.
+	alerts = obs.collectAlerts(snap)
+	if len(alerts) != 2 || alerts[0].Tab != "p1" || alerts[1].Tab != "p2" {
+		t.Fatalf("collectAlerts after nil send = %+v, want [p1, p2]", alerts)
+	}
+
+	// 2. Closed pipe (Send fails immediately): sendAlerts rolls back all markers.
+	deadA, deadB := net.Pipe()
+	_ = deadB.Close()
+	defer deadA.Close()
+	obs.setControl(proto.NewConn(deadA))
+	obs.sendAlerts(alerts)
+
+	alerts = obs.collectAlerts(snap)
+	if len(alerts) != 2 || alerts[0].Tab != "p1" || alerts[1].Tab != "p2" {
+		t.Fatalf("collectAlerts after failed send = %+v, want [p1, p2]", alerts)
+	}
+
+	// 3. Partial failure: first alert succeeds, peer closes before second.
+	// Marker for p1 must stay; marker for p2 must roll back.
+	partA, partB := net.Pipe()
+	defer partA.Close()
+	partSrv := proto.NewConn(partB)
+	firstMsg := make(chan proto.Msg, 1)
+	go func() {
+		m, err := partSrv.Recv()
+		_ = partB.Close()
+		if err == nil {
+			firstMsg <- m
+		}
+	}()
+	obs.setControl(proto.NewConn(partA))
+	obs.sendAlerts(alerts)
+
+	select {
+	case m := <-firstMsg:
+		if m.Type != proto.TypeAlert {
+			t.Fatalf("partial first msg = %+v, want TypeAlert", m)
+		}
+		got := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+		if got.Agent.Tab != "p1" {
+			t.Fatalf("partial first alert tab = %q, want p1", got.Agent.Tab)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first alert on partial pipe")
+	}
+
+	// Next collectAlerts must return only p2 (p1 stayed marked).
+	alerts = obs.collectAlerts(snap)
+	if len(alerts) != 1 || alerts[0].Tab != "p2" {
+		t.Fatalf("collectAlerts after partial send = %+v, want [p2]", alerts)
+	}
+
+	// 4. Healthy reconnect: p2 is emitted once and its marker stays.
+	okA, okB := net.Pipe()
+	defer okA.Close()
+	defer okB.Close()
+	okSrv := proto.NewConn(okB)
+	okMsg := make(chan proto.Msg, 2)
+	go func() {
+		for {
+			m, err := okSrv.Recv()
+			if err != nil {
+				return
+			}
+			okMsg <- m
+		}
+	}()
+	obs.setControl(proto.NewConn(okA))
+	obs.sendAlerts(alerts)
+
+	select {
+	case m := <-okMsg:
+		if m.Type != proto.TypeAlert {
+			t.Fatalf("reconnect msg = %+v, want TypeAlert", m)
+		}
+		got := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+		if got.Agent.Tab != "p2" || got.Agent.Since != "2026-12-04T12:02:00Z" {
+			t.Fatalf("reconnect alert payload = %+v, want p2@12:02:00Z", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for p2 alert on healthy reconnect")
+	}
+
+	// Marker stayed after successful send: identical snapshot emits nothing.
+	if dup := obs.collectAlerts(snap); dup != nil {
+		t.Fatalf("collectAlerts after healthy send = %+v, want nil", dup)
+	}
+}
+
+func TestCollectAlertsSanitizedTabDedupAndPrune(t *testing.T) {
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+
+	seedRawTab := "seed\x01-tab"
+	ctrlRawTab := "pane\x01-1"
+	longRawTab := strings.Repeat("a", proto.MaxAgentFieldBytes+20)
+	longSanTab := strings.Repeat("a", proto.MaxAgentFieldBytes)
+
+	// Cold start seeds using sanitized tab key.
+	baseline := []proto.Agent{
+		{Tab: seedRawTab, State: "blocked", Kind: "permission", Since: "2026-12-04T11:50:00Z"},
+	}
+	if got := obs.collectAlerts(baseline); got != nil {
+		t.Fatalf("cold-start collectAlerts = %+v, want nil", got)
+	}
+
+	// Repeating the baseline raw tab must not emit; two new dirty-tab alerts emit once.
+	snap := []proto.Agent{
+		{Tab: seedRawTab, State: "blocked", Kind: "permission", Since: "2026-12-04T11:50:00Z"},
+		{Tab: ctrlRawTab, State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
+		{Tab: longRawTab, State: "blocked", Kind: "question", Since: "2026-12-04T12:02:00Z"},
+	}
+	first := obs.collectAlerts(snap)
+	if len(first) != 2 || first[0].Tab != "pane-1" || first[1].Tab != longSanTab {
+		t.Fatalf("first collectAlerts = %+v, want [pane-1, 120x'a']", first)
+	}
+
+	// Identical snapshot on next tick must be deduplicated (no APNs storm).
+	if dup := obs.collectAlerts(snap); dup != nil {
+		t.Fatalf("duplicate collectAlerts = %+v, want nil", dup)
+	}
+
+	// Leaving alertable state must prune the sanitized markers.
+	working := []proto.Agent{
+		{Tab: seedRawTab, State: "working", Since: "2026-12-04T12:03:00Z"},
+		{Tab: ctrlRawTab, State: "working", Since: "2026-12-04T12:03:00Z"},
+		{Tab: longRawTab, State: "working", Since: "2026-12-04T12:03:00Z"},
+	}
+	if got := obs.collectAlerts(working); got != nil {
+		t.Fatalf("working collectAlerts = %+v, want nil", got)
+	}
+	if len(obs.seenAlerts) != 0 {
+		t.Fatalf("seenAlerts after leaving alertable state = %v, want empty", obs.seenAlerts)
+	}
+
+	// Re-entering alertable state with the same tuple re-emits (proves pruning worked).
+	again := obs.collectAlerts([]proto.Agent{
+		{Tab: ctrlRawTab, State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
+	})
+	if len(again) != 1 || again[0].Tab != "pane-1" {
+		t.Fatalf("re-entered collectAlerts = %+v, want [pane-1]", again)
+	}
+}
+
+func TestCollectAlertsInvalidCandidateDoesNotDropSiblings(t *testing.T) {
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+
+	// Cold start with one invalid and one valid baseline agent: valid is seeded, invalid skipped.
+	baseline := []proto.Agent{
+		{Tab: "seed-bad", State: "blocked", Kind: "bogus", Since: "2026-12-04T11:50:00Z"},
+		{Tab: "seed-ok", State: "blocked", Kind: "permission", Since: "2026-12-04T11:50:00Z"},
+	}
+	if got := obs.collectAlerts(baseline); got != nil {
+		t.Fatalf("baseline = %+v, want nil", got)
+	}
+
+	// Batch containing invalid candidates alongside valid ones must still emit the valid ones.
+	snap := []proto.Agent{
+		{Tab: "seed-ok", State: "blocked", Kind: "permission", Since: "2026-12-04T11:50:00Z"},
+		{Tab: "bad-kind", State: "blocked", Kind: "bogus", Since: "2026-12-04T12:00:00Z"},
+		{Tab: "bad-since", State: "error", Since: "not-a-timestamp"},
+		{Tab: "good-err", State: "error", Since: "2026-12-04T12:02:00Z"},
+		{Tab: "good-blk", State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
+	}
+	got := obs.collectAlerts(snap)
+	if len(got) != 2 || got[0].Tab != "good-blk" || got[1].Tab != "good-err" {
+		t.Fatalf("collectAlerts with invalid siblings = %+v, want [good-blk, good-err]", got)
 	}
 }
