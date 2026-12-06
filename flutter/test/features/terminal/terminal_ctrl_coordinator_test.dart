@@ -191,4 +191,48 @@ void main() {
 
     coordinator.dispose();
   });
+
+  test('hadMuxer persists across clearStatus and clears only on live plain-shell state', () async {
+    final aux = _FakeCtrlAux()
+      ..nextState = const TermState(
+        muxer: 'rex',
+        tabs: [TerminalTab(id: 'b1', title: 'shell', active: true)],
+      );
+
+    final coordinator = TerminalCtrlCoordinator(
+      statePollInterval: const Duration(minutes: 5),
+      cpuWarmupDelay: const Duration(minutes: 5),
+      switchRedrawGrace: const Duration(milliseconds: 50),
+      branchResolver: RemoteGitBranchResolver(onBranchChanged: () {}),
+      isConnected: () => true,
+      getAux: () => aux,
+      onNotifyStatus: () {},
+      writeTerminal: (_) {},
+      onCwdChanged: (_) {},
+      emitEvent: (_, _) {},
+    );
+
+    expect(coordinator.hadMuxer, isFalse);
+
+    coordinator.prepareForConnected();
+    coordinator.startPolling();
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinator.muxer, 'rex');
+    expect(coordinator.hadMuxer, isTrue);
+
+    // clearStatus() clears live muxer, but preserves hadMuxer for silent reconnect.
+    coordinator.stopPolling();
+    coordinator.clearStatus();
+    expect(coordinator.muxer, isEmpty);
+    expect(coordinator.hadMuxer, isTrue);
+
+    // Only a live TermState with empty muxer clears hadMuxer.
+    aux.nextState = const TermState(cwd: '/tmp');
+    coordinator.prepareForConnected();
+    coordinator.startPolling();
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinator.hadMuxer, isFalse);
+
+    coordinator.dispose();
+  });
 }

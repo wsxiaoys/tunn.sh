@@ -493,12 +493,12 @@ func (s *session) protoSource() muxer.ProtoSource {
 
 const (
 	// protoResetModes restores common terminal modes that a previously viewed
-	// unit or TUI may have altered (alt screen, mouse/focus/paste/keypad/origin
-	// modes, cursor visibility, autowrap, scroll margins, SGR) before replaying
-	// a target screen. Every sequence is handled by both standard xterm-like
-	// terminals and tunn.sh's embedded conduit_vt.
+	// unit or TUI may have altered (alt screen, mouse/focus/paste/sync-output/
+	// keypad/origin modes, cursor visibility, autowrap, scroll margins, SGR)
+	// before replaying a target screen. Every sequence is handled by both
+	// standard xterm-like terminals and tunn.sh's embedded conduit_vt.
 	protoResetModes = "\x1b[?1049l\x1b[?1047l" +
-		"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1007l\x1b[?2004l" +
+		"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1007l\x1b[?2004l\x1b[?2026l" +
 		"\x1b[?1l\x1b[?6l\x1b[?7h\x1b[?25h\x1b[?66l\x1b[4l" +
 		"\x1b[r\x1b[0m"
 
