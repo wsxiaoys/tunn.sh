@@ -737,13 +737,13 @@ func TestRexTabsFixtures(t *testing.T) {
 			id:     "block:01a246b0-2e8c-7998-9fd4-d75018a0bf58",
 			label:  "working",
 			active: false,
-			status: &AgentStatus{State: "working", Kind: "", Msg: "Syncing files"},
+			status: &AgentStatus{State: "working", Kind: "", Msg: "Syncing files", Since: "2026-12-05T14:51:21Z"},
 		},
 		{
 			id:     "block:01a246b0-2eca-705d-aac4-8b508feae7b8",
 			label:  "blocked",
 			active: false,
-			status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "approve Write: /tmp/rex-fixture.txt"},
+			status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "approve Write: /tmp/rex-fixture.txt", Since: "2026-12-05T14:51:21Z"},
 		},
 		{
 			id:     workerID,
@@ -1769,4 +1769,244 @@ func TestRexNewTabCwd(t *testing.T) {
 			t.Errorf("rejected prompt issued RPCs: %v", fs.recordedCalls())
 		}
 	})
+}
+
+func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
+	ctx := context.Background()
+	workDir := filepath.Join(t.TempDir(), "svc")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	withTabStatusClock(t, func() time.Time { return now })
+
+	fs := newFakeRexServer(t)
+	fs.addSession(&fakeRexSession{
+		SessionID: "session:rich",
+		Blocks: []*fakeRexBlock{
+			{
+				BlockID:     "block:1",
+				Label:       "shell",
+				WindowLabel: "Window 11111111",
+				Title:       "old terminal title",
+				Foreground:  &rexSnapshotProcess{PID: 10, Name: "claude", Argv0: "claude", Cwd: workDir},
+				Records: []map[string]any{{
+					"id":            "",
+					"state":         "done",
+					"app":           "claude",
+					"effective_app": "claude",
+					"title":         "Refactor auth flow",
+					"msg":           "Built 42 targets",
+					"progress":      100,
+					"updated_at":    "2026-12-06T10:15:30.987654+02:00",
+				}},
+			},
+			{
+				BlockID:     "block:2",
+				Label:       "shell",
+				WindowLabel: "Window 22222222",
+				Foreground:  &rexSnapshotProcess{PID: 20, Name: "codex", Argv0: "codex", Cwd: workDir},
+				Records: []map[string]any{{
+					"id":       "",
+					"state":    "working",
+					"app":      "codex",
+					"msg":      "Step 1",
+					"progress": 150, // out of range -> dropped to nil
+				}},
+			},
+		},
+	})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+
+	pushStatus := func(blockID string, rec map[string]any) {
+		fs.broadcastEvent(map[string]any{
+			"type": "session_event",
+			"payload": map[string]any{
+				"session_id": "session:rich",
+				"event": map[string]any{
+					"type": "block_event",
+					"payload": map[string]any{
+						"block_id":     blockID,
+						"creator_name": rexTerminalCreator,
+						"name":         "program_status_changed",
+						"payload": map[string]any{
+							"id":     "",
+							"record": rec,
+						},
+					},
+				},
+			},
+		})
+	}
+	removeStatus := func(blockID string) {
+		fs.broadcastEvent(map[string]any{
+			"type": "session_event",
+			"payload": map[string]any{
+				"session_id": "session:rich",
+				"event": map[string]any{
+					"type": "block_event",
+					"payload": map[string]any{
+						"block_id":     blockID,
+						"creator_name": rexTerminalCreator,
+						"name":         "program_status_removed",
+						"payload": map[string]any{
+							"ids": []string{""},
+						},
+					},
+				},
+			},
+		})
+	}
+
+	// 1. Initial poll: StatusTitle beats TerminalTitle, fractional +02:00 updated_at normalizes to UTC RFC3339,
+	//    valid progress=100 preserved, invalid progress=150 dropped, App populated, CwdLabel empty.
+	tabs, _, err := muxerTabs(ctx, rexMuxer{}, muxQuery{})
+	if err != nil || len(tabs) != 2 {
+		t.Fatalf("initial muxerTabs = (%+v, %v)", tabs, err)
+	}
+	if tabs[0].Title != "Refactor auth flow" || tabs[0].App != "claude" || tabs[0].CwdLabel != "" {
+		t.Errorf("tab[0] = (title=%q app=%q cwdLabel=%q)", tabs[0].Title, tabs[0].App, tabs[0].CwdLabel)
+	}
+	if tabs[0].Status == nil || tabs[0].Status.State != "done" || tabs[0].Status.Msg != "Built 42 targets" ||
+		tabs[0].Status.PrevMsg || tabs[0].Status.Progress == nil || *tabs[0].Status.Progress != 100 ||
+		tabs[0].Status.Since != "2026-12-06T08:15:30Z" {
+		t.Errorf("tab[0].Status = %+v", tabs[0].Status)
+	}
+	if tabs[1].Status == nil || tabs[1].Status.Progress != nil || tabs[1].Status.Since != "2026-12-06T09:00:00Z" {
+		t.Errorf("tab[1].Status = %+v, want Progress=nil Since=2026-12-06T09:00:00Z", tabs[1].Status)
+	}
+
+	// 2. Transition block:1 from done(msg) -> working(msg="") without updated_at:
+	//    last non-empty msg carried over with PrevMsg=true, fallback Since stamped from clock.
+	now = now.Add(2 * time.Minute)
+	pushStatus("block:1", map[string]any{"state": "working", "app": "claude", "msg": ""})
+	deadline := time.Now().Add(time.Second)
+	for {
+		tabs, _, err = muxerTabs(ctx, rexMuxer{}, muxQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tabs[0].Status != nil && tabs[0].Status.State == "working" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for working state: %+v", tabs[0].Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tabs[0].Status.Msg != "Built 42 targets" || !tabs[0].Status.PrevMsg || tabs[0].Status.Since != "2026-12-06T09:02:00Z" {
+		t.Errorf("carry-over status = %+v, want Msg='Built 42 targets' PrevMsg=true Since=2026-12-06T09:02:00Z", tabs[0].Status)
+	}
+
+	// 3. New non-empty msg replaces carried-over msg with PrevMsg=false.
+	now = now.Add(time.Minute)
+	pushStatus("block:1", map[string]any{"state": "done", "app": "claude", "msg": "All green"})
+	deadline = time.Now().Add(time.Second)
+	for {
+		tabs, _, err = muxerTabs(ctx, rexMuxer{}, muxQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tabs[0].Status != nil && tabs[0].Status.State == "done" && tabs[0].Status.Msg == "All green" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for new done msg: %+v", tabs[0].Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tabs[0].Status.PrevMsg {
+		t.Errorf("new non-empty msg unexpectedly kept PrevMsg=true: %+v", tabs[0].Status)
+	}
+
+	// 4. idle(msg="") must NOT carry over lastMsg.
+	pushStatus("block:1", map[string]any{"state": "idle", "app": "claude", "msg": ""})
+	deadline = time.Now().Add(time.Second)
+	for {
+		tabs, _, err = muxerTabs(ctx, rexMuxer{}, muxQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tabs[0].Status != nil && tabs[0].Status.State == "idle" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for idle state: %+v", tabs[0].Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
+		t.Errorf("idle carried over msg: %+v", tabs[0].Status)
+	}
+
+	// 5. App change (claude -> codex) with empty msg resets lastMsg.
+	pushStatus("block:1", map[string]any{"state": "working", "app": "codex", "msg": ""})
+	deadline = time.Now().Add(time.Second)
+	for {
+		tabs, _, err = muxerTabs(ctx, rexMuxer{}, muxQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tabs[0].Status != nil && tabs[0].Status.State == "working" && tabs[0].App == "codex" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for app change to codex: %+v", tabs[0])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
+		t.Errorf("app change did not reset lastMsg: %+v", tabs[0].Status)
+	}
+
+	// 6. Removing status (Status == nil) clears memory so next working(msg="") has no carry-over.
+	pushStatus("block:1", map[string]any{"state": "done", "app": "codex", "msg": "Before clear"})
+	deadline = time.Now().Add(time.Second)
+	for {
+		tabs, _, err = muxerTabs(ctx, rexMuxer{}, muxQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tabs[0].Status != nil && tabs[0].Status.Msg == "Before clear" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 'Before clear': %+v", tabs[0].Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	removeStatus("block:1")
+	deadline = time.Now().Add(time.Second)
+	for {
+		tabs, _, err = muxerTabs(ctx, rexMuxer{}, muxQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tabs[0].Status == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for nil status: %+v", tabs[0].Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pushStatus("block:1", map[string]any{"state": "working", "app": "codex", "msg": ""})
+	deadline = time.Now().Add(time.Second)
+	for {
+		tabs, _, err = muxerTabs(ctx, rexMuxer{}, muxQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tabs[0].Status != nil && tabs[0].Status.State == "working" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for post-clear working: %+v", tabs[0].Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
+		t.Errorf("nil status did not clear lastMsg: %+v", tabs[0].Status)
+	}
 }

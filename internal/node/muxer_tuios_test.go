@@ -138,9 +138,13 @@ func TestTuiosTabsFixtures(t *testing.T) {
 	if tabs[1].Title != "build" {
 		t.Errorf("tab[1].Title = %q, want %q", tabs[1].Title, "build")
 	}
-	want := AgentStatus{State: "blocked", Kind: "permission", Msg: "Approve deploy to production?"}
-	if tabs[1].Status == nil || *tabs[1].Status != want {
-		t.Errorf("tab[1].Status = %+v, want %+v", tabs[1].Status, want)
+	if tabs[1].App != "deploy" {
+		t.Errorf("tab[1].App = %q, want %q", tabs[1].App, "deploy")
+	}
+	if tabs[1].Status == nil || tabs[1].Status.State != "blocked" || tabs[1].Status.Kind != "permission" ||
+		tabs[1].Status.Msg != "Approve deploy to production?" ||
+		tabs[1].Status.Progress == nil || *tabs[1].Status.Progress != 30 {
+		t.Errorf("tab[1].Status = %+v, want blocked/permission/'Approve deploy to production?' progress=30", tabs[1].Status)
 	}
 
 	// A non-blocked window never pays the extra get-agent-state fork.
@@ -595,4 +599,53 @@ func TestTuiosEnsureAttachUnit(t *testing.T) {
 			t.Errorf("calls = %q, want %q", *calls, want)
 		}
 	})
+}
+
+func TestTuiosProgramStatusTitleProgressAndCwdLabel(t *testing.T) {
+	workDir := filepath.Join(t.TempDir(), "frontend")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetTabStatusMemory()
+	t.Cleanup(resetTabStatusMemory)
+
+	listPayload, err := json.Marshal(map[string]any{
+		"shell": "bash",
+		"windows": []tuiosWindow{
+			{
+				WindowID:    "w1",
+				Title:       "old osc title",
+				DisplayName: "old osc title",
+				Workspace:   2,
+				Focused:     true,
+				Cwd:         workDir,
+				AgentState:  "needs_input",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+			return listPayload, nil
+		}
+		if name == "tuios" && len(args) > 0 && args[0] == "get-agent-state" {
+			return []byte(`{"state":"needs_input","blocked_by":"approval","program_status":[{"state":"blocked","kind":"permission","app":"claude","title":"Ship v2 UI","msg":"Run npm publish?","progress":80}]}`), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+
+	tabs, _, err := muxerTabs(context.Background(), tuiosMuxer{}, muxQuery{shell: "tuios attach"})
+	if err != nil || len(tabs) != 1 {
+		t.Fatalf("muxerTabs = (%+v, %v)", tabs, err)
+	}
+	if tabs[0].Title != "Ship v2 UI" || tabs[0].App != "claude" || tabs[0].Workspace != "2" ||
+		tabs[0].WorkspaceLabel != "" || tabs[0].CwdLabel != "frontend" {
+		t.Errorf("tab[0] = (title=%q app=%q ws=%q wsLabel=%q cwdLabel=%q)",
+			tabs[0].Title, tabs[0].App, tabs[0].Workspace, tabs[0].WorkspaceLabel, tabs[0].CwdLabel)
+	}
+	if tabs[0].Status == nil || tabs[0].Status.Progress == nil || *tabs[0].Status.Progress != 80 || tabs[0].Status.Since == "" {
+		t.Errorf("tab[0].Status = %+v, want Progress=80 and non-empty Since", tabs[0].Status)
+	}
 }

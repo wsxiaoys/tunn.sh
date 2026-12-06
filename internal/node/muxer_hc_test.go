@@ -480,3 +480,69 @@ func TestLaunchDoesNotBlockOnEnsure(t *testing.T) {
 		t.Fatal("ensure never ran in the launched goroutine")
 	}
 }
+
+func TestHCRichStatusTitleProgressSinceAndApp(t *testing.T) {
+	workDir := filepath.Join(t.TempDir(), "api")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetTabStatusMemory()
+	t.Cleanup(resetTabStatusMemory)
+
+	p65 := uint8(65)
+	pBad := uint8(105)
+	statusMs := uint64(time.Date(2026, 12, 6, 7, 30, 15, 456000000, time.UTC).UnixMilli())
+
+	srv := startFakeHCServer(t,
+		hcTerminal{
+			Address:  "t1",
+			Title:    "old osc title",
+			Agent:    "bash",
+			Cwd:      workDir,
+			State:    "live",
+			StatusMs: &statusMs,
+			Status: &hcStatus{
+				State:    "working",
+				Msg:      "Running tests",
+				App:      "claude",
+				Title:    "Fix login race",
+				Progress: &p65,
+			},
+		},
+		hcTerminal{
+			Address: "t2",
+			Name:    "deploy",
+			Agent:   "codex",
+			Cwd:     workDir,
+			State:   "live",
+			Status: &hcStatus{
+				State:    "working",
+				Title:    "Ignored by explicit Name",
+				Progress: &pBad,
+			},
+		},
+	)
+	withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+
+	tabs, _, err := muxerTabs(context.Background(), hcMuxer{}, muxQuery{shell: "hc attach"})
+	if err != nil {
+		t.Fatalf("muxerTabs err = %v", err)
+	}
+	if len(tabs) != 2 {
+		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
+	}
+
+	if tabs[0].Title != "Fix login race" || tabs[0].App != "claude" || tabs[0].WorkspaceLabel != "api" || tabs[0].CwdLabel != "" {
+		t.Errorf("tab[0] = (title=%q app=%q wsLabel=%q cwdLabel=%q)", tabs[0].Title, tabs[0].App, tabs[0].WorkspaceLabel, tabs[0].CwdLabel)
+	}
+	if tabs[0].Status == nil || tabs[0].Status.Progress == nil || *tabs[0].Status.Progress != 65 || tabs[0].Status.Since != "2026-12-06T07:30:15Z" {
+		t.Errorf("tab[0].Status = %+v, want Progress=65 Since=2026-12-06T07:30:15Z", tabs[0].Status)
+	}
+
+	if tabs[1].Title != "deploy" || tabs[1].App != "codex" || tabs[1].CwdLabel != "" {
+		t.Errorf("tab[1] = (title=%q app=%q cwdLabel=%q)", tabs[1].Title, tabs[1].App, tabs[1].CwdLabel)
+	}
+	if tabs[1].Status == nil || tabs[1].Status.Progress != nil {
+		t.Errorf("tab[1].Status = %+v, want Progress=nil for out-of-range 105", tabs[1].Status)
+	}
+}

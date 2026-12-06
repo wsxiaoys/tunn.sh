@@ -10,8 +10,8 @@ import (
 const stateTimeout = 3 * time.Second
 
 // AgentStatus is one of a terminal's tabs' agent status, as reported by
-// OSC 7501. It is carried by Tab.Status (herdr and zellij tabs) and omitted
-// entirely when no status was reported — never fabricated.
+// OSC 7501. It is carried by Tab.Status and omitted entirely when no status
+// was reported — never fabricated.
 type AgentStatus struct {
 	// State is one of "idle", "working", "blocked", "done", "error".
 	State string `json:"state"`
@@ -20,21 +20,34 @@ type AgentStatus struct {
 	Kind string `json:"kind,omitempty"`
 	// Msg is the decoded one-line human status message, "" when absent.
 	Msg string `json:"msg,omitempty"`
+	// PrevMsg is true when Msg was carried over from an earlier status update
+	// because the latest status update omitted a message.
+	PrevMsg bool `json:"prev_msg,omitempty"`
+	// Progress is an optional completion percentage in [0, 100].
+	Progress *uint8 `json:"progress,omitempty"`
+	// Since is an RFC 3339 UTC timestamp (whole-second precision) recording
+	// when the tab entered its current status.
+	Since string `json:"since,omitempty"`
 }
 
 // Tab is one tab of the muxer a terminal runs. ID is the muxer's own opaque
-// identifier, the one select / close take back. Workspace is the muxer's native
-// workspace id when it has one (herdr, tuios), or — via applyWorkspaceFallback —
-// the tab's cleaned paneCwd for muxers without native workspaces (hc, zellij).
-// WorkspaceLabel is the workspace's human label (from `herdr workspace list`
-// for herdr, or the folder basename for paneCwd-backed workspaces); it stays
-// empty when neither applies, so a client can fall back to Workspace. Status is
-// the tab's rolled-up OSC 7501 agent status.
+// identifier, the one select / close take back. App is the canonical coding-
+// agent harness ID or explicit non-shell program name ("" for plain shells).
+// Workspace is the muxer's native workspace id when it has one (herdr, tuios),
+// or — via applyWorkspaceFallback — the tab's cleaned paneCwd for muxers
+// without native workspaces (hc, zellij, rex). WorkspaceLabel is the
+// workspace's human label (from `herdr workspace list` for herdr, or the folder
+// basename for paneCwd-backed workspaces); it stays empty when neither applies,
+// so a client can fall back to Workspace. CwdLabel carries the folder basename
+// when it adds context beyond WorkspaceLabel and Workspace. Status is the tab's
+// rolled-up OSC 7501 agent status.
 type Tab struct {
 	ID             string       `json:"id"`
 	Title          string       `json:"title"`
+	App            string       `json:"app,omitempty"`
 	Workspace      string       `json:"workspace,omitempty"`
 	WorkspaceLabel string       `json:"workspace_label,omitempty"`
+	CwdLabel       string       `json:"cwd_label,omitempty"`
 	Active         bool         `json:"active"`
 	Status         *AgentStatus `json:"status,omitempty"`
 

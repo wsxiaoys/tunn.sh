@@ -10,7 +10,6 @@ import (
 	"io"
 	"maps"
 	"math/big"
-	"slices"
 	"sync"
 	"time"
 
@@ -294,9 +293,9 @@ func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID stri
 }
 
 // buildSnapshot converts sampled muxer tabs into the contract's proto.Agent
-// slice: every tab with a non-nil OSC 7501 status (including idle). Per-tab
-// since is updated only when state or kind changes. AgentStatus.Msg is never
-// included.
+// slice: every tab with a non-nil OSC 7501 status (including idle). Prefers
+// tb.Status.Since when valid RFC3339 (native muxer or tabStatusMemory
+// timestamp), falling back to per-tab o.since tracking when absent.
 func (o *agentObserver) buildSnapshot(tabs []Tab) []proto.Agent {
 	now := o.now().UTC()
 	out := make([]proto.Agent, 0)
@@ -312,27 +311,55 @@ func (o *agentObserver) buildSnapshot(tabs []Tab) []proto.Agent {
 			kind = tb.Status.Kind
 		}
 		seen[tb.ID] = true
-		prev, ok := o.since[tb.ID]
-		at := now
-		if ok && prev.state == state && prev.kind == kind {
-			at = prev.at
+
+		since := ""
+		if native := normalizeStatusSince(tb.Status.Since); native != "" {
+			since = native
+			if t, err := time.Parse(time.RFC3339, native); err == nil {
+				o.since[tb.ID] = agentSince{state: state, kind: kind, at: t.UTC()}
+			}
 		} else {
-			o.since[tb.ID] = agentSince{state: state, kind: kind, at: at}
+			prev, ok := o.since[tb.ID]
+			at := now
+			if ok && prev.state == state && prev.kind == kind {
+				at = prev.at
+			} else {
+				o.since[tb.ID] = agentSince{state: state, kind: kind, at: at}
+			}
+			since = at.Format(time.RFC3339)
 		}
+
 		out = append(out, proto.Agent{
 			Tab:            tb.ID,
 			Title:          tb.Title,
+			App:            tb.App,
 			Workspace:      tb.Workspace,
 			WorkspaceLabel: tb.WorkspaceLabel,
+			CwdLabel:       tb.CwdLabel,
 			State:          state,
 			Kind:           kind,
-			Since:          at.Format(time.RFC3339),
+			Msg:            tb.Status.Msg,
+			PrevMsg:        tb.Status.PrevMsg,
+			Progress:       cloneUint8(tb.Status.Progress),
+			Since:          since,
 		})
 	}
 	for id := range o.since {
 		if !seen[id] {
 			delete(o.since, id)
 		}
+	}
+	return out
+}
+
+func cloneAgents(in []proto.Agent) []proto.Agent {
+	if in == nil {
+		return nil
+	}
+	out := make([]proto.Agent, len(in))
+	copy(out, in)
+	for i := range out {
+		out[i].Progress = cloneUint8(out[i].Progress)
 	}
 	return out
 }
@@ -407,7 +434,7 @@ func (o *agentObserver) serve(ctx context.Context) {
 			}
 			return
 		}
-		o.lastSent = slices.Clone(snap)
+		o.lastSent = cloneAgents(snap)
 		o.haveSent = true
 	}
 
@@ -434,13 +461,13 @@ func (o *agentObserver) serve(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			if o.haveSent && slices.Equal(snap, o.lastSent) {
+			if o.haveSent && proto.AgentsEqual(snap, o.lastSent) {
 				// Snapshot reverted to what was last sent: cancel any pending
 				// debounced publish.
 				stopDebounce()
 				continue
 			}
-			if hasPending && slices.Equal(snap, pending) {
+			if hasPending && proto.AgentsEqual(snap, pending) {
 				// Already scheduled to publish this exact snapshot; let the
 				// debounce timer fire without pushing it back.
 				continue
@@ -469,7 +496,7 @@ func (o *agentObserver) serve(ctx context.Context) {
 			snap := pending
 			pending = nil
 			hasPending = false
-			if o.haveSent && slices.Equal(snap, o.lastSent) {
+			if o.haveSent && proto.AgentsEqual(snap, o.lastSent) {
 				continue
 			}
 			send(snap)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -314,10 +315,15 @@ func activeMuxer(ctx context.Context, q muxQuery) Muxer {
 }
 
 // muxerTabs queries m for its tabs and applies the uniform paneCwd -> Workspace
-// fallback so muxers without native workspaces still group tabs by folder.
+// fallback, CwdLabel enrichment, and (on successful listings) per-tab status
+// memory for last-msg carry-over and stable Since timestamps.
 func muxerTabs(ctx context.Context, m Muxer, q muxQuery) ([]Tab, string, error) {
 	tabs, cwd, err := m.Tabs(ctx, q)
 	applyWorkspaceFallback(tabs)
+	applyCwdLabel(tabs)
+	if err == nil {
+		applyTabStatusMemory(m.Name(), tabs)
+	}
 	return tabs, cwd, err
 }
 
@@ -334,6 +340,154 @@ func applyWorkspaceFallback(tabs []Tab) {
 		clean := filepath.Clean(tabs[i].paneCwd)
 		tabs[i].Workspace = clean
 		tabs[i].WorkspaceLabel = workspaceLabelForDir(clean, home)
+	}
+}
+
+// applyCwdLabel populates CwdLabel from paneCwd when the folder basename adds
+// context beyond WorkspaceLabel and Workspace (for example tuios's numeric
+// workspaces or a herdr workspace whose pane is in a distinct directory). For
+// muxers whose WorkspaceLabel came from applyWorkspaceFallback (rex, hc,
+// zellij), lbl matches WorkspaceLabel so CwdLabel stays empty.
+func applyCwdLabel(tabs []Tab) {
+	home := homeDir()
+	for i := range tabs {
+		if tabs[i].paneCwd == "" {
+			continue
+		}
+		lbl := workspaceLabelForDir(tabs[i].paneCwd, home)
+		if lbl != "" && lbl != tabs[i].WorkspaceLabel && lbl != tabs[i].Workspace {
+			tabs[i].CwdLabel = lbl
+		}
+	}
+}
+
+type tabStatusEntry struct {
+	app     string
+	lastMsg string
+	state   string
+	kind    string
+	since   time.Time
+}
+
+type tabStatusMemoryStore struct {
+	mu      sync.Mutex
+	entries map[string]*tabStatusEntry
+	now     func() time.Time
+}
+
+var tabStatusMemory = &tabStatusMemoryStore{
+	entries: map[string]*tabStatusEntry{},
+	now:     time.Now,
+}
+
+// resetTabStatusMemory clears cached per-tab status memory and restores the
+// default clock (used by tests).
+func resetTabStatusMemory() {
+	tabStatusMemory.mu.Lock()
+	tabStatusMemory.entries = map[string]*tabStatusEntry{}
+	tabStatusMemory.now = time.Now
+	tabStatusMemory.mu.Unlock()
+}
+
+// setTabStatusClock swaps the clock used by tabStatusMemory and returns the
+// previous clock (used by tests for deterministic timestamps).
+func setTabStatusClock(fn func() time.Time) func() time.Time {
+	tabStatusMemory.mu.Lock()
+	prev := tabStatusMemory.now
+	if fn == nil {
+		fn = time.Now
+	}
+	tabStatusMemory.now = fn
+	tabStatusMemory.mu.Unlock()
+	return prev
+}
+
+// applyTabStatusMemory enriches tabs returned by a successful muxer listing
+// with carried-over last non-empty status messages (PrevMsg=true when reused on
+// a non-idle empty-msg status) and stable RFC 3339 Since timestamps, then
+// prunes entries belonging to muxerName that are no longer present.
+func applyTabStatusMemory(muxerName string, tabs []Tab) {
+	tabStatusMemory.apply(muxerName, tabs)
+}
+
+func (s *tabStatusMemoryStore) apply(muxerName string, tabs []Tab) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.entries == nil {
+		s.entries = map[string]*tabStatusEntry{}
+	}
+	nowFn := s.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	prefix := muxerName + "\x00"
+	seen := make(map[string]bool, len(tabs))
+
+	for i := range tabs {
+		tb := &tabs[i]
+		key := prefix + tb.ID
+		seen[key] = true
+
+		if tb.Status == nil {
+			delete(s.entries, key)
+			continue
+		}
+
+		// Clone before mutating so we never alias a muxer's internal struct.
+		st := *tb.Status
+		st.Progress = cloneUint8(tb.Status.Progress)
+		tb.Status = &st
+
+		entry, ok := s.entries[key]
+		if !ok {
+			entry = &tabStatusEntry{}
+			s.entries[key] = entry
+		}
+
+		if tb.App != "" {
+			if entry.app != "" && entry.app != tb.App {
+				entry.lastMsg = ""
+			}
+			entry.app = tb.App
+		}
+
+		if st.Msg != "" {
+			entry.lastMsg = st.Msg
+			st.PrevMsg = false
+		} else if entry.lastMsg != "" && st.State == "working" {
+			st.Msg = entry.lastMsg
+			st.PrevMsg = true
+		}
+
+		state := st.State
+		kind := ""
+		if state == "blocked" {
+			kind = st.Kind
+		}
+
+		if native := normalizeStatusSince(st.Since); native != "" {
+			st.Since = native
+			entry.state = state
+			entry.kind = kind
+			if t, err := time.Parse(time.RFC3339, native); err == nil {
+				entry.since = t.UTC()
+			}
+		} else {
+			if entry.state != state || entry.kind != kind || entry.since.IsZero() {
+				entry.since = nowFn().UTC()
+				entry.state = state
+				entry.kind = kind
+			}
+			st.Since = entry.since.Format(time.RFC3339)
+		}
+	}
+
+	for k := range s.entries {
+		if strings.HasPrefix(k, prefix) && !seen[k] {
+			delete(s.entries, k)
+		}
 	}
 }
 

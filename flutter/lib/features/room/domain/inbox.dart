@@ -1,6 +1,9 @@
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 
+export 'package:conduit/features/terminal/domain/agent_display.dart'
+    show formatCompactRelativeTime;
+
 /// Stable local-ack key for an agent tab on a node.
 String inboxAckKey(String nodeName, String tab) => '$nodeName:$tab';
 
@@ -121,28 +124,6 @@ Map<String, String> pruneAckedSince(
     }
   }
   return pruned;
-}
-
-/// Formats an RFC3339 [since] timestamp as a compact relative duration
-/// (`now`, `12m`, `2h`, `3d`), or returns `''` when [since] is empty or
-/// unparseable.
-String formatCompactRelativeTime(String since, {DateTime? now}) {
-  if (since.isEmpty) return '';
-  final parsed = DateTime.tryParse(since);
-  if (parsed == null) return '';
-
-  final reference = (now ?? DateTime.now()).toUtc();
-  final diff = reference.difference(parsed.toUtc());
-  if (diff.isNegative || diff.inMinutes < 1) {
-    return 'now';
-  }
-  if (diff.inHours < 1) {
-    return '${diff.inMinutes}m';
-  }
-  if (diff.inDays < 1) {
-    return '${diff.inHours}h';
-  }
-  return '${diff.inDays}d';
 }
 
 int _inboxStatePriority(AgentState state) => switch (state) {

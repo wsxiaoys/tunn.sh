@@ -8,15 +8,19 @@ import (
 )
 
 // Agent is one coding-agent tab reported by a node inside the sealed
-// TypeAgents payload ({"agents":[...]}). Msg (AgentStatus.Msg) is explicitly
-// omitted: the snapshot carries only structured status metadata.
+// TypeAgents payload ({"agents":[...]}).
 type Agent struct {
 	Tab            string `json:"tab"`
 	Title          string `json:"title,omitempty"`
+	App            string `json:"app,omitempty"`
 	Workspace      string `json:"workspace,omitempty"`
 	WorkspaceLabel string `json:"workspace_label,omitempty"`
+	CwdLabel       string `json:"cwd_label,omitempty"`
 	State          string `json:"state"`
 	Kind           string `json:"kind,omitempty"`
+	Msg            string `json:"msg,omitempty"`
+	PrevMsg        bool   `json:"prev_msg,omitempty"`
+	Progress       *uint8 `json:"progress,omitempty"`
 	Since          string `json:"since,omitempty"`
 }
 
@@ -129,10 +133,10 @@ func compareRankedAgents(a, b rankedAgent) int {
 
 // SanitizeAgents validates, prioritizes, and bounds a node's agent snapshot on
 // the node before sealing (the edge is a blind relay): checks every agent's
-// state, kind, and RFC3339 since BEFORE sorting and capping the list to
-// MaxAgentsPerNode (32), then strips control bytes from and truncates
-// tab/title/workspace/workspace_label to MaxAgentFieldBytes (120 bytes, UTF-8
-// safe).
+// state, kind, progress (0..100), and RFC3339 since BEFORE sorting and capping
+// the list to MaxAgentsPerNode (32), then strips control bytes from and
+// truncates tab/title/app/workspace/workspace_label/cwd_label/msg to
+// MaxAgentFieldBytes (120 bytes, UTF-8 safe).
 //
 // Agents are sorted on a copy (the caller's slice is not mutated) by attention
 // urgency before capping so urgent agents are never dropped behind less urgent
@@ -143,13 +147,16 @@ func compareRankedAgents(a, b rankedAgent) int {
 //   - Empty Since sorts after non-empty Since
 //   - Tie-break: Tab ascending, then Title ascending
 //
-// If any entry has an invalid state, kind, or since, ok is false and the caller
-// must drop the message.
+// If any entry has an invalid state, kind, progress, or since, ok is false and
+// the caller must drop the message.
 func SanitizeAgents(in []Agent) ([]Agent, bool) {
 	ranked := make([]rankedAgent, len(in))
 	for i, a := range in {
 		t, hasSince, ok := parseAgentSince(a.Since)
 		if !ValidAgentState(a.State) || !ValidAgentKind(a.State, a.Kind) || !ok {
+			return nil, false
+		}
+		if a.Progress != nil && *a.Progress > 100 {
 			return nil, false
 		}
 		ranked[i] = rankedAgent{
@@ -168,17 +175,66 @@ func SanitizeAgents(in []Agent) ([]Agent, bool) {
 	out := make([]Agent, 0, n)
 	for _, r := range ranked[:n] {
 		a := r.agent
+		msg := cleanAgentField(a.Msg, MaxAgentFieldBytes)
+		prevMsg := a.PrevMsg
+		if msg == "" {
+			prevMsg = false
+		}
+		var progress *uint8
+		if a.Progress != nil {
+			v := *a.Progress
+			progress = &v
+		}
 		out = append(out, Agent{
 			Tab:            cleanAgentField(a.Tab, MaxAgentFieldBytes),
 			Title:          cleanAgentField(a.Title, MaxAgentFieldBytes),
+			App:            cleanAgentField(a.App, MaxAgentFieldBytes),
 			Workspace:      cleanAgentField(a.Workspace, MaxAgentFieldBytes),
 			WorkspaceLabel: cleanAgentField(a.WorkspaceLabel, MaxAgentFieldBytes),
+			CwdLabel:       cleanAgentField(a.CwdLabel, MaxAgentFieldBytes),
 			State:          a.State,
 			Kind:           a.Kind,
+			Msg:            msg,
+			PrevMsg:        prevMsg,
+			Progress:       progress,
 			Since:          a.Since,
 		})
 	}
 	return out, true
+}
+
+// AgentsEqual reports whether a and b hold identical Agent slices, comparing
+// optional Progress pointers by value rather than pointer address.
+func AgentsEqual(a, b []Agent) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !agentEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func agentEqual(a, b Agent) bool {
+	if a.Tab != b.Tab ||
+		a.Title != b.Title ||
+		a.App != b.App ||
+		a.Workspace != b.Workspace ||
+		a.WorkspaceLabel != b.WorkspaceLabel ||
+		a.CwdLabel != b.CwdLabel ||
+		a.State != b.State ||
+		a.Kind != b.Kind ||
+		a.Msg != b.Msg ||
+		a.PrevMsg != b.PrevMsg ||
+		a.Since != b.Since {
+		return false
+	}
+	if a.Progress == nil || b.Progress == nil {
+		return a.Progress == b.Progress
+	}
+	return *a.Progress == *b.Progress
 }
 
 // cleanAgentField strips control characters (C0, DEL, C1) from a node-reported

@@ -11,17 +11,19 @@ import (
 // single-line human label using one uniform priority chain across all muxers:
 //
 //  1. Explicit user-given unit name (ExplicitName)
-//  2. Cleaned meaningful dynamic terminal OSC title (TerminalTitle, unless stale)
-//  3. Explicit container name (GroupName: renamed tab / window)
-//  4. Structured process/agent identity (registered harness label > non-shell
+//  2. Cleaned meaningful OSC 7501 status title (StatusTitle)
+//  3. Cleaned meaningful dynamic terminal OSC title (TerminalTitle, unless stale)
+//  4. Explicit container name (GroupName: renamed tab / window)
+//  5. Structured process/agent identity (registered harness label > non-shell
 //     agent/foreground process > shell process), skipped when
 //     SkipProcessFallback is set (e.g. herdr's bare tab place convention)
-//  5. Muxer fallback (Fallback: tab place, "shell", "Tab #1", or opaque ID)
+//  6. Muxer fallback (Fallback: tab place, "shell", "Tab #1", or opaque ID)
 //
 // An optional Suffix (e.g. herdr's " · 2" for multi-pane tabs) is appended
 // after the winning base label is chosen.
 type tabLabelInput struct {
 	ExplicitName string
+	StatusTitle  string
 	GroupName    string
 
 	TerminalTitle      string
@@ -112,6 +114,9 @@ func normalizeTabLabel(text string) string {
 func resolveTabTitle(in tabLabelInput) string {
 	base := normalizeTabLabel(in.ExplicitName)
 	if base == "" {
+		base = cleanStatusTitle(in)
+	}
+	if base == "" {
 		base = cleanTerminalTitle(in)
 	}
 	if base == "" {
@@ -129,6 +134,27 @@ func resolveTabTitle(in tabLabelInput) string {
 	return base
 }
 
+// resolveTabApp returns the canonical registered coding-agent harness ID or
+// explicit non-shell program name for a tab, or "" for a plain shell or
+// regular command.
+func resolveTabApp(in tabLabelInput) string {
+	for _, candidate := range []string{in.Agent, in.Foreground, in.Shell} {
+		if h := normalizeHarness(candidate); h != "" {
+			return h
+		}
+	}
+	if a := displayHarness(in.Agent); a != "" && !isShellName(a) {
+		return a
+	}
+	return ""
+}
+
+// cleanStatusTitle cleans an OSC 7501 program_status title using the same
+// chrome stripping and noise filters as cleanTerminalTitle.
+func cleanStatusTitle(in tabLabelInput) string {
+	return cleanDynamicTitle(in.StatusTitle, in)
+}
+
 // cleanTerminalTitle cleans a dynamic terminal OSC title and rejects titles
 // that carry no task name beyond what the workspace, agent, or shell already
 // says (stale shell titles, user@host prefixes, spinners, home/cwd paths,
@@ -137,7 +163,11 @@ func cleanTerminalTitle(in tabLabelInput) string {
 	if in.TerminalTitleStale {
 		return ""
 	}
-	raw := normalizeTabLabel(in.TerminalTitle)
+	return cleanDynamicTitle(in.TerminalTitle, in)
+}
+
+func cleanDynamicTitle(rawTitle string, in tabLabelInput) string {
+	raw := normalizeTabLabel(rawTitle)
 	if raw == "" {
 		return ""
 	}

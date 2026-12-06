@@ -6,6 +6,8 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -40,6 +42,7 @@ void main() {
     VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
     TerminalWorkspaceController? workspace,
+    DateTime Function() clock = DateTime.now,
   }) {
     final ws =
         workspace ?? TerminalWorkspaceController(NoNetworkTerminalRepository());
@@ -55,6 +58,7 @@ void main() {
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
         browser: browser ?? browserWorkspace(),
+        clock: clock,
       ),
     );
   }
@@ -915,6 +919,139 @@ void main() {
         );
         expect(
           find.descendant(of: noWorkspaceRow, matching: find.text('gpu')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'renders harness icon, promoted msg, secondary msg, working progress, cwdLabel, and elapsed time',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 1200);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final fixedNow = DateTime.utc(2026, 12, 6, 8, 4);
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'Antigravity',
+                app: 'antigravity',
+                workspaceLabel: '1',
+                cwdLabel: 'app',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  msg: 'Approve rm -rf build/',
+                  since: '2026-12-06T07:59:00Z',
+                ),
+                since: '2026-12-06T07:59:00Z',
+              ),
+              RoomAgent(
+                tab: 't-work',
+                title: 'Fix OAuth token refresh',
+                app: 'claude',
+                workspaceLabel: 'main',
+                cwdLabel: 'auth-svc',
+                status: AgentStatus(
+                  state: AgentState.working,
+                  msg: 'Running auth_test.go',
+                  progress: 65,
+                  since: '2026-12-06T07:52:00Z',
+                ),
+                since: '2026-12-06T07:52:00Z',
+              ),
+              RoomAgent(
+                tab: 't-no-app',
+                title: 'shell-agent',
+                status: AgentStatus(state: AgentState.done),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(wrap(controller, clock: () => fixedNow));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+
+        // Promoted blocked msg, Antigravity icon, numeric workspace replaced by
+        // cwdLabel ('app'), structured pill ('Needs permission'), and '5m'.
+        final blkRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-blk'),
+        );
+        final blkIcon = tester.widget<AgentHarnessIcon>(
+          find.descendant(of: blkRow, matching: find.byType(AgentHarnessIcon)),
+        );
+        expect(blkIcon.harness, 'antigravity');
+        expect(
+          find.descendant(of: blkRow, matching: find.text('Approve rm -rf build/')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: blkRow, matching: find.text('Antigravity')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: blkRow, matching: find.text('app')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: blkRow, matching: find.text('Needs permission')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: blkRow, matching: find.text('5m')),
+          findsOneWidget,
+        );
+
+        // Explicit title kept on line 1, secondary msg on line 2, named
+        // workspace + cwdLabel combined, 'Working 65%' pill, and '12m'.
+        final workRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-work'),
+        );
+        final workIcon = tester.widget<AgentHarnessIcon>(
+          find.descendant(of: workRow, matching: find.byType(AgentHarnessIcon)),
+        );
+        expect(workIcon.harness, 'claude');
+        expect(
+          find.descendant(
+            of: workRow,
+            matching: find.text('Fix OAuth token refresh'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.text('Running auth_test.go')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.text('main / auth-svc')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.text('Working 65%')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.text('12m')),
+          findsOneWidget,
+        );
+
+        // Empty app falls back to AgentStatusDot inside TunnIconWell.
+        final noAppRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-no-app'),
+        );
+        expect(
+          find.descendant(of: noAppRow, matching: find.byType(AgentHarnessIcon)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: noAppRow, matching: find.byType(AgentStatusDot)),
           findsOneWidget,
         );
       },

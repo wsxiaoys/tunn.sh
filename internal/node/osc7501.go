@@ -1,6 +1,9 @@
 package node
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // OSC 7501 is the agent-status escape sequence: a program announces what it is
 // doing (and whether it needs a human) without any harness hook. The form is
@@ -66,4 +69,42 @@ func higherStatus(a, b *AgentStatus) *AgentStatus {
 		return b
 	}
 	return a
+}
+
+// normalizeProgress validates and clones an optional 0..100 progress value,
+// returning nil when p is nil or out of range.
+func normalizeProgress(p *uint8) *uint8 {
+	if p == nil || *p > 100 {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// cloneUint8 returns a copy of p, or nil when p is nil.
+func cloneUint8(p *uint8) *uint8 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// normalizeStatusSince parses an RFC 3339 timestamp (with or without
+// fractional seconds) and formats it as UTC RFC 3339 with whole-second
+// precision so it always satisfies proto.ValidAgentSince. Returns "" when s
+// is empty or invalid.
+func normalizeStatusSince(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return ""
+		}
+	}
+	return t.UTC().Format(time.RFC3339)
 }

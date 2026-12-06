@@ -8,6 +8,7 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/agent_display.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -33,6 +34,7 @@ class RoomPage extends StatelessWidget {
     required this.onLock,
     required this.onDisconnect,
     this.browser,
+    this.clock = DateTime.now,
     super.key,
   });
 
@@ -58,6 +60,9 @@ class RoomPage extends StatelessWidget {
   /// The room-wide Browser workspace, passed to the app bar menu so Disconnect
   /// can warn when browser tabs are open.
   final BrowserWorkspaceController? browser;
+
+  /// Injectable clock for deterministic relative time formatting in tests.
+  final DateTime Function() clock;
 
   @override
   Widget build(BuildContext context) {
@@ -136,6 +141,7 @@ class RoomPage extends StatelessWidget {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final allAgents = _allAgents(room);
+    final now = clock();
     return RefreshIndicator(
       color: colorScheme.primary,
       onRefresh: controller.pullRefresh,
@@ -170,6 +176,10 @@ class RoomPage extends StatelessWidget {
                 nodeName: entry.node.name,
                 agent: entry.agent,
                 palette: palette,
+                relativeTime: formatCompactRelativeTime(
+                  entry.agent.effectiveSince,
+                  now: now,
+                ),
                 onTap: entry.node.online
                     ? () => onOpenTerminal(
                         entry.node,

@@ -4,12 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+// withTabStatusClock resets tabStatusMemory, installs fn as its clock for the
+// duration of the test, and restores the default clock and empty state on cleanup.
+func withTabStatusClock(t *testing.T, fn func() time.Time) {
+	t.Helper()
+	resetTabStatusMemory()
+	setTabStatusClock(fn)
+	t.Cleanup(resetTabStatusMemory)
+}
 
 // sameTab compares two tabs by their client-visible fields.
 func sameTab(a, b Tab) bool {
@@ -851,6 +862,8 @@ func TestZellijTabStatusParse(t *testing.T) {
 // never a top-level status.
 func TestTermStateStatusContract(t *testing.T) {
 	work := t.TempDir()
+	fixedNow := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	withTabStatusClock(t, func() time.Time { return fixedNow })
 
 	// herdr: the status lives on the tab, never at the top level.
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -883,7 +896,7 @@ func TestTermStateStatusContract(t *testing.T) {
 	if len(hdTabs) != 1 {
 		t.Fatalf("herdr tabs = %s", hd["tabs"])
 	}
-	if got := string(hdTabs[0]["status"]); got != `{"state":"blocked","kind":"permission","msg":"Allow git push?"}` {
+	if got := string(hdTabs[0]["status"]); got != `{"state":"blocked","kind":"permission","msg":"Allow git push?","since":"2026-12-06T08:00:00Z"}` {
 		t.Errorf("herdr tab status = %s", got)
 	}
 }
@@ -1369,8 +1382,158 @@ func TestTermStateWorkspaceFallback(t *testing.T) {
 		if len(st.Tabs) != 1 {
 			t.Fatalf("len(st.Tabs) = %d, want 1", len(st.Tabs))
 		}
-		if st.Tabs[0].Workspace != "2" || st.Tabs[0].WorkspaceLabel != "" {
-			t.Errorf("tuios tab = (%q, %q), want (2, \"\")", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel)
+		if st.Tabs[0].Workspace != "2" || st.Tabs[0].WorkspaceLabel != "" || st.Tabs[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("tuios tab = (%q, %q, cwd=%q), want (2, \"\", %q)", st.Tabs[0].Workspace, st.Tabs[0].WorkspaceLabel, st.Tabs[0].CwdLabel, filepath.Base(dirA))
 		}
 	})
+}
+
+func TestZellijProgramStatusTitleAndApp(t *testing.T) {
+	work := t.TempDir()
+	resetTabStatusMemory()
+	t.Cleanup(resetTabStatusMemory)
+
+	payload := `[
+		{"tab_id":1,"tab_name":"Tab #1","is_focused":true,"pane_cwd":` + strconv.Quote(work) + `,"pane_command":"/bin/bash","program_status":[
+			{"state":"Working","app":"claude","title":"Refactor router","msg":"Editing routes.go"}
+		]},
+		{"tab_id":2,"tab_name":"ops","is_focused":false,"pane_cwd":` + strconv.Quote(work) + `,"pane_command":"/usr/bin/codex","program_status":[
+			{"state":"Working","app":"codex","title":"Ignored by explicit tab name"}
+		]}
+	]`
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "zellij" {
+			return []byte(payload), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+
+	tabs, _, err := muxerTabs(context.Background(), zellijMuxer{}, muxQuery{shell: "zellij attach -c tunn"})
+	if err != nil {
+		t.Fatalf("muxerTabs err = %v", err)
+	}
+	if len(tabs) != 2 {
+		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
+	}
+	if tabs[0].Title != "Refactor router" || tabs[0].App != "claude" || tabs[0].CwdLabel != "" {
+		t.Errorf("tab[0] = (title=%q app=%q cwdLabel=%q), want (Refactor router, claude, \"\")", tabs[0].Title, tabs[0].App, tabs[0].CwdLabel)
+	}
+	if tabs[1].Title != "ops" || tabs[1].App != "codex" || tabs[1].CwdLabel != "" {
+		t.Errorf("tab[1] = (title=%q app=%q cwdLabel=%q), want (ops, codex, \"\")", tabs[1].Title, tabs[1].App, tabs[1].CwdLabel)
+	}
+}
+
+func TestHerdrCwdLabelAndApp(t *testing.T) {
+	parent := t.TempDir()
+	sameDir := filepath.Join(parent, "backend")
+	subDir := filepath.Join(parent, "worker")
+	if err := os.MkdirAll(sameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetTabStatusMemory()
+	t.Cleanup(resetTabStatusMemory)
+
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "herdr" || len(args) < 2 {
+			return nil, errors.New("unexpected " + name)
+		}
+		switch args[0] + " " + args[1] {
+		case "tab list":
+			return []byte(`{"result":{"tabs":[` +
+				`{"tab_id":"w1:t1","workspace_id":"w1","label":"1","number":1,"focused":true},` +
+				`{"tab_id":"w1:t2","workspace_id":"w1","label":"2","number":2}` +
+				`]}}`), nil
+		case "workspace list":
+			return []byte(`{"result":{"workspaces":[{"workspace_id":"w1","label":"backend"}]}}`), nil
+		case "pane list":
+			return []byte(`{"result":{"panes":[` +
+				`{"pane_id":"p1","tab_id":"w1:t1","focused":true,"agent":"claude","cwd":` + strconv.Quote(sameDir) + `},` +
+				`{"pane_id":"p2","tab_id":"w1:t2","agent":"aider","cwd":` + strconv.Quote(subDir) + `}` +
+				`]}}`), nil
+		}
+		return nil, errors.New("unexpected herdr subcommand")
+	})
+
+	tabs, _, err := muxerTabs(context.Background(), herdrMuxer{}, muxQuery{})
+	if err != nil {
+		t.Fatalf("muxerTabs err = %v", err)
+	}
+	if len(tabs) != 2 {
+		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
+	}
+	// p1 cwd basename matches WorkspaceLabel "backend" -> CwdLabel omitted.
+	if tabs[0].App != "claude" || tabs[0].CwdLabel != "" {
+		t.Errorf("tab[0] = (app=%q cwdLabel=%q), want (claude, \"\")", tabs[0].App, tabs[0].CwdLabel)
+	}
+	// p2 cwd basename "worker" differs from WorkspaceLabel "backend" -> CwdLabel populated.
+	if tabs[1].App != "aider" || tabs[1].CwdLabel != "worker" {
+		t.Errorf("tab[1] = (app=%q cwdLabel=%q), want (aider, worker)", tabs[1].App, tabs[1].CwdLabel)
+	}
+}
+
+func TestTabStatusMemoryPrevMsgOnlyOnWorkingAndAppChangeGuard(t *testing.T) {
+	resetTabStatusMemory()
+	t.Cleanup(resetTabStatusMemory)
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	withTabStatusClock(t, func() time.Time { return now })
+
+	// 1. Done with msg seeds lastMsg for antigravity.
+	tabs := []Tab{{
+		ID:     "t1",
+		App:    "antigravity",
+		Status: &AgentStatus{State: "done", Msg: "Finished auth refactor"},
+	}}
+	applyTabStatusMemory("rex", tabs)
+	if tabs[0].Status.Msg != "Finished auth refactor" || tabs[0].Status.PrevMsg {
+		t.Fatalf("step 1 status = %+v", tabs[0].Status)
+	}
+
+	// 2. Working with empty msg carries over previous msg with PrevMsg=true.
+	tabs = []Tab{{
+		ID:     "t1",
+		App:    "antigravity",
+		Status: &AgentStatus{State: "working"},
+	}}
+	applyTabStatusMemory("rex", tabs)
+	if tabs[0].Status.Msg != "Finished auth refactor" || !tabs[0].Status.PrevMsg {
+		t.Fatalf("step 2 working status = %+v, want carried-over PrevMsg", tabs[0].Status)
+	}
+
+	// 3. Blocked with empty msg must NOT inherit stale previous-turn msg so the
+	// blocked kind (Needs permission) is never masked.
+	tabs = []Tab{{
+		ID:     "t1",
+		App:    "antigravity",
+		Status: &AgentStatus{State: "blocked", Kind: "permission"},
+	}}
+	applyTabStatusMemory("rex", tabs)
+	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
+		t.Fatalf("step 3 blocked status = %+v, want empty Msg / PrevMsg=false", tabs[0].Status)
+	}
+
+	// 4. Transient empty App must NOT erase remembered app; switching to a
+	// different app afterwards still clears stale lastMsg.
+	tabs = []Tab{{
+		ID:     "t1",
+		App:    "",
+		Status: &AgentStatus{State: "working"},
+	}}
+	applyTabStatusMemory("rex", tabs)
+	if tabs[0].Status.Msg != "Finished auth refactor" || !tabs[0].Status.PrevMsg {
+		t.Fatalf("step 4 transient empty-app status = %+v", tabs[0].Status)
+	}
+
+	tabs = []Tab{{
+		ID:     "t1",
+		App:    "claude",
+		Status: &AgentStatus{State: "working"},
+	}}
+	applyTabStatusMemory("rex", tabs)
+	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
+		t.Fatalf("step 5 switched-app status = %+v, want cleared lastMsg", tabs[0].Status)
+	}
 }

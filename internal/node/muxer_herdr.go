@@ -344,12 +344,14 @@ func herdrUnitFromTab(tb herdrParsedTab, selected string) Tab {
 }
 
 // herdrUnitFromPane is the attach unit one pane contributes: the pane's label
-// chain names it, the pane supplies the id, folder, and status.
+// chain names it, the pane supplies the id, app, folder, and status.
 func herdrUnitFromPane(tb herdrParsedTab, p rawPaneStatus, idx, nPanes int, selected string) Tab {
 	id := firstNonEmpty(p.PaneID, p.TerminalID, tb.tab.ID)
+	in := herdrUnitLabelInput(tb, &p, idx, nPanes)
 	return Tab{
 		ID:             id,
-		Title:          herdrUnitTitle(tb, &p, idx, nPanes),
+		Title:          resolveTabTitle(in),
+		App:            resolveTabApp(in),
 		Workspace:      tb.tab.Workspace,
 		WorkspaceLabel: tb.tab.WorkspaceLabel,
 		Active:         herdrUnitActive(id, p.Focused, selected),
@@ -358,12 +360,7 @@ func herdrUnitFromPane(tb herdrParsedTab, p rawPaneStatus, idx, nPanes int, sele
 	}
 }
 
-// herdrUnitTitle names one attach unit; the title is never empty, so a client
-// never falls back to the opaque id. It feeds herdr's signals into the shared
-// label pipeline (pane label > cleaned meaningful terminal title > custom tab
-// label > bare tab place number, keeping herdr's numbered-tab fallback). A tab
-// holding more than one pane appends the pane's 1-based index.
-func herdrUnitTitle(tb herdrParsedTab, p *rawPaneStatus, idx, nPanes int) string {
+func herdrUnitLabelInput(tb herdrParsedTab, p *rawPaneStatus, idx, nPanes int) tabLabelInput {
 	in := tabLabelInput{
 		GroupName:           herdrCustomTabLabel(tb),
 		WorkspaceLabel:      tb.tab.WorkspaceLabel,
@@ -382,7 +379,16 @@ func herdrUnitTitle(tb herdrParsedTab, p *rawPaneStatus, idx, nPanes int) string
 	if nPanes > 1 {
 		in.Suffix = fmt.Sprintf(" · %d", idx+1)
 	}
-	return resolveTabTitle(in)
+	return in
+}
+
+// herdrUnitTitle names one attach unit; the title is never empty, so a client
+// never falls back to the opaque id. It feeds herdr's signals into the shared
+// label pipeline (pane label > cleaned meaningful terminal title > custom tab
+// label > bare tab place number, keeping herdr's numbered-tab fallback). A tab
+// holding more than one pane appends the pane's 1-based index.
+func herdrUnitTitle(tb herdrParsedTab, p *rawPaneStatus, idx, nPanes int) string {
+	return resolveTabTitle(herdrUnitLabelInput(tb, p, idx, nPanes))
 }
 
 // herdrCustomTabLabel is the name a herdr tab was given, "" while herdr names

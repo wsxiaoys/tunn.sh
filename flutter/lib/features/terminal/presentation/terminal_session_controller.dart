@@ -298,13 +298,26 @@ class TerminalSessionController extends ChangeNotifier {
       if (agent.tab.isEmpty || !seen.add(agent.tab)) {
         continue;
       }
+      final status =
+          agent.status.since.isEmpty && agent.since.isNotEmpty
+          ? AgentStatus(
+              state: agent.status.state,
+              kind: agent.status.kind,
+              msg: agent.status.msg,
+              prevMsg: agent.status.prevMsg,
+              progress: agent.status.progress,
+              since: agent.since,
+            )
+          : agent.status;
       result.add(
         TerminalTab(
           id: agent.tab,
           title: agent.title,
+          app: agent.app,
           workspace: agent.workspace,
           workspaceLabel: agent.workspaceLabel,
-          status: agent.status,
+          cwdLabel: agent.cwdLabel,
+          status: status,
         ),
       );
     }
@@ -1383,6 +1396,7 @@ class TerminalSessionController extends ChangeNotifier {
       final placeholder = TerminalTab(
         id: '$_pendingTabIdPrefix$_pendingTabSeq',
         title: agent.isEmpty ? 'New tab' : agent,
+        app: agent,
         workspace: space,
         workspaceLabel: label,
         active: true,

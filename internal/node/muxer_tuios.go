@@ -108,10 +108,12 @@ func (tuiosMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	tabs := make([]Tab, 0, len(got.Windows))
 	cwd := ""
 	for _, win := range got.Windows {
-		st, agent := tuiosWindowStatusAndAgent(ctx, sess, win)
+		st, agent, statusTitle := tuiosWindowStatusMeta(ctx, sess, win)
+		labelIn := tuiosWindowLabelInput(win, got.Shell, agent, statusTitle)
 		tabs = append(tabs, Tab{
 			ID:        win.WindowID,
-			Title:     tuiosWindowTitle(win, got.Shell, agent),
+			Title:     resolveTabTitle(labelIn),
+			App:       resolveTabApp(labelIn),
 			Workspace: strconv.Itoa(win.Workspace),
 			Active:    win.Focused,
 			Status:    st,
@@ -124,21 +126,27 @@ func (tuiosMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	return tabs, cwd, nil
 }
 
-// tuiosWindowTitle names one tuios window through the shared label pipeline:
-// explicit custom name first, then cleaned meaningful terminal title, then
-// canonical agent or shell name, and last the window ID.
-func tuiosWindowTitle(win tuiosWindow, shell, agent string) string {
+func tuiosWindowLabelInput(win tuiosWindow, shell, agent, statusTitle string) tabLabelInput {
 	rawCwd := strings.TrimSpace(win.Cwd)
 	shellName := strings.TrimPrefix(programName(strings.TrimPrefix(strings.TrimSpace(shell), "-")), "-")
-	return resolveTabTitle(tabLabelInput{
+	return tabLabelInput{
 		ExplicitName:  win.CustomName,
+		StatusTitle:   statusTitle,
 		TerminalTitle: firstNonEmpty(win.Title, win.DisplayName),
 		Agent:         agent,
 		Shell:         shellName,
 		Cwd:           rawCwd,
 		HomeDir:       homeDir(),
 		Fallback:      win.WindowID,
-	})
+	}
+}
+
+// tuiosWindowTitle names one tuios window through the shared label pipeline:
+// explicit custom name first, then cleaned OSC 7501 status title, then cleaned
+// meaningful terminal title, then canonical agent or shell name, and last the
+// window ID.
+func tuiosWindowTitle(win tuiosWindow, shell, agent string) string {
+	return resolveTabTitle(tuiosWindowLabelInput(win, shell, agent, ""))
 }
 
 // tuiosWindowStatus reads one window's agent status. `list-windows` carries
@@ -147,36 +155,42 @@ func tuiosWindowTitle(win tuiosWindow, shell, agent string) string {
 // `tuios get-agent-state --json`, whose program_status records are read
 // through rawStatus so the kind (permission / question / auth) survives.
 func tuiosWindowStatus(ctx context.Context, session string, win tuiosWindow) *AgentStatus {
-	st, _ := tuiosWindowStatusAndAgent(ctx, session, win)
+	st, _, _ := tuiosWindowStatusMeta(ctx, session, win)
 	return st
 }
 
-func tuiosWindowStatusAndAgent(ctx context.Context, session string, win tuiosWindow) (*AgentStatus, string) {
+func tuiosWindowStatusMeta(ctx context.Context, session string, win tuiosWindow) (*AgentStatus, string, string) {
 	state := tuiosState(win.AgentState)
 	if state == "" {
-		return nil, ""
+		return nil, "", ""
 	}
-	kind, msg, agent := "", win.AgentMessage, ""
+	kind, msg, agent, statusTitle := "", win.AgentMessage, "", ""
+	var progress *uint8
 	if state == "blocked" {
-		full, a := tuiosAgentStatusAndApp(ctx, session, win.WindowID)
+		full, a, stTitle := tuiosAgentStatusMeta(ctx, session, win.WindowID)
 		agent = a
+		statusTitle = stTitle
 		if full != nil && full.State == "blocked" {
 			kind = full.Kind
 			if full.Msg != "" {
 				msg = full.Msg
 			}
+			progress = normalizeProgress(full.Progress)
 		}
 	}
 	st, ok := newAgentStatus(state, kind, msg)
 	if !ok {
-		return nil, agent
+		return nil, agent, statusTitle
 	}
-	return &st, agent
+	st.Progress = progress
+	return &st, agent, statusTitle
 }
 
 type tuiosProgramStatus struct {
 	rawStatus
-	App string `json:"app"`
+	App      string `json:"app"`
+	Title    string `json:"title"`
+	Progress *uint8 `json:"progress"`
 }
 
 // tuiosAgentState is `tuios get-agent-state -w <window> --json`: the collapsed
@@ -196,11 +210,11 @@ type tuiosAgentState struct {
 // either source is never hidden behind a working one. Returns nil when nothing
 // names a state on either path.
 func tuiosAgentStatus(ctx context.Context, session, window string) *AgentStatus {
-	st, _ := tuiosAgentStatusAndApp(ctx, session, window)
+	st, _, _ := tuiosAgentStatusMeta(ctx, session, window)
 	return st
 }
 
-func tuiosAgentStatusAndApp(ctx context.Context, session, window string) (*AgentStatus, string) {
+func tuiosAgentStatusMeta(ctx context.Context, session, window string) (*AgentStatus, string, string) {
 	args := []string{"get-agent-state", "-w", window}
 	if session != "" {
 		args = append(args, "-s", session)
@@ -208,32 +222,50 @@ func tuiosAgentStatusAndApp(ctx context.Context, session, window string) (*Agent
 	args = append(args, "--json")
 	out, err := runContext(ctx, "tuios", args...)
 	if err != nil {
-		return nil, ""
+		return nil, "", ""
 	}
 	var resp tuiosAgentState
 	if json.Unmarshal(out, &resp) != nil {
-		return nil, ""
+		return nil, "", ""
 	}
 	var acc *AgentStatus
 	app := strings.TrimSpace(resp.HarnessID)
+	statusTitle := ""
 	for _, rec := range resp.ProgramStatus {
 		recApp := strings.TrimSpace(rec.App)
+		recTitle := strings.TrimSpace(rec.Title)
 		if st := rec.status(); st != nil {
+			st.Progress = normalizeProgress(rec.Progress)
 			next := higherStatus(acc, st)
-			if next != acc && recApp != "" && app == "" {
-				app = recApp
-			} else if app == "" && recApp != "" {
-				app = recApp
+			if next != acc {
+				if recApp != "" && app == "" {
+					app = recApp
+				}
+				if recTitle != "" {
+					statusTitle = recTitle
+				}
+			} else {
+				if app == "" && recApp != "" {
+					app = recApp
+				}
+				if statusTitle == "" && recTitle != "" {
+					statusTitle = recTitle
+				}
 			}
 			acc = next
-		} else if app == "" && recApp != "" {
-			app = recApp
+		} else {
+			if app == "" && recApp != "" {
+				app = recApp
+			}
+			if statusTitle == "" && recTitle != "" {
+				statusTitle = recTitle
+			}
 		}
 	}
 	if st, ok := newAgentStatus(tuiosState(resp.State), tuiosKind(resp.BlockedBy), resp.Message); ok {
 		acc = higherStatus(acc, &st)
 	}
-	return acc, app
+	return acc, app, statusTitle
 }
 
 // tuiosState maps a tuios agent state to the OSC 7501 vocabulary the node

@@ -4,10 +4,12 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/agent_display.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
@@ -30,6 +32,7 @@ void main() {
     ValueChanged<String>? onHarnessSelected,
     List<String> Function()? recentFolders,
     ValueChanged<String>? onDirectorySelected,
+    DateTime Function() clock = DateTime.now,
   }) {
     final focusNode = FocusNode();
     addTearDown(focusNode.dispose);
@@ -48,6 +51,7 @@ void main() {
                   onHarnessSelected: onHarnessSelected,
                   recentFolders: recentFolders?.call() ?? const [],
                   onDirectorySelected: onDirectorySelected,
+                  clock: clock,
                 );
             return Column(
               children: [
@@ -255,14 +259,22 @@ void main() {
       }
       // No workspace headers in a flat list.
       expect(find.text('Other'), findsNothing);
-      // The active tab is marked.
-      expect(
+      // The active tab is highlighted with full foreground icon & bold label.
+      final activeRow = find.byKey(terminalTabRowKey('@2'));
+      final activeIcon = tester.widget<AgentHarnessIcon>(
         find.descendant(
-          of: find.byKey(terminalTabRowKey('@2')),
-          matching: find.byIcon(Icons.radio_button_checked_rounded),
+          of: activeRow,
+          matching: find.byType(AgentHarnessIcon),
         ),
-        findsOneWidget,
       );
+      expect(activeIcon.color, palette.foregroundFor(brightness));
+      final inactiveIcon = tester.widget<AgentHarnessIcon>(
+        find.descendant(
+          of: find.byKey(terminalTabRowKey('@1')),
+          matching: find.byType(AgentHarnessIcon),
+        ),
+      );
+      expect(inactiveIcon.color, palette.mutedForegroundFor(brightness));
 
       await tester.tap(find.byKey(terminalTabRowKey('@3')));
       await tester.pumpAndSettle();
@@ -1646,6 +1658,248 @@ void main() {
         isNull,
       );
     });
+  });
+
+  group('rich tab display (4-slot model)', () {
+    test('TermState.fromJson parses app, cwd_label, prev_msg, progress, since', () {
+      final state = TermState.fromJson({
+        'muxer': 'rex',
+        'tabs': [
+          {
+            'id': 't1',
+            'title': 'Antigravity',
+            'app': 'antigravity',
+            'workspace': '/home/dev/app',
+            'workspace_label': 'app',
+            'cwd_label': 'app',
+            'active': true,
+            'status': {
+              'state': 'working',
+              'msg': '  Running tests  ',
+              'prev_msg': true,
+              'progress': 45,
+              'since': '2026-12-06T07:50:00Z',
+            },
+          },
+          {
+            'id': 't2',
+            'title': 'Shell',
+            'status': {
+              'state': 'working',
+              'msg': '',
+              'prev_msg': true,
+              'progress': 101,
+            },
+          },
+          {
+            'id': 't3',
+            'title': 'Bad progress',
+            'status': {
+              'state': 'working',
+              'progress': -5,
+            },
+          },
+        ],
+      });
+
+      expect(state.tabs, hasLength(3));
+      final t1 = state.tabs[0];
+      expect(t1.app, 'antigravity');
+      expect(t1.cwdLabel, 'app');
+      expect(t1.status?.msg, 'Running tests');
+      expect(t1.status?.prevMsg, isTrue);
+      expect(t1.status?.progress, 45);
+      expect(t1.status?.since, '2026-12-06T07:50:00Z');
+
+      // Empty msg normalizes prevMsg to false; out-of-range progress ignored.
+      final t2 = state.tabs[1];
+      expect(t2.status?.prevMsg, isFalse);
+      expect(t2.status?.progress, isNull);
+
+      final t3 = state.tabs[2];
+      expect(t3.status?.progress, isNull);
+    });
+
+    test('resolveAgentRowDisplay promotes msg for generic titles and keeps explicit titles', () {
+      // Generic app title + working prev_msg -> promoted with primaryIsPrevMsg.
+      final promotedPrev = resolveAgentRowDisplay(
+        title: 'Antigravity',
+        app: 'antigravity',
+        status: const AgentStatus(
+          state: AgentState.working,
+          msg: 'Refactoring auth',
+          prevMsg: true,
+        ),
+        fallbackId: 't1',
+      );
+      expect(promotedPrev.primaryText, 'Refactoring auth');
+      expect(promotedPrev.primaryIsPrevMsg, isTrue);
+      expect(promotedPrev.secondaryMsg, isNull);
+
+      // Bare herdr numbered tab + app + done msg -> promoted cleanly.
+      final promotedNumbered = resolveAgentRowDisplay(
+        title: '1 · 2',
+        app: 'claude',
+        status: const AgentStatus(
+          state: AgentState.done,
+          msg: 'All checks green',
+        ),
+        fallbackId: 'p2',
+      );
+      expect(promotedNumbered.primaryText, 'All checks green');
+      expect(promotedNumbered.primaryIsPrevMsg, isFalse);
+      expect(promotedNumbered.secondaryMsg, isNull);
+
+      // Explicit task title + app -> keeps title on line 1, msg on line 2.
+      final explicit = resolveAgentRowDisplay(
+        title: 'Fix OAuth token refresh',
+        app: 'claude',
+        status: const AgentStatus(
+          state: AgentState.working,
+          msg: 'Running auth_test.go',
+        ),
+        fallbackId: 't6',
+      );
+      expect(explicit.primaryText, 'Fix OAuth token refresh');
+      expect(explicit.primaryIsPrevMsg, isFalse);
+      expect(explicit.secondaryMsg, 'Running auth_test.go');
+      expect(explicit.secondaryIsPrevMsg, isFalse);
+
+      // Unknown app ('') never treats title as generic.
+      final noApp = resolveAgentRowDisplay(
+        title: 'Antigravity',
+        app: '',
+        status: const AgentStatus(
+          state: AgentState.done,
+          msg: 'Finished build',
+        ),
+        fallbackId: 't7',
+      );
+      expect(noApp.primaryText, 'Antigravity');
+      expect(noApp.secondaryMsg, 'Finished build');
+    });
+
+    testWidgets(
+      'renders harness icons, promoted msg, softer prev_msg, elapsed time + progress, and cwd_label',
+      (tester) async {
+        final fixedNow = DateTime.utc(2026, 12, 6, 8, 4);
+        final session = _TabsController(
+          muxer: 'herdr',
+          tabs: const [
+            TerminalTab(
+              id: 't1',
+              title: 'Antigravity',
+              app: 'antigravity',
+              workspace: 'ws-main',
+              workspaceLabel: 'main',
+              cwdLabel: 'app',
+              active: true,
+              status: AgentStatus(
+                state: AgentState.working,
+                msg: 'Investigating socket reconnect',
+                prevMsg: true,
+                progress: 45,
+                since: '2026-12-06T08:01:00Z',
+              ),
+            ),
+            TerminalTab(
+              id: 't2',
+              title: 'Fix OAuth token refresh',
+              app: 'claude',
+              workspace: 'ws-main',
+              workspaceLabel: 'main',
+              cwdLabel: 'auth-svc',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Approve git push',
+                since: '2026-12-06T07:59:00Z',
+              ),
+            ),
+            TerminalTab(
+              id: 't3',
+              title: 'Antigravity',
+              app: 'antigravity',
+              workspace: 'ws-main',
+              workspaceLabel: 'main',
+              cwdLabel: 'main',
+              status: AgentStatus(
+                state: AgentState.done,
+                msg: 'Migrated webhooks',
+                since: '2026-12-06T07:45:00Z',
+              ),
+            ),
+          ],
+        );
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(page(session, clock: () => fixedNow));
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+
+        // Row 1: Antigravity icon, promoted prev_msg, softer weight/alpha,
+        // distinct cwd_label on line 2, and "45% · 3m" beside status dot.
+        final r1 = find.byKey(terminalTabRowKey('t1'));
+        final r1Icon = tester.widget<AgentHarnessIcon>(
+          find.descendant(of: r1, matching: find.byType(AgentHarnessIcon)),
+        );
+        expect(r1Icon.harness, 'antigravity');
+        expect(
+          find.descendant(of: r1, matching: find.text('Antigravity')),
+          findsNothing,
+        );
+        final r1Title = tester.widget<Text>(
+          find.descendant(
+            of: r1,
+            matching: find.text('Investigating socket reconnect'),
+          ),
+        );
+        expect(r1Title.style?.fontWeight, FontWeight.w500);
+        expect(
+          find.descendant(of: r1, matching: find.text('app')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: r1, matching: find.text('45% · 3m')),
+          findsOneWidget,
+        );
+
+        // Row 2: Claude icon, explicit title kept, cwd_label + blocked msg on
+        // line 2, and "5m" beside coral dot.
+        final r2 = find.byKey(terminalTabRowKey('t2'));
+        final r2Icon = tester.widget<AgentHarnessIcon>(
+          find.descendant(of: r2, matching: find.byType(AgentHarnessIcon)),
+        );
+        expect(r2Icon.harness, 'claude');
+        expect(
+          find.descendant(of: r2, matching: find.text('Fix OAuth token refresh')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: r2,
+            matching: find.textContaining('auth-svc · Approve git push'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: r2, matching: find.text('5m')),
+          findsOneWidget,
+        );
+
+        // Row 3: cwd_label ('main') matches group header ('main'), so omitted.
+        final r3 = find.byKey(terminalTabRowKey('t3'));
+        expect(
+          find.descendant(of: r3, matching: find.text('Migrated webhooks')),
+          findsOneWidget,
+        );
+        expect(find.descendant(of: r3, matching: find.text('main')), findsNothing);
+        expect(
+          find.descendant(of: r3, matching: find.text('19m')),
+          findsOneWidget,
+        );
+      },
+    );
   });
 
   test('groupTerminalTabs keeps first-seen workspace order', () {
