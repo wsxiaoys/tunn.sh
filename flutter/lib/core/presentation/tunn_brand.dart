@@ -152,23 +152,40 @@ class TunnStatusPill extends StatelessWidget {
     required this.color,
     super.key,
     this.icon,
+    this.subtle = false,
+    this.outlinedDot = false,
   });
 
   final String label;
   final Color color;
   final IconData? icon;
 
+  /// Softens fill, border, dot, and text weight so passive monochrome statuses
+  /// recede behind attention-worthy chromatic pills.
+  final bool subtle;
+
+  /// Renders the leading status dot as a hollow ring instead of a solid circle
+  /// (used for dormant states such as `idle`).
+  final bool outlinedDot;
+
   @override
   Widget build(BuildContext context) {
+    final fillColor = subtle
+        ? color.withValues(alpha: color.a * 0.09)
+        : color.withValues(alpha: 0.14);
+    final borderColor = subtle
+        ? color.withValues(alpha: color.a * 0.22)
+        : color.withValues(alpha: 0.35);
+    final dotColor = subtle ? color.withValues(alpha: color.a * 0.78) : color;
     return Container(
       padding: EdgeInsets.symmetric(
         horizontal: icon == null ? 9 : 7,
         vertical: 4,
       ),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
+        color: fillColor,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
+        border: Border.all(color: borderColor, width: subtle ? 0.75 : 1),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -180,7 +197,13 @@ class TunnStatusPill extends StatelessWidget {
             Container(
               width: 6,
               height: 6,
-              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+              decoration: BoxDecoration(
+                color: outlinedDot ? Colors.transparent : dotColor,
+                shape: BoxShape.circle,
+                border: outlinedDot
+                    ? Border.all(color: dotColor, width: 1.2)
+                    : null,
+              ),
             ),
             const SizedBox(width: 6),
           ],
@@ -189,8 +212,8 @@ class TunnStatusPill extends StatelessWidget {
             style: TextStyle(
               color: color,
               fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.3,
+              fontWeight: subtle ? FontWeight.w500 : FontWeight.w600,
+              letterSpacing: subtle ? 0.2 : 0.3,
             ),
           ),
         ],

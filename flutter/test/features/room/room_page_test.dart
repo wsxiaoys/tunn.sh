@@ -1056,5 +1056,96 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'renders working and idle rows with toned-down monochrome badges while '
+      'keeping attention states chromatic',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'deploy-pr',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+              ),
+              RoomAgent(
+                tab: 't-err',
+                title: 'lint-fix',
+                status: AgentStatus(state: AgentState.error),
+              ),
+              RoomAgent(
+                tab: 't-done',
+                title: 'eval-run',
+                status: AgentStatus(state: AgentState.done),
+              ),
+              RoomAgent(
+                tab: 't-work',
+                title: 'train-model',
+                status: AgentStatus(state: AgentState.working),
+              ),
+              RoomAgent(
+                tab: 't-idle',
+                title: 'shell',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        TunnIconWell wellOf(String tab) => tester.widget<TunnIconWell>(
+          find.descendant(
+            of: find.byKey(ValueKey('room-agent-row:laptop:$tab')),
+            matching: find.byType(TunnIconWell),
+          ),
+        );
+        AgentStatusDot dotOf(String tab) => tester.widget<AgentStatusDot>(
+          find.descendant(
+            of: find.byKey(ValueKey('room-agent-row:laptop:$tab')),
+            matching: find.byType(AgentStatusDot),
+          ),
+        );
+        TunnStatusPill pillOf(String tab) => tester.widget<TunnStatusPill>(
+          find.descendant(
+            of: find.byKey(ValueKey('room-agent-row:laptop:$tab')),
+            matching: find.byType(TunnStatusPill),
+          ),
+        );
+
+        // Attention states keep chromatic icon wells and solid semantic pills.
+        for (final tab in const ['t-blk', 't-err', 't-done']) {
+          expect(wellOf(tab).tint, isNotNull);
+          expect(dotOf(tab).outlined, isFalse);
+          expect(pillOf(tab).subtle, isFalse);
+          expect(pillOf(tab).outlinedDot, isFalse);
+        }
+
+        // Passive states drop chromatic tinting and use subtle monochrome pills.
+        for (final tab in const ['t-work', 't-idle']) {
+          expect(wellOf(tab).tint, isNull);
+          expect(pillOf(tab).subtle, isTrue);
+        }
+
+        // Working uses a solid monochrome dot; idle uses a hollow ring and
+        // softer opacity so the two passive states stay distinguishable.
+        expect(dotOf('t-work').outlined, isFalse);
+        expect(pillOf('t-work').outlinedDot, isFalse);
+        expect(dotOf('t-idle').outlined, isTrue);
+        expect(pillOf('t-idle').outlinedDot, isTrue);
+        expect(pillOf('t-idle').color.a, lessThan(pillOf('t-work').color.a));
+      },
+    );
   });
 }

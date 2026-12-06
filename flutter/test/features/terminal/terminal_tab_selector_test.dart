@@ -1567,7 +1567,8 @@ void main() {
       }
 
       const b = Brightness.dark;
-      expect(dotColor('w'), agentStatusColor(AgentState.working, palette, b));
+      expect(dotColor('w'), agentStatusDotColor(AgentState.working, palette, b));
+      expect(dotColor('w'), isNot(palette.terminalThemeFor(b).cyan));
       expect(dotColor('b'), agentStatusColor(AgentState.blocked, palette, b));
       expect(dotColor('q'), agentStatusColor(AgentState.blocked, palette, b));
       expect(dotColor('d'), agentStatusColor(AgentState.done, palette, b));
@@ -1656,6 +1657,22 @@ void main() {
       expect(
         agentStatusColor(AgentState.idle, AppPalette.tunn, Brightness.dark),
         isNull,
+      );
+      expect(
+        agentStatusColor(AgentState.working, AppPalette.tunn, Brightness.dark),
+        isNull,
+      );
+      expect(
+        agentStatusDotColor(AgentState.idle, AppPalette.tunn, Brightness.dark),
+        isNull,
+      );
+      expect(
+        agentStatusDotColor(
+          AgentState.working,
+          AppPalette.tunn,
+          Brightness.dark,
+        ),
+        AppPalette.tunn.foregroundFor(Brightness.dark).withValues(alpha: 0.45),
       );
     });
   });
