@@ -30,24 +30,34 @@ const (
 	rexDataRoute          = "/api/data"
 	rexDataSubprotocol    = "rex.data.terminal.v1"
 
-	rexAPIMinRevision = 10
-	rexAPIMaxRevision = 11
+	rexAPIMinRevision = 0
+	rexAPIMaxRevision = 37
 
 	rexSnapshotMagic     = "GHOSTSNP"
 	rexSnapshotVersion   = 1
 	rexSnapshotFinishTag = 6
 	rexSnapshotMaxBytes  = 256 * 1024 * 1024
 
-	rexAPCMaxBytes      = 1024 * 1024
-	rexDataReadLimit    = 64 * 1024 * 1024
-	rexReplayChunkBytes = 256 * 1024 // JSON-encoded chunk cap per format/blob_read RPC (server cap 960 KiB)
-	rexReplayMaxBytes   = 512 * 1024 // cap total raw VT bytes replayed per attach/switch
-	rexReplayMaxChunks  = 64
-	rexRPCTimeout       = 10 * time.Second
-	rexDataTimeout      = 8 * time.Second
-	rexDetachTimeout    = 2 * time.Second
-	rexClientName       = "tunn.sh"
-	rexClientVersion    = "0.1"
+	rexAPCMaxBytes          = 1024 * 1024
+	rexControlReadLimit     = 4 * 1024 * 1024
+	rexDataReadLimit        = 64 * 1024 * 1024
+	rexLiveBufMaxBytes      = 4 * 1024 * 1024
+	rexWriteMaxEncodedBytes = 128 * 1024 // JSON-encoded chunk cap per write RPC (server cap 960 KiB)
+	rexReplayChunkBytes     = 256 * 1024 // JSON-encoded chunk cap per format/blob_read RPC (server cap 960 KiB)
+	rexReplayMaxBytes       = 512 * 1024 // cap total raw VT bytes replayed per attach/switch
+	rexReplayMaxChunks      = 64
+	rexRPCTimeout           = 10 * time.Second
+	rexDataTimeout          = 8 * time.Second
+	rexInitAPCTimeout       = 2 * time.Second
+	rexDetachTimeout        = 2 * time.Second
+	rexResumeMaxAttempts    = 2
+	rexClientKind           = "other"
+	rexClientName           = "tunn.sh"
+	rexClientVersion        = "0.1"
+
+	// rexDataCloseBlockClosed is the WebSocket close code Rex sends on
+	// /api/data when the attached block closes.
+	rexDataCloseBlockClosed = websocket.StatusCode(4000)
 
 	// rexAttachNotice is emitted as a fallback (via rexStream.AttachNotice /
 	// protoNoticer) when VT screen replay via com.superlogical.terminal.format
@@ -62,6 +72,30 @@ type rexHandshakeRejectedError struct {
 
 func (e *rexHandshakeRejectedError) Error() string {
 	return fmt.Sprintf("rex: data handshake rejected (reason 0x%02x)", e.Reason)
+}
+
+// rexRPCError is an error returned in a rex.control.v1 response envelope.
+type rexRPCError struct {
+	Method  string
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Status  int    `json:"status"`
+	Raw     string `json:"-"`
+}
+
+func (e *rexRPCError) Error() string {
+	return fmt.Sprintf("rex: %s: %s", e.Method, e.Raw)
+}
+
+func parseRexRPCError(method string, raw json.RawMessage) error {
+	e := &rexRPCError{Method: method, Raw: string(raw)}
+	_ = json.Unmarshal(raw, e)
+	return e
+}
+
+func isRexBadRequest(err error) bool {
+	var re *rexRPCError
+	return errors.As(err, &re) && (re.Code == "bad_request" || re.Code == "not_found" || re.Code == "session_not_found")
 }
 
 // rexSocketPath resolves the local rex server Unix socket.
@@ -198,9 +232,20 @@ type rexControlHelloMsg struct {
 type rexControlWelcomeMsg struct {
 	Type        string `json:"type"`
 	APIRevision *int   `json:"api_revision"`
+	ClientID    string `json:"client_id"`
+	Client      *struct {
+		ID string `json:"id"`
+	} `json:"client"`
+}
+
+type rexControlWelcome struct {
+	APIRevision int
+	ClientID    string
 }
 
 // rexEncodeControlHello encodes the rex.control.v1 client HELLO JSON frame.
+// Uses kind="other" so rev 17+ servers never route interactive rex.ui modal
+// prompts to headless/daemon control connections.
 func rexEncodeControlHello(version string) ([]byte, error) {
 	if version == "" {
 		version = rexClientVersion
@@ -210,7 +255,7 @@ func rexEncodeControlHello(version string) ([]byte, error) {
 		APIRevision:    rexAPIMaxRevision,
 		APIMinRevision: rexAPIMinRevision,
 		Client: rexControlClientInfo{
-			Kind:     "cli",
+			Kind:     rexClientKind,
 			Name:     rexClientName,
 			Version:  version,
 			Platform: runtime.GOOS,
@@ -218,44 +263,84 @@ func rexEncodeControlHello(version string) ([]byte, error) {
 	})
 }
 
-// rexParseControlWelcome validates the rex.control.v1 server WELCOME JSON frame
-// and checks that the negotiated api_revision is within [10, 11].
-func rexParseControlWelcome(data []byte) (int, error) {
+// rexParseControlWelcome validates the rex.control.v1 server WELCOME JSON frame,
+// checks that the negotiated api_revision is within [0, 37], and extracts the
+// server-assigned client_id.
+func rexParseControlWelcome(data []byte) (rexControlWelcome, error) {
 	var msg rexControlWelcomeMsg
 	if err := json.Unmarshal(data, &msg); err != nil {
-		return 0, fmt.Errorf("rex: decode control welcome: %w", err)
+		return rexControlWelcome{}, fmt.Errorf("rex: decode control welcome: %w", err)
 	}
 	if msg.Type != "welcome" {
-		return 0, fmt.Errorf("rex: control handshake rejected (type=%q)", msg.Type)
+		return rexControlWelcome{}, fmt.Errorf("rex: control handshake rejected (type=%q)", msg.Type)
 	}
 	if msg.APIRevision == nil {
-		return 0, errors.New("rex: control welcome missing api_revision")
+		return rexControlWelcome{}, errors.New("rex: control welcome missing api_revision")
 	}
 	rev := *msg.APIRevision
 	if rev < rexAPIMinRevision || rev > rexAPIMaxRevision {
-		return 0, fmt.Errorf("rex: unsupported negotiated api_revision %d (want %d..=%d)", rev, rexAPIMinRevision, rexAPIMaxRevision)
+		return rexControlWelcome{}, fmt.Errorf("rex: unsupported negotiated api_revision %d (want %d..=%d)", rev, rexAPIMinRevision, rexAPIMaxRevision)
 	}
-	return rev, nil
+	cid := msg.ClientID
+	if msg.Client != nil && msg.Client.ID != "" {
+		cid = msg.Client.ID
+	}
+	return rexControlWelcome{APIRevision: rev, ClientID: cid}, nil
 }
 
-// rexControl is a single-outstanding-RPC client on /api/control.
+// rexControlEvent is one server event frame delivered on /api/control.
+type rexControlEvent struct {
+	Seq     uint64
+	Payload json.RawMessage
+}
+
+type rexRPCResult struct {
+	payload  json.RawMessage
+	errBytes json.RawMessage
+	connErr  error
+}
+
+// rexControl is a concurrent RPC + event client on /api/control. A dedicated
+// background reader goroutine consumes all incoming frames (responses, events,
+// and WebSocket pings) continuously after HELLO/WELCOME.
 type rexControl struct {
 	conn        *websocket.Conn
 	apiRevision int
+	clientID    string
+	onEvent     func(rexControlEvent)
 
-	mu     sync.Mutex
-	nextID uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	writeMu sync.Mutex
+
+	mu       sync.Mutex
+	nextID   uint64
+	pending  map[string]chan rexRPCResult
+	closed   bool
+	closeErr error
+
+	closeOnce sync.Once
 }
 
 // rexConnectControl dials /api/control on sockPath and completes HELLO/WELCOME.
 func rexConnectControl(ctx context.Context, sockPath string) (*rexControl, error) {
+	return rexConnectControlWithEvents(ctx, sockPath, nil)
+}
+
+// rexConnectControlWithEvents dials /api/control on sockPath, completes
+// HELLO/WELCOME, and routes incoming event frames to onEvent (if non-nil).
+// onEvent is invoked from the control reader goroutine and must not block or
+// perform RPCs directly.
+func rexConnectControlWithEvents(ctx context.Context, sockPath string, onEvent func(rexControlEvent)) (*rexControl, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, rexRPCTimeout)
 	defer cancel()
 	conn, err := rexDialWS(dialCtx, sockPath, rexControlRoute, rexControlSubprotocol)
 	if err != nil {
 		return nil, err
 	}
-	ctrl, err := rexControlHandshake(dialCtx, conn)
+	ctrl, err := rexControlHandshakeWithEvents(dialCtx, conn, onEvent)
 	if err != nil {
 		_ = conn.CloseNow()
 		return nil, err
@@ -264,8 +349,15 @@ func rexConnectControl(ctx context.Context, sockPath string) (*rexControl, error
 }
 
 // rexControlHandshake performs the rex.control.v1 HELLO/WELCOME exchange on an
-// established WebSocket connection.
+// established WebSocket connection and starts the background reader goroutine.
 func rexControlHandshake(ctx context.Context, conn *websocket.Conn) (*rexControl, error) {
+	return rexControlHandshakeWithEvents(ctx, conn, nil)
+}
+
+// rexControlHandshakeWithEvents performs HELLO/WELCOME, sets the 4 MiB control
+// read limit, and starts the background reader goroutine with onEvent.
+func rexControlHandshakeWithEvents(ctx context.Context, conn *websocket.Conn, onEvent func(rexControlEvent)) (*rexControl, error) {
+	conn.SetReadLimit(rexControlReadLimit)
 	hello, err := rexEncodeControlHello(rexClientVersion)
 	if err != nil {
 		return nil, err
@@ -280,24 +372,105 @@ func rexControlHandshake(ctx context.Context, conn *websocket.Conn) (*rexControl
 	if typ != websocket.MessageText {
 		return nil, fmt.Errorf("rex: unexpected control welcome frame type %v", typ)
 	}
-	rev, err := rexParseControlWelcome(data)
+	welcome, err := rexParseControlWelcome(data)
 	if err != nil {
 		return nil, err
 	}
-	return &rexControl{conn: conn, apiRevision: rev}, nil
+	readCtx, cancel := context.WithCancel(context.Background())
+	c := &rexControl{
+		conn:        conn,
+		apiRevision: welcome.APIRevision,
+		clientID:    welcome.ClientID,
+		onEvent:     onEvent,
+		ctx:         readCtx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		pending:     make(map[string]chan rexRPCResult),
+	}
+	go c.readLoop()
+	return c, nil
 }
 
-// Call sends one JSON RPC request and reads until the matching response
-// arrives, skipping any interleaved "event" frames.
-func (c *rexControl) Call(ctx context.Context, method string, payload any) (json.RawMessage, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *rexControl) readLoop() {
+	defer close(c.done)
+	for {
+		typ, data, err := c.conn.Read(c.ctx)
+		if err != nil {
+			c.failAllPending(err)
+			return
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var env struct {
+			Type    string          `json:"type"`
+			ID      string          `json:"id"`
+			Seq     uint64          `json:"seq"`
+			Payload json.RawMessage `json:"payload"`
+			Error   json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal(data, &env); err != nil {
+			continue
+		}
+		switch env.Type {
+		case "event":
+			if c.onEvent != nil {
+				c.onEvent(rexControlEvent{Seq: env.Seq, Payload: env.Payload})
+			}
+		case "response":
+			c.mu.Lock()
+			ch, ok := c.pending[env.ID]
+			if ok {
+				delete(c.pending, env.ID)
+			}
+			c.mu.Unlock()
+			if ok {
+				ch <- rexRPCResult{payload: env.Payload, errBytes: env.Error}
+			}
+		}
+	}
+}
 
+func (c *rexControl) failAllPending(err error) {
+	c.mu.Lock()
+	c.closed = true
+	if c.closeErr == nil {
+		c.closeErr = err
+	}
+	waiters := c.pending
+	c.pending = nil
+	c.mu.Unlock()
+	for _, ch := range waiters {
+		ch <- rexRPCResult{connErr: err}
+	}
+}
+
+// Done returns a channel that is closed when the control reader goroutine exits.
+func (c *rexControl) Done() <-chan struct{} {
+	return c.done
+}
+
+// Call sends one JSON RPC request and awaits the response routed by request ID.
+// Multiple goroutines may invoke Call concurrently on the same rexControl.
+func (c *rexControl) Call(ctx context.Context, method string, payload any) (json.RawMessage, error) {
 	callCtx, cancel := context.WithTimeout(ctx, rexRPCTimeout)
 	defer cancel()
 
+	c.mu.Lock()
+	if c.closed {
+		err := c.closeErr
+		c.mu.Unlock()
+		if err == nil {
+			err = errors.New("connection closed")
+		}
+		return nil, fmt.Errorf("rex: %s: %w", method, err)
+	}
 	c.nextID++
 	id := strconv.FormatUint(c.nextID, 10)
+	ch := make(chan rexRPCResult, 1)
+	c.pending[id] = ch
+	c.mu.Unlock()
+
 	reqBytes, err := json.Marshal(struct {
 		Type    string `json:"type"`
 		ID      string `json:"id"`
@@ -310,42 +483,55 @@ func (c *rexControl) Call(ctx context.Context, method string, payload any) (json
 		Payload: payload,
 	})
 	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, err
 	}
-	if err := c.conn.Write(callCtx, websocket.MessageText, reqBytes); err != nil {
-		return nil, fmt.Errorf("rex: send %s: %w", method, err)
+
+	c.writeMu.Lock()
+	writeErr := c.conn.Write(callCtx, websocket.MessageText, reqBytes)
+	c.writeMu.Unlock()
+	if writeErr != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, fmt.Errorf("rex: send %s: %w", method, writeErr)
 	}
-	for {
-		typ, data, err := c.conn.Read(callCtx)
-		if err != nil {
-			return nil, fmt.Errorf("rex: %s: %w", method, err)
+
+	select {
+	case res := <-ch:
+		if res.connErr != nil {
+			return nil, fmt.Errorf("rex: %s: %w", method, res.connErr)
 		}
-		if typ != websocket.MessageText {
-			return nil, fmt.Errorf("rex: %s: unexpected non-text control message", method)
+		if len(res.errBytes) > 0 && string(bytes.TrimSpace(res.errBytes)) != "null" {
+			return nil, parseRexRPCError(method, res.errBytes)
 		}
-		var env struct {
-			Type    string          `json:"type"`
-			ID      string          `json:"id"`
-			Payload json.RawMessage `json:"payload"`
-			Error   json.RawMessage `json:"error"`
-		}
-		if err := json.Unmarshal(data, &env); err != nil {
-			return nil, fmt.Errorf("rex: %s: decode response: %w", method, err)
-		}
-		if env.Type == "event" {
-			continue
-		}
-		if env.Type == "response" && env.ID == id {
-			if len(env.Error) > 0 && string(bytes.TrimSpace(env.Error)) != "null" {
-				return nil, fmt.Errorf("rex: %s: %s", method, string(env.Error))
-			}
-			return env.Payload, nil
-		}
+		return res.payload, nil
+	case <-callCtx.Done():
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, fmt.Errorf("rex: %s: %w", method, callCtx.Err())
 	}
 }
 
 func (c *rexControl) Close() error {
-	return c.conn.Close(websocket.StatusNormalClosure, "")
+	var closeErr error
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		closeErr = c.conn.Close(websocket.StatusNormalClosure, "")
+		c.cancel()
+		select {
+		case <-c.done:
+		case <-time.After(500 * time.Millisecond):
+			_ = c.conn.CloseNow()
+			<-c.done
+		}
+	})
+	return closeErr
 }
 
 // rexEncodeDataHello builds the 17-byte binary HELLO frame for /api/data:
@@ -364,45 +550,64 @@ func rexEncodeDataHello(ticket string) ([]byte, error) {
 	return frame, nil
 }
 
-// rexParseDataWelcome validates a binary WELCOME (or 0x82 REJECT) frame from
-// /api/data and returns the nonzero little-endian channel nonce at bytes[24:32].
-func rexParseDataWelcome(frame []byte) (uint64, error) {
+// rexEncodeDataResume builds the 25-byte binary RESUME frame for /api/data:
+// [0x02][16-byte resume token][8-byte little-endian bytesReceived].
+func rexEncodeDataResume(token [16]byte, bytesReceived uint64) []byte {
+	frame := make([]byte, 25)
+	frame[0] = 0x02
+	copy(frame[1:17], token[:])
+	binary.LittleEndian.PutUint64(frame[17:25], bytesReceived)
+	return frame
+}
+
+// rexParseDataWelcomeToken validates a binary WELCOME (or 0x82 REJECT) frame
+// from /api/data and returns the 16-byte resume token at bytes[1:17] and the
+// nonzero little-endian channel nonce at bytes[24:32].
+func rexParseDataWelcomeToken(frame []byte) (token [16]byte, nonce uint64, err error) {
 	if len(frame) >= 1 && frame[0] == 0x82 {
 		var reason byte
 		if len(frame) >= 2 {
 			reason = frame[1]
 		}
-		return 0, &rexHandshakeRejectedError{Reason: reason}
+		return token, 0, &rexHandshakeRejectedError{Reason: reason}
 	}
 	if len(frame) != 32 || frame[0] != 0x81 {
-		return 0, fmt.Errorf("rex: invalid data WELCOME (len=%d)", len(frame))
+		return token, 0, fmt.Errorf("rex: invalid data WELCOME (len=%d)", len(frame))
 	}
-	nonce := binary.LittleEndian.Uint64(frame[24:32])
+	copy(token[:], frame[1:17])
+	nonce = binary.LittleEndian.Uint64(frame[24:32])
 	if nonce == 0 {
-		return 0, errors.New("rex: invalid zero channel nonce")
+		return token, 0, errors.New("rex: invalid zero channel nonce")
 	}
-	return nonce, nil
+	return token, nonce, nil
 }
 
-// rexDataHandshake performs the binary HELLO/WELCOME handshake on /api/data.
-func rexDataHandshake(ctx context.Context, conn *websocket.Conn, ticket string) (uint64, error) {
+// rexParseDataWelcome validates a binary WELCOME (or 0x82 REJECT) frame from
+// /api/data and returns the nonzero little-endian channel nonce at bytes[24:32].
+func rexParseDataWelcome(frame []byte) (uint64, error) {
+	_, nonce, err := rexParseDataWelcomeToken(frame)
+	return nonce, err
+}
+
+// rexDataHandshakeFull performs the binary HELLO/WELCOME handshake on /api/data.
+func rexDataHandshakeFull(ctx context.Context, conn *websocket.Conn, ticket string) ([16]byte, uint64, error) {
 	hello, err := rexEncodeDataHello(ticket)
 	if err != nil {
-		return 0, err
+		return [16]byte{}, 0, err
 	}
 	hsCtx, cancel := context.WithTimeout(ctx, rexDataTimeout)
 	defer cancel()
 	if err := conn.Write(hsCtx, websocket.MessageBinary, hello); err != nil {
-		return 0, fmt.Errorf("rex: send data hello: %w", err)
+		return [16]byte{}, 0, fmt.Errorf("rex: send data hello: %w", err)
 	}
 	typ, frame, err := conn.Read(hsCtx)
 	if err != nil {
-		return 0, fmt.Errorf("rex: read data welcome: %w", err)
+		return [16]byte{}, 0, fmt.Errorf("rex: read data welcome: %w", err)
 	}
 	if typ != websocket.MessageBinary {
-		return 0, fmt.Errorf("rex: unexpected data welcome frame type %v", typ)
+		return [16]byte{}, 0, fmt.Errorf("rex: unexpected data welcome frame type %v", typ)
 	}
-	return rexParseDataWelcome(frame)
+	return rexParseDataWelcomeToken(frame)
 }
 
 type rexSnapshotPhase int
@@ -496,16 +701,22 @@ func (s *rexSnapshotSkipper) Push(incoming []byte) (trailing []byte, done bool, 
 }
 
 // rexAPCStripper removes Rex APC metadata records (`ESC _` ... `ESC \`) whose
-// payload starts with this channel's nonce, while passing all other VT bytes
-// and unrelated APC sequences through unchanged across arbitrary chunk splits.
+// payload starts with this channel's nonce, invoking onAPC with the metadata
+// JSON payload while passing all other VT bytes and unrelated APC sequences
+// through unchanged across arbitrary chunk splits.
 type rexAPCStripper struct {
 	prefixes [][]byte
+	onAPC    func(payload []byte)
 
 	state int // 0 = normal, 1 = saw ESC in normal, 2 = in APC, 3 = saw ESC in APC
 	buf   []byte
 }
 
 func newRexAPCStripper(nonce uint64) *rexAPCStripper {
+	return newRexAPCStripperWithCallback(nonce, nil)
+}
+
+func newRexAPCStripperWithCallback(nonce uint64, onAPC func(payload []byte)) *rexAPCStripper {
 	// Rex wraps terminal stream metadata (resize/theme/exit) in APC records of
 	// the form `ESC _ rex1;<decimal_nonce>;<json> ESC \`. Also accept bare
 	// decimal/hex nonce prefixes so any future minor framing variant is stripped.
@@ -517,23 +728,23 @@ func newRexAPCStripper(nonce uint64) *rexAPCStripper {
 		[]byte(dec),
 		[]byte(hexLower),
 	}
-	return &rexAPCStripper{prefixes: prefixes}
+	return &rexAPCStripper{prefixes: prefixes, onAPC: onAPC}
 }
 
-func (a *rexAPCStripper) matchesNonce(body []byte) bool {
+func (a *rexAPCStripper) matchNoncePayload(body []byte) ([]byte, bool) {
 	for _, p := range a.prefixes {
 		if bytes.HasPrefix(body, p) {
 			// Require either exact match or a delimiter after the nonce.
 			if len(body) == len(p) {
-				return true
+				return nil, true
 			}
 			switch body[len(p)] {
 			case ':', ';', ' ', ',', '=', '\t', '|', '/':
-				return true
+				return body[len(p)+1:], true
 			}
 		}
 	}
-	return false
+	return nil, false
 }
 
 // Feed processes incoming live VT bytes and returns the bytes to forward to the
@@ -578,7 +789,12 @@ func (a *rexAPCStripper) Feed(in []byte) []byte {
 		case 3: // saw ESC inside APC body
 			if b == '\\' {
 				// Complete APC: strip if it carries our channel nonce, else forward.
-				if !a.matchesNonce(a.buf) {
+				if payload, matched := a.matchNoncePayload(a.buf); matched {
+					if a.onAPC != nil && len(payload) > 0 {
+						cp := append([]byte(nil), payload...)
+						a.onAPC(cp)
+					}
+				} else {
 					out = append(out, 0x1b, '_')
 					out = append(out, a.buf...)
 					out = append(out, 0x1b, '\\')
@@ -598,22 +814,40 @@ func (a *rexAPCStripper) Feed(in []byte) []byte {
 }
 
 // rexStream is a live bidirectional terminal stream to one rex block over
-// /api/control + /api/data. It implements protoStream.
+// /api/control + /api/data. It implements protoStream, protoUnit, protoNoticer,
+// protoReplayer, protoPixelResizer, and protoFocuser.
 type rexStream struct {
 	ctrl        *rexControl
-	data        *websocket.Conn
+	sockPath    string
 	sessionID   string
 	blockID     string
-	nonce       uint64
+	clientID    string
 	apiRevision int
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	readMu  sync.Mutex
+	dataMu         sync.Mutex
+	data           *websocket.Conn
+	resumeToken    [16]byte
+	hasResumeToken bool
+	nonce          uint64
+	bytesReceived  uint64
+
+	ownMu  sync.Mutex
+	owning bool
+
+	initOnce sync.Once
+	initDone chan struct{}
+
+	bufMu    sync.Mutex
+	bufCond  *sync.Cond
+	liveBuf  []byte
+	readErr  error
+	dataDone chan struct{}
+
 	skipper rexSnapshotSkipper
 	apc     *rexAPCStripper
-	pending []byte
 
 	writeMu sync.Mutex
 	utf8Buf []byte
@@ -622,7 +856,7 @@ type rexStream struct {
 }
 
 // openRexStream opens a rex control + data WebSocket stream for (sessionID,
-// blockID), claims block ownership (mode=take), and returns a protoStream.
+// blockID), requests block ownership (mode="request"), and returns a rexStream.
 func openRexStream(ctx context.Context, sockPath, sessionID, blockID string) (*rexStream, error) {
 	ctrl, err := rexConnectControl(ctx, sockPath)
 	if err != nil {
@@ -755,9 +989,39 @@ func rexResolveTarget(ctx context.Context, ctrl *rexControl, wantSession, wantBl
 	return "", "", fmt.Errorf("rex: session %s has no blocks", sid)
 }
 
+func parseRexOwnBlockOwner(raw json.RawMessage, blockID, selfClientID string) bool {
+	if selfClientID == "" {
+		return true
+	}
+	var resp struct {
+		Blocks []struct {
+			BlockID string `json:"block_id"`
+			Owner   string `json:"owner"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return false
+	}
+	for _, b := range resp.Blocks {
+		if b.BlockID == blockID {
+			return b.Owner != "" && b.Owner == selfClientID
+		}
+	}
+	return false
+}
+
 func openRexStreamOnControl(ctx context.Context, ctrl *rexControl, sockPath, sessionID, blockID string) (*rexStream, error) {
 	attached := false
+	requestedOwn := false
 	cleanup := func() {
+		if requestedOwn {
+			dctx, cancel := context.WithTimeout(context.Background(), rexDetachTimeout)
+			_, _ = ctrl.Call(dctx, "session.disown_block", map[string]any{
+				"session_id": sessionID,
+				"block_ids":  []string{blockID},
+			})
+			cancel()
+		}
 		if attached {
 			dctx, cancel := context.WithTimeout(context.Background(), rexDetachTimeout)
 			_, _ = ctrl.Call(dctx, "session.detach", map[string]any{"session_id": sessionID})
@@ -766,13 +1030,38 @@ func openRexStreamOnControl(ctx context.Context, ctrl *rexControl, sockPath, ses
 		_ = ctrl.Close()
 	}
 
-	if _, err := ctrl.Call(ctx, "session.attach", map[string]any{
+	attachRaw, err := ctrl.Call(ctx, "session.attach", map[string]any{
 		"session_id": sessionID,
-	}); err != nil {
+	})
+	if err != nil {
 		cleanup()
 		return nil, err
 	}
 	attached = true
+
+	selfClientID := ctrl.clientID
+	if selfClientID == "" && len(attachRaw) > 0 {
+		var ar struct {
+			ClientID string `json:"client_id"`
+		}
+		if json.Unmarshal(attachRaw, &ar) == nil && ar.ClientID != "" {
+			selfClientID = ar.ClientID
+		}
+	}
+
+	// Request (do not steal) block ownership so another connected client (e.g.
+	// desktop Rex.app) keeps its geometry until this client interacts or focuses.
+	ownRaw, err := ctrl.Call(ctx, "session.own_block", map[string]any{
+		"session_id": sessionID,
+		"block_ids":  []string{blockID},
+		"mode":       "request",
+	})
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	requestedOwn = true
+	owning := parseRexOwnBlockOwner(ownRaw, blockID, selfClientID)
 
 	ticketRaw, err := ctrl.Call(ctx, "data.connect", map[string]any{
 		"session_id":  sessionID,
@@ -802,35 +1091,222 @@ func openRexStreamOnControl(ctx context.Context, ctrl *rexControl, sockPath, ses
 	}
 	dataConn.SetReadLimit(rexDataReadLimit)
 
-	nonce, err := rexDataHandshake(ctx, dataConn, ticketResp.Ticket)
+	token, nonce, err := rexDataHandshakeFull(ctx, dataConn, ticketResp.Ticket)
 	if err != nil {
 		_ = dataConn.CloseNow()
 		cleanup()
 		return nil, err
 	}
 
-	if _, err := ctrl.Call(ctx, "session.own_block", map[string]any{
-		"session_id": sessionID,
-		"block_ids":  []string{blockID},
-		"mode":       "take",
-	}); err != nil {
-		_ = dataConn.CloseNow()
-		cleanup()
-		return nil, err
-	}
-
 	streamCtx, cancel := context.WithCancel(context.Background())
-	return &rexStream{
-		ctrl:        ctrl,
-		data:        dataConn,
-		sessionID:   sessionID,
-		blockID:     blockID,
-		nonce:       nonce,
-		apiRevision: ctrl.apiRevision,
-		ctx:         streamCtx,
-		cancel:      cancel,
-		apc:         newRexAPCStripper(nonce),
-	}, nil
+	s := &rexStream{
+		ctrl:           ctrl,
+		sockPath:       sockPath,
+		sessionID:      sessionID,
+		blockID:        blockID,
+		clientID:       selfClientID,
+		apiRevision:    ctrl.apiRevision,
+		ctx:            streamCtx,
+		cancel:         cancel,
+		data:           dataConn,
+		resumeToken:    token,
+		hasResumeToken: true,
+		nonce:          nonce,
+		owning:         owning,
+		initDone:       make(chan struct{}),
+		dataDone:       make(chan struct{}),
+	}
+	s.bufCond = sync.NewCond(&s.bufMu)
+	s.apc = newRexAPCStripperWithCallback(nonce, s.handleAPC)
+	go s.dataReadLoop()
+	return s, nil
+}
+
+func (s *rexStream) isOwning() bool {
+	s.ownMu.Lock()
+	defer s.ownMu.Unlock()
+	return s.owning
+}
+
+func (s *rexStream) setOwning(v bool) {
+	s.ownMu.Lock()
+	s.owning = v
+	s.ownMu.Unlock()
+}
+
+func (s *rexStream) markInitDone() {
+	if s.initDone == nil {
+		return
+	}
+	s.initOnce.Do(func() {
+		close(s.initDone)
+	})
+}
+
+func (s *rexStream) handleAPC(payload []byte) {
+	var msg struct {
+		Type  string `json:"type"`
+		Owner string `json:"owner"`
+	}
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return
+	}
+	if msg.Type == "resize" {
+		if s.clientID != "" {
+			s.setOwning(msg.Owner != "" && msg.Owner == s.clientID)
+		}
+		if s.skipper.Done() {
+			s.markInitDone()
+		}
+	}
+}
+
+func (s *rexStream) currentDataConn() *websocket.Conn {
+	s.dataMu.Lock()
+	defer s.dataMu.Unlock()
+	return s.data
+}
+
+func (s *rexStream) setReadErr(err error) {
+	s.bufMu.Lock()
+	if s.readErr == nil {
+		s.readErr = err
+	}
+	s.bufCond.Broadcast()
+	s.bufMu.Unlock()
+}
+
+func (s *rexStream) dataReadLoop() {
+	defer func() {
+		s.markInitDone()
+		close(s.dataDone)
+	}()
+
+	for {
+		conn := s.currentDataConn()
+		typ, msg, err := conn.Read(s.ctx)
+		if err != nil {
+			if s.ctx.Err() != nil {
+				s.setReadErr(io.EOF)
+				return
+			}
+			status := websocket.CloseStatus(err)
+			if status == rexDataCloseBlockClosed || status == websocket.StatusNormalClosure {
+				s.setReadErr(io.EOF)
+				return
+			}
+			if s.tryResumeData() {
+				continue
+			}
+			if status != -1 {
+				s.setReadErr(io.EOF)
+				return
+			}
+			s.setReadErr(err)
+			return
+		}
+		if typ != websocket.MessageBinary {
+			continue
+		}
+		s.bytesReceived += uint64(len(msg))
+
+		var live []byte
+		if !s.skipper.Done() {
+			trailing, done, err := s.skipper.Push(msg)
+			if err != nil {
+				s.setReadErr(err)
+				return
+			}
+			if !done {
+				continue
+			}
+			live = trailing
+		} else {
+			live = msg
+		}
+
+		filtered := s.apc.Feed(live)
+		if len(filtered) == 0 {
+			continue
+		}
+
+		s.bufMu.Lock()
+		s.liveBuf = append(s.liveBuf, filtered...)
+		if len(s.liveBuf) > rexLiveBufMaxBytes {
+			drop := len(s.liveBuf) - rexLiveBufMaxBytes
+			copy(s.liveBuf, s.liveBuf[drop:])
+			s.liveBuf = s.liveBuf[:rexLiveBufMaxBytes]
+		}
+		s.bufCond.Broadcast()
+		s.bufMu.Unlock()
+	}
+}
+
+// tryResumeData attempts to recover from an unexpected transient /api/data
+// drop using the 0x02 binary RESUME handshake with the saved resume token and
+// byte offset.
+func (s *rexStream) tryResumeData() bool {
+	if s.sockPath == "" || !s.hasResumeToken || s.ctx.Err() != nil {
+		return false
+	}
+	for attempt := 0; attempt < rexResumeMaxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 100 * time.Millisecond
+			t := time.NewTimer(delay)
+			select {
+			case <-t.C:
+			case <-s.ctx.Done():
+				t.Stop()
+				return false
+			}
+		}
+		dialCtx, cancel := context.WithTimeout(s.ctx, rexDataTimeout)
+		conn, err := rexDialWS(dialCtx, s.sockPath, rexDataRoute, rexDataSubprotocol)
+		cancel()
+		if err != nil {
+			continue
+		}
+		conn.SetReadLimit(rexDataReadLimit)
+
+		hsCtx, hsCancel := context.WithTimeout(s.ctx, rexDataTimeout)
+		resumeFrame := rexEncodeDataResume(s.resumeToken, s.bytesReceived)
+		writeErr := conn.Write(hsCtx, websocket.MessageBinary, resumeFrame)
+		if writeErr != nil {
+			hsCancel()
+			_ = conn.CloseNow()
+			continue
+		}
+		typ, frame, readErr := conn.Read(hsCtx)
+		hsCancel()
+		if readErr != nil || typ != websocket.MessageBinary {
+			_ = conn.CloseNow()
+			continue
+		}
+		newToken, newNonce, parseErr := rexParseDataWelcomeToken(frame)
+		if parseErr != nil {
+			_ = conn.CloseNow()
+			var rej *rexHandshakeRejectedError
+			if errors.As(parseErr, &rej) {
+				// Explicit server rejection (block closed / expired token): do not retry.
+				return false
+			}
+			continue
+		}
+		s.resumeToken = newToken
+		if newNonce != s.nonce {
+			s.nonce = newNonce
+			s.apc = newRexAPCStripperWithCallback(newNonce, s.handleAPC)
+		}
+		s.dataMu.Lock()
+		old := s.data
+		s.data = conn
+		s.dataMu.Unlock()
+		if old != nil {
+			_ = old.CloseNow()
+		}
+		return true
+	}
+	return false
 }
 
 // UnitID implements protoUnit, returning the concrete rex block ID this stream
@@ -843,17 +1319,41 @@ func (s *rexStream) AttachNotice() []byte {
 	return []byte(rexAttachNotice)
 }
 
-// Replay implements protoReplayer by querying com.superlogical.terminal.format
-// (format="vt") on the stream's control connection, paginating through
-// com.superlogical.terminal.blob_read when needed and capping huge scrollback
-// to the trailing rexReplayMaxBytes while preserving leading terminal modes.
+// Replay implements protoReplayer by waiting for GHOSTSNP FINISH + initial
+// nonce-tagged resize APC on /api/data (bounded timeout), querying
+// com.superlogical.terminal.format (format="vt"), and discarding any live bytes
+// buffered before format finished so live output during attach/switch is never
+// duplicated.
 func (s *rexStream) Replay(ctx context.Context) ([]byte, error) {
 	if s.ctrl == nil {
 		return nil, errors.New("rex: control connection not initialized")
 	}
 	callCtx, cancel := s.replayContext(ctx)
 	defer cancel()
-	return rexReplayBlock(callCtx, s.ctrl, s.sessionID, s.blockID, rexReplayChunkBytes, rexReplayMaxBytes)
+
+	if s.initDone != nil {
+		timer := time.NewTimer(rexInitAPCTimeout)
+		select {
+		case <-s.initDone:
+			timer.Stop()
+		case <-timer.C:
+		case <-callCtx.Done():
+			timer.Stop()
+			return nil, callCtx.Err()
+		}
+	}
+
+	out, err := rexReplayBlock(callCtx, s.ctrl, s.sessionID, s.blockID, rexReplayChunkBytes, rexReplayMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	// Discard any live bytes buffered before format finished; bytes arriving
+	// after this point will flow cleanly to Read.
+	s.bufMu.Lock()
+	s.liveBuf = s.liveBuf[:0]
+	s.bufMu.Unlock()
+	return out, nil
 }
 
 // replayContext derives a context cancelled when either ctx or s.ctx ends,
@@ -1017,61 +1517,96 @@ func rexJoinTrimmedReplay(prefix string, tail []byte) []byte {
 	return out
 }
 
-// Read returns live VT output bytes from the rex terminal block, skipping the
-// initial GHOSTSNP snapshot and stripping Rex channel-nonce APC records.
+// Read returns live VT output bytes from the rex terminal block, already
+// stripped of the initial GHOSTSNP snapshot and Rex channel-nonce APC records.
 func (s *rexStream) Read(p []byte) (int, error) {
-	s.readMu.Lock()
-	defer s.readMu.Unlock()
-
-	if len(s.pending) > 0 {
-		n := copy(p, s.pending)
-		s.pending = s.pending[n:]
-		return n, nil
+	if s.bufCond == nil {
+		return 0, io.EOF
 	}
-
-	for {
-		typ, msg, err := s.data.Read(s.ctx)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || websocket.CloseStatus(err) != -1 {
-				return 0, io.EOF
-			}
-			return 0, err
-		}
-		if typ != websocket.MessageBinary {
-			continue
-		}
-		var live []byte
-		if !s.skipper.Done() {
-			trailing, done, err := s.skipper.Push(msg)
-			if err != nil {
-				return 0, err
-			}
-			if !done {
-				continue
-			}
-			live = trailing
-		} else {
-			live = msg
-		}
-		filtered := s.apc.Feed(live)
-		if len(filtered) == 0 {
-			continue
-		}
-		n := copy(p, filtered)
-		if n < len(filtered) {
-			s.pending = append(s.pending[:0], filtered[n:]...)
+	s.bufMu.Lock()
+	defer s.bufMu.Unlock()
+	for len(s.liveBuf) == 0 && s.readErr == nil {
+		s.bufCond.Wait()
+	}
+	if len(s.liveBuf) > 0 {
+		n := copy(p, s.liveBuf)
+		s.liveBuf = s.liveBuf[n:]
+		if len(s.liveBuf) == 0 {
+			s.liveBuf = s.liveBuf[:0]
 		}
 		return n, nil
 	}
+	return 0, s.readErr
+}
+
+func isBareFocusOut(p []byte) bool {
+	return bytes.Equal(p, []byte("\x1b[O"))
+}
+
+func (s *rexStream) takeOwnership(ctx context.Context) error {
+	if s.ctrl == nil {
+		return nil
+	}
+	raw, err := s.ctrl.Call(ctx, "session.own_block", map[string]any{
+		"session_id": s.sessionID,
+		"block_ids":  []string{s.blockID},
+		"mode":       "take",
+	})
+	if err != nil {
+		return err
+	}
+	s.setOwning(parseRexOwnBlockOwner(raw, s.blockID, s.clientID))
+	return nil
+}
+
+// Focus implements protoFocuser by claiming block ownership (mode="take") when
+// this stream does not currently own the block.
+func (s *rexStream) Focus() error {
+	if s.ctrl == nil || s.isOwning() {
+		return nil
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.takeOwnership(ctx)
+}
+
+// Blur implements protoFocuser by releasing block ownership via
+// session.disown_block so another connected client can immediately reclaim its
+// geometry. Ignores bad_request when the block is already closed.
+func (s *rexStream) Blur() error {
+	if s.ctrl == nil {
+		return nil
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := s.ctrl.Call(ctx, "session.disown_block", map[string]any{
+		"session_id": s.sessionID,
+		"block_ids":  []string{s.blockID},
+	})
+	s.setOwning(false)
+	if err != nil && isRexBadRequest(err) {
+		return nil
+	}
+	return err
 }
 
 // Write forwards raw terminal input bytes through com.superlogical.terminal.write.
-// Incomplete trailing UTF-8 sequences are held until the next Write so multi-byte
-// characters split across chunks are not corrupted.
+// On real user input (non-empty and not a bare focus-out report \x1b[O]) while
+// not owning the block, it dynamically claims ownership (mode="take") first.
+// Incomplete trailing UTF-8 sequences are held until the next Write, and large
+// inputs are split into JSON-safe chunks without breaking multi-byte runes.
 func (s *rexStream) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if s.clientID != "" && !isBareFocusOut(p) && !s.isOwning() {
+		_ = s.takeOwnership(s.ctx)
+	}
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -1082,15 +1617,64 @@ func (s *rexStream) Write(p []byte) (int, error) {
 	if len(sendStr) == 0 {
 		return len(p), nil
 	}
-	_, err := s.ctrl.Call(s.ctx, "com.superlogical.terminal.write", map[string]any{
-		"session_id": s.sessionID,
-		"block_id":   s.blockID,
-		"args":       map[string]any{"data": sendStr},
-	})
-	if err != nil {
-		return 0, err
+
+	chunks := rexSplitWriteChunks(sendStr, rexWriteMaxEncodedBytes)
+	for _, chunk := range chunks {
+		_, err := s.ctrl.Call(s.ctx, "com.superlogical.terminal.write", map[string]any{
+			"session_id": s.sessionID,
+			"block_id":   s.blockID,
+			"args":       map[string]any{"data": chunk},
+		})
+		if err != nil {
+			return 0, err
+		}
 	}
 	return len(p), nil
+}
+
+// jsonEscapedRuneLen returns the byte length of r when JSON-encoded by
+// encoding/json inside a string literal.
+func jsonEscapedRuneLen(r rune, size int) int {
+	switch r {
+	case '"', '\\':
+		return 2
+	case '<', '>', '&', '\u2028', '\u2029':
+		return 6 // encoding/json escapes HTML chars and line/paragraph separators as \uXXXX
+	}
+	if r < 0x20 {
+		return 6 // \u00XX (worst-case upper bound; \n/\r/\t are 2, still <= 6)
+	}
+	return size
+}
+
+// rexSplitWriteChunks splits s into non-empty substrings whose JSON-encoded
+// length each fits within maxEncoded bytes, without splitting multi-byte UTF-8
+// runes.
+func rexSplitWriteChunks(s string, maxEncoded int) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	if maxEncoded < 8 {
+		maxEncoded = 8
+	}
+	var chunks []string
+	start := 0
+	encLen := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		rl := jsonEscapedRuneLen(r, size)
+		if encLen > 0 && encLen+rl > maxEncoded {
+			chunks = append(chunks, s[start:i])
+			start = i
+			encLen = 0
+		}
+		encLen += rl
+		i += size
+	}
+	if start < len(s) {
+		chunks = append(chunks, s[start:])
+	}
+	return chunks
 }
 
 // splitIncompleteUTF8 separates a trailing incomplete UTF-8 rune prefix (up to
@@ -1114,32 +1698,67 @@ func splitIncompleteUTF8(buf []byte) (send, rem []byte) {
 // Resize updates the rex block's terminal dimensions via
 // com.superlogical.terminal.resize.
 func (s *rexStream) Resize(cols, rows uint16) error {
+	return s.ResizePixels(cols, rows, 0, 0)
+}
+
+// ResizePixels implements protoPixelResizer, sending columns, rows, and
+// (when both are non-zero) cell_width_px and cell_height_px.
+func (s *rexStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
 	if cols == 0 || rows == 0 {
 		return nil
+	}
+	args := map[string]any{
+		"columns": cols,
+		"rows":    rows,
+	}
+	if cellW > 0 && cellH > 0 {
+		args["cell_width_px"] = cellW
+		args["cell_height_px"] = cellH
 	}
 	_, err := s.ctrl.Call(s.ctx, "com.superlogical.terminal.resize", map[string]any{
 		"session_id": s.sessionID,
 		"block_id":   s.blockID,
-		"args": map[string]any{
-			"columns": cols,
-			"rows":    rows,
-		},
+		"args":       args,
 	})
 	return err
 }
 
-// Close detaches from the rex session and closes both WebSocket connections.
+// Close releases block ownership (ignoring bad_request if the block already
+// closed), detaches from the rex session, and closes both WebSocket connections.
 func (s *rexStream) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
-		s.cancel()
-		dctx, cancel := context.WithTimeout(context.Background(), rexDetachTimeout)
-		_, detachErr := s.ctrl.Call(dctx, "session.detach", map[string]any{
-			"session_id": s.sessionID,
-		})
-		cancel()
-		_ = s.data.Close(websocket.StatusNormalClosure, "")
-		ctrlErr := s.ctrl.Close()
+		if s.cancel != nil {
+			s.cancel()
+		}
+		var detachErr, ctrlErr error
+		if s.ctrl != nil {
+			dctx, cancel := context.WithTimeout(context.Background(), rexDetachTimeout)
+			_, _ = s.ctrl.Call(dctx, "session.disown_block", map[string]any{
+				"session_id": s.sessionID,
+				"block_ids":  []string{s.blockID},
+			})
+			_, detachErr = s.ctrl.Call(dctx, "session.detach", map[string]any{
+				"session_id": s.sessionID,
+			})
+			cancel()
+		}
+		if conn := s.currentDataConn(); conn != nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "")
+		}
+		if s.dataDone != nil {
+			select {
+			case <-s.dataDone:
+			case <-time.After(500 * time.Millisecond):
+				if conn := s.currentDataConn(); conn != nil {
+					_ = conn.CloseNow()
+				}
+				<-s.dataDone
+			}
+		}
+		if s.ctrl != nil {
+			ctrlErr = s.ctrl.Close()
+		}
 		if detachErr != nil {
 			closeErr = detachErr
 		} else {

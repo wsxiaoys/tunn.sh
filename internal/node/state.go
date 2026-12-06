@@ -75,15 +75,41 @@ type tabRequest struct {
 // what its tab query already answered. Agent status rides on the muxer's
 // tabs — the agent layer is muxer-only.
 func termState(ctx context.Context, t term) TermState {
+	st, _ := termStateResult(ctx, t)
+	return st
+}
+
+// termStateResult is termState plus a boolean indicating whether the muxer tab
+// listing succeeded (true when there is no active muxer or muxerTabs returned
+// err == nil, false on a transient muxerTabs error).
+func termStateResult(ctx context.Context, t term) (TermState, bool) {
 	st := TermState{Stats: stats()}
 	q := t.muxQuery(true)
+	tabsOK := true
 	if m := activeMuxer(ctx, q); m != nil {
 		st.Muxer = m.Name()
-		st.Tabs, st.Cwd, _ = muxerTabs(ctx, m, q)
+		tabs, cwd, err := muxerTabs(ctx, m, q)
+		if err != nil {
+			tabsOK = false
+		} else {
+			st.Tabs = tabs
+			st.Cwd = cwd
+		}
 		st.Harnesses = availableHarnesses()
 	}
 	if st.Cwd == "" {
 		st.Cwd = procTermCwd(ctx, t)
 	}
-	return st
+	return st, tabsOK
+}
+
+// termSampleBudget returns the active muxer's sampling budget for t, falling
+// back to stateTimeout when no muxer is active or it does not declare one.
+func termSampleBudget(t term) time.Duration {
+	probeCtx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+	defer cancel()
+	if m := activeMuxer(probeCtx, t.muxQuery(false)); m != nil {
+		return muxerSampleBudget(m)
+	}
+	return stateTimeout
 }

@@ -14,10 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -34,20 +36,20 @@ func TestRexControlRevisionNegotiation(t *testing.T) {
 	if hello["type"] != "hello" {
 		t.Errorf("hello.type = %v, want hello", hello["type"])
 	}
-	if hello["api_revision"] != float64(11) || hello["api_min_revision"] != float64(10) {
-		t.Errorf("hello revisions = (%v, %v), want (11, 10)", hello["api_min_revision"], hello["api_revision"])
+	if hello["api_revision"] != float64(37) || hello["api_min_revision"] != float64(0) {
+		t.Errorf("hello revisions = (%v, %v), want (0, 37)", hello["api_min_revision"], hello["api_revision"])
 	}
 	client, _ := hello["client"].(map[string]any)
-	if client["name"] != "tunn.sh" || client["kind"] != "cli" || client["version"] != "1.2.3" || client["platform"] != runtime.GOOS {
-		t.Errorf("hello.client = %+v, want cli/tunn.sh/1.2.3/%s", client, runtime.GOOS)
+	if client["name"] != "tunn.sh" || client["kind"] != "other" || client["version"] != "1.2.3" || client["platform"] != runtime.GOOS {
+		t.Errorf("hello.client = %+v, want other/tunn.sh/1.2.3/%s", client, runtime.GOOS)
 	}
 
-	// Accepted revision band: 10..=11.
-	for _, rev := range []int{10, 11} {
-		msg := []byte(`{"type":"welcome","api_revision":` + string(rune('0'+rev/10)) + string(rune('0'+rev%10)) + `}`)
+	// Accepted revision band: 0..=37, including client.id extraction.
+	for _, rev := range []int{0, 10, 11, 31, 37} {
+		msg := []byte(`{"type":"welcome","api_revision":` + strconv.Itoa(rev) + `,"client":{"id":"client:abc"}}`)
 		got, err := rexParseControlWelcome(msg)
-		if err != nil || got != rev {
-			t.Errorf("rexParseControlWelcome(rev=%d) = (%d, %v), want (%d, nil)", rev, got, err, rev)
+		if err != nil || got.APIRevision != rev || got.ClientID != "client:abc" {
+			t.Errorf("rexParseControlWelcome(rev=%d) = (%+v, %v), want ({%d client:abc}, nil)", rev, got, err, rev)
 		}
 	}
 
@@ -56,16 +58,15 @@ func TestRexControlRevisionNegotiation(t *testing.T) {
 		name string
 		raw  string
 	}{
-		{"below min", `{"type":"welcome","api_revision":9}`},
-		{"above max", `{"type":"welcome","api_revision":12}`},
-		{"server status rev 31", `{"type":"welcome","api_revision":31}`},
+		{"below min", `{"type":"welcome","api_revision":-1}`},
+		{"above max", `{"type":"welcome","api_revision":38}`},
 		{"missing rev", `{"type":"welcome"}`},
-		{"rejected type", `{"type":"error","api_revision":11}`},
+		{"rejected type", `{"type":"error","api_revision":31}`},
 		{"invalid json", `{not-json`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if rev, err := rexParseControlWelcome([]byte(tc.raw)); err == nil {
-				t.Errorf("rexParseControlWelcome(%s) = %d, want error", tc.raw, rev)
+			if got, err := rexParseControlWelcome([]byte(tc.raw)); err == nil {
+				t.Errorf("rexParseControlWelcome(%s) = %+v, want error", tc.raw, got)
 			}
 		})
 	}
@@ -1466,18 +1467,17 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 
 // TestRunProtoRetargetsOnNewTab verifies that tabAction("new") for rex updates
 // selectedUnit to the created block ID, resets and retargets the live
-// protoStream onto the new block, and avoids a spurious restart when stdout
-// carries no block ID.
+// protoStream onto the new block, and avoids a spurious restart when the
+// response carries no block ID.
 func TestRunProtoRetargetsOnNewTab(t *testing.T) {
-	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
-
-	newOut := `{"window_id":"window:2","block_ids":["block:new"],"revision":2}`
-	withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
-		if name == "rex" && len(args) >= 2 && args[0] == "window" && args[1] == "new" {
-			return []byte(newOut), nil
-		}
-		return nil, nil
+	fs := newFakeRexServer(t)
+	fs.addSession(&fakeRexSession{
+		SessionID: "session:demo",
+		Label:     "demo",
+		Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
 	})
+	fs.newBlockIDs = []string{"block:new", ""}
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
 
 	src := &replayingProtoSource{
 		replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
@@ -1532,9 +1532,8 @@ func TestRunProtoRetargetsOnNewTab(t *testing.T) {
 
 	// When rex output lacks a block ID, NewTab falls back to q.unit and must
 	// not tear down the active stream.
-	newOut = `{}`
 	if err := sess.tabAction("new", "", "", ""); err != nil {
-		t.Fatalf("tabAction new (empty json): %v", err)
+		t.Fatalf("tabAction new (empty id): %v", err)
 	}
 	sess.mu.Lock()
 	selected = sess.selectedUnit
@@ -1590,7 +1589,17 @@ func (s *fallbackProtoSource) fallbackUnit(_ context.Context, _ muxQuery, closed
 // last remaining tab ends the session cleanly.
 func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 	t.Run("active_close_retargets_when_stream_eofs_mid_close", func(t *testing.T) {
-		withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+		fs := newFakeRexServer(t)
+		fs.addSession(&fakeRexSession{
+			SessionID: "session:demo",
+			Label:     "demo",
+			Blocks: []*fakeRexBlock{
+				{BlockID: "block:1"},
+				{BlockID: "block:2"},
+				{BlockID: "block:3"},
+			},
+		})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
 
 		src := &fallbackProtoSource{
 			replayingProtoSource: replayingProtoSource{
@@ -1600,27 +1609,21 @@ func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 			},
 		}
 
-		// Simulate the real rex race: `rex block close block:1` terminates
-		// block:1's data stream BEFORE the CLI command returns.
-		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" {
-				return []byte(`{"blocks":[{"block_id":"block:1"},{"block_id":"block:2"},{"block_id":"block:3"}]}`), nil
-			}
-			if name == "rex" && len(args) >= 2 && args[0] == "block" && args[1] == "close" {
-				closedID := args[len(args)-1]
+		// Simulate the real rex race: block.close terminates block:1's data
+		// stream BEFORE the RPC response returns.
+		fs.rpcHook = func(_, method string, payload map[string]any) (bool, any, any) {
+			if method == "block.close" {
+				closedID, _ := payload["block_id"].(string)
 				src.mu.Lock()
 				st := src.streams[closedID]
 				src.mu.Unlock()
 				if st != nil {
 					_ = st.pw.Close()
 				}
-				// Hold the CLI open briefly so runProto observes EOF while
-				// CloseTab is still in flight.
 				time.Sleep(40 * time.Millisecond)
-				return nil, nil
 			}
-			return nil, nil
-		})
+			return false, nil, nil
+		}
 
 		srv := newInnerServer(hostKey(t), "rex attach -s session:demo")
 		ch := newFakeSSHChannel()
@@ -1756,6 +1759,543 @@ func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 		case <-sess.done:
 		case <-time.After(2 * time.Second):
 			t.Fatal("session did not finish after last block exited")
+		}
+	})
+}
+
+// TestRexControlLargeResponseConcurrentAndPing verifies that /api/control sets
+// a 4 MiB read limit (handling >32 KiB responses without ErrMessageTooBig),
+// routes concurrent out-of-order RPC responses by ID, and answers WebSocket
+// Pings continuously while idle via its background reader goroutine.
+func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
+	largeBody := strings.Repeat("X", 200*1024)
+	pingErrCh := make(chan error, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols: []string{rexControlSubprotocol},
+		})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var hello rexControlHelloMsg
+		if json.Unmarshal(raw, &hello) != nil || hello.Type != "hello" {
+			return
+		}
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"welcome","api_revision":31,"client":{"id":"client:test"}}`))
+
+		// Read two concurrent requests while sending a Ping while idle;
+		// coder/websocket requires both sides reading to deliver the Pong.
+		go func() {
+			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+			defer pcancel()
+			pingErrCh <- c.Ping(pctx)
+		}()
+
+		type reqMsg struct {
+			ID     string `json:"id"`
+			Method string `json:"method"`
+		}
+		var reqs [2]reqMsg
+		for i := range 2 {
+			_, raw, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			_ = json.Unmarshal(raw, &reqs[i])
+		}
+		// Reply to second request FIRST (with 200 KiB payload), then first request.
+		for i := 1; i >= 0; i-- {
+			payload := map[string]any{"method": reqs[i].Method}
+			if reqs[i].Method == "large" {
+				payload["content"] = largeBody
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"type":    "response",
+				"id":      reqs[i].ID,
+				"payload": payload,
+				"error":   nil,
+			})
+			if err := c.Write(ctx, websocket.MessageText, resp); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Subprotocols: []string{rexControlSubprotocol},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	ctrl, err := rexControlHandshake(ctx, conn)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	defer ctrl.Close()
+
+	if ctrl.clientID != "client:test" {
+		t.Fatalf("clientID = %q, want client:test", ctrl.clientID)
+	}
+	if err := <-pingErrCh; err != nil {
+		t.Fatalf("server Ping while idle failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var err1, err2 error
+	var raw1, raw2 json.RawMessage
+	go func() {
+		defer wg.Done()
+		raw1, err1 = ctrl.Call(ctx, "small", map[string]any{})
+	}()
+	go func() {
+		defer wg.Done()
+		raw2, err2 = ctrl.Call(ctx, "large", map[string]any{})
+	}()
+	wg.Wait()
+	if err1 != nil || !strings.Contains(string(raw1), `"small"`) {
+		t.Fatalf("small RPC = (%s, %v)", string(raw1), err1)
+	}
+	if err2 != nil || len(raw2) < len(largeBody) {
+		t.Fatalf("large RPC (200 KiB) = (len=%d, %v), want >= %d bytes", len(raw2), err2, len(largeBody))
+	}
+}
+
+// TestRexStreamDynamicOwnership verifies request-mode attach, dynamic owning
+// updates from resize APCs, bare focus-out (\x1b[O) not stealing ownership,
+// real input taking ownership, Focus/Blur, and Close disowning before detach.
+func TestRexStreamDynamicOwnership(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.addSession(&fakeRexSession{
+		SessionID: "session:1",
+		Blocks: []*fakeRexBlock{
+			{BlockID: "block:1", Label: "shell", Owner: "client:desktop"},
+		},
+	})
+
+	const testNonce uint64 = 1234567890
+	apcCh := make(chan string, 4)
+	fs.dataHandler = func(c *websocket.Conn) {
+		ctx := context.Background()
+		_, _, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		welcome := make([]byte, 32)
+		welcome[0] = 0x81
+		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
+		_ = c.Write(ctx, websocket.MessageBinary, welcome)
+
+		snap := make([]byte, 20)
+		copy(snap[:8], rexSnapshotMagic)
+		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
+		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
+		initAPC := "\x1b_rex1;1234567890;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
+		_ = c.Write(ctx, websocket.MessageBinary, append(snap, initAPC...))
+
+		for msg := range apcCh {
+			if err := c.Write(ctx, websocket.MessageBinary, []byte(msg)); err != nil {
+				return
+			}
+		}
+	}
+	defer close(apcCh)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	if err != nil {
+		t.Fatalf("openRexStream: %v", err)
+	}
+
+	// Attached with mode="request" while desktop owns block:1 -> owning must be false.
+	if stream.isOwning() {
+		t.Fatal("owning = true while client:desktop owns block:1, want false")
+	}
+	var sawRequest bool
+	for _, c := range fs.recordedCalls() {
+		if c.Method == "session.own_block" && c.Payload["mode"] == "request" {
+			sawRequest = true
+		}
+	}
+	if !sawRequest {
+		t.Fatalf("expected session.own_block(mode=request); calls=%v", fs.recordedCalls())
+	}
+
+	// Bare focus-out (\x1b[O) must NOT steal ownership.
+	fs.clearCalls()
+	if _, err := stream.Write([]byte("\x1b[O")); err != nil {
+		t.Fatalf("Write focus-out: %v", err)
+	}
+	for _, c := range fs.recordedCalls() {
+		if c.Method == "session.own_block" {
+			t.Fatalf("bare focus-out unexpectedly called session.own_block: %+v", c)
+		}
+	}
+	if stream.isOwning() {
+		t.Fatal("bare focus-out flipped owning to true")
+	}
+
+	// Real user input must take ownership BEFORE writing.
+	fs.clearCalls()
+	if _, err := stream.Write([]byte("ls\r")); err != nil {
+		t.Fatalf("Write real input: %v", err)
+	}
+	calls := fs.recordedCalls()
+	ownIdx, writeIdx := -1, -1
+	for i, c := range calls {
+		if c.Method == "session.own_block" && c.Payload["mode"] == "take" && ownIdx < 0 {
+			ownIdx = i
+		}
+		if c.Method == "com.superlogical.terminal.write" && writeIdx < 0 {
+			writeIdx = i
+		}
+	}
+	if ownIdx < 0 || writeIdx < 0 || ownIdx > writeIdx {
+		t.Fatalf("expected own_block(take) before write; calls=%v", calls)
+	}
+	if !stream.isOwning() {
+		t.Fatal("owning = false after real input take")
+	}
+
+	// In-stream resize APC announcing desktop retook ownership updates owning to false.
+	apcCh <- "\x1b_rex1;1234567890;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && stream.isOwning() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stream.isOwning() {
+		t.Fatal("resize APC from client:desktop did not clear owning")
+	}
+
+	// Focus() calls own_block(take); Blur() calls disown_block.
+	fs.clearCalls()
+	if err := stream.Focus(); err != nil {
+		t.Fatalf("Focus: %v", err)
+	}
+	if !stream.isOwning() {
+		t.Fatal("owning = false after Focus()")
+	}
+	if err := stream.Blur(); err != nil {
+		t.Fatalf("Blur: %v", err)
+	}
+	if stream.isOwning() {
+		t.Fatal("owning = true after Blur()")
+	}
+
+	// Close() calls disown_block BEFORE session.detach.
+	fs.clearCalls()
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closeCalls := fs.recordedCalls()
+	disownIdx, detachIdx := -1, -1
+	for i, c := range closeCalls {
+		if c.Method == "session.disown_block" && disownIdx < 0 {
+			disownIdx = i
+		}
+		if c.Method == "session.detach" && detachIdx < 0 {
+			detachIdx = i
+		}
+	}
+	if disownIdx < 0 || detachIdx < 0 || disownIdx > detachIdx {
+		t.Fatalf("expected session.disown_block before session.detach on Close; calls=%v", closeCalls)
+	}
+}
+
+// TestRexStreamResizePixels verifies ResizePixels sends cell_width_px and
+// cell_height_px when non-zero, and session forwards pixel cell sizes.
+func TestRexStreamResizePixels(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.addSession(&fakeRexSession{
+		SessionID: "session:1",
+		Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	if err != nil {
+		t.Fatalf("openRexStream: %v", err)
+	}
+	defer stream.Close()
+
+	fs.clearCalls()
+	if err := stream.ResizePixels(100, 30, 9, 18); err != nil {
+		t.Fatalf("ResizePixels: %v", err)
+	}
+	var gotArgs map[string]any
+	for _, c := range fs.recordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			gotArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if gotArgs["columns"] != float64(100) || gotArgs["rows"] != float64(30) ||
+		gotArgs["cell_width_px"] != float64(9) || gotArgs["cell_height_px"] != float64(18) {
+		t.Fatalf("resize args = %+v, want 100x30 cell 9x18", gotArgs)
+	}
+
+	// Verify session.resizePixels computes cellW = width/cols, cellH = height/rows.
+	fs.clearCalls()
+	sess := &session{
+		pty:   &ptyRequest{Cols: 80, Rows: 24},
+		proto: stream,
+	}
+	sess.resizePixels(80, 24, 800, 480)
+	gotArgs = nil
+	for _, c := range fs.recordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			gotArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if gotArgs["cell_width_px"] != float64(10) || gotArgs["cell_height_px"] != float64(20) {
+		t.Fatalf("session resizePixels args = %+v, want cell 10x20", gotArgs)
+	}
+}
+
+// TestRexStreamReplayDeduplication verifies Replay waits for GHOSTSNP FINISH +
+// initial resize APC, discards live bytes buffered before format finishes, and
+// preserves live bytes arriving after format finishes.
+func TestRexStreamReplayDeduplication(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.addSession(&fakeRexSession{
+		SessionID: "session:1",
+		Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell", FormatVT: "REPLAY_SNAPSHOT\r\n"}},
+	})
+
+	const testNonce uint64 = 987654321
+	postFormatCh := make(chan struct{})
+	fs.dataHandler = func(c *websocket.Conn) {
+		ctx := context.Background()
+		_, _, err := c.Read(ctx)
+		if err != nil {
+			return
+		}
+		welcome := make([]byte, 32)
+		welcome[0] = 0x81
+		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
+		_ = c.Write(ctx, websocket.MessageBinary, welcome)
+
+		snap := make([]byte, 20)
+		copy(snap[:8], rexSnapshotMagic)
+		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
+		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
+		initAPC := "\x1b_rex1;987654321;{\"type\":\"resize\",\"cols\":80,\"rows\":24,\"owner\":null}\x1b\\"
+		// Send snapshot + initial resize APC + pre-format duplicate live bytes.
+		_ = c.Write(ctx, websocket.MessageBinary, append(append(snap, initAPC...), "PRE_FORMAT_DUP\r\n"...))
+
+		<-postFormatCh
+		_ = c.Write(ctx, websocket.MessageBinary, []byte("POST_FORMAT_LIVE\r\n"))
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	if err != nil {
+		t.Fatalf("openRexStream: %v", err)
+	}
+	defer stream.Close()
+
+	// Give dataReadLoop a moment to buffer PRE_FORMAT_DUP before Replay runs.
+	select {
+	case <-stream.initDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initDone did not close after GHOSTSNP FINISH + resize APC")
+	}
+
+	replay, err := stream.Replay(ctx)
+	if err != nil {
+		t.Fatalf("Replay: %v", err)
+	}
+	if string(replay) != "REPLAY_SNAPSHOT\r\n" {
+		t.Fatalf("Replay = %q, want REPLAY_SNAPSHOT\\r\\n", string(replay))
+	}
+
+	// Now release post-format live bytes and verify Read sees ONLY POST_FORMAT_LIVE.
+	close(postFormatCh)
+	buf := make([]byte, 256)
+	n, err := stream.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	got := string(buf[:n])
+	if got != "POST_FORMAT_LIVE\r\n" {
+		t.Fatalf("Read after Replay = %q, want POST_FORMAT_LIVE\\r\\n (PRE_FORMAT_DUP must be discarded)", got)
+	}
+}
+
+// TestRexStreamChunkedWrite verifies large UTF-8 + control-byte inputs are
+// split into safe JSON-encoded chunks without splitting multi-byte runes.
+func TestRexStreamChunkedWrite(t *testing.T) {
+	// Build >200 KiB of mixed multi-byte UTF-8 ('€', '😀') and ESC sequences.
+	unit := "\x1b[31m€😀"
+	large := strings.Repeat(unit, 20000)
+
+	chunks := rexSplitWriteChunks(large, rexWriteMaxEncodedBytes)
+	if len(chunks) < 2 {
+		t.Fatalf("expected >= 2 chunks, got %d", len(chunks))
+	}
+	var reassembled strings.Builder
+	for i, ch := range chunks {
+		if !utf8.ValidString(ch) {
+			t.Fatalf("chunk[%d] broke a UTF-8 rune", i)
+		}
+		enc, err := json.Marshal(ch)
+		if err != nil {
+			t.Fatalf("marshal chunk[%d]: %v", i, err)
+		}
+		if len(enc)-2 > rexWriteMaxEncodedBytes {
+			t.Fatalf("chunk[%d] JSON-encoded len = %d, exceeds %d", i, len(enc)-2, rexWriteMaxEncodedBytes)
+		}
+		reassembled.WriteString(ch)
+	}
+	if reassembled.String() != large {
+		t.Fatal("reassembled chunks did not match original string")
+	}
+}
+
+// TestRexStreamClose4000AndResume verifies that WebSocket close code 4000
+// returns io.EOF immediately without resuming, and an unexpected drop triggers
+// the 0x02 binary RESUME handshake with the saved token and bytesReceived.
+func TestRexStreamClose4000AndResume(t *testing.T) {
+	t.Run("close_4000_returns_eof_without_resume", func(t *testing.T) {
+		fs := newFakeRexServer(t)
+		fs.addSession(&fakeRexSession{
+			SessionID: "session:1",
+			Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
+		})
+		var dataConns int
+		var mu sync.Mutex
+		fs.dataHandler = func(c *websocket.Conn) {
+			mu.Lock()
+			dataConns++
+			mu.Unlock()
+			ctx := context.Background()
+			_, _, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			welcome := make([]byte, 32)
+			welcome[0] = 0x81
+			binary.LittleEndian.PutUint64(welcome[24:32], 42)
+			_ = c.Write(ctx, websocket.MessageBinary, welcome)
+			_ = c.Close(rexDataCloseBlockClosed, "block closed")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+		if err != nil {
+			t.Fatalf("openRexStream: %v", err)
+		}
+		defer stream.Close()
+
+		buf := make([]byte, 64)
+		_, err = stream.Read(buf)
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("Read after 4000 close = %v, want io.EOF", err)
+		}
+		mu.Lock()
+		gotConns := dataConns
+		mu.Unlock()
+		if gotConns != 1 {
+			t.Fatalf("data connections = %d, want 1 (no resume on 4000)", gotConns)
+		}
+	})
+
+	t.Run("transient_drop_resumes_with_0x02", func(t *testing.T) {
+		fs := newFakeRexServer(t)
+		fs.addSession(&fakeRexSession{
+			SessionID: "session:1",
+			Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
+		})
+		var wantToken [16]byte
+		for i := range wantToken {
+			wantToken[i] = byte(0xa0 + i)
+		}
+		const testNonce uint64 = 777777
+
+		snap := make([]byte, 20)
+		copy(snap[:8], rexSnapshotMagic)
+		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
+		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
+		firstPayload := append(snap, "BEFORE_DROP"...)
+
+		var mu sync.Mutex
+		var sawResumeFrame []byte
+		connNum := 0
+		fs.dataHandler = func(c *websocket.Conn) {
+			mu.Lock()
+			connNum++
+			num := connNum
+			mu.Unlock()
+			ctx := context.Background()
+			_, frame, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			welcome := make([]byte, 32)
+			welcome[0] = 0x81
+			copy(welcome[1:17], wantToken[:])
+			binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
+			_ = c.Write(ctx, websocket.MessageBinary, welcome)
+
+			if num == 1 {
+				_ = c.Write(ctx, websocket.MessageBinary, firstPayload)
+				// Drop connection abruptly (abnormal closure, not 1000/4000).
+				_ = c.CloseNow()
+				return
+			}
+			mu.Lock()
+			sawResumeFrame = append([]byte(nil), frame...)
+			mu.Unlock()
+			_ = c.Write(ctx, websocket.MessageBinary, []byte("AFTER_RESUME"))
+			_ = c.Close(websocket.StatusNormalClosure, "done")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+		if err != nil {
+			t.Fatalf("openRexStream: %v", err)
+		}
+		defer stream.Close()
+
+		all, err := io.ReadAll(stream)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if string(all) != "BEFORE_DROPAFTER_RESUME" {
+			t.Fatalf("stream output = %q, want BEFORE_DROPAFTER_RESUME", string(all))
+		}
+		mu.Lock()
+		rf := sawResumeFrame
+		mu.Unlock()
+		if len(rf) != 25 || rf[0] != 0x02 {
+			t.Fatalf("resume frame = %x (len=%d), want 0x02 + 16B token + 8B offset", rf, len(rf))
+		}
+		if !bytes.Equal(rf[1:17], wantToken[:]) {
+			t.Fatalf("resume token = %x, want %x", rf[1:17], wantToken)
+		}
+		gotOffset := binary.LittleEndian.Uint64(rf[17:25])
+		if gotOffset != uint64(len(firstPayload)) {
+			t.Fatalf("resume offset = %d, want %d", gotOffset, len(firstPayload))
 		}
 	})
 }
