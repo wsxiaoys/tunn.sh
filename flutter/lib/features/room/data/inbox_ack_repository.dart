@@ -1,20 +1,22 @@
 import 'dart:convert';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
 
 /// Persists per-room Inbox acknowledgement maps (`"${node}:${tab}" -> since`)
 /// in a [KvStore].
 ///
 /// Anything unreadable (missing key, malformed JSON, wrong value types) loads
 /// as an empty map rather than throwing.
-class InboxAckRepository {
-  const InboxAckRepository(this._storage);
+class KvInboxAckRepository implements InboxAckRepository {
+  const KvInboxAckRepository(this._storage);
 
   static const String acksKey = 'tunn.inbox_acks.v1';
 
   final KvStore _storage;
 
   /// Loads the persisted ack map for [roomId], or an empty map when absent.
+  @override
   Future<Map<String, String>> load(String roomId) async {
     if (roomId.isEmpty) return <String, String>{};
     final all = _decodeAll(await _storage.read(acksKey));
@@ -24,6 +26,7 @@ class InboxAckRepository {
 
   /// Persists [ackedSince] for [roomId]. Saving an empty map removes the room's
   /// entry so unused rooms do not linger in local storage.
+  @override
   Future<void> save(String roomId, Map<String, String> ackedSince) async {
     if (roomId.isEmpty) return;
     final all = _decodeAll(await _storage.read(acksKey));

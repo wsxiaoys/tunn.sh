@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:conduit/app_resume_coordinator.dart';
+import 'package:conduit/app/app_resume_coordinator.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';

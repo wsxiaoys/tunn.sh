@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
-import 'package:conduit/features/push/data/push_keychain_material.dart';
+import 'package:conduit/features/push/domain/push_keychain_material.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/domain/push_service.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';

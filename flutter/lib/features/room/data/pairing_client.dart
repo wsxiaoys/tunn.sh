@@ -4,7 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/data/pairing_link.dart';
+import 'package:conduit/features/room/domain/pairing_client.dart';
+import 'package:conduit/features/room/domain/pairing_link.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -59,30 +60,6 @@ String defaultPairingLabel([TargetPlatform? platform]) {
   }
 }
 
-/// The relay accepted the device: it is now a member of [room] named [name].
-/// [jump] is the relay's `ssh -J` address (`tunn.sh`, `host:port`) from the
-/// welcome, when the relay sent one.
-class PairingWelcome {
-  const PairingWelcome({required this.room, required this.name, this.jump});
-
-  final String room;
-  final String name;
-  final String? jump;
-}
-
-/// Pairing ended without a welcome: the relay refused ([code] set from its
-/// `error` message), the socket failed, or the user cancelled.
-class PairingFailure extends AppFailure {
-  const PairingFailure(super.message, {this.code, this.cancelled = false});
-
-  /// The relay's error code (`pairing`, `denied`, `limited`, …), when it sent
-  /// one.
-  final String? code;
-
-  /// The user cancelled; nothing to show.
-  final bool cancelled;
-}
-
 /// The minimal WebSocket the pairing handshake needs, so tests can stand in
 /// for `dart:io`.
 abstract class PairingSocket {
@@ -94,18 +71,6 @@ abstract class PairingSocket {
 typedef PairingSocketConnector =
     Future<PairingSocket> Function(Uri uri, {required String origin});
 
-/// One pairing attempt in flight. [result] completes with the welcome or
-/// throws [PairingFailure]; [cancel] closes the socket at once, so the relay
-/// abandons its claim and the admin's TUI prompt clears.
-class PairingSession {
-  PairingSession._(this.result, this._cancel);
-
-  final Future<PairingWelcome> result;
-  final void Function() _cancel;
-
-  void cancel() => _cancel();
-}
-
 /// Speaks the relay's `/v1/pair` pairing handshake directly from Dart:
 ///
 /// 1. connect with the link's page origin as `Origin`;
@@ -113,12 +78,13 @@ class PairingSession {
 ///    over [signInMessage];
 /// 3. `pending{fingerprint}` while the admin decides in `ssh tunn.sh`;
 /// 4. `welcome{room, name, jump}`, or `error{code, error}`.
-class PairingClient {
-  PairingClient({PairingSocketConnector? connect})
+class SocketPairingClient implements PairingClient {
+  SocketPairingClient({PairingSocketConnector? connect})
     : _connect = connect ?? _ioConnect;
 
   final PairingSocketConnector _connect;
 
+  @override
   PairingSession start({
     required PairingLink link,
     required RoomIdentity identity,
@@ -250,12 +216,15 @@ class PairingClient {
     }
 
     unawaited(run());
-    return PairingSession._(completer.future, () {
-      cancelled = true;
-      finish(
-        error: const PairingFailure('Pairing cancelled.', cancelled: true),
-      );
-    });
+    return PairingSession(
+      result: completer.future,
+      onCancel: () {
+        cancelled = true;
+        finish(
+          error: const PairingFailure('Pairing cancelled.', cancelled: true),
+        );
+      },
+    );
   }
 }
 

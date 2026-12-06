@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:conduit/features/push/data/push_keychain_material.dart';
+import 'package:conduit/features/push/domain/push_keychain_material.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/domain/push_service.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';

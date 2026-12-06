@@ -72,7 +72,7 @@ void main() {
     return MaterialApp(
       home: RoomPage(
         controller: controller,
-        workspace: workspace,
+        hasOpenWork: () => workspace.sessions.isNotEmpty,
         palette: AppPalette.catppuccin,
         onOpenTerminal: (_, {String? initialTabId}) {},
         onOpenAppearance: () {},
@@ -216,7 +216,7 @@ void main() {
         final controller = RoomController(
           InMemoryRoomRepository(),
           client,
-          pairingClient: PairingClient(
+          pairingClient: SocketPairingClient(
             connect: (uri, {required origin}) async {
               final s = _ScriptedSocket();
               sockets.add(s);

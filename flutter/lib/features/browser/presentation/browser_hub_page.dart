@@ -9,7 +9,6 @@ import 'package:conduit/features/browser/presentation/browser_workspace_controll
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 
 /// The dedicated Browser tab in the room shell: a home / launcher hub holding
@@ -22,7 +21,7 @@ class BrowserHubPage extends StatefulWidget {
   const BrowserHubPage({
     required this.workspace,
     required this.roomController,
-    required this.terminalWorkspace,
+    required this.hasOpenWork,
     required this.palette,
     required this.onOpenBrowser,
     required this.onOpenAppearance,
@@ -36,7 +35,7 @@ class BrowserHubPage extends StatefulWidget {
 
   final BrowserWorkspaceController workspace;
   final RoomController roomController;
-  final TerminalWorkspaceController terminalWorkspace;
+  final bool Function() hasOpenWork;
   final AppPalette palette;
   final VoidCallback onOpenBrowser;
   final VoidCallback onOpenAppearance;
@@ -144,8 +143,7 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
         actions: buildRoomAppBarActions(
           context: context,
           controller: widget.roomController,
-          workspace: widget.terminalWorkspace,
-          browser: widget.workspace,
+          hasOpenWork: widget.hasOpenWork,
           onOpenAppearance: widget.onOpenAppearance,
           onLock: widget.onLock,
           onDisconnect: widget.onDisconnect,

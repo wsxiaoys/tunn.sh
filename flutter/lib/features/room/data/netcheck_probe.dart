@@ -2,13 +2,8 @@ import 'dart:isolate';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/native/tunn_dial_library.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
-
-/// Runs the `tunn netcheck` probe for one relay. It is a seam so a test — or a
-/// build without the embedded engine — can stand in for the real isolate probe.
-abstract interface class NetcheckProbe {
-  Future<NetcheckResult> run(String relay);
-}
 
 /// The real probe: it loads the embedded engine inside a background isolate and
 /// calls `tunn_netcheck`, which blocks up to ~10s (a dual-STUN gather plus a

@@ -10,7 +10,7 @@ import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -105,7 +105,7 @@ void main() {
     AppLockController? lockController,
   }) {
     return MaterialApp(
-      home: RoomShell(
+      home: AppShell(
         roomController: controller,
         terminalRepository: NoNetworkTerminalRepository(),
         workspaceController:
@@ -123,7 +123,7 @@ void main() {
   }
 
   Future<void> settle(WidgetTester tester) async {
-    // The room header's NAT probe is a real isolate in this harness (RoomShell
+    // The room header's NAT probe is a real isolate in this harness (AppShell
     // does not inject a probe), so its spinner never settles; drive a bounded
     // number of frames instead of pumpAndSettle.
     for (var i = 0; i < 25; i++) {
@@ -576,7 +576,7 @@ void main() {
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(TerminalPage), findsOneWidget);
 
-        // Open again and tap Home: returns to RoomShell on the Browser tab.
+        // Open again and tap Home: returns to AppShell on the Browser tab.
         terminal.onOpenBrowserUrl!('http://build-node.tunn:8080');
         await settle(tester);
         expect(find.byType(BrowserPage), findsOneWidget);

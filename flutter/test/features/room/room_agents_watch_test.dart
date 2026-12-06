@@ -10,11 +10,12 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:conduit/features/room/domain/room_agents_codec.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
@@ -302,7 +303,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
@@ -373,7 +374,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: repo,
             workspaceController: workspace,
@@ -468,7 +469,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
@@ -529,7 +530,7 @@ void main() {
   );
 
   testWidgets(
-    'tapping an agent row in RoomShell opens Terminal view and selects initialTabId',
+    'tapping an agent row in AppShell opens Terminal view and selects initialTabId',
     (tester) async {
       final repository = InMemoryRoomRepository(paired: true);
       final client = FakeRoomClient(
@@ -579,7 +580,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: repo,
             workspaceController: workspace,
@@ -661,7 +662,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: repo,
             workspaceController: workspace,
@@ -743,7 +744,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: repo,
             workspaceController: workspace,
@@ -823,7 +824,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: repo,
             workspaceController: workspace,
@@ -898,7 +899,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: repo,
             workspaceController: workspace,
@@ -942,7 +943,7 @@ void main() {
       expect(session.tabs.any((tab) => tab.id == 'pane-2'), isTrue);
       expect(fakeSession.selectedTabs, isEmpty);
 
-      // Unmount RoomShell and verify no pending jump timer leaks.
+      // Unmount AppShell and verify no pending jump timer leaks.
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -983,7 +984,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controller,
             terminalRepository: repo,
             workspaceController: workspace,
@@ -1051,7 +1052,7 @@ void main() {
         required RoomWatchSource? roomWatch,
         required String relayHostKey,
       }) => MaterialApp(
-        home: RoomShell(
+        home: AppShell(
           roomController: controller,
           terminalRepository: NoNetworkTerminalRepository(),
           workspaceController: workspace,

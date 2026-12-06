@@ -1,6 +1,8 @@
 import 'dart:async';
 
-import 'package:conduit/app_resume_coordinator.dart';
+import 'package:conduit/app/app_resume_coordinator.dart';
+import 'package:conduit/app/app_shell.dart';
+import 'package:conduit/app/socks_sync_coordinator.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/native/tunn_native_library.dart';
 import 'package:conduit/core/ssh/native_tunn_dial.dart';
@@ -9,11 +11,13 @@ import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
+import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:conduit/features/app_lock/data/local_app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/push/data/method_channel_push_service.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
@@ -21,9 +25,15 @@ import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/data/netcheck_probe.dart';
+import 'package:conduit/features/room/data/pairing_client.dart';
+import 'package:conduit/features/room/data/ping_probe.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
+import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
+import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
@@ -72,6 +82,7 @@ void main() {
     // uses. The engine is the only production room client: a build without it
     // fails loudly rather than falling back to a cold SSH handshake.
     NativeRoomClient(),
+    pairingClient: SocketPairingClient(),
   );
   pushController = PushController(
     pushService: MethodChannelPushService(),
@@ -89,7 +100,7 @@ void main() {
   // probe `libtunn` a second time on the main isolate.
   final nativeLibrary = TunnNativeLibrary.tryLoad();
   final socksLibrary = nativeLibrary?.socks;
-  final TunnSocksProxy? socksProxy = socksLibrary == null
+  final BrowserSocksProxy? socksProxy = socksLibrary == null
       ? null
       : TunnSocksProxy(socksLibrary);
 
@@ -114,8 +125,22 @@ void main() {
 
   // The Browser's bookmarks and recent URLs, so pinning a dev URL survives an
   // app restart.
-  final browserStorage = BrowserStorageRepository(kvStore);
-  final inboxAckRepository = InboxAckRepository(kvStore);
+  final BrowserStorage browserStorage = BrowserStorageRepository(kvStore);
+  final InboxAckRepository inboxAckRepository = KvInboxAckRepository(kvStore);
+
+  late final SocksSyncCoordinator socksSyncCoordinator;
+  final browserWorkspace = BrowserWorkspaceController(
+    startProxy: () => socksSyncCoordinator.ensureProxy(),
+    storage: browserStorage,
+  );
+  socksSyncCoordinator = SocksSyncCoordinator(
+    roomController: roomController,
+    browserWorkspace: browserWorkspace,
+    socksProxy: socksProxy,
+  );
+  final alertController = InAppAlertController();
+  const NetcheckProbe netcheckProbe = IsolateNetcheckProbe();
+  const PingProbe pingProbe = IsolatePingProbe();
 
   unawaited(themeController.load());
   // Load the TeX math font and prime the Mermaid registry off the UI thread,
@@ -131,11 +156,16 @@ void main() {
       workspaceController: workspaceController,
       sftpRepository: sftpRepository,
       browserStorage: browserStorage,
+      browserWorkspace: browserWorkspace,
+      socksSyncCoordinator: socksSyncCoordinator,
+      alertController: alertController,
       inboxAckRepository: inboxAckRepository,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
       pushController: pushController,
+      netcheckProbe: netcheckProbe,
+      pingProbe: pingProbe,
     ),
   );
 }
@@ -149,12 +179,17 @@ class TunnApp extends StatefulWidget {
     required this.workspaceController,
     required this.sftpRepository,
     required this.browserStorage,
+    this.browserWorkspace,
+    this.socksSyncCoordinator,
+    this.alertController,
     this.inboxAckRepository,
     this.socksProxy,
     this.dialLibrary,
     this.resetRelay,
     this.roomWatch,
     this.pushController,
+    this.netcheckProbe,
+    this.pingProbe,
     super.key,
   });
 
@@ -166,14 +201,23 @@ class TunnApp extends StatefulWidget {
   final SftpRepository sftpRepository;
 
   /// The Browser's bookmark / recent-URL persistence.
-  final BrowserStorageRepository browserStorage;
+  final BrowserStorage browserStorage;
+
+  /// Optional pre-constructed Browser workspace (created in `main`).
+  final BrowserWorkspaceController? browserWorkspace;
+
+  /// Optional pre-constructed SOCKS5 sync coordinator (created in `main`).
+  final SocksSyncCoordinator? socksSyncCoordinator;
+
+  /// Optional pre-constructed in-app alert controller (created in `main`).
+  final InAppAlertController? alertController;
 
   /// Per-room Inbox acknowledgement persistence.
   final InboxAckRepository? inboxAckRepository;
 
   /// The room's SOCKS5 proxy for the standalone Browser, or null when the
   /// embedded engine is absent.
-  final TunnSocksProxy? socksProxy;
+  final BrowserSocksProxy? socksProxy;
 
   /// The embedded dial engine, or null when this build has no engine. Used to
   /// drop pooled relay connections on a foreground resume.
@@ -189,6 +233,12 @@ class TunnApp extends StatefulWidget {
 
   /// Push registration, shared Keychain sync, and notification tap coordinator.
   final PushController? pushController;
+
+  /// The local NAT/edge probe the Room info page runs.
+  final NetcheckProbe? netcheckProbe;
+
+  /// The per-node four-route probe the Room info page runs.
+  final PingProbe? pingProbe;
 
   @override
   State<TunnApp> createState() => _TunnAppState();
@@ -290,7 +340,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 );
               }
 
-              return RoomShell(
+              return AppShell(
                 roomController: widget.roomController,
                 terminalRepository: widget.terminalRepository,
                 workspaceController: widget.workspaceController,
@@ -298,6 +348,9 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 lockController: widget.lockController,
                 sftpRepository: widget.sftpRepository,
                 browserStorage: widget.browserStorage,
+                browserWorkspace: widget.browserWorkspace,
+                socksSyncCoordinator: widget.socksSyncCoordinator,
+                alertController: widget.alertController,
                 inboxAckRepository: widget.inboxAckRepository,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,
@@ -305,6 +358,8 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 roomWatch: widget.roomWatch,
                 resumeCoordinator: _resumeCoordinator,
                 pushController: widget.pushController,
+                netcheckProbe: widget.netcheckProbe,
+                pingProbe: widget.pingProbe,
                 relayHostKey: widget.roomController.relay.hostKey,
               );
             },

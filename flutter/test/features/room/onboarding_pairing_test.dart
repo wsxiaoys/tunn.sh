@@ -60,7 +60,7 @@ class _Harness {
     final controller = RoomController(
       repository,
       client,
-      pairingClient: PairingClient(
+      pairingClient: SocketPairingClient(
         connect: (uri, {required origin}) async {
           final s = _ScriptedSocket();
           sockets.add(s);

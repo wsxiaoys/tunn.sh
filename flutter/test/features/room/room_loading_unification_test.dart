@@ -11,9 +11,9 @@ import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/data/pairing_client.dart';
-import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
@@ -23,7 +23,7 @@ import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_info_page.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -93,7 +93,7 @@ void main() {
           MaterialApp(
             home: RoomPage(
               controller: controller,
-              workspace: ws,
+              hasOpenWork: () => ws.sessions.isNotEmpty,
               palette: AppPalette.tunn,
               onOpenTerminal: (_, {String? initialTabId}) {},
               onOpenAppearance: () {},
@@ -165,7 +165,7 @@ void main() {
           MaterialApp(
             home: InboxPage(
               controller: controller,
-              workspace: ws,
+              hasOpenWork: () => ws.sessions.isNotEmpty,
               palette: AppPalette.tunn,
               ackedSince: const {},
               onAck: (_) {},
@@ -274,7 +274,7 @@ void main() {
         final controller = RoomController(
           InMemoryRoomRepository(),
           client,
-          pairingClient: PairingClient(
+          pairingClient: SocketPairingClient(
             connect: (uri, {required origin}) async => socket,
           ),
         );
@@ -283,7 +283,7 @@ void main() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: RoomShell(
+            home: AppShell(
               roomController: controller,
               terminalRepository: NoNetworkTerminalRepository(),
               workspaceController: ws,
@@ -349,7 +349,7 @@ void main() {
           MaterialApp(
             home: RoomPage(
               controller: controller,
-              workspace: ws,
+              hasOpenWork: () => ws.sessions.isNotEmpty,
               palette: AppPalette.tunn,
               onOpenTerminal: (_, {String? initialTabId}) {},
               onOpenAppearance: () {},
@@ -377,7 +377,7 @@ void main() {
           MaterialApp(
             home: InboxPage(
               controller: controller,
-              workspace: ws,
+              hasOpenWork: () => ws.sessions.isNotEmpty,
               palette: AppPalette.tunn,
               ackedSince: const {},
               onAck: (_) {},
@@ -412,7 +412,8 @@ void main() {
             home: BrowserHubPage(
               workspace: browserWs,
               roomController: controller,
-              terminalWorkspace: ws,
+              hasOpenWork: () =>
+                  ws.sessions.isNotEmpty || browserWs.tabCount > 0,
               palette: AppPalette.tunn,
               onOpenBrowser: () {},
               onOpenAppearance: () {},
@@ -435,7 +436,7 @@ void main() {
     );
 
     testWidgets(
-      'RoomShell uses unified TunnSurfaceOverlay in RoomStatus.loading before connecting',
+      'AppShell uses unified TunnSurfaceOverlay in RoomStatus.loading before connecting',
       (tester) async {
         final controller = RoomController(
           _HangingRoomRepository(),
@@ -446,7 +447,7 @@ void main() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: RoomShell(
+            home: AppShell(
               roomController: controller,
               terminalRepository: NoNetworkTerminalRepository(),
               workspaceController: ws,

@@ -17,15 +17,15 @@ import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart'
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
-import 'package:conduit/features/room/data/native_room_watch.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
-import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/room_watch_source.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
@@ -590,7 +590,7 @@ void main() {
     });
   });
 
-  group('RoomShell propagates TOFU relayHostKey', () {
+  group('AppShell propagates TOFU relayHostKey', () {
     testWidgets(
       'passes pinned relayHostKey to RoomWatch, TunnSocksProxy, and RoomInfoPage',
       (tester) async {
@@ -623,7 +623,7 @@ void main() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: RoomShell(
+            home: AppShell(
               roomController: controller,
               terminalRepository: NoNetworkTerminalRepository(),
               workspaceController: TerminalWorkspaceController(

@@ -65,7 +65,8 @@ void main() {
       home: BrowserHubPage(
         workspace: workspace,
         roomController: roomController,
-        terminalWorkspace: terminalWorkspace,
+        hasOpenWork: () =>
+            terminalWorkspace.sessions.isNotEmpty || workspace.tabCount > 0,
         palette: AppPalette.catppuccin,
         onOpenBrowser: onOpenBrowser ?? () {},
         onOpenAppearance: () {},
@@ -367,7 +368,8 @@ void main() {
         home: BrowserHubPage(
           workspace: ws,
           roomController: room,
-          terminalWorkspace: terminalWorkspace,
+          hasOpenWork: () =>
+              terminalWorkspace.sessions.isNotEmpty || ws.tabCount > 0,
           palette: AppPalette.catppuccin,
           onOpenBrowser: () {},
           onOpenAppearance: () {},
