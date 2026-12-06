@@ -310,16 +310,23 @@ void main() {
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3', '4']);
     });
 
-    test('still applies the non-tab fields', () async {
+    test('still applies the non-tab fields without reverting optimistic cwd', () async {
       final (controller, session) = await withStalePoll();
       unawaited(controller.selectTab('@3'));
       session.muxer = 'zellij';
+      const stats = NodeStats(cpu: 42, mem: 55, disk: 66);
       session.pendingStates.single.$2.complete(
-        TermState(cwd: '/srv', muxer: 'zellij', tabs: _threeTabs()),
+        TermState(
+          cwd: '/srv',
+          stats: stats,
+          muxer: 'zellij',
+          tabs: _threeTabs(),
+        ),
       );
       session.pendingStates.clear();
       await _settle();
-      expect(controller.cwd, '/srv');
+      expect(controller.nodeStats, stats);
+      expect(controller.cwd, isNull);
       expect(controller.activeTab?.id, '@3');
       session.releaseAllTabs();
       await _settle();
@@ -351,6 +358,498 @@ void main() {
       await _settle();
       // The orphaned action no longer suppresses the fresh state poll.
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@2', '@3']);
+    });
+  });
+
+  group('optimistic header cwd and parallel branch lookup', () {
+    test('newTab with explicit cwd updates header immediately and resolves branch in parallel without duplicate git exec', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/web',
+        tabs: const [
+          TerminalTab(
+            id: '1',
+            title: 'web',
+            workspace: '/work/web',
+            active: true,
+          ),
+        ],
+      );
+      session.execResults[gitCmd('/work/web', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/work/api', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'feat/api\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/web');
+      expect(controller.gitBranch, 'main');
+      session.commands.clear();
+      session.holdTabs = true;
+
+      final done = controller.newTab(cwd: '/work/api/', harness: 'claude');
+      // Immediately reflects normalized cwd and clears old branch.
+      expect(controller.cwd, '/work/api');
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, isNull);
+      // Git lookup started in parallel before tabAction replied.
+      await _settle();
+      expect(
+        session.commands,
+        [gitCmd('/work/api', 'rev-parse --abbrev-ref HEAD')],
+      );
+      expect(controller.gitBranch, 'feat/api');
+
+      // Reply arrives with matching cwd: keeps branch and does not re-run git.
+      session.releaseTab(cwdOverride: '/work/api');
+      expect(await done, isTrue);
+      await _settle();
+      expect(controller.cwd, '/work/api');
+      expect(controller.gitBranch, 'feat/api');
+      expect(
+        session.commands
+            .where((c) => c == gitCmd('/work/api', 'rev-parse --abbrev-ref HEAD'))
+            .length,
+        1,
+      );
+    });
+
+    test('newTab in the same cwd keeps branch without flicker or duplicate git exec', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/web',
+        tabs: const [
+          TerminalTab(
+            id: '1',
+            title: 'web',
+            workspace: '/work/web',
+            active: true,
+          ),
+        ],
+      );
+      session.execResults[gitCmd('/work/web', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/web');
+      expect(controller.gitBranch, 'main');
+      session.commands.clear();
+      session.holdTabs = true;
+
+      final done = controller.newTab(cwd: '/work/web');
+      expect(controller.cwd, '/work/web');
+      expect(controller.gitBranch, 'main');
+      expect(session.commands, isEmpty);
+
+      session.releaseTab(cwdOverride: '/work/web');
+      expect(await done, isTrue);
+      await _settle();
+      expect(controller.cwd, '/work/web');
+      expect(controller.gitBranch, 'main');
+      expect(session.commands, isEmpty);
+    });
+
+    test('newTab without cwd shows ~ placeholder, skips git, preserves across empty reply, and replaces on live cwd', () async {
+      final session = _GatedAuxSession(
+        muxer: 'zellij',
+        cwdValue: '/work/web',
+        tabs: _threeTabs(),
+      );
+      session.execResults[gitCmd('/work/web', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/home/dev', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'dotfiles\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/web');
+      expect(controller.gitBranch, 'main');
+      session.commands.clear();
+      session.holdTabs = true;
+
+      final done = controller.newTab();
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, '~');
+      expect(controller.gitBranch, isNull);
+      await _settle();
+      expect(session.commands, isEmpty);
+
+      // Node's newTab reply reports empty cwd while shell spawns -> keep '~'.
+      session.releaseTab(cwdOverride: '');
+      expect(await done, isTrue);
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, '~');
+      expect(session.commands, isEmpty);
+
+      // Subsequent live poll reports the real home directory.
+      session.cwdValue = '/home/dev';
+      controller.refreshState();
+      await _settle();
+      expect(controller.cwd, '/home/dev');
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, 'dotfiles');
+    });
+
+    test('newTab with explicit cwd preserves optimistic cwd and branch across empty reply', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/web',
+        tabs: const [
+          TerminalTab(id: '1', title: 'web', active: true),
+        ],
+      );
+      session.execResults[gitCmd('/work/api', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'develop\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      session.holdTabs = true;
+
+      final done = controller.newTab(cwd: '/work/api');
+      await _settle();
+      expect(controller.cwd, '/work/api');
+      expect(controller.gitBranch, 'develop');
+
+      // Shell hasn't reported cwd yet in the newTab reply.
+      session.releaseTab(cwdOverride: '');
+      expect(await done, isTrue);
+      expect(controller.cwd, '/work/api');
+      expect(controller.gitBranch, 'develop');
+
+      // Live poll later reports a different actual cwd -> updates cleanly.
+      session.cwdValue = '/work/actual';
+      controller.refreshState();
+      await _settle();
+      expect(controller.cwd, '/work/actual');
+      expect(controller.gitBranch, isNull);
+    });
+
+    test('refused newTab rolls back cwd, placeholder, and restores previous branch', () async {
+      final session = _GatedAuxSession(
+        muxer: 'zellij',
+        cwdValue: '/work/web',
+        tabs: _threeTabs(),
+      );
+      session.execResults[gitCmd('/work/web', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/web');
+      expect(controller.gitBranch, 'main');
+      session.holdTabs = true;
+
+      final done = controller.newTab();
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, '~');
+      expect(controller.gitBranch, isNull);
+
+      session.releaseTab(refuse: true);
+      expect(await done, isFalse);
+      await _settle();
+      expect(controller.cwd, '/work/web');
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, 'main');
+    });
+
+    test('stale poll during newTab does not overwrite optimistic cwd or placeholder', () async {
+      final session = _GatedAuxSession(
+        muxer: 'zellij',
+        cwdValue: '/work/old',
+        tabs: _threeTabs(),
+      );
+      final controller = await _connected(
+        session,
+        cpuWarmupDelay: const Duration(milliseconds: 40),
+      );
+      session.holdState = true;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(session.pendingStates, hasLength(1));
+      session.holdTabs = true;
+
+      unawaited(controller.newTab());
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, '~');
+
+      session.releaseState();
+      await _settle();
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, '~');
+
+      session.releaseAllTabs();
+      await _settle();
+    });
+
+    test('selectTab uses remembered cwd, workspace path, cwdLabel fallback, or clears unknown dir', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/alpha/sub',
+        tabs: const [
+          TerminalTab(
+            id: 't1',
+            title: 'alpha',
+            workspace: 'w1',
+            active: true,
+          ),
+          TerminalTab(
+            id: 't2',
+            title: 'beta',
+            workspace: '/work/beta',
+          ),
+          TerminalTab(
+            id: 't3',
+            title: 'gamma',
+            workspace: 'w3',
+            cwdLabel: 'gamma-dir',
+          ),
+          TerminalTab(
+            id: 't4',
+            title: 'unknown',
+          ),
+        ],
+      );
+      session.execResults[gitCmd('/work/alpha/sub', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'alpha-br\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/work/beta', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'beta-br\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/alpha/sub');
+      expect(controller.gitBranch, 'alpha-br');
+      session.holdTabs = true;
+
+      // 1. Switch to t2 (absolute workspace) -> immediate cwd + parallel branch.
+      final toT2 = controller.selectTab('t2');
+      expect(controller.cwd, '/work/beta');
+      expect(controller.cwdPlaceholder, isNull);
+      await _settle();
+      expect(controller.gitBranch, 'beta-br');
+      session.releaseTab(cwdOverride: '/work/beta');
+      expect(await toT2, isTrue);
+
+      // 2. Switch back to t1 (non-path workspace 'w1', but remembered in _tabCwds).
+      final toT1 = controller.selectTab('t1');
+      expect(controller.cwd, '/work/alpha/sub');
+      expect(controller.cwdPlaceholder, isNull);
+      await _settle();
+      expect(controller.gitBranch, 'alpha-br');
+      session.releaseTab(cwdOverride: '/work/alpha/sub');
+      expect(await toT1, isTrue);
+
+      // 3. Switch to t3 (only cwdLabel known) -> placeholder, no git lookup.
+      session.commands.clear();
+      final toT3 = controller.selectTab('t3');
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, 'gamma-dir');
+      expect(controller.gitBranch, isNull);
+      await _settle();
+      expect(session.commands, isEmpty);
+      session.releaseTab(cwdOverride: '/work/gamma-dir');
+      expect(await toT3, isTrue);
+      expect(controller.cwd, '/work/gamma-dir');
+      expect(controller.cwdPlaceholder, isNull);
+
+      // 4. Switch to t4 (completely unknown dir) -> clears stale cwd/branch.
+      final toT4 = controller.selectTab('t4');
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, isNull);
+      session.releaseTab(cwdOverride: '/work/t4');
+      expect(await toT4, isTrue);
+      expect(controller.cwd, '/work/t4');
+    });
+
+    test('refused selectTab rolls back cwd and branch', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/alpha',
+        tabs: const [
+          TerminalTab(
+            id: 't1',
+            title: 'alpha',
+            workspace: '/work/alpha',
+            active: true,
+          ),
+          TerminalTab(
+            id: 't2',
+            title: 'beta',
+            workspace: '/work/beta',
+          ),
+        ],
+      );
+      session.execResults[gitCmd('/work/alpha', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/work/beta', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'feat\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/alpha');
+      expect(controller.gitBranch, 'main');
+      session.holdTabs = true;
+
+      final done = controller.selectTab('t2');
+      expect(controller.cwd, '/work/beta');
+      await _settle();
+      expect(controller.gitBranch, 'feat');
+
+      session.releaseTab(refuse: true);
+      expect(await done, isFalse);
+      await _settle();
+      expect(controller.cwd, '/work/alpha');
+      expect(controller.gitBranch, 'main');
+    });
+
+    test('closeTab updates header cwd for active tab, clears on last tab, and ignores inactive tab', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/one',
+        tabs: const [
+          TerminalTab(
+            id: 't1',
+            title: 'one',
+            workspace: '/work/one',
+            active: true,
+          ),
+          TerminalTab(
+            id: 't2',
+            title: 'two',
+            workspace: '/work/two',
+          ),
+          TerminalTab(
+            id: 't3',
+            title: 'three',
+            cwdLabel: 'three-dir',
+          ),
+        ],
+      );
+      session.execResults[gitCmd('/work/one', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'br-1\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/work/two', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'br-2\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/one');
+      expect(controller.gitBranch, 'br-1');
+      session.holdTabs = true;
+
+      // Closing inactive t3 does NOT touch cwd or branch.
+      final closeInactive = controller.closeTab('t3');
+      expect(controller.cwd, '/work/one');
+      expect(controller.gitBranch, 'br-1');
+      session.releaseTab(cwdOverride: '/work/one');
+      expect(await closeInactive, isTrue);
+
+      // Closing active t1 focuses t2 -> immediately updates cwd and resolves branch.
+      final closeActive = controller.closeTab('t1');
+      expect(controller.activeTab?.id, 't2');
+      expect(controller.cwd, '/work/two');
+      await _settle();
+      expect(controller.gitBranch, 'br-2');
+      session.releaseTab(cwdOverride: '/work/two');
+      expect(await closeActive, isTrue);
+
+      // Closing the last active tab clears cwd, placeholder, and branch.
+      final closeLast = controller.closeTab('t2');
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, isNull);
+      expect(controller.gitBranch, isNull);
+      session.releaseTab(cwdOverride: '');
+      expect(await closeLast, isTrue);
+    });
+
+    test('refused active closeTab rolls back cwd and branch', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/one',
+        tabs: const [
+          TerminalTab(
+            id: 't1',
+            title: 'one',
+            workspace: '/work/one',
+            active: true,
+          ),
+          TerminalTab(
+            id: 't2',
+            title: 'two',
+            workspace: '/work/two',
+          ),
+        ],
+      );
+      session.execResults[gitCmd('/work/one', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'br-1\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/work/two', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'br-2\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      session.holdTabs = true;
+
+      final done = controller.closeTab('t1');
+      expect(controller.cwd, '/work/two');
+      await _settle();
+      expect(controller.gitBranch, 'br-2');
+
+      session.releaseTab(refuse: true);
+      expect(await done, isFalse);
+      await _settle();
+      expect(controller.activeTab?.id, 't1');
+      expect(controller.cwd, '/work/one');
+      expect(controller.gitBranch, 'br-1');
+    });
+
+    test('selectTab uses tab.cwd (absolute path with parallel branch, or tilde basename placeholder)', () async {
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        cwdValue: '/work/one',
+        tabs: const [
+          TerminalTab(
+            id: 't1',
+            title: 'one',
+            workspace: 'w1',
+            cwd: '/work/one',
+            active: true,
+          ),
+          TerminalTab(
+            id: 't2',
+            title: 'two',
+            workspace: 'w2',
+            cwd: '/work/two',
+          ),
+          TerminalTab(
+            id: 't3',
+            title: 'three',
+            workspace: 'w3',
+            cwd: '~/Projects/three-app',
+          ),
+        ],
+      );
+      session.execResults[gitCmd('/work/one', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/work/two', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'feat/two\n', stderr: '', exitCode: 0);
+
+      final controller = await _connected(session);
+      expect(controller.cwd, '/work/one');
+      expect(controller.gitBranch, 'main');
+      session.holdTabs = true;
+
+      // Absolute tab.cwd sets full cwd and starts branch resolution immediately.
+      final toTwo = controller.selectTab('t2');
+      expect(controller.cwd, '/work/two');
+      expect(controller.cwdPlaceholder, isNull);
+      await _settle();
+      expect(controller.gitBranch, 'feat/two');
+      session.releaseTab(cwdOverride: '/work/two');
+      expect(await toTwo, isTrue);
+
+      // Tilde-collapsed tab.cwd sets its basename as cwdPlaceholder without
+      // polluting cwd or issuing git commands.
+      final execBefore = session.commands.length;
+      final toThree = controller.selectTab('t3');
+      expect(controller.cwd, isNull);
+      expect(controller.cwdPlaceholder, 'three-app');
+      expect(controller.gitBranch, isNull);
+      await _settle();
+      expect(session.commands.length, execBefore);
+      session.releaseTab(cwdOverride: '/home/dev/Projects/three-app');
+      expect(await toThree, isTrue);
+      expect(controller.cwd, '/home/dev/Projects/three-app');
+      expect(controller.cwdPlaceholder, isNull);
     });
   });
 
@@ -476,11 +975,15 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   _GatedAuxSession({
     required this.muxer,
     required List<TerminalTab> tabs,
+    this.cwdValue = '',
     this.route,
   }) : tabs = List.of(tabs);
 
   String muxer;
   List<TerminalTab> tabs;
+  String cwdValue;
+  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
+  final List<String> commands = <String>[];
 
   /// The resume-link route the session reports, when a test cares about the
   /// link state (a pane switch must never touch it).
@@ -505,20 +1008,24 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   >
   pendingTabs = [];
 
-  TermState get _state => TermState(muxer: muxer, tabs: List.of(tabs));
+  TermState get _state =>
+      TermState(cwd: cwdValue, muxer: muxer, tabs: List.of(tabs));
 
   void releaseState() {
     final (snapshot, completer) = pendingStates.removeAt(0);
     completer.complete(snapshot);
   }
 
-  void releaseTab({bool refuse = false}) {
+  void releaseTab({bool refuse = false, String? cwdOverride}) {
     final (action, id, cwd, harness, completer) = pendingTabs.removeAt(0);
     if (refuse) {
       completer.complete(null);
       return;
     }
     _apply(action, id, cwd, harness);
+    if (cwdOverride != null) {
+      cwdValue = cwdOverride;
+    }
     completer.complete(_state);
   }
 
@@ -641,7 +1148,11 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   Future<ExecOutput> exec(
     String command, {
     Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+  }) async {
+    commands.add(command);
+    return execResults[command] ??
+        const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+  }
 
   @override
   Future<SftpSession> openSftp() async {

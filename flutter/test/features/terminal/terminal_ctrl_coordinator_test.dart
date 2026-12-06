@@ -235,4 +235,62 @@ void main() {
 
     coordinator.dispose();
   });
+
+  test('onCwdChanged fires once live cwd confirms optimistic newTab and never fires for ~ placeholder', () async {
+    final aux = _FakeCtrlAux()
+      ..nextState = const TermState(
+        cwd: '/work/old',
+        muxer: 'herdr',
+        tabs: [TerminalTab(id: '1', title: 'old', active: true)],
+      );
+    final notifiedCwds = <String>[];
+    final coordinator = TerminalCtrlCoordinator(
+      statePollInterval: const Duration(minutes: 5),
+      cpuWarmupDelay: const Duration(minutes: 5),
+      switchRedrawGrace: const Duration(milliseconds: 50),
+      branchResolver: RemoteGitBranchResolver(onBranchChanged: () {}),
+      isConnected: () => true,
+      getAux: () => aux,
+      onNotifyStatus: () {},
+      writeTerminal: (_) {},
+      onCwdChanged: notifiedCwds.add,
+      emitEvent: (_, _) {},
+    );
+
+    coordinator.prepareForConnected();
+    coordinator.startPolling();
+    await Future<void>.delayed(Duration.zero);
+    expect(notifiedCwds, ['/work/old']);
+
+    // newTab without cwd -> '~' placeholder must NOT trigger onCwdChanged.
+    aux.onTabAction = (action, id) async => const TermState(
+      muxer: 'herdr',
+      tabs: [
+        TerminalTab(id: '1', title: 'old'),
+        TerminalTab(id: '2', title: 'new', active: true),
+      ],
+    );
+    expect(await coordinator.newTab(), isTrue);
+    expect(coordinator.cwd, isNull);
+    expect(coordinator.cwdPlaceholder, '~');
+    expect(notifiedCwds, ['/work/old']);
+
+    // newTab with explicit '/work/api' -> live confirmation with same cwd still
+    // notifies onCwdChanged so files prefetch warms '/work/api'.
+    aux.onTabAction = (action, id) async => const TermState(
+      cwd: '/work/api',
+      muxer: 'herdr',
+      tabs: [
+        TerminalTab(id: '1', title: 'old'),
+        TerminalTab(id: '2', title: 'new'),
+        TerminalTab(id: '3', title: 'api', workspace: '/work/api', active: true),
+      ],
+    );
+    expect(await coordinator.newTab(cwd: '/work/api'), isTrue);
+    expect(coordinator.cwd, '/work/api');
+    expect(coordinator.cwdPlaceholder, isNull);
+    expect(notifiedCwds, ['/work/old', '/work/api']);
+
+    coordinator.dispose();
+  });
 }

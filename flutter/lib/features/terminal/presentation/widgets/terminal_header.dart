@@ -161,7 +161,8 @@ String tunnelRouteLabel(TunnelRoute route) {
 /// the left, the node's cpu/mem/disk sample on the right (web's `termmeta`). Its
 /// 18px slot (13px content + 5px resting space) is reserved in EVERY state, so
 /// the header is a constant height; while the session is not connected the slot
-/// carries the stat labels (with unknown values) instead of live values.
+/// carries the stat labels (with unknown values) plus any known target tab
+/// directory.
 class TerminalMetaRow extends StatelessWidget {
   const TerminalMetaRow({
     required this.session,
@@ -185,44 +186,18 @@ class TerminalMetaRow extends StatelessWidget {
       height: 1.1,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
-    if (!session.isConnected) {
-      // The slot is reserved in every state so the header never resizes. The
-      // cwd and branch are unknown before the first state poll, so the left
-      // side stays empty and only the stat labels show — as unknown values
-      // ("—"), exactly the look the live row has before its first sample.
-      return Padding(
-        padding: const EdgeInsets.only(left: 8, right: 8, bottom: 5),
-        child: SizedBox(
-          height: 13,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Spacer(),
-              Flexible(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: _StatsRow(
-                    stats: null,
-                    palette: palette,
-                    brightness: brightness,
-                    textStyle: textStyle,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-    final switching = session.isSwitchingTab;
-    final cwd = switching ? null : session.cwd;
-    final branch = switching ? null : session.gitBranch;
+    final connected = session.isConnected;
+    final fullCwd = session.cwd;
+    final cwdLabel = fullCwd != null
+        ? statusBarBaseName(fullCwd)
+        : session.cwdPlaceholder;
+    final branch = connected ? session.gitBranch : null;
     // While the resume link is detached the cwd/stats polls time out and are
     // swallowed by design, so the last sample is frozen, not live: dim the row
     // and show the stats as unknown ("—") rather than presenting stale numbers
     // as current.
-    final stale = session.linkReconnecting;
-    final stats = stale ? null : session.nodeStats;
+    final stale = connected && session.linkReconnecting;
+    final stats = connected && !stale ? session.nodeStats : null;
 
     return Opacity(
       // A detached link leaves the last sample frozen; dimming the row marks it
@@ -244,9 +219,14 @@ class TerminalMetaRow extends StatelessWidget {
               Expanded(
                 child: Row(
                   children: [
-                    if (cwd != null)
-                      _CwdLabel(cwd: cwd, color: muted, textStyle: textStyle),
-                    if (cwd != null && branch != null)
+                    if (cwdLabel != null)
+                      _CwdLabel(
+                        label: cwdLabel,
+                        copyPath: fullCwd,
+                        color: muted,
+                        textStyle: textStyle,
+                      ),
+                    if (cwdLabel != null && branch != null)
                       const SizedBox(width: 10),
                     if (branch != null)
                       Flexible(
@@ -298,17 +278,19 @@ String statusBarBaseName(String path) {
 
 class _CwdLabel extends StatelessWidget {
   const _CwdLabel({
-    required this.cwd,
+    required this.label,
+    required this.copyPath,
     required this.color,
     required this.textStyle,
   });
 
-  final String cwd;
+  final String label;
+  final String? copyPath;
   final Color color;
   final TextStyle textStyle;
 
-  Future<void> _copy(BuildContext context) async {
-    await Clipboard.setData(ClipboardData(text: cwd));
+  Future<void> _copy(BuildContext context, String path) async {
+    await Clipboard.setData(ClipboardData(text: path));
     if (!context.mounted) {
       return;
     }
@@ -317,21 +299,26 @@ class _CwdLabel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: _StatusItem(
+        icon: Icons.folder_outlined,
+        label: label,
+        color: color,
+        textStyle: textStyle,
+      ),
+    );
+    final path = copyPath;
+    if (path == null) {
+      return Flexible(child: content);
+    }
     return Flexible(
       child: Tooltip(
-        message: cwd,
+        message: path,
         child: InkWell(
-          onTap: () => _copy(context),
+          onTap: () => _copy(context, path),
           borderRadius: BorderRadius.circular(4),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: _StatusItem(
-              icon: Icons.folder_outlined,
-              label: statusBarBaseName(cwd),
-              color: color,
-              textStyle: textStyle,
-            ),
-          ),
+          child: content,
         ),
       ),
     );

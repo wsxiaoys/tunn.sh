@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
@@ -40,6 +41,17 @@ class TerminalCtrlCoordinator {
   final void Function(String kind, Map<String, Object?> fields) _emitEvent;
 
   String? _cwd;
+  String? _cwdPlaceholder;
+  final Map<String, String> _tabCwds = {};
+  String? _branchResolvedForCwd;
+  String? _lastNotifiedCwd;
+  String? _preOptimisticCwd;
+  String? _preOptimisticCwdPlaceholder;
+  bool _hasPreOptimisticCwd = false;
+  bool _preserveOptimisticCwdOnEmpty = false;
+  String? _preSwitchCwd;
+  String? _preSwitchCwdPlaceholder;
+  bool _hasPreSwitchCwd = false;
   NodeStats? _nodeStats;
   String _muxer = '';
   // Remembers whether live `tunn.ctrl:0` state reported a multiplexer across
@@ -85,8 +97,9 @@ class TerminalCtrlCoordinator {
 
   // Target tab id while a switch (from Room/Inbox or the in-terminal tab
   // selector) is in flight or waiting for the new tab's first redraw bytes.
-  // Keeps the terminal surface covered and suppresses stale cwd/branch so the
-  // previous tab's content is never mistaken for the target tab.
+  // Keeps the terminal surface covered until the target tab draws; stale
+  // previous-tab cwd/branch are replaced immediately by the target tab's known
+  // directory (or cleared when unknown).
   String? _switchingTabId;
   String? _switchingTabTitle;
   bool _awaitingSwitchRedraw = false;
@@ -98,6 +111,7 @@ class TerminalCtrlCoordinator {
   static bool isPendingTabId(String id) => id.startsWith(_pendingTabIdPrefix);
 
   String? get cwd => _cwd;
+  String? get cwdPlaceholder => _cwdPlaceholder;
   String? get gitBranch => branchResolver.gitBranch;
   NodeStats? get nodeStats => _nodeStats;
   String get muxer => _muxer;
@@ -235,6 +249,131 @@ class TerminalCtrlCoordinator {
     _onNotifyStatus();
   }
 
+  static String? _normalizeAbsolutePath(String? raw) {
+    if (raw == null) {
+      return null;
+    }
+    final normalized = normalizeFolderPath(raw);
+    return normalized.isEmpty ? null : normalized;
+  }
+
+  static TerminalTab? _activeTabIn(List<TerminalTab> tabList) {
+    for (final tab in tabList) {
+      if (tab.active) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
+  TerminalTab? _findTab(String id) {
+    for (final tab in tabs) {
+      if (tab.id == id) {
+        return tab;
+      }
+    }
+    if (!isUsingSnapshotTabs) {
+      for (final tab in _snapshotTabs) {
+        if (tab.id == id) {
+          return tab;
+        }
+      }
+    }
+    return null;
+  }
+
+  void _resetBranch() {
+    _branchResolvedForCwd = null;
+    branchResolver.reset();
+  }
+
+  void _capturePreOptimisticCwd() {
+    if (_hasPreOptimisticCwd) {
+      return;
+    }
+    if (_hasPreSwitchCwd) {
+      _preOptimisticCwd = _preSwitchCwd;
+      _preOptimisticCwdPlaceholder = _preSwitchCwdPlaceholder;
+    } else {
+      _preOptimisticCwd = _cwd;
+      _preOptimisticCwdPlaceholder = _cwdPlaceholder;
+    }
+    _hasPreOptimisticCwd = true;
+  }
+
+  void _clearPreOptimisticCwd() {
+    _hasPreOptimisticCwd = false;
+    _preOptimisticCwd = null;
+    _preOptimisticCwdPlaceholder = null;
+  }
+
+  void _clearPreSwitchCwd() {
+    _hasPreSwitchCwd = false;
+    _preSwitchCwd = null;
+    _preSwitchCwdPlaceholder = null;
+  }
+
+  bool _setOptimisticFullCwd(String fullPath) {
+    var changed = false;
+    if (_cwdPlaceholder != null) {
+      _cwdPlaceholder = null;
+      changed = true;
+    }
+    if (fullPath != _cwd) {
+      _cwd = fullPath;
+      _resetBranch();
+      changed = true;
+    }
+    if (_isConnected() &&
+        _getAux() != null &&
+        _branchResolvedForCwd != fullPath) {
+      _resolveBranchFor(fullPath);
+    }
+    return changed;
+  }
+
+  bool _setOptimisticPlaceholder(String placeholder) {
+    final hadBranch = branchResolver.gitBranch != null;
+    final changed =
+        _cwd != null || _cwdPlaceholder != placeholder || hadBranch;
+    _cwd = null;
+    _cwdPlaceholder = placeholder;
+    _resetBranch();
+    return changed;
+  }
+
+  bool _clearOptimisticDirectory() {
+    final hadBranch = branchResolver.gitBranch != null;
+    final changed = _cwd != null || _cwdPlaceholder != null || hadBranch;
+    _cwd = null;
+    _cwdPlaceholder = null;
+    _resetBranch();
+    return changed;
+  }
+
+  bool _applyOptimisticDirectoryForTab(String tabId) {
+    final tab = _findTab(tabId);
+    final fullPath =
+        _normalizeAbsolutePath(_tabCwds[tabId]) ??
+        _normalizeAbsolutePath(tab?.cwd) ??
+        _normalizeAbsolutePath(tab?.workspace);
+    if (fullPath != null) {
+      return _setOptimisticFullCwd(fullPath);
+    }
+    final label = tab?.cwdLabel.trim() ?? '';
+    if (label.isNotEmpty) {
+      return _setOptimisticPlaceholder(label);
+    }
+    final rawCwd = tab?.cwd.trim() ?? '';
+    if (rawCwd.isNotEmpty) {
+      final base = baseName(rawCwd);
+      if (base.isNotEmpty) {
+        return _setOptimisticPlaceholder(base);
+      }
+    }
+    return _clearOptimisticDirectory();
+  }
+
   String? _tabTitleFor(String id) {
     for (final tab in tabs) {
       if (tab.id == id && tab.title.isNotEmpty) {
@@ -254,10 +393,16 @@ class TerminalCtrlCoordinator {
         _inFlightTabActions == 0) {
       return;
     }
+    if (!_hasPreSwitchCwd) {
+      _preSwitchCwd = _cwd;
+      _preSwitchCwdPlaceholder = _cwdPlaceholder;
+      _hasPreSwitchCwd = true;
+    }
+    _preserveOptimisticCwdOnEmpty = false;
     final resolvedTitle = (title != null && title.isNotEmpty)
         ? title
         : _tabTitleFor(tabId);
-    final changed =
+    final switchChanged =
         _switchingTabId != tabId ||
         _switchingTabTitle != resolvedTitle ||
         _awaitingSwitchRedraw;
@@ -266,16 +411,54 @@ class TerminalCtrlCoordinator {
     _awaitingSwitchRedraw = false;
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = null;
-    if (changed) {
+    final dirChanged = _applyOptimisticDirectoryForTab(tabId);
+    if (switchChanged || dirChanged) {
       _onNotifyStatus();
     }
   }
 
   void cancelTabSwitch() {
-    _clearTabSwitch(notify: true);
+    final switchingId = _switchingTabId;
+    final shouldRollback =
+        switchingId != null &&
+        activeTab?.id != switchingId &&
+        _inFlightTabActions == 0;
+    var dirChanged = false;
+    if (shouldRollback) {
+      _preserveOptimisticCwdOnEmpty = false;
+      if (_hasPreSwitchCwd) {
+        final previousCwd = _cwd;
+        final previousPlaceholder = _cwdPlaceholder;
+        _cwd = _preSwitchCwd;
+        _cwdPlaceholder = _preSwitchCwdPlaceholder;
+        if (_cwd != previousCwd || _cwdPlaceholder != previousPlaceholder) {
+          dirChanged = true;
+        }
+        if (_cwd != previousCwd) {
+          if (branchResolver.gitBranch != null) {
+            dirChanged = true;
+          }
+          _resetBranch();
+          if (_cwd != null && _cwd!.isNotEmpty) {
+            _resolveBranchFor(_cwd!);
+          }
+        } else if (_cwd != null &&
+            _cwd!.isNotEmpty &&
+            _branchResolvedForCwd != _cwd) {
+          _resolveBranchFor(_cwd!);
+        }
+      }
+    }
+    final hadSwitch = _clearTabSwitch(notify: false);
+    if (hadSwitch || dirChanged) {
+      _onNotifyStatus();
+    }
+    if (shouldRollback && _isConnected() && _getAux() != null) {
+      _reconcileTabs();
+    }
   }
 
-  void _clearTabSwitch({required bool notify}) {
+  bool _clearTabSwitch({required bool notify}) {
     final hadSwitch =
         _switchingTabId != null ||
         _switchingTabTitle != null ||
@@ -286,9 +469,11 @@ class TerminalCtrlCoordinator {
     _awaitingSwitchRedraw = false;
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = null;
+    _clearPreSwitchCwd();
     if (notify && hadSwitch) {
       _onNotifyStatus();
     }
+    return hadSwitch;
   }
 
   /// Prepares control-channel state for a newly established connection.
@@ -308,6 +493,12 @@ class TerminalCtrlCoordinator {
   /// Clears any pending tab-switch scrim when a connection attempt fails.
   void onConnectionFailed() {
     _clearTabSwitch(notify: false);
+    if (!_isConnected()) {
+      _preserveOptimisticCwdOnEmpty = false;
+      _cwd = null;
+      _cwdPlaceholder = null;
+      _resetBranch();
+    }
   }
 
   /// Clears the tab-switch scrim once the target tab's redraw bytes arrive.
@@ -361,6 +552,8 @@ class TerminalCtrlCoordinator {
   void _resetTabMutations() {
     _tabMutationEpoch += 1;
     _inFlightTabActions = 0;
+    _preOptimisticTabs = null;
+    _clearPreOptimisticCwd();
   }
 
   void clearStatus() {
@@ -368,7 +561,11 @@ class TerminalCtrlCoordinator {
     _clearTabSwitch(notify: false);
     _expectedBlockedTabId = null;
     _cwd = null;
-    branchResolver.reset();
+    _cwdPlaceholder = null;
+    _tabCwds.clear();
+    _lastNotifiedCwd = null;
+    _preserveOptimisticCwdOnEmpty = false;
+    _resetBranch();
     _nodeStats = null;
     _muxer = '';
     // Intentionally preserve `_lastKnownHasMuxer` across disconnects so a
@@ -380,7 +577,6 @@ class TerminalCtrlCoordinator {
     _ctrlDegraded = false;
     _warnedCtrlDegraded = false;
     _tabActionFailure = null;
-    _preOptimisticTabs = null;
   }
 
   void _markCtrlDegraded() {
@@ -453,17 +649,16 @@ class TerminalCtrlCoordinator {
         return;
       }
       // A snapshot taken before a tab mutation, or while a tab action is still
-      // unanswered, would put the old tab list back: keep the optimistic one
-      // and take everything else.
-      _applyState(
-        state,
-        applyTabs: _inFlightTabActions == 0 && tabEpoch == _tabMutationEpoch,
-      );
+      // unanswered, would put the old tab list (and old tab cwd) back: keep
+      // the optimistic ones and take only the non-tab fields.
+      final applyTabs =
+          _inFlightTabActions == 0 && tabEpoch == _tabMutationEpoch;
+      _applyState(state, applyTabs: applyTabs);
       _statePollCount += 1;
       // `git checkout` does not move the folder, so refresh the branch every
       // few polls as well as on a folder change.
       final current = _cwd;
-      if (current != null && _statePollCount % 3 == 0) {
+      if (applyTabs && current != null && _statePollCount % 3 == 0) {
         _resolveBranchFor(current);
       }
     } catch (_) {
@@ -483,9 +678,10 @@ class TerminalCtrlCoordinator {
 
   void _resolveBranchFor(String cwd) {
     final aux = _getAux();
-    if (aux == null) {
+    if (aux == null || !_isConnected()) {
       return;
     }
+    _branchResolvedForCwd = cwd;
     final epoch = _statusEpoch;
     unawaited(
       branchResolver.resolve(
@@ -532,19 +728,50 @@ class TerminalCtrlCoordinator {
       _tabActionFailure = null;
       changed = true;
     }
-    final cwd = state.cwd;
-    if (cwd.isNotEmpty) {
-      if (cwd != _cwd) {
-        _cwd = cwd;
-        branchResolver.reset();
-        changed = true;
-        _resolveBranchFor(cwd);
-        _onCwdChanged(cwd);
+    final stateActiveTab = _activeTabIn(state.tabs);
+    if (applyTabs) {
+      final liveIds = {for (final tab in state.tabs) tab.id};
+      _tabCwds.removeWhere((id, _) => !liveIds.contains(id));
+    }
+    if (state.cwd.isNotEmpty && stateActiveTab != null) {
+      if (applyTabs || _tabs.any((tab) => tab.id == stateActiveTab.id)) {
+        _tabCwds[stateActiveTab.id] = state.cwd;
       }
-    } else if (_cwd != null) {
-      _cwd = null;
-      branchResolver.reset();
-      changed = true;
+    }
+    final switchingToDifferentTab =
+        _switchingTabId != null &&
+        state.tabs.isNotEmpty &&
+        stateActiveTab?.id != _switchingTabId;
+    if (applyTabs && !switchingToDifferentTab) {
+      final cwd = state.cwd;
+      if (cwd.isNotEmpty) {
+        _preserveOptimisticCwdOnEmpty = false;
+        if (_cwdPlaceholder != null) {
+          _cwdPlaceholder = null;
+          changed = true;
+        }
+        if (cwd != _cwd) {
+          _cwd = cwd;
+          _resetBranch();
+          changed = true;
+        }
+        if (_branchResolvedForCwd != cwd) {
+          _resolveBranchFor(cwd);
+        }
+        if (_lastNotifiedCwd != cwd) {
+          _lastNotifiedCwd = cwd;
+          _onCwdChanged(cwd);
+        }
+      } else if (!_preserveOptimisticCwdOnEmpty) {
+        if (_cwd != null ||
+            _cwdPlaceholder != null ||
+            branchResolver.gitBranch != null) {
+          _cwd = null;
+          _cwdPlaceholder = null;
+          _resetBranch();
+          changed = true;
+        }
+      }
     }
     // A snapshot without a stats sample keeps the last one rather than
     // blanking the meta row.
@@ -600,14 +827,14 @@ class TerminalCtrlCoordinator {
   Future<bool> selectTab(String id) async {
     if (!_isConnected() || isPendingTabId(id)) {
       if (_switchingTabId == id) {
-        _clearTabSwitch(notify: true);
+        cancelTabSwitch();
       }
       _emitTabAction(TerminalTabAction.select, id: id, ok: false);
       return false;
     }
     if (_getAux() == null) {
       if (_switchingTabId == id) {
-        _clearTabSwitch(notify: false);
+        cancelTabSwitch();
       }
       _reportTabActionFailure(TerminalTabAction.select, ctrlUnavailable: true);
       _emitTabAction(TerminalTabAction.select, id: id, ok: false);
@@ -621,12 +848,15 @@ class TerminalCtrlCoordinator {
         _switchingTabId == null &&
         _inFlightTabActions == 0;
     if (!alreadyActive) {
+      _capturePreOptimisticCwd();
+      _preserveOptimisticCwdOnEmpty = false;
       final preservedTitle = _switchingTabId == id ? _switchingTabTitle : null;
       _switchingTabId = id;
       _switchingTabTitle = _tabTitleFor(id) ?? preservedTitle;
       _awaitingSwitchRedraw = false;
       _switchRedrawTimer?.cancel();
       _switchRedrawTimer = null;
+      _applyOptimisticDirectoryForTab(id);
     }
     // Optimistically move the highlight so a swipe or tap feels instant; the
     // node's reply (or the next poll) is the source of truth.
@@ -635,6 +865,7 @@ class TerminalCtrlCoordinator {
         for (final tab in _tabs) tab.copyWith(active: tab.id == id),
       ]);
     } else if (!alreadyActive) {
+      _tabMutationEpoch += 1;
       _onNotifyStatus();
     }
     return _runTabAction(TerminalTabAction.select, id: id);
@@ -655,7 +886,13 @@ class TerminalCtrlCoordinator {
       return false;
     }
     _expectedBlockedTabId = null;
-    _clearTabSwitch(notify: false);
+    _capturePreOptimisticCwd();
+    final hadSwitch = _clearTabSwitch(notify: false);
+    final normalizedCwd = _normalizeAbsolutePath(cwd);
+    _preserveOptimisticCwdOnEmpty = true;
+    final dirChanged = normalizedCwd != null
+        ? _setOptimisticFullCwd(normalizedCwd)
+        : _setOptimisticPlaceholder('~');
     if (_muxer.isNotEmpty) {
       final space = cwd ?? '';
       final agent = harness ?? '';
@@ -680,6 +917,11 @@ class TerminalCtrlCoordinator {
       final tabs = [for (final tab in _tabs) tab.copyWith(active: false)]
         ..insert(insertAt, placeholder);
       _setOptimisticTabs(tabs);
+    } else {
+      _tabMutationEpoch += 1;
+      if (dirChanged || hadSwitch) {
+        _onNotifyStatus();
+      }
     }
     return _runTabAction(
       TerminalTabAction.newTab,
@@ -702,19 +944,30 @@ class TerminalCtrlCoordinator {
     if (_expectedBlockedTabId == id) {
       _expectedBlockedTabId = null;
     }
-    _clearTabSwitch(notify: false);
     final index = _tabs.indexWhere((tab) => tab.id == id);
+    if (index >= 0 && _tabs[index].active) {
+      _capturePreOptimisticCwd();
+    }
+    final hadSwitch = _clearTabSwitch(notify: false);
     if (index >= 0) {
       final closed = _tabs[index];
       final remaining = [
         for (final tab in _tabs)
           if (tab.id != id) tab,
       ];
-      if (closed.active && remaining.isNotEmpty) {
-        final next = index < remaining.length ? index : remaining.length - 1;
-        remaining[next] = remaining[next].copyWith(active: true);
+      if (closed.active) {
+        _preserveOptimisticCwdOnEmpty = false;
+        if (remaining.isNotEmpty) {
+          final next = index < remaining.length ? index : remaining.length - 1;
+          remaining[next] = remaining[next].copyWith(active: true);
+          _applyOptimisticDirectoryForTab(remaining[next].id);
+        } else {
+          _clearOptimisticDirectory();
+        }
       }
       _setOptimisticTabs(remaining);
+    } else if (hadSwitch) {
+      _onNotifyStatus();
     }
     return _runTabAction(TerminalTabAction.close, id: id);
   }
@@ -785,6 +1038,24 @@ class TerminalCtrlCoordinator {
         if (rollback != null) {
           _tabs = rollback;
         }
+        if (_hasPreOptimisticCwd) {
+          final previousCwd = _cwd;
+          _cwd = _preOptimisticCwd;
+          _cwdPlaceholder = _preOptimisticCwdPlaceholder;
+          _clearPreOptimisticCwd();
+          _preserveOptimisticCwdOnEmpty = false;
+          if (_cwd != previousCwd) {
+            _resetBranch();
+            if (_cwd != null && _cwd!.isNotEmpty) {
+              _resolveBranchFor(_cwd!);
+            }
+          } else if (_cwd != null &&
+              _cwd!.isNotEmpty &&
+              _branchResolvedForCwd != _cwd) {
+            _resolveBranchFor(_cwd!);
+          }
+        }
+        _clearPreSwitchCwd();
         _reportTabActionFailure(
           action,
           ctrlUnavailable: _ctrlDegraded || isUsingSnapshotTabs || threw,
@@ -796,6 +1067,8 @@ class TerminalCtrlCoordinator {
     }
     if (last) {
       _preOptimisticTabs = null;
+      _clearPreOptimisticCwd();
+      _clearPreSwitchCwd();
     }
     _applyState(state, applyTabs: last);
     if (last && action == TerminalTabAction.select && _switchingTabId == id) {
