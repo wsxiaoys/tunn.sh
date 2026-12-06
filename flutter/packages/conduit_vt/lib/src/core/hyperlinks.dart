@@ -51,4 +51,11 @@ class TerminalHyperlinks {
     if (index <= 0 || index > _uris.length) return null;
     return _uris[index - 1];
   }
+
+  /// Clears all interned URIs and resets counters.
+  void clear() {
+    _uris.clear();
+    _indexOf.clear();
+    _rejected = 0;
+  }
 }

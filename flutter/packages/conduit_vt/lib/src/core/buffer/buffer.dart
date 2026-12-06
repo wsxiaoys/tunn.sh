@@ -421,6 +421,15 @@ class Buffer {
     charset.restore();
   }
 
+  /// Resets the saved cursor state to `(0, 0)` with default attributes.
+  void resetSavedCursor() {
+    _savedCursorX = 0;
+    _savedCursorY = 0;
+    _savedPendingWrap = false;
+    _savedCursorStyle.reset();
+    _savedCursorStyle.link = 0;
+  }
+
   /// Sets the vertical scrolling margin to [top] and [bottom].
   /// Both values must be between 0 and [viewHeight] - 1.
   void setVerticalMargins(int top, int bottom) {

@@ -169,6 +169,11 @@ class _TerminalDebuggerHandler implements EscapeHandler {
   }
 
   @override
+  void fullReset() {
+    onCommand('fullReset');
+  }
+
+  @override
   void unkownEscape(int char) {
     onCommand('unkownEscape(${String.fromCharCode(char)})', error: true);
   }
@@ -213,6 +218,26 @@ class _TerminalDebuggerHandler implements EscapeHandler {
   @override
   void clearAllTabStops() {
     onCommand('clearAllTabStops');
+  }
+
+  @override
+  void resetTabStops() {
+    onCommand('resetTabStops');
+  }
+
+  @override
+  void cursorForwardTab(int count) {
+    onCommand('cursorForwardTab($count)');
+  }
+
+  @override
+  void cursorBackwardTab(int count) {
+    onCommand('cursorBackwardTab($count)');
+  }
+
+  @override
+  void softReset() {
+    onCommand('softReset');
   }
 
   @override

@@ -41,8 +41,16 @@ class Charset {
   }
 
   void restore() {
-    _charsetMap = _savedCharsetMap;
+    _charsetMap = Map.from(_savedCharsetMap);
     _currentIndex = _savedIndex;
+    _updateCache();
+  }
+
+  void reset() {
+    _charsetMap.clear();
+    _currentIndex = 0;
+    _savedCharsetMap.clear();
+    _savedIndex = 0;
     _updateCache();
   }
 }

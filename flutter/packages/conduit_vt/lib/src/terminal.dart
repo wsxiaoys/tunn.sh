@@ -524,7 +524,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   @override
   void setTapStop() {
-    _tabStops.isSetAt(_buffer.cursorX);
+    _tabStops.setAt(_buffer.cursorX);
   }
 
   @override
@@ -535,6 +535,32 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   void designateCharset(int charset, int name) {
     _buffer.charset.designate(charset, name);
+  }
+
+  @override
+  void fullReset() {
+    softReset();
+    _precedingCodepoint = 0;
+    _lineFeedMode = false;
+    _cursorBlinkMode = false;
+    _mouseMode = MouseMode.none;
+    _mouseReportMode = MouseReportMode.normal;
+    _reportFocusMode = false;
+    _altBufferMouseScrollMode = false;
+    _bracketedPasteMode = false;
+    _synchronizedOutputMode = false;
+    _syncDirty = false;
+    _syncBufferedBytes = 0;
+    _tabStops.reset();
+    hyperlinks.clear();
+    _buffer = _mainBuffer;
+    for (final buf in [_mainBuffer, _altBuffer]) {
+      buf.clear();
+      buf.setCursor(0, 0);
+      buf.resetVerticalMargins();
+      buf.resetSavedCursor();
+      buf.charset.reset();
+    }
   }
 
   @override
@@ -588,6 +614,64 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   void clearAllTabStops() {
     _tabStops.clearAll();
+  }
+
+  @override
+  void resetTabStops() {
+    _tabStops.reset();
+  }
+
+  @override
+  void cursorForwardTab(int count) {
+    if (count <= 0) {
+      count = 1;
+    }
+    var target = _buffer.cursorX;
+    for (var i = 0; i < count; i++) {
+      final nextStop = _tabStops.find(target + 1, _viewWidth);
+      if (nextStop == null) {
+        target = _viewWidth - 1;
+        break;
+      }
+      target = nextStop;
+    }
+    _buffer.setCursorX(target);
+  }
+
+  @override
+  void cursorBackwardTab(int count) {
+    if (count <= 0) {
+      count = 1;
+    }
+    var target = _buffer.cursorX;
+    for (var i = 0; i < count; i++) {
+      final prevStop = _tabStops.findBackward(target - 1);
+      if (prevStop == null) {
+        target = 0;
+        break;
+      }
+      target = prevStop;
+      if (target == 0) {
+        break;
+      }
+    }
+    _buffer.setCursorX(target);
+  }
+
+  @override
+  void softReset() {
+    _cursorStyle.reset();
+    _cursorStyle.link = 0;
+    _autoWrapMode = true;
+    _originMode = false;
+    _insertMode = false;
+    _cursorKeysMode = false;
+    _appKeypadMode = false;
+    _cursorVisibleMode = true;
+    _reverseDisplayMode = false;
+    _buffer.resetVerticalMargins();
+    _buffer.resetSavedCursor();
+    _buffer.charset.reset();
   }
 
   @override

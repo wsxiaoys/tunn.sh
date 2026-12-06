@@ -49,6 +49,10 @@ class EscapeParser {
   }
 
   void _processChar(int char) {
+    if (char == Ascii.CAN || char == Ascii.SUB) {
+      return;
+    }
+
     if (char > _sbcHandlers.maxIndex) {
       handler.writeChar(char);
       return;
@@ -69,6 +73,13 @@ class EscapeParser {
     if (_queue.isEmpty) return false;
 
     final escapeChar = _queue.consume();
+    if (escapeChar == Ascii.CAN || escapeChar == Ascii.SUB) {
+      return true;
+    }
+    if (escapeChar == Ascii.ESC) {
+      _queue.rollback();
+      return true;
+    }
     final escapeHandler = _escHandlers[escapeChar];
 
     if (escapeHandler == null) {
@@ -101,7 +112,7 @@ class EscapeParser {
     'H'.charCode: _escHandleTabSet,
     'M'.charCode: _escHandleReverseIndex,
     // 'P'.charCode: _unsupportedHandler, // Sixel
-    // 'c'.charCode: _unsupportedHandler,
+    'c'.charCode: _escHandleReset,
     // '#'.charCode: _unsupportedHandler,
     '('.charCode: _escHandleDesignateCharset0, //  SCS - G0
     ')'.charCode: _escHandleDesignateCharset1, //  SCS - G1
@@ -159,16 +170,34 @@ class EscapeParser {
     return true;
   }
 
+  /// `ESC c` Full Reset (RIS)
+  ///
+  /// https://terminalguide.namepad.de/seq/a_esc_cc/
+  bool _escHandleReset() {
+    handler.fullReset();
+    return true;
+  }
+
   bool _escHandleDesignateCharset0() {
     if (_queue.isEmpty) return false;
-    int name = _queue.consume();
+    final name = _queue.consume();
+    if (name == Ascii.CAN || name == Ascii.SUB) return true;
+    if (name == Ascii.ESC) {
+      _queue.rollback();
+      return true;
+    }
     handler.designateCharset(0, name);
     return true;
   }
 
   bool _escHandleDesignateCharset1() {
     if (_queue.isEmpty) return false;
-    int name = _queue.consume();
+    final name = _queue.consume();
+    if (name == Ascii.CAN || name == Ascii.SUB) return true;
+    if (name == Ascii.ESC) {
+      _queue.rollback();
+      return true;
+    }
     handler.designateCharset(1, name);
     return true;
   }
@@ -190,8 +219,9 @@ class EscapeParser {
   }
 
   bool _escHandleCSI() {
-    final consumed = _consumeCsi();
-    if (!consumed) return false;
+    final result = _consumeCsi();
+    if (result == _ConsumeResult.incomplete) return false;
+    if (result == _ConsumeResult.aborted) return true;
 
     final csiHandler = _csiHandlers[_csi.finalByte];
 
@@ -208,35 +238,49 @@ class EscapeParser {
   /// object allocations.
   final _csi = _Csi(finalByte: 0, params: []);
 
-  /// Parse a CSI from the head of the queue. Return false if the CSI isn't
-  /// complete. After a CSI is successfully parsed, [_csi] is updated.
-  bool _consumeCsi() {
+  /// Parse a CSI from the head of the queue. Returns [_ConsumeResult.incomplete]
+  /// if more bytes are needed, [_ConsumeResult.aborted] if cancelled by CAN/SUB
+  /// or interrupted by ESC, and [_ConsumeResult.complete] when [_csi] is ready.
+  _ConsumeResult _consumeCsi() {
     if (_queue.isEmpty) {
-      return false;
+      return _ConsumeResult.incomplete;
     }
 
     _csi.params.clear();
+    _csi.prefix = null;
+    _csi.intermediate = null;
+    _csi.intermediateCount = 0;
+    _csi.malformed = false;
 
-    // test whether the csi is a `CSI ? Ps ...` or `CSI Ps ...`
+    // Test whether the CSI begins with a private prefix byte (`<`, `=`, `>`, `?`).
     final prefix = _queue.peek();
     if (prefix >= Ascii.lessThan && prefix <= Ascii.questionMark) {
       _csi.prefix = prefix;
       _queue.consume();
-    } else {
-      _csi.prefix = null;
     }
 
     var param = 0;
     var hasParam = false;
     while (true) {
-      // The sequence isn't completed, just ignore it.
       if (_queue.isEmpty) {
-        return false;
+        return _ConsumeResult.incomplete;
       }
 
       final char = _queue.consume();
 
+      if (char == Ascii.CAN || char == Ascii.SUB) {
+        return _ConsumeResult.aborted;
+      }
+
+      if (char == Ascii.ESC) {
+        _queue.rollback();
+        return _ConsumeResult.aborted;
+      }
+
       if (char == Ascii.semicolon) {
+        if (_csi.intermediateCount > 0) {
+          _csi.malformed = true;
+        }
         _csi.params.add(param);
         param = 0;
         hasParam = true;
@@ -244,14 +288,25 @@ class EscapeParser {
       }
 
       if (char >= Ascii.num0 && char <= Ascii.num9) {
+        if (_csi.intermediateCount > 0) {
+          _csi.malformed = true;
+        }
         hasParam = true;
         param *= 10;
         param += char - Ascii.num0;
         continue;
       }
 
-      if (char > Ascii.NULL && char < Ascii.num0) {
-        // intermediates.add(char);
+      if (char >= Ascii.space && char <= Ascii.slash) {
+        if (_csi.intermediateCount == 0) {
+          _csi.intermediate = char;
+        }
+        _csi.intermediateCount++;
+        continue;
+      }
+
+      if (char >= Ascii.lessThan && char <= Ascii.questionMark) {
+        _csi.malformed = true;
         continue;
       }
 
@@ -261,24 +316,29 @@ class EscapeParser {
         }
 
         _csi.finalByte = char;
-        return true;
+        return _ConsumeResult.complete;
       }
     }
   }
 
   late final _csiHandlers = FastLookupTable<_CsiHandler>({
-    // 'a'.codeUnitAt(0): _csiHandleCursorHorizontalRelative,
+    '`'.codeUnitAt(0): _csiHandleCursorHorizontalAbsolute,
+    'a'.codeUnitAt(0): _csiHandleCursorForward,
     'b'.codeUnitAt(0): _csiHandleRepeatPreviousCharacter,
     'c'.codeUnitAt(0): _csiHandleSendDeviceAttributes,
     'd'.codeUnitAt(0): _csiHandleLinePositionAbsolute,
+    'e'.codeUnitAt(0): _csiHandleCursorDown,
     'f'.codeUnitAt(0): _csiHandleCursorPosition,
     'g'.codeUnitAt(0): _csiHandelClearTabStop,
     'h'.codeUnitAt(0): _csiHandleMode,
     'l'.codeUnitAt(0): _csiHandleMode,
     'm'.codeUnitAt(0): _csiHandleSgr,
     'n'.codeUnitAt(0): _csiHandleDeviceStatusReport,
+    'p'.codeUnitAt(0): _csiHandleSoftReset,
     'r'.codeUnitAt(0): _csiHandleSetMargins,
+    's'.codeUnitAt(0): _csiHandleSaveCursor,
     't'.codeUnitAt(0): _csiWindowManipulation,
+    'u'.codeUnitAt(0): _csiHandleRestoreCursor,
     'A'.codeUnitAt(0): _csiHandleCursorUp,
     'B'.codeUnitAt(0): _csiHandleCursorDown,
     'C'.codeUnitAt(0): _csiHandleCursorForward,
@@ -287,6 +347,7 @@ class EscapeParser {
     'F'.codeUnitAt(0): _csiHandleCursorPrecedingLine,
     'G'.codeUnitAt(0): _csiHandleCursorHorizontalAbsolute,
     'H'.codeUnitAt(0): _csiHandleCursorPosition,
+    'I'.codeUnitAt(0): _csiHandleCursorForwardTab,
     'J'.codeUnitAt(0): _csiHandleEraseDisplay,
     'K'.codeUnitAt(0): _csiHandleEraseLine,
     'L'.codeUnitAt(0): _csiHandleInsertLines,
@@ -294,25 +355,20 @@ class EscapeParser {
     'P'.codeUnitAt(0): _csiHandleDelete,
     'S'.codeUnitAt(0): _csiHandleScrollUp,
     'T'.codeUnitAt(0): _csiHandleScrollDown,
+    'W'.codeUnitAt(0): _csiHandleTabStopControl,
     'X'.codeUnitAt(0): _csiHandleEraseCharacters,
+    'Z'.codeUnitAt(0): _csiHandleCursorBackwardTab,
     '@'.codeUnitAt(0): _csiHandleInsertBlankCharacters,
   });
-
-  /// `ESC [ Ps a` Cursor Horizontal Position Relative (HPR)
-  ///
-  /// https://terminalguide.namepad.de/seq/csi_sa/
-  // void _csiHandleCursorHorizontalRelative() {
-  //   if (_csi.params.isEmpty) {
-  //     handler.cursorHorizontal(1);
-  //   } else {
-  //     handler.cursorHorizontal(_csi.params[0]);
-  //   }
-  // }
 
   /// `ESC [ Ps b` Repeat Previous Character (REP)
   ///
   /// https://terminalguide.namepad.de/seq/csi_sb/
   void _csiHandleRepeatPreviousCharacter() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -327,13 +383,19 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_sc/
   void _csiHandleSendDeviceAttributes() {
+    if (_csi.intermediateCount != 0 || _csi.malformed) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     switch (_csi.prefix) {
       case Ascii.greaterThan:
         return handler.sendSecondaryDeviceAttributes();
       case Ascii.equal:
         return handler.sendTertiaryDeviceAttributes();
+      case null:
+        return handler.sendPrimaryDeviceAttributes();
       default:
-        handler.sendPrimaryDeviceAttributes();
+        return handler.unknownCSI(_csi.finalByte);
     }
   }
 
@@ -341,6 +403,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_sd/
   void _csiHandleLinePositionAbsolute() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var y = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -355,6 +421,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_sf/
   void _csiHandleCursorPosition() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var row = 1;
     var col = 1;
 
@@ -375,6 +445,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_sg/
   void _csiHandelClearTabStop() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var cmd = 0;
 
     if (_csi.params.length == 1) {
@@ -384,7 +458,7 @@ class EscapeParser {
     switch (cmd) {
       case 0:
         return handler.clearTabStopUnderCursor();
-      default:
+      case 3:
         return handler.clearAllTabStops();
     }
   }
@@ -394,16 +468,24 @@ class EscapeParser {
   /// - `ESC [ [ Pm ] l` Reset Mode (RM) https://terminalguide.namepad.de/seq/csi_rm/
   /// - `ESC [ ? [ Pm ] l` Reset Mode (?) (RM) https://terminalguide.namepad.de/seq/csi_sl__p/
   void _csiHandleMode() {
+    if (_csi.intermediateCount != 0 || _csi.malformed) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
+    if (_csi.prefix != null && _csi.prefix != Ascii.questionMark) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     final isEnabled = _csi.finalByte == Ascii.h;
 
     final isDecModes = _csi.prefix == Ascii.questionMark;
 
     if (isDecModes) {
-      for (var mode in _csi.params) {
+      for (final mode in _csi.params) {
         _setDecMode(mode, isEnabled);
       }
     } else {
-      for (var mode in _csi.params) {
+      for (final mode in _csi.params) {
         _setMode(mode, isEnabled);
       }
     }
@@ -416,7 +498,7 @@ class EscapeParser {
   /// Prefixed variants like `ESC [ > Pp ; Pv m` (XTMODKEYS) are not SGR and
   /// must not alter the cursor style.
   void _csiHandleSgr() {
-    if (_csi.prefix != null) {
+    if (!_csi.hasNoModifiers) {
       return handler.unknownCSI(_csi.finalByte);
     }
 
@@ -635,6 +717,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_sn/
   void _csiHandleDeviceStatusReport() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     if (_csi.params.isEmpty) return;
 
     switch (_csi.params[0]) {
@@ -645,11 +731,27 @@ class EscapeParser {
     }
   }
 
+  /// `ESC [ ! p` Soft Terminal Reset (DECSTR)
+  ///
+  /// https://terminalguide.namepad.de/seq/csi_sp_x21_exclamation/
+  void _csiHandleSoftReset() {
+    if (_csi.prefix == null &&
+        _csi.intermediateCount == 1 &&
+        _csi.intermediate == Ascii.exclamationMark &&
+        !_csi.malformed &&
+        _csi.params.isEmpty) {
+      handler.softReset();
+      return;
+    }
+
+    handler.unknownCSI(_csi.finalByte);
+  }
+
   /// `ESC [ Ps ; Ps r` Set Top and Bottom Margins (DECSTBM)
   ///
   /// https://terminalguide.namepad.de/seq/csi_sr/
   void _csiHandleSetMargins() {
-    if (_csi.prefix != null) {
+    if (!_csi.hasNoModifiers) {
       return handler.unknownCSI(_csi.finalByte);
     }
 
@@ -670,10 +772,36 @@ class EscapeParser {
     handler.setMargins(top - 1, bottom);
   }
 
+  /// `ESC [ s` Save Cursor Position (SCOSC)
+  ///
+  /// https://terminalguide.namepad.de/seq/csi_ss/
+  void _csiHandleSaveCursor() {
+    if (!_csi.hasNoModifiers || _csi.params.isNotEmpty) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
+    handler.saveCursor();
+  }
+
+  /// `ESC [ u` Restore Cursor Position (SCORC)
+  ///
+  /// https://terminalguide.namepad.de/seq/csi_su/
+  void _csiHandleRestoreCursor() {
+    if (!_csi.hasNoModifiers || _csi.params.isNotEmpty) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
+    handler.restoreCursor();
+  }
+
   /// `ESC [ Ps t` Window operations [DISPATCH]
   ///
   /// https://terminalguide.namepad.de/seq/csi_st/
   void _csiWindowManipulation() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     // The sequence needs at least one parameter.
     if (_csi.params.isEmpty) {
       return;
@@ -730,6 +858,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_ca/
   void _csiHandleCursorUp() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -740,10 +872,14 @@ class EscapeParser {
     handler.moveCursorY(-amount);
   }
 
-  /// `ESC [ Ps B` Cursor Down (CUD)
+  /// `ESC [ Ps B` Cursor Down (CUD) / `ESC [ Ps e` (VPR)
   ///
   /// https://terminalguide.namepad.de/seq/csi_cb/
   void _csiHandleCursorDown() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -754,10 +890,14 @@ class EscapeParser {
     handler.moveCursorY(amount);
   }
 
-  /// `ESC [ Ps C` Cursor Right (CUF)
+  /// `ESC [ Ps C` Cursor Right (CUF) / `ESC [ Ps a` (HPR)
   ///
   /// Cursor Right (CUF)
   void _csiHandleCursorForward() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -772,6 +912,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_cd/
   void _csiHandleCursorBackward() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -786,6 +930,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_ce/
   void _csiHandleCursorNextLine() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -800,6 +948,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_cf/
   void _csiHandleCursorPrecedingLine() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -810,7 +962,12 @@ class EscapeParser {
     handler.cursorPrecedingLine(amount);
   }
 
+  /// `ESC [ Ps G` (CHA) / ``ESC [ Ps ` `` (HPA)
   void _csiHandleCursorHorizontalAbsolute() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var x = 1;
 
     if (_csi.params.isNotEmpty) {
@@ -821,10 +978,32 @@ class EscapeParser {
     handler.setCursorX(x - 1);
   }
 
+  /// `ESC [ Ps I` Cursor Forward Tabulation (CHT)
+  ///
+  /// https://terminalguide.namepad.de/seq/csi_ci/
+  void _csiHandleCursorForwardTab() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
+    var amount = 1;
+
+    if (_csi.params.isNotEmpty) {
+      amount = _csi.params[0];
+      if (amount == 0) amount = 1;
+    }
+
+    handler.cursorForwardTab(amount);
+  }
+
   /// ESC [ Ps J Erase Display [Dispatch] (ED)
   ///
   /// https://terminalguide.namepad.de/seq/csi_cj/
   void _csiHandleEraseDisplay() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var cmd = 0;
 
     if (_csi.params.length == 1) {
@@ -847,6 +1026,10 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_ck/
   void _csiHandleEraseLine() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var cmd = 0;
 
     if (_csi.params.length == 1) {
@@ -867,10 +1050,15 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_cl/
   void _csiHandleInsertLines() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
       amount = _csi.params[0];
+      if (amount == 0) amount = 1;
     }
 
     handler.insertLines(amount);
@@ -880,10 +1068,15 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_cm/
   void _csiHandleDeleteLines() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
       amount = _csi.params[0];
+      if (amount == 0) amount = 1;
     }
 
     handler.deleteLines(amount);
@@ -893,10 +1086,15 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_cp/
   void _csiHandleDelete() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
       amount = _csi.params[0];
+      if (amount == 0) amount = 1;
     }
 
     handler.deleteChars(amount);
@@ -906,7 +1104,7 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_cs/
   void _csiHandleScrollUp() {
-    if (_csi.prefix != null) {
+    if (!_csi.hasNoModifiers) {
       return handler.unknownCSI(_csi.finalByte);
     }
 
@@ -914,6 +1112,7 @@ class EscapeParser {
 
     if (_csi.params.isNotEmpty) {
       amount = _csi.params[0];
+      if (amount == 0) amount = 1;
     }
 
     handler.scrollUp(amount);
@@ -923,26 +1122,70 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_ct_1param/
   void _csiHandleScrollDown() {
+    if (!_csi.hasNoModifiers || _csi.params.length > 1) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
       amount = _csi.params[0];
+      if (amount == 0) amount = 1;
     }
 
     handler.scrollDown(amount);
+  }
+
+  /// `ESC [ ? 5 W` Reset Tab Stops to Every 8 Columns (DECST8C)
+  ///
+  /// https://terminalguide.namepad.de/seq/csi_cw_p/
+  void _csiHandleTabStopControl() {
+    if (_csi.prefix == Ascii.questionMark &&
+        _csi.intermediateCount == 0 &&
+        !_csi.malformed &&
+        _csi.params.length == 1 &&
+        _csi.params[0] == 5) {
+      handler.resetTabStops();
+      return;
+    }
+
+    handler.unknownCSI(_csi.finalByte);
   }
 
   /// `ESC [ Ps X` Erase Character (ECH)
   ///
   /// https://terminalguide.namepad.de/seq/csi_cx/
   void _csiHandleEraseCharacters() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
       amount = _csi.params[0];
+      if (amount == 0) amount = 1;
     }
 
     handler.eraseChars(amount);
+  }
+
+  /// `ESC [ Ps Z` Cursor Backward Tabulation (CBT)
+  ///
+  /// https://terminalguide.namepad.de/seq/csi_cz/
+  void _csiHandleCursorBackwardTab() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
+    var amount = 1;
+
+    if (_csi.params.isNotEmpty) {
+      amount = _csi.params[0];
+      if (amount == 0) amount = 1;
+    }
+
+    handler.cursorBackwardTab(amount);
   }
 
   /// `ESC [ Ps @` Insert Blanks (ICH)
@@ -953,10 +1196,15 @@ class EscapeParser {
   /// contents to the right. The contents of the amount right-most columns in
   /// the scroll region are lost. The cursor position is not changed.
   void _csiHandleInsertBlankCharacters() {
+    if (!_csi.hasNoModifiers) {
+      return handler.unknownCSI(_csi.finalByte);
+    }
+
     var amount = 1;
 
     if (_csi.params.isNotEmpty) {
       amount = _csi.params[0];
+      if (amount == 0) amount = 1;
     }
 
     handler.insertBlankChars(amount);
@@ -1056,6 +1304,7 @@ class EscapeParser {
           handler.useAltBuffer();
         } else {
           handler.useMainBuffer();
+          handler.restoreCursor();
         }
         return;
       case 2004:
@@ -1070,9 +1319,12 @@ class EscapeParser {
   /// Parse a OSC sequence from the queue. Returns true if a sequence was
   /// found and handled.
   bool _escHandleOSC() {
-    final consumed = _consumeOsc();
-    if (!consumed) {
+    final result = _consumeOsc();
+    if (result == _ConsumeResult.incomplete) {
       return false;
+    }
+    if (result == _ConsumeResult.aborted) {
+      return true;
     }
 
     if (_osc.isEmpty) {
@@ -1128,34 +1380,43 @@ class EscapeParser {
 
   final _osc = <String>[];
 
-  bool _consumeOsc() {
+  _ConsumeResult _consumeOsc() {
     _osc.clear();
     final param = StringBuffer();
 
     while (true) {
       if (_queue.isEmpty) {
-        return false;
+        return _ConsumeResult.incomplete;
       }
 
       final char = _queue.consume();
 
+      if (char == Ascii.CAN || char == Ascii.SUB) {
+        return _ConsumeResult.aborted;
+      }
+
       // OSC terminates with BEL
       if (char == Ascii.BEL) {
         _osc.add(param.toString());
-        return true;
+        return _ConsumeResult.complete;
       }
 
       /// OSC terminates with ST
       if (char == Ascii.ESC) {
         if (_queue.isEmpty) {
-          return false;
+          return _ConsumeResult.incomplete;
         }
 
-        if (_queue.consume() == Ascii.backslash) {
+        final next = _queue.consume();
+        if (next == Ascii.backslash) {
           _osc.add(param.toString());
+          return _ConsumeResult.complete;
         }
-
-        return true;
+        if (next == Ascii.CAN || next == Ascii.SUB) {
+          return _ConsumeResult.aborted;
+        }
+        _queue.rollback(2);
+        return _ConsumeResult.aborted;
       }
 
       /// Parse next parameter
@@ -1170,19 +1431,28 @@ class EscapeParser {
   }
 }
 
+enum _ConsumeResult { complete, incomplete, aborted }
+
 class _Csi {
   _Csi({
     required this.params,
     required this.finalByte,
-    // required this.intermediates,
   });
 
   int? prefix;
 
+  int? intermediate;
+
+  int intermediateCount = 0;
+
+  bool malformed = false;
+
   List<int> params;
 
   int finalByte;
-  // final List<int> intermediates;
+
+  bool get hasNoModifiers =>
+      prefix == null && intermediateCount == 0 && !malformed;
 
   @override
   String toString() {
