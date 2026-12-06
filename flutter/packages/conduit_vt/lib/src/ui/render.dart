@@ -165,19 +165,20 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   var _stickToBottom = true;
 
-  /// The last `maxScrollExtent` reported to `_offset.applyContentDimensions`.
-  /// `_onScroll` compares against `min(_maxScrollExtent, _lastAppliedMaxScrollExtent)`
-  /// so a scroll notification arriving after new terminal lines were written
-  /// (before `performLayout` advances `_offset`) does not spuriously clear
-  /// `_stickToBottom`.
-  double _lastAppliedMaxScrollExtent = 0.0;
-
-  static const _bottomEpsilon = 0.5;
+  /// Whether layout keeps the viewport pinned to `_maxScrollExtent`.
+  /// Driven by user scroll notifications in `TerminalView` rather than derived
+  /// from `_scrollOffset` inside `_onScroll`, so an iOS bounce or ballistic
+  /// animation cannot clear the follow pin.
+  bool get stickToBottom => _stickToBottom;
+  set stickToBottom(bool value) {
+    if (_stickToBottom == value) return;
+    _stickToBottom = value;
+    if (_stickToBottom) {
+      markNeedsLayout();
+    }
+  }
 
   void _onScroll() {
-    final bottomThreshold =
-        min(_maxScrollExtent, _lastAppliedMaxScrollExtent) - _bottomEpsilon;
-    _stickToBottom = _scrollOffset >= bottomThreshold;
     markNeedsLayout();
     _notifyEditableRect();
   }
@@ -425,7 +426,6 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     final maxExtent = _maxScrollExtent;
     _offset.applyViewportDimension(_viewportHeight);
     _offset.applyContentDimensions(0, maxExtent);
-    _lastAppliedMaxScrollExtent = maxExtent;
   }
 
   bool get _isComposingText {

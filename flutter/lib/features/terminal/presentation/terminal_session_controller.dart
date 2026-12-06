@@ -154,6 +154,7 @@ class TerminalSessionController extends ChangeNotifier {
   int? _lastIosEnterOutputMs;
   bool _focused = false;
   bool _focusSentForConnection = false;
+  int _snapToBottomRevision = 0;
 
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
@@ -289,6 +290,19 @@ class TerminalSessionController extends ChangeNotifier {
   /// Room jump times out, the terminal closes, or the node is already on the
   /// target tab after connect).
   void cancelTabSwitch() => _ctrl.cancelTabSwitch();
+
+  /// Monotonically incremented whenever an external entry (Room card, Inbox
+  /// row, alert banner, or push notification tap) targets this session, so
+  /// `TerminalPage` snaps to the bottom and re-arms follow even when the
+  /// session and active tab are already open.
+  int get snapToBottomRevision => _snapToBottomRevision;
+
+  /// Requests that the mounted terminal view land at the bottom on the next
+  /// frame and re-arm follow-bottom.
+  void requestSnapToBottom() {
+    _snapToBottomRevision++;
+    notifyListeners();
+  }
 
   /// Whether the tab selector has anything to offer: a muxer (or snapshot
   /// fallback) with tabs.
