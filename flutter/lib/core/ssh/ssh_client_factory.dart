@@ -190,12 +190,19 @@ TunnDial? defaultTunnDial() {
   return _cachedDefaultTunnDial;
 }
 
+/// Seeds the process-wide embedded dial bridge from an already-loaded
+/// `TunnNativeLibrary` so the main isolate probes `libtunn` only once (passing
+/// `null` records that the engine is absent without re-probing).
+void configureDefaultTunnDial(TunnDial? dial) {
+  _defaultTunnDialResolved = true;
+  _cachedDefaultTunnDial = dial;
+}
+
 /// Replaces the cached bridge. A test injects a fake, or `null` to force the
 /// bastion path.
 @visibleForTesting
 void setDefaultTunnDialForTesting(TunnDial? dial) {
-  _defaultTunnDialResolved = true;
-  _cachedDefaultTunnDial = dial;
+  configureDefaultTunnDial(dial);
 }
 
 /// Verifies a server's presented SSH host key ([presentedType] and the 16-byte

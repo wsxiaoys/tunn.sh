@@ -1,6 +1,8 @@
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 
+// Transitional re-export so terminal widgets keep compiling unchanged; new
+// code outside terminal should import `core/domain/agent_status.dart` directly.
 export 'package:conduit/core/domain/agent_status.dart';
 
 /// One attach unit of the multiplexer the active shell is attached to: a zellij
