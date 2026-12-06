@@ -757,16 +757,19 @@ func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 	s.mu.Unlock()
 
 	if !s.idle() {
+		n, last := s.busySessions()
 		s.mu.Lock()
 		s.upgrading = false
 		s.mu.Unlock()
-		s.logf("newer client (%s…) available; will upgrade once active sessions end", sumPrefix(build))
+		s.logf("upgrade deferred: %d session(s) busy (quiet in %s)", n, s.quietIn(last))
 		// If the last session ended while s.upgrading was temporarily held,
-		// untrackConn's upgradeIfIdle skipped; re-check now.
+		// untrackConn's upgradeIfIdle skipped; re-check now. Then keep
+		// re-checking on a short ticker while the build stays armed.
 		s.upgradeIfIdle()
+		s.startQuietWatch()
 		return
 	}
-	s.logf("the server serves a newer client (%s…); upgrading", sumPrefix(build))
+	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
 	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
 	s.mu.Lock()
 	s.upgrading = false
