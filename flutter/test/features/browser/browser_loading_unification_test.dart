@@ -17,7 +17,7 @@ import 'browser_test_support.dart';
 
 void main() {
   group('resolveBrowserSurfaceState', () {
-    test('top progress bar is strictly exclusive with connecting, home, error, and editing', () {
+    test('top progress bar is strictly exclusive with connecting, empty, error, and editing', () {
       final driver = FakeBrowserWebViewDriver();
       final tab = BrowserTab(
         id: 't1',
@@ -39,7 +39,6 @@ void main() {
         resolveBrowserSurfaceState(
           proxyStatus: BrowserProxyStatus.ready,
           hasTabs: true,
-          homeShowing: false,
           addressEditing: false,
           activeTab: tab,
         ),
@@ -71,7 +70,6 @@ void main() {
         resolveBrowserSurfaceState(
           proxyStatus: BrowserProxyStatus.ready,
           hasTabs: true,
-          homeShowing: false,
           addressEditing: false,
           activeTab: tab,
         ),
@@ -82,22 +80,24 @@ void main() {
         ),
       );
 
-      // Home and address-bar editing both suppress the top progress bar.
+      // Empty (no tabs) and address-bar editing both suppress the top progress bar.
       expect(
         resolveBrowserSurfaceState(
           proxyStatus: BrowserProxyStatus.ready,
-          hasTabs: true,
-          homeShowing: true,
+          hasTabs: false,
           addressEditing: false,
-          activeTab: tab,
-        ).showTopProgressBar,
-        isFalse,
+          activeTab: null,
+        ),
+        const BrowserSurfaceState(
+          body: BrowserBodyView.empty,
+          showTopProgressBar: false,
+          showStopAction: false,
+        ),
       );
       expect(
         resolveBrowserSurfaceState(
           proxyStatus: BrowserProxyStatus.ready,
           hasTabs: true,
-          homeShowing: false,
           addressEditing: true,
           activeTab: tab,
         ).showTopProgressBar,
@@ -166,7 +166,7 @@ void main() {
     );
 
     testWidgets(
-      'Home and address-bar editing hide top LinearProgressIndicator while tab loads',
+      'address-bar editing hides top LinearProgressIndicator while tab loads',
       (tester) async {
         final drivers = <FakeBrowserWebViewDriver>[];
         final workspace = BrowserWorkspaceController(
@@ -213,19 +213,15 @@ void main() {
         await tester.pump();
         expect(find.byType(LinearProgressIndicator), findsOneWidget);
 
-        // Toggle Home: top progress bar hides.
-        await tester.tap(find.byTooltip('Home'));
-        await tester.pump();
-        expect(find.byType(LinearProgressIndicator), findsNothing);
-
-        // Exit Home -> progress bar returns -> focus address bar -> hides again.
-        await tester.tap(find.byTooltip('Home'));
-        await tester.pump();
-        expect(find.byType(LinearProgressIndicator), findsOneWidget);
-
+        // Focus address bar -> progress bar hides.
         await tester.tap(find.textContaining('workstation-a.tunn'));
         await tester.pump();
         expect(find.byType(LinearProgressIndicator), findsNothing);
+
+        // Cancel editing -> progress bar returns.
+        await tester.tap(find.byKey(const ValueKey('address-cancel')));
+        await tester.pump();
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
       },
     );
 

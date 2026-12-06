@@ -51,6 +51,7 @@ void main() {
     BrowserWorkspaceController browserWorkspace,
     RoomController roomController, {
     String? initialUrl,
+    void Function({bool focusAddress})? onExitToHub,
   }) {
     return MaterialApp(
       theme: AppTheme.build(
@@ -62,6 +63,7 @@ void main() {
         roomController: roomController,
         palette: AppPalette.catppuccin,
         initialUrl: initialUrl,
+        onExitToHub: onExitToHub,
       ),
     );
   }
@@ -96,246 +98,29 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('renders the home with the online nodes and an empty recent hint',
+  testWidgets('renders an empty body (no duplicated Home list) when no tabs are open',
       (tester) async {
+    var exitCalls = 0;
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
-      RoomNode(name: 'gpu', online: false),
+      RoomNode(name: 'workstation-a', online: true, platform: 'linux/amd64'),
     ]);
 
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        onExitToHub: ({bool focusAddress = false}) => exitCalls += 1,
+      ),
+    );
     await tester.pumpAndSettle();
 
-    expect(find.text('laptop'), findsOneWidget);
-    expect(find.text('darwin/arm64'), findsOneWidget);
-    expect(find.text('gpu'), findsNothing);
-    expect(find.text('NODES'), findsOneWidget);
-    expect(find.text('RECENT'), findsOneWidget);
-    // No bookmarks yet, so the section is absent.
+    expect(find.byKey(const ValueKey('browser-home-surface')), findsNothing);
+    expect(find.text('NODES'), findsNothing);
     expect(find.text('BOOKMARKS'), findsNothing);
-    expect(find.textContaining('Nothing yet'), findsOneWidget);
-  });
-
-  testWidgets('the home lists Bookmarks, Nodes and Recent, in that order',
-      (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveBookmarks([
-      BrowserBookmark(
-        url: 'http://box.tunn:3000',
-        title: 'Box dev',
-        createdAt: DateTime.utc(2026),
-      ),
-    ]);
-    await storage.saveRecents(['http://grafana.tunn:8080']);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    expect(find.text('BOOKMARKS'), findsOneWidget);
-    expect(find.text('Box dev'), findsOneWidget);
-    expect(find.text('NODES'), findsOneWidget);
-    expect(find.text('RECENT'), findsOneWidget);
-    // The Recent list shows the clean host form, without the scheme.
-    expect(find.text('grafana.tunn:8080'), findsOneWidget);
-    expect(find.text('http://grafana.tunn:8080'), findsNothing);
-    expect(find.text('Clear'), findsOneWidget);
-
-    final bookmarksY = tester.getTopLeft(find.text('BOOKMARKS')).dy;
-    final nodesY = tester.getTopLeft(find.text('NODES')).dy;
-    final recentY = tester.getTopLeft(find.text('RECENT')).dy;
-    expect(bookmarksY, lessThan(nodesY));
-    expect(nodesY, lessThan(recentY));
-
-    // A tapped bookmark opens in the active tab.
-    await tester.tap(find.text('Box dev'));
-    await tester.pumpAndSettle();
-    expect(factory.last.loads, ['http://box.tunn:3000']);
-  });
-
-  testWidgets('a tapped recent URL opens in the active tab', (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveRecents(['http://grafana.tunn:8080']);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('grafana.tunn:8080'));
-    await tester.pumpAndSettle();
-
-    expect(factory.last.loads, ['http://grafana.tunn:8080']);
-  });
-
-  testWidgets('removing one bookmark and one recent, then clearing recents',
-      (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveBookmarks([
-      BrowserBookmark(
-        url: 'http://box.tunn:3000',
-        title: 'Box dev',
-        createdAt: DateTime.utc(2026),
-      ),
-    ]);
-    await storage.saveRecents([
-      'http://grafana.tunn:8080',
-      'http://prom.tunn:9090',
-    ]);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byTooltip('Remove bookmark'));
-    await tester.pumpAndSettle();
-    expect(browserWorkspace.bookmarks, isEmpty);
-    expect(find.text('Box dev'), findsNothing);
-    expect(find.text('BOOKMARKS'), findsNothing);
-
-    // The first recent tile's close button drops just that URL.
-    await tester.tap(find.byTooltip('Remove recent').first);
-    await tester.pumpAndSettle();
-    expect(browserWorkspace.recentUrls, ['http://prom.tunn:9090']);
-    expect(find.text('grafana.tunn:8080'), findsNothing);
-
-    await tester.tap(find.text('Clear'));
-    await tester.pumpAndSettle();
-    expect(browserWorkspace.recentUrls, isEmpty);
-    expect(find.textContaining('Nothing yet'), findsOneWidget);
-  });
-
-  testWidgets('the bookmark edit sheet edits name, URL and fullscreen',
-      (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveBookmarks([
-      BrowserBookmark(
-        url: 'http://box.tunn:3000',
-        title: 'Vite App',
-        createdAt: DateTime.utc(2026),
-      ),
-    ]);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    // The row shows the name over the display URL, with a tonal monogram (no
-    // icon was captured) and no fullscreen mark yet.
-    expect(find.text('Vite App'), findsOneWidget);
-    expect(find.text('box.tunn:3000'), findsOneWidget);
-    expect(find.byKey(const ValueKey('bookmark-monogram')), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('bookmark-fullscreen-http://box.tunn:3000')),
-      findsNothing,
-    );
-
-    await tester.tap(find.byTooltip('Edit bookmark'));
-    await tester.pumpAndSettle();
-
-    // The sheet is prefilled with the bookmark's current values.
-    expect(find.text('Edit bookmark'), findsOneWidget);
-    String fieldText(String key) =>
-        tester.widget<TextField>(find.byKey(ValueKey(key))).controller!.text;
-    expect(fieldText('bookmark-edit-name'), 'Vite App');
-    expect(fieldText('bookmark-edit-url'), 'http://box.tunn:3000');
-    final fullscreen = find.byKey(const ValueKey('bookmark-edit-fullscreen'));
-    expect(tester.widget<SwitchListTile>(fullscreen).value, isFalse);
-    expect(find.text('Fullscreen'), findsOneWidget);
-
-    await tester.enterText(
-      find.byKey(const ValueKey('bookmark-edit-name')),
-      'Laptop dev',
-    );
-    await tester.enterText(
-      find.byKey(const ValueKey('bookmark-edit-url')),
-      'laptop.tunn:5173',
-    );
-    await tester.tap(fullscreen);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('bookmark-edit-save')));
-    await tester.pumpAndSettle();
-
-    final edited = browserWorkspace.bookmarks.single;
-    expect(edited.title, 'Laptop dev');
-    expect(edited.url, 'http://laptop.tunn:5173');
-    expect(edited.standalone, isTrue);
-    expect(find.text('Vite App'), findsNothing);
-    expect(find.text('Laptop dev'), findsOneWidget);
-    expect(find.text('laptop.tunn:5173'), findsOneWidget);
-    // The row now carries the quiet fullscreen mark.
-    expect(
-      find.byKey(const ValueKey('bookmark-fullscreen-http://laptop.tunn:5173')),
-      findsOneWidget,
-    );
-    expect(find.byTooltip('Opens fullscreen'), findsOneWidget);
-    expect((await storage.loadBookmarks()).single, edited);
-  });
-
-  testWidgets('the bookmark edit sheet can be cancelled', (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveBookmarks([
-      BrowserBookmark(
-        url: 'http://box.tunn:3000',
-        title: 'Vite App',
-        createdAt: DateTime.utc(2026),
-      ),
-    ]);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byTooltip('Edit bookmark'));
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byKey(const ValueKey('bookmark-edit-name')),
-      'Changed',
-    );
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-
-    expect(browserWorkspace.bookmarks.single.title, 'Vite App');
-    expect(find.text('Vite App'), findsOneWidget);
-  });
-
-  testWidgets('swiping a recent tile left removes it', (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveRecents(['http://grafana.tunn:8080']);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    await tester.drag(
-      find.byKey(const ValueKey('recent-http://grafana.tunn:8080')),
-      const Offset(-500, 0),
-    );
-    await tester.pumpAndSettle();
-
-    expect(browserWorkspace.recentUrls, isEmpty);
-    expect(find.textContaining('Nothing yet'), findsOneWidget);
+    expect(find.text('RECENT'), findsNothing);
+    expect(exitCalls, 0);
   });
 
   testWidgets('the AppBar star pins and unpins the active tab URL',
@@ -389,11 +174,10 @@ void main() {
     // Unfocused, the bar shows the clean host form (no scheme).
     expect(addressText(tester), 'box.tunn:3000');
 
-    // A blank new tab (Home) clears the previous address.
+    // A blank new tab clears the previous address.
     browserWorkspace.newTab();
     await tester.pumpAndSettle();
     expect(addressText(tester), '');
-    expect(find.text('NODES'), findsOneWidget);
 
     // …and closing the last tab clears it again from the loaded tab's URL.
     browserWorkspace.switchTab(tab.id);
@@ -410,7 +194,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(browserWorkspace.tabCount, 0);
     expect(addressText(tester), '');
-    expect(find.text('NODES'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-home-surface')), findsNothing);
   });
 
   testWidgets('the address bar is pre-filled when the page opens on a tab',
@@ -677,15 +461,40 @@ void main() {
     );
     expect(find.byTooltip('Close tab'), findsNWidgets(2));
 
-    await tester.tap(find.text('New tab'));
+    await tester.tap(find.byTooltip('Close tab').first);
     await tester.pumpAndSettle();
-    expect(browserWorkspace.tabCount, 3);
+    expect(browserWorkspace.tabCount, 1);
+  });
+
+  testWidgets('TabSwitcherSheet New tab exits to hub with focusAddress: true',
+      (tester) async {
+    final exits = <bool>[];
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
+    await tester.pump();
 
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Close tab').first);
+
+    await tester.tap(find.text('New tab'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.tabCount, 2);
+
+    // Sheet is dismissed, no blank tab is created, and hub exit requests focus.
+    expect(find.byType(TabSwitcherSheet), findsNothing);
+    expect(browserWorkspace.tabCount, 1);
+    expect(exits, [true]);
   });
 
   testWidgets('swiping a tab left closes it and Undo restores it',
@@ -760,13 +569,20 @@ void main() {
     ]);
   });
 
-  testWidgets('Close all confirms with more than one tab and clears them',
+  testWidgets('Close all confirms with more than one tab, clears them, and exits to hub',
       (tester) async {
+    final exits = <bool>[];
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const []);
 
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+      ),
+    );
     await tester.pumpAndSettle();
 
     browserWorkspace.newTab(url: 'http://a.tunn:3000');
@@ -785,8 +601,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(browserWorkspace.tabCount, 2);
     expect(find.byType(TabSwitcherSheet), findsOneWidget);
+    expect(exits, isEmpty);
 
-    // Confirming clears every tab and dismisses the switcher.
+    // Confirming clears every tab, dismisses the switcher, and exits to hub.
     await tester.tap(find.byKey(const ValueKey('close-all-tabs')));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, 'Close all'));
@@ -794,14 +611,22 @@ void main() {
 
     expect(browserWorkspace.tabCount, 0);
     expect(find.byType(TabSwitcherSheet), findsNothing);
+    expect(exits, [false]);
   });
 
-  testWidgets('Close all is hidden while a single tab is open', (tester) async {
+  testWidgets('Close all is hidden while a single tab is open and closing it exits to hub', (tester) async {
+    final exits = <bool>[];
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const []);
 
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+      ),
+    );
     await tester.pumpAndSettle();
 
     browserWorkspace.newTab(url: 'http://a.tunn:3000');
@@ -816,13 +641,14 @@ void main() {
     expect(find.text('Close all'), findsNothing);
     expect(find.byTooltip('Close tab'), findsOneWidget);
 
-    // The row's `×` still closes it, with no confirmation dialog.
+    // The row's `×` closes it, dismisses the sheet, and exits to hub.
     await tester.tap(find.byTooltip('Close tab'));
     await tester.pumpAndSettle();
 
     expect(find.byType(AlertDialog), findsNothing);
     expect(browserWorkspace.tabCount, 0);
     expect(find.byType(TabSwitcherSheet), findsNothing);
+    expect(exits, [false]);
   });
 
   testWidgets('the Nodes picker lists the online nodes', (tester) async {
@@ -1989,135 +1815,42 @@ void main() {
     );
   });
 
-  testWidgets('the home aligns its trailing icons, title weights and muted '
-      'actions', (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveBookmarks([
-      BrowserBookmark(
-        url: 'http://box.tunn:3000',
-        title: 'Box dev',
-        createdAt: DateTime.utc(2026),
-      ),
-    ]);
-    await storage.saveRecents(['http://grafana.tunn:8080']);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    await tester.pumpAndSettle();
-
-    // The Recent tile shows the clean host form.
-    expect(find.text('grafana.tunn:8080'), findsOneWidget);
-
-    // Bookmarks and Nodes card titles share one weight.
-    final bookmarkTitle = tester.widget<Text>(find.text('Box dev'));
-    final nodeTitle = tester.widget<Text>(find.text('laptop'));
-    expect(bookmarkTitle.style?.fontWeight, nodeTitle.style?.fontWeight);
-
-    // The Recent `×` sits in the same right-edge column as the Nodes trailing
-    // icon.
-    final nodeTrailing = tester.getRect(
-      find.byKey(const ValueKey('node-trailing-laptop')),
-    );
-    final recentTrailing = tester.getRect(find.byTooltip('Remove recent'));
-    expect(recentTrailing.right, nodeTrailing.right);
-    expect(recentTrailing.width, nodeTrailing.width);
-
-    // The `Clear` action and the `×` icons are muted, not accented.
-    final scheme = Theme.of(
-      tester.element(find.text('grafana.tunn:8080')),
-    ).colorScheme;
-    expect(
-      buttonForeground(tester, find.widgetWithText(TextButton, 'Clear')),
-      scheme.onSurfaceVariant,
-    );
-    expect(
-      tester
-          .widget<Icon>(
-            find.descendant(
-              of: find.byTooltip('Remove recent'),
-              matching: find.byIcon(Icons.close_rounded),
-            ),
-          )
-          .color,
-      scheme.onSurfaceVariant,
-    );
-  });
-
   testWidgets(
-      'the Home button toggles the launcher over a page without touching tabs',
+      'the Home button calls onExitToHub(focusAddress: false) without touching tabs',
       (tester) async {
+    final exits = <bool>[];
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'workstation-a', online: true),
     ]);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
-    expect(browserWorkspace.tabCount, 1);
-    // The loaded page is on screen, not Home.
-    expect(find.text('NODES'), findsNothing);
-
-    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-    await tester.pumpAndSettle();
-
-    // Home is showing, and no tab was added, closed, or switched.
-    expect(find.text('NODES'), findsOneWidget);
-    expect(browserWorkspace.tabCount, 1);
-    expect(browserWorkspace.activeTab!.url, 'http://box.tunn:3000');
-    expect(factory.last.loads, ['http://box.tunn:3000']);
-
-    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-    await tester.pumpAndSettle();
-
-    // Toggling back returns to the same page, again with no extra tab.
-    expect(find.text('NODES'), findsNothing);
-    expect(browserWorkspace.tabCount, 1);
-    expect(browserWorkspace.activeTab!.url, 'http://box.tunn:3000');
-  });
-
-  testWidgets('the home has no APPS and opens a bookmark with its fullscreen',
-      (tester) async {
-    final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveBookmarks([
-      BrowserBookmark(
-        url: 'http://laptop.tunn:7317',
-        title: 'Chat',
-        createdAt: DateTime.utc(2026),
-        standalone: true,
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
       ),
-    ]);
-    final browserWorkspace = workspace(storage: storage);
-    await browserWorkspace.loadPersisted();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
+    );
+    await tester.pumpAndSettle();
+    browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(
+      url: 'http://workstation-a.tunn:3000',
+    );
+    await tester.pump();
 
-    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    expect(browserWorkspace.tabCount, 1);
+
+    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
     await tester.pumpAndSettle();
 
-    expect(find.text('APPS'), findsNothing);
-    expect(find.text('BOOKMARKS'), findsOneWidget);
-    expect(find.text('Chat'), findsOneWidget);
-
-    await tester.tap(find.text('Chat'));
-    await tester.pumpAndSettle();
-    factory.last.navigation.value =
-        navigationState(url: 'http://laptop.tunn:7317');
-    await tester.pumpAndSettle();
-
-    expect(factory.last.loads, ['http://laptop.tunn:7317']);
-    expect(browserWorkspace.activeStandalone, isTrue);
-    // Fullscreen hides only the header; the bottom toolbar stays.
-    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
-    expect(find.byKey(const ValueKey('browser-bottom-chrome')), findsOneWidget);
-    expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
+    expect(exits, [false]);
+    expect(browserWorkspace.tabCount, 1);
+    expect(browserWorkspace.activeTab!.url, 'http://workstation-a.tunn:3000');
+    expect(find.byKey(const ValueKey('browser-home-surface')), findsNothing);
   });
 
-  testWidgets('pinning captures the page favicon and the home row shows it',
+  testWidgets('pinning captures the page favicon into bookmark storage',
       (tester) async {
     final storage = BrowserStorageRepository(MemoryKvStore());
     final browserWorkspace = workspace(storage: storage);
@@ -2133,11 +1866,6 @@ void main() {
     expect(pinned.iconDataUrl, _onePixelPng);
     expect(pinned.standalone, isFalse);
     expect((await storage.loadBookmarks()).single.iconDataUrl, _onePixelPng);
-
-    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('bookmark-favicon')), findsOneWidget);
-    expect(find.byKey(const ValueKey('bookmark-monogram')), findsNothing);
   });
 
   testWidgets('Fullscreen hides only the header; the bottom toolbar stays',
@@ -2189,87 +1917,65 @@ void main() {
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
   });
 
-  testWidgets('Home over a fullscreen tab shows the header again',
+  testWidgets('fullscreen mode keeps Home button and exits to hub on tap',
       (tester) async {
+    final exits = <bool>[];
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const [
-      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'workstation-a', online: true),
     ]);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+      ),
+    );
+    await tester.pumpAndSettle();
+    browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(
+      url: 'http://workstation-a.tunn:3000',
+    );
+    await tester.pump();
 
     browserWorkspace.setStandalone(true);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+    expect(find.byKey(const ValueKey('browser-home-button')), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey('browser-home-button')));
     await tester.pumpAndSettle();
 
-    expect(find.text('NODES'), findsOneWidget);
-    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
+    expect(exits, [false]);
     expect(browserWorkspace.tabCount, 1);
   });
 
-  testWidgets(
-    'opens on the active tab; Home is an opaque surface over offstage tabs',
-    (tester) async {
-      final browserWorkspace = workspace();
-      await browserWorkspace.ensureProxy();
-      final roomController = await room(const [
-        RoomNode(name: 'laptop', online: true),
-      ]);
-      await browserWorkspace.openUrl('http://laptop.tunn:7317/');
+  testWidgets('closing the last tab externally automatically exits to hub',
+      (tester) async {
+    final exits = <bool>[];
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    final tab = browserWorkspace.newTab(url: 'http://workstation-a.tunn:3000');
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: ThemeData.dark(),
-          home: BrowserPage(
-            workspace: browserWorkspace,
-            roomController: roomController,
-            palette: AppPalette.catppuccin,
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+    await tester.pumpWidget(
+      wrap(
+        browserWorkspace,
+        roomController,
+        onExitToHub: ({bool focusAddress = false}) => exits.add(focusAddress),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(exits, isEmpty);
 
-      Offstage tabsOffstage() => tester.widget<Offstage>(
-        find
-            .ancestor(
-              of: find.byType(IndexedStack, skipOffstage: false),
-              matching: find.byType(Offstage),
-            )
-            .first,
-      );
+    await browserWorkspace.closeTab(tab.id);
+    await tester.pumpAndSettle();
 
-      // Entering the Browser with a tab open lands straight on that tab.
-      expect(find.text('NODES'), findsNothing);
-      expect(
-        find.byKey(const ValueKey('browser-home-surface')),
-        findsNothing,
-      );
-      expect(tabsOffstage().offstage, isFalse);
-      expect(browserWorkspace.tabCount, 1);
-
-      // The bottom Home button reaches Home: painted on an opaque backdrop,
-      // with the tab IndexedStack offstage so native WKWebViews cannot bleed
-      // through on iOS.
-      await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-      await tester.pumpAndSettle();
-      expect(find.text('NODES'), findsOneWidget);
-      final surface = tester.widget<ColoredBox>(
-        find.byKey(const ValueKey('browser-home-surface')),
-      );
-      expect(surface.color.a, 1.0);
-      expect(tabsOffstage().offstage, isTrue);
-      expect(browserWorkspace.tabCount, 1);
-
-      // Tapping Home again toggles back to the live tab.
-      await tester.tap(find.byKey(const ValueKey('browser-home-button')));
-      await tester.pumpAndSettle();
-      expect(find.text('NODES'), findsNothing);
-      expect(tabsOffstage().offstage, isFalse);
-    },
-  );
+    expect(browserWorkspace.tabs, isEmpty);
+    expect(exits, [false]);
+  });
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.

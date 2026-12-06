@@ -21,11 +21,11 @@ export 'package:conduit/features/browser/presentation/browser_home_widgets.dart'
 
 /// The room-wide Browser: an editable address bar with submit-on-Enter, a thin
 /// progress line, back/forward controls, a bookmark star, a tab switcher, a
-/// room-node `.tunn` quick launcher, an empty home state with the pinned
-/// bookmarks, the online nodes and the recent URLs (each removable), an error
-/// overlay with Retry, and one native `WKWebView` per open tab, each routed
-/// through the room's SOCKS5 proxy. Leaving for the Room is the system
-/// back gesture (the iOS edge swipe); the header has no back button.
+/// room-node `.tunn` quick launcher, an error overlay with Retry, and one
+/// native `WKWebView` per open tab, each routed through the room's SOCKS5
+/// proxy. Leaving for the previous route is the system back gesture (the iOS
+/// edge swipe); the header has no back button, and the bottom bar's Home
+/// button returns to the Browser Hub.
 ///
 /// Every tab's view stays mounted (in an [IndexedStack]) so switching tabs — or
 /// leaving the page and coming back — never recreates the `WKWebView`s. The
@@ -38,25 +38,29 @@ class BrowserPage extends StatefulWidget {
     required this.palette,
     this.initialUrl,
     this.quickPorts = defaultBrowserPorts,
+    this.onExitToHub,
     super.key,
   });
 
   /// The tabs, recents, and proxy lifecycle, owned by the room shell.
   final BrowserWorkspaceController workspace;
 
-  /// The room, read live so the home state and the address bar's node
-  /// auto-qualification stay in step with node refreshes.
+  /// The room, read live so the address bar's node auto-qualification and error
+  /// node picker stay in step with node refreshes.
   final RoomController roomController;
 
   /// The active palette, so the backdrop matches the rest of the app.
   final AppPalette palette;
 
-  /// A URL to open as soon as the page appears, or null for the empty home
-  /// state.
+  /// A URL to open as soon as the page appears, or null.
   final String? initialUrl;
 
   /// The one-tap ports offered in the node launcher.
   final List<int> quickPorts;
+
+  /// Returns to the shell's Browser Hub tab. When [focusAddress] is true (e.g.
+  /// from `Tabs -> New tab`), the hub focuses its address input.
+  final void Function({bool focusAddress})? onExitToHub;
 
   @override
   State<BrowserPage> createState() => _BrowserPageState();
@@ -126,16 +130,14 @@ class _BrowserPageState extends State<BrowserPage>
   /// the chrome back open.
   BrowserTab? _chromeTab;
 
-  /// Whether the Browser Home / Launcher is showing over the active tab. The
-  /// bottom bar's `Home` button toggles it — it never touches the tabs, so
-  /// reaching Home (Bookmarks / Nodes / Recent) costs no extra blank tab and
-  /// toggling back returns to the page the user was on. Opening any bookmark,
-  /// node or recent from Home clears it, so the navigation lands straight on
-  /// the page.
-  ///
-  /// The Browser always opens on the active tab's page; with no tab open the
-  /// Home surface shows on its own (see [_homeShowing]).
-  bool _homeVisible = false;
+  /// Whether this page has ever observed at least one open tab, so closing the
+  /// last tab automatically returns to the Browser Hub while directly mounting
+  /// an empty page in tests does not immediately pop.
+  late bool _hadTabs = widget.workspace.hasTabs;
+
+  /// Guards against duplicate calls to [_exitToHub] while popping back to the
+  /// Browser Hub.
+  bool _exitingToHub = false;
 
   /// Drops the ids of tabs that are no longer open.
   void _pruneMountedTabs(List<BrowserTab> tabs) {
@@ -173,8 +175,8 @@ class _BrowserPageState extends State<BrowserPage>
     super.dispose();
   }
 
-  /// Pushes the room's live node list into the workspace, so the home state and
-  /// the address bar's node auto-qualification are never stale.
+  /// Pushes the room's live node list into the workspace, so the address bar's
+  /// node auto-qualification and error node picker are never stale.
   void _syncNodes() {
     widget.workspace.updateNodes(
       widget.roomController.room?.nodes ?? const <RoomNode>[],
@@ -276,6 +278,9 @@ class _BrowserPageState extends State<BrowserPage>
   }
 
   void _onWorkspaceChanged() {
+    if (widget.workspace.hasTabs) {
+      _hadTabs = true;
+    }
     // Keep the address bar in step with the active tab, unless the user is
     // editing it right now. An empty URL is applied too, so switching to a
     // blank new tab (or closing the last one) clears the previous address. The
@@ -299,6 +304,9 @@ class _BrowserPageState extends State<BrowserPage>
       }
     }
     _syncChrome();
+    if (_hadTabs && widget.workspace.tabs.isEmpty) {
+      _exitToHub();
+    }
   }
 
   /// The chrome-collapse state the page wants right now: the active tab's web
@@ -309,7 +317,6 @@ class _BrowserPageState extends State<BrowserPage>
     final workspace = widget.workspace;
     return workspace.chromeCollapsed &&
         workspace.hasPage &&
-        !_homeShowing &&
         !_addressEditing &&
         !_findVisible &&
         !_standaloneActive &&
@@ -345,49 +352,33 @@ class _BrowserPageState extends State<BrowserPage>
     _syncChrome();
   }
 
-  /// Whether the Browser Home / Launcher is on screen right now: there are no
-  /// tabs at all, the Home overlay was toggled on over a page, or the active
-  /// tab has no page yet (a blank new tab).
-  bool get _homeShowing {
-    final workspace = widget.workspace;
-    if (workspace.tabs.isEmpty) {
-      return true;
-    }
-    final active = workspace.activeTab;
-    if (active == null) {
-      return true;
-    }
-    return _homeVisible || !active.hasPage;
-  }
-
-  /// The bottom bar's `Home` button: toggles the Home / Launcher overlay over
-  /// the active tab without opening, closing, or switching any tab.
-  void _toggleHome() {
-    _homeVisible = !_homeVisible;
-    setState(() {});
-    _syncChrome();
-  }
-
-  /// Leaves the Home overlay (opening a bookmark, node or recent, or
-  /// submitting an address), so the navigation is visible at once. A no-op when
-  /// Home is not showing.
-  void _exitHome() {
-    if (!_homeVisible) {
+  /// Exits back to the Browser Hub, guarding against duplicate exit calls.
+  void _exitToHub({bool focusAddress = false}) {
+    if (_exitingToHub || !mounted) {
       return;
     }
-    setState(() => _homeVisible = false);
-    _syncChrome();
+    final onExitToHub = widget.onExitToHub;
+    if (onExitToHub != null) {
+      _exitingToHub = true;
+      onExitToHub(focusAddress: focusAddress);
+      return;
+    }
+    final navigator = Navigator.of(context);
+    if (!navigator.canPop()) {
+      return;
+    }
+    _exitingToHub = true;
+    unawaited(navigator.maybePop());
   }
 
   /// Whether the active tab is in fullscreen (standalone) mode right now, so
   /// the browser header is hidden while the bottom toolbar stays put (it never
-  /// collapses in this mode). Never while Home is on screen or an overlay
-  /// (find / address edit) is up.
+  /// collapses in this mode). Never while an overlay (find / address edit) is
+  /// up.
   bool get _standaloneActive {
     final workspace = widget.workspace;
     return workspace.activeStandalone &&
         workspace.hasPage &&
-        !_homeShowing &&
         !_addressEditing &&
         !_findVisible;
   }
@@ -416,7 +407,6 @@ class _BrowserPageState extends State<BrowserPage>
     }
     _addressController.text = url;
     _addressFocus.unfocus();
-    _exitHome();
     unawaited(widget.workspace.openUrl(url));
   }
 
@@ -429,7 +419,6 @@ class _BrowserPageState extends State<BrowserPage>
     if (port == null) {
       return;
     }
-    _exitHome();
     await widget.workspace.openUrl('${node.name}.tunn:$port');
   }
 
@@ -525,7 +514,7 @@ class _BrowserPageState extends State<BrowserPage>
       isScrollControlled: true,
       builder: (context) => TabSwitcherSheet(
         workspace: widget.workspace,
-        onTabSelected: _exitHome,
+        onNewTab: () => _exitToHub(focusAddress: true),
       ),
     );
   }
@@ -609,15 +598,6 @@ class _BrowserPageState extends State<BrowserPage>
     }
     _showSnackBar('Site data cleared');
   }
-
-  /// Opens the bookmark edit sheet for [bookmark] (name, URL, fullscreen) and
-  /// writes the edited values back in place. A cancelled sheet leaves the
-  /// bookmark alone.
-  Future<void> _editBookmark(BrowserBookmark bookmark) => editBrowserBookmark(
-    context,
-    workspace: widget.workspace,
-    bookmark: bookmark,
-  );
 
   /// Reveals the inline find bar over the active page and focuses its field.
   void _openFindBar() {
@@ -884,9 +864,9 @@ class _BrowserPageState extends State<BrowserPage>
                             ? workspace.progress
                             : null,
                       )
-                    // At rest (or when a full-surface overlay, Home, or
-                    // address-bar dropdown is shown) the strip stays a calm
-                    // hairline edge, avoiding duplicate progress indicators.
+                    // At rest (or when a full-surface overlay or address-bar
+                    // dropdown is shown) the strip stays a calm hairline edge,
+                    // avoiding duplicate progress indicators.
                     : Align(
                         alignment: Alignment.bottomCenter,
                         child: Divider(
@@ -905,7 +885,6 @@ class _BrowserPageState extends State<BrowserPage>
     return resolveBrowserSurfaceState(
       proxyStatus: workspace.status,
       hasTabs: workspace.tabs.isNotEmpty,
-      homeShowing: _homeShowing,
       addressEditing: _addressEditing,
       activeTab: workspace.activeTab,
     );
@@ -954,7 +933,7 @@ class _BrowserPageState extends State<BrowserPage>
         if (tabs.isEmpty) {
           return Stack(
             children: <Widget>[
-              Positioned.fill(child: _home(context)),
+              const SizedBox.expand(),
               ..._suggestionOverlay(),
             ],
           );
@@ -969,29 +948,21 @@ class _BrowserPageState extends State<BrowserPage>
         }
         final children = <Widget>[
           Positioned.fill(
-            child: Offstage(
-              offstage: _homeShowing,
-              child: IndexedStack(
-                index: workspace.activeIndex,
-                children: [
-                  for (final tab in tabs)
-                    KeyedSubtree(
-                      key: ValueKey(tab.id),
-                      child: _mountedTabIds.contains(tab.id)
-                          ? _tabView(tab, workspace.endpoint)
-                          : const SizedBox.shrink(),
-                    ),
-                ],
-              ),
+            child: IndexedStack(
+              index: workspace.activeIndex,
+              children: [
+                for (final tab in tabs)
+                  KeyedSubtree(
+                    key: ValueKey(tab.id),
+                    child: _mountedTabIds.contains(tab.id)
+                        ? _tabView(tab, workspace.endpoint)
+                        : const SizedBox.shrink(),
+                  ),
+              ],
             ),
           ),
         ];
-        if (_homeShowing) {
-          // A blank new tab — or the Home button toggled over a live page —
-          // shows the Home / Launcher over the tab's (kept-mounted) web view.
-          children.add(Positioned.fill(child: _home(context)));
-        }
-        if (!_homeShowing && active.isConnecting) {
+        if (active.isConnecting) {
           // A fresh load that has not painted yet: a minimal connecting state
           // on the dark canvas, so the viewport never looks dead/frozen.
           children.add(
@@ -1001,7 +972,7 @@ class _BrowserPageState extends State<BrowserPage>
             ),
           );
         }
-        final error = _homeShowing ? null : active.lastError;
+        final error = active.lastError;
         if (error != null) {
           // A provisional failure often arrives with an empty URL (the web
           // view's `url` is still nil), so fall back to the address the tab is
@@ -1031,7 +1002,7 @@ class _BrowserPageState extends State<BrowserPage>
             ),
           );
         }
-        if (_findVisible && active.hasPage && !_homeShowing) {
+        if (_findVisible && active.hasPage) {
           // Directly beneath the AppBar, over the page.
           children.add(
             Positioned(
@@ -1058,124 +1029,9 @@ class _BrowserPageState extends State<BrowserPage>
     }
   }
 
-  Widget _home(BuildContext context) {
-    final theme = Theme.of(context);
-    final nodes = _onlineNodes;
-    final bookmarks = widget.workspace.bookmarks;
-    final recents = widget.workspace.recentUrls;
-    final muted = theme.colorScheme.onSurfaceVariant;
-    Widget emptyHint(String text) => Padding(
-      padding: const EdgeInsets.symmetric(vertical: TunnSpace.xs),
-      child: Text(
-        text,
-        style: theme.textTheme.bodyMedium?.copyWith(color: muted),
-      ),
-    );
-    // Every section is the same unit: a fixed-height header, a 12pt gap, its
-    // rows 8pt apart, then 24pt to the next header.
-    List<Widget> section({
-      required String label,
-      Widget? action,
-      required List<Widget> rows,
-    }) => [
-      TunnSectionHeader(label: TunnSectionLabel(label), action: action),
-      const SizedBox(height: TunnSpace.md),
-      for (var i = 0; i < rows.length; i++) ...[
-        if (i > 0) const SizedBox(height: TunnSpace.sm),
-        rows[i],
-      ],
-      const SizedBox(height: TunnSpace.xl),
-    ];
-    return ColoredBox(
-      key: const ValueKey('browser-home-surface'),
-      color: theme.scaffoldBackgroundColor,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(
-          TunnSpace.lg,
-          TunnSpace.lg,
-          TunnSpace.lg,
-          TunnSpace.xxl,
-        ),
-        children: [
-          if (bookmarks.isNotEmpty)
-            ...section(
-              label: 'Bookmarks',
-              rows: [
-                for (final bookmark in bookmarks)
-                  BrowserBookmarkTile(
-                    bookmark: bookmark,
-                    onTap: () => _openBookmark(bookmark),
-                    onEdit: () => unawaited(_editBookmark(bookmark)),
-                    onRemove: () => unawaited(
-                      widget.workspace.removeBookmark(bookmark.url),
-                    ),
-                  ),
-              ],
-            ),
-          ...section(
-            label: 'Nodes',
-            rows: [
-              if (nodes.isEmpty)
-                emptyHint('No nodes are online in this room yet.')
-              else
-                for (final node in nodes)
-                  BrowserNodeLaunchTile(
-                    node: node,
-                    onTap: () => unawaited(_launchNode(node)),
-                  ),
-            ],
-          ),
-          ...section(
-            label: 'Recent',
-            action: recents.isEmpty
-                ? null
-                : TextButton(
-                    onPressed: () =>
-                        unawaited(widget.workspace.clearRecents()),
-                    // Clearing the history is a secondary, destructive bulk
-                    // action, so it is muted rather than accented, and compact
-                    // so the header keeps its fixed height.
-                    style: TextButton.styleFrom(
-                      foregroundColor: muted,
-                      visualDensity: VisualDensity.compact,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      minimumSize: Size.zero,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: TunnSpace.sm,
-                      ),
-                    ),
-                    child: const Text('Clear'),
-                  ),
-            rows: [
-              if (recents.isEmpty)
-                emptyHint('Nothing yet — type an address above or pick a node.')
-              else
-                for (final url in recents)
-                  BrowserRecentTile(
-                    url: url,
-                    onTap: () => _openUrlFromHome(url),
-                    onRemove: () =>
-                        unawaited(widget.workspace.removeRecent(url)),
-                  ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// Opens [url] from the Home overlay: leaves Home first so the navigation is
-  /// visible at once, then loads it in the active tab.
-  void _openUrlFromHome(String url) {
-    _exitHome();
-    unawaited(widget.workspace.openUrl(url));
-  }
-
-  /// Opens [bookmark] — from Home or the address-bar suggestions — with its
-  /// fullscreen setting applied to the tab, leaving Home first so the
-  /// navigation is visible at once.
+  /// Opens [bookmark] from the address-bar suggestions with its fullscreen
+  /// setting applied to the tab.
   void _openBookmark(BrowserBookmark bookmark) {
-    _exitHome();
     unawaited(widget.workspace.openBookmark(bookmark));
   }
 
@@ -1252,7 +1108,12 @@ class _BrowserPageState extends State<BrowserPage>
                 ? () => unawaited(workspace.activeTab!.goForward())
                 : null,
           ),
-          _HomeButton(active: _homeShowing, onPressed: _toggleHome),
+          _ToolbarIconButton(
+            key: const ValueKey('browser-home-button'),
+            tooltip: 'Home',
+            icon: Icons.home_outlined,
+            onPressed: _exitToHub,
+          ),
           _TabCountButton(
             count: workspace.tabCount,
             onPressed: () => unawaited(_openTabSwitcher()),
@@ -1740,6 +1601,7 @@ class _ToolbarIconButton extends StatelessWidget {
     required this.tooltip,
     required this.icon,
     required this.onPressed,
+    super.key,
   });
 
   final String tooltip;
@@ -1815,15 +1677,15 @@ class _TabCountButton extends StatelessWidget {
 class TabSwitcherSheet extends StatelessWidget {
   const TabSwitcherSheet({
     required this.workspace,
-    this.onTabSelected,
+    this.onNewTab,
     super.key,
   });
 
   final BrowserWorkspaceController workspace;
 
-  /// Called when the user picks a tab (or opens a new one), so the page can
-  /// leave the Home overlay and land straight on the chosen page.
-  final VoidCallback? onTabSelected;
+  /// Called when the user taps `New tab`, so the browser can return to the
+  /// Browser Hub with the address bar focused instead of creating a blank tab.
+  final VoidCallback? onNewTab;
 
   @override
   Widget build(BuildContext context) {
@@ -1931,7 +1793,6 @@ class TabSwitcherSheet extends StatelessWidget {
                     ),
                     onTap: () {
                       workspace.switchTab(tab.id);
-                      onTabSelected?.call();
                       Navigator.of(context).pop();
                     },
                     trailing: _TabCloseButton(
@@ -1949,9 +1810,12 @@ class TabSwitcherSheet extends StatelessWidget {
               leading: TunnIconWell.icon(Icons.add_rounded),
               title: Text('New tab', style: rowTitle),
               onTap: () {
-                workspace.newTab();
-                onTabSelected?.call();
                 Navigator.of(context).pop();
+                if (onNewTab != null) {
+                  onNewTab!();
+                } else {
+                  workspace.newTab();
+                }
               },
             ),
           ],
@@ -2016,8 +1880,8 @@ class TabSwitcherSheet extends StatelessWidget {
         return;
       }
     }
-    await workspace.closeAllTabs();
     navigator.pop();
+    await workspace.closeAllTabs();
   }
 
   static String _tabTitle(BrowserTab tab) => browserTabTitle(tab);
@@ -2594,48 +2458,6 @@ class _UnsupportedBrowserBody extends StatelessWidget {
       child: Text(
         'Browsing is available on iOS.',
         textAlign: TextAlign.center,
-      ),
-    );
-  }
-}
-
-/// The bottom bar's `Home` control: toggles the Browser Home / Launcher over
-/// the active tab (never opening a tab). It is an icon slot like its
-/// neighbours; while Home is showing the glyph fills in and sits on the
-/// accent's soft wash.
-class _HomeButton extends StatelessWidget {
-  const _HomeButton({required this.active, required this.onPressed});
-
-  /// Whether Home is currently on screen.
-  final bool active;
-
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return IconButton(
-      key: const ValueKey('browser-home-button'),
-      tooltip: 'Home',
-      isSelected: active,
-      icon: const Icon(Icons.home_outlined, size: _toolbarGlyph),
-      selectedIcon: const Icon(Icons.home_rounded, size: _toolbarGlyph),
-      onPressed: onPressed,
-      style: IconButton.styleFrom(
-        fixedSize: const Size.square(_toolbarTarget),
-        foregroundColor: scheme.onSurface,
-        backgroundColor: Colors.transparent,
-      ).copyWith(
-        foregroundColor: WidgetStateProperty.resolveWith(
-          (states) => states.contains(WidgetState.selected)
-              ? scheme.primary
-              : scheme.onSurface,
-        ),
-        backgroundColor: WidgetStateProperty.resolveWith(
-          (states) => states.contains(WidgetState.selected)
-              ? scheme.primary.withValues(alpha: 0.12)
-              : Colors.transparent,
-        ),
       ),
     );
   }
