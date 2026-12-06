@@ -250,16 +250,10 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       data = jsonString.data(using: .utf8)
     } else if let typed = arguments as? FlutterStandardTypedData {
       data = typed.data
-    } else if let dict = arguments as? [String: Any] {
-      if let blob = dict["blob"] as? String {
-        data = blob.data(using: .utf8)
-      } else if JSONSerialization.isValidJSONObject(dict) {
-        data = try? JSONSerialization.data(withJSONObject: dict)
-      } else {
-        data = nil
-      }
+    } else if let map = arguments as? [String: Any], let blob = map["blob"] as? String {
+      data = blob.data(using: .utf8)
     } else {
-      data = nil
+      data = TunnPushBridge.normalizeKeychainBlob(arguments as Any)
     }
 
     guard let payloadData = data, !payloadData.isEmpty else {
@@ -348,6 +342,31 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       return fallback.isEmpty ? nil : fallback
     }
     return nil
+  }
+
+  /// Accepts the shared-keychain blob in any of the shapes a Dart caller may
+  /// send and returns the canonical JSON bytes the extension decodes:
+  /// - a positional `[x25519Priv, roomId, nodes]` list (Dart's
+  ///   `syncSharedPushKeychain(x25519Priv, roomId, nodes)`),
+  /// - a map with camelCase (`x25519Priv` / `roomId`) or the canonical
+  ///   snake_case (`x25519_priv` / `room_id`) keys.
+  private static func normalizeKeychainBlob(_ object: Any) -> Data? {
+    if let list = object as? [Any], list.count == 3,
+      let x25519Priv = list[0] as? String,
+      let roomID = list[1] as? String,
+      let nodes = list[2] as? [String: String]
+    {
+      return try? JSONSerialization.data(withJSONObject: [
+        "x25519_priv": x25519Priv,
+        "room_id": roomID,
+        "nodes": nodes,
+      ])
+    }
+    guard var map = object as? [String: Any] else { return nil }
+    if let value = map.removeValue(forKey: "x25519Priv") { map["x25519_priv"] = value }
+    if let value = map.removeValue(forKey: "roomId") { map["room_id"] = value }
+    guard JSONSerialization.isValidJSONObject(map) else { return nil }
+    return try? JSONSerialization.data(withJSONObject: map)
   }
 
   private func authorizationStatusString(_ status: UNAuthorizationStatus) -> String {
