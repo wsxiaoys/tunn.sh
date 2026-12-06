@@ -137,47 +137,35 @@ func TestRunMainSkipsUnknownMuxer(t *testing.T) {
 	}
 }
 
-// TestWriteReportNamesTrackedKnownFail guards the card's requirement that a
-// red tuios run names switch-tab-replay as an accepted, tracked known gap
-// (not a new regression), while a red run on any other muxer never carries
-// that annotation.
-func TestWriteReportNamesTrackedKnownFail(t *testing.T) {
-	tuiosDir := t.TempDir()
-	if err := writeReport(EnvManifest{Muxer: "tuios", NetProfile: "clean", OutDir: tuiosDir}, false); err != nil {
-		t.Fatalf("writeReport(tuios): %v", err)
-	}
-	tuiosReport, err := os.ReadFile(filepath.Join(tuiosDir, "report.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(tuiosReport), "## Known gaps") ||
-		!strings.Contains(string(tuiosReport), "tracked known-FAIL") ||
-		!strings.Contains(string(tuiosReport), "switch-tab-replay") {
-		t.Fatalf("tuios FAIL report must name the tracked known-fail:\n%s", string(tuiosReport))
-	}
-
-	hcDir := t.TempDir()
-	if err := writeReport(EnvManifest{Muxer: "hc", NetProfile: "clean", OutDir: hcDir}, false); err != nil {
-		t.Fatalf("writeReport(hc): %v", err)
-	}
-	hcReport, err := os.ReadFile(filepath.Join(hcDir, "report.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(hcReport), "## Known gaps") || strings.Contains(string(hcReport), "tracked known-FAIL") {
-		t.Fatalf("hc FAIL report must NOT carry the tuios known-fail annotation:\n%s", string(hcReport))
-	}
-
-	// A PASS on tuios carries no failure annotation either.
-	passDir := t.TempDir()
-	if err := writeReport(EnvManifest{Muxer: "tuios", NetProfile: "clean", OutDir: passDir}, true); err != nil {
-		t.Fatalf("writeReport(tuios pass): %v", err)
-	}
-	passReport, err := os.ReadFile(filepath.Join(passDir, "report.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(passReport), "## Known gaps") {
-		t.Fatalf("PASS report must not carry a known-fail section:\n%s", string(passReport))
+// TestWriteReportNoKnownGaps guards the harness's requirement that a FAIL
+// report names the failed result plainly and never carries a "## Known gaps"
+// section: the tracked-known-FAIL annotation was removed once the tuios
+// switch-tab-replay repaint was fixed on the node side, so a red run is always
+// an untriaged regression. It also covers that the annotation stays absent on
+// other muxers and on a PASS.
+func TestWriteReportNoKnownGaps(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		muxer string
+		pass  bool
+	}{
+		{"tuios fail", "tuios", false},
+		{"tuios pass", "tuios", true},
+		{"hc fail", "hc", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := writeReport(EnvManifest{Muxer: tc.muxer, NetProfile: "clean", OutDir: dir}, tc.pass); err != nil {
+				t.Fatalf("writeReport: %v", err)
+			}
+			report, err := os.ReadFile(filepath.Join(dir, "report.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(report), "## Known gaps") ||
+				strings.Contains(string(report), "tracked known-FAIL") {
+				t.Fatalf("%s report must not carry a known-gaps annotation:\n%s", tc.name, string(report))
+			}
+		})
 	}
 }
