@@ -671,23 +671,16 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
           if (widget.onOpenNewTabInDirectory != null &&
               widget.session.hasMuxer &&
               muxerSupportsCwdNewTab(widget.session.muxer))
-            TextButton.icon(
+            IconButton(
               key: terminalFilesOpenTabKey,
+              tooltip: 'New tab here',
+              color: foreground,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.add_rounded),
               onPressed: () {
                 widget.onOpenNewTabInDirectory!.call(cwd);
                 Navigator.maybeOf(context)?.maybePop();
               },
-              icon: const Icon(Icons.add_rounded, size: 16),
-              label: const Text(
-                'Tab',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-              ),
-              style: TextButton.styleFrom(
-                foregroundColor: foreground,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                minimumSize: const Size(0, 30),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
             ),
           IconButton(
             tooltip: _showHidden ? 'Hide hidden files' : 'Show hidden files',
