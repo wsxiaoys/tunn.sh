@@ -34,6 +34,41 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 /// file picker. Returns null when the user cancels.
 typedef TerminalUploadFilePicker = Future<List<SftpUploadFile>?> Function();
 
+/// Inserts [token] into [current] at the active selection (or at the end when
+/// the selection is invalid), adding a single leading space when adjacent to
+/// non-whitespace text and a single trailing space unless whitespace already
+/// follows, so consecutive inserts and follow-up typing never collide.
+TextEditingValue insertSpacedToken(TextEditingValue current, String token) {
+  final trimmed = token.trim();
+  if (trimmed.isEmpty) {
+    return current;
+  }
+  final length = current.text.length;
+  final int start;
+  final int end;
+  if (current.selection.isValid) {
+    start = current.selection.start.clamp(0, length);
+    end = current.selection.end.clamp(0, length);
+  } else {
+    start = length;
+    end = length;
+  }
+  final before = current.text.substring(0, start);
+  final after = current.text.substring(end);
+  final needsLeadingSpace =
+      before.isNotEmpty && !RegExp(r'\s$').hasMatch(before);
+  final needsTrailingSpace =
+      after.isEmpty || !RegExp(r'^\s').hasMatch(after);
+  final insertion =
+      '${needsLeadingSpace ? ' ' : ''}$trimmed${needsTrailingSpace ? ' ' : ''}';
+  return TextEditingValue(
+    text: '$before$insertion$after',
+    selection: TextSelection.collapsed(
+      offset: before.length + insertion.length,
+    ),
+  );
+}
+
 class TerminalPage extends StatefulWidget {
   const TerminalPage({
     required this.workspace,
@@ -59,6 +94,7 @@ class TerminalPage extends StatefulWidget {
 
 class _TerminalPageState extends State<TerminalPage> {
   final _focusNode = FocusNode();
+  final _composeController = TextEditingController();
   final ScrollController _terminalScrollController = ScrollController();
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
@@ -73,9 +109,6 @@ class _TerminalPageState extends State<TerminalPage> {
   // bar to the 2-row quick-reply keypad.
   bool _allowInputLineWhileBlocked = false;
   String? _blockedScopeKey;
-  // The current UNSENT compose draft, preserved across close so closing the
-  // input line cannot lose it.
-  String _composeDraft = '';
   // Last (nodeId, cwd) recorded into recent folders, so 3s state polls don't
   // redundantly re-run persistence.
   String? _lastRecordedFolderKey;
@@ -102,6 +135,7 @@ class _TerminalPageState extends State<TerminalPage> {
     widget.workspace.removeListener(_handleWorkspaceChanged);
     _focusedSession?.notifyBlur();
     _terminalScrollController.dispose();
+    _composeController.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -304,6 +338,24 @@ class _TerminalPageState extends State<TerminalPage> {
     return files;
   }
 
+  void _insertQuotedPaths(
+    TerminalSessionController session,
+    String quotedPaths,
+  ) {
+    final token = quotedPaths.trim();
+    if (token.isEmpty) {
+      return;
+    }
+    if (_effectiveInputLineMode(session)) {
+      _composeController.value = insertSpacedToken(
+        _composeController.value,
+        token,
+      );
+    } else {
+      session.sendText('$token ');
+    }
+  }
+
   Future<void> _openUploadFlow(
     TerminalSessionController session, {
     ValueChanged<String>? onInsert,
@@ -332,7 +384,7 @@ class _TerminalPageState extends State<TerminalPage> {
       context: context,
       controller: controller,
       // Insert without submitting so the user can add text around the paths.
-      onInsert: onInsert ?? session.sendText,
+      onInsert: onInsert ?? (paths) => _insertQuotedPaths(session, paths),
     );
     controller.dispose();
     if (focusTerminalAfter) {
@@ -405,6 +457,7 @@ class _TerminalPageState extends State<TerminalPage> {
           ? null
           : _handleTerminalUrlTap,
       onOpenNewTabInDirectory: (dir) => openTabDir = dir,
+      onInsertPath: (quoted) => _insertQuotedPaths(session, quoted),
     );
     if (openTabDir != null && mounted) {
       await _openNewTabInDirectory(session, openTabDir!);
@@ -516,7 +569,7 @@ class _TerminalPageState extends State<TerminalPage> {
         _ComposeInputBar(
           palette: palette,
           brightness: brightness,
-          initialText: _composeDraft,
+          controller: _composeController,
           onSend: (line) {
             // Send the line, then deliver Enter as a SEPARATE write a
             // short moment later. Some remote TUIs (e.g. Claude Code
@@ -530,9 +583,6 @@ class _TerminalPageState extends State<TerminalPage> {
             Future.delayed(const Duration(milliseconds: 120), () {
               activeSession.sendKey(TerminalKey.enter);
             });
-            setState(() {
-              _composeDraft = '';
-            });
           },
           onSendEnter: () => activeSession.sendKey(TerminalKey.enter),
           // Insert without Enter: raw text, no trailing CR, so it can
@@ -542,8 +592,6 @@ class _TerminalPageState extends State<TerminalPage> {
               activeSession.keyboard.ctrl ||
               activeSession.keyboard.alt,
           onModifierChord: activeSession.sendModifierChord,
-          // Preserve the unsent draft across an Input line toggle.
-          onDraftChanged: (draft) => _composeDraft = draft,
         ),
       TerminalKeyboardBar(
         controller: activeSession,
@@ -711,17 +759,20 @@ class _ComposeInputBar extends StatefulWidget {
   const _ComposeInputBar({
     required this.palette,
     required this.brightness,
+    required this.controller,
     required this.onSend,
     required this.onSendEnter,
     required this.onInsert,
-    required this.onDraftChanged,
     required this.modifiersArmed,
     required this.onModifierChord,
-    this.initialText = '',
   });
 
   final AppPalette palette;
   final Brightness brightness;
+
+  /// Owned by [_TerminalPageState] so the unsent draft survives Input line
+  /// toggles and external path insertions can update the field directly.
+  final TextEditingController controller;
 
   /// Submits [text] as a line: the caller appends Enter.
   final ValueChanged<String> onSend;
@@ -733,10 +784,6 @@ class _ComposeInputBar extends StatefulWidget {
   /// (Web mobile's "Insert without Enter").
   final ValueChanged<String> onInsert;
 
-  /// Reports the current (unsent) field text so the caller can preserve it
-  /// across an Input line toggle without losing a draft.
-  final ValueChanged<String> onDraftChanged;
-
   /// Whether a sticky Ctrl/Alt is latched in the key bar. When true, the next
   /// typed character is a chord for the shell, not text (Web mobile parity).
   final bool Function() modifiersArmed;
@@ -744,44 +791,22 @@ class _ComposeInputBar extends StatefulWidget {
   /// Sends one typed character as a Ctrl/Alt chord and consumes the latch.
   final ValueChanged<String> onModifierChord;
 
-  /// Draft text to restore into the field when compose reopens.
-  final String initialText;
-
   @override
   State<_ComposeInputBar> createState() => _ComposeInputBarState();
 }
 
 class _ComposeInputBarState extends State<_ComposeInputBar> {
-  final _controller = TextEditingController();
   final _focusNode = FocusNode();
 
   @override
-  void initState() {
-    super.initState();
-    if (widget.initialText.isNotEmpty) {
-      _controller.value = TextEditingValue(
-        text: widget.initialText,
-        selection: TextSelection.collapsed(offset: widget.initialText.length),
-      );
-    }
-    _controller.addListener(_handleChanged);
-    // No requestFocus here: the terminal opens with the soft keyboard hidden so
-    // the full terminal is visible; the user taps the field to type.
-  }
-
-  @override
   void dispose() {
-    _controller.removeListener(_handleChanged);
-    _controller.dispose();
     _focusNode.dispose();
     super.dispose();
   }
 
-  void _handleChanged() => widget.onDraftChanged(_controller.text);
-
   void _send() {
-    final text = _controller.text.replaceAll(RegExp(r'[\r\n]'), '');
-    _controller.clear();
+    final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
+    widget.controller.clear();
     if (text.isEmpty) {
       widget.onSendEnter();
       return;
@@ -795,8 +820,8 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
   }
 
   void _insert() {
-    final text = _controller.text.replaceAll(RegExp(r'[\r\n]'), '');
-    _controller.clear();
+    final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
+    widget.controller.clear();
     if (text.isEmpty) {
       return;
     }
@@ -814,7 +839,7 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
           children: [
             Expanded(
               child: TextField(
-                controller: _controller,
+                controller: widget.controller,
                 focusNode: _focusNode,
                 // Left unfocused so the terminal opens with the soft keyboard
                 // hidden and fully visible; the user taps the field to type.
@@ -886,7 +911,7 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
               ),
             ),
             ValueListenableBuilder<TextEditingValue>(
-              valueListenable: _controller,
+              valueListenable: widget.controller,
               builder: (context, value, _) {
                 final isEmpty = value.text
                     .replaceAll(RegExp(r'[\r\n]'), '')

@@ -31,6 +31,7 @@ Future<void> _pumpPanel(
   double height = 700,
   TerminalFilesTab tab = TerminalFilesTab.browse,
   ValueChanged<String>? onOpenNewTabInDirectory,
+  ValueChanged<String>? onInsertPath,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -45,6 +46,7 @@ Future<void> _pumpPanel(
               brightness: Brightness.dark,
               initialTab: tab,
               onOpenNewTabInDirectory: onOpenNewTabInDirectory,
+              onInsertPath: onInsertPath,
             ),
           ),
         ),
@@ -160,6 +162,32 @@ void main() {
       await tester.pump();
 
       expect(session.sent, ["'/home/u/my project' "]);
+    });
+
+    testWidgets('routes Insert path through onInsertPath when provided', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [_dir('/home/u/my project', 'my project')],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+      addTearDown(session.dispose);
+      final inserted = <String>[];
+
+      await _pumpPanel(
+        tester,
+        session: session,
+        onInsertPath: inserted.add,
+      );
+
+      await tester.tap(find.byTooltip('Insert path'));
+      await tester.pump();
+
+      expect(inserted, ["'/home/u/my project'"]);
+      expect(session.sent, isEmpty);
     });
 
     testWidgets(

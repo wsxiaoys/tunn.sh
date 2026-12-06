@@ -35,6 +35,7 @@ Future<void> showTerminalFilesPanel({
   required Brightness brightness,
   ValueChanged<String>? onOpenLink,
   ValueChanged<String>? onOpenNewTabInDirectory,
+  ValueChanged<String>? onInsertPath,
 }) {
   final wide = MediaQuery.sizeOf(context).width >= filesPanelDrawerBreakpoint;
   if (wide) {
@@ -55,6 +56,7 @@ Future<void> showTerminalFilesPanel({
             brightness: brightness,
             onOpenLink: onOpenLink,
             onOpenNewTabInDirectory: onOpenNewTabInDirectory,
+            onInsertPath: onInsertPath,
           ),
         ),
       ),
@@ -84,6 +86,7 @@ Future<void> showTerminalFilesPanel({
         scrollController: scrollController,
         onOpenLink: onOpenLink,
         onOpenNewTabInDirectory: onOpenNewTabInDirectory,
+        onInsertPath: onInsertPath,
       ),
     ),
   );
@@ -105,6 +108,7 @@ class TerminalFilesPanel extends StatefulWidget {
     this.scrollController,
     this.onOpenLink,
     this.onOpenNewTabInDirectory,
+    this.onInsertPath,
     super.key,
   });
 
@@ -123,6 +127,10 @@ class TerminalFilesPanel extends StatefulWidget {
   /// Opens the New tab sheet prefilled with the currently browsed directory.
   /// Shown only when the active muxer supports `--cwd`.
   final ValueChanged<String>? onOpenNewTabInDirectory;
+
+  /// Receives a shell-quoted path when the user inserts a file or folder path.
+  /// When null, falls back to sending `'$quoted '` directly to [session].
+  final ValueChanged<String>? onInsertPath;
 
   @override
   State<TerminalFilesPanel> createState() => _TerminalFilesPanelState();
@@ -540,7 +548,13 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   void _insertPath(String path) {
-    widget.session.sendText('${shellQuote(path)} ');
+    final quoted = shellQuote(path);
+    final onInsertPath = widget.onInsertPath;
+    if (onInsertPath != null) {
+      onInsertPath(quoted);
+    } else {
+      widget.session.sendText('$quoted ');
+    }
     Navigator.maybeOf(context)?.maybePop();
   }
 

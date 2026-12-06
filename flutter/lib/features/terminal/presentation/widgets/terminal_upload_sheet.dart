@@ -20,8 +20,10 @@ String formatUploadSize(int bytes) {
 /// Shows the confirm → progress → result flow for one upload batch.
 ///
 /// The sheet drives [controller]; nothing uploads until the user confirms.
-/// On success the user can insert the shell-quoted remote paths into the
-/// terminal ([onInsert]) or copy them to the clipboard.
+/// On success, the shell-quoted remote paths are automatically passed to
+/// [onInsert] and the sheet closes. On failure or cancellation the sheet stays
+/// open so the user can inspect the error or copy/insert any already-uploaded
+/// paths.
 Future<void> showTerminalUploadSheet({
   required BuildContext context,
   required TerminalUploadController controller,
@@ -38,7 +40,7 @@ Future<void> showTerminalUploadSheet({
   );
 }
 
-class TerminalUploadSheet extends StatelessWidget {
+class TerminalUploadSheet extends StatefulWidget {
   const TerminalUploadSheet({
     required this.controller,
     required this.onInsert,
@@ -49,8 +51,57 @@ class TerminalUploadSheet extends StatelessWidget {
   final ValueChanged<String> onInsert;
 
   @override
+  State<TerminalUploadSheet> createState() => _TerminalUploadSheetState();
+}
+
+class _TerminalUploadSheetState extends State<TerminalUploadSheet> {
+  bool _autoInserted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_handleControllerChanged);
+  }
+
+  @override
+  void didUpdateWidget(TerminalUploadSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_handleControllerChanged);
+      _autoInserted = false;
+      widget.controller.addListener(_handleControllerChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_handleControllerChanged);
+    super.dispose();
+  }
+
+  void _handleControllerChanged() {
+    if (widget.controller.phase != TerminalUploadPhase.success ||
+        _autoInserted) {
+      return;
+    }
+    _autoInserted = true;
+    final paths = widget.controller.quotedPathsForInsertion;
+    if (paths.isNotEmpty) {
+      widget.onInsert(paths);
+    }
+    if (!mounted) {
+      return;
+    }
+    final navigator = Navigator.maybeOf(context);
+    if (navigator != null && navigator.canPop()) {
+      navigator.pop();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final controller = widget.controller;
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
@@ -119,7 +170,7 @@ class TerminalUploadSheet extends StatelessWidget {
   }
 
   String get _title {
-    return switch (controller.phase) {
+    return switch (widget.controller.phase) {
       TerminalUploadPhase.confirming => 'Upload to server',
       TerminalUploadPhase.connecting => 'Connecting…',
       TerminalUploadPhase.uploading => 'Uploading…',
@@ -130,6 +181,7 @@ class TerminalUploadSheet extends StatelessWidget {
   }
 
   Widget _buildActions(BuildContext context) {
+    final controller = widget.controller;
     switch (controller.phase) {
       case TerminalUploadPhase.confirming:
         return Row(
@@ -182,7 +234,7 @@ class TerminalUploadSheet extends StatelessWidget {
               const SizedBox(width: 6),
               FilledButton.icon(
                 onPressed: () {
-                  onInsert(paths);
+                  widget.onInsert(paths);
                   Navigator.of(context).pop();
                 },
                 icon: const Icon(Icons.keyboard_return_rounded),

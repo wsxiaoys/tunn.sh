@@ -1,10 +1,16 @@
 import 'package:conduit/core/platform/external_url_opener.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/sftp/domain/sftp_entry.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit_vt/conduit_vt.dart';
@@ -14,6 +20,42 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
+
+class _FilesAuxTerminalSession extends TrackableTerminalSession
+    implements SshSessionAux {
+  _FilesAuxTerminalSession(this._sftp);
+
+  final SftpSession _sftp;
+
+  @override
+  Future<TermState?> fetchState() async => null;
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+    String? harness,
+  }) async => null;
+
+  @override
+  Future<void> focus() async {}
+
+  @override
+  Future<void> blur() async {}
+
+  @override
+  void resetCtrlBackoff() {}
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+
+  @override
+  Future<SftpSession> openSftp() async => _sftp;
+}
 
 void main() {
   /// Pumps a [TerminalPage] with one connected session and returns the live
@@ -594,4 +636,58 @@ void main() {
       expect(openWidth, greaterThan(copyWidth + 40));
     });
   });
+
+  testWidgets(
+    'Files panel Insert path routes into compose box with smart spacing when Input line is active',
+    (tester) async {
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+      final sftp = FakeSftpSession(
+        home: '/home/u',
+        tree: {
+          '/home/u': [
+            const SftpEntry(
+              name: 'my notes.md',
+              path: '/home/u/my notes.md',
+              kind: SftpEntryKind.file,
+            ),
+          ],
+        },
+      );
+      final session = _FilesAuxTerminalSession(sftp);
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('files-compose'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.enterText(find.byType(TextField), 'cat');
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('Files'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalFilesPanel), findsOneWidget);
+      expect(find.text('my notes.md'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Insert path'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalFilesPanel), findsNothing);
+      expect(session.sent, isEmpty);
+      final field = tester.widget<TextField>(find.byType(TextField));
+      expect(field.controller!.text, "cat '/home/u/my notes.md' ");
+    },
+  );
 }
