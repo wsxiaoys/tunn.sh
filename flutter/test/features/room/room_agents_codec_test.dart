@@ -602,6 +602,7 @@ void main() {
           'app': 'antigravity\x07',
           'workspace': '/home/dev/app',
           'workspace_label': 'app',
+          'cwd': '  ~/Projects/app\x1b  ',
           'cwd_label': 'app\x1b',
           'state': 'working',
           'msg': '  Investigating\nreconnect  ',
@@ -630,6 +631,7 @@ void main() {
       expect(agents, hasLength(3));
       final a1 = agents[0];
       expect(a1.app, 'antigravity');
+      expect(a1.cwd, '~/Projects/app');
       expect(a1.cwdLabel, 'app');
       expect(a1.since, '2026-12-06T08:01:00Z');
       expect(a1.status.msg, 'Investigatingreconnect');

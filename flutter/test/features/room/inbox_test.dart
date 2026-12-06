@@ -879,6 +879,7 @@ void main() {
         app: 'claude',
         workspace: 'ws-1',
         workspaceLabel: 'api',
+        cwd: '~/Projects/api/server',
         cwdLabel: 'server',
         msg: 'Run tests?',
         since: '2026-12-05T10:00:00Z',
@@ -899,6 +900,8 @@ void main() {
       await repo.save('room-b', [entryB]);
 
       expect(await repo.load('room-a'), [entryA]);
+      expect((await repo.load('room-a')).single.cwd, '~/Projects/api/server');
+      expect(entryA.toSnapshotAgent().cwd, '~/Projects/api/server');
       expect(await repo.load('room-b'), [entryB]);
 
       await repo.save('room-a', const <InboxEntry>[]);

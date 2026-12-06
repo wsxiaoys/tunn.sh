@@ -546,4 +546,55 @@ void main() {
       expect(find.descendant(of: r2, matching: find.text('20m')), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'replaces generic harness title with cwd basename and shows Fish-shortened cwd',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-cwd',
+              title: 'Claude Code',
+              app: 'claude',
+              workspaceLabel: 'agent-cwd-fallback',
+              cwd: '~/Projects/tunn.sh.worktrees/agent-cwd-fallback',
+              status: AgentStatus(
+                state: AgentState.done,
+                since: '2026-12-05T11:50:00Z',
+              ),
+              since: '2026-12-05T11:50:00Z',
+            ),
+          ],
+        ),
+      ]);
+      final entries = reconcileInboxWithRoom(
+        const [],
+        controller.room!,
+        now: fixedNow,
+      );
+
+      await tester.pumpWidget(wrap(controller, entries: entries));
+      await tester.pumpAndSettle();
+
+      final row = find.byKey(const ValueKey('inbox-item:workstation-a:p-cwd'));
+      expect(
+        find.descendant(of: row, matching: find.text('agent-cwd-fallback')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: row,
+          matching: find.text('~/P/t/agent-cwd-fallback'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: row, matching: find.text('Claude Code')),
+        findsNothing,
+      );
+    },
+  );
 }

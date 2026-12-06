@@ -71,6 +71,7 @@ class InboxEntry {
     this.app = '',
     this.workspace = '',
     this.workspaceLabel = '',
+    this.cwd = '',
     this.cwdLabel = '',
     this.msg = '',
     this.since = '',
@@ -92,6 +93,7 @@ class InboxEntry {
   final String app;
   final String workspace;
   final String workspaceLabel;
+  final String cwd;
   final String cwdLabel;
   final String msg;
   final String since;
@@ -115,6 +117,7 @@ class InboxEntry {
     app: app,
     workspace: workspace,
     workspaceLabel: workspaceLabel,
+    cwd: cwd,
     cwdLabel: cwdLabel,
     since: since,
   );
@@ -130,6 +133,7 @@ class InboxEntry {
     String? app,
     String? workspace,
     String? workspaceLabel,
+    String? cwd,
     String? cwdLabel,
     String? msg,
     String? since,
@@ -151,6 +155,7 @@ class InboxEntry {
     app: app ?? this.app,
     workspace: workspace ?? this.workspace,
     workspaceLabel: workspaceLabel ?? this.workspaceLabel,
+    cwd: cwd ?? this.cwd,
     cwdLabel: cwdLabel ?? this.cwdLabel,
     msg: msg ?? this.msg,
     since: since ?? this.since,
@@ -171,6 +176,7 @@ class InboxEntry {
     if (app.isNotEmpty) 'app': app,
     if (workspace.isNotEmpty) 'workspace': workspace,
     if (workspaceLabel.isNotEmpty) 'workspace_label': workspaceLabel,
+    if (cwd.isNotEmpty) 'cwd': cwd,
     if (cwdLabel.isNotEmpty) 'cwd_label': cwdLabel,
     if (msg.isNotEmpty) 'msg': msg,
     if (since.isNotEmpty) 'since': since,
@@ -224,6 +230,7 @@ class InboxEntry {
       app: str('app'),
       workspace: str('workspace'),
       workspaceLabel: str('workspace_label'),
+      cwd: str('cwd'),
       cwdLabel: str('cwd_label'),
       msg: str('msg'),
       since: str('since'),
@@ -247,6 +254,7 @@ class InboxEntry {
       other.app == app &&
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
+      other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.msg == msg &&
       other.since == since &&
@@ -267,6 +275,7 @@ class InboxEntry {
     app,
     workspace,
     workspaceLabel,
+    cwd,
     cwdLabel,
     msg,
     since,
@@ -514,6 +523,7 @@ List<InboxEntry> reconcileInboxWithRoom(
           app: agent.app,
           workspace: agent.workspace,
           workspaceLabel: agent.workspaceLabel,
+          cwd: agent.cwd,
           cwdLabel: agent.cwdLabel,
           msg: agent.status.msg,
           since: since,
@@ -531,6 +541,7 @@ List<InboxEntry> reconcileInboxWithRoom(
           app: agent.app,
           workspace: agent.workspace,
           workspaceLabel: agent.workspaceLabel,
+          cwd: agent.cwd,
           cwdLabel: agent.cwdLabel,
           msg: agent.status.msg,
           since: since,
@@ -619,6 +630,7 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       app: alert.app,
       workspace: alert.workspace,
       workspaceLabel: alert.workspaceLabel,
+      cwd: alert.cwd,
       cwdLabel: alert.cwdLabel,
       msg: alert.msg,
       since: since,

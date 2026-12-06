@@ -190,6 +190,7 @@ class DeliveredPushAlert {
     this.app = '',
     this.workspace = '',
     this.workspaceLabel = '',
+    this.cwd = '',
     this.cwdLabel = '',
     this.msg = '',
     this.since = '',
@@ -206,6 +207,7 @@ class DeliveredPushAlert {
   final String app;
   final String workspace;
   final String workspaceLabel;
+  final String cwd;
   final String cwdLabel;
   final String msg;
   final String since;
@@ -242,6 +244,7 @@ class DeliveredPushAlert {
       app: str('app'),
       workspace: str('workspace'),
       workspaceLabel: str('workspace_label'),
+      cwd: str('cwd'),
       cwdLabel: str('cwd_label'),
       msg: str('msg'),
       since: str('since'),
@@ -262,6 +265,7 @@ class DeliveredPushAlert {
       other.app == app &&
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
+      other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.msg == msg &&
       other.since == since &&
@@ -279,6 +283,7 @@ class DeliveredPushAlert {
     app,
     workspace,
     workspaceLabel,
+    cwd,
     cwdLabel,
     msg,
     since,

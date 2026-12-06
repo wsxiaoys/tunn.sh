@@ -209,6 +209,7 @@ RoomAgent? _validateAgentEntry(Object? raw) {
   final rawProgress = raw['progress'];
   final rawWorkspace = raw['workspace'];
   final rawWorkspaceLabel = raw['workspace_label'];
+  final rawCwd = raw['cwd'];
   final rawCwdLabel = raw['cwd_label'];
 
   if (rawPrevMsg != null && rawPrevMsg is! bool) {
@@ -227,6 +228,7 @@ RoomAgent? _validateAgentEntry(Object? raw) {
   final app = rawApp is String ? _sanitizeField(rawApp).trim() : '';
   final msg = rawMsg is String ? _sanitizeField(rawMsg).trim() : '';
   final prevMsg = msg.isNotEmpty && rawPrevMsg == true;
+  final cwd = rawCwd is String ? _sanitizeField(rawCwd).trim() : '';
   final cwdLabel = rawCwdLabel is String
       ? _sanitizeField(rawCwdLabel).trim()
       : '';
@@ -247,6 +249,7 @@ RoomAgent? _validateAgentEntry(Object? raw) {
     workspaceLabel: rawWorkspaceLabel is String
         ? _sanitizeField(rawWorkspaceLabel)
         : '',
+    cwd: cwd,
     cwdLabel: cwdLabel,
     since: since,
   );

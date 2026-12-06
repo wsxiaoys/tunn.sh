@@ -25,6 +25,7 @@ void main() {
     expect(t0.app, 'claude');
     expect(t0.workspace, 'ws-1');
     expect(t0.workspaceLabel, 'backend');
+    expect(t0.cwd, '~/workspace/app');
     expect(t0.cwdLabel, 'app');
     expect(t0.active, isTrue);
     expect(
@@ -45,6 +46,7 @@ void main() {
     expect(t1.app, isEmpty);
     expect(t1.workspace, isEmpty);
     expect(t1.workspaceLabel, isEmpty);
+    expect(t1.cwd, isEmpty);
     expect(t1.cwdLabel, isEmpty);
     expect(t1.active, isFalse);
     expect(t1.status, isNull);

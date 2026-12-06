@@ -16,6 +16,7 @@ class TerminalTab {
     this.app = '',
     this.workspace = '',
     this.workspaceLabel = '',
+    this.cwd = '',
     this.cwdLabel = '',
     this.active = false,
     this.status,
@@ -38,6 +39,9 @@ class TerminalTab {
   /// for zellij, which has no workspaces. Display falls back to the opaque
   /// [workspace] id.
   final String workspaceLabel;
+
+  /// The tab's tilde-collapsed working directory path, or empty when unknown.
+  final String cwd;
 
   /// Short directory label (e.g. basename of the tab's cwd), or empty.
   final String cwdLabel;
@@ -63,6 +67,7 @@ class TerminalTab {
     final app = json['app'];
     final workspace = json['workspace'];
     final workspaceLabel = json['workspace_label'];
+    final cwd = json['cwd'];
     final cwdLabel = json['cwd_label'];
     return TerminalTab(
       id: id,
@@ -70,6 +75,7 @@ class TerminalTab {
       app: app is String ? app.trim() : '',
       workspace: workspace is String ? workspace : '',
       workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
+      cwd: cwd is String ? cwd.trim() : '',
       cwdLabel: cwdLabel is String ? cwdLabel.trim() : '',
       active: json['active'] == true,
       status: AgentStatus.fromJson(json['status']),
@@ -82,6 +88,7 @@ class TerminalTab {
     app: app,
     workspace: workspace,
     workspaceLabel: workspaceLabel,
+    cwd: cwd,
     cwdLabel: cwdLabel,
     active: active ?? this.active,
     status: status,
@@ -95,6 +102,7 @@ class TerminalTab {
       other.app == app &&
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
+      other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.active == active &&
       other.status == status;
@@ -106,6 +114,7 @@ class TerminalTab {
     app,
     workspace,
     workspaceLabel,
+    cwd,
     cwdLabel,
     active,
     status,
@@ -114,7 +123,7 @@ class TerminalTab {
   @override
   String toString() =>
       'TerminalTab(id: $id, title: $title, app: $app, workspace: $workspace, '
-      'workspaceLabel: $workspaceLabel, cwdLabel: $cwdLabel, '
+      'workspaceLabel: $workspaceLabel, cwd: $cwd, cwdLabel: $cwdLabel, '
       'active: $active, status: $status)';
 }
 

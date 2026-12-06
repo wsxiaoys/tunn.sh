@@ -1238,13 +1238,37 @@ func TestHerdrCwdLabelAndApp(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
 	}
-	// p1 cwd basename matches WorkspaceLabel "backend" -> CwdLabel omitted.
-	if tabs[0].App != "claude" || tabs[0].CwdLabel != "" {
-		t.Errorf("tab[0] = (app=%q cwdLabel=%q), want (claude, \"\")", tabs[0].App, tabs[0].CwdLabel)
+	// p1 cwd basename matches WorkspaceLabel "backend" -> CwdLabel omitted, Cwd populated.
+	if tabs[0].App != "claude" || tabs[0].CwdLabel != "" || tabs[0].Cwd == "" {
+		t.Errorf("tab[0] = (app=%q cwd=%q cwdLabel=%q), want (claude, non-empty, \"\")", tabs[0].App, tabs[0].Cwd, tabs[0].CwdLabel)
 	}
-	// p2 cwd basename "worker" differs from WorkspaceLabel "backend" -> CwdLabel populated.
-	if tabs[1].App != "aider" || tabs[1].CwdLabel != "worker" {
-		t.Errorf("tab[1] = (app=%q cwdLabel=%q), want (aider, worker)", tabs[1].App, tabs[1].CwdLabel)
+	// p2 cwd basename "worker" differs from WorkspaceLabel "backend" -> CwdLabel and Cwd populated.
+	if tabs[1].App != "aider" || tabs[1].CwdLabel != "worker" || tabs[1].Cwd == "" {
+		t.Errorf("tab[1] = (app=%q cwd=%q cwdLabel=%q), want (aider, non-empty, worker)", tabs[1].App, tabs[1].Cwd, tabs[1].CwdLabel)
+	}
+}
+
+func TestTildePath(t *testing.T) {
+	cases := []struct {
+		dir  string
+		home string
+		want string
+	}{
+		{"", "/home/dev", ""},
+		{"/home/dev", "/home/dev", "~"},
+		{"/home/dev/", "/home/dev/", "~"},
+		{"/home/dev/Projects/api", "/home/dev", "~/Projects/api"},
+		{"/home/dev/Projects/api/", "/home/dev/", "~/Projects/api"},
+		{"/home/developer/api", "/home/dev", "/home/developer/api"},
+		{"/var/log", "/home/dev", "/var/log"},
+		{"/", "/home/dev", "/"},
+		{"/home/dev/Projects/api", "", "/home/dev/Projects/api"},
+		{"/home/dev/Projects/api", "/", "/home/dev/Projects/api"},
+	}
+	for _, tc := range cases {
+		if got := tildePath(tc.dir, tc.home); got != tc.want {
+			t.Errorf("tildePath(%q, %q) = %q, want %q", tc.dir, tc.home, got, tc.want)
+		}
 	}
 }
 

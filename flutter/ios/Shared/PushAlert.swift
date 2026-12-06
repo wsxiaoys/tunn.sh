@@ -78,6 +78,7 @@ struct PushAlertAgent: Codable, Equatable {
   let app: String?
   let workspace: String?
   let workspaceLabel: String?
+  let cwd: String?
   let cwdLabel: String?
   let state: String
   let kind: String?
@@ -90,6 +91,7 @@ struct PushAlertAgent: Codable, Equatable {
     case app
     case workspace
     case workspaceLabel = "workspace_label"
+    case cwd
     case cwdLabel = "cwd_label"
     case state
     case kind
@@ -123,6 +125,7 @@ struct DeliveredPushAlert: Codable, Equatable {
   let app: String
   let workspace: String
   let workspaceLabel: String
+  let cwd: String
   let cwdLabel: String
   let msg: String
   let since: String
@@ -139,10 +142,64 @@ struct DeliveredPushAlert: Codable, Equatable {
     case app
     case workspace
     case workspaceLabel = "workspace_label"
+    case cwd
     case cwdLabel = "cwd_label"
     case msg
     case since
     case receivedAt = "received_at"
+  }
+
+  init(
+    id: String,
+    room: String,
+    node: String,
+    tab: String,
+    state: String,
+    kind: String?,
+    title: String,
+    app: String,
+    workspace: String,
+    workspaceLabel: String,
+    cwd: String = "",
+    cwdLabel: String,
+    msg: String,
+    since: String,
+    receivedAt: String
+  ) {
+    self.id = id
+    self.room = room
+    self.node = node
+    self.tab = tab
+    self.state = state
+    self.kind = kind
+    self.title = title
+    self.app = app
+    self.workspace = workspace
+    self.workspaceLabel = workspaceLabel
+    self.cwd = cwd
+    self.cwdLabel = cwdLabel
+    self.msg = msg
+    self.since = since
+    self.receivedAt = receivedAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(String.self, forKey: .id)
+    room = try container.decode(String.self, forKey: .room)
+    node = try container.decode(String.self, forKey: .node)
+    tab = try container.decode(String.self, forKey: .tab)
+    state = try container.decode(String.self, forKey: .state)
+    kind = try container.decodeIfPresent(String.self, forKey: .kind)
+    title = try container.decode(String.self, forKey: .title)
+    app = try container.decode(String.self, forKey: .app)
+    workspace = try container.decode(String.self, forKey: .workspace)
+    workspaceLabel = try container.decode(String.self, forKey: .workspaceLabel)
+    cwd = try container.decodeIfPresent(String.self, forKey: .cwd) ?? ""
+    cwdLabel = try container.decode(String.self, forKey: .cwdLabel)
+    msg = try container.decode(String.self, forKey: .msg)
+    since = try container.decode(String.self, forKey: .since)
+    receivedAt = try container.decode(String.self, forKey: .receivedAt)
   }
 
   static func from(
@@ -161,6 +218,7 @@ struct DeliveredPushAlert: Codable, Equatable {
       app: agent.app ?? "",
       workspace: agent.workspace ?? "",
       workspaceLabel: agent.workspaceLabel ?? "",
+      cwd: agent.cwd ?? "",
       cwdLabel: agent.cwdLabel ?? "",
       msg: agent.msg ?? "",
       since: agent.since ?? "",
@@ -179,6 +237,7 @@ struct DeliveredPushAlert: Codable, Equatable {
       "app": app,
       "workspace": workspace,
       "workspace_label": workspaceLabel,
+      "cwd": cwd,
       "cwd_label": cwdLabel,
       "msg": msg,
       "since": since,

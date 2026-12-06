@@ -1647,8 +1647,14 @@ class _TabRow extends StatelessWidget {
       app: tab.app,
       status: status,
       fallbackId: tab.id,
+      cwd: tab.cwd,
+      cwdLabel: tab.cwdLabel,
+      workspaceLabel: tab.workspaceLabel,
     );
-    final rawCwdLabel = tab.cwdLabel.trim();
+    final trimmedCwd = tab.cwd.trim();
+    final rawCwdLabel = trimmedCwd.isNotEmpty
+        ? fishShortenPath(trimmedCwd)
+        : tab.cwdLabel.trim();
     final effectiveCwdLabel =
         rawCwdLabel.isNotEmpty &&
             rawCwdLabel != groupLabel &&

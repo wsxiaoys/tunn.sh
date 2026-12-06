@@ -35,7 +35,7 @@ func TestTermStateGolden(t *testing.T) {
 	t0 := got.Tabs[0]
 	if t0.ID != "pane-1" || t0.Title != "Review PR" || t0.App != "claude" ||
 		t0.Workspace != "ws-1" || t0.WorkspaceLabel != "backend" ||
-		t0.CwdLabel != "app" || !t0.Active {
+		t0.Cwd != "~/workspace/app" || t0.CwdLabel != "app" || !t0.Active {
 		t.Errorf("Tabs[0] = %+v, unexpected fields", t0)
 	}
 	if t0.Status == nil {
@@ -50,7 +50,7 @@ func TestTermStateGolden(t *testing.T) {
 
 	t1 := got.Tabs[1]
 	if t1.ID != "pane-2" || t1.Title != "zsh" || t1.App != "" ||
-		t1.Workspace != "" || t1.WorkspaceLabel != "" || t1.CwdLabel != "" ||
+		t1.Workspace != "" || t1.WorkspaceLabel != "" || t1.Cwd != "" || t1.CwdLabel != "" ||
 		t1.Active || t1.Status != nil {
 		t.Errorf("Tabs[1] = %+v, want minimal inactive shell tab", t1)
 	}

@@ -1898,6 +1898,77 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'replaces generic harness title with cwd basename and renders Fish-shortened cwd',
+      (tester) async {
+        final session = _TabsController(
+          muxer: 'rex',
+          tabs: const [
+            TerminalTab(
+              id: 't-short',
+              title: 'Antigravity',
+              app: 'antigravity',
+              workspace: '/home/dev/Projects/tunn.sh',
+              workspaceLabel: 'tunn.sh',
+              cwd: '~/Projects/tunn.sh',
+              status: AgentStatus(state: AgentState.idle),
+            ),
+            TerminalTab(
+              id: 't-long',
+              title: 'Claude Code',
+              app: 'claude',
+              workspace: '/home/dev/Projects/tunn.sh.worktrees/agent-cwd-fallback',
+              workspaceLabel: 'agent-cwd-fallback',
+              cwd: '~/Projects/tunn.sh.worktrees/agent-cwd-fallback',
+              status: AgentStatus(state: AgentState.working),
+            ),
+          ],
+        );
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(page(session));
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+
+        final shortRow = find.byKey(terminalTabRowKey('t-short'));
+        expect(
+          find.descendant(of: shortRow, matching: find.text('tunn.sh')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: shortRow,
+            matching: find.text('~/Projects/tunn.sh'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: shortRow, matching: find.text('Antigravity')),
+          findsNothing,
+        );
+
+        final longRow = find.byKey(terminalTabRowKey('t-long'));
+        expect(
+          find.descendant(
+            of: longRow,
+            matching: find.text('agent-cwd-fallback'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: longRow,
+            matching: find.text('~/P/t/agent-cwd-fallback'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: longRow, matching: find.text('Claude Code')),
+          findsNothing,
+        );
+      },
+    );
   });
 
   test('groupTerminalTabs keeps first-seen workspace order', () {
