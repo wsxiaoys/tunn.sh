@@ -1,5 +1,5 @@
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/features/terminal/data/demo_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';

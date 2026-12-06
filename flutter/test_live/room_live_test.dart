@@ -13,12 +13,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';

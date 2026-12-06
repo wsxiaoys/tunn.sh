@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/room/domain/room_agents_codec.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';

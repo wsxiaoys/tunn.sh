@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 

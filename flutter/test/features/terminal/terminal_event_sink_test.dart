@@ -2,8 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
@@ -12,7 +13,6 @@ import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/terminal_event.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';

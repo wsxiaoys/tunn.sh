@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:ffi';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/browser/data/tunn_socks_library.dart';
+import 'package:conduit/core/native/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:flutter_test/flutter_test.dart';
 

@@ -1,11 +1,11 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/agent_display.dart';
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
-import 'package:conduit/features/terminal/domain/agent_display.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';

@@ -1,12 +1,12 @@
 import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/ssh/ssh_client_factory.dart';
+import 'package:conduit/core/ssh/ssh_error_formatter.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
-import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
 import 'package:dartssh2/dartssh2.dart';
 
 class DartSshSftpRepository implements SftpRepository {

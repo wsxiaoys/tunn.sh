@@ -1,9 +1,9 @@
 import 'dart:convert';
 
+import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:flutter/material.dart';
 
 /// Maximum number of recent folders kept per node.

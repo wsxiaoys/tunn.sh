@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:conduit/features/terminal/data/tcp_ssh_socket.dart';
+import 'package:conduit/core/ssh/tcp_ssh_socket.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

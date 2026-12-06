@@ -1,9 +1,9 @@
 import 'dart:async';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/terminal/data/tcp_ssh_socket.dart';
-import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
-import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/core/native/tunn_dial_library.dart';
+import 'package:conduit/core/ssh/tcp_ssh_socket.dart';
+import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 

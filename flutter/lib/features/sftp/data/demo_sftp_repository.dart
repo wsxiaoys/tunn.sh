@@ -1,4 +1,4 @@
-import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/features/sftp/data/demo_sftp_session.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
