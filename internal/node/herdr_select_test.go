@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"tunn.sh/internal/muxer"
 )
 
 // herdrSelectPanes is what the stand-in `herdr pane list` reports: two panes in
@@ -27,7 +29,7 @@ const herdrSelectTabs = `{"result":{"tabs":[{"tab_id":"w1F:t1","workspace_id":"w
 // strip highlights, and what its Chat view follows.
 func activeUnitOf(ctx context.Context, s *session) string {
 	q := s.term().muxQuery(false)
-	m := activeMuxer(ctx, q)
+	m := muxer.Active(ctx, q)
 	if m == nil {
 		return ""
 	}
@@ -79,48 +81,5 @@ func TestHerdrStateFollowsTheClientPick(t *testing.T) {
 	}
 	if got := activeUnitOf(ctx, s); got != "w1F:pA" {
 		t.Error(fmt.Sprintf("after a close: active unit = %q, want herdr's focus again", got))
-	}
-}
-
-// TestHerdrPickDropsWhenHerdrMovesTabs: the remembered pick only counts while it
-// names a pane of the tab herdr itself has focused; once herdr's own focus lands
-// on another tab, herdr leads again.
-func TestHerdrPickDropsWhenHerdrMovesTabs(t *testing.T) {
-	panes := herdrPanesParse([]byte(herdrSelectPanes))
-	if got := herdrPickInFocus(panes, "w1F:pB"); got != "w1F:pB" {
-		t.Error(fmt.Sprintf("pick in the focused tab: got %q, want w1F:pB", got))
-	}
-	moved := herdrPanesParse([]byte(herdrSelectPanesMoved))
-	if got := herdrPickInFocus(moved, "w1F:pA"); got != "" {
-		t.Error(fmt.Sprintf("stale pick from another tab: got %q, want empty", got))
-	}
-	if got := herdrPickInFocus(panes, "w1F:pZ"); got != "" {
-		t.Error(fmt.Sprintf("a pane nobody listed: got %q, want empty", got))
-	}
-}
-
-// TestHerdrSelectTabListsPanesOnce verifies SelectTab resolves both tab and pane
-// from a single `herdr pane list` invocation rather than spawning it twice.
-func TestHerdrSelectTabListsPanesOnce(t *testing.T) {
-	var paneListCalls int
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if name != "herdr" {
-			return nil, errors.New("unexpected " + name)
-		}
-		if len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
-			paneListCalls++
-			return []byte(herdrSelectPanes), nil
-		}
-		return []byte(`{"result":{}}`), nil
-	})
-	picked, err := (herdrMuxer{}).SelectTab(context.Background(), muxQuery{}, "w1F:pB")
-	if err != nil {
-		t.Fatalf("SelectTab: %v", err)
-	}
-	if picked != "w1F:pB" {
-		t.Errorf("picked = %q, want w1F:pB", picked)
-	}
-	if paneListCalls != 1 {
-		t.Errorf("herdr pane list calls = %d, want 1", paneListCalls)
 	}
 }

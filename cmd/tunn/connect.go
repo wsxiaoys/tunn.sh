@@ -43,7 +43,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	}
 
 	if !shellSet && cfg.Shell == "" {
-		chosen, interactive, err := node.ChooseShell("")
+		chosen, interactive, err := ChooseShell("")
 		switch {
 		case err != nil:
 			fmt.Fprintln(stderr, "tunn.sh:", err)
@@ -51,7 +51,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		case interactive:
 			cfg.Shell = chosen
 		default:
-			fmt.Fprintf(stderr, "tunn.sh: no terminal to ask which shell; using the login shell (%s).\n", node.LoginShellName())
+			fmt.Fprintf(stderr, "tunn.sh: no terminal to ask which shell; using the login shell (%s).\n", LoginShellName())
 			fmt.Fprintln(stderr, "tunn.sh: pass --shell '<cmd>' to choose, e.g. --shell herdr")
 		}
 	}
@@ -66,7 +66,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: daemon:", err)
 		return exitErr
 	}
-	what := "the login shell (" + node.LoginShellName() + ")"
+	what := "the login shell (" + LoginShellName() + ")"
 	reinstall := "ssh tunn.sh connect | sh"
 	if cfg.Shell != "" {
 		what = cfg.Shell

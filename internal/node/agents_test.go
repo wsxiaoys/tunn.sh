@@ -26,6 +26,7 @@ import (
 	"golang.org/x/crypto/nacl/secretbox"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/muxer/muxertest"
 	"tunn.sh/internal/proto"
 )
 
@@ -953,11 +954,11 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 	withTabStatusClock(t, func() time.Time { return now })
 
 	t.Run("hc propagates paneCwd workspace to proto.Agent", func(t *testing.T) {
-		srv := startFakeHCServer(t,
-			hcTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live", Status: &hcStatus{State: "working"}},
-			hcTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live", Status: &hcStatus{State: "done"}},
+		srv := muxertest.StartFakeHCServer(t,
+			muxertest.HCTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live", Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live", Status: &muxertest.HCStatus{State: "done"}},
 		)
-		withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 		tabs, err := sampleMuxerTabs(context.Background(), "hc attach")
 		if err != nil {
 			t.Fatalf("sampleMuxerTabs err = %v", err)

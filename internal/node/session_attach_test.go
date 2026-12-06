@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/muxer"
 )
 
 // TestHelperAttachChild is not a standalone test; it is re-exec'd as a child
@@ -69,66 +71,21 @@ func TestHelperAttachChild(t *testing.T) {
 	os.Exit(0)
 }
 
-// TestTuiosAttachRetargeter pins that only tuios opts into attachRetargeter,
-// how it builds the single-pane retarget command from a session's --shell, and
-// that it resolves the focused window before doing so.
-func TestTuiosAttachRetargeter(t *testing.T) {
-	r, ok := Muxer(tuiosMuxer{}).(attachRetargeter)
+func tuiosRetargeter(t *testing.T) muxer.AttachRetargeter {
+	t.Helper()
+	r, ok := muxer.Active(context.Background(), muxer.Query{Shell: "tuios attach"}).(muxer.AttachRetargeter)
 	if !ok || r == nil {
-		t.Fatal("tuiosMuxer{} does not implement attachRetargeter")
+		t.Fatal("tuios does not implement muxer.AttachRetargeter")
 	}
-	for _, m := range []Muxer{
-		herdrMuxer{},
-		zellijMuxer{},
-		hcMuxer{},
-		rexMuxer{},
-		nil,
-	} {
-		if got, ok := m.(attachRetargeter); ok {
-			t.Errorf("%T unexpectedly implements attachRetargeter: %v", m, got)
-		}
-	}
-
-	// tuiosPaneViewCmd keeps the leading global flags and the session, and
-	// replaces the attach subcommand with `pane-view -w <window>`.
-	cases := []struct {
-		shell, window, want string
-	}{
-		{"tuios attach", "w1", "tuios pane-view -w w1"},
-		{"tuios --server qa-x attach", "w1", "tuios --server qa-x pane-view -w w1"},
-		{"tuios --server qa-x -- attach", "w1", "tuios --server qa-x pane-view -w w1"},
-		{"tuios -- attach", "w1", "tuios pane-view -w w1"},
-		{"tuios attach work", "w1", "tuios -s work pane-view -w w1"},
-		{"tuios -s work new", "w1", "tuios -s work pane-view -w w1"},
-		{"tuios", "w1", "tuios pane-view -w w1"},
-		{"tuios pane-view -w w0", "w1", "tuios pane-view -w w1"},
-		{"tuios attach", "", ""},
-		{"herdr", "w1", ""},
-	}
-	for _, c := range cases {
-		if got := tuiosPaneViewCmd(c.shell, c.window); got != c.want {
-			t.Errorf("tuiosPaneViewCmd(%q, %q) = %q, want %q", c.shell, c.window, got, c.want)
-		}
-	}
-
-	// retargetCmd resolves the focused window and returns its pane-view command.
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
-			return []byte(`{"windows":[{"window_id":"w-a","focused":false},{"window_id":"w-b","focused":true}]}`), nil
-		}
-		return nil, nil
-	})
-	if got := r.retargetCmd(context.Background(), muxQuery{shell: "tuios --server qa-x attach"}); got != "tuios --server qa-x pane-view -w w-b" {
-		t.Errorf("retargetCmd = %q, want the focused window's pane-view", got)
-	}
+	return r
 }
 
-// stubAttachRetargeter lets tests observe locking and control retargetCmd.
+// stubAttachRetargeter lets tests observe locking and control RetargetCmd.
 type stubAttachRetargeter struct {
-	fn func(ctx context.Context, q muxQuery) string
+	fn func(ctx context.Context, q muxer.Query) string
 }
 
-func (r stubAttachRetargeter) retargetCmd(ctx context.Context, q muxQuery) string {
+func (r stubAttachRetargeter) RetargetCmd(ctx context.Context, q muxer.Query) string {
 	return r.fn(ctx, q)
 }
 
@@ -206,7 +163,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 				cmd:            cmd,
 				done:           make(chan struct{}),
 				attachSwitch:   switchCh,
-				attachRetarget: tuiosMuxer{},
+				attachRetarget: tuiosRetargeter(t),
 			}
 
 			if err := s.tabAction(tc.req); err != nil {
@@ -249,7 +206,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 			cmd:            cmd,
 			done:           make(chan struct{}),
 			attachSwitch:   switchCh,
-			attachRetarget: tuiosMuxer{},
+			attachRetarget: tuiosRetargeter(t),
 		}
 
 		if err := s.tabAction(tabRequest{Action: "close", ID: "win-1"}); err != nil {
@@ -302,7 +259,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 			ch:           discardSSHChannel{},
 			done:         make(chan struct{}),
 			attachSwitch: switchCh,
-			attachRetarget: stubAttachRetargeter{fn: func(context.Context, muxQuery) string {
+			attachRetarget: stubAttachRetargeter{fn: func(context.Context, muxer.Query) string {
 				// Would deadlock immediately if tabAction held s.mu across retargetCmd.
 				s.mu.Lock()
 				s.mu.Unlock()
@@ -331,7 +288,7 @@ func TestSessionTabActionAttachRetarget(t *testing.T) {
 			ch:             discardSSHChannel{},
 			done:           make(chan struct{}),
 			attachSwitch:   switchCh,
-			attachRetarget: tuiosMuxer{},
+			attachRetarget: tuiosRetargeter(t),
 		}
 		s.recordCmd(cmd, nil, nil)
 		select {

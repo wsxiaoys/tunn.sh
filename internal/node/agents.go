@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/nacl/box"
 	"golang.org/x/crypto/nacl/secretbox"
 
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/proto"
 )
 
@@ -87,7 +88,7 @@ func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) 
 // sampleBudget resolves the active muxer's per-poll sampling budget, falling
 // back to stateTimeout when no muxer is active or it does not declare one.
 func (o *agentObserver) sampleBudget(ctx context.Context) time.Duration {
-	return activeProvider(ctx, muxQuery{shell: o.shell}).effectiveSampleBudget()
+	return muxer.ActiveProvider(ctx, muxer.Query{Shell: o.shell}).EffectiveSampleBudget(stateTimeout)
 }
 
 // sampleMuxerTabs queries the configured muxer's tabs using the existing
@@ -95,12 +96,12 @@ func (o *agentObserver) sampleBudget(ctx context.Context) time.Duration {
 // a non-nil error when the muxer command failed so the caller skips the
 // snapshot instead of dropping live since timestamps.
 func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
-	q := muxQuery{shell: shell, needCwd: false}
-	m := activeMuxer(ctx, q)
+	q := muxer.Query{Shell: shell, NeedCwd: false}
+	m := muxer.Active(ctx, q)
 	if m == nil {
 		return nil, nil
 	}
-	tabs, _, err := muxerTabs(ctx, m, q)
+	tabs, _, err := muxer.Tabs(ctx, m, q)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +275,7 @@ func (o *agentObserver) buildSnapshot(tabs []Tab) []proto.Agent {
 		seen[tb.ID] = true
 
 		since := ""
-		if native := normalizeStatusSince(tb.Status.Since); native != "" {
+		if native := muxer.NormalizeStatusSince(tb.Status.Since); native != "" {
 			since = native
 			if t, err := time.Parse(time.RFC3339, native); err == nil {
 				o.since[tb.ID] = agentSince{state: state, kind: kind, at: t.UTC()}
@@ -301,7 +302,7 @@ func (o *agentObserver) buildSnapshot(tabs []Tab) []proto.Agent {
 			Kind:           kind,
 			Msg:            tb.Status.Msg,
 			PrevMsg:        tb.Status.PrevMsg,
-			Progress:       cloneUint8(tb.Status.Progress),
+			Progress:       muxer.CloneUint8(tb.Status.Progress),
 			Since:          since,
 		})
 	}
@@ -320,7 +321,7 @@ func cloneAgents(in []proto.Agent) []proto.Agent {
 	out := make([]proto.Agent, len(in))
 	copy(out, in)
 	for i := range out {
-		out[i].Progress = cloneUint8(out[i].Progress)
+		out[i].Progress = muxer.CloneUint8(out[i].Progress)
 	}
 	return out
 }

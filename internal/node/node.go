@@ -23,6 +23,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
@@ -115,6 +116,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// Status to misread (it reads the file only while the flock is held).
 	status := newStatusWriter(cfg.StateDir)
 	defer status.remove()
+	defer muxer.Close()
 	// The host key is the node's long-lived identity — callers pin it in
 	// known_hosts — so it lives in the durable data dir, not the
 	// state dir: wiping $state (logs, pid, live status) must never destroy

@@ -23,28 +23,6 @@ const herdrLayoutN6 = `{"result":{"layout":{"focused_pane_id":"w1F:p6N","panes":
 // walk needs no second read.
 const herdrFocusN6 = `{"result":{"focus":{"changed":true,"focused_pane_id":"w1F:p6N","layout":{"focused_pane_id":"w1F:p6N","panes":[{"focused":false,"pane_id":"w1F:p6M","rect":{"height":50,"width":32,"x":0,"y":0}},{"focused":true,"pane_id":"w1F:p6N","rect":{"height":50,"width":31,"x":32,"y":0}}],"tab_id":"w1F:t4K","workspace_id":"w1F","zoomed":false}}}}`
 
-// TestHerdrFocusDirection pins the step each pair of rectangles asks for.
-func TestHerdrFocusDirection(t *testing.T) {
-	left := herdrRect{X: 0, Y: 0, W: 32, H: 50}
-	right := herdrRect{X: 32, Y: 0, W: 31, H: 50}
-	below := herdrRect{X: 0, Y: 50, W: 63, H: 20}
-	for _, c := range []struct {
-		name     string
-		from, to herdrRect
-		want     string
-	}{
-		{"to the right", left, right, "right"},
-		{"to the left", right, left, "left"},
-		{"below", left, below, "down"},
-		{"above", below, left, "up"},
-		{"the same pane", left, left, ""},
-	} {
-		if got := herdrFocusDirection(c.from, c.to); got != c.want {
-			t.Error(fmt.Sprintf("%s: got %q, want %q", c.name, got, c.want))
-		}
-	}
-}
-
 // herdrPickSession is the CLI stand-in a pick drives, plus the calls it saw.
 func herdrPickSession(t *testing.T, layout string) (*session, *[]string) {
 	t.Helper()
