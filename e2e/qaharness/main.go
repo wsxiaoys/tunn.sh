@@ -1,7 +1,7 @@
 // Command qaharness stands up an isolated cross-stack tunn.sh QA environment:
 //   - in-process local tunn.sh relay (reusing internal/server)
 //   - userspace TCP netfault proxy in front of the relay hop the client dials
-//   - isolated hc or rex muxer instance (never touching host defaults)
+//   - isolated hc, rex, herdr, or tuios muxer instance (never touching host defaults)
 //   - real `tunn` node subprocess (--tunn-bin) connected to the relay
 //
 // It writes env.json and netfault.jsonl into --out, optionally executes a test
@@ -11,6 +11,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -59,7 +61,7 @@ func runMain(args []string) int {
 	}
 
 	fs := flag.NewFlagSet("qaharness", flag.ContinueOnError)
-	muxerName := fs.String("muxer", "hc", "muxer to run (hc|rex)")
+	muxerName := fs.String("muxer", "hc", "muxer to run (hc|rex|herdr|tuios)")
 	netName := fs.String("net", "clean", "netfault profile (clean|slow|blackhole|drop)")
 	tunnBin := fs.String("tunn-bin", "bin/tunn", "path to tunn node binary")
 	outDir := fs.String("out", "", "output directory for evidence (default /tmp/tunn-qa/<ts>-<muxer>-<net>)")
@@ -74,18 +76,10 @@ func runMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "qaharness:", err)
 		return 2
 	}
-	if *muxerName != "hc" && *muxerName != "rex" {
-		fmt.Fprintf(os.Stderr, "qaharness: unknown muxer %q (want hc|rex)\n", *muxerName)
-		return 2
-	}
 
 	absTunnBin, err := filepath.Abs(*tunnBin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: resolve tunn-bin:", err)
-		return 2
-	}
-	if info, err := os.Stat(absTunnBin); err != nil || info.IsDir() {
-		fmt.Fprintf(os.Stderr, "qaharness: tunn-bin %q is not a regular file\n", absTunnBin)
 		return 2
 	}
 
@@ -101,6 +95,26 @@ func runMain(args []string) int {
 	if err := os.MkdirAll(absOutDir, 0o755); err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: mkdir out:", err)
 		return 1
+	}
+
+	// Missing or unknown muxer => SKIP (exit 0), never PASS and never FAIL.
+	if !isSupportedMuxer(*muxerName) {
+		return recordSkip(absOutDir, absTunnBin, *muxerName, string(profile),
+			"binary not found",
+			fmt.Sprintf("unknown muxer %q (supported: hc|rex|herdr|tuios)", *muxerName))
+	}
+	if _, err := resolveMuxerBinary(*muxerName); err != nil {
+		if errors.Is(err, errMuxerNotFound) {
+			return recordSkip(absOutDir, absTunnBin, *muxerName, string(profile),
+				"binary not found", err.Error())
+		}
+		fmt.Fprintln(os.Stderr, "qaharness: resolve muxer:", err)
+		return 1
+	}
+
+	if info, err := os.Stat(absTunnBin); err != nil || info.IsDir() {
+		fmt.Fprintf(os.Stderr, "qaharness: tunn-bin %q is not a regular file\n", absTunnBin)
+		return 2
 	}
 
 	scratchDir, err := os.MkdirTemp("/tmp", "tqa-work-*")
@@ -173,9 +187,13 @@ func runMain(args []string) int {
 	}
 	defer proxy.Close()
 
-	// 4. Start isolated muxer (hc or rex).
+	// 4. Start isolated muxer (hc, rex, herdr, or tuios).
 	mux, err := startIsolatedMuxer(*muxerName)
 	if err != nil {
+		if errors.Is(err, errMuxerNotFound) {
+			return recordSkip(absOutDir, absTunnBin, *muxerName, string(profile),
+				"binary not found", err.Error())
+		}
 		fmt.Fprintln(os.Stderr, "qaharness: startIsolatedMuxer:", err)
 		return 1
 	}
@@ -446,6 +464,46 @@ func genSSHKey(path, comment string) error {
 	return nil
 }
 
+func recordSkip(outDir, tunnBin, muxerName, netProfile, reason, detail string) int {
+	nodeLogPath := filepath.Join(outDir, "node.log")
+	_ = os.WriteFile(nodeLogPath, []byte(fmt.Sprintf("[harness] SKIP: %s\n", detail)), 0o644)
+
+	manifest := EnvManifest{
+		Muxer:      muxerName,
+		NetProfile: netProfile,
+		OutDir:     outDir,
+		TunnBin:    tunnBin,
+	}
+	if err := writeSkipReport(manifest, reason); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: writeSkipReport:", err)
+	}
+	fmt.Fprintf(os.Stderr, "qaharness: SKIP muxer=%s net=%s (%s)\n", muxerName, netProfile, detail)
+	return 0
+}
+
+func writeSkipReport(m EnvManifest, reason string) error {
+	timeline := buildTimeline(m.OutDir, 10)
+	repro := fmt.Sprintf("make qa QA_TUNN_BIN=%s QA_MUXERS=%s QA_NETS=%s", m.TunnBin, m.Muxer, m.NetProfile)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# QA Report: SKIP\n\n")
+	fmt.Fprintf(&b, "- **Result**: SKIP (%s)\n", reason)
+	fmt.Fprintf(&b, "- **Muxer**: `%s`\n", m.Muxer)
+	fmt.Fprintf(&b, "- **Net Profile**: `%s`\n", m.NetProfile)
+	fmt.Fprintf(&b, "- **Node Binary**: `%s`\n", m.TunnBin)
+	fmt.Fprintf(&b, "- **Evidence Dir**: `%s`\n", m.OutDir)
+	fmt.Fprintf(&b, "- **Repro**: `%s`\n\n", repro)
+	fmt.Fprintf(&b, "## Key Timeline\n\n")
+	if len(timeline) == 0 {
+		fmt.Fprintf(&b, "_No client events recorded._\n")
+	} else {
+		for _, line := range timeline {
+			fmt.Fprintf(&b, "- %s\n", line)
+		}
+	}
+	return os.WriteFile(filepath.Join(m.OutDir, "report.md"), []byte(b.String()), 0o644)
+}
+
 func writeReport(m EnvManifest, passed bool) error {
 	status := "FAIL"
 	if passed {
@@ -474,11 +532,60 @@ func writeReport(m EnvManifest, passed bool) error {
 	return os.WriteFile(filepath.Join(m.OutDir, "report.md"), []byte(b.String()), 0o644)
 }
 
+// formatStructuredFields renders a TerminalEvent's fields map as sorted,
+// compact key=value pairs (skipping nil values) trimmed to maxLen.
+func formatStructuredFields(fields map[string]any, maxLen int) string {
+	if len(fields) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(fields))
+	for k, v := range fields {
+		if v == nil {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := fields[k]
+		var val string
+		switch tv := v.(type) {
+		case string:
+			val = strings.TrimSpace(tv)
+		case float64:
+			if tv == float64(int64(tv)) {
+				val = fmt.Sprintf("%d", int64(tv))
+			} else {
+				val = fmt.Sprintf("%g", tv)
+			}
+		default:
+			if raw, err := json.Marshal(tv); err == nil {
+				val = string(raw)
+			} else {
+				val = fmt.Sprintf("%v", tv)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", k, val))
+	}
+	out := strings.Join(parts, " ")
+	if maxLen > 0 && len(out) > maxLen {
+		return out[:maxLen] + "..."
+	}
+	return out
+}
+
 // buildTimeline extracts up to maxLines key events from client_events.jsonl
-// and notable lines from node.log, reserving up to 2 slots for [node.log] lines
-// so node-side / harness-observed evidence always reaches report.md.
+// (both legacy {ts,event,detail} and structured {ts,kind,fields} shapes) and
+// notable lines from node.log. Every [muxer-state] line is always preserved;
+// other notable node.log lines are capped at 2. Identical assert_fail entries
+// are deduplicated.
 func buildTimeline(outDir string, maxLines int) []string {
 	var clientLines []string
+	seenAssertFail := make(map[string]bool)
 	if f, err := os.Open(filepath.Join(outDir, "client_events.jsonl")); err == nil {
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
@@ -486,50 +593,78 @@ func buildTimeline(outDir string, maxLines int) []string {
 			if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
 				continue
 			}
-			kind, _ := ev["event"].(string)
 			ts, _ := ev["ts"].(string)
 			if len(ts) > 19 {
 				ts = ts[11:19]
 			}
-			switch kind {
-			case "status", "step", "tab_action", "assert_fail", "summary":
-				detail, _ := ev["detail"].(string)
-				if detail == "" {
-					if raw, err := json.Marshal(ev); err == nil {
-						detail = string(raw)
+			if legacy, _ := ev["event"].(string); legacy != "" {
+				switch legacy {
+				case "status", "step", "tab_action", "assert_fail", "summary":
+					detail, _ := ev["detail"].(string)
+					if detail == "" {
+						if raw, err := json.Marshal(ev); err == nil {
+							detail = string(raw)
+						}
+					}
+					if legacy == "assert_fail" {
+						if seenAssertFail[detail] {
+							continue
+						}
+						seenAssertFail[detail] = true
+					}
+					clientLines = append(clientLines, fmt.Sprintf("`%s` [%s] %s", ts, legacy, detail))
+				}
+				continue
+			}
+			if kind, _ := ev["kind"].(string); kind != "" {
+				switch kind {
+				case "status", "link", "ctrl_open", "ctrl_req", "ctrl_error",
+					"ctrl_degraded", "ctrl_recovered", "tab_action", "state_applied":
+					fields, _ := ev["fields"].(map[string]any)
+					rendered := formatStructuredFields(fields, 160)
+					if rendered != "" {
+						clientLines = append(clientLines, fmt.Sprintf("`%s` [%s] %s", ts, kind, rendered))
+					} else {
+						clientLines = append(clientLines, fmt.Sprintf("`%s` [%s]", ts, kind))
 					}
 				}
-				clientLines = append(clientLines, fmt.Sprintf("`%s` [%s] %s", ts, kind, detail))
 			}
 		}
 		_ = f.Close()
 	}
 
-	var nodeLines []string
+	var muxerStateLines []string
+	var otherNodeLines []string
 	if f, err := os.Open(filepath.Join(outDir, "node.log")); err == nil {
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
 			txt := strings.TrimSpace(sc.Text())
+			if strings.HasPrefix(txt, "[muxer-state]") {
+				muxerStateLines = append(muxerStateLines, fmt.Sprintf("[node.log] %s", txt))
+				continue
+			}
 			low := strings.ToLower(txt)
-			if strings.HasPrefix(txt, "[muxer-state]") ||
-				strings.HasPrefix(txt, "[harness]") ||
+			if strings.HasPrefix(txt, "[harness]") ||
 				strings.Contains(low, "exit") ||
 				strings.Contains(low, "closed") ||
 				strings.Contains(low, "eof") ||
 				strings.Contains(low, "retarget") ||
 				strings.Contains(low, "session") {
-				nodeLines = append(nodeLines, fmt.Sprintf("[node.log] %s", txt))
+				otherNodeLines = append(otherNodeLines, fmt.Sprintf("[node.log] %s", txt))
 			}
 		}
 		_ = f.Close()
 	}
 
-	// Keep up to 2 node.log lines (prioritizing muxer-state + harness summary)
-	// and fit the rest with client timeline head+tail so total <= maxLines.
-	const maxNode = 2
-	if len(nodeLines) > maxNode {
-		nodeLines = nodeLines[len(nodeLines)-maxNode:]
+	// Never drop [muxer-state] lines; cap only other notable node.log lines.
+	const maxOtherNode = 2
+	if len(otherNodeLines) > maxOtherNode {
+		otherNodeLines = otherNodeLines[len(otherNodeLines)-maxOtherNode:]
 	}
+	nodeLines := make([]string, 0, len(muxerStateLines)+len(otherNodeLines))
+	nodeLines = append(nodeLines, muxerStateLines...)
+	nodeLines = append(nodeLines, otherNodeLines...)
+
 	clientBudget := maxLines - len(nodeLines)
 	if clientBudget < 0 {
 		clientBudget = 0
