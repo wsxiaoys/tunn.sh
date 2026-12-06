@@ -32,7 +32,8 @@ func TestClientDeps(t *testing.T) {
 }
 
 // The embedded mobile/desktop library stays lean: no server-side state, no
-// node daemon/muxers, no TUI/Charm stack, and no Redis or WebSocket clients.
+// node daemon/muxers, no self-updater/skill installer, no TUI/Charm stack, and
+// no Redis or WebSocket clients.
 func TestLibtunnDeps(t *testing.T) {
 	bad := []string{
 		"tunn.sh/internal/mesh",
@@ -42,6 +43,8 @@ func TestLibtunnDeps(t *testing.T) {
 		"tunn.sh/internal/tui",
 		"tunn.sh/internal/pair",
 		"tunn.sh/internal/node",
+		"tunn.sh/internal/selfupdate",
+		"tunn.sh/internal/skill",
 		"github.com/redis/go-redis",
 		"github.com/charmbracelet/",
 		"github.com/coder/websocket",
@@ -50,6 +53,23 @@ func TestLibtunnDeps(t *testing.T) {
 		for _, b := range bad {
 			if d == b || strings.HasPrefix(d, b+"/") || (strings.HasSuffix(b, "/") && strings.HasPrefix(d, b)) {
 				t.Errorf("cmd/libtunn links %s", d)
+			}
+		}
+	}
+}
+
+// internal/dial is linked into the embedded mobile/desktop library and must not
+// pull in CLI-only self-update, skill installation, or background client sync.
+func TestDialDeps(t *testing.T) {
+	bad := []string{
+		"tunn.sh/internal/selfupdate",
+		"tunn.sh/internal/skill",
+		"tunn.sh/internal/clientsync",
+	}
+	for _, d := range deps(t, "./internal/dial") {
+		for _, b := range bad {
+			if d == b || strings.HasPrefix(d, b+"/") {
+				t.Errorf("internal/dial links %s", d)
 			}
 		}
 	}

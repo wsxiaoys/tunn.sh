@@ -1,4 +1,4 @@
-package dial
+package clientsync
 
 import (
 	"context"
@@ -77,4 +77,3 @@ func TestDownloadBinaryPreflight(t *testing.T) {
 		})
 	}
 }
-

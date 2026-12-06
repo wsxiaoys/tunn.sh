@@ -1,4 +1,4 @@
-package dial
+package clientsync
 
 import (
 	"context"
@@ -7,9 +7,21 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func evalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return resolved
+	}
+	return dir
+}
+
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func shaOf(b []byte) string {
 	h := sha256.Sum256(b)
@@ -72,7 +84,7 @@ func TestEligible(t *testing.T) {
 	t.Setenv("TUNN_SYNC", "1")
 	old := execPath
 	t.Cleanup(func() { execPath = old })
-	cache := t.TempDir()
+	cache := evalTempDir(t)
 	bin := filepath.Join(cache, "tunn")
 	if err := os.WriteFile(bin, []byte("bin"), 0o755); err != nil {
 		t.Fatal(err)
@@ -129,8 +141,8 @@ func TestTryLock(t *testing.T) {
 	unlock2()
 }
 
-// When a sync holds the lock, RunSync bows out without touching the relay.
-func TestRunSyncFlockConcurrency(t *testing.T) {
+// When a sync holds the lock, Run bows out without touching the relay.
+func TestRunFlockConcurrency(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
@@ -139,38 +151,38 @@ func TestRunSyncFlockConcurrency(t *testing.T) {
 		t.Fatal("lock")
 	}
 	defer unlock()
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
-		t.Fatalf("RunSync under a held lock = %v, want nil", err)
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+		t.Fatalf("Run under a held lock = %v, want nil", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Error("RunSync ran ssh though another sync held the lock")
+		t.Error("Run ran ssh though another sync held the lock")
 	}
 }
 
-// A recent success keeps RunSync from calling the relay (the cooldown).
-func TestRunSyncCooldown(t *testing.T) {
+// A recent success keeps Run from calling the relay (the cooldown).
+func TestRunCooldown(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
 	if err := writeStamp(filepath.Join(dir, "sync.stamp"), stamp{last: time.Now().Unix(), failures: 0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
-		t.Fatalf("RunSync within cooldown = %v, want nil", err)
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+		t.Fatalf("Run within cooldown = %v, want nil", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Error("RunSync ran ssh within the cooldown")
+		t.Error("Run ran ssh within the cooldown")
 	}
 }
 
-// TestRunSyncApplies is the integration path with a fake ssh: it returns a
+// TestRunApplies is the integration path with a fake ssh: it returns a
 // build (whose sha matches a downloaded payload) and a skill. The binary at
 // <cache>/tunn is replaced and the skill installed.
-func TestRunSyncApplies(t *testing.T) {
+func TestRunApplies(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("TUNN_SYNC", "")
-	dir := t.TempDir()
+	dir := evalTempDir(t)
 
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
@@ -201,8 +213,8 @@ esac`)
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return bin, nil }
 
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
-		t.Fatalf("RunSync = %v", err)
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+		t.Fatalf("Run = %v", err)
 	}
 	got, err := os.ReadFile(bin)
 	if err != nil {
@@ -225,10 +237,10 @@ esac`)
 
 // A build whose sha does not match the download leaves the existing binary
 // untouched and records a failure.
-func TestRunSyncShaMismatch(t *testing.T) {
+func TestRunShaMismatch(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("TUNN_SYNC", "")
-	dir := t.TempDir()
+	dir := evalTempDir(t)
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("KEEP-ME"), 0o755); err != nil {
 		t.Fatal(err)
@@ -254,7 +266,7 @@ esac`)
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return bin, nil }
 
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err == nil {
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err == nil {
 		t.Fatal("a checksum mismatch must return an error")
 	}
 	if got, _ := os.ReadFile(bin); string(got) != "KEEP-ME" {
@@ -267,7 +279,7 @@ esac`)
 
 // A dev/package binary (not <cache>/tunn) is never replaced, even though the
 // server advertises a different build.
-func TestRunSyncSkipsIneligibleBinary(t *testing.T) {
+func TestRunSkipsIneligibleBinary(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("TUNN_SYNC", "")
 	dir := t.TempDir()
@@ -286,8 +298,8 @@ esac`)
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return filepath.Join(dir, "dev-tunn"), nil }
 
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
-		t.Fatalf("RunSync = %v", err)
+	if err := Run(context.Background(), Config{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
+		t.Fatalf("Run = %v", err)
 	}
 	if got, _ := os.ReadFile(bin); string(got) != "KEEP-ME" {
 		t.Errorf("<cache>/tunn = %q, want the untouched original", got)

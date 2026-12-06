@@ -6,6 +6,10 @@ import 'package:dartssh2/dartssh2.dart';
 /// The route-kind vocabulary the Go dial engine assigns to a winning path
 /// (`internal/dial/Route.Kind`). It is the single source of truth the UI maps to
 /// labels, so a kind string is never spelled twice.
+///
+/// [direct] (`'direct'`) is intentionally distinct from `tunn ping`'s
+/// `'direct-lan'` (`pingRoutes`), which qualifies LAN explicitly alongside
+/// `'direct-wan'` in the four-route diagnostic table.
 abstract final class TunnelRouteKind {
   /// A LAN direct QUIC link (the node answered on a host candidate).
   static const String direct = 'direct';
