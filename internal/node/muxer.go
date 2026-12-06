@@ -184,6 +184,32 @@ func asUnitFallbacker(m Muxer) unitFallbacker {
 	return f
 }
 
+// attachRetargeter is an optional capability on a pipe-a-TUI Muxer whose
+// exec'd attach client does not follow the muxer's own focus. A client that
+// selects another unit runs a plain focus change (Muxer.SelectTab) that moves
+// focus on the muxer's server, but the already-attached TUI keeps painting the
+// old pane. The session re-execs the command this returns on the SAME SSH
+// channel — the pipe-a-TUI analogue of runProto's protoSwitch — so the client
+// repaints to the selected unit while the SSH connection and the muxer's own
+// server stay up. Returning "" means no retarget is needed (the muxer's own
+// client already follows focus).
+type attachRetargeter interface {
+	// retargetCmd returns the attach command to (re)exec for this query's
+	// session after its focus has moved. It is called for "select", "new",
+	// and "close".
+	retargetCmd(ctx context.Context, q muxQuery) string
+}
+
+// asAttachRetargeter unwraps a Muxer (including muxProvider) to
+// attachRetargeter, or returns nil when m does not implement it.
+func asAttachRetargeter(m Muxer) attachRetargeter {
+	if mp, ok := m.(muxProvider); ok {
+		m = mp.Muxer
+	}
+	r, _ := m.(attachRetargeter)
+	return r
+}
+
 // attachUnitEnsurer is an optional capability on a Muxer that can attach with
 // ZERO units: hc's flat terminals, tuios's windows, rex's blocks. ensureAttachUnit
 // creates one unit when the target reports none, so an interactive attach lands in

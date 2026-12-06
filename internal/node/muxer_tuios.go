@@ -41,6 +41,97 @@ func (t tuiosMuxer) ensureAttachUnit(ctx context.Context, q muxQuery) (string, e
 	return "", nil
 }
 
+// retargetCmd implements attachRetargeter. tuios's `tuios attach` client paints
+// the focused window's pane but does NOT repaint it when focus moves via an
+// external `tuios focus-window` (its tab strip follows the change, its pane
+// view does not), so a tab select cannot rely on the attached TUI to switch.
+// The session instead restarts the child as a single-pane view of the newly
+// focused window — `tuios pane-view -w <window>`, the CLI face of the daemon's
+// `stream-pane` verb, which snapshots the pane and then streams it — so the
+// client repaints to the selected unit while the SSH session and the tuios
+// server stay up. Returns "" (leaving the existing child running) when the
+// focused window cannot be resolved.
+func (tuiosMuxer) retargetCmd(ctx context.Context, q muxQuery) string {
+	win := tuiosFocusedWindowID(ctx, tuiosSessionFlag(q.shell))
+	return tuiosPaneViewCmd(q.shell, win)
+}
+
+// tuiosFocusedWindowID returns the id of a session's focused window, or "" when
+// it cannot be read.
+func tuiosFocusedWindowID(ctx context.Context, session string) string {
+	args := []string{"list-windows"}
+	if session != "" {
+		args = append(args, "-s", session)
+	}
+	args = append(args, "--json")
+	out, err := runContext(ctx, "tuios", args...)
+	if err != nil {
+		return ""
+	}
+	var got struct {
+		Windows []tuiosWindow `json:"windows"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return ""
+	}
+	for _, win := range got.Windows {
+		if win.Focused {
+			return win.WindowID
+		}
+	}
+	return ""
+}
+
+// tuiosPaneViewCmd builds a single-pane view command for window from a
+// session's configured --shell command line: it keeps the leading global flags
+// (e.g. --server) and the session name, and replaces an attach/new subcommand
+// with `pane-view -w <window>`. Returns "" when shell is not a tuios
+// invocation or window is empty.
+func tuiosPaneViewCmd(shell, window string) string {
+	window = strings.TrimSpace(window)
+	fields := strings.Fields(shell)
+	if window == "" || len(fields) == 0 || programName(fields[0]) != "tuios" {
+		return ""
+	}
+	args := fields[1:]
+	// Keep only the leading global flags: stop at the first non-flag token, the
+	// subcommand (attach/a/new) and any positional session it names.
+	keep := args
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			keep = args[:i]
+			break
+		}
+		if tuiosValueFlag(a) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		keep = args[:i]
+		break
+	}
+	out := append([]string{fields[0]}, keep...)
+	if sess := tuiosSessionFlag(shell); sess != "" && !tuiosKeepsSession(keep) {
+		out = append(out, "-s", sess)
+	}
+	out = append(out, "pane-view", "-w", window)
+	return strings.Join(out, " ")
+}
+
+// tuiosKeepsSession reports whether the retained leading flags already name a
+// session (-s / --session), so tuiosPaneViewCmd does not repeat it.
+func tuiosKeepsSession(args []string) bool {
+	for _, a := range args {
+		if a == "-s" || a == "--session" || strings.HasPrefix(a, "--session=") {
+			return true
+		}
+	}
+	return false
+}
+
 // StripEnv drops tuios's nesting markers (TUIOS_ENV, TUIOS_PANE_ID,
 // TUIOS_SESSION, TUIOS_SOCKET, ...) so a child terminal started by a daemon
 // running inside a tuios pane does not inherit the parent pane's identity.
@@ -392,7 +483,9 @@ func tuiosSessionFlag(shell string) string {
 // `tuios attach` / `tuios new`, so the positional session scan skips its value.
 func tuiosValueFlag(flag string) bool {
 	switch flag {
-	case "--border-style",
+	case "-s",
+		"--session",
+		"--border-style",
 		"--cpuprofile",
 		"--cwd",
 		"--dockbar-position",

@@ -53,6 +53,17 @@ type session struct {
 	protoSwitch chan string
 	protoCancel context.CancelFunc
 
+	// attachSwitch carries the attach command to re-exec when an
+	// attachRetargeter provider's focus moved via tabAction ("select", "new",
+	// or "close"): runAttach re-execs it on the existing PTY so the pipe-a-TUI
+	// client repaints to the focused unit without dropping the SSH session.
+	// attachRetarget is that provider (nil otherwise). attachIn is the current
+	// attach child's input sink (ptmx or stdin pipe) fed by runAttach's single
+	// pumpAttachInput goroutine. All guarded by mu.
+	attachSwitch   chan string
+	attachRetarget attachRetargeter
+	attachIn       io.WriteCloser
+
 	// closing and closingDone coordinate tabAction("close") with runProto:
 	// killing the active unit can close its stream before CloseTab returns and
 	// queues the surviving neighbour on protoSwitch, so the pump waits for
@@ -380,10 +391,19 @@ func (s *session) shellAttach() (Muxer, string) {
 }
 
 // runShellAttach runs the bounded attach-time ensure off the serve(reqs)
-// goroutine, then hands off to run.
+// goroutine, then hands off to run — or to runAttach for a pipe-a-TUI provider
+// that opts into in-session attach retargeting (see attachRetargeter).
 func (s *session) runShellAttach() {
-	_, cmd := s.shellAttach()
-	s.run(customShell(cmd))
+	m, cmd := s.shellAttach()
+	r := asAttachRetargeter(m)
+	if r == nil {
+		s.run(customShell(cmd))
+		return
+	}
+	s.mu.Lock()
+	s.attachRetarget = r
+	s.mu.Unlock()
+	s.runAttach(cmd)
 }
 
 // runProtoEnsure runs the provider's attach-time ensure step under a bounded
@@ -779,6 +799,16 @@ func (s *session) run(cmd *exec.Cmd) {
 	if s.cs != nil {
 		defer s.cs.clearShell(s)
 	}
+	s.finish(s.serveCmd(cmd, true))
+}
+
+// serveCmd wires one child command's environment and start directory, then runs
+// it on the session PTY (or pipes) until it exits. It is the body of both run
+// and each iteration of runAttach (which re-execs the attach child on the same
+// SSH channel). When readInput is true, runPty/runPipes start their own
+// s.ch -> child reader goroutine; when false, the caller (runAttach) owns a
+// single session-lifetime input pump writing to s.attachIn.
+func (s *session) serveCmd(cmd *exec.Cmd, readInput bool) error {
 	s.mu.Lock()
 	p := s.pty
 	agentSock := s.agentSock
@@ -790,14 +820,119 @@ func (s *session) run(cmd *exec.Cmd) {
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}
-
-	var err error
 	if p != nil {
-		err = s.runPty(cmd, p)
-	} else {
-		err = s.runPipes(cmd)
+		return s.runPty(cmd, p, readInput)
 	}
-	s.finish(err)
+	return s.runPipes(cmd, readInput)
+}
+
+// pumpAttachInput forwards client keystrokes from the SSH channel to the
+// current attach child's input, for the whole runAttach loop. One reader for
+// the session's life: a per-restart reader would accumulate on s.ch and
+// steal keystrokes (see runProto).
+func (s *session) pumpAttachInput() {
+	buf := make([]byte, 4096)
+	for {
+		n, err := s.ch.Read(buf)
+		if n > 0 {
+			s.mu.Lock()
+			w := s.attachIn
+			s.mu.Unlock()
+			if w != nil {
+				_, _ = w.Write(buf[:n])
+			}
+		}
+		if err != nil {
+			s.hangup()
+			return
+		}
+	}
+}
+
+// runAttach runs a pipe-a-TUI attach child and restarts it on the same SSH
+// channel whenever tabAction queues a new attach command — so a tab select,
+// new, or close repaints the client to the focused unit while the SSH session
+// and the muxer's own server stay up. The session only reaches here for a
+// provider that opts into attachRetargeter; each iteration execs the command
+// tabAction handed it (the muxer's focus has already moved, so the fresh child
+// paints the focused unit) and a run with no queued command ends the session.
+func (s *session) runAttach(cmdStr string) {
+	defer close(s.done)
+	defer s.closeAgent()
+	if s.cs != nil {
+		defer s.cs.clearShell(s)
+	}
+
+	switchCh := make(chan string, 1)
+	s.mu.Lock()
+	if s.hangingUp {
+		s.mu.Unlock()
+		s.finish(nil)
+		return
+	}
+	s.attachSwitch = switchCh
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.attachSwitch = nil
+		s.attachRetarget = nil
+		s.attachIn = nil
+		s.mu.Unlock()
+	}()
+
+	go s.pumpAttachInput()
+
+	switched := false
+	for {
+		// Clear the previous client's screen on a restart so its chrome never
+		// bleeds into the newly painted unit — the same reset runProto writes
+		// on a protoSource switch.
+		if switched {
+			_, _ = s.ch.Write([]byte(protoSwitchReset))
+		}
+
+		err := s.serveCmd(customShell(cmdStr), false)
+
+		next, retarget, hangingUp := s.awaitAttachRetarget(switchCh)
+		if hangingUp {
+			s.finish(nil)
+			return
+		}
+		if !retarget {
+			s.finish(err)
+			return
+		}
+		cmdStr = next
+		switched = true
+	}
+}
+
+// awaitAttachRetarget drains a queued attach command from switchCh under s.mu.
+// If a tabAction("close") is currently in flight (and the session is not
+// hanging up and no retarget is already queued), it waits until that close
+// finishes so a dying pane-view child cannot race ahead of CloseTab/retargetCmd
+// and end the session prematurely. An empty queue after any in-flight close
+// means the child exited on its own and the session ends.
+func (s *session) awaitAttachRetarget(switchCh <-chan string) (next string, retarget, hangingUp bool) {
+	for {
+		s.mu.Lock()
+		hangingUp = s.hangingUp
+		if !hangingUp {
+			select {
+			case next = <-switchCh:
+				s.mu.Unlock()
+				return next, true, false
+			default:
+			}
+		}
+		wait := s.closingDone
+		s.mu.Unlock()
+
+		if hangingUp || wait == nil {
+			return "", false, hangingUp
+		}
+		<-wait
+	}
 }
 
 // finish reports a terminal command's outcome on the session channel: a clean
@@ -827,7 +962,7 @@ func (s *session) finish(err error) {
 	s.exit(ee.ExitCode())
 }
 
-func (s *session) runPipes(cmd *exec.Cmd) error {
+func (s *session) runPipes(cmd *exec.Cmd, readInput bool) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = s.ch
 	cmd.Stderr = s.ch.Stderr()
@@ -839,23 +974,44 @@ func (s *session) runPipes(cmd *exec.Cmd) error {
 		return err
 	}
 	trackChild(cmd)
-	s.recordCmd(cmd, nil)
-	go func() {
-		_, _ = io.Copy(stdin, s.ch)
-		_ = stdin.Close()
-	}()
+	var attachIn io.WriteCloser
+	if !readInput {
+		attachIn = stdin
+	}
+	s.recordCmd(cmd, nil, attachIn)
+	if readInput {
+		go func() {
+			_, _ = io.Copy(stdin, s.ch)
+			_ = stdin.Close()
+		}()
+	}
 	err = cmd.Wait()
 	untrackChild(cmd)
+	s.mu.Lock()
+	s.cmd = nil
+	if !readInput && s.attachIn == stdin {
+		s.attachIn = nil
+	}
+	s.mu.Unlock()
+	if !readInput {
+		_ = stdin.Close()
+	}
 	return err
 }
 
-func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
+func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest, readInput bool) error {
 	ptmx, err := startPty(cmd, &pty.Winsize{Cols: uint16(p.Cols), Rows: uint16(p.Rows)})
 	if err != nil {
 		return err
 	}
-	s.recordCmd(cmd, ptmx)
-	go func() { _, _ = io.Copy(ptmx, s.ch) }()
+	var attachIn io.WriteCloser
+	if !readInput {
+		attachIn = ptmx
+	}
+	s.recordCmd(cmd, ptmx, attachIn)
+	if readInput {
+		go func() { _, _ = io.Copy(ptmx, s.ch) }()
+	}
 	out := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(s.ch, ptmx)
@@ -868,13 +1024,17 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	case <-out:
 	case <-time.After(300 * time.Millisecond):
 	}
-	// Clear ptmx and cmd under mu so no later state query touches a closed fd
-	// and no retarget/signal hits a dead/reusable pgid, and hold ptmxMu so a
-	// query already inside termState finishes before the close.
+	// Clear ptmx, cmd, and attachIn under mu so no later state query or input
+	// pump write touches a closed fd and no retarget/signal hits a dead/reusable
+	// pgid, and hold ptmxMu so a query already inside termState finishes before
+	// the close.
 	s.ptmxMu.Lock()
 	s.mu.Lock()
 	s.ptmx = nil
 	s.cmd = nil
+	if !readInput && s.attachIn == ptmx {
+		s.attachIn = nil
+	}
 	s.mu.Unlock()
 	_ = ptmx.Close()
 	s.ptmxMu.Unlock()
@@ -967,6 +1127,7 @@ func (s *session) tabAction(req tabRequest) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
+	q := s.term().muxQuery(false)
 	next, err := muxerTabAction(ctx, s.term(), req)
 	if err != nil {
 		if req.Action == "close" {
@@ -975,6 +1136,20 @@ func (s *session) tabAction(req tabRequest) error {
 			s.mu.Unlock()
 		}
 		return err
+	}
+	// Resolve any pipe-a-TUI attach retarget BEFORE taking s.mu: retargetCmd
+	// may exec the muxer CLI (bounded by stateTimeout), and s.mu must never be
+	// held across external calls. Retarget on select, new, and close because
+	// after the first select the child is a single-pane view pinned to one unit.
+	var attachCmd string
+	if req.Action == "select" || req.Action == "new" || req.Action == "close" {
+		s.mu.Lock()
+		r := s.attachRetarget
+		hasAttachSwitch := s.attachSwitch != nil
+		s.mu.Unlock()
+		if r != nil && hasAttachSwitch {
+			attachCmd = r.retargetCmd(ctx, q)
+		}
 	}
 	s.mu.Lock()
 	prev := s.selectedUnit
@@ -992,12 +1167,31 @@ func (s *session) tabAction(req tabRequest) error {
 			retarget = s.proto
 		}
 	}
+	queuedAttach := false
+	if attachCmd != "" && s.attachSwitch != nil {
+		// Replace any pending restart so runAttach wakes with an empty PTY
+		// and re-execs the attach command on the newly focused unit.
+		select {
+		case <-s.attachSwitch:
+		default:
+		}
+		s.attachSwitch <- attachCmd
+		queuedAttach = true
+	}
+	cmd := s.cmd
 	if req.Action == "close" {
 		s.endCloseLocked()
 	}
 	s.mu.Unlock()
 	if retarget != nil {
 		_ = retarget.Close()
+	}
+	if queuedAttach && cmd != nil && cmd.Process != nil {
+		// Hang up the running attach child (its process group). A pipe-a-TUI
+		// attach client may install a SIGHUP handler and survive a terminal
+		// hangup (tuios attach does), so end it with SIGTERM to guarantee the
+		// retarget actually restarts it.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	}
 	return nil
 }
@@ -1122,14 +1316,35 @@ func (s *session) signal(name string) {
 // could not signal the group — the group is signalled here instead. A command
 // must not outlive the caller that started it; the next hangup would never
 // come, because the caller is already gone.
-func (s *session) recordCmd(cmd *exec.Cmd, ptmx *os.File) {
+func (s *session) recordCmd(cmd *exec.Cmd, ptmx *os.File, attachIn io.WriteCloser) {
 	s.mu.Lock()
 	s.cmd, s.ptmx = cmd, ptmx
+	if attachIn != nil {
+		s.attachIn = attachIn
+	}
 	pending := s.hangingUp
+	if s.attachRetarget != nil && len(s.attachSwitch) > 0 {
+		// A retarget landed while this attach child was still launching; end it
+		// so runAttach restarts on the queued (newly focused) command.
+		pending = true
+	}
+	sig := s.childEndSignalLocked()
 	s.mu.Unlock()
 	if pending && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+		_ = syscall.Kill(-cmd.Process.Pid, sig)
 	}
+}
+
+// childEndSignalLocked returns the signal that ends this session's child. A
+// plain shell dies on SIGHUP (the terminal-hangup signal), so it keeps that
+// behaviour; a session whose child is a pipe-a-TUI attach client that installs
+// its own SIGHUP handler (tuios attach) is ended with SIGTERM instead, so a
+// caller hangup never leaks an orphan attach process. Caller must hold s.mu.
+func (s *session) childEndSignalLocked() syscall.Signal {
+	if s.attachRetarget != nil {
+		return syscall.SIGTERM
+	}
+	return syscall.SIGHUP
 }
 
 // hangup sends SIGHUP to a still-running process group after the caller
@@ -1145,12 +1360,13 @@ func (s *session) hangup() {
 	cmd := s.cmd
 	ps := s.proto
 	cancel := s.protoCancel
+	sig := s.childEndSignalLocked()
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	if cmd != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+		_ = syscall.Kill(-cmd.Process.Pid, sig)
 	}
 	if ps != nil {
 		_ = ps.Close()
