@@ -7,6 +7,9 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/data/pairing_client.dart';
 import 'package:conduit/features/room/data/ping_probe.dart';
@@ -396,6 +399,37 @@ void main() {
             matching: find.byType(CircularProgressIndicator),
           ),
           findsNothing,
+        );
+
+        // BrowserHubPage renders its hub immediately instead of a null-room
+        // surface overlay, so its AppBar refresh button must keep spinning.
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => Completer<TunnSocksEndpoint>().future,
+        );
+        addTearDown(browserWs.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: BrowserHubPage(
+              workspace: browserWs,
+              roomController: controller,
+              terminalWorkspace: ws,
+              palette: AppPalette.tunn,
+              onOpenBrowser: () {},
+              onOpenAppearance: () {},
+              onLock: () {},
+              onDisconnect: () {},
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(TunnSurfaceOverlay), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('room-appbar-refresh')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsOneWidget,
         );
       },
     );

@@ -72,6 +72,7 @@ class RoomPage extends StatelessWidget {
           onOpenAppearance: onOpenAppearance,
           onLock: onLock,
           onDisconnect: onDisconnect,
+          bodyOwnsInitialLoading: true,
         ),
       ),
       body: TunnBackdrop(

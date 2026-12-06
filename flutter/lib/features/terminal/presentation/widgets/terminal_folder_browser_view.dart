@@ -108,6 +108,16 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
   }
 
   @override
+  void didUpdateWidget(covariant TerminalFolderBrowserView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      oldWidget.session.removeListener(_onSessionChanged);
+      _wasLinkReconnecting = widget.session.linkReconnecting;
+      widget.session.addListener(_onSessionChanged);
+    }
+  }
+
+  @override
   void dispose() {
     widget.session.removeListener(_onSessionChanged);
     _mkdirController.dispose();
