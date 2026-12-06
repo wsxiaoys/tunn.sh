@@ -3,7 +3,14 @@ import 'dart:convert';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:flutter/material.dart';
+
+/// Maximum number of recent folders kept per node.
+const int maxTerminalRecentFoldersPerNode = 12;
+
+/// Maximum number of nodes tracked in recent-folder persistence.
+const int maxTerminalRecentFolderNodes = 32;
 
 class ThemePreferences {
   const ThemePreferences({
@@ -15,6 +22,7 @@ class ThemePreferences {
     this.terminalMouseInput = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
     this.terminalLastHarness = '',
+    this.terminalRecentFolders = const {},
   });
 
   final ThemeMode themeMode;
@@ -25,6 +33,7 @@ class ThemePreferences {
   final bool terminalMouseInput;
   final TerminalEnterSequence terminalEnterSequence;
   final String terminalLastHarness;
+  final Map<String, List<String>> terminalRecentFolders;
 }
 
 class ThemePreferencesRepository {
@@ -42,6 +51,7 @@ class ThemePreferencesRepository {
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
   static const _terminalLastHarnessKey = 'tunn.terminal_last_harness.v1';
+  static const _terminalRecentFoldersKey = 'tunn.terminal_recent_folders.v1';
 
   final KvStore _storage;
 
@@ -65,6 +75,9 @@ class ThemePreferencesRepository {
     );
     final rawTerminalLastHarness = await _storage.read(
       _terminalLastHarnessKey,
+    );
+    final rawTerminalRecentFolders = await _storage.read(
+      _terminalRecentFoldersKey,
     );
     final terminalFontSize = double.tryParse(rawTerminalFontSize ?? '');
     final terminalKeyboardRows = _appendUnseenBuiltIns(
@@ -100,6 +113,9 @@ class ThemePreferencesRepository {
         orElse: () => TerminalEnterSequence.cr,
       ),
       terminalLastHarness: rawTerminalLastHarness?.trim() ?? '',
+      terminalRecentFolders: _parseTerminalRecentFolders(
+        rawTerminalRecentFolders,
+      ),
     );
   }
 
@@ -141,6 +157,77 @@ class ThemePreferencesRepository {
         preferences.terminalLastHarness,
       );
     }
+    final recentFolders = _sanitizeTerminalRecentFolders(
+      preferences.terminalRecentFolders,
+    );
+    if (recentFolders.isEmpty) {
+      await _storage.delete(_terminalRecentFoldersKey);
+    } else {
+      await _storage.write(_terminalRecentFoldersKey, jsonEncode(recentFolders));
+    }
+  }
+
+  Map<String, List<String>> _parseTerminalRecentFolders(String? raw) {
+    if (raw == null || raw.trim().isEmpty) {
+      return const {};
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        return const {};
+      }
+      final parsed = <String, List<String>>{};
+      for (final entry in decoded.entries) {
+        final nodeId = entry.key;
+        final value = entry.value;
+        if (nodeId is! String || nodeId.trim().isEmpty || value is! List) {
+          continue;
+        }
+        final folders = <String>[];
+        for (final item in value) {
+          if (item is String) {
+            folders.add(item);
+          }
+        }
+        parsed[nodeId.trim()] = folders;
+      }
+      return _sanitizeTerminalRecentFolders(parsed);
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Map<String, List<String>> _sanitizeTerminalRecentFolders(
+    Map<String, List<String>> input,
+  ) {
+    final result = <String, List<String>>{};
+    for (final entry in input.entries) {
+      if (result.length >= maxTerminalRecentFolderNodes) {
+        break;
+      }
+      final nodeId = entry.key.trim();
+      if (nodeId.isEmpty) {
+        continue;
+      }
+      final seen = <String>{};
+      final clean = <String>[];
+      for (final rawPath in entry.value) {
+        final normalized = normalizeFolderPath(rawPath);
+        if (normalized.isEmpty ||
+            isTransientFolderPath(normalized) ||
+            !seen.add(normalized)) {
+          continue;
+        }
+        clean.add(normalized);
+        if (clean.length >= maxTerminalRecentFoldersPerNode) {
+          break;
+        }
+      }
+      if (clean.isNotEmpty) {
+        result[nodeId] = List.unmodifiable(clean);
+      }
+    }
+    return Map.unmodifiable(result);
   }
 
   List<TerminalKeyboardRow> _parseTerminalKeyboardRows(

@@ -9,7 +9,12 @@ import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart
 import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
+
+/// Button in the Browse path bar that opens the New tab sheet in the current
+/// folder.
+const terminalFilesOpenTabKey = Key('terminalFilesOpenTab');
 
 /// The three views of the files panel.
 enum TerminalFilesTab { browse, changes, docs }
@@ -28,6 +33,7 @@ Future<void> showTerminalFilesPanel({
   required AppPalette palette,
   required Brightness brightness,
   ValueChanged<String>? onOpenLink,
+  ValueChanged<String>? onOpenNewTabInDirectory,
 }) {
   final wide = MediaQuery.sizeOf(context).width >= filesPanelDrawerBreakpoint;
   if (wide) {
@@ -47,6 +53,7 @@ Future<void> showTerminalFilesPanel({
             palette: palette,
             brightness: brightness,
             onOpenLink: onOpenLink,
+            onOpenNewTabInDirectory: onOpenNewTabInDirectory,
           ),
         ),
       ),
@@ -75,6 +82,7 @@ Future<void> showTerminalFilesPanel({
         brightness: brightness,
         scrollController: scrollController,
         onOpenLink: onOpenLink,
+        onOpenNewTabInDirectory: onOpenNewTabInDirectory,
       ),
     ),
   );
@@ -95,6 +103,7 @@ class TerminalFilesPanel extends StatefulWidget {
     this.initialTab = TerminalFilesTab.browse,
     this.scrollController,
     this.onOpenLink,
+    this.onOpenNewTabInDirectory,
     super.key,
   });
 
@@ -109,6 +118,10 @@ class TerminalFilesPanel extends StatefulWidget {
 
   /// Opens a link tapped in a rendered document; null leaves links inert.
   final ValueChanged<String>? onOpenLink;
+
+  /// Opens the New tab sheet prefilled with the currently browsed directory.
+  /// Shown only when the active muxer supports `--cwd`.
+  final ValueChanged<String>? onOpenNewTabInDirectory;
 
   @override
   State<TerminalFilesPanel> createState() => _TerminalFilesPanelState();
@@ -655,6 +668,27 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
               ),
             ),
           ),
+          if (widget.onOpenNewTabInDirectory != null &&
+              widget.session.hasMuxer &&
+              muxerSupportsCwdNewTab(widget.session.muxer))
+            TextButton.icon(
+              key: terminalFilesOpenTabKey,
+              onPressed: () {
+                widget.onOpenNewTabInDirectory!.call(cwd);
+                Navigator.maybeOf(context)?.maybePop();
+              },
+              icon: const Icon(Icons.add_rounded, size: 16),
+              label: const Text(
+                'Tab',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+              style: TextButton.styleFrom(
+                foregroundColor: palette.accentFor(brightness),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
           IconButton(
             tooltip: _showHidden ? 'Hide hidden files' : 'Show hidden files',
             color: foreground,
