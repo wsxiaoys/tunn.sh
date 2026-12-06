@@ -20,8 +20,14 @@ const _maxHardWrapRows = 30;
 /// commonly trails a link (`).`, `,`) stays in the match and is trimmed below.
 final _urlPattern = RegExp(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]+");
 
+/// Matches a list bullet, numbered list item, shell prompt, or comment marker
+/// followed by whitespace (e.g. `- `, `* `, `2. `, `$ `, `# `), which starts a
+/// new item/command rather than continuing a wrapped URL.
+final _listOrPromptPrefixPattern = RegExp(r'^(?:[-*+$#]|\d+[.)])\s');
+
 /// Matches a `Key: ` label at the start of a continuation row (e.g.
-/// `Status: 200 OK`), which indicates a new field rather than a wrapped URL.
+/// `Status: 200 OK`, `Network: http://...`), which indicates a new field rather
+/// than a wrapped URL.
 final _labelPrefixPattern = RegExp(r'^[A-Za-z][A-Za-z0-9_-]*:\s');
 
 /// Matches a Title-case English sentence at the start of a row (e.g.
@@ -173,16 +179,14 @@ const _continuationDelimiterCodePoints = {
 };
 
 /// Trailing URL operators that unambiguously expect a continuation on the next
-/// line, exempting the seam from the prose-sentence / label guard.
+/// line, exempting the seam from the prose-sentence guard (though `Key: `
+/// labels and list/prompt prefixes are still rejected unconditionally).
 const _unfinishedUrlOperatorCodePoints = {
   0x3D, // =
   0x3F, // ?
   0x26, // &
   0x2B, // +
   0x25, // %
-  0x2F, // /
-  0x2D, // -
-  0x5F, // _
   0x3A, // :
 };
 
@@ -220,14 +224,14 @@ String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
     return null;
   }
   final tappedLine = lines[offset.y];
-  if (offset.x < 0 || offset.x >= tappedLine.length) {
+  final width = math.min(tappedLine.length, terminal.viewWidth);
+  if (offset.x < 0 || offset.x >= width) {
     return null;
   }
   final tappedCp = tappedLine.getCodePoint(offset.x);
   if (_isVerticalBorder(tappedCp)) {
     return null;
   }
-  final width = math.min(tappedLine.length, terminal.viewWidth);
   if (width >= 4 && offset.x == width - 1 && _isScrollbarGlyph(tappedCp)) {
     return null;
   }
@@ -718,27 +722,28 @@ _HardWrapMatch _checkHardWrappedContinuation(
     }
   }
 
-  // Flexible indentation / alignment check: allow wrapping flush-left or back
-  // to an outer container margin (`lowerStart <= upperStart`), hanging indents
-  // up to +4 cells (`- `, `10. `, `● `, `⎿  `), or alignment directly under
-  // `http://` / `https://` after a label (`Preview: https://...`).
+  // Flexible indentation / alignment check: covers flush-left / outer-margin
+  // return (`<= upperStart`), hanging indents (`+1..+4`, e.g. `- `, `10. `,
+  // `● `, `⎿  `), and alignment directly under `http://` / `https://` after a
+  // label (`Preview: https://...`).
   final upperStart = _firstNonSpaceCol(upper, bounds.contentLeft, upperRight);
   final alignedWithUrl = schemeStart != null && lowerStart == schemeStart;
-  final validIndent =
-      lowerStart <= upperStart ||
-      lowerStart <= upperStart + 4 ||
-      alignedWithUrl;
+  final validIndent = lowerStart <= upperStart + 4 || alignedWithUrl;
   if (!validIndent) {
     return _HardWrapMatch.none;
   }
 
-  // Prose sentence / label guard when `upper` does not end with an unfinished
-  // URL operator.
+  // Unconditionally reject `Key: ` labels, list markers, and shell prompts on
+  // `lower`, and apply the prose-sentence guard when `upper` does not end with
+  // an unfinished URL operator.
+  final lowerEnd = _lastNonSpaceCol(lower, lowerStart, lowerRight);
+  final lowerText = _sliceRowText(lower, lowerStart, lowerEnd, lowerRight);
+  if (_labelPrefixPattern.hasMatch(lowerText) ||
+      _listOrPromptPrefixPattern.hasMatch(lowerText)) {
+    return _HardWrapMatch.none;
+  }
   if (!_unfinishedUrlOperatorCodePoints.contains(upperEndChar)) {
-    final lowerEnd = _lastNonSpaceCol(lower, lowerStart, lowerRight);
-    final lowerText = _sliceRowText(lower, lowerStart, lowerEnd, lowerRight);
-    if (_labelPrefixPattern.hasMatch(lowerText) ||
-        _titleCaseSentencePattern.hasMatch(lowerText)) {
+    if (_titleCaseSentencePattern.hasMatch(lowerText)) {
       return _HardWrapMatch.none;
     }
     if (_sentencePunctuationCodePoints.contains(upperEndChar) &&
@@ -757,19 +762,52 @@ _HardWrapMatch _checkHardWrappedContinuation(
     return const _HardWrapMatch(true);
   }
 
-  // (b) Delimiter / word-wrap break where `lower`'s first whitespace-delimited
-  // token genuinely could not have fit on `upper`.
+  // (b) Delimiter / word-wrap break where `lower`'s leading segment genuinely
+  // could not have fit on `upper`.
+  final endsWithColonSlash =
+      upperEndChar == 0x2F /* '/' */ &&
+      upperEnd > bounds.contentLeft &&
+      upper.getCodePoint(upperEnd - 1) == 0x3A /* ':' */;
+  final isDoubleSlashSeam =
+      upperEndChar == 0x2F /* '/' */ &&
+      lowerStartChar == 0x2F /* '/' */ &&
+      !endsWithColonSlash;
+  var upperIsBreakDelimiter =
+      endsWithPercent20 || _breakDelimiterCodePoints.contains(upperEndChar);
+  if (upperEndChar == 0x2E /* '.' */) {
+    if (schemeStart != null) {
+      // Only treat `.` as a wrap delimiter while still inside the host
+      // (no `/` after `://`), not at the end of a path sentence.
+      final schemeLen =
+          _matchesAsciiPrefix(upper, schemeStart, upperEnd + 1, 'https://')
+              ? 8
+              : 7;
+      upperIsBreakDelimiter = !_containsCodePoint(
+        upper,
+        schemeStart + schemeLen,
+        upperEnd,
+        0x2F /* '/' */,
+      );
+    } else {
+      // On a continuation row without a scheme, only allow `.` if `upper` has
+      // no interior spaces (a pure wrapped URL row, not prose).
+      upperIsBreakDelimiter = !_hasInteriorSpace(upper, upperStart, upperEnd);
+    }
+  }
   final isBreakBoundary =
-      _breakDelimiterCodePoints.contains(upperEndChar) ||
-      endsWithPercent20 ||
-      _continuationDelimiterCodePoints.contains(lowerStartChar);
+      !isDoubleSlashSeam &&
+      (upperIsBreakDelimiter ||
+          _continuationDelimiterCodePoints.contains(lowerStartChar));
   if (isBreakBoundary) {
-    final firstTokenLen = _firstTokenLength(lower, lowerStart, lowerRight);
+    final tokenLen =
+        lowerStartChar == 0x2F /* '/' */ && !endsWithColonSlash
+            ? _firstSlashSegmentLength(lower, lowerStart, lowerRight)
+            : _firstTokenLength(lower, lowerStart, lowerRight);
     final effectiveRightGap =
         inferredRightEdge != null && upperEnd <= inferredRightEdge
             ? inferredRightEdge - upperEnd
             : rightGap;
-    if (firstTokenLen > math.max(0, effectiveRightGap - symmetricMargin)) {
+    if (tokenLen > math.max(0, effectiveRightGap - symmetricMargin)) {
       return const _HardWrapMatch(true);
     }
   }
@@ -781,11 +819,12 @@ _HardWrapMatch _checkHardWrappedContinuation(
       return _HardWrapMatch(true, inferredRightEdge: inferredRightEdge);
     }
     if (upperRow > 0) {
+      final lowerHasNoSpaces = !_hasInteriorSpace(lower, lowerStart, lowerEnd);
       final prevEnd = _matchingRowEnd(
         lines[upperRow - 1],
         bounds,
         upperEnd,
-        requireNoInteriorSpaces: false,
+        requireNoInteriorSpaces: !lowerHasNoSpaces,
       );
       if (prevEnd != null) {
         return _HardWrapMatch(
@@ -794,16 +833,16 @@ _HardWrapMatch _checkHardWrappedContinuation(
         );
       }
     }
-    final lowerEnd = _matchingRowEnd(
+    final matchingLowerEnd = _matchingRowEnd(
       lower,
       bounds,
       upperEnd,
       requireNoInteriorSpaces: true,
     );
-    if (lowerEnd != null) {
+    if (matchingLowerEnd != null) {
       return _HardWrapMatch(
         true,
-        inferredRightEdge: math.max(upperEnd, lowerEnd),
+        inferredRightEdge: math.max(upperEnd, matchingLowerEnd),
       );
     }
   }
@@ -939,6 +978,27 @@ int _firstTokenLength(BufferLine line, int start, int limit) {
         i++;
         continue;
       }
+      break;
+    }
+    i++;
+  }
+  return i - start;
+}
+
+/// Length of the leading `/`-delimited path segment starting at [start]
+/// (e.g. `/api/v1/health` -> `/api` = 4, `/callback/complete` -> `/callback` = 9).
+int _firstSlashSegmentLength(BufferLine line, int start, int limit) {
+  var i = start + 1;
+  while (i < limit) {
+    final cp = line.getCodePoint(i);
+    if (cp == 0 || cp == 0x20) {
+      if (line.getWidth(i - 1) == 2) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (cp == 0x2F /* '/' */) {
       break;
     }
     i++;

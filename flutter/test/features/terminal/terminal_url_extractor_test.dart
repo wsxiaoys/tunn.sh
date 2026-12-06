@@ -753,6 +753,221 @@ void main() {
       expect(extractTerminalUrlAt(terminal, const CellOffset(20, 0)), isNull);
       expect(extractTerminalUrlAt(terminal, const CellOffset(33, 0)), isNull);
     });
+
+    test(
+      'does not glue Key: labels or prose onto URLs ending with /',
+      () {
+        // Vite/Next.js dev-server banner at widths 36 and 40.
+        for (final width in [36, 40]) {
+          final banner = Terminal()..resize(width, 10);
+          banner.write('\x1b[1;1H  Local:   http://localhost:5173/');
+          banner.write('\x1b[2;1H  Network: http://192.168.1.5:5173/');
+
+          expect(
+            extractTerminalUrlAt(banner, const CellOffset(15, 0)),
+            'http://localhost:5173/',
+            reason: 'Local URL at width $width must not swallow Network:',
+          );
+          expect(
+            extractTerminalUrlAt(banner, const CellOffset(15, 1)),
+            'http://192.168.1.5:5173/',
+            reason: 'Network URL at width $width must stay intact',
+          );
+        }
+
+        // URL ending in `/` followed by `Status: 200 OK`
+        final statusTerm = Terminal()..resize(24, 10);
+        statusTerm.write('\x1b[1;1Hhttps://example.com/api/');
+        statusTerm.write('\x1b[2;1HStatus: 200 OK');
+        expect(
+          extractTerminalUrlAt(statusTerm, const CellOffset(5, 0)),
+          'https://example.com/api/',
+        );
+        expect(extractTerminalUrlAt(statusTerm, const CellOffset(2, 1)), isNull);
+
+        // URL ending in `/` followed by Title-case prose
+        final proseTerm = Terminal()..resize(25, 10);
+        proseTerm.write('\x1b[1;1Hhttps://example.com/auth/');
+        proseTerm.write('\x1b[2;1HThen open your browser');
+        expect(
+          extractTerminalUrlAt(proseTerm, const CellOffset(5, 0)),
+          'https://example.com/auth/',
+        );
+        expect(extractTerminalUrlAt(proseTerm, const CellOffset(2, 1)), isNull);
+      },
+    );
+
+    test(
+      'does not glue list bullets, numbered items, or shell prompts onto URLs',
+      () {
+        // Stacked bulleted URLs at width 32 (and indented)
+        for (final indent in ['', '  ']) {
+          final bullets = Terminal()..resize(32 + indent.length, 10);
+          bullets.write('\x1b[1;1H$indent- https://example.com/first-link');
+          bullets.write('\x1b[2;1H$indent- https://example.com/second-url');
+          expect(
+            extractTerminalUrlAt(
+              bullets,
+              CellOffset(indent.length + 6, 0),
+            ),
+            'https://example.com/first-link',
+          );
+          expect(
+            extractTerminalUrlAt(
+              bullets,
+              CellOffset(indent.length + 6, 1),
+            ),
+            'https://example.com/second-url',
+          );
+          expect(
+            extractTerminalUrlAt(bullets, CellOffset(indent.length, 1)),
+            isNull,
+          );
+        }
+
+        // Stacked numbered URLs at width 33
+        final numbered = Terminal()..resize(33, 10);
+        numbered.write('\x1b[1;1H1. https://example.com/first-link');
+        numbered.write('\x1b[2;1H2. https://example.com/second-url');
+        expect(
+          extractTerminalUrlAt(numbered, const CellOffset(8, 0)),
+          'https://example.com/first-link',
+        );
+        expect(
+          extractTerminalUrlAt(numbered, const CellOffset(8, 1)),
+          'https://example.com/second-url',
+        );
+        expect(extractTerminalUrlAt(numbered, const CellOffset(0, 1)), isNull);
+
+        // Shell transcript at width 32
+        final shell = Terminal()..resize(32, 10);
+        shell.write('\x1b[1;1H\$ curl https://example.com/paths');
+        shell.write('\x1b[2;1H\$ ls -la');
+        expect(
+          extractTerminalUrlAt(shell, const CellOffset(12, 0)),
+          'https://example.com/paths',
+        );
+        expect(extractTerminalUrlAt(shell, const CellOffset(0, 1)), isNull);
+      },
+    );
+
+    test(
+      'does not glue HTTP route logs, filesystem paths, or sentence-period '
+      'prose onto URLs while keeping http:/ + /host and wrapped host dots',
+      () {
+        // HTTP route log (width 40)
+        final routeLog = Terminal()..resize(40, 10);
+        routeLog.write('\x1b[1;1HListening on http://localhost:5173');
+        routeLog.write('\x1b[2;1H/api/v1/health -> 200 OK');
+        expect(
+          extractTerminalUrlAt(routeLog, const CellOffset(16, 0)),
+          'http://localhost:5173',
+        );
+        expect(extractTerminalUrlAt(routeLog, const CellOffset(2, 1)), isNull);
+
+        // Filesystem path after trailing `/` (width 80)
+        final fsPath = Terminal()..resize(80, 10);
+        fsPath.write('\x1b[1;1HServing at http://127.0.0.1:8080/');
+        fsPath.write(
+          '\x1b[2;1H/Users/dev/my-long-project-name/packages/web/dist/index.html',
+        );
+        expect(
+          extractTerminalUrlAt(fsPath, const CellOffset(15, 0)),
+          'http://127.0.0.1:8080/',
+        );
+        expect(extractTerminalUrlAt(fsPath, const CellOffset(5, 1)), isNull);
+
+        // Sentence-ending period + lowercase line (width 40)
+        final periodProse = Terminal()..resize(40, 10);
+        periodProse.write('\x1b[1;1HVisit https://example.com/docs.');
+        periodProse.write('\x1b[2;1Hconfiguration-file-path is /etc/tunn');
+        expect(
+          extractTerminalUrlAt(periodProse, const CellOffset(10, 0)),
+          'https://example.com/docs',
+        );
+        expect(
+          extractTerminalUrlAt(periodProse, const CellOffset(5, 1)),
+          isNull,
+        );
+
+        // Split inside `://` (`http:/` + `/localhost:8085`) still joins cleanly
+        final splitScheme = Terminal()..resize(40, 10);
+        splitScheme.write('\x1b[1;1HSee http:/');
+        splitScheme.write(
+          '\x1b[2;1H/localhost:8085/very/long/callback/path',
+        );
+        const expectedSplit = 'http://localhost:8085/very/long/callback/path';
+        expect(
+          extractTerminalUrlAt(splitScheme, const CellOffset(5, 0)),
+          expectedSplit,
+        );
+        expect(
+          extractTerminalUrlAt(splitScheme, const CellOffset(5, 1)),
+          expectedSplit,
+        );
+
+        // Continuation row ending with `.` inside a wrapped host still joins
+        final hostDot = Terminal()..resize(56, 10);
+        hostDot.write(
+          '\x1b[1;1Hhttps://accounts.google.com/o/oauth2/v2/auth?client_id=',
+        );
+        hostDot.write('\x1b[2;1H6qr4p6gpi6hn506pt8ejuq83di341hur.apps.');
+        hostDot.write('\x1b[3;1Hgoogleusercontent.com&scope=openid');
+        const expectedHostDot =
+            'https://accounts.google.com/o/oauth2/v2/auth?client_id='
+            '6qr4p6gpi6hn506pt8ejuq83di341hur.apps.'
+            'googleusercontent.com&scope=openid';
+        for (var row = 0; row < 3; row++) {
+          expect(
+            extractTerminalUrlAt(hostDot, CellOffset(5, row)),
+            expectedHostDot,
+            reason: 'row $row should rejoin host dot wrap',
+          );
+        }
+      },
+    );
+
+    test(
+      'does not let 76-col prose above a 1-line URL force-join prose below on '
+      'a 120-col screen',
+      () {
+        terminal.resize(120, 10);
+        terminal.write(
+          '\x1b[1;1HHere is the status dashboard link you requested for the east production run:',
+        );
+        terminal.write(
+          '\x1b[2;1Hhttps://example.com/deployments/2026/04/status-dashboard-production-east-1',
+        );
+        terminal.write(
+          '\x1b[3;1Hmake sure you are signed into VPN before opening this dashboard link.',
+        );
+
+        expect(
+          extractTerminalUrlAt(terminal, const CellOffset(10, 1)),
+          'https://example.com/deployments/2026/04/status-dashboard-production-east-1',
+        );
+        expect(extractTerminalUrlAt(terminal, const CellOffset(2, 2)), isNull);
+      },
+    );
+
+    test(
+      'rejoins a wrapped URL inside a full-width box whose right │ is at '
+      'viewWidth - 1',
+      () {
+        terminal.resize(30, 10);
+        terminal.write('\x1b[1;1H┌────────────────────────────┐');
+        terminal.write('\x1b[2;1H│ https://example.com/a/long │');
+        terminal.write('\x1b[3;1H│ /boxed/url?x=1             │');
+        terminal.write('\x1b[4;1H└────────────────────────────┘');
+
+        const expected = 'https://example.com/a/long/boxed/url?x=1';
+        expect(extractTerminalUrlAt(terminal, const CellOffset(5, 1)), expected);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(5, 2)), expected);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(0, 1)), isNull);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(29, 1)), isNull);
+        expect(extractTerminalUrlAt(terminal, const CellOffset(29, 2)), isNull);
+      },
+    );
   });
 
   group('rewriteLoopbackForNode', () {
