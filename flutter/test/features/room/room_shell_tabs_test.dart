@@ -56,22 +56,24 @@ void main() {
     }
   }
 
-  Widget buildShell({
+  Future<Widget> buildShell({
     required RoomController controller,
     required InboxAckRepository ackRepo,
     RoomWatchSource? roomWatch,
-  }) {
+  }) async {
     final workspace = TerminalWorkspaceController(
       NoNetworkTerminalRepository(),
     );
     addTearDown(workspace.dispose);
+    final lockController = AppLockController(AlwaysAuthenticates());
+    await lockController.unlock();
     return MaterialApp(
       home: RoomShell(
         roomController: controller,
         terminalRepository: NoNetworkTerminalRepository(),
         workspaceController: workspace,
         themeController: ThemeController(InMemoryThemePreferences()),
-        lockController: AppLockController(AlwaysAuthenticates()),
+        lockController: lockController,
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),
         inboxAckRepository: ackRepo,
@@ -130,7 +132,7 @@ void main() {
       );
 
       await tester.pumpWidget(
-        buildShell(
+        await buildShell(
           controller: controller,
           ackRepo: ackRepo,
           roomWatch: watchSource,
@@ -215,7 +217,9 @@ void main() {
         client,
       );
 
-      await tester.pumpWidget(buildShell(controller: controller, ackRepo: ackRepo));
+      await tester.pumpWidget(
+        await buildShell(controller: controller, ackRepo: ackRepo),
+      );
       await settle(tester);
 
       // Badge starts at 1.

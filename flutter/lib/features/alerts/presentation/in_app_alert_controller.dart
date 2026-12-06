@@ -1,0 +1,268 @@
+import 'dart:async';
+
+import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:flutter/foundation.dart';
+
+/// Coordinates Phase 1 in-app online agent alerts from live [RoomInfo]
+/// snapshots.
+///
+/// Only [AgentState.blocked] and [AgentState.error] agents on online nodes
+/// trigger banners. Cold-start baselines, background-to-foreground resumes,
+/// deduplication, suppression, coalescing, self-healing, and auto-dismiss are
+/// all managed here without mutating Inbox acknowledgements.
+class InAppAlertController extends ChangeNotifier {
+  InAppAlertController({
+    this.autoDismissAfter = const Duration(seconds: 5),
+  });
+
+  final Duration autoDismissAfter;
+
+  String? _baselineRoomId;
+  bool _hasBaseline = false;
+  bool _needsResumeBaseline = false;
+  RoomInfo? _preBackgroundRoom;
+  final Set<String> _seenKeys = <String>{};
+  final List<AgentAlertEvent> _activeAlerts = <AgentAlertEvent>[];
+  Timer? _dismissTimer;
+  bool _disposed = false;
+
+  /// Whether [state] is eligible for an in-app alert banner.
+  static bool isAlertableState(AgentState state) =>
+      state == AgentState.blocked || state == AgentState.error;
+
+  /// The most recent unconsumed alert to display, or null when hidden.
+  AgentAlertEvent? get currentAlert =>
+      _activeAlerts.isEmpty ? null : _activeAlerts.last;
+
+  /// All active unconsumed alerts, ordered oldest to newest.
+  List<AgentAlertEvent> get activeAlerts =>
+      List<AgentAlertEvent>.unmodifiable(_activeAlerts);
+
+  /// Count of additional coalesced unconsumed alerts behind [currentAlert].
+  int get overflowCount =>
+      _activeAlerts.length > 1 ? _activeAlerts.length - 1 : 0;
+
+  /// Whether a banner is currently active.
+  bool get isVisible => _activeAlerts.isNotEmpty;
+
+  /// Processes a room controller update.
+  ///
+  /// Only [RoomStatus.ready] snapshots are accepted so cold-start cached
+  /// snapshots (which carry no agents) never establish a false baseline.
+  void ingestSnapshot({
+    required RoomStatus status,
+    required RoomInfo? room,
+    bool suppressAll = false,
+    bool Function(String nodeName, String tab)? isWatchingTarget,
+  }) {
+    if (_disposed) return;
+
+    if (status == RoomStatus.needsSetup) {
+      reset();
+      return;
+    }
+
+    if (status != RoomStatus.ready || room == null || room.room.isEmpty) {
+      return;
+    }
+
+    var changed = false;
+
+    // Room switch: clear baseline, seen keys, and any active banner.
+    if (_baselineRoomId != null && _baselineRoomId != room.room) {
+      _seenKeys.clear();
+      _hasBaseline = false;
+      _needsResumeBaseline = false;
+      _preBackgroundRoom = null;
+      if (_clearActiveAlerts()) {
+        changed = true;
+      }
+    }
+
+    // Background -> foreground resume: ignore stale notifications still holding
+    // the pre-background RoomInfo instance, then seed baseline on the first
+    // fresh live snapshot without showing banners.
+    if (_needsResumeBaseline) {
+      if (_preBackgroundRoom != null && identical(room, _preBackgroundRoom)) {
+        if (changed) _notify();
+        return;
+      }
+      _needsResumeBaseline = false;
+      _preBackgroundRoom = null;
+      _baselineRoomId = room.room;
+      _hasBaseline = true;
+      _seedSeenKeys(room);
+      if (changed) _notify();
+      return;
+    }
+
+    // Cold-start / room-switch baseline: seed currently online alertable agents
+    // without emitting banners.
+    if (!_hasBaseline) {
+      _baselineRoomId = room.room;
+      _hasBaseline = true;
+      _seedSeenKeys(room);
+      if (changed) _notify();
+      return;
+    }
+
+    // Collect currently online alertable agents in deterministic snapshot order.
+    final liveAlertable = <String, AgentAlertEvent>{};
+    for (final node in room.nodes) {
+      if (!node.online) continue;
+      for (final agent in node.agents) {
+        if (!isAlertableState(agent.state)) continue;
+        final event = AgentAlertEvent.fromRoomAgent(
+          nodeName: node.name,
+          agent: agent,
+        );
+        liveAlertable[event.targetKey] = event;
+      }
+    }
+
+    // Self-healing: prune active alerts whose target is no longer an online
+    // blocked/error agent or whose state changed.
+    final beforeCount = _activeAlerts.length;
+    _activeAlerts.removeWhere((alert) {
+      final live = liveAlertable[alert.targetKey];
+      return live == null || live.state != alert.state;
+    });
+    if (_activeAlerts.length != beforeCount) {
+      changed = true;
+    }
+
+    // Enqueue unseen alertable events (subject to suppression).
+    var enqueuedAny = false;
+    for (final event in liveAlertable.values) {
+      if (!_seenKeys.add(event.dedupKey)) {
+        continue;
+      }
+      if (suppressAll) {
+        continue;
+      }
+      if (isWatchingTarget != null &&
+          isWatchingTarget(event.nodeName, event.tab)) {
+        continue;
+      }
+      _activeAlerts.removeWhere(
+        (existing) => existing.targetKey == event.targetKey,
+      );
+      _activeAlerts.add(event);
+      enqueuedAny = true;
+      changed = true;
+    }
+
+    if (enqueuedAny) {
+      _restartAutoDismissTimer();
+    } else if (_activeAlerts.isEmpty) {
+      _cancelAutoDismissTimer();
+    }
+
+    if (changed) {
+      _notify();
+    }
+  }
+
+  /// Called when the app transitions to background.
+  ///
+  /// Dismisses any visible banner immediately and marks the next fresh live
+  /// [RoomInfo] snapshot on resume as a silent baseline (background events are
+  /// surfaced in the Inbox instead of replaying stale banners).
+  void suspendForBackground(RoomInfo? lastKnownRoom) {
+    if (_disposed) return;
+    _needsResumeBaseline = true;
+    _preBackgroundRoom = lastKnownRoom;
+    if (_clearActiveAlerts()) {
+      _notify();
+    }
+  }
+
+  /// Dismisses any active alert for `(nodeName, tab)` (for example when the
+  /// user navigates directly to that target).
+  void dismissTarget(String nodeName, String tab) {
+    if (_disposed || _activeAlerts.isEmpty) return;
+    final key = '$nodeName:$tab';
+    final before = _activeAlerts.length;
+    _activeAlerts.removeWhere((alert) => alert.targetKey == key);
+    if (_activeAlerts.length == before) return;
+    if (_activeAlerts.isEmpty) {
+      _cancelAutoDismissTimer();
+    }
+    _notify();
+  }
+
+  /// Dismisses the current banner and clears all pending coalesced alerts.
+  /// Never modifies Inbox acknowledgements.
+  void dismiss() {
+    if (_disposed) return;
+    if (_clearActiveAlerts()) {
+      _notify();
+    }
+  }
+
+  /// Alias for [dismiss] when consuming alerts via banner or `+N` tap.
+  void consumeAll() => dismiss();
+
+  /// Clears baseline state, seen keys, resume latches, and active banners
+  /// (e.g. on disconnect / `RoomStatus.needsSetup`).
+  void reset() {
+    if (_disposed) return;
+    _baselineRoomId = null;
+    _hasBaseline = false;
+    _needsResumeBaseline = false;
+    _preBackgroundRoom = null;
+    _seenKeys.clear();
+    if (_clearActiveAlerts()) {
+      _notify();
+    }
+  }
+
+  void _seedSeenKeys(RoomInfo room) {
+    for (final node in room.nodes) {
+      if (!node.online) continue;
+      for (final agent in node.agents) {
+        if (!isAlertableState(agent.state)) continue;
+        final event = AgentAlertEvent.fromRoomAgent(
+          nodeName: node.name,
+          agent: agent,
+        );
+        _seenKeys.add(event.dedupKey);
+      }
+    }
+  }
+
+  bool _clearActiveAlerts() {
+    _cancelAutoDismissTimer();
+    if (_activeAlerts.isEmpty) {
+      return false;
+    }
+    _activeAlerts.clear();
+    return true;
+  }
+
+  void _restartAutoDismissTimer() {
+    _cancelAutoDismissTimer();
+    _dismissTimer = Timer(autoDismissAfter, dismiss);
+  }
+
+  void _cancelAutoDismissTimer() {
+    _dismissTimer?.cancel();
+    _dismissTimer = null;
+  }
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _cancelAutoDismissTimer();
+    super.dispose();
+  }
+}

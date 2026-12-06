@@ -1,0 +1,741 @@
+import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
+import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+RoomInfo _room({
+  String id = 'room-a',
+  required List<RoomNode> nodes,
+}) => RoomInfo(room: id, self: 'dev-user', nodes: nodes);
+
+RoomAgent _agent({
+  required String tab,
+  required AgentState state,
+  AgentBlockedKind? kind,
+  String msg = '',
+  String title = 'fix-task',
+  String app = 'claude',
+  String cwdLabel = 'repo',
+  String since = '2026-12-06T09:00:00Z',
+  String statusSince = '',
+}) => RoomAgent(
+  tab: tab,
+  title: title,
+  app: app,
+  cwdLabel: cwdLabel,
+  since: since,
+  status: AgentStatus(
+    state: state,
+    kind: kind,
+    msg: msg,
+    since: statusSince,
+  ),
+);
+
+void main() {
+  group('AgentAlertEvent', () {
+    test('fromRoomAgent populates fields and falls back to status.since', () {
+      final agent = _agent(
+        tab: 'pane-2',
+        state: AgentState.blocked,
+        kind: AgentBlockedKind.permission,
+        msg: 'Run tests?',
+        since: '',
+        statusSince: '2026-12-06T09:05:00Z',
+      );
+      final event = AgentAlertEvent.fromRoomAgent(
+        nodeName: 'workstation-a',
+        agent: agent,
+      );
+
+      expect(event.nodeName, 'workstation-a');
+      expect(event.tab, 'pane-2');
+      expect(event.state, AgentState.blocked);
+      expect(event.kind, AgentBlockedKind.permission);
+      expect(event.message, 'Run tests?');
+      expect(event.since, '2026-12-06T09:05:00Z');
+      expect(event.targetKey, 'workstation-a:pane-2');
+      expect(
+        event.dedupKey,
+        'workstation-a:pane-2:blocked:2026-12-06T09:05:00Z',
+      );
+      expect(
+        event,
+        AgentAlertEvent.fromRoomAgent(nodeName: 'workstation-a', agent: agent),
+      );
+    });
+  });
+
+  group('InAppAlertController', () {
+    test('ignores connecting/cached snapshots and seeds baseline silently on first ready snapshot', () {
+      final controller = InAppAlertController();
+      addTearDown(controller.dispose);
+
+      // Cached snapshot during connecting (agents stripped) must NOT set baseline.
+      controller.ingestSnapshot(
+        status: RoomStatus.connecting,
+        room: _room(
+          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+        ),
+      );
+      expect(controller.isVisible, isFalse);
+
+      // First ready snapshot with an already-blocked agent seeds silently.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'pane-1',
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isFalse);
+
+      // Next live snapshot introducing a newly blocked agent triggers banner.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'pane-1',
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                _agent(
+                  tab: 'pane-2',
+                  state: AgentState.error,
+                  msg: 'Build failed',
+                  since: '2026-12-06T09:01:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isTrue);
+      expect(controller.currentAlert?.tab, 'pane-2');
+      expect(controller.currentAlert?.state, AgentState.error);
+      expect(controller.overflowCount, 0);
+    });
+
+    test('triggers only for online blocked and error agents (never done/working/idle/offline)', () {
+      final controller = InAppAlertController();
+      addTearDown(controller.dispose);
+
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: const [
+            RoomNode(name: 'workstation-a', online: true),
+            RoomNode(name: 'build-box', online: false),
+          ],
+        ),
+      );
+
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(tab: 'p-done', state: AgentState.done),
+                _agent(tab: 'p-work', state: AgentState.working),
+                _agent(tab: 'p-idle', state: AgentState.idle),
+              ],
+            ),
+            RoomNode(
+              name: 'build-box',
+              online: false,
+              agents: [
+                _agent(
+                  tab: 'p-off',
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.question,
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isFalse);
+
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p-blk',
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.question,
+                  since: '2026-12-06T09:02:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isTrue);
+      expect(controller.currentAlert?.tab, 'p-blk');
+    });
+
+    test('deduplicates repeated snapshots but alerts again on a newer effectiveSince', () {
+      final controller = InAppAlertController();
+      addTearDown(controller.dispose);
+
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+        ),
+      );
+
+      final snap1 = _room(
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              _agent(
+                tab: 'pane-1',
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                since: '2026-12-06T09:01:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      controller.ingestSnapshot(status: RoomStatus.ready, room: snap1);
+      expect(controller.isVisible, isTrue);
+
+      controller.dismiss();
+      expect(controller.isVisible, isFalse);
+
+      // Re-delivering same dedupKey does NOT re-alert.
+      controller.ingestSnapshot(status: RoomStatus.ready, room: snap1);
+      expect(controller.isVisible, isFalse);
+
+      // Newer effectiveSince for same (node, tab) DOES alert.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'pane-1',
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  since: '2026-12-06T09:04:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isTrue);
+      expect(controller.currentAlert?.since, '2026-12-06T09:04:00Z');
+    });
+
+    testWidgets(
+      'coalesces alerts by targetKey, updates overflowCount, and resets auto-dismiss timer',
+      (tester) async {
+        final controller = InAppAlertController();
+        addTearDown(controller.dispose);
+
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: const [
+              RoomNode(name: 'workstation-a', online: true),
+              RoomNode(name: 'build-box', online: true),
+            ],
+          ),
+        );
+
+        // Alert 1 arrives at t=0.
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  _agent(
+                    tab: 'pane-1',
+                    state: AgentState.blocked,
+                    since: '2026-12-06T09:01:00Z',
+                  ),
+                ],
+              ),
+              const RoomNode(name: 'build-box', online: true),
+            ],
+          ),
+        );
+        expect(controller.currentAlert?.targetKey, 'workstation-a:pane-1');
+        expect(controller.overflowCount, 0);
+
+        // Advance 3s, then Alert 2 arrives on build-box -> timer resets to 5s.
+        await tester.pump(const Duration(seconds: 3));
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  _agent(
+                    tab: 'pane-1',
+                    state: AgentState.blocked,
+                    since: '2026-12-06T09:01:00Z',
+                  ),
+                ],
+              ),
+              RoomNode(
+                name: 'build-box',
+                online: true,
+                agents: [
+                  _agent(
+                    tab: 'pane-9',
+                    state: AgentState.error,
+                    msg: 'Compile failed',
+                    since: '2026-12-06T09:01:03Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        expect(controller.currentAlert?.targetKey, 'build-box:pane-9');
+        expect(controller.overflowCount, 1);
+
+        // Advance 3s (t=6s total; 3s since alert 2): still visible because timer reset.
+        await tester.pump(const Duration(seconds: 3));
+        expect(controller.isVisible, isTrue);
+
+        // Same targetKey workstation-a:pane-1 transitions again -> replaces older entry,
+        // becomes currentAlert, overflowCount stays 1 (not 2).
+        controller.ingestSnapshot(
+          status: RoomStatus.ready,
+          room: _room(
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  _agent(
+                    tab: 'pane-1',
+                    state: AgentState.error,
+                    msg: 'Permission denied',
+                    since: '2026-12-06T09:01:06Z',
+                  ),
+                ],
+              ),
+              RoomNode(
+                name: 'build-box',
+                online: true,
+                agents: [
+                  _agent(
+                    tab: 'pane-9',
+                    state: AgentState.error,
+                    msg: 'Compile failed',
+                    since: '2026-12-06T09:01:03Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        expect(controller.currentAlert?.targetKey, 'workstation-a:pane-1');
+        expect(controller.currentAlert?.state, AgentState.error);
+        expect(controller.overflowCount, 1);
+
+        // Elapse full 5s -> auto-dismisses cleanly.
+        await tester.pump(const Duration(seconds: 5));
+        expect(controller.isVisible, isFalse);
+        expect(controller.currentAlert, isNull);
+        expect(controller.overflowCount, 0);
+      },
+    );
+
+    test('self-heals when active alerts recover or go offline, falling back to remaining alerts', () {
+      final controller = InAppAlertController();
+      addTearDown(controller.dispose);
+
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: const [
+            RoomNode(name: 'workstation-a', online: true),
+            RoomNode(name: 'build-box', online: true),
+          ],
+        ),
+      );
+
+      // Enqueue two alerts: workstation-a:p1 then build-box:p2 (current).
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p1',
+                  state: AgentState.blocked,
+                  since: '2026-12-06T09:01:00Z',
+                ),
+              ],
+            ),
+            RoomNode(
+              name: 'build-box',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p2',
+                  state: AgentState.error,
+                  since: '2026-12-06T09:01:05Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.currentAlert?.targetKey, 'build-box:p2');
+      expect(controller.overflowCount, 1);
+
+      // build-box:p2 transitions to working -> pruned; workstation-a:p1 surfaces.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p1',
+                  state: AgentState.blocked,
+                  since: '2026-12-06T09:01:00Z',
+                ),
+              ],
+            ),
+            RoomNode(
+              name: 'build-box',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p2',
+                  state: AgentState.working,
+                  since: '2026-12-06T09:01:10Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isTrue);
+      expect(controller.currentAlert?.targetKey, 'workstation-a:p1');
+      expect(controller.overflowCount, 0);
+
+      // workstation-a goes offline -> last alert pruned, banner hides immediately.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: false,
+              agents: [
+                _agent(
+                  tab: 'p1',
+                  state: AgentState.blocked,
+                  since: '2026-12-06T09:01:00Z',
+                ),
+              ],
+            ),
+            const RoomNode(name: 'build-box', online: true),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isFalse);
+      expect(controller.currentAlert, isNull);
+    });
+
+    test('suppressAll and isWatchingTarget suppress banners while still recording dedupKeys', () {
+      final controller = InAppAlertController();
+      addTearDown(controller.dispose);
+
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+        ),
+      );
+
+      final snapA = _room(
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              _agent(
+                tab: 'p1',
+                state: AgentState.blocked,
+                since: '2026-12-06T09:01:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      // Suppressed via suppressAll (e.g. on Inbox tab).
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: snapA,
+        suppressAll: true,
+      );
+      expect(controller.isVisible, isFalse);
+
+      // Navigating away (suppressAll: false) does NOT retroactively fire p1.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: snapA,
+      );
+      expect(controller.isVisible, isFalse);
+
+      // New alerts on p2 (watched) and p3 (not watched): only p3 alerts.
+      final snapB = _room(
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              _agent(
+                tab: 'p2',
+                state: AgentState.blocked,
+                since: '2026-12-06T09:02:00Z',
+              ),
+              _agent(
+                tab: 'p3',
+                state: AgentState.error,
+                since: '2026-12-06T09:02:01Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: snapB,
+        isWatchingTarget: (node, tab) => node == 'workstation-a' && tab == 'p2',
+      );
+      expect(controller.isVisible, isTrue);
+      expect(controller.currentAlert?.tab, 'p3');
+      expect(controller.overflowCount, 0);
+
+      // Leaving p2 does not retroactively fire p2.
+      controller.dismiss();
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: snapB,
+        isWatchingTarget: (_, _) => false,
+      );
+      expect(controller.isVisible, isFalse);
+    });
+
+    test('suspendForBackground dismisses active banner and silently re-seeds on first fresh snapshot', () {
+      final controller = InAppAlertController();
+      addTearDown(controller.dispose);
+
+      final baseline = _room(
+        nodes: const [RoomNode(name: 'workstation-a', online: true)],
+      );
+      controller.ingestSnapshot(status: RoomStatus.ready, room: baseline);
+
+      final preBg = _room(
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              _agent(
+                tab: 'p1',
+                state: AgentState.blocked,
+                since: '2026-12-06T09:01:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      controller.ingestSnapshot(status: RoomStatus.ready, room: preBg);
+      expect(controller.isVisible, isTrue);
+
+      // App goes to background: banner dismissed immediately.
+      controller.suspendForBackground(preBg);
+      expect(controller.isVisible, isFalse);
+
+      // Stale notification carrying the exact same preBg RoomInfo is ignored.
+      controller.ingestSnapshot(status: RoomStatus.ready, room: preBg);
+      expect(controller.isVisible, isFalse);
+
+      // First fresh RoomInfo after resume has a new blocked agent from while
+      // backgrounded -> silently re-seeds without showing a banner.
+      final resumed = _room(
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              _agent(
+                tab: 'p1',
+                state: AgentState.blocked,
+                since: '2026-12-06T09:01:00Z',
+              ),
+              _agent(
+                tab: 'p2',
+                state: AgentState.blocked,
+                since: '2026-12-06T09:05:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      controller.ingestSnapshot(status: RoomStatus.ready, room: resumed);
+      expect(controller.isVisible, isFalse);
+
+      // Next live transition after resume DOES alert.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p2',
+                  state: AgentState.blocked,
+                  since: '2026-12-06T09:05:00Z',
+                ),
+                _agent(
+                  tab: 'p3',
+                  state: AgentState.error,
+                  since: '2026-12-06T09:06:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isTrue);
+      expect(controller.currentAlert?.tab, 'p3');
+    });
+
+    test('room switch and needsSetup reset seen keys, baseline, and active banner', () {
+      final controller = InAppAlertController();
+      addTearDown(controller.dispose);
+
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: const [RoomNode(name: 'workstation-a', online: true)],
+        ),
+      );
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p1',
+                  state: AgentState.blocked,
+                  since: '2026-12-06T09:01:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isTrue);
+
+      // Switching to room-b clears active banner and seeds room-b silently.
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          id: 'room-b',
+          nodes: [
+            RoomNode(
+              name: 'dev-node',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p9',
+                  state: AgentState.error,
+                  since: '2026-12-06T09:02:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isFalse);
+
+      // RoomStatus.needsSetup resets everything.
+      controller.ingestSnapshot(
+        status: RoomStatus.needsSetup,
+        room: null,
+      );
+      controller.ingestSnapshot(
+        status: RoomStatus.ready,
+        room: _room(
+          id: 'room-b',
+          nodes: [
+            RoomNode(
+              name: 'dev-node',
+              online: true,
+              agents: [
+                _agent(
+                  tab: 'p9',
+                  state: AgentState.error,
+                  since: '2026-12-06T09:02:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      expect(controller.isVisible, isFalse);
+    });
+  });
+}

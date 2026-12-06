@@ -1,0 +1,851 @@
+import 'dart:async';
+
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/room/data/inbox_ack_repository.dart';
+import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/domain/room_client.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+class _MutableRoomClient implements RoomClient {
+  _MutableRoomClient(this.nextRoom);
+
+  RoomInfo nextRoom;
+  int fetchCount = 0;
+
+  @override
+  Future<RoomInfo> fetchRoom({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) async {
+    fetchCount += 1;
+    return nextRoom;
+  }
+}
+
+class _FakeWatchHandle implements RoomWatchHandle {
+  final StreamController<String> controller = StreamController<String>();
+  int stopCount = 0;
+
+  @override
+  Stream<String> get lines => controller.stream;
+
+  @override
+  void stop() {
+    stopCount += 1;
+    if (!controller.isClosed) {
+      unawaited(controller.close());
+    }
+  }
+}
+
+class _FakeRoomWatchSource implements RoomWatchSource {
+  final List<_FakeWatchHandle> handles = [];
+
+  @override
+  RoomWatchHandle start({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String relayHostKey = '',
+  }) {
+    final handle = _FakeWatchHandle();
+    handles.add(handle);
+    return handle;
+  }
+}
+
+class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
+  _AuxTerminalSession(this.state);
+
+  TermState state;
+  final List<String> selectedTabs = [];
+
+  @override
+  Future<TermState?> fetchState() async => state;
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+    String? cwd,
+    String? harness,
+    String? prompt,
+  }) async {
+    if (action == TerminalTabAction.select && id != null) {
+      selectedTabs.add(id);
+      state = TermState(
+        muxer: state.muxer,
+        tabs: [
+          for (final tab in state.tabs) tab.copyWith(active: tab.id == id),
+        ],
+      );
+      return state;
+    }
+    return state;
+  }
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
+
+  @override
+  Future<SftpSession> openSftp() async => throw UnimplementedError();
+
+  @override
+  Future<void> focus() async {}
+
+  @override
+  Future<void> blur() async {}
+
+  @override
+  void resetCtrlBackoff() {}
+}
+
+class _PerNodeTerminalRepo implements SshTerminalRepository {
+  _PerNodeTerminalRepo(this.sessionsByNode);
+
+  final Map<String, _AuxTerminalSession> sessionsByNode;
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+  }) async {
+    return sessionsByNode[host.name] ??
+        _AuxTerminalSession(const TermState(muxer: 'herdr'));
+  }
+}
+
+RoomInfo _buildRoom({
+  List<RoomAgent> workstationAgents = const [],
+  List<RoomAgent> buildBoxAgents = const [],
+  bool workstationOnline = true,
+  bool buildBoxOnline = true,
+}) => RoomInfo(
+  room: 'room-a',
+  self: 'dev-user',
+  nodes: [
+    RoomNode(
+      name: 'workstation-a',
+      online: workstationOnline,
+      agents: workstationAgents,
+    ),
+    RoomNode(
+      name: 'build-box',
+      online: buildBoxOnline,
+      agents: buildBoxAgents,
+    ),
+  ],
+);
+
+void main() {
+  Future<void> settle(WidgetTester tester) async {
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 25));
+    }
+  }
+
+  Future<AppLockController> unlockedLock() async {
+    final lock = AppLockController(AlwaysAuthenticates());
+    await lock.unlock();
+    return lock;
+  }
+
+  Future<void> mountShell(
+    WidgetTester tester, {
+    required RoomController roomController,
+    required TerminalWorkspaceController workspaceController,
+    required SshTerminalRepository terminalRepository,
+    required AppLockController lockController,
+    InboxAckRepository? ackRepository,
+    RoomWatchSource? roomWatch,
+    Duration autoDismissAfter = const Duration(seconds: 5),
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RoomShell(
+          roomController: roomController,
+          terminalRepository: terminalRepository,
+          workspaceController: workspaceController,
+          themeController: ThemeController(InMemoryThemePreferences()),
+          lockController: lockController,
+          sftpRepository: NoNetworkSftpRepository(),
+          browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          inboxAckRepository: ackRepository,
+          roomWatch: roomWatch,
+          alertAutoDismissAfter: autoDismissAfter,
+          clock: () => DateTime.utc(2026, 12, 6, 9, 10),
+        ),
+      ),
+    );
+    await settle(tester);
+  }
+
+  testWidgets(
+    'shows floating banner over RoomPage and BrowserHubPage, suppresses on InboxPage without retroactive firing',
+    (tester) async {
+      final client = _MutableRoomClient(_buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: NoNetworkTerminalRepository(),
+        lockController: lock,
+      );
+
+      // Starts on Inbox tab -> alert is suppressed (but recorded as seen).
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-inbox',
+              title: 'inbox-blocked',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Allow command?',
+              ),
+              since: '2026-12-06T09:01:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Switch to Room tab -> previously seen p-inbox does NOT retroactively alert.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // New blocked alert arrives on Room tab -> banner appears!
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-inbox',
+              title: 'inbox-blocked',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+              since: '2026-12-06T09:01:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-room',
+              title: 'fix-api',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.question,
+                msg: 'Pick migration strategy',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('in-app-alert-card')),
+          matching: find.text('Pick migration strategy'),
+        ),
+        findsOneWidget,
+      );
+
+      // Switch to Browser tab -> banner stays/shows on BrowserHubPage too.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-browser')));
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+
+      // Another alert arrives on BrowserHubPage -> coalesces with +1 pill.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-room',
+              title: 'fix-api',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.question,
+                msg: 'Pick migration strategy',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+          buildBoxAgents: const [
+            RoomAgent(
+              tab: 'p-err',
+              title: 'ci-runner',
+              app: 'codex',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Unit test failure',
+              ),
+              since: '2026-12-06T09:03:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.text('Unit test failure'), findsOneWidget);
+      expect(find.byKey(const ValueKey('in-app-alert-overflow')), findsOneWidget);
+      expect(find.text('+1'), findsOneWidget);
+
+      // Tapping +1 navigates to Inbox tab and clears the banner.
+      await tester.tap(find.byKey(const ValueKey('in-app-alert-overflow')));
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('inbox-item:build-box:p-err')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'suppresses watched (node, tab) in TerminalPage, shows banners for other tab/node, and switches in place on tap',
+    (tester) async {
+      final client = _MutableRoomClient(_buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final wsSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
+            TerminalTab(id: 'pane-2', title: 'refactor'),
+          ],
+        ),
+      );
+      final bbSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'bb-1', title: 'shell', active: true),
+            TerminalTab(id: 'bb-2', title: 'build-job'),
+          ],
+        ),
+      );
+      final repo = _PerNodeTerminalRepo({
+        'workstation-a': wsSession,
+        'build-box': bbSession,
+      });
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+      final watchSource = _FakeRoomWatchSource();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: repo,
+        lockController: lock,
+        roomWatch: watchSource,
+      );
+
+      // Open workstation-a from Room tab -> TerminalPage opens on pane-1.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.text('workstation-a'));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.host.name, 'workstation-a');
+      expect(workspace.activeSession?.activeTab?.id, 'pane-1');
+      // Room watch stays alive while TerminalPage is open.
+      expect(watchSource.handles.single.stopCount, 0);
+
+      // Alert on currently viewed (workstation-a, pane-1) is suppressed.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-1',
+              title: 'main',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Watched pane blocked',
+              ),
+              since: '2026-12-06T09:01:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Alert on ANOTHER tab (pane-2) of the same node shows over TerminalPage.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-2',
+              title: 'refactor',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Approve edit on pane-2',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+      expect(find.text('Approve edit on pane-2'), findsOneWidget);
+
+      // Tapping banner switches to pane-2 in place (still single TerminalPage).
+      await tester.tap(find.byKey(const ValueKey('in-app-alert-card')));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(wsSession.selectedTabs, contains('pane-2'));
+      expect(workspace.activeSession?.activeTab?.id, 'pane-2');
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Alert on a DIFFERENT node (build-box, bb-2) shows over TerminalPage.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          buildBoxAgents: const [
+            RoomAgent(
+              tab: 'bb-2',
+              title: 'build-job',
+              app: 'codex',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Linker error',
+              ),
+              since: '2026-12-06T09:03:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+      expect(find.text('Linker error'), findsOneWidget);
+
+      // Tapping banner switches active node to build-box and selects bb-2 in place!
+      await tester.tap(find.byKey(const ValueKey('in-app-alert-card')));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.host.name, 'build-box');
+      expect(bbSession.selectedTabs, contains('bb-2'));
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'swipe-up and auto-dismiss hide banner without acking Inbox items',
+    (tester) async {
+      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final client = _MutableRoomClient(_buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: NoNetworkTerminalRepository(),
+        lockController: lock,
+        ackRepository: ackRepo,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      // First error alert -> swipe up to dismiss.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-err-1',
+              title: 'lint-check',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Lint failed',
+              ),
+              since: '2026-12-06T09:01:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+
+      await tester.fling(
+        find.byKey(const ValueKey('in-app-alert-card')),
+        const Offset(0, -300),
+        1000,
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Second error alert -> let 5s auto-dismiss fire.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-err-1',
+              title: 'lint-check',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Lint failed',
+              ),
+              since: '2026-12-06T09:01:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-err-2',
+              title: 'type-check',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Type error',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Neither swipe-up nor auto-dismiss acked the Inbox items!
+      expect(await ackRepo.load('room-a'), isEmpty);
+      await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-err-1')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-err-2')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'background to resume suppresses banner for events that occurred while backgrounded while Inbox shows them',
+    (tester) async {
+      final client = _MutableRoomClient(_buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: NoNetworkTerminalRepository(),
+        lockController: lock,
+      );
+
+      // Navigate to Room tab (banners enabled).
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      // Background the app.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+
+      // While backgrounded, a new blocked agent appears on the server.
+      client.nextRoom = _buildRoom(
+        workstationAgents: const [
+          RoomAgent(
+            tab: 'p-bg',
+            title: 'bg-blocked',
+            app: 'claude',
+            status: AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              msg: 'Blocked while away',
+            ),
+            since: '2026-12-06T09:05:00Z',
+          ),
+        ],
+      );
+
+      // Resume the app -> silent refresh delivers p-bg without showing a banner.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Inbox badge reflects the background event!
+      final badgeFinder = find.byKey(const ValueKey('nav-inbox-badge'));
+      expect(
+        find.descendant(of: badgeFinder, matching: find.text('1')),
+        findsOneWidget,
+      );
+
+      // Subsequent live event after resume DOES show a banner.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-bg',
+              title: 'bg-blocked',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+              since: '2026-12-06T09:05:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-live',
+              title: 'live-blocked',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.question,
+                msg: 'Live question after resume',
+              ),
+              since: '2026-12-06T09:06:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('in-app-alert-card')),
+          matching: find.text('Live question after resume'),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'viewing a done tab in TerminalPage auto-acks it in Inbox; error is NOT auto-acked',
+    (tester) async {
+      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final client = _MutableRoomClient(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-done',
+              title: 'build-green',
+              app: 'claude',
+              status: AgentStatus(state: AgentState.done),
+              since: '2026-12-06T09:01:00Z',
+            ),
+            RoomAgent(
+              tab: 'pane-err',
+              title: 'broken-step',
+              app: 'codex',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Failed',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final wsSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-done', title: 'build-green', active: true),
+            TerminalTab(id: 'pane-err', title: 'broken-step'),
+          ],
+        ),
+      );
+      final repo = _PerNodeTerminalRepo({'workstation-a': wsSession});
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: repo,
+        lockController: lock,
+        ackRepository: ackRepo,
+      );
+
+      // Initially Inbox has both done and error (badge = 2).
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:pane-done')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:pane-err')),
+        findsOneWidget,
+      );
+
+      // Open workstation-a from Room tab (NOT tapping the Inbox done row) ->
+      // TerminalPage lands on active tab `pane-done` and auto-acks it!
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('node-status-dot')).first);
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.activeTab?.id, 'pane-done');
+
+      // Persisted ack contains ONLY pane-done.
+      expect(await ackRepo.load('room-a'), {
+        'workstation-a:pane-done': '2026-12-06T09:01:00Z',
+      });
+
+      // Switch inside TerminalPage to `pane-err` -> error must NOT auto-ack!
+      await workspace.activeSession!.selectTab('pane-err');
+      await settle(tester);
+      expect(workspace.activeSession?.activeTab?.id, 'pane-err');
+      expect(await ackRepo.load('room-a'), {
+        'workstation-a:pane-done': '2026-12-06T09:01:00Z',
+      });
+
+      // Pop back to Inbox -> pane-done is gone, pane-err remains!
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:pane-done')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:pane-err')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'locking immediately hides active banner and suppresses new alerts while locked',
+    (tester) async {
+      final client = _MutableRoomClient(_buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: NoNetworkTerminalRepository(),
+        lockController: lock,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-lock-1',
+              title: 'task-1',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Allow step?',
+              ),
+              since: '2026-12-06T09:01:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+
+      // Lock immediately clears and hides the floating banner.
+      lock.lock();
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // New alert while locked does not show banner.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-lock-2',
+              title: 'task-2',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Crashed while locked',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+    },
+  );
+}

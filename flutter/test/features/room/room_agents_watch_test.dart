@@ -256,6 +256,12 @@ class _WatchOnlyBackend implements TunnDialBackend {
 }
 
 void main() {
+  Future<AppLockController> unlockedLock() async {
+    final lock = AppLockController(AlwaysAuthenticates());
+    await lock.unlock();
+    return lock;
+  }
+
   Future<void> settle(WidgetTester tester) async {
     for (var i = 0; i < 10; i++) {
       await tester.pump(const Duration(milliseconds: 20));
@@ -284,6 +290,7 @@ void main() {
       );
       addTearDown(workspace.dispose);
       final watchSource = _FakeRoomWatchSource();
+      final lockController = await unlockedLock();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -292,7 +299,7 @@ void main() {
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
+            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             roomWatch: watchSource,
@@ -339,7 +346,7 @@ void main() {
   );
 
   testWidgets(
-    'watch stops when app backgrounds or a page is pushed, and restarts when visible',
+    'watch stays alive across pushed foreground pages, stops on background or disconnect, and restarts on resume',
     (tester) async {
       final repository = InMemoryRoomRepository(paired: true);
       final client = FakeRoomClient(
@@ -354,6 +361,7 @@ void main() {
       final workspace = TerminalWorkspaceController(repo);
       addTearDown(workspace.dispose);
       final watchSource = _FakeRoomWatchSource();
+      final lockController = await unlockedLock();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -362,7 +370,7 @@ void main() {
             terminalRepository: repo,
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
+            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             roomWatch: watchSource,
@@ -387,20 +395,37 @@ void main() {
       final second = watchSource.handles[1];
       expect(second.stopCount, 0);
 
-      // Pushing a page (TerminalPage) stops the watch.
+      // Pushing TerminalPage keeps the watch alive so in-app alerts stay live.
       await openRoomTab(tester);
       await tester.tap(find.text('laptop'));
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
-      expect(second.stopCount, 1);
+      expect(second.stopCount, 0);
+      expect(watchSource.handles, hasLength(2));
 
-      // Popping back to the Room page restarts the watch.
+      // Popping back to the Room page reuses the same live watch handle.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       expect(find.byType(TerminalPage), findsNothing);
+      expect(watchSource.handles, hasLength(2));
+      expect(second.stopCount, 0);
+
+      // Locking stops the watch; unlocking restarts it.
+      lockController.lock();
+      await tester.pump();
+      expect(second.stopCount, 1);
+
+      await lockController.unlock();
+      await tester.pump();
       expect(watchSource.handles, hasLength(3));
-      expect(watchSource.handles[2].stopCount, 0);
+      final third = watchSource.handles[2];
+      expect(third.stopCount, 0);
+
+      // Disconnecting stops the watch.
+      await controller.disconnect();
+      await tester.pump();
+      expect(third.stopCount, 1);
     },
   );
 
@@ -431,6 +456,7 @@ void main() {
           return port;
         },
       );
+      final lockController = await unlockedLock();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -439,7 +465,7 @@ void main() {
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
+            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             roomWatch: nativeWatch,
@@ -541,6 +567,7 @@ void main() {
       final workspace = TerminalWorkspaceController(repo);
       addTearDown(workspace.dispose);
       final watchSource = _FakeRoomWatchSource();
+      final lockController = await unlockedLock();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -549,7 +576,7 @@ void main() {
             terminalRepository: repo,
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
-            lockController: AppLockController(AlwaysAuthenticates()),
+            lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
             roomWatch: watchSource,
@@ -566,8 +593,8 @@ void main() {
       );
       await settle(tester);
 
-      // Watch was stopped while TerminalPage is pushed.
-      expect(watchSource.handles.first.stopCount, 1);
+      // Watch stays alive while TerminalPage is pushed so in-app alerts work.
+      expect(watchSource.handles.first.stopCount, 0);
 
       // Session selected pane-2.
       expect(workspace.activeSession, isNotNull);
@@ -1007,7 +1034,7 @@ void main() {
       );
       addTearDown(workspace.dispose);
       final themeController = ThemeController(InMemoryThemePreferences());
-      final lockController = AppLockController(AlwaysAuthenticates());
+      final lockController = await unlockedLock();
       final browserStorage = BrowserStorageRepository(MemoryKvStore());
       final watchA = _FakeRoomWatchSource();
       final watchB = _FakeRoomWatchSource();
