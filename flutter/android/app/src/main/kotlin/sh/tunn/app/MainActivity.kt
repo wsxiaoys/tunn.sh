@@ -1,4 +1,4 @@
-package sh.tunn.conduit
+package sh.tunn.app
 
 import android.content.Intent
 import android.net.Uri

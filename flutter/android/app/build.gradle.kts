@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "sh.tunn.conduit"
+    namespace = "sh.tunn.app"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -15,7 +15,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "sh.tunn.conduit"
+        applicationId = "sh.tunn.app"
         minSdk = maxOf(flutter.minSdkVersion, 24)
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
