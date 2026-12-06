@@ -59,6 +59,7 @@ class InboxPage extends StatelessWidget {
           onOpenAppearance: onOpenAppearance,
           onLock: onLock,
           onDisconnect: onDisconnect,
+          bodyOwnsInitialLoading: true,
         ),
       ),
       body: TunnBackdrop(

@@ -199,7 +199,11 @@ class AgentListRow extends StatelessWidget {
 enum RoomMenuAction { appearance, lock, disconnect }
 
 /// Shared AppBar actions (Refresh + Appearance / Lock / Disconnect menu) for
-/// the Room and Inbox tabs.
+/// the Room, Inbox, and Browser tabs.
+///
+/// Pass [bodyOwnsInitialLoading] = true when the tab renders a full-surface
+/// loading overlay while `controller.room == null`, so the AppBar refresh
+/// button does not display a competing spinner during cold-start connect.
 List<Widget> buildRoomAppBarActions({
   required BuildContext context,
   required RoomController controller,
@@ -208,6 +212,7 @@ List<Widget> buildRoomAppBarActions({
   required VoidCallback onLock,
   required VoidCallback onDisconnect,
   BrowserWorkspaceController? browser,
+  bool bodyOwnsInitialLoading = false,
 }) {
   return [
     ListenableBuilder(
@@ -218,7 +223,7 @@ List<Widget> buildRoomAppBarActions({
         busy: controller.status == RoomStatus.connecting,
         suppressed:
             controller.refreshTrigger == RefreshTrigger.pull ||
-            controller.room == null,
+            (bodyOwnsInitialLoading && controller.room == null),
         onPressed: controller.refresh,
       ),
     ),
