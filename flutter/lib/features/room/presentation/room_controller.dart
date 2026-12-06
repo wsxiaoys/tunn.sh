@@ -54,6 +54,7 @@ class RoomController extends ChangeNotifier {
   RefreshTrigger _refreshTrigger = RefreshTrigger.none;
   Future<void>? _refreshInFlight;
   bool _finishingPairing = false;
+  bool _disposed = false;
   String? _errorMessage;
   PairingPhase _pairingPhase = PairingPhase.idle;
   String? _pairingFingerprint;
@@ -280,7 +281,9 @@ class RoomController extends ChangeNotifier {
       await connect();
     } finally {
       _finishingPairing = false;
-      notifyListeners();
+      if (!_disposed) {
+        notifyListeners();
+      }
     }
   }
 
@@ -310,6 +313,7 @@ class RoomController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _pairing?.cancel();
     _pairing = null;
     super.dispose();
