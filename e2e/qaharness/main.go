@@ -1,0 +1,546 @@
+// Command qaharness stands up an isolated cross-stack tunn.sh QA environment:
+//   - in-process local tunn.sh relay (reusing internal/server)
+//   - userspace TCP netfault proxy in front of the relay hop the client dials
+//   - isolated hc or rex muxer instance (never touching host defaults)
+//   - real `tunn` node subprocess (--tunn-bin) connected to the relay
+//
+// It writes env.json and netfault.jsonl into --out, optionally executes a test
+// command after `--`, tears everything down cleanly, and writes report.md.
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"tunn.sh/internal/server"
+	"tunn.sh/internal/store"
+)
+
+// EnvManifest is written to <out>/env.json for the Dart QA test (or any
+// external driver) to consume.
+type EnvManifest struct {
+	RelayAddr     string `json:"relay_addr"`
+	ProxyAddr     string `json:"proxy_addr"`
+	CallerKeyPath string `json:"caller_key_path"`
+	NodeName      string `json:"node_name"`
+	Muxer         string `json:"muxer"`
+	NetProfile    string `json:"net_profile"`
+	FaultCtrlURL  string `json:"fault_ctrl_url"`
+	OutDir        string `json:"out_dir"`
+	TunnBin       string `json:"tunn_bin"`
+}
+
+func main() {
+	os.Exit(runMain(os.Args[1:]))
+}
+
+func runMain(args []string) int {
+	// Split optional `-- <cmd...>` before flag.Parse so child flags pass through.
+	var harnessArgs, childCmd []string
+	for i, a := range args {
+		if a == "--" {
+			harnessArgs = args[:i]
+			childCmd = args[i+1:]
+			break
+		}
+	}
+	if harnessArgs == nil {
+		harnessArgs = args
+	}
+
+	fs := flag.NewFlagSet("qaharness", flag.ContinueOnError)
+	muxerName := fs.String("muxer", "hc", "muxer to run (hc|rex)")
+	netName := fs.String("net", "clean", "netfault profile (clean|slow|blackhole|drop)")
+	tunnBin := fs.String("tunn-bin", "bin/tunn", "path to tunn node binary")
+	outDir := fs.String("out", "", "output directory for evidence (default /tmp/tunn-qa/<ts>-<muxer>-<net>)")
+	nodeName := fs.String("node-name", "qa-node", "node name in the isolated room")
+	workdir := fs.String("workdir", "", "working directory for the child command after --")
+	if err := fs.Parse(harnessArgs); err != nil {
+		return 2
+	}
+
+	profile, err := parseProfile(*netName)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness:", err)
+		return 2
+	}
+	if *muxerName != "hc" && *muxerName != "rex" {
+		fmt.Fprintf(os.Stderr, "qaharness: unknown muxer %q (want hc|rex)\n", *muxerName)
+		return 2
+	}
+
+	absTunnBin, err := filepath.Abs(*tunnBin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: resolve tunn-bin:", err)
+		return 2
+	}
+	if info, err := os.Stat(absTunnBin); err != nil || info.IsDir() {
+		fmt.Fprintf(os.Stderr, "qaharness: tunn-bin %q is not a regular file\n", absTunnBin)
+		return 2
+	}
+
+	if *outDir == "" {
+		ts := time.Now().UTC().Format("20060102-150405")
+		*outDir = filepath.Join("/tmp/tunn-qa", fmt.Sprintf("%s-%s-%s", ts, *muxerName, *netName))
+	}
+	absOutDir, err := filepath.Abs(*outDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: resolve out:", err)
+		return 2
+	}
+	if err := os.MkdirAll(absOutDir, 0o755); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: mkdir out:", err)
+		return 1
+	}
+
+	scratchDir, err := os.MkdirTemp("/tmp", "tqa-work-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: mkdirtemp:", err)
+		return 1
+	}
+	defer os.RemoveAll(scratchDir)
+
+	// 1. Start isolated local tunn.sh relay.
+	relayPort, err := freePort()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: freePort:", err)
+		return 1
+	}
+	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
+	srv, err := server.New(server.Config{
+		Addr:        relayAddr,
+		HostKeyPath: filepath.Join(scratchDir, "relay_host_ed25519"),
+		Public:      "tunn.sh",
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: server.New:", err)
+		return 1
+	}
+	go func() { _ = srv.SSH.ListenAndServe() }()
+	defer srv.SSH.Close()
+	if err := waitTCP(relayAddr, 10*time.Second); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: relay did not start:", err)
+		return 1
+	}
+
+	// 2. Generate caller + node ed25519 keys and enroll in an isolated room.
+	adminKey := filepath.Join(absOutDir, "caller_ed25519")
+	nodeKey := filepath.Join(scratchDir, "node_ed25519")
+	if err := genSSHKey(adminKey, "caller@qa"); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: gen caller key:", err)
+		return 1
+	}
+	if err := genSSHKey(nodeKey, *nodeName+"@qa"); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: gen node key:", err)
+		return 1
+	}
+	adminPub, err := os.ReadFile(adminKey + ".pub")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: read admin pub:", err)
+		return 1
+	}
+	nodePub, err := os.ReadFile(nodeKey + ".pub")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: read node pub:", err)
+		return 1
+	}
+	room, err := srv.Mesh.Store.CreateRoom(strings.TrimSpace(string(adminPub)))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: CreateRoom:", err)
+		return 1
+	}
+	if _, err := srv.Mesh.AddMember(room.ID, strings.TrimSpace(string(nodePub)), *nodeName, store.Access{Node: true}); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: AddMember:", err)
+		return 1
+	}
+
+	// 3. Start userspace TCP netfault proxy in front of the relay hop.
+	netfaultLog := filepath.Join(absOutDir, "netfault.jsonl")
+	proxy, err := StartNetFaultProxy(relayAddr, profile, netfaultLog)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: StartNetFaultProxy:", err)
+		return 1
+	}
+	defer proxy.Close()
+
+	// 4. Start isolated muxer (hc or rex).
+	mux, err := startIsolatedMuxer(*muxerName)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: startIsolatedMuxer:", err)
+		return 1
+	}
+	defer mux.Close()
+
+	// 5. Start real `tunn` node subprocess against the local relay.
+	nodeSSHConfig := filepath.Join(scratchDir, "node-ssh-config")
+	sshCfgBody := "Host *\n" +
+		"  IdentityFile " + nodeKey + "\n" +
+		"  IdentitiesOnly yes\n" +
+		"  StrictHostKeyChecking no\n" +
+		"  UserKnownHostsFile /dev/null\n" +
+		"  LogLevel ERROR\n" +
+		"  BatchMode yes\n" +
+		"  ConnectTimeout 10\n"
+	if err := os.WriteFile(nodeSSHConfig, []byte(sshCfgBody), 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: write node ssh config:", err)
+		return 1
+	}
+
+	nodeLogPath := filepath.Join(absOutDir, "node.log")
+	nodeLogFile, err := os.OpenFile(nodeLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: open node.log:", err)
+		return 1
+	}
+	defer nodeLogFile.Close()
+
+	nodeCache := filepath.Join(scratchDir, "node-cache")
+	nodeState := filepath.Join(scratchDir, "node-state")
+	nodeData := filepath.Join(scratchDir, "node-data")
+	nodeRT := filepath.Join(scratchDir, "node-rt")
+	for _, d := range []string{nodeCache, nodeState, nodeData, nodeRT} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+
+	nodeCmd := exec.Command(absTunnBin, "daemon", "--relay", relayAddr, "--peer-relay=false", "--shell", mux.ShellCmd)
+	nodePath := os.Getenv("PATH")
+	if mux.ExtraPath != "" {
+		nodePath = mux.ExtraPath + ":" + nodePath
+	}
+	nodeOverrides := append([]string{
+		"PATH=" + nodePath,
+		"TUNN_SSH=ssh -F " + nodeSSHConfig,
+		"TUNN_CACHE=" + nodeCache,
+		"TUNN_STATE=" + nodeState,
+		"TUNN_DATA=" + nodeData,
+		"TUNN_RUNTIME=" + nodeRT,
+		"TUNN_STUN=off",
+		"TUNN_STUN_SECONDARY=off",
+		"TUNN_SYNC=false",
+		"TUNN_DEBUG=1",
+	}, mux.Env...)
+	nodeCmd.Env = mergeEnv(os.Environ(), nodeOverrides)
+	nodeCmd.Stdout = nodeLogFile
+	nodeCmd.Stderr = nodeLogFile
+	if err := nodeCmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: start tunn node:", err)
+		return 1
+	}
+	nodeDone := make(chan error, 1)
+	go func() {
+		nodeDone <- nodeCmd.Wait()
+	}()
+	var nodeStopped bool
+	var nodeExitDesc string
+	stopNode := func() {
+		if nodeStopped || nodeCmd.Process == nil {
+			return
+		}
+		nodeStopped = true
+		var waitErr error
+		select {
+		case waitErr = <-nodeDone:
+		default:
+			_ = nodeCmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case waitErr = <-nodeDone:
+			case <-time.After(3 * time.Second):
+				_ = nodeCmd.Process.Kill()
+				waitErr = <-nodeDone
+			}
+		}
+		nodeExitDesc = formatProcessExit(nodeCmd.ProcessState, waitErr)
+	}
+	defer stopNode()
+
+	if err := waitNodeOnline(srv, room.ID, *nodeName, 20*time.Second); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness:", err)
+		return 1
+	}
+
+	// 6. Write env.json manifest.
+	manifest := EnvManifest{
+		RelayAddr:     relayAddr,
+		ProxyAddr:     proxy.ListenAddr(),
+		CallerKeyPath: adminKey,
+		NodeName:      *nodeName,
+		Muxer:         *muxerName,
+		NetProfile:    string(profile),
+		FaultCtrlURL:  proxy.ControlURL(),
+		OutDir:        absOutDir,
+		TunnBin:       absTunnBin,
+	}
+	envPath := filepath.Join(absOutDir, "env.json")
+	envJSON, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: marshal env.json:", err)
+		return 1
+	}
+	if err := os.WriteFile(envPath, append(envJSON, '\n'), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: write env.json:", err)
+		return 1
+	}
+
+	// 7. Either run the child command or block until signal.
+	exitCode := 0
+	if len(childCmd) > 0 {
+		c := exec.Command(childCmd[0], childCmd[1:]...)
+		if *workdir != "" {
+			c.Dir = *workdir
+		}
+		c.Stdout = os.Stdout
+		c.Stderr = os.Stderr
+		c.Stdin = os.Stdin
+		c.Env = mergeEnv(os.Environ(), []string{
+			"TUNN_QA_ENV=" + envPath,
+			"TUNN_STUN=off",
+			"TUNN_STUN_SECONDARY=off",
+			"TUNN_UPGRADE=false",
+			"TUNN_PEER_RELAY=false",
+		})
+		if err := c.Run(); err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				exitCode = ee.ExitCode()
+			} else {
+				fmt.Fprintln(os.Stderr, "qaharness: child command error:", err)
+				exitCode = 1
+			}
+		}
+	} else {
+		fmt.Printf("qaharness ready: env=%s relay=%s proxy=%s ctrl=%s muxer=%s net=%s\n",
+			envPath, relayAddr, proxy.ListenAddr(), proxy.ControlURL(), *muxerName, profile)
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		<-sig
+	}
+
+	// Collect real post-run node/muxer/harness evidence before tearing down the node.
+	aliveBeforeTeardown := true
+	select {
+	case err := <-nodeDone:
+		aliveBeforeTeardown = false
+		nodeStopped = true
+		nodeExitDesc = formatProcessExit(nodeCmd.ProcessState, err)
+	default:
+	}
+	daemonJSON := readTrimmed(filepath.Join(nodeState, "daemon.json"))
+	muxSummary := mux.PostRunSummary()
+	var relayBytesIn, relayBytesOut int64
+	nodeOnlineAtEnd := false
+	for _, n := range srv.Mesh.Online(room.ID) {
+		if n.Name == *nodeName {
+			nodeOnlineAtEnd = true
+			relayBytesIn = n.BytesIn
+			relayBytesOut = n.BytesOut
+			break
+		}
+	}
+
+	// Stop the node and flush its log before appending post-run evidence and writing report.md.
+	stopNode()
+	_ = nodeLogFile.Sync()
+
+	var post strings.Builder
+	post.WriteString("\n=== post-run node & harness evidence ===\n")
+	if daemonJSON != "" {
+		fmt.Fprintf(&post, "[node-state] daemon.json: %s\n", daemonJSON)
+	} else {
+		post.WriteString("[node-state] daemon.json: (absent)\n")
+	}
+	for _, l := range muxSummary {
+		fmt.Fprintf(&post, "%s\n", l)
+	}
+	outcomeLabel := "PASS"
+	if exitCode != 0 {
+		outcomeLabel = "FAIL"
+	}
+	fmt.Fprintf(&post, "[harness] node process pid=%d alive_before_teardown=%v online_in_relay=%v relay_bytes_in=%d relay_bytes_out=%d; teardown=%s\n",
+		nodeCmd.Process.Pid, aliveBeforeTeardown, nodeOnlineAtEnd, relayBytesIn, relayBytesOut, nodeExitDesc)
+	fmt.Fprintf(&post, "[harness] session-log note: tunn daemon (internal/node/session.go) emits no per-session open/close/retarget log; client_result=%s (exit=%d)\n",
+		outcomeLabel, exitCode)
+	_, _ = nodeLogFile.WriteString(post.String())
+	_ = nodeLogFile.Sync()
+
+	// 8. Write compact report.md.
+	if err := writeReport(manifest, exitCode == 0); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: writeReport:", err)
+	}
+
+	return exitCode
+}
+
+func readTrimmed(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func formatProcessExit(ps *os.ProcessState, waitErr error) string {
+	if ps == nil {
+		if waitErr != nil {
+			return fmt.Sprintf("err=%v", waitErr)
+		}
+		return "unknown"
+	}
+	code := ps.ExitCode()
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return fmt.Sprintf("code=%d signal=%s", code, ws.Signal())
+	}
+	return fmt.Sprintf("code=%d signal=none", code)
+}
+
+func freePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func waitTCP(addr string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("timeout waiting for %s", addr)
+}
+
+func waitNodeOnline(srv *server.Server, roomID, nodeName string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for _, n := range srv.Mesh.Online(roomID) {
+			if n.Name == nodeName {
+				return nil
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("node %q did not come online in room %s within %s", nodeName, roomID, timeout)
+}
+
+func genSSHKey(path, comment string) error {
+	_ = os.Remove(path)
+	_ = os.Remove(path + ".pub")
+	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", comment, "-f", path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("ssh-keygen: %w\n%s", err, string(out))
+	}
+	return nil
+}
+
+func writeReport(m EnvManifest, passed bool) error {
+	status := "FAIL"
+	if passed {
+		status = "PASS"
+	}
+
+	timeline := buildTimeline(m.OutDir, 10)
+	repro := fmt.Sprintf("make qa QA_TUNN_BIN=%s QA_MUXERS=%s QA_NETS=%s", m.TunnBin, m.Muxer, m.NetProfile)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# QA Report: %s\n\n", status)
+	fmt.Fprintf(&b, "- **Result**: `%s`\n", status)
+	fmt.Fprintf(&b, "- **Muxer**: `%s`\n", m.Muxer)
+	fmt.Fprintf(&b, "- **Net Profile**: `%s`\n", m.NetProfile)
+	fmt.Fprintf(&b, "- **Node Binary**: `%s`\n", m.TunnBin)
+	fmt.Fprintf(&b, "- **Evidence Dir**: `%s`\n", m.OutDir)
+	fmt.Fprintf(&b, "- **Repro**: `%s`\n\n", repro)
+	fmt.Fprintf(&b, "## Key Timeline\n\n")
+	if len(timeline) == 0 {
+		fmt.Fprintf(&b, "_No client events recorded._\n")
+	} else {
+		for _, line := range timeline {
+			fmt.Fprintf(&b, "- %s\n", line)
+		}
+	}
+	return os.WriteFile(filepath.Join(m.OutDir, "report.md"), []byte(b.String()), 0o644)
+}
+
+// buildTimeline extracts up to maxLines key events from client_events.jsonl
+// and notable lines from node.log, reserving up to 2 slots for [node.log] lines
+// so node-side / harness-observed evidence always reaches report.md.
+func buildTimeline(outDir string, maxLines int) []string {
+	var clientLines []string
+	if f, err := os.Open(filepath.Join(outDir, "client_events.jsonl")); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			var ev map[string]any
+			if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+				continue
+			}
+			kind, _ := ev["event"].(string)
+			ts, _ := ev["ts"].(string)
+			if len(ts) > 19 {
+				ts = ts[11:19]
+			}
+			switch kind {
+			case "status", "step", "tab_action", "assert_fail", "summary":
+				detail, _ := ev["detail"].(string)
+				if detail == "" {
+					if raw, err := json.Marshal(ev); err == nil {
+						detail = string(raw)
+					}
+				}
+				clientLines = append(clientLines, fmt.Sprintf("`%s` [%s] %s", ts, kind, detail))
+			}
+		}
+		_ = f.Close()
+	}
+
+	var nodeLines []string
+	if f, err := os.Open(filepath.Join(outDir, "node.log")); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			txt := strings.TrimSpace(sc.Text())
+			low := strings.ToLower(txt)
+			if strings.HasPrefix(txt, "[muxer-state]") ||
+				strings.HasPrefix(txt, "[harness]") ||
+				strings.Contains(low, "exit") ||
+				strings.Contains(low, "closed") ||
+				strings.Contains(low, "eof") ||
+				strings.Contains(low, "retarget") ||
+				strings.Contains(low, "session") {
+				nodeLines = append(nodeLines, fmt.Sprintf("[node.log] %s", txt))
+			}
+		}
+		_ = f.Close()
+	}
+
+	// Keep up to 2 node.log lines (prioritizing muxer-state + harness summary)
+	// and fit the rest with client timeline head+tail so total <= maxLines.
+	const maxNode = 2
+	if len(nodeLines) > maxNode {
+		nodeLines = nodeLines[len(nodeLines)-maxNode:]
+	}
+	clientBudget := maxLines - len(nodeLines)
+	if clientBudget < 0 {
+		clientBudget = 0
+	}
+	if len(clientLines) > clientBudget {
+		head := clientBudget / 2
+		tail := clientBudget - head
+		trimmed := make([]string, 0, clientBudget)
+		trimmed = append(trimmed, clientLines[:head]...)
+		trimmed = append(trimmed, clientLines[len(clientLines)-tail:]...)
+		clientLines = trimmed
+	}
+	return append(clientLines, nodeLines...)
+}

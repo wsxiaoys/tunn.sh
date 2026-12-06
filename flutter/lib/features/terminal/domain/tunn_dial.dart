@@ -162,6 +162,7 @@ abstract interface class TunnDial {
 /// existing transport.
 TunnDialTarget? tunnTargetForHost(
   String host, {
+  String? relayHost,
   int? relayPort,
   int port = 22,
   String relayHostKey = '',
@@ -171,12 +172,16 @@ TunnDialTarget? tunnTargetForHost(
   if (plus <= 0 || plus == trimmed.length - 1) {
     return null;
   }
-  final relay = trimmed.substring(0, plus).trim();
-  if (relay.isEmpty || relay.contains(RegExp(r'\s'))) {
+  final parsedRelay = trimmed.substring(0, plus).trim();
+  if (parsedRelay.isEmpty || parsedRelay.contains(RegExp(r'\s'))) {
     return null;
   }
+  final effectiveRelay =
+      relayHost != null && relayHost.trim().isNotEmpty
+          ? relayHost.trim()
+          : parsedRelay;
   return TunnDialTarget(
-    relay: relay,
+    relay: effectiveRelay,
     relayPort: relayPort ?? 22,
     target: trimmed,
     port: port,

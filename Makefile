@@ -83,6 +83,45 @@ dial-lib:
 dial-lib-ios:
 	sh flutter/tool/build_tunn_dial_ios.sh
 
+## dial-lib-linux: build the embedded dial library (bin/libtunn.so) for headless Linux QA tests
+.PHONY: dial-lib-linux
+dial-lib-linux:
+	@mkdir -p bin
+	CGO_ENABLED=1 $(GO) build -buildmode=c-shared -o bin/libtunn.so ./cmd/libtunn
+
+QA_TUNN_BIN ?= $(CURDIR)/bin/tunn
+QA_MUXERS   ?= hc,rex
+QA_NETS     ?= clean,slow
+QA_OUT_ROOT ?= /tmp/tunn-qa
+FLUTTER     ?= /opt/data/flutter-sdk/flutter/bin/flutter
+PUB_CACHE   ?= /opt/data/flutter-pub-cache
+
+## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_TUNN_BIN, QA_MUXERS, QA_NETS)
+.PHONY: qa
+qa: build dial-lib-linux
+	CGO_ENABLED=0 $(GO) build -trimpath -o bin/qaharness ./e2e/qaharness
+	@set -u; \
+	rc=0; \
+	ts=$$(date -u +%Y%m%d-%H%M%S); \
+	muxers="$(QA_MUXERS)"; \
+	nets="$(QA_NETS)"; \
+	old_ifs="$$IFS"; \
+	IFS=','; \
+	for m in $$muxers; do \
+		for n in $$nets; do \
+			IFS="$$old_ifs"; \
+			out="$(QA_OUT_ROOT)/$$ts-$$m-$$n"; \
+			echo "=== QA run: muxer=$$m net=$$n tunn=$(QA_TUNN_BIN) out=$$out ==="; \
+			TUNN_DIAL_LIB="$(CURDIR)/bin/libtunn.so" PUB_CACHE="$(PUB_CACHE)" \
+			./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --out "$$out" \
+				--workdir "$(CURDIR)/flutter" -- \
+				"$(FLUTTER)" test --reporter=expanded test_live/terminal_qa_test.dart || rc=1; \
+			IFS=','; \
+		done; \
+	done; \
+	IFS="$$old_ifs"; \
+	exit $$rc
+
 ## release-ios: build, export and upload the Flutter iOS app to TestFlight (macOS; no-op without TUNN_ASC_*)
 .PHONY: release-ios
 release-ios:
