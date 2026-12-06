@@ -353,7 +353,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
     if (oldWidget.roomController != widget.roomController ||
         oldWidget.inboxRepository != widget.inboxRepository) {
-      _inboxCoordinator.sync();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _inboxCoordinator.sync();
+        }
+      });
     }
     if (oldWidget.roomController != widget.roomController) {
       oldWidget.roomController.removeListener(_onRoomControllerChanged);

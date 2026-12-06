@@ -472,6 +472,7 @@ List<InboxEntry> reconcileInboxWithRoom(
   };
   final matchedLiveIds = <String>{};
   final activeLiveTabs = <String>{};
+  final newlyLiveTabs = <String>{};
 
   for (final node in room.nodes) {
     if (!node.online) continue;
@@ -501,7 +502,8 @@ List<InboxEntry> reconcileInboxWithRoom(
       }
 
       matchedLiveIds.add(id);
-      activeLiveTabs.add('${node.name}:${agent.tab}');
+      final tabKey = '${node.name}:${agent.tab}';
+      activeLiveTabs.add(tabKey);
       final existing = byId[id];
       if (existing != null) {
         byId[id] = existing.copyWith(
@@ -518,6 +520,7 @@ List<InboxEntry> reconcileInboxWithRoom(
           clearResolvedAt: true,
         );
       } else {
+        newlyLiveTabs.add(tabKey);
         byId[id] = InboxEntry(
           id: id,
           nodeName: node.name,
@@ -541,13 +544,16 @@ List<InboxEntry> reconcileInboxWithRoom(
   for (final raw in byId.values) {
     var entry = raw;
     final isLive = matchedLiveIds.contains(entry.id);
-    if (!isLive && entry.resolvedAt == null) {
+    final wasUnresolved = raw.resolvedAt == null;
+    if (!isLive && wasUnresolved) {
       entry = entry.copyWith(resolvedAt: nowUtc);
     }
+    final tabKey = '${entry.nodeName}:${entry.tab}';
     if (!isLive &&
         entry.status != InboxItemStatus.archived &&
         entry.resolvedAt != null &&
-        activeLiveTabs.contains('${entry.nodeName}:${entry.tab}')) {
+        activeLiveTabs.contains(tabKey) &&
+        (newlyLiveTabs.contains(tabKey) || wasUnresolved)) {
       entry = entry.copyWith(
         status: InboxItemStatus.archived,
         archivedAt: nowUtc,
