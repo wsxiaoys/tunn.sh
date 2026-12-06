@@ -674,6 +674,19 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 			t.Fatal("session did not finish after hangup")
 		}
 	})
+
+	t.Run("reset_modes_disable_synchronized_output", func(t *testing.T) {
+		const disableSyncOutput = "\x1b[?2026l"
+		if !strings.Contains(protoResetModes, disableSyncOutput) {
+			t.Errorf("protoResetModes missing %q: %q", disableSyncOutput, protoResetModes)
+		}
+		if !strings.Contains(protoAttachReset, disableSyncOutput) {
+			t.Errorf("protoAttachReset missing %q: %q", disableSyncOutput, protoAttachReset)
+		}
+		if !strings.Contains(protoSwitchReset, disableSyncOutput) {
+			t.Errorf("protoSwitchReset missing %q: %q", disableSyncOutput, protoSwitchReset)
+		}
+	})
 }
 
 // TestRunProtoRetargetsOnNewTab verifies that tabAction("new") for rex updates

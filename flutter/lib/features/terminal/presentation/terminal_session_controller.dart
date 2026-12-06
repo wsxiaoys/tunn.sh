@@ -125,6 +125,7 @@ class TerminalSessionController extends ChangeNotifier {
   final TerminalKeyboardController keyboard;
   final Terminal terminal;
   final _outputFilter = TerminalStringSequenceFilter();
+  final _attachPreambleDetector = _AttachResetPreambleDetector();
   final Stopwatch _inputClock = Stopwatch()..start();
 
   late final RemoteGitBranchResolver _branchResolver;
@@ -154,6 +155,9 @@ class TerminalSessionController extends ChangeNotifier {
   int? _lastIosEnterOutputMs;
   bool _focused = false;
   bool _focusSentForConnection = false;
+  bool _pendingSilentReconnectReset = false;
+  bool _resetOnFirstStdout = false;
+  bool _wrotePreambleChunk = false;
   int _snapToBottomRevision = 0;
 
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
@@ -375,6 +379,7 @@ class TerminalSessionController extends ChangeNotifier {
 
     final generation = ++_connectionGeneration;
     _outputFilter.reset();
+    _disarmSilentReconnectReset();
     _setStatus(
       TerminalConnectionStatus.connecting,
       reason: _reconnect.isSilentReconnect ? 'reconnect' : 'connect',
@@ -408,8 +413,10 @@ class TerminalSessionController extends ChangeNotifier {
       _tunnelRouteListenable?.addListener(_handleTunnelRouteChanged);
 
       if (!_reconnect.isSilentReconnect) {
-        terminal.buffer.clear();
-        terminal.buffer.setCursor(0, 0);
+        _disarmSilentReconnectReset();
+        terminal.fullReset();
+      } else {
+        _armSilentReconnectReset();
       }
       if (kDebugMode) {
         debugPrint(
@@ -427,10 +434,7 @@ class TerminalSessionController extends ChangeNotifier {
       _stdoutSubscription = session.stdout
           .cast<List<int>>()
           .transform(const Utf8Decoder(allowMalformed: true))
-          .listen(
-            (chunk) => _writeTerminalOutput(_outputFilter.process(chunk)),
-            onError: _handleStreamError,
-          );
+          .listen(_handleStdout, onError: _handleStreamError);
       _stderrSubscription = session.stderr
           .cast<List<int>>()
           .transform(const Utf8Decoder(allowMalformed: true))
@@ -439,6 +443,7 @@ class TerminalSessionController extends ChangeNotifier {
         if (_status == TerminalConnectionStatus.connected &&
             !_reconnect.userDisconnected &&
             !_disconnecting) {
+          _disarmSilentReconnectReset();
           _setStatus(
             TerminalConnectionStatus.disconnected,
             reason: 'stream_closed',
@@ -480,6 +485,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _reconnect.onUserDisconnect();
+    _disarmSilentReconnectReset();
     _focused = false;
     _focusSentForConnection = false;
     if (_disconnecting ||
@@ -541,6 +547,7 @@ class TerminalSessionController extends ChangeNotifier {
   Future<void> _closeSession({String? reason}) async {
     _connectionGeneration += 1;
     _focusSentForConnection = false;
+    _disarmSilentReconnectReset();
 
     // Stop reporting a live session before the awaited work, so no listener can
     // observe "connected" with the session already gone.
@@ -756,6 +763,57 @@ class TerminalSessionController extends ChangeNotifier {
     return _isEnterOutput(data) ? _enterSequence.value : data;
   }
 
+  void _armSilentReconnectReset() {
+    _pendingSilentReconnectReset = true;
+    _resetOnFirstStdout = _ctrl.hadMuxer;
+    _wrotePreambleChunk = false;
+    _attachPreambleDetector.reset();
+  }
+
+  void _disarmSilentReconnectReset() {
+    _pendingSilentReconnectReset = false;
+    _resetOnFirstStdout = false;
+    _wrotePreambleChunk = false;
+    _attachPreambleDetector.reset();
+  }
+
+  void _handleStdout(String chunk) {
+    final filtered = _outputFilter.process(chunk);
+    if (filtered.isEmpty) {
+      return;
+    }
+    if (_pendingSilentReconnectReset) {
+      if (_resetOnFirstStdout || _ctrl.hadMuxer) {
+        _disarmSilentReconnectReset();
+        terminal.fullReset();
+      } else {
+        final shouldReset = _attachPreambleDetector.inspect(filtered);
+        if (shouldReset) {
+          final wroteEarlierChunk = _wrotePreambleChunk;
+          _disarmSilentReconnectReset();
+          if (wroteEarlierChunk) {
+            // An earlier control-only chunk of this preamble was already fed
+            // to `terminal.write` (e.g. `?1049h` or `?2004h` before a split
+            // `\x1b[2J`). Preserve modes/alt-screen/parser queue from that
+            // chunk and only clear stale pre-reconnect scrollback + inactive
+            // alt-buffer; the incoming `CSI 2 J` / `ESC c` clears the viewport.
+            terminal.mainBuffer.clearScrollback();
+            if (!terminal.isUsingAltBuffer) {
+              terminal.altBuffer.clear();
+            }
+          } else {
+            terminal.fullReset();
+          }
+        } else if (_attachPreambleDetector.isDone) {
+          _disarmSilentReconnectReset();
+        } else {
+          _wrotePreambleChunk = true;
+        }
+      }
+    }
+    _writeTerminalOutput(filtered);
+  }
+
   void _writeTerminalOutput(String data) {
     terminal.write(data);
     _ctrl.onTerminalOutput(data);
@@ -796,6 +854,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed || _status != TerminalConnectionStatus.connected) {
       return;
     }
+    _disarmSilentReconnectReset();
     _ctrl.stopPolling();
     _ctrl.clearStatus();
     unawaited(_resetFilesCache());
@@ -927,6 +986,7 @@ class TerminalSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _disarmSilentReconnectReset();
     _reconnect.dispose();
     _connectionGeneration += 1;
     _ctrl.dispose();
@@ -945,4 +1005,166 @@ class TerminalSessionController extends ChangeNotifier {
     keyboard.dispose();
     super.dispose();
   }
+}
+
+/// Inspects the leading control preamble of a silently reconnected stdout
+/// stream to detect a muxer attach full-screen reset (`CSI 2 J`, `CSI 3 J`, or
+/// `ESC c`) before any printable output appears.
+///
+/// Bounded to [_maxBudget] code units and stops immediately once any printable
+/// character is encountered, so a plain shell's output is never cleared and
+/// subsequent in-session `clear` commands are ignored.
+class _AttachResetPreambleDetector {
+  static const int _maxBudget = 512;
+
+  _PreambleState _state = _PreambleState.ground;
+  final StringBuffer _csiParams = StringBuffer();
+  bool _csiHasIntermediate = false;
+  int _inspectedUnits = 0;
+  bool _done = false;
+
+  bool get isDone => _done;
+
+  void reset() {
+    _state = _PreambleState.ground;
+    _csiParams.clear();
+    _csiHasIntermediate = false;
+    _inspectedUnits = 0;
+    _done = false;
+  }
+
+  bool inspect(String chunk) {
+    if (_done) {
+      return false;
+    }
+    for (var i = 0; i < chunk.length; i += 1) {
+      if (_inspectedUnits >= _maxBudget) {
+        _done = true;
+        return false;
+      }
+      _inspectedUnits += 1;
+      final code = chunk.codeUnitAt(i);
+      switch (_state) {
+        case _PreambleState.ground:
+          if (code == 0x1b) {
+            _state = _PreambleState.sawEsc;
+          } else if (code < 0x20 || code == 0x7f) {
+            // C0 control or DEL: stay in ground state.
+          } else {
+            _done = true;
+            return false;
+          }
+        case _PreambleState.sawEsc:
+          if (code == 0x63 /* c */) {
+            _done = true;
+            return true;
+          } else if (code == 0x5b /* [ */) {
+            _csiParams.clear();
+            _csiHasIntermediate = false;
+            _state = _PreambleState.csi;
+          } else if (code == 0x5d /* ] */) {
+            _state = _PreambleState.osc;
+          } else if (code == 0x50 /* P */ ||
+              code == 0x58 /* X */ ||
+              code == 0x5e /* ^ */ ||
+              code == 0x5f /* _ */) {
+            _state = _PreambleState.stringSeq;
+          } else if (code >= 0x20 && code <= 0x2f) {
+            _state = _PreambleState.escIntermediate;
+          } else if (code == 0x1b) {
+            _state = _PreambleState.sawEsc;
+          } else {
+            _state = _PreambleState.ground;
+          }
+        case _PreambleState.escIntermediate:
+          if (code >= 0x20 && code <= 0x2f) {
+            // Additional intermediate byte.
+          } else if (code == 0x1b) {
+            _state = _PreambleState.sawEsc;
+          } else if (code < 0x20) {
+            if (code == 0x18 || code == 0x1a) {
+              _state = _PreambleState.ground;
+            }
+          } else {
+            _state = _PreambleState.ground;
+          }
+        case _PreambleState.csi:
+          if (code >= 0x30 && code <= 0x3f) {
+            if (_csiParams.length < 16) {
+              _csiParams.writeCharCode(code);
+            }
+          } else if (code >= 0x20 && code <= 0x2f) {
+            _csiHasIntermediate = true;
+          } else if (code >= 0x40 && code <= 0x7e) {
+            final params = _csiParams.toString();
+            final hasIntermediate = _csiHasIntermediate;
+            _csiParams.clear();
+            _csiHasIntermediate = false;
+            _state = _PreambleState.ground;
+            if (code == 0x4a /* J */ &&
+                !hasIntermediate &&
+                (params == '2' || params == '3')) {
+              _done = true;
+              return true;
+            }
+          } else if (code == 0x1b) {
+            _csiParams.clear();
+            _csiHasIntermediate = false;
+            _state = _PreambleState.sawEsc;
+          } else if (code == 0x18 || code == 0x1a) {
+            _csiParams.clear();
+            _csiHasIntermediate = false;
+            _state = _PreambleState.ground;
+          }
+        case _PreambleState.osc:
+          if (code == 0x07 || code == 0x9c) {
+            _state = _PreambleState.ground;
+          } else if (code == 0x1b) {
+            _state = _PreambleState.oscSawEsc;
+          } else if (code == 0x18 || code == 0x1a) {
+            _state = _PreambleState.ground;
+          }
+        case _PreambleState.oscSawEsc:
+          if (code == 0x5c /* \ */ || code == 0x07) {
+            _state = _PreambleState.ground;
+          } else if (code == 0x1b) {
+            _state = _PreambleState.oscSawEsc;
+          } else if (code == 0x18 || code == 0x1a) {
+            _state = _PreambleState.ground;
+          } else {
+            _state = _PreambleState.osc;
+          }
+        case _PreambleState.stringSeq:
+          if (code == 0x9c) {
+            _state = _PreambleState.ground;
+          } else if (code == 0x1b) {
+            _state = _PreambleState.stringSeqSawEsc;
+          } else if (code == 0x18 || code == 0x1a) {
+            _state = _PreambleState.ground;
+          }
+        case _PreambleState.stringSeqSawEsc:
+          if (code == 0x5c /* \ */) {
+            _state = _PreambleState.ground;
+          } else if (code == 0x1b) {
+            _state = _PreambleState.stringSeqSawEsc;
+          } else if (code == 0x18 || code == 0x1a) {
+            _state = _PreambleState.ground;
+          } else {
+            _state = _PreambleState.stringSeq;
+          }
+      }
+    }
+    return false;
+  }
+}
+
+enum _PreambleState {
+  ground,
+  sawEsc,
+  escIntermediate,
+  csi,
+  osc,
+  oscSawEsc,
+  stringSeq,
+  stringSeqSawEsc,
 }

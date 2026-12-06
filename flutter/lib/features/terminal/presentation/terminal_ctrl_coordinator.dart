@@ -42,6 +42,10 @@ class TerminalCtrlCoordinator {
   String? _cwd;
   NodeStats? _nodeStats;
   String _muxer = '';
+  // Remembers whether live `tunn.ctrl:0` state reported a multiplexer across
+  // disconnect/reconnect cycles (not cleared by `clearStatus()`), so silent
+  // reconnect knows whether the remote node will replay muxer scrollback.
+  bool? _lastKnownHasMuxer;
   List<TerminalTab> _tabs = const [];
   List<TerminalTab> _snapshotTabs = const [];
   List<TermHarness> _harnesses = const [];
@@ -124,6 +128,12 @@ class TerminalCtrlCoordinator {
   }
 
   bool get hasMuxer => muxer.isNotEmpty || isUsingSnapshotTabs;
+
+  /// Whether this session is known to be backed by a multiplexer, preserved
+  /// across disconnect/reconnect cycles. Prefers the latest live [TermState]
+  /// when available, falling back to room snapshot agents before any live
+  /// state has been observed.
+  bool get hadMuxer => _lastKnownHasMuxer ?? _snapshotTabs.isNotEmpty;
 
   bool get hasTabs => hasMuxer && tabs.isNotEmpty;
 
@@ -360,6 +370,9 @@ class TerminalCtrlCoordinator {
     branchResolver.reset();
     _nodeStats = null;
     _muxer = '';
+    // Intentionally preserve `_lastKnownHasMuxer` across disconnects so a
+    // subsequent silent reconnect still knows whether the session is
+    // muxer-backed before the first live `TermState` poll lands.
     _tabs = const [];
     _harnesses = const [];
     _hasLiveState = false;
@@ -539,6 +552,7 @@ class TerminalCtrlCoordinator {
       _nodeStats = stats;
       changed = true;
     }
+    _lastKnownHasMuxer = state.muxer.isNotEmpty;
     if (state.muxer != _muxer) {
       _muxer = state.muxer;
       changed = true;
