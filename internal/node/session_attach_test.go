@@ -572,7 +572,7 @@ func TestSessionTabActionSkipsNoOpAttachRestart(t *testing.T) {
 				cmd:            cmd,
 				done:           make(chan struct{}),
 				attachSwitch:   switchCh,
-				attachRetarget: tuiosMuxer{},
+				attachRetarget: tuiosRetargeter(t),
 				attachCmd:      "tuios -s work pane-view -w win-1",
 			}
 
@@ -610,7 +610,7 @@ func TestSessionTabActionSkipsNoOpAttachRestart(t *testing.T) {
 			ch:             discardSSHChannel{},
 			done:           make(chan struct{}),
 			attachSwitch:   switchCh,
-			attachRetarget: tuiosMuxer{},
+			attachRetarget: tuiosRetargeter(t),
 			attachCmd:      "tuios -s work pane-view -w win-1",
 		}
 
