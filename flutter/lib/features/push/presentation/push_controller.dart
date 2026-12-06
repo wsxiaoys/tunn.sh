@@ -42,6 +42,7 @@ class PushController extends ChangeNotifier {
   String? _token;
   String _env = 'prod';
   bool _permissionRequested = false;
+  bool _permissionInFlight = false;
   bool _statusCheckedForPaired = false;
   bool _deniedHintDismissed = false;
   bool _initialNotificationChecked = false;
@@ -244,8 +245,10 @@ class PushController extends ChangeNotifier {
     if (!_isPaired) return;
 
     if (_authorizationStatus == PushAuthorizationStatus.notDetermined &&
-        !_permissionRequested) {
+        !_permissionRequested &&
+        !_permissionInFlight) {
       _permissionRequested = true;
+      _permissionInFlight = true;
       try {
         final result = await _pushService.requestPermission();
         if (_disposed) return;
@@ -256,6 +259,8 @@ class PushController extends ChangeNotifier {
         }
       } catch (error) {
         debugPrint('push: requestPermission failed: $error');
+      } finally {
+        _permissionInFlight = false;
       }
       return;
     }
@@ -263,15 +268,17 @@ class PushController extends ChangeNotifier {
     if (_authorizationStatus.isAuthorized) {
       if (_token != null) {
         await _registerCurrentToken(force: forceRegister);
-      } else if (!_permissionRequested) {
+      } else if (!_permissionInFlight) {
         // Already authorized on iOS: calling requestPermission() does not
         // prompt and asks UIApplication to deliver the current APNs token via
         // onToken.
-        _permissionRequested = true;
+        _permissionInFlight = true;
         try {
           await _pushService.requestPermission();
         } catch (error) {
           debugPrint('push: requestPermission token refresh failed: $error');
+        } finally {
+          _permissionInFlight = false;
         }
       }
     }

@@ -558,5 +558,88 @@ void main() {
         expect(attempts, 2);
       },
     );
+
+    test(
+      'initial denial followed by Settings re-enable re-requests APNs registration on foreground resume',
+      () async {
+        final identity = _realEd25519Identity();
+        final repo = InMemoryRoomRepository(
+          identity: identity,
+          relay: const RelayConfig(host: 'tunn.sh', port: 22),
+          paired: true,
+        );
+        final room = const RoomInfo(room: 'room-1', self: 'ios', nodes: []);
+        final roomController = RoomController(repo, _StaticRoomClient(room));
+        final pushService = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.notDetermined,
+            env: 'sandbox',
+          ),
+          permissionResult: const PushPermissionResult(
+            granted: false,
+            status: PushAuthorizationStatus.denied,
+          ),
+        );
+        final execCalls = <String>[];
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String user,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                execCalls.add(cmd);
+                return '{"ok":true,"stdout":""}';
+              },
+        );
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(pushService.requestPermissionCalls, 1);
+        expect(pushController.authorizationStatus, PushAuthorizationStatus.denied);
+        expect(execCalls, isEmpty);
+
+        // User enables notifications in iOS Settings and returns to the app:
+        // status is now authorized, but APNs has not delivered a token yet.
+        pushService.status = const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          env: 'sandbox',
+          token: null,
+        );
+        pushService.permissionResult = const PushPermissionResult(
+          granted: true,
+          status: PushAuthorizationStatus.authorized,
+        );
+
+        await pushController.handleForegroundResume();
+
+        expect(pushService.requestPermissionCalls, 2);
+
+        // Native requestPermission() triggers registerForRemoteNotifications()
+        // which delivers the APNs token via onToken.
+        pushService.tokenController.add(
+          const PushTokenEvent(token: 'feedface12345678', env: 'sandbox'),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(execCalls, [
+          'push register --platform ios --env sandbox --token feedface12345678',
+        ]);
+      },
+    );
   });
 }

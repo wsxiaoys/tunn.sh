@@ -112,6 +112,16 @@ class _StaticRoomClient implements RoomClient {
   }) async => room;
 }
 
+class _CompleterRoomClient implements RoomClient {
+  final Completer<RoomInfo> completer = Completer<RoomInfo>();
+
+  @override
+  Future<RoomInfo> fetchRoom({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) => completer.future;
+}
+
 RoomIdentity _makeIdentity() {
   final generated = const Dartssh2SshKeyService().generateEd25519(
     comment: 'tunn-ios',
@@ -141,14 +151,21 @@ void main() {
     WidgetTester tester, {
     required RoomInfo room,
     required FakePushService pushService,
+    RoomInfo? cachedRoom,
+    RoomClient? roomClient,
+    bool settle = true,
   }) async {
     final identity = _makeIdentity();
     final repo = InMemoryRoomRepository(
       identity: identity,
       relay: const RelayConfig(host: 'tunn.sh', port: 22),
       paired: true,
+      cachedRoom: cachedRoom,
     );
-    final roomController = RoomController(repo, _StaticRoomClient(room));
+    final roomController = RoomController(
+      repo,
+      roomClient ?? _StaticRoomClient(room),
+    );
     final terminalRepo = _RecordingTerminalRepo();
     final workspaceController = TerminalWorkspaceController(
       terminalRepo,
@@ -195,7 +212,12 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    if (settle) {
+      await tester.pumpAndSettle();
+    } else {
+      await tester.pump();
+      await tester.pump();
+    }
 
     return (
       roomController: roomController,
@@ -406,6 +428,143 @@ void main() {
       // Native willPresent owns foreground suppression: Dart must not issue
       // any clearDeliveredNotifications call for a foreground alert.
       expect(pushService.clearedDeliveries, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'cold-launch tap waits through connecting with stale cached room and routes to live online node',
+    (tester) async {
+      const staleCachedRoom = RoomInfo(
+        room: 'room-1',
+        self: 'ios',
+        nodes: [RoomNode(name: 'gpu', online: false)],
+      );
+      const liveRoom = RoomInfo(
+        room: 'room-1',
+        self: 'ios',
+        nodes: [
+          RoomNode(
+            name: 'gpu',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-7',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  since: '2026-12-06T12:00:00Z',
+                ),
+                title: 'claude',
+              ),
+            ],
+          ),
+        ],
+      );
+      final roomClient = _CompleterRoomClient();
+      final pushService = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          env: 'prod',
+        ),
+        initialNotification: const PushTapPayload(
+          node: 'gpu',
+          tab: 'tab-7',
+          state: 'blocked',
+          since: '2026-12-06T12:00:00Z',
+        ),
+      );
+      final harness = await pumpShell(
+        tester,
+        room: liveRoom,
+        cachedRoom: staleCachedRoom,
+        roomClient: roomClient,
+        pushService: pushService,
+        settle: false,
+      );
+      addTearDown(() {
+        harness.pushController.dispose();
+        harness.roomController.dispose();
+        harness.workspaceController.dispose();
+        harness.pushService.dispose();
+      });
+
+      // Stale cached room is loaded while the live fetch is still connecting:
+      // the pending tap must wait rather than misrouting against stale state.
+      expect(harness.roomController.status, RoomStatus.connecting);
+      expect(harness.roomController.room, isNotNull);
+      expect(harness.terminalRepo.openedHosts, isEmpty);
+      expect(pushService.clearedDeliveries, isEmpty);
+
+      // Deliver the live room; the tap now flushes and opens the live terminal.
+      roomClient.completer.complete(liveRoom);
+      await tester.pumpAndSettle();
+
+      expect(harness.roomController.status, RoomStatus.ready);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(harness.terminalRepo.openedHosts.map((h) => h.name), ['gpu']);
+      expect(harness.terminalRepo.sessions.single.selectedTabs, ['tab-7']);
+      expect(pushService.clearedDeliveries, [
+        {'node': 'gpu', 'tab': 'tab-7'},
+      ]);
+    },
+  );
+
+  testWidgets(
+    'cold-launch tap waits through connecting and falls back to Inbox when cached node is offline in live room',
+    (tester) async {
+      const staleCachedRoom = RoomInfo(
+        room: 'room-1',
+        self: 'ios',
+        nodes: [RoomNode(name: 'gpu', online: true)],
+      );
+      const liveRoom = RoomInfo(
+        room: 'room-1',
+        self: 'ios',
+        nodes: [RoomNode(name: 'gpu', online: false)],
+      );
+      final roomClient = _CompleterRoomClient();
+      final pushService = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          env: 'prod',
+        ),
+        initialNotification: const PushTapPayload(
+          node: 'gpu',
+          tab: 'tab-7',
+          state: 'blocked',
+          since: '2026-12-06T12:00:00Z',
+        ),
+      );
+      final harness = await pumpShell(
+        tester,
+        room: liveRoom,
+        cachedRoom: staleCachedRoom,
+        roomClient: roomClient,
+        pushService: pushService,
+        settle: false,
+      );
+      addTearDown(() {
+        harness.pushController.dispose();
+        harness.roomController.dispose();
+        harness.workspaceController.dispose();
+        harness.pushService.dispose();
+      });
+
+      expect(harness.roomController.status, RoomStatus.connecting);
+      expect(harness.roomController.room, isNotNull);
+      expect(harness.terminalRepo.openedHosts, isEmpty);
+      expect(pushService.clearedDeliveries, isEmpty);
+
+      roomClient.completer.complete(liveRoom);
+      await tester.pumpAndSettle();
+
+      expect(harness.roomController.status, RoomStatus.ready);
+      expect(find.byType(TerminalPage), findsNothing);
+      expect(find.text('Inbox'), findsWidgets);
+      expect(harness.terminalRepo.openedHosts, isEmpty);
+      expect(pushService.clearedDeliveries, [
+        {'node': 'gpu', 'tab': 'tab-7'},
+      ]);
     },
   );
 }

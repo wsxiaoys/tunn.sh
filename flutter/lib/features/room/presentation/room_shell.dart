@@ -648,9 +648,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       return;
     }
     final status = widget.roomController.status;
-    final room = widget.roomController.room;
-    if (status == RoomStatus.loading ||
-        (status == RoomStatus.connecting && room == null)) {
+    if (status == RoomStatus.loading || status == RoomStatus.connecting) {
       return;
     }
     _pendingPushTap = null;
