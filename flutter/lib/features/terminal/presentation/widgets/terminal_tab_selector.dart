@@ -405,8 +405,8 @@ enum _TabSelectorView { tabs, newTab, browseFolder }
 /// 1. The live tab list (grouped by workspace/folder when present) with a
 ///    persistent bottom quick-launch bar (`Shell`, default agent, `New in…`).
 /// 2. The New tab view: flat launch-target chips (`Shell` + installed agents),
-///    directory input / recent folder chips (for cwd-capable muxers), and
-///    native workspace chips (`herdr`, `tuios`).
+///    directory input / recent folder chips (when a muxer is attached), and an
+///    optional initial prompt field.
 /// 3. The SFTP folder browser backed by [TerminalSessionController.filesCache].
 class TerminalTabSelectorSheet extends StatefulWidget {
   const TerminalTabSelectorSheet({
