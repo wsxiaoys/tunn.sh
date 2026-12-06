@@ -73,6 +73,7 @@ class SshClientFactory {
     }
     final target = tunnTargetForHost(
       host.host.trim(),
+      relayHost: relay.host,
       relayPort: relay.port,
       port: host.port,
       relayHostKey: relay.hostKey,
