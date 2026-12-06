@@ -48,7 +48,11 @@ const (
 	// to end for authorized recipients and sent on connect, recipient change,
 	// and whenever the snapshot changes. An old server ignores it.
 	TypeAgents = "agents"
-	TypeError  = "error" // server → node, fatal; the server hangs up
+	// TypeAlert is a node → server one-shot, end-to-end encrypted and
+	// host-signed agent alert (Msg.Alert). Node → server only; an old server
+	// ignores an unknown type.
+	TypeAlert = "alert"
+	TypeError = "error" // server → node, fatal; the server hangs up
 )
 
 // Candidate is one way to reach a node directly, as the node reports it in
@@ -71,6 +75,15 @@ type AgentsBlob struct {
 	CT   string            `json:"ct"`
 	Sig  string            `json:"sig"`
 	Keys map[string]string `json:"keys"`
+}
+
+// AlertEnvelope is an end-to-end encrypted, host-signed one-shot alert carried
+// in TypeAlert. It mirrors AgentsBlob: the edge relays it without reading it.
+type AlertEnvelope struct {
+	ID   string            `json:"id"`   // opaque dedup/collapse ID, <= 64 bytes
+	CT   string            `json:"ct"`   // base64(nonce || chacha20poly1305(plaintext))
+	Sig  string            `json:"sig"`  // base64(ed25519.Sign(hostPriv, "tunn-alert-v1:"+roomID+":"+id+":"+ct))
+	Keys map[string]string `json:"keys"` // recipientFP -> base64(ephX25519Pub || nonce || chacha20poly1305(dek))
 }
 
 // Msg is one control message. Fields are used depending on Type.
@@ -112,9 +125,10 @@ type Msg struct {
 	// inner SSH session on this node.
 	AuthorizedKeys []string `json:"authorized_keys,omitempty"`
 
-	// agents (node → server live sealed agent snapshot)
-	Seq  uint64      `json:"seq,omitempty"`
-	Blob *AgentsBlob `json:"blob,omitempty"`
+	// agents (node → server live sealed agent snapshot and one-shot alerts)
+	Seq   uint64         `json:"seq,omitempty"`
+	Blob  *AgentsBlob    `json:"blob,omitempty"`
+	Alert *AlertEnvelope `json:"alert,omitempty"`
 
 	// error
 	Error string `json:"error,omitempty"`

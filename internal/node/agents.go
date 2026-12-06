@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math/big"
 	"sync"
 	"time"
 
@@ -52,15 +51,18 @@ type agentObserver struct {
 	ctrlMu     sync.Mutex
 	ctrl       *proto.Conn
 	roomID     string
+	nodeName   string
 	recipients map[string]ed25519.PublicKey
 
 	connectCh chan struct{}
 
 	// Owned exclusively by serve() once running.
-	since    map[string]agentSince
-	lastSent []proto.Agent
-	haveSent bool
-	seq      uint64
+	since        map[string]agentSince
+	lastSent     []proto.Agent
+	haveSent     bool
+	seq          uint64
+	seenAlerts   map[string]string
+	alertsSeeded bool
 }
 
 func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) *agentObserver {
@@ -74,6 +76,7 @@ func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) 
 		recipients: map[string]ed25519.PublicKey{},
 		connectCh:  make(chan struct{}, 1),
 		since:      map[string]agentSince{},
+		seenAlerts: map[string]string{},
 	}
 	o.sample = func(ctx context.Context) ([]Tab, error) {
 		return sampleMuxerTabs(ctx, o.shell)
@@ -108,14 +111,15 @@ func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
 	return tabs, nil
 }
 
-// setRoom records the room ID from the node's welcome message so every sealed
-// agent snapshot is signed over roomID + ":" + ct.
-func (o *agentObserver) setRoom(roomID string) {
+// setRoom records the room ID and node name from the node's welcome message so
+// sealed agent snapshots and one-shot alerts bind to them.
+func (o *agentObserver) setRoom(roomID, nodeName string) {
 	if o == nil {
 		return
 	}
 	o.ctrlMu.Lock()
 	o.roomID = roomID
+	o.nodeName = nodeName
 	o.ctrlMu.Unlock()
 }
 
@@ -165,59 +169,20 @@ func (o *agentObserver) control() *proto.Conn {
 	return o.ctrl
 }
 
-func (o *agentObserver) snapshotMeta() (*proto.Conn, string, map[string]ed25519.PublicKey) {
+func (o *agentObserver) snapshotMeta() (*proto.Conn, string, string, map[string]ed25519.PublicKey) {
 	o.ctrlMu.Lock()
 	defer o.ctrlMu.Unlock()
 	if o.ctrl == nil {
-		return nil, "", nil
+		return nil, "", "", nil
 	}
 	cp := make(map[string]ed25519.PublicKey, len(o.recipients))
 	maps.Copy(cp, o.recipients)
-	return o.ctrl, o.roomID, cp
+	return o.ctrl, o.roomID, o.nodeName, cp
 }
 
-var (
-	// curve25519P is the Curve25519 prime 2^255 - 19.
-	curve25519P = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
-	bigOne      = big.NewInt(1)
-)
-
-// ed25519PubToX25519 converts an Ed25519 public key to its birationally
-// equivalent Curve25519 (X25519) public key via u = (1 + y) / (1 - y) mod p.
-// Returns false for invalid lengths or degenerate/low-order keys (y ≡ 1 mod p,
-// where 1 - y has no modular inverse) instead of panicking.
+// ed25519PubToX25519 delegates to proto.Ed25519PubToX25519.
 func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
-	if len(pub) != ed25519.PublicKeySize {
-		return [32]byte{}, false
-	}
-	var yLE [32]byte
-	copy(yLE[:], pub)
-	yLE[31] &^= 0x80 // clear sign bit
-
-	var yBE [32]byte
-	for i := range 32 {
-		yBE[i] = yLE[31-i]
-	}
-	y := new(big.Int).SetBytes(yBE[:])
-
-	den := new(big.Int).Sub(bigOne, y)
-	den.Mod(den, curve25519P)
-	inv := new(big.Int).ModInverse(den, curve25519P)
-	if inv == nil {
-		return [32]byte{}, false
-	}
-	num := new(big.Int).Add(bigOne, y)
-	num.Mod(num, curve25519P)
-
-	u := new(big.Int).Mul(num, inv)
-	u.Mod(u, curve25519P)
-
-	var uBE, uLE [32]byte
-	u.FillBytes(uBE[:])
-	for i := range 32 {
-		uLE[i] = uBE[31-i]
-	}
-	return uLE, true
+	return proto.Ed25519PubToX25519(pub)
 }
 
 // sealAgentsBlob sanitizes snap, marshals {"agents": sanitized}, seals it with
@@ -406,7 +371,7 @@ func (o *agentObserver) serve(ctx context.Context) {
 	}
 
 	send := func(snap []proto.Agent) {
-		ctrl, roomID, recipients := o.snapshotMeta()
+		ctrl, roomID, _, recipients := o.snapshotMeta()
 		if ctrl == nil || len(o.hostPriv) != ed25519.PrivateKeySize {
 			return
 		}
@@ -449,8 +414,12 @@ func (o *agentObserver) serve(ctx context.Context) {
 			// transiently, clear haveSent so the next successful tick sends.
 			stopDebounce()
 			o.haveSent = false
+			if o.control() == nil {
+				continue
+			}
 			if snap, ok := poll(); ok {
 				send(snap)
+				o.sendAlerts(o.collectAlerts(snap))
 			}
 
 		case <-ticker.C:
@@ -461,6 +430,7 @@ func (o *agentObserver) serve(ctx context.Context) {
 			if !ok {
 				continue
 			}
+			o.sendAlerts(o.collectAlerts(snap))
 			if o.haveSent && proto.AgentsEqual(snap, o.lastSent) {
 				// Snapshot reverted to what was last sent: cancel any pending
 				// debounced publish.

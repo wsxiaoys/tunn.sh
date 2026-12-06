@@ -189,7 +189,7 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 	const roomID = "test-room-1"
 
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID)
+	obs.setRoom(roomID, "test-node")
 	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 40 * time.Millisecond
@@ -295,7 +295,7 @@ func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
 	const roomID = "test-room-2"
 
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID)
+	obs.setRoom(roomID, "test-node")
 	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 30 * time.Millisecond
@@ -416,7 +416,7 @@ func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
 	const roomID = "test-room-3"
 
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID)
+	obs.setRoom(roomID, "test-node")
 	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 30 * time.Millisecond
@@ -614,7 +614,7 @@ func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
 	}()
 
 	// Handshake order: setRoom + setKeys BEFORE setControl.
-	obs.setRoom(roomID)
+	obs.setRoom(roomID, "test-node")
 	srv.setKeys([]string{recip1Line, rsaLine})
 	obs.setControl(clientCtrl)
 
@@ -862,7 +862,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	logW := &lockedWriter{mu: &logMu, buf: &logBuf}
 
 	obs := newAgentObserver("herdr", hostPriv, logW)
-	obs.setRoom(roomID)
+	obs.setRoom(roomID, "test-node")
 	obs.setRecipients(manyRecips)
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 20 * time.Millisecond
@@ -1037,7 +1037,7 @@ func TestAgentObserverProgressDeduplication(t *testing.T) {
 	const roomID = "prog-room-1"
 
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
-	obs.setRoom(roomID)
+	obs.setRoom(roomID, "test-node")
 	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 30 * time.Millisecond
