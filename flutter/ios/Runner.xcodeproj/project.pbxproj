@@ -22,6 +22,7 @@
 		78F100152EC4000100C636F1 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100032EC4000100C636F1 /* NotificationService.swift */; };
 		78F100162EC4000100C636F1 /* AlertEnvelopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */; };
 		78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100022EC4000100C636F1 /* PushKeychainStore.swift */; };
+		78F100442EC4000100C636F1 /* PushAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100012EC4000100C636F1 /* PushAlert.swift */; };
 		78F100182EC4000100C636F1 /* PushKeychainStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */; };
 		78F100172EC4000100C636F1 /* NotificationService.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F100062EC4000100C636F1 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
@@ -404,6 +405,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				7884E8812EC3CC0700C636F5 /* TunnBrowserWebView.swift in Sources */,
+				78F100442EC4000100C636F1 /* PushAlert.swift in Sources */,
 				78F100132EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
