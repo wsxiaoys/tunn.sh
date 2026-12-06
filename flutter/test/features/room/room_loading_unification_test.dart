@@ -12,6 +12,7 @@ import 'package:conduit/features/room/data/pairing_client.dart';
 import 'package:conduit/features/room/data/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/inbox_page.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
@@ -58,6 +59,11 @@ class _ScriptedSocket implements PairingSocket {
   }
 
   void push(Map<String, Object?> m) => server.add(jsonEncode(m));
+}
+
+class _HangingRoomRepository extends InMemoryRoomRepository {
+  @override
+  Future<RelayConfig> loadRelay() => Completer<RelayConfig>().future;
 }
 
 void main() {
@@ -322,6 +328,106 @@ void main() {
           await tester.pump(const Duration(milliseconds: 20));
         }
         expect(find.byType(OnboardingPage), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'RoomPage and InboxPage suppress AppBar refresh spinner while room is null and loading',
+      (tester) async {
+        final repo = InMemoryRoomRepository(paired: true);
+        await repo.createIdentity();
+        final client = FakeRoomClient()..gate = Completer<void>();
+        final controller = RoomController(repo, client);
+        unawaited(controller.init());
+        final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        addTearDown(ws.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomPage(
+              controller: controller,
+              workspace: ws,
+              palette: AppPalette.tunn,
+              onOpenTerminal: (_, {String? initialTabId}) {},
+              onOpenAppearance: () {},
+              onOpenRoomInfo: () {},
+              onLock: () {},
+              onDisconnect: () {},
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(controller.room, isNull);
+        expect(controller.status, RoomStatus.connecting);
+        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('room-appbar-refresh')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsNothing,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: InboxPage(
+              controller: controller,
+              workspace: ws,
+              palette: AppPalette.tunn,
+              ackedSince: const {},
+              onAck: (_) {},
+              onOpenTerminal: (_, {String? initialTabId}) {},
+              onOpenRoomTab: () {},
+              onOpenAppearance: () {},
+              onLock: () {},
+              onDisconnect: () {},
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('room-appbar-refresh')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'RoomShell uses unified TunnSurfaceOverlay in RoomStatus.loading before connecting',
+      (tester) async {
+        final controller = RoomController(
+          _HangingRoomRepository(),
+          FakeRoomClient(),
+        );
+        final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
+        addTearDown(ws.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RoomShell(
+              roomController: controller,
+              terminalRepository: NoNetworkTerminalRepository(),
+              workspaceController: ws,
+              themeController: ThemeController(InMemoryThemePreferences()),
+              lockController: AppLockController(AlwaysAuthenticates()),
+              sftpRepository: NoNetworkSftpRepository(),
+              browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(controller.status, RoomStatus.loading);
+        expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
       },
     );
   });

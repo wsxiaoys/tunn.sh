@@ -538,7 +538,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         switch (controller.status) {
           case RoomStatus.loading:
             return const Scaffold(
-              body: Center(child: CircularProgressIndicator()),
+              body: TunnSurfaceOverlay(loading: true, title: ''),
             );
           case RoomStatus.needsSetup:
             return OnboardingPage(

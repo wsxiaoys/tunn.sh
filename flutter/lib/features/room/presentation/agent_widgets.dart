@@ -216,7 +216,9 @@ List<Widget> buildRoomAppBarActions({
         key: const ValueKey('room-appbar-refresh'),
         tooltip: 'Refresh',
         busy: controller.status == RoomStatus.connecting,
-        suppressed: controller.refreshTrigger == RefreshTrigger.pull,
+        suppressed:
+            controller.refreshTrigger == RefreshTrigger.pull ||
+            controller.room == null,
         onPressed: controller.refresh,
       ),
     ),

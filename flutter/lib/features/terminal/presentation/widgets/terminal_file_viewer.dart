@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:flutter/material.dart';
@@ -70,6 +71,7 @@ class TerminalFileViewer extends StatefulWidget {
     required this.onBack,
     required this.onInsert,
     this.onOpenLink,
+    this.linkReconnecting = false,
     super.key,
   });
 
@@ -89,6 +91,10 @@ class TerminalFileViewer extends StatefulWidget {
 
   /// Opens a link tapped in a rendered document; null leaves links inert.
   final ValueChanged<String>? onOpenLink;
+
+  /// Whether the underlying terminal session's resume link is currently
+  /// reconnecting, surfaced as causal copy while the file is loading.
+  final bool linkReconnecting;
 
   @override
   State<TerminalFileViewer> createState() => _TerminalFileViewerState();
@@ -226,9 +232,22 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           children: [
             _viewerHeader(context, text != null),
             Expanded(
-              child: SingleChildScrollView(
-                child: _viewerBody(context, rendered: rendered),
-              ),
+              child: _phase == _ViewerPhase.loading
+                  ? TunnSurfaceOverlay(
+                      loading: true,
+                      spinnerColor: palette.accentFor(brightness),
+                      title: widget.linkReconnecting
+                          ? 'Waiting for link to reconnect…'
+                          : '',
+                      titleStyle: TextStyle(
+                        color: palette.mutedForegroundFor(brightness),
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    )
+                  : SingleChildScrollView(
+                      child: _viewerBody(context, rendered: rendered),
+                    ),
             ),
           ],
         ),
@@ -321,10 +340,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
     final brightness = widget.brightness;
     switch (_phase) {
       case _ViewerPhase.loading:
-        return const Padding(
-          padding: EdgeInsets.all(32),
-          child: Center(child: CircularProgressIndicator()),
-        );
+        return const SizedBox.shrink();
       case _ViewerPhase.error:
         return _Notice(
           palette: palette,
@@ -411,6 +427,7 @@ class TerminalDiffView extends StatelessWidget {
     required this.brightness,
     required this.onBack,
     required this.onInsert,
+    this.linkReconnecting = false,
     super.key,
   });
 
@@ -425,6 +442,10 @@ class TerminalDiffView extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onBack;
   final ValueChanged<String> onInsert;
+
+  /// Whether the underlying terminal session's resume link is currently
+  /// reconnecting, surfaced as causal copy while `git diff` is loading.
+  final bool linkReconnecting;
 
   @override
   Widget build(BuildContext context) {
@@ -490,12 +511,17 @@ class TerminalDiffView extends StatelessWidget {
             ),
             Expanded(
               child: text == null
-                  ? const Padding(
-                      key: ValueKey('terminal-diff-loading'),
-                      padding: EdgeInsets.all(32),
-                      child: Align(
-                        alignment: Alignment.topCenter,
-                        child: CircularProgressIndicator(),
+                  ? TunnSurfaceOverlay(
+                      key: const ValueKey('terminal-diff-loading'),
+                      loading: true,
+                      spinnerColor: palette.accentFor(brightness),
+                      title: linkReconnecting
+                          ? 'Waiting for link to reconnect…'
+                          : '',
+                      titleStyle: TextStyle(
+                        color: palette.mutedForegroundFor(brightness),
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
                       ),
                     )
                   : _diffBody(text, foreground),

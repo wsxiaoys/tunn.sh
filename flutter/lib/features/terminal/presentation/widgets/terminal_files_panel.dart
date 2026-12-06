@@ -567,6 +567,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
           _diffPath = null;
         }),
         onInsert: _insertPath,
+        linkReconnecting: widget.session.linkReconnecting,
       );
     }
     final viewing = _viewing;
@@ -582,6 +583,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         onBack: () => setState(() => _viewing = null),
         onInsert: _insertPath,
         onOpenLink: widget.onOpenLink,
+        linkReconnecting: widget.session.linkReconnecting,
       );
     }
     return Material(

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
@@ -80,6 +81,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
   bool _creatingFolder = false;
   bool _mkdirBusy = false;
   String? _mkdirError;
+  bool _wasLinkReconnecting = false;
   final TextEditingController _mkdirController = TextEditingController();
 
   TerminalFilesCache get _cache => widget.session.filesCache;
@@ -100,13 +102,26 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
     } else {
       _busy = true;
     }
+    _wasLinkReconnecting = widget.session.linkReconnecting;
+    widget.session.addListener(_onSessionChanged);
     unawaited(_init());
   }
 
   @override
   void dispose() {
+    widget.session.removeListener(_onSessionChanged);
     _mkdirController.dispose();
     super.dispose();
+  }
+
+  void _onSessionChanged() {
+    final reconnecting = widget.session.linkReconnecting;
+    if (reconnecting != _wasLinkReconnecting) {
+      _wasLinkReconnecting = reconnecting;
+      if (mounted) {
+        setState(() {});
+      }
+    }
   }
 
   Future<void> _init() async {
@@ -482,9 +497,16 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
     final muted = palette.mutedForegroundFor(brightness);
 
     if (_busy && _entries == null) {
-      return const Padding(
-        padding: EdgeInsets.all(28),
-        child: Center(child: CircularProgressIndicator()),
+      final waitingOnLink = widget.session.linkReconnecting;
+      return TunnSurfaceOverlay(
+        loading: true,
+        spinnerColor: palette.accentFor(brightness),
+        title: waitingOnLink ? 'Waiting for link to reconnect…' : '',
+        titleStyle: TextStyle(
+          color: muted,
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
       );
     }
     if (_error != null) {
