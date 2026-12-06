@@ -12,14 +12,11 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 /// [BrowserWorkspaceController].
 class SocksSyncCoordinator {
   SocksSyncCoordinator({
-    required RoomController roomController,
-    required BrowserWorkspaceController browserWorkspace,
-    BrowserSocksProxy? socksProxy,
-    String relayHostKey = '',
-  }) : _roomController = roomController,
-       _browserWorkspace = browserWorkspace,
-       _socksProxy = socksProxy,
-       _relayHostKey = relayHostKey;
+    required this._roomController,
+    required this._browserWorkspace,
+    this._socksProxy,
+    this._relayHostKey = '',
+  });
 
   RoomController _roomController;
   BrowserWorkspaceController _browserWorkspace;
@@ -56,6 +53,7 @@ class SocksSyncCoordinator {
       // even when this build has no embedded engine (socksProxy == null).
       _socksProxy?.stop();
       _socksNodesSynced = null;
+      _browserWorkspace.resetProxy();
       unawaited(_browserWorkspace.closeAllTabs());
       return;
     }
@@ -110,13 +108,16 @@ class SocksSyncCoordinator {
     unawaited(_browserWorkspace.updateProxyEndpoint(endpoint));
   }
 
-  /// Stops the proxy (if running) and clears the synced node cache.
+  /// Stops the proxy (if running), clears the synced node cache, and resets
+  /// [BrowserWorkspaceController]'s cached proxy state so a future open
+  /// restarts the listener cleanly.
   void stopProxy() {
     final proxy = _socksProxy;
     if (proxy != null && proxy.isRunning) {
       proxy.stop();
     }
     _socksNodesSynced = null;
+    _browserWorkspace.resetProxy();
   }
 
   void dispose() {

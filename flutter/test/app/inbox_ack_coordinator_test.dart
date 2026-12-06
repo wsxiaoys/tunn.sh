@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:conduit/app/inbox_ack_coordinator.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
+import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -63,6 +66,21 @@ class _SingleSessionRepo implements SshTerminalRepository {
     required int columns,
     required int rows,
   }) async => session;
+}
+
+class _DelayedAckRepository implements InboxAckRepository {
+  _DelayedAckRepository(this.loadCompleter);
+
+  final Completer<Map<String, String>> loadCompleter;
+  final List<Map<String, String>> saved = <Map<String, String>>[];
+
+  @override
+  Future<Map<String, String>> load(String roomId) => loadCompleter.future;
+
+  @override
+  Future<void> save(String roomId, Map<String, String> ackedSince) async {
+    saved.add(Map<String, String>.from(ackedSince));
+  }
 }
 
 void main() {
@@ -240,6 +258,80 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
       coordinator.maybeAutoAckViewedDoneTab();
       expect(coordinator.ackedSince, {'mac:tab-done': '2026-01-01T00:00:00Z'});
+    },
+  );
+
+  test(
+    'manual ack racing with in-flight repo.load preserves and persists both acks',
+    () async {
+      const node = RoomNode(
+        name: 'mac',
+        online: true,
+        agents: [
+          RoomAgent(
+            tab: 'tab-1',
+            title: 'First',
+            since: '2026-01-01T00:00:00Z',
+            status: AgentStatus(
+              state: AgentState.done,
+              since: '2026-01-01T00:00:00Z',
+            ),
+          ),
+          RoomAgent(
+            tab: 'tab-2',
+            title: 'Second',
+            since: '2026-01-01T00:01:00Z',
+            status: AgentStatus(
+              state: AgentState.done,
+              since: '2026-01-01T00:01:00Z',
+            ),
+          ),
+        ],
+      );
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(room: 'room-1', self: 'phone', nodes: [node]),
+        ),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final loadCompleter = Completer<Map<String, String>>();
+      final repo = _DelayedAckRepository(loadCompleter);
+      final coordinator = InboxAckCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+      );
+      addTearDown(coordinator.dispose);
+
+      // Start async load (in flight).
+      coordinator.sync();
+      // User manually acks tab-2 before load completes.
+      coordinator.ack(
+        InboxItem(node: node, agent: node.agents[1]),
+      );
+      expect(coordinator.ackedSince, {'mac:tab-2': '2026-01-01T00:01:00Z'});
+
+      // Now persisted load returns tab-1; both tab-1 and tab-2 must be kept and saved.
+      loadCompleter.complete({'mac:tab-1': '2026-01-01T00:00:00Z'});
+      await Future<void>.delayed(Duration.zero);
+
+      expect(coordinator.ackedSince, {
+        'mac:tab-1': '2026-01-01T00:00:00Z',
+        'mac:tab-2': '2026-01-01T00:01:00Z',
+      });
+      expect(repo.saved.last, {
+        'mac:tab-1': '2026-01-01T00:00:00Z',
+        'mac:tab-2': '2026-01-01T00:01:00Z',
+      });
     },
   );
 }

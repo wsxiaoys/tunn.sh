@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
 import 'package:conduit/core/domain/agent_display.dart';
+import 'package:conduit/core/presentation/agent_harness_icon.dart';
+import 'package:conduit/core/presentation/agent_status_dot.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
@@ -9,10 +11,8 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/core/presentation/agent_harness_icon.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
-import 'package:conduit/core/presentation/agent_status_dot.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 

@@ -19,12 +19,10 @@ import 'package:flutter/foundation.dart';
 /// notifications based on app lifecycle state.
 class PushController extends ChangeNotifier {
   PushController({
-    required PushService pushService,
-    required PushRelayClient relayClient,
-    required RoomController roomController,
-  }) : _pushService = pushService,
-       _relayClient = relayClient,
-       _roomController = roomController {
+    required this._pushService,
+    required this._relayClient,
+    required this._roomController,
+  }) {
     _tokenSub = _pushService.onToken.listen(_onToken);
     _tapSub = _pushService.onNotificationTap.listen(_onNotificationTap);
     _roomController.addListener(_onRoomChanged);
@@ -77,7 +75,7 @@ class PushController extends ChangeNotifier {
     _onRoomChanged();
   }
 
-  /// Registers the UI handler (in `RoomShell`) that routes notification taps.
+  /// Registers the UI handler (in `AppShell`) that routes notification taps.
   void attachTapHandler(void Function(PushTapPayload payload) handler) {
     _onTapDispatch = handler;
     _flushPendingTap();

@@ -361,6 +361,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
   BrowserProxyStatus _status = BrowserProxyStatus.idle;
   TunnSocksEndpoint? _endpoint;
   String? _proxyError;
+  int _proxyGeneration = 0;
 
   /// The open tabs, in order.
   List<BrowserTab> get tabs => List<BrowserTab>.unmodifiable(_tabs);
@@ -685,19 +686,45 @@ class BrowserWorkspaceController extends ChangeNotifier {
         _status == BrowserProxyStatus.ready) {
       return;
     }
+    final generation = ++_proxyGeneration;
     _status = BrowserProxyStatus.starting;
     _proxyError = null;
     notifyListeners();
     try {
       final endpoint = await startProxy();
+      if (_disposed || _proxyGeneration != generation) {
+        return;
+      }
       _endpoint = endpoint;
       _status = BrowserProxyStatus.ready;
     } catch (error) {
+      if (_disposed || _proxyGeneration != generation) {
+        return;
+      }
       _endpoint = null;
       _proxyError = error is AppFailure ? error.toString() : '$error';
       _status = BrowserProxyStatus.unavailable;
     }
     notifyListeners();
+  }
+
+  /// Resets cached proxy state back to [BrowserProxyStatus.idle] after the
+  /// underlying SOCKS5 proxy is stopped (e.g. on lock or room disconnect), so
+  /// the next [ensureProxy] starts a fresh listener instead of reusing a dead
+  /// endpoint.
+  void resetProxy() {
+    _proxyGeneration += 1;
+    if (_status == BrowserProxyStatus.idle &&
+        _endpoint == null &&
+        _proxyError == null) {
+      return;
+    }
+    _status = BrowserProxyStatus.idle;
+    _endpoint = null;
+    _proxyError = null;
+    if (!_disposed) {
+      notifyListeners();
+    }
   }
 
   /// Re-points the running proxy's endpoint after a foreground resume re-bound

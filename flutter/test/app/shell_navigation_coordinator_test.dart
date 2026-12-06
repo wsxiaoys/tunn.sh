@@ -155,4 +155,123 @@ void main() {
     expect(coordinator.selectedTab, 0);
     expect(popToRootCalls, 1);
   });
+
+  test('navigateToAgentTarget reuses open terminal route and prepares session', () async {
+    const targetNode = RoomNode(
+      name: 'mac',
+      online: true,
+      agents: [
+        RoomAgent(
+          tab: 't-2',
+          title: 'Refactor',
+          status: AgentStatus(state: AgentState.blocked),
+        ),
+      ],
+    );
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(
+        info: const RoomInfo(room: 'r1', self: 'me', nodes: [targetNode]),
+      ),
+    );
+    addTearDown(roomController.dispose);
+    await roomController.init();
+
+    final workspace = TerminalWorkspaceController(
+      CompletingTerminalRepository(),
+    );
+    addTearDown(workspace.dispose);
+    final alerts = InAppAlertController();
+    addTearDown(alerts.dispose);
+
+    var popToRootCalls = 0;
+    var popToTerminalCalls = 0;
+    var openTerminalCalls = 0;
+    var preparedCallbacks = 0;
+
+    final coordinator = ShellNavigationCoordinator(
+      roomController: roomController,
+      workspaceController: workspace,
+      alertController: alerts,
+      isActive: () => true,
+      isUnlocked: () => true,
+      isTerminalOpen: () => true,
+      popToRoot: () => popToRootCalls += 1,
+      popToTerminalRoute: () => popToTerminalCalls += 1,
+      openTerminal: (_, {String? initialTabId}) async {
+        openTerminalCalls += 1;
+      },
+      onTerminalTargetPrepared: () => preparedCallbacks += 1,
+    );
+    addTearDown(coordinator.dispose);
+
+    coordinator.navigateToAgentTarget(nodeName: 'mac', tab: 't-2');
+
+    expect(popToTerminalCalls, 1);
+    expect(popToRootCalls, 0);
+    expect(openTerminalCalls, 0);
+    expect(preparedCallbacks, 1);
+    expect(workspace.activeSession?.host.name, 'mac');
+    expect(workspace.activeSession?.switchingTabId, 't-2');
+    expect(coordinator.isPreparingTerminalSession, isFalse);
+  });
+
+  test('scheduleTabJump clears switching state on timeout and on disconnect', () async {
+    const targetNode = RoomNode(
+      name: 'mac',
+      online: true,
+      agents: [
+        RoomAgent(
+          tab: 't-missing',
+          title: 'Missing',
+          status: AgentStatus(state: AgentState.blocked),
+        ),
+      ],
+    );
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(
+        info: const RoomInfo(room: 'r1', self: 'me', nodes: [targetNode]),
+      ),
+    );
+    addTearDown(roomController.dispose);
+    await roomController.init();
+
+    final workspace = TerminalWorkspaceController(
+      CompletingTerminalRepository(),
+    );
+    addTearDown(workspace.dispose);
+    final alerts = InAppAlertController();
+    addTearDown(alerts.dispose);
+
+    final coordinator = ShellNavigationCoordinator(
+      roomController: roomController,
+      workspaceController: workspace,
+      alertController: alerts,
+      isActive: () => true,
+      isUnlocked: () => true,
+      isTerminalOpen: () => false,
+      popToRoot: () {},
+      popToTerminalRoute: () {},
+      openTerminal: (_, {String? initialTabId}) async {},
+      onTerminalTargetPrepared: () {},
+      tabJumpTimeout: const Duration(milliseconds: 25),
+    );
+    addTearDown(coordinator.dispose);
+
+    final session = workspace.open(roomController.hostFor(targetNode));
+    await session.connect();
+
+    // 1. Timeout clears switching state when target tab never appears.
+    coordinator.scheduleTabJump(session, 't-missing', title: 'Missing');
+    expect(session.isSwitchingTab, isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(session.isSwitchingTab, isFalse);
+
+    // 2. Disconnect clears switching state immediately without waiting for timeout.
+    coordinator.scheduleTabJump(session, 't-missing', title: 'Missing');
+    expect(session.isSwitchingTab, isTrue);
+    await session.disconnect();
+    expect(session.isSwitchingTab, isFalse);
+  });
 }

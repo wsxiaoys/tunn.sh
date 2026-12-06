@@ -1,6 +1,7 @@
 import 'package:conduit/app/socks_sync_coordinator.dart';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -35,8 +36,8 @@ class _FakeSocksProxy implements BrowserSocksProxy {
     lastRelay = relay;
     lastRelayHostKey = relayHostKey;
     updatedNodes.add(List<SocksNode>.of(nodes));
-    _endpoint = const TunnSocksEndpoint(
-      addr: '127.0.0.1:41000',
+    _endpoint = TunnSocksEndpoint(
+      addr: '127.0.0.1:${41000 + startCalls}',
       user: 'u',
       password: 'p',
     );
@@ -154,5 +155,88 @@ void main() {
     expect(proxy.isRunning, isFalse);
     expect(proxy.stopCalls, 1);
     expect(browserWorkspace.tabCount, 0);
+  });
+
+  test('stopProxy resets BrowserWorkspaceController so ensureProxy restarts cleanly', () async {
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(
+        info: const RoomInfo(
+          room: 'r1',
+          self: 'me',
+          nodes: [
+            RoomNode(name: 'a', online: true, hostKey: 'ssh-ed25519 KEYA'),
+          ],
+        ),
+      ),
+    );
+    addTearDown(roomController.dispose);
+    await roomController.init();
+
+    final proxy = _FakeSocksProxy();
+    late final SocksSyncCoordinator coordinator;
+    final browserWorkspace = BrowserWorkspaceController(
+      startProxy: () => coordinator.ensureProxy(),
+      createDriver: FakeBrowserWebViewDriver.new,
+    );
+    addTearDown(browserWorkspace.dispose);
+    coordinator = SocksSyncCoordinator(
+      roomController: roomController,
+      browserWorkspace: browserWorkspace,
+      socksProxy: proxy,
+    );
+    addTearDown(coordinator.dispose);
+
+    await browserWorkspace.ensureProxy();
+    expect(browserWorkspace.status, BrowserProxyStatus.ready);
+    expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41001');
+    expect(proxy.startCalls, 1);
+
+    // Simulates Lock -> AppShell.dispose() calling stopProxy().
+    coordinator.stopProxy();
+    expect(proxy.isRunning, isFalse);
+    expect(browserWorkspace.status, BrowserProxyStatus.idle);
+    expect(browserWorkspace.endpoint, isNull);
+
+    // Unlock -> reopening Browser calls ensureProxy() and restarts the listener.
+    await browserWorkspace.ensureProxy();
+    expect(proxy.isRunning, isTrue);
+    expect(proxy.startCalls, 2);
+    expect(browserWorkspace.status, BrowserProxyStatus.ready);
+    expect(browserWorkspace.endpoint?.addr, '127.0.0.1:41002');
+  });
+
+  test('handleEndpointChanged forwards new endpoint to BrowserWorkspaceController', () async {
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(info: const RoomInfo(room: 'r1', self: 'me', nodes: [])),
+    );
+    addTearDown(roomController.dispose);
+    await roomController.init();
+
+    final proxy = _FakeSocksProxy();
+    late final SocksSyncCoordinator coordinator;
+    final browserWorkspace = BrowserWorkspaceController(
+      startProxy: () => coordinator.ensureProxy(),
+      createDriver: FakeBrowserWebViewDriver.new,
+    );
+    addTearDown(browserWorkspace.dispose);
+    coordinator = SocksSyncCoordinator(
+      roomController: roomController,
+      browserWorkspace: browserWorkspace,
+      socksProxy: proxy,
+    );
+    addTearDown(coordinator.dispose);
+
+    await browserWorkspace.ensureProxy();
+    const rebound = TunnSocksEndpoint(
+      addr: '127.0.0.1:49999',
+      user: 'u2',
+      password: 'p2',
+    );
+    coordinator.handleEndpointChanged(rebound);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(browserWorkspace.endpoint, rebound);
   });
 }
