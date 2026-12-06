@@ -90,7 +90,7 @@ dial-lib-linux:
 	CGO_ENABLED=1 $(GO) build -buildmode=c-shared -o bin/libtunn.so ./cmd/libtunn
 
 QA_TUNN_BIN  ?= $(CURDIR)/bin/tunn
-QA_MUXERS    ?= hc,rex
+QA_MUXERS    ?= auto
 QA_NETS      ?= clean,slow
 QA_SCENARIOS ?=
 QA_OUT_ROOT  ?= /tmp/tunn-qa

@@ -506,6 +506,15 @@ func startIsolatedTuios() (*isolatedMuxer, error) {
 		"XDG_CONFIG_HOME=" + cfgDir,
 		"XDG_DATA_HOME=" + dataDir,
 		"TUIOS_SERVER=" + serverName,
+		// Neutralize the host's tuios socket. internal/node/muxer_tuios.go's
+		// ChildEnv re-exports os.Getenv("TUIOS_SOCKET") verbatim to the
+		// `tuios attach` child it spawns, so when `make qa` runs from inside a
+		// host tuios pane the host socket would otherwise leak in and the
+		// attach would target the host's server. Point it at this run's
+		// isolated socket instead (mergeEnv makes the override win over the
+		// inherited environment). Observed without this: a host TUIOS_SOCKET
+		// in the environment leaks through and the isolated daemon exits 1.
+		"TUIOS_SOCKET=" + sockPath,
 	}
 	tuiosEnv := mergeEnv(os.Environ(), append(append([]string{}, tuiosOverrides...),
 		"PATH="+filepath.Dir(tuiosBin)+":"+os.Getenv("PATH"),

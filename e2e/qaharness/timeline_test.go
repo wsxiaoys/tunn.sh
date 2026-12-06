@@ -136,3 +136,48 @@ func TestRunMainSkipsUnknownMuxer(t *testing.T) {
 		t.Fatalf("node.log missing [harness] SKIP note:\n%s", string(nodeLogBytes))
 	}
 }
+
+// TestWriteReportNamesTrackedKnownFail guards the card's requirement that a
+// red tuios run names switch-tab-replay as an accepted, tracked known gap
+// (not a new regression), while a red run on any other muxer never carries
+// that annotation.
+func TestWriteReportNamesTrackedKnownFail(t *testing.T) {
+	tuiosDir := t.TempDir()
+	if err := writeReport(EnvManifest{Muxer: "tuios", NetProfile: "clean", OutDir: tuiosDir}, false); err != nil {
+		t.Fatalf("writeReport(tuios): %v", err)
+	}
+	tuiosReport, err := os.ReadFile(filepath.Join(tuiosDir, "report.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tuiosReport), "## Known gaps") ||
+		!strings.Contains(string(tuiosReport), "tracked known-FAIL") ||
+		!strings.Contains(string(tuiosReport), "switch-tab-replay") {
+		t.Fatalf("tuios FAIL report must name the tracked known-fail:\n%s", string(tuiosReport))
+	}
+
+	hcDir := t.TempDir()
+	if err := writeReport(EnvManifest{Muxer: "hc", NetProfile: "clean", OutDir: hcDir}, false); err != nil {
+		t.Fatalf("writeReport(hc): %v", err)
+	}
+	hcReport, err := os.ReadFile(filepath.Join(hcDir, "report.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(hcReport), "## Known gaps") || strings.Contains(string(hcReport), "tracked known-FAIL") {
+		t.Fatalf("hc FAIL report must NOT carry the tuios known-fail annotation:\n%s", string(hcReport))
+	}
+
+	// A PASS on tuios carries no failure annotation either.
+	passDir := t.TempDir()
+	if err := writeReport(EnvManifest{Muxer: "tuios", NetProfile: "clean", OutDir: passDir}, true); err != nil {
+		t.Fatalf("writeReport(tuios pass): %v", err)
+	}
+	passReport, err := os.ReadFile(filepath.Join(passDir, "report.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(passReport), "## Known gaps") {
+		t.Fatalf("PASS report must not carry a known-fail section:\n%s", string(passReport))
+	}
+}

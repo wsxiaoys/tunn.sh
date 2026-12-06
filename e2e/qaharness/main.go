@@ -529,7 +529,34 @@ func writeReport(m EnvManifest, passed bool) error {
 			fmt.Fprintf(&b, "- %s\n", line)
 		}
 	}
+	// Name any tracked known-FAIL explicitly so a red run is never mistaken
+	// for an untriaged regression. tuios switch-tab-replay is an accepted,
+	// tracked node defect: the attached pipe-a-TUI client never repaints the
+	// pane on select (see the follow-up node card). The assertion stays
+	// strict; only this annotation records that the failure is known.
+	if !passed {
+		if gap := knownGap(m.Muxer, m.NetProfile); gap != "" {
+			fmt.Fprintf(&b, "\n## Known gaps\n\n")
+			fmt.Fprintf(&b, "%s\n", gap)
+		}
+	}
 	return os.WriteFile(filepath.Join(m.OutDir, "report.md"), []byte(b.String()), 0o644)
+}
+
+// knownGap returns an annotation for a FAIL whose root cause is an already
+// tracked, accepted gap rather than a new regression. It returns "" when the
+// failure is not a known gap.
+func knownGap(muxer, netProfile string) string {
+	if muxer != "tuios" {
+		return ""
+	}
+	return "- `switch-tab-replay` — **tracked known-FAIL** (not a new regression): the " +
+		"attached tuios pipe-a-TUI client never repaints the pane on select. The node " +
+		"controller converges (`tab_action.select ok=true` + `state_applied active_tab=<target>`), " +
+		"but the attach child is exec'd once and its retarget path is only wired for " +
+		"protoSource providers (hc/rex); tuios keeps the stale pane. A follow-up node card " +
+		"fixes the tuios repaint/retarget; this harness is a bug-mining sweeper, not a gate. " +
+		"The assertion is intentionally left strict — this run is expected to report it."
 }
 
 // formatStructuredFields renders a TerminalEvent's fields map as sorted,

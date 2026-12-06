@@ -1049,10 +1049,13 @@ void main() {
         isNotEmpty,
         reason: 'env.json must provide fault_ctrl_url for ctrl-recover',
       );
-      // Neutralize any initial netfault profile before connecting. A `drop`
-      // initial profile rejects every new connection at accept time, so the
-      // session could never attach; this scenario injects the blackhole + drop
-      // faults MID-session (per the card), so start from a clean link.
+      // Deliberate: reset the netfault profile to `clean` before connecting.
+      // A `drop` initial profile rejects every new connection at accept time,
+      // so the session could never attach to inject a fault MID-session as the
+      // card requires. This reset is intentional and means `ctrl-recover`
+      // never exercises the `slow` RTT profile — it starts on a clean link,
+      // then injects blackhole (8s) + TCP drop after PRE_FAULT_OK and asserts
+      // recovery from there.
       try {
         await _postFaultJson(
           env.faultCtrlUrl,
