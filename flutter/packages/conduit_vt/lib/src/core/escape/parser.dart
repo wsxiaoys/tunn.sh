@@ -31,6 +31,12 @@ class EscapeParser {
     _process();
   }
 
+  /// Drops any buffered partial escape sequence and resets parser positions.
+  void reset() {
+    _queue.reset();
+    tokenBegin = 0;
+  }
+
   void _process() {
     while (_queue.isNotEmpty) {
       tokenBegin = _queue.totalConsumed;

@@ -379,6 +379,7 @@ class TerminalSessionController extends ChangeNotifier {
 
     final generation = ++_connectionGeneration;
     _outputFilter.reset();
+    terminal.resetParser();
     _disarmSilentReconnectReset();
     _setStatus(
       TerminalConnectionStatus.connecting,
@@ -783,7 +784,7 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     if (_pendingSilentReconnectReset) {
-      if (_resetOnFirstStdout || _ctrl.hadMuxer) {
+      if (!_wrotePreambleChunk && (_resetOnFirstStdout || _ctrl.hadMuxer)) {
         _disarmSilentReconnectReset();
         terminal.fullReset();
       } else {
@@ -795,17 +796,32 @@ class TerminalSessionController extends ChangeNotifier {
             // An earlier control-only chunk of this preamble was already fed
             // to `terminal.write` (e.g. `?1049h` or `?2004h` before a split
             // `\x1b[2J`). Preserve modes/alt-screen/parser queue from that
-            // chunk and only clear stale pre-reconnect scrollback + inactive
-            // alt-buffer; the incoming `CSI 2 J` / `ESC c` clears the viewport.
-            terminal.mainBuffer.clearScrollback();
-            if (!terminal.isUsingAltBuffer) {
+            // chunk and only clear stale pre-reconnect buffer state; the
+            // incoming `CSI 2 J` / `ESC c` clears the active viewport.
+            if (terminal.isUsingAltBuffer) {
+              terminal.mainBuffer.clear();
+              terminal.mainBuffer.setCursor(0, 0);
+            } else {
+              terminal.mainBuffer.clearScrollback();
               terminal.altBuffer.clear();
+              terminal.altBuffer.setCursor(0, 0);
             }
           } else {
             terminal.fullReset();
           }
         } else if (_attachPreambleDetector.isDone) {
+          final wroteEarlierChunk = _wrotePreambleChunk;
           _disarmSilentReconnectReset();
+          if (wroteEarlierChunk && _ctrl.hadMuxer) {
+            // Control-only chunk 1 arrived before `fetchState()` resolved a
+            // muxer (e.g. `hc` emitting an OSC title before raw history without
+            // `CSI 2 J`). Clear both buffers and home cursors without resetting
+            // the VT parser or clobbering chunk 1's modes/alt-screen.
+            terminal.mainBuffer.clear();
+            terminal.mainBuffer.setCursor(0, 0);
+            terminal.altBuffer.clear();
+            terminal.altBuffer.setCursor(0, 0);
+          }
         } else {
           _wrotePreambleChunk = true;
         }
@@ -1055,26 +1071,8 @@ class _AttachResetPreambleDetector {
             return false;
           }
         case _PreambleState.sawEsc:
-          if (code == 0x63 /* c */) {
-            _done = true;
+          if (_handleEscNext(code)) {
             return true;
-          } else if (code == 0x5b /* [ */) {
-            _csiParams.clear();
-            _csiHasIntermediate = false;
-            _state = _PreambleState.csi;
-          } else if (code == 0x5d /* ] */) {
-            _state = _PreambleState.osc;
-          } else if (code == 0x50 /* P */ ||
-              code == 0x58 /* X */ ||
-              code == 0x5e /* ^ */ ||
-              code == 0x5f /* _ */) {
-            _state = _PreambleState.stringSeq;
-          } else if (code >= 0x20 && code <= 0x2f) {
-            _state = _PreambleState.escIntermediate;
-          } else if (code == 0x1b) {
-            _state = _PreambleState.sawEsc;
-          } else {
-            _state = _PreambleState.ground;
           }
         case _PreambleState.escIntermediate:
           if (code >= 0x20 && code <= 0x2f) {
@@ -1132,7 +1130,11 @@ class _AttachResetPreambleDetector {
           } else if (code == 0x18 || code == 0x1a) {
             _state = _PreambleState.ground;
           } else {
-            _state = _PreambleState.osc;
+            // Abort the unterminated OSC and process `code` as the next byte
+            // after ESC (matching VT500 / EscapeParser._consumeOsc).
+            if (_handleEscNext(code)) {
+              return true;
+            }
           }
         case _PreambleState.stringSeq:
           if (code == 0x9c) {
@@ -1153,6 +1155,31 @@ class _AttachResetPreambleDetector {
             _state = _PreambleState.stringSeq;
           }
       }
+    }
+    return false;
+  }
+
+  bool _handleEscNext(int code) {
+    if (code == 0x63 /* c */) {
+      _done = true;
+      return true;
+    } else if (code == 0x5b /* [ */) {
+      _csiParams.clear();
+      _csiHasIntermediate = false;
+      _state = _PreambleState.csi;
+    } else if (code == 0x5d /* ] */) {
+      _state = _PreambleState.osc;
+    } else if (code == 0x50 /* P */ ||
+        code == 0x58 /* X */ ||
+        code == 0x5e /* ^ */ ||
+        code == 0x5f /* _ */) {
+      _state = _PreambleState.stringSeq;
+    } else if (code >= 0x20 && code <= 0x2f) {
+      _state = _PreambleState.escIntermediate;
+    } else if (code == 0x1b) {
+      _state = _PreambleState.sawEsc;
+    } else {
+      _state = _PreambleState.ground;
     }
     return false;
   }

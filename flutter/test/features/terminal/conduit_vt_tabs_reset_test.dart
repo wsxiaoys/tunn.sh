@@ -677,4 +677,43 @@ void main() {
       }
     });
   });
+
+  group('parser reset and in-stream RIS', () {
+    test('in-stream RIS (ESC c) preserves trailing bytes in the same write', () {
+      final t = createTerminal(cols: 20, rows: 4);
+      t.write('OLD-CONTENT\r\n');
+
+      t.write('\x1bcHello');
+
+      expect(lineText(t, 0), 'Hello');
+      expect(t.cursorRow, 0);
+      expect(t.cursorColumn, 5);
+    });
+
+    test('resetParser clears incomplete OSC and CSI state', () {
+      final oscTerm = createTerminal(cols: 20, rows: 4);
+      oscTerm.write('before\r\n\x1b]0;partial');
+      oscTerm.resetParser();
+      oscTerm.write('after');
+      expect(lineText(oscTerm, 0), 'before');
+      expect(lineText(oscTerm, 1), 'after');
+
+      final csiTerm = createTerminal(cols: 20, rows: 4);
+      csiTerm.write('row0\r\n\x1b[1');
+      csiTerm.resetParser();
+      csiTerm.write('mPLAIN');
+      expect(lineText(csiTerm, 0), 'row0');
+      expect(lineText(csiTerm, 1), 'mPLAIN');
+    });
+
+    test('direct fullReset clears incomplete parser state outside write()', () {
+      final t = createTerminal(cols: 20, rows: 4);
+      t.write('old\r\n\x1b]0;unterminated');
+
+      t.fullReset();
+      t.write('FRESH');
+
+      expect(lineText(t, 0), 'FRESH');
+    });
+  });
 }
