@@ -1,0 +1,830 @@
+import 'dart:async';
+
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:flutter/foundation.dart';
+
+/// Owns `tunn.ctrl:0` status polling, node/muxer metadata, snapshot tab
+/// fallback, optimistic tab mutations, in-flight mutation reconciliation,
+/// blocked-tab hints, and tab-switch overlay state.
+class TerminalCtrlCoordinator {
+  TerminalCtrlCoordinator({
+    required this.statePollInterval,
+    required this.cpuWarmupDelay,
+    required this.switchRedrawGrace,
+    required this.branchResolver,
+    required this._isConnected,
+    required this._getAux,
+    required this._onNotifyStatus,
+    required this._writeTerminal,
+    required this._onCwdChanged,
+    required this._emitEvent,
+    List<RoomAgent> snapshotAgents = const [],
+  }) {
+    _snapshotTabs = _snapshotTabsFromAgents(snapshotAgents);
+  }
+
+  final Duration statePollInterval;
+  final Duration cpuWarmupDelay;
+  final Duration switchRedrawGrace;
+  final RemoteGitBranchResolver branchResolver;
+
+  final bool Function() _isConnected;
+  final SshSessionAux? Function() _getAux;
+  final VoidCallback _onNotifyStatus;
+  final void Function(String) _writeTerminal;
+  final void Function(String cwd) _onCwdChanged;
+  final void Function(String kind, Map<String, Object?> fields) _emitEvent;
+
+  String? _cwd;
+  NodeStats? _nodeStats;
+  String _muxer = '';
+  List<TerminalTab> _tabs = const [];
+  List<TerminalTab> _snapshotTabs = const [];
+  List<TermHarness> _harnesses = const [];
+  bool _hasLiveState = false;
+  bool _ctrlDegraded = false;
+  bool _warnedCtrlDegraded = false;
+  String? _tabActionFailure;
+  List<TerminalTab>? _preOptimisticTabs;
+  Timer? _stateTimer;
+  Timer? _cpuWarmupTimer;
+  bool _pollingState = false;
+  int _statePollCount = 0;
+  // Bumped whenever polling stops, so an in-flight poll that resolves after a
+  // disconnect cannot repopulate the cleared status.
+  int _statusEpoch = 0;
+  // Re-run the state poll once the in-flight one settles: a refused tab action
+  // asked for a reconcile while a (stale) poll was already on the wire.
+  bool _repollQueued = false;
+
+  // ── Optimistic tab mutations ──
+  // Bumped on every optimistic tab mutation (select / close / new), so a state
+  // poll that left before it cannot write the pre-mutation tab list back.
+  int _tabMutationEpoch = 0;
+  // Tab actions sent and not yet answered. While any is outstanding the tab
+  // list shown is the local optimistic one: neither a poll nor an earlier
+  // action's reply may overwrite it — only the last action's reply does.
+  int _inFlightTabActions = 0;
+  // Source of the local ids given to optimistic new tabs until the node's
+  // reply replaces them.
+  int _pendingTabSeq = 0;
+  static const _pendingTabIdPrefix = 'tunn-pending-tab:';
+
+  // Tab id opened from a blocked agent row on the Room screen; holds the
+  // blocked keypad immediately while the session connects or switches tabs
+  // until a live TermState snapshot confirms that tab's real status.
+  String? _expectedBlockedTabId;
+
+  // Target tab id while a switch (from Room/Inbox or the in-terminal tab
+  // selector) is in flight or waiting for the new tab's first redraw bytes.
+  // Keeps the terminal surface covered and suppresses stale cwd/branch so the
+  // previous tab's content is never mistaken for the target tab.
+  String? _switchingTabId;
+  String? _switchingTabTitle;
+  bool _awaitingSwitchRedraw = false;
+  Timer? _switchRedrawTimer;
+  bool _disposed = false;
+
+  /// Whether [id] is the local placeholder of a new tab the node has not
+  /// confirmed yet. It has no muxer id, so no tab action can address it.
+  static bool isPendingTabId(String id) => id.startsWith(_pendingTabIdPrefix);
+
+  String? get cwd => _cwd;
+  String? get gitBranch => branchResolver.gitBranch;
+  NodeStats? get nodeStats => _nodeStats;
+  String get muxer => _muxer;
+
+  bool get isUsingSnapshotTabs =>
+      _muxer.isEmpty &&
+      _snapshotTabs.isNotEmpty &&
+      (_ctrlDegraded || !_hasLiveState);
+
+  bool get ctrlDegraded => _ctrlDegraded;
+
+  bool get isCtrlDegraded =>
+      _ctrlDegraded || (_isConnected() && _getAux() == null && muxer.isEmpty);
+
+  String? get tabActionFailure => _tabActionFailure;
+
+  List<TerminalTab> get tabs => isUsingSnapshotTabs ? _snapshotTabs : _tabs;
+
+  List<TermHarness> get availableHarnesses => _harnesses;
+
+  TerminalTab? get activeTab {
+    for (final tab in tabs) {
+      if (tab.active) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
+  bool get hasMuxer => muxer.isNotEmpty || isUsingSnapshotTabs;
+
+  bool get hasTabs => hasMuxer && tabs.isNotEmpty;
+
+  bool get hasBackgroundBlockedTab =>
+      hasTabs &&
+      tabs.any((tab) => !tab.active && (tab.status?.isBlocked ?? false));
+
+  String? get expectedBlockedTabId => _expectedBlockedTabId;
+
+  bool get isActiveTabBlocked =>
+      (activeTab?.status?.isBlocked ?? false) || _expectedBlockedTabId != null;
+
+  String? get effectiveActiveTabId => _expectedBlockedTabId ?? activeTab?.id;
+
+  bool get isSwitchingTab => _switchingTabId != null;
+
+  String? get switchingTabId => _switchingTabId;
+
+  String? get switchingTabTitle => _switchingTabTitle;
+
+  void clearTabActionFailure() {
+    if (_tabActionFailure == null) {
+      return;
+    }
+    _tabActionFailure = null;
+    _onNotifyStatus();
+  }
+
+  /// Updates the room's already-decrypted [RoomNode.agents] snapshot for this
+  /// node. Used as a fallback for the `[N]` tab button and tab sheet whenever
+  /// `tunn.ctrl:0` has not provided live muxer state.
+  void updateSnapshotAgents(List<RoomAgent> agents) {
+    final next = _snapshotTabsFromAgents(agents);
+    if (listEquals(next, _snapshotTabs)) {
+      return;
+    }
+    final wasUsing = isUsingSnapshotTabs;
+    _snapshotTabs = next;
+    if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
+      _maybeWarnCtrlDegraded();
+    }
+    if (isUsingSnapshotTabs) {
+      _emitStateApplied();
+    }
+    if (wasUsing || isUsingSnapshotTabs) {
+      _onNotifyStatus();
+    }
+  }
+
+  static List<TerminalTab> _snapshotTabsFromAgents(List<RoomAgent> agents) {
+    if (agents.isEmpty) {
+      return const [];
+    }
+    final seen = <String>{};
+    final result = <TerminalTab>[];
+    for (final agent in agents) {
+      if (agent.tab.isEmpty || !seen.add(agent.tab)) {
+        continue;
+      }
+      final status = agent.status.since.isEmpty && agent.since.isNotEmpty
+          ? AgentStatus(
+              state: agent.status.state,
+              kind: agent.status.kind,
+              msg: agent.status.msg,
+              prevMsg: agent.status.prevMsg,
+              progress: agent.status.progress,
+              since: agent.since,
+            )
+          : agent.status;
+      result.add(
+        TerminalTab(
+          id: agent.tab,
+          title: agent.title,
+          app: agent.app,
+          workspace: agent.workspace,
+          workspaceLabel: agent.workspaceLabel,
+          cwdLabel: agent.cwdLabel,
+          status: status,
+        ),
+      );
+    }
+    return List<TerminalTab>.unmodifiable(result);
+  }
+
+  void expectBlockedTab(String tabId) {
+    if (tabId.isEmpty || _expectedBlockedTabId == tabId) {
+      return;
+    }
+    _expectedBlockedTabId = tabId;
+    _onNotifyStatus();
+  }
+
+  void clearExpectedBlockedTab() {
+    if (_expectedBlockedTabId == null) {
+      return;
+    }
+    _expectedBlockedTabId = null;
+    _onNotifyStatus();
+  }
+
+  String? _tabTitleFor(String id) {
+    for (final tab in tabs) {
+      if (tab.id == id && tab.title.isNotEmpty) {
+        return tab.title;
+      }
+    }
+    return null;
+  }
+
+  void beginTabSwitch(String tabId, {String? title}) {
+    if (tabId.isEmpty) {
+      return;
+    }
+    if (_isConnected() &&
+        activeTab?.id == tabId &&
+        _switchingTabId == null &&
+        _inFlightTabActions == 0) {
+      return;
+    }
+    final resolvedTitle = (title != null && title.isNotEmpty)
+        ? title
+        : _tabTitleFor(tabId);
+    final changed =
+        _switchingTabId != tabId ||
+        _switchingTabTitle != resolvedTitle ||
+        _awaitingSwitchRedraw;
+    _switchingTabId = tabId;
+    _switchingTabTitle = resolvedTitle;
+    _awaitingSwitchRedraw = false;
+    _switchRedrawTimer?.cancel();
+    _switchRedrawTimer = null;
+    if (changed) {
+      _onNotifyStatus();
+    }
+  }
+
+  void cancelTabSwitch() {
+    _clearTabSwitch(notify: true);
+  }
+
+  void _clearTabSwitch({required bool notify}) {
+    final hadSwitch =
+        _switchingTabId != null ||
+        _switchingTabTitle != null ||
+        _awaitingSwitchRedraw ||
+        _switchRedrawTimer != null;
+    _switchingTabId = null;
+    _switchingTabTitle = null;
+    _awaitingSwitchRedraw = false;
+    _switchRedrawTimer?.cancel();
+    _switchRedrawTimer = null;
+    if (notify && hadSwitch) {
+      _onNotifyStatus();
+    }
+  }
+
+  /// Prepares control-channel state for a newly established connection.
+  void prepareForConnected() {
+    _hasLiveState = false;
+    _ctrlDegraded = _getAux() == null;
+    _warnedCtrlDegraded = false;
+    _tabActionFailure = null;
+    if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
+      _maybeWarnCtrlDegraded();
+      if (isUsingSnapshotTabs) {
+        _emitStateApplied();
+      }
+    }
+  }
+
+  /// Clears any pending tab-switch scrim when a connection attempt fails.
+  void onConnectionFailed() {
+    _clearTabSwitch(notify: false);
+  }
+
+  /// Clears the tab-switch scrim once the target tab's redraw bytes arrive.
+  void onTerminalOutput(String data) {
+    if (_awaitingSwitchRedraw && data.isNotEmpty) {
+      _clearTabSwitch(notify: true);
+    }
+  }
+
+  /// Resets control-channel backoff and re-polls if degraded when returning to
+  /// the foreground with a live session.
+  void onResumeAliveSession() {
+    _getAux()?.resetCtrlBackoff();
+    if (_ctrlDegraded || !_hasLiveState) {
+      unawaited(_pollState());
+    }
+  }
+
+  /// Begins polling the terminal state for a session that exposes
+  /// [SshSessionAux]. A session without those capabilities polls nothing.
+  void startPolling() {
+    stopPolling();
+    if (_getAux() == null) {
+      return;
+    }
+    _statePollCount = 0;
+    unawaited(_pollState());
+    _cpuWarmupTimer = Timer(cpuWarmupDelay, () {
+      if (_nodeStats == null || _nodeStats!.cpu < 0) {
+        unawaited(_pollState());
+      }
+    });
+    _stateTimer = Timer.periodic(
+      statePollInterval,
+      (_) => unawaited(_pollState()),
+    );
+  }
+
+  void stopPolling() {
+    _statusEpoch += 1;
+    _resetTabMutations();
+    _repollQueued = false;
+    _stateTimer?.cancel();
+    _cpuWarmupTimer?.cancel();
+    _stateTimer = null;
+    _cpuWarmupTimer = null;
+    _pollingState = false;
+    _statePollCount = 0;
+  }
+
+  void _resetTabMutations() {
+    _tabMutationEpoch += 1;
+    _inFlightTabActions = 0;
+  }
+
+  void clearStatus() {
+    _resetTabMutations();
+    _clearTabSwitch(notify: false);
+    _expectedBlockedTabId = null;
+    _cwd = null;
+    branchResolver.reset();
+    _nodeStats = null;
+    _muxer = '';
+    _tabs = const [];
+    _harnesses = const [];
+    _hasLiveState = false;
+    _ctrlDegraded = false;
+    _warnedCtrlDegraded = false;
+    _tabActionFailure = null;
+    _preOptimisticTabs = null;
+  }
+
+  void _markCtrlDegraded() {
+    final wasDegraded = _ctrlDegraded;
+    final wasUsingSnapshot = isUsingSnapshotTabs;
+    _ctrlDegraded = true;
+    _maybeWarnCtrlDegraded();
+    if (!wasUsingSnapshot && isUsingSnapshotTabs) {
+      _emitStateApplied();
+    }
+    if (!wasDegraded) {
+      _onNotifyStatus();
+    }
+  }
+
+  void _maybeWarnCtrlDegraded() {
+    if (_warnedCtrlDegraded || _disposed) {
+      return;
+    }
+    if (_hasLiveState || _snapshotTabs.isNotEmpty || _muxer.isNotEmpty) {
+      _warnedCtrlDegraded = true;
+      _writeTerminal(
+        '\r\n[control channel unavailable: tab controls degraded; retrying]\r\n',
+      );
+    }
+  }
+
+  void _reportTabActionFailure(
+    TerminalTabAction action, {
+    required bool ctrlUnavailable,
+  }) {
+    if (_disposed) {
+      return;
+    }
+    final (phrase, verb) = switch (action) {
+      TerminalTabAction.select => ('Could not switch tab', 'tab switch'),
+      TerminalTabAction.newTab => ('Could not create tab', 'new tab'),
+      TerminalTabAction.close => ('Could not close tab', 'close tab'),
+    };
+    _tabActionFailure = ctrlUnavailable
+        ? '$phrase: control channel unavailable'
+        : '$phrase.';
+    final line = ctrlUnavailable
+        ? '\r\n[$verb failed: control channel unavailable]\r\n'
+        : '\r\n[$verb failed]\r\n';
+    _writeTerminal(line);
+    _onNotifyStatus();
+  }
+
+  Future<void> _pollState() async {
+    if (_disposed || !_isConnected() || _pollingState) {
+      return;
+    }
+    final aux = _getAux();
+    if (aux == null) {
+      return;
+    }
+    _pollingState = true;
+    final epoch = _statusEpoch;
+    final tabEpoch = _tabMutationEpoch;
+    try {
+      final state = await aux.fetchState();
+      if (_disposed || !_isConnected() || epoch != _statusEpoch) {
+        return;
+      }
+      if (state == null) {
+        // Keep the last live snapshot (or fall back to room snapshot agents)
+        // and surface degraded state rather than failing silently.
+        _markCtrlDegraded();
+        return;
+      }
+      // A snapshot taken before a tab mutation, or while a tab action is still
+      // unanswered, would put the old tab list back: keep the optimistic one
+      // and take everything else.
+      _applyState(
+        state,
+        applyTabs: _inFlightTabActions == 0 && tabEpoch == _tabMutationEpoch,
+      );
+      _statePollCount += 1;
+      // `git checkout` does not move the folder, so refresh the branch every
+      // few polls as well as on a folder change.
+      final current = _cwd;
+      if (current != null && _statePollCount % 3 == 0) {
+        _resolveBranchFor(current);
+      }
+    } catch (_) {
+      if (!_disposed && _isConnected() && epoch == _statusEpoch) {
+        _markCtrlDegraded();
+      }
+    } finally {
+      _pollingState = false;
+      // A refused tab action asked for a reconcile while this (stale) poll was
+      // on the wire: read the node's tab list again now.
+      if (_repollQueued && epoch == _statusEpoch) {
+        _repollQueued = false;
+        unawaited(_pollState());
+      }
+    }
+  }
+
+  void _resolveBranchFor(String cwd) {
+    final aux = _getAux();
+    if (aux == null) {
+      return;
+    }
+    final epoch = _statusEpoch;
+    unawaited(
+      branchResolver.resolve(
+        aux,
+        cwd,
+        isCurrent: () =>
+            !_disposed &&
+            _isConnected() &&
+            epoch == _statusEpoch &&
+            cwd == _cwd,
+      ),
+    );
+  }
+
+  /// Triggers an immediate state poll when connected (or queues one behind an
+  /// in-flight poll), e.g. when jumping to a tab not yet in [tabs].
+  void refreshState() {
+    if (!_isConnected() || _getAux() == null) {
+      return;
+    }
+    _reconcileTabs();
+  }
+
+  void _reconcileTabs() {
+    if (_pollingState) {
+      _repollQueued = true;
+      return;
+    }
+    unawaited(_pollState());
+  }
+
+  void _applyState(TermState state, {bool applyTabs = true}) {
+    var changed = false;
+    final wasUsingSnapshot = isUsingSnapshotTabs;
+    if (!_hasLiveState) {
+      _hasLiveState = true;
+    }
+    if (_ctrlDegraded) {
+      _ctrlDegraded = false;
+      _warnedCtrlDegraded = false;
+      changed = true;
+    }
+    if (_tabActionFailure != null) {
+      _tabActionFailure = null;
+      changed = true;
+    }
+    final cwd = state.cwd;
+    if (cwd.isNotEmpty) {
+      if (cwd != _cwd) {
+        _cwd = cwd;
+        branchResolver.reset();
+        changed = true;
+        _resolveBranchFor(cwd);
+        _onCwdChanged(cwd);
+      }
+    } else if (_cwd != null) {
+      _cwd = null;
+      branchResolver.reset();
+      changed = true;
+    }
+    // A snapshot without a stats sample keeps the last one rather than
+    // blanking the meta row.
+    final stats = state.stats;
+    if (stats != null && stats != _nodeStats) {
+      _nodeStats = stats;
+      changed = true;
+    }
+    if (state.muxer != _muxer) {
+      _muxer = state.muxer;
+      changed = true;
+    }
+    if (applyTabs && !listEquals(state.tabs, _tabs)) {
+      _tabs = state.tabs;
+      changed = true;
+    }
+    if (wasUsingSnapshot != isUsingSnapshotTabs) {
+      changed = true;
+    }
+    if (applyTabs && _expectedBlockedTabId != null) {
+      final expectedId = _expectedBlockedTabId!;
+      final hasExpected = state.tabs.any((tab) => tab.id == expectedId);
+      final isExpectedActive = activeTab?.id == expectedId;
+      // Clear once live TermState confirms the expected tab is active (so its
+      // real status takes over) or proves that tab no longer exists. Keep the
+      // hint while the expected tab is present but not yet active (selectTab
+      // is still in flight).
+      if (!hasExpected || isExpectedActive) {
+        _expectedBlockedTabId = null;
+        changed = true;
+      }
+    }
+    if (!listEquals(state.harnesses, _harnesses)) {
+      _harnesses = state.harnesses;
+      changed = true;
+    }
+    _emitStateApplied();
+    if (changed) {
+      _onNotifyStatus();
+    }
+  }
+
+  void _setOptimisticTabs(List<TerminalTab> tabs) {
+    if (_inFlightTabActions == 0) {
+      _preOptimisticTabs = _tabs;
+    }
+    _tabMutationEpoch += 1;
+    _tabs = List.unmodifiable(tabs);
+    _onNotifyStatus();
+  }
+
+  Future<bool> selectTab(String id) async {
+    if (!_isConnected() || isPendingTabId(id)) {
+      if (_switchingTabId == id) {
+        _clearTabSwitch(notify: true);
+      }
+      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
+      return false;
+    }
+    if (_getAux() == null) {
+      if (_switchingTabId == id) {
+        _clearTabSwitch(notify: false);
+      }
+      _reportTabActionFailure(TerminalTabAction.select, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
+      return false;
+    }
+    if (_expectedBlockedTabId != null && _expectedBlockedTabId != id) {
+      _expectedBlockedTabId = null;
+    }
+    final alreadyActive =
+        activeTab?.id == id &&
+        _switchingTabId == null &&
+        _inFlightTabActions == 0;
+    if (!alreadyActive) {
+      final preservedTitle = _switchingTabId == id ? _switchingTabTitle : null;
+      _switchingTabId = id;
+      _switchingTabTitle = _tabTitleFor(id) ?? preservedTitle;
+      _awaitingSwitchRedraw = false;
+      _switchRedrawTimer?.cancel();
+      _switchRedrawTimer = null;
+    }
+    // Optimistically move the highlight so a swipe or tap feels instant; the
+    // node's reply (or the next poll) is the source of truth.
+    if (_tabs.any((tab) => tab.id == id)) {
+      _setOptimisticTabs([
+        for (final tab in _tabs) tab.copyWith(active: tab.id == id),
+      ]);
+    } else if (!alreadyActive) {
+      _onNotifyStatus();
+    }
+    return _runTabAction(TerminalTabAction.select, id: id);
+  }
+
+  Future<bool> newTab({
+    String? cwd,
+    String? harness,
+    String? prompt,
+  }) async {
+    if (!_isConnected()) {
+      _emitTabAction(TerminalTabAction.newTab, ok: false);
+      return false;
+    }
+    if (_getAux() == null) {
+      _reportTabActionFailure(TerminalTabAction.newTab, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.newTab, ok: false);
+      return false;
+    }
+    _expectedBlockedTabId = null;
+    _clearTabSwitch(notify: false);
+    if (_muxer.isNotEmpty) {
+      final space = cwd ?? '';
+      final agent = harness ?? '';
+      var label = '';
+      var insertAt = _tabs.length;
+      if (space.isNotEmpty) {
+        final last = _tabs.lastIndexWhere((tab) => tab.workspace == space);
+        if (last >= 0) {
+          insertAt = last + 1;
+          label = _tabs[last].workspaceLabel;
+        }
+      }
+      _pendingTabSeq += 1;
+      final placeholder = TerminalTab(
+        id: '$_pendingTabIdPrefix$_pendingTabSeq',
+        title: agent.isEmpty ? 'New tab' : agent,
+        app: agent,
+        workspace: space,
+        workspaceLabel: label,
+        active: true,
+      );
+      final tabs = [for (final tab in _tabs) tab.copyWith(active: false)]
+        ..insert(insertAt, placeholder);
+      _setOptimisticTabs(tabs);
+    }
+    return _runTabAction(
+      TerminalTabAction.newTab,
+      cwd: cwd,
+      harness: harness,
+      prompt: prompt,
+    );
+  }
+
+  Future<bool> closeTab(String id) async {
+    if (!_isConnected() || isPendingTabId(id)) {
+      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
+      return false;
+    }
+    if (_getAux() == null) {
+      _reportTabActionFailure(TerminalTabAction.close, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
+      return false;
+    }
+    if (_expectedBlockedTabId == id) {
+      _expectedBlockedTabId = null;
+    }
+    _clearTabSwitch(notify: false);
+    final index = _tabs.indexWhere((tab) => tab.id == id);
+    if (index >= 0) {
+      final closed = _tabs[index];
+      final remaining = [
+        for (final tab in _tabs)
+          if (tab.id != id) tab,
+      ];
+      if (closed.active && remaining.isNotEmpty) {
+        final next = index < remaining.length ? index : remaining.length - 1;
+        remaining[next] = remaining[next].copyWith(active: true);
+      }
+      _setOptimisticTabs(remaining);
+    }
+    return _runTabAction(TerminalTabAction.close, id: id);
+  }
+
+  Future<bool> selectAdjacentTab(int offset) async {
+    final currentTabs = tabs;
+    if (currentTabs.length < 2) {
+      return false;
+    }
+    final current = currentTabs.indexWhere((tab) => tab.active);
+    final from = current < 0 ? 0 : current;
+    final target = (from + offset).clamp(0, currentTabs.length - 1);
+    if (target == from) {
+      return false;
+    }
+    return selectTab(currentTabs[target].id);
+  }
+
+  Future<bool> _runTabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? cwd,
+    String? harness,
+    String? prompt,
+  }) async {
+    final aux = _getAux();
+    if (aux == null || !_isConnected()) {
+      _emitTabAction(action, id: id, ok: false);
+      return false;
+    }
+    if (_ctrlDegraded || isUsingSnapshotTabs) {
+      // Explicit user action: bypass backoff and attempt control-channel
+      // recovery immediately.
+      aux.resetCtrlBackoff();
+    }
+    final epoch = _statusEpoch;
+    _inFlightTabActions += 1;
+    TermState? state;
+    var threw = false;
+    try {
+      state = await aux.tabAction(
+        action,
+        id: id,
+        cwd: cwd,
+        harness: harness,
+        prompt: prompt,
+      );
+    } catch (_) {
+      state = null;
+      threw = true;
+    }
+    if (_disposed || !_isConnected() || epoch != _statusEpoch) {
+      _emitTabAction(action, id: id, ok: false);
+      return false;
+    }
+    _inFlightTabActions -= 1;
+    // With more tab actions still unanswered, this reply predates their
+    // optimistic mutations: its tab list would flicker them back, so only the
+    // last reply to land carries the tabs.
+    final last = _inFlightTabActions == 0;
+    if (state == null) {
+      if (last) {
+        if (action == TerminalTabAction.select && _switchingTabId == id) {
+          _clearTabSwitch(notify: false);
+        }
+        final rollback = _preOptimisticTabs;
+        _preOptimisticTabs = null;
+        if (rollback != null) {
+          _tabs = rollback;
+        }
+        _reportTabActionFailure(
+          action,
+          ctrlUnavailable: _ctrlDegraded || isUsingSnapshotTabs || threw,
+        );
+        _reconcileTabs();
+      }
+      _emitTabAction(action, id: id, ok: false);
+      return false;
+    }
+    if (last) {
+      _preOptimisticTabs = null;
+    }
+    _applyState(state, applyTabs: last);
+    if (last && action == TerminalTabAction.select && _switchingTabId == id) {
+      // The node accepted the switch and queued the muxer retarget; hold the
+      // scrim until the target tab's redraw bytes land on stdout (or the short
+      // grace timer expires for quiet/already-drawn tabs).
+      _awaitingSwitchRedraw = true;
+      _switchRedrawTimer?.cancel();
+      _switchRedrawTimer = Timer(
+        switchRedrawGrace,
+        () => _clearTabSwitch(notify: true),
+      );
+    }
+    _emitTabAction(action, id: id, ok: true);
+    return true;
+  }
+
+  void _emitTabAction(
+    TerminalTabAction action, {
+    String? id,
+    required bool ok,
+  }) {
+    _emitEvent('tab_action', {
+      'action': action.wireName,
+      'id': id,
+      'ok': ok,
+      'active_after': activeTab?.id,
+      'count_after': tabs.length,
+    });
+  }
+
+  void _emitStateApplied() {
+    _emitEvent('state_applied', {
+      'muxer': _muxer,
+      'tab_count': tabs.length,
+      'active_tab': activeTab?.id,
+      'source': isUsingSnapshotTabs ? 'room_fallback' : 'ctrl',
+    });
+  }
+
+  void dispose() {
+    _disposed = true;
+    stopPolling();
+    clearStatus();
+    branchResolver.dispose();
+  }
+}

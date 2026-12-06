@@ -2,7 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/browser/domain/browser_storage.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';

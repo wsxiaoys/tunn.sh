@@ -1,161 +1,9 @@
 import 'dart:convert';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/browser/domain/browser_storage.dart';
 
-/// How many recent URLs the Browser keeps.
-const int defaultBrowserMaxRecent = 20;
-
-/// How many open Browser tabs the workspace restores on the next launch.
-const int defaultBrowserMaxPersistedTabs = 10;
-
-/// The open Browser tabs — the tab URLs in order plus the index of the tab
-/// that was active — kept across app restarts.
-///
-/// It is a value: two sessions with the same URLs and active index compare
-/// equal, so the workspace can tell whether anything actually changed before
-/// rewriting the store.
-class BrowserTabSession {
-  const BrowserTabSession({
-    this.urls = const <String>[],
-    this.activeIndex = 0,
-  });
-
-  /// A session with no tabs open and index 0.
-  static const BrowserTabSession empty = BrowserTabSession();
-
-  /// The tab URLs, in tab order.
-  final List<String> urls;
-
-  /// The index of the active tab into [urls].
-  final int activeIndex;
-
-  /// Whether no tab is open.
-  bool get isEmpty => urls.isEmpty;
-
-  @override
-  bool operator ==(Object other) {
-    if (other is! BrowserTabSession ||
-        other.activeIndex != activeIndex ||
-        other.urls.length != urls.length) {
-      return false;
-    }
-    for (var i = 0; i < urls.length; i++) {
-      if (other.urls[i] != urls[i]) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  @override
-  int get hashCode => Object.hash(Object.hashAll(urls), activeIndex);
-
-  @override
-  String toString() => 'BrowserTabSession($urls, active: $activeIndex)';
-}
-
-/// A pinned Browser URL, kept across app restarts: a name, the URL it opens,
-/// whether it opens fullscreen, and the page icon captured when it was pinned.
-class BrowserBookmark {
-  const BrowserBookmark({
-    required this.url,
-    required this.title,
-    required this.createdAt,
-    this.standalone = false,
-    this.iconDataUrl,
-  });
-
-  /// The resolved URL this bookmark opens.
-  final String url;
-
-  /// The bookmark's name: the page title captured when it was pinned (falling
-  /// back to [url] when the tab had no title yet), or the name the user gave it.
-  final String title;
-
-  /// When it was pinned.
-  final DateTime createdAt;
-
-  /// Whether opening this bookmark puts its tab in fullscreen (standalone)
-  /// mode, hiding the browser header.
-  final bool standalone;
-
-  /// The page's favicon as an inlined `data:image/` URI, captured when the
-  /// page was pinned, or null (the row then shows a monogram).
-  final String? iconDataUrl;
-
-  /// Returns a copy with the given fields replaced. [iconDataUrl] is kept
-  /// unless a new one is given.
-  BrowserBookmark copyWith({
-    String? url,
-    String? title,
-    bool? standalone,
-    String? iconDataUrl,
-  }) => BrowserBookmark(
-    url: url ?? this.url,
-    title: title ?? this.title,
-    createdAt: createdAt,
-    standalone: standalone ?? this.standalone,
-    iconDataUrl: iconDataUrl ?? this.iconDataUrl,
-  );
-
-  /// Reads a bookmark from decoded JSON, or null when the entry is not a
-  /// well-formed bookmark (a wrong type, a missing URL). A missing or
-  /// unparseable timestamp falls back to the epoch, so the entry still loads; a
-  /// missing `standalone` reads as false and a missing or non-image icon as
-  /// null, so bookmarks saved before those fields existed load unchanged.
-  static BrowserBookmark? tryParse(Object? json) {
-    if (json is! Map) {
-      return null;
-    }
-    final url = json['url'];
-    if (url is! String || url.trim().isEmpty) {
-      return null;
-    }
-    final title = json['title'];
-    final createdAt = json['createdAt'];
-    final icon = json['iconDataUrl'];
-    return BrowserBookmark(
-      url: url,
-      title: title is String && title.trim().isNotEmpty ? title : url,
-      createdAt: createdAt is String
-          ? DateTime.tryParse(createdAt) ?? _epoch
-          : _epoch,
-      standalone: json['standalone'] == true,
-      iconDataUrl: icon is String && icon.startsWith('data:image/')
-          ? icon
-          : null,
-    );
-  }
-
-  static final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(
-    0,
-    isUtc: true,
-  );
-
-  Map<String, Object?> toJson() => <String, Object?>{
-    'url': url,
-    'title': title,
-    'createdAt': createdAt.toIso8601String(),
-    'standalone': standalone,
-    if (iconDataUrl != null) 'iconDataUrl': iconDataUrl,
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      other is BrowserBookmark &&
-      other.url == url &&
-      other.title == title &&
-      other.createdAt == createdAt &&
-      other.standalone == standalone &&
-      other.iconDataUrl == iconDataUrl;
-
-  @override
-  int get hashCode =>
-      Object.hash(url, title, createdAt, standalone, iconDataUrl);
-
-  @override
-  String toString() => 'BrowserBookmark($url)';
-}
+export 'package:conduit/features/browser/domain/browser_storage.dart';
 
 /// Persists the Browser's bookmarks and recent URLs in a [KvStore].
 ///
@@ -163,7 +11,7 @@ class BrowserBookmark {
 /// lookup. Anything unreadable (a missing key, a truncated write, a value of
 /// the wrong shape) loads as an empty list rather than throwing — the Browser
 /// starts empty instead of failing to open.
-class BrowserStorageRepository {
+class BrowserStorageRepository implements BrowserStorage {
   const BrowserStorageRepository(
     this._storage, {
     this.maxRecent = defaultBrowserMaxRecent,
@@ -176,13 +24,13 @@ class BrowserStorageRepository {
 
   final KvStore _storage;
 
-  /// The most recent URLs kept; older entries are dropped.
+  @override
   final int maxRecent;
 
-  /// The most open tabs kept; later tabs are dropped.
+  @override
   final int maxPersistedTabs;
 
-  /// The stored bookmarks, newest first, de-duplicated by URL.
+  @override
   Future<List<BrowserBookmark>> loadBookmarks() async {
     final seen = <String>{};
     final bookmarks = <BrowserBookmark>[];
@@ -196,13 +44,13 @@ class BrowserStorageRepository {
     return bookmarks;
   }
 
+  @override
   Future<void> saveBookmarks(List<BrowserBookmark> bookmarks) => _storage.write(
     bookmarksKey,
     jsonEncode([for (final bookmark in bookmarks) bookmark.toJson()]),
   );
 
-  /// The stored recent URLs, most recent first, de-duplicated and capped at
-  /// [maxRecent].
+  @override
   Future<List<String>> loadRecents() async {
     final recents = <String>[];
     for (final entry in _decodeList(await _storage.read(recentsKey))) {
@@ -219,15 +67,13 @@ class BrowserStorageRepository {
     return recents;
   }
 
+  @override
   Future<void> saveRecents(List<String> recents) => _storage.write(
     recentsKey,
     jsonEncode(recents.take(maxRecent).toList()),
   );
 
-  /// The open tabs saved for the next launch: their URLs (blank and non-string
-  /// entries dropped, capped at [maxPersistedTabs]) and the active index,
-  /// clamped into range. A missing or unreadable value loads as an empty
-  /// session rather than throwing.
+  @override
   Future<BrowserTabSession> loadTabSession() async {
     final decoded = _decodeObject(await _storage.read(tabsKey));
     if (decoded == null) {
@@ -241,7 +87,7 @@ class BrowserStorageRepository {
     );
   }
 
-  /// Saves the open [session], filtered and capped the same way the load is.
+  @override
   Future<void> saveTabSession(BrowserTabSession session) {
     final urls = _cleanUrls(session.urls);
     return _storage.write(

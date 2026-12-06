@@ -16,8 +16,11 @@ import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
+import 'package:conduit/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:conduit/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_reconnect_coordinator.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 
@@ -47,7 +50,37 @@ class TerminalSessionController extends ChangeNotifier {
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
     _enterSequence = enterSequence;
-    _snapshotTabs = _snapshotTabsFromAgents(snapshotAgents);
+    _branchResolver = RemoteGitBranchResolver(onBranchChanged: _notifyStatus);
+    _ctrl = TerminalCtrlCoordinator(
+      statePollInterval: statePollInterval,
+      cpuWarmupDelay: cpuWarmupDelay,
+      switchRedrawGrace: switchRedrawGrace,
+      branchResolver: _branchResolver,
+      isConnected: () => isConnected,
+      getAux: () => _aux,
+      onNotifyStatus: _notifyStatus,
+      writeTerminal: terminal.write,
+      onCwdChanged: _schedulePrefetch,
+      emitEvent: _emit,
+      snapshotAgents: snapshotAgents,
+    );
+    _reconnect = TerminalReconnectCoordinator(
+      connectivity: connectivity,
+      initialDelay: reconnectInitialDelay,
+      maxDelay: reconnectMaxDelay,
+      maxAttempts: maxAutoReconnectAttempts,
+      getStatus: () => _status,
+      isSessionAlive: () => _session?.isAlive ?? false,
+      closeSessionForReconnect: _closeSessionForReconnect,
+      markReconnectDisconnected: _markReconnectDisconnected,
+      connect: connect,
+      writeTerminal: terminal.write,
+      onNotifyListeners: _notifyStatus,
+      onRehome: _rehome,
+      onAppPaused: notifyBlur,
+      onResumeAliveSession: _resumeAliveSession,
+      onPrepareResumeReconnect: () => _focused = true,
+    );
     _configureTerminal();
   }
 
@@ -94,6 +127,10 @@ class TerminalSessionController extends ChangeNotifier {
   final _outputFilter = TerminalStringSequenceFilter();
   final Stopwatch _inputClock = Stopwatch()..start();
 
+  late final RemoteGitBranchResolver _branchResolver;
+  late final TerminalCtrlCoordinator _ctrl;
+  late final TerminalReconnectCoordinator _reconnect;
+
   TerminalConnectionStatus _status = TerminalConnectionStatus.idle;
   SshTerminalSession? _session;
   ValueListenable<TunnelRoute?>? _tunnelRouteListenable;
@@ -101,77 +138,22 @@ class TerminalSessionController extends ChangeNotifier {
   StreamSubscription<String>? _stdoutSubscription;
   StreamSubscription<String>? _stderrSubscription;
   StreamSubscription<void>? _doneSubscription;
-  StreamSubscription<void>? _connectivitySubscription;
   int _pixelWidth = 0;
   int _pixelHeight = 0;
   Timer? _resizeTimer;
+  Timer? _prefetchTimer;
   int _pendingColumns = 0;
   int _pendingRows = 0;
   bool _disconnecting = false;
-  bool _userDisconnected = false;
-  bool _silentReconnect = false;
   bool _disposed = false;
   // Latches the one-shot "input had nowhere to go" notice, so a keystroke
   // typed with no live session is reported once instead of spamming the buffer.
   bool _warnedNoLiveSession = false;
-  Timer? _reconnectTimer;
-  int _reconnectAttempt = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
   int _connectionGeneration = 0;
   int? _lastIosEnterOutputMs;
-
-  String? _cwd;
-  String? _gitBranch;
-  NodeStats? _nodeStats;
-  String _muxer = '';
-  List<TerminalTab> _tabs = const [];
-  List<TerminalTab> _snapshotTabs = const [];
-  List<TermHarness> _harnesses = const [];
-  bool _hasLiveState = false;
-  bool _ctrlDegraded = false;
-  bool _warnedCtrlDegraded = false;
-  String? _tabActionFailure;
-  List<TerminalTab>? _preOptimisticTabs;
   bool _focused = false;
   bool _focusSentForConnection = false;
-  Timer? _stateTimer;
-  Timer? _cpuWarmupTimer;
-  Timer? _prefetchTimer;
-  bool _pollingState = false;
-  int _statePollCount = 0;
-  // Bumped whenever polling stops, so an in-flight poll that resolves after a
-  // disconnect cannot repopulate the cleared status.
-  int _statusEpoch = 0;
-  // Re-run the state poll once the in-flight one settles: a refused tab action
-  // asked for a reconcile while a (stale) poll was already on the wire.
-  bool _repollQueued = false;
-
-  // ── Optimistic tab mutations ──
-  // Bumped on every optimistic tab mutation (select / close / new), so a state
-  // poll that left before it cannot write the pre-mutation tab list back.
-  int _tabMutationEpoch = 0;
-  // Tab actions sent and not yet answered. While any is outstanding the tab
-  // list shown is the local optimistic one: neither a poll nor an earlier
-  // action's reply may overwrite it — only the last action's reply does.
-  int _inFlightTabActions = 0;
-  // Source of the local ids given to optimistic new tabs until the node's
-  // reply replaces them.
-  int _pendingTabSeq = 0;
-  static const _pendingTabIdPrefix = 'tunn-pending-tab:';
-
-  // Tab id opened from a blocked agent row on the Room screen; holds the
-  // blocked keypad immediately while the session connects or switches tabs
-  // until a live TermState snapshot confirms that tab's real status.
-  String? _expectedBlockedTabId;
-
-  // Target tab id while a switch (from Room/Inbox or the in-terminal tab
-  // selector) is in flight or waiting for the new tab's first redraw bytes.
-  // Keeps the terminal surface covered and suppresses stale cwd/branch so the
-  // previous tab's content is never mistaken for the target tab.
-  String? _switchingTabId;
-  String? _switchingTabTitle;
-  bool _awaitingSwitchRedraw = false;
-  Timer? _switchRedrawTimer;
 
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
@@ -198,59 +180,50 @@ class TerminalSessionController extends ChangeNotifier {
   /// Whether an automatic or foreground-resume reconnect is in flight or
   /// pending. The disconnect overlay uses it to decide between "Reconnecting…"
   /// and offering a manual Retry (once automatic reconnect has given up).
-  bool get isReconnecting => _silentReconnect || _reconnectTimer != null;
+  bool get isReconnecting => _reconnect.isReconnecting;
 
   TerminalEnterSequence get enterSequence => _enterSequence;
 
   /// The active shell's working directory, or null when the node does not
   /// report one (an older node, or no interactive shell).
-  String? get cwd => _cwd;
+  String? get cwd => _ctrl.cwd;
 
   /// The git branch at [cwd], or null outside a repository / without git.
-  String? get gitBranch => _gitBranch;
+  String? get gitBranch => _ctrl.gitBranch;
 
   /// The node's latest cpu/mem/disk sample, or null when unavailable.
-  NodeStats? get nodeStats => _nodeStats;
+  NodeStats? get nodeStats => _ctrl.nodeStats;
 
   /// The multiplexer the active shell is attached to (`herdr`, `zellij`), or
   /// empty for a plain shell / an unreachable node.
-  String get muxer => _muxer;
+  String get muxer => _ctrl.muxer;
 
   /// Whether the controller is currently exposing fallback tabs derived from
   /// the room's already-decrypted [RoomNode.agents] snapshot because live
   /// `tunn.ctrl:0` has not reported a multiplexer.
-  bool get isUsingSnapshotTabs =>
-      _muxer.isEmpty &&
-      _snapshotTabs.isNotEmpty &&
-      (_ctrlDegraded || !_hasLiveState);
+  bool get isUsingSnapshotTabs => _ctrl.isUsingSnapshotTabs;
 
   /// Whether the `tunn.ctrl:0` control channel is currently degraded or
   /// unavailable on the active connection.
   bool get isCtrlDegraded =>
-      _ctrlDegraded || (isConnected && _aux == null && muxer.isEmpty);
+      _ctrl.ctrlDegraded || (isConnected && _aux == null && muxer.isEmpty);
 
   /// The latest user-facing tab action failure message, or null when the last
   /// tab action succeeded (or was cleared).
-  String? get tabActionFailure => _tabActionFailure;
+  String? get tabActionFailure => _ctrl.tabActionFailure;
 
   /// Clears [tabActionFailure] (for example when opening a fresh tab selector
   /// sheet).
-  void clearTabActionFailure() {
-    if (_tabActionFailure == null) {
-      return;
-    }
-    _tabActionFailure = null;
-    _notifyStatus();
-  }
+  void clearTabActionFailure() => _ctrl.clearTabActionFailure();
 
   /// The tabs of the attached muxer session, in the muxer's order; falls back
   /// to deduplicated [RoomNode.agents] entries when `tunn.ctrl:0` is
   /// unavailable/degraded. Empty for a plain shell.
-  List<TerminalTab> get tabs => isUsingSnapshotTabs ? _snapshotTabs : _tabs;
+  List<TerminalTab> get tabs => _ctrl.tabs;
 
   /// The coding-agent harnesses installed on this node, in display order;
   /// empty for a plain shell or an older node that omits `harnesses`.
-  List<TermHarness> get availableHarnesses => _harnesses;
+  List<TermHarness> get availableHarnesses => _ctrl.availableHarnesses;
 
   /// The focused tab, or null when there are no tabs (or none is active).
   TerminalTab? get activeTab {
@@ -270,164 +243,52 @@ class TerminalSessionController extends ChangeNotifier {
   /// Updates the room's already-decrypted [RoomNode.agents] snapshot for this
   /// node. Used as a fallback for the `[N]` tab button and tab sheet whenever
   /// `tunn.ctrl:0` has not provided live muxer state.
-  void updateSnapshotAgents(List<RoomAgent> agents) {
-    final next = _snapshotTabsFromAgents(agents);
-    if (listEquals(next, _snapshotTabs)) {
-      return;
-    }
-    final wasUsing = isUsingSnapshotTabs;
-    _snapshotTabs = next;
-    if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
-      _maybeWarnCtrlDegraded();
-    }
-    if (isUsingSnapshotTabs) {
-      _emitStateApplied();
-    }
-    if (wasUsing || isUsingSnapshotTabs) {
-      _notifyStatus();
-    }
-  }
-
-  static List<TerminalTab> _snapshotTabsFromAgents(List<RoomAgent> agents) {
-    if (agents.isEmpty) {
-      return const [];
-    }
-    final seen = <String>{};
-    final result = <TerminalTab>[];
-    for (final agent in agents) {
-      if (agent.tab.isEmpty || !seen.add(agent.tab)) {
-        continue;
-      }
-      final status =
-          agent.status.since.isEmpty && agent.since.isNotEmpty
-          ? AgentStatus(
-              state: agent.status.state,
-              kind: agent.status.kind,
-              msg: agent.status.msg,
-              prevMsg: agent.status.prevMsg,
-              progress: agent.status.progress,
-              since: agent.since,
-            )
-          : agent.status;
-      result.add(
-        TerminalTab(
-          id: agent.tab,
-          title: agent.title,
-          app: agent.app,
-          workspace: agent.workspace,
-          workspaceLabel: agent.workspaceLabel,
-          cwdLabel: agent.cwdLabel,
-          status: status,
-        ),
-      );
-    }
-    return List<TerminalTab>.unmodifiable(result);
-  }
+  void updateSnapshotAgents(List<RoomAgent> agents) =>
+      _ctrl.updateSnapshotAgents(agents);
 
   /// Whether the focused tab (or a pending jump to a known-blocked tab) is
   /// waiting on user input.
   bool get isActiveTabBlocked =>
       (activeTab?.status?.isBlocked ?? false) ||
-      _expectedBlockedTabId != null;
+      _ctrl.expectedBlockedTabId != null;
 
   /// The focused tab id, falling back to a pending blocked-tab jump while the
   /// first TermState snapshot or tab switch is still in flight.
-  String? get effectiveActiveTabId => _expectedBlockedTabId ?? activeTab?.id;
+  String? get effectiveActiveTabId =>
+      _ctrl.expectedBlockedTabId ?? activeTab?.id;
 
   /// Hints that [tabId] is being opened in a blocked state (e.g. tapped from a
   /// blocked agent row on the Room page), so the quick-reply keypad renders on
   /// frame 1 without flashing the compose/standard bar first. Cleared as soon
   /// as live [TermState] confirms [tabId] as active (or absent), another tab
   /// is selected, or [clearExpectedBlockedTab] is called.
-  void expectBlockedTab(String tabId) {
-    if (tabId.isEmpty || _expectedBlockedTabId == tabId) {
-      return;
-    }
-    _expectedBlockedTabId = tabId;
-    _notifyStatus();
-  }
+  void expectBlockedTab(String tabId) => _ctrl.expectBlockedTab(tabId);
 
   /// Drops any pending blocked-tab hint (for example when a tab-jump timer
   /// expires or the terminal page closes).
-  void clearExpectedBlockedTab() {
-    if (_expectedBlockedTabId == null) {
-      return;
-    }
-    _expectedBlockedTabId = null;
-    _notifyStatus();
-  }
+  void clearExpectedBlockedTab() => _ctrl.clearExpectedBlockedTab();
 
   /// Whether a tab switch is in progress (in-flight `selectTab` or awaiting
   /// the target tab's redraw bytes).
-  bool get isSwitchingTab => _switchingTabId != null;
+  bool get isSwitchingTab => _ctrl.isSwitchingTab;
 
   /// The target tab id of the in-progress switch, or null when idle.
-  String? get switchingTabId => _switchingTabId;
+  String? get switchingTabId => _ctrl.switchingTabId;
 
   /// Display title of the tab being switched to, when known.
-  String? get switchingTabTitle => _switchingTabTitle;
-
-  String? _tabTitleFor(String id) {
-    for (final tab in tabs) {
-      if (tab.id == id && tab.title.isNotEmpty) {
-        return tab.title;
-      }
-    }
-    return null;
-  }
+  String? get switchingTabTitle => _ctrl.switchingTabTitle;
 
   /// Marks a jump to [tabId] as in progress before the terminal page renders
   /// (e.g. when tapping an agent row on the Room or Inbox screen), so the
   /// previous tab's buffer and header metadata never flash before [tabId]
   /// draws. No-op when already connected and focused on [tabId].
-  void beginTabSwitch(String tabId, {String? title}) {
-    if (tabId.isEmpty) {
-      return;
-    }
-    if (isConnected &&
-        activeTab?.id == tabId &&
-        _switchingTabId == null &&
-        _inFlightTabActions == 0) {
-      return;
-    }
-    final resolvedTitle =
-        (title != null && title.isNotEmpty) ? title : _tabTitleFor(tabId);
-    final changed =
-        _switchingTabId != tabId ||
-        _switchingTabTitle != resolvedTitle ||
-        _awaitingSwitchRedraw;
-    _switchingTabId = tabId;
-    _switchingTabTitle = resolvedTitle;
-    _awaitingSwitchRedraw = false;
-    _switchRedrawTimer?.cancel();
-    _switchRedrawTimer = null;
-    if (changed) {
-      _notifyStatus();
-    }
-  }
+  void beginTabSwitch(String tabId, {String? title}) =>
+      _ctrl.beginTabSwitch(tabId, title: title);
 
   /// Clears any in-progress tab switch indicator (for example when a pending
   /// Room jump times out, the terminal closes, or the node is already on the
   /// target tab after connect).
-  void cancelTabSwitch() {
-    _clearTabSwitch(notify: true);
-  }
-
-  void _clearTabSwitch({required bool notify}) {
-    final hadSwitch =
-        _switchingTabId != null ||
-        _switchingTabTitle != null ||
-        _awaitingSwitchRedraw ||
-        _switchRedrawTimer != null;
-    _switchingTabId = null;
-    _switchingTabTitle = null;
-    _awaitingSwitchRedraw = false;
-    _switchRedrawTimer?.cancel();
-    _switchRedrawTimer = null;
-    if (notify && hadSwitch) {
-      _notifyStatus();
-    }
-  }
+  void cancelTabSwitch() => _ctrl.cancelTabSwitch();
 
   /// Whether the tab selector has anything to offer: a muxer (or snapshot
   /// fallback) with tabs.
@@ -496,18 +357,15 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
 
-    if (!_silentReconnect) {
-      _userDisconnected = false;
-      _cancelAutoReconnect();
-    }
+    _reconnect.onManualConnectStart();
 
     final generation = ++_connectionGeneration;
     _outputFilter.reset();
     _setStatus(
       TerminalConnectionStatus.connecting,
-      reason: _silentReconnect ? 'reconnect' : 'connect',
+      reason: _reconnect.isSilentReconnect ? 'reconnect' : 'connect',
     );
-    if (!_silentReconnect) {
+    if (!_reconnect.isSilentReconnect) {
       terminal.write('Connecting to ${host.endpoint}...\r\n');
     }
     notifyListeners();
@@ -535,7 +393,7 @@ class TerminalSessionController extends ChangeNotifier {
       }
       _tunnelRouteListenable?.addListener(_handleTunnelRouteChanged);
 
-      if (!_silentReconnect) {
+      if (!_reconnect.isSilentReconnect) {
         terminal.buffer.clear();
         terminal.buffer.setCursor(0, 0);
       }
@@ -565,44 +423,31 @@ class TerminalSessionController extends ChangeNotifier {
           .listen(_writeTerminalOutput, onError: _handleStreamError);
       _doneSubscription = session.done.asStream().listen((_) {
         if (_status == TerminalConnectionStatus.connected &&
-            !_userDisconnected &&
+            !_reconnect.userDisconnected &&
             !_disconnecting) {
           _setStatus(
             TerminalConnectionStatus.disconnected,
             reason: 'stream_closed',
           );
-          _stopStatusPolling();
-          _clearNodeStatus();
+          _ctrl.stopPolling();
+          _ctrl.clearStatus();
           unawaited(_resetFilesCache());
-          _scheduleAutoReconnect();
+          _reconnect.scheduleAutoReconnect();
           notifyListeners();
         }
       }, onError: _handleStreamError);
 
-      if (session is RoamingTerminalSession) {
-        _connectivitySubscription = connectivity?.onNetworkChanged.listen(
-          (_) => _rehome(),
-        );
-      }
+      _reconnect.attachConnectivity(session);
 
       _setStatus(
         TerminalConnectionStatus.connected,
-        reason: _silentReconnect ? 'reconnect' : 'connect',
+        reason: _reconnect.isSilentReconnect ? 'reconnect' : 'connect',
       );
-      _hasLiveState = false;
-      _ctrlDegraded = _aux == null;
-      _warnedCtrlDegraded = false;
-      _tabActionFailure = null;
       _focusSentForConnection = false;
-      _cancelAutoReconnect();
-      if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
-        _maybeWarnCtrlDegraded();
-        if (isUsingSnapshotTabs) {
-          _emitStateApplied();
-        }
-      }
+      _reconnect.onConnected();
+      _ctrl.prepareForConnected();
       notifyListeners();
-      _startStatusPolling();
+      _ctrl.startPolling();
       if (_focused) {
         _sendFocusIfConnected();
       }
@@ -620,10 +465,9 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
-    _userDisconnected = true;
+    _reconnect.onUserDisconnect();
     _focused = false;
     _focusSentForConnection = false;
-    _cancelAutoReconnect();
     if (_disconnecting ||
         _status == TerminalConnectionStatus.disconnected ||
         _status == TerminalConnectionStatus.idle) {
@@ -636,7 +480,7 @@ class TerminalSessionController extends ChangeNotifier {
       TerminalConnectionStatus.disconnected,
       reason: 'user_disconnect',
     );
-    if (!_silentReconnect && !_disposed) {
+    if (!_reconnect.isSilentReconnect && !_disposed) {
       terminal.write('\r\nDisconnected.\r\n');
       notifyListeners();
     }
@@ -652,6 +496,24 @@ class TerminalSessionController extends ChangeNotifier {
     }
     await disconnect();
     await connect();
+  }
+
+  Future<void> _closeSessionForReconnect() async {
+    _disconnecting = true;
+    try {
+      await _closeSession(reason: 'reconnect');
+    } finally {
+      // Unconditional: a throw from the teardown must not leave
+      // _disconnecting latched. connect() and disconnect() both early-return
+      // on it, so a stuck flag wedges the session permanently — the Reconnect
+      // button could never clear it and only "end session" would escape.
+      _disconnecting = false;
+    }
+  }
+
+  void _markReconnectDisconnected() {
+    _setStatus(TerminalConnectionStatus.disconnected, reason: 'reconnect');
+    _notifyStatus();
   }
 
   /// Cancels every session subscription and tears down the live session,
@@ -671,8 +533,8 @@ class TerminalSessionController extends ChangeNotifier {
     _setStatus(TerminalConnectionStatus.disconnected, reason: reason);
     _notifyStatus();
 
-    _stopStatusPolling();
-    _clearNodeStatus();
+    _ctrl.stopPolling();
+    _ctrl.clearStatus();
     try {
       await _resetFilesCache();
     } on Object {
@@ -684,11 +546,10 @@ class TerminalSessionController extends ChangeNotifier {
     await _cancelQuietly(() => _stdoutSubscription?.cancel());
     await _cancelQuietly(() => _stderrSubscription?.cancel());
     await _cancelQuietly(() => _doneSubscription?.cancel());
-    await _cancelQuietly(() => _connectivitySubscription?.cancel());
+    await _reconnect.detachConnectivity();
     _stdoutSubscription = null;
     _stderrSubscription = null;
     _doneSubscription = null;
-    _connectivitySubscription = null;
 
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
@@ -754,10 +615,16 @@ class TerminalSessionController extends ChangeNotifier {
     unawaited(aux.focus().catchError((Object _) {}));
   }
 
-  /// Called when the app moves to the background or becomes inactive.
-  void handleAppPaused() {
-    notifyBlur();
+  void _resumeAliveSession({required bool isActive}) {
+    _ctrl.onResumeAliveSession();
+    forceResize();
+    if (isActive) {
+      notifyFocus();
+    }
   }
+
+  /// Called when the app moves to the background or becomes inactive.
+  void handleAppPaused() => _reconnect.handleAppPaused();
 
   /// Called when the app returns to the foreground. On iOS the OS suspends
   /// sockets while backgrounded, so a session that was connected may have
@@ -766,99 +633,8 @@ class TerminalSessionController extends ChangeNotifier {
   /// dropped, reconnect silently — keeping the on-screen buffer (the
   /// reconnect does not clear it), showing no "Connecting…"/"Disconnected"
   /// banner, and re-sending nothing the user had already typed.
-  Future<void> handleAppResumed({bool isActive = true}) async {
-    if (_disposed ||
-        _userDisconnected ||
-        _status == TerminalConnectionStatus.idle ||
-        _status == TerminalConnectionStatus.connecting) {
-      return;
-    }
-    if (_status == TerminalConnectionStatus.connected &&
-        (_session?.isAlive ?? false)) {
-      _aux?.resetCtrlBackoff();
-      forceResize();
-      if (_ctrlDegraded || !_hasLiveState) {
-        unawaited(_pollState());
-      }
-      if (isActive) {
-        notifyFocus();
-      }
-      return;
-    }
-    if (isActive) {
-      _focused = true;
-    }
-    _cancelAutoReconnect();
-    await _reconnectSilently();
-    if (!_disposed &&
-        !_userDisconnected &&
-        _status != TerminalConnectionStatus.connected) {
-      _scheduleAutoReconnect();
-    }
-  }
-
-  void _cancelAutoReconnect() {
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
-    _reconnectAttempt = 0;
-  }
-
-  void _scheduleAutoReconnect() {
-    if (_disposed || _userDisconnected || _reconnectTimer != null) {
-      return;
-    }
-    if (_reconnectAttempt >= maxAutoReconnectAttempts) {
-      terminal.write('\r\nConnection closed.\r\n');
-      notifyListeners();
-      return;
-    }
-    final shift = _reconnectAttempt.clamp(0, 10);
-    final rawDelay = reconnectInitialDelay * (1 << shift);
-    final delay = rawDelay > reconnectMaxDelay ? reconnectMaxDelay : rawDelay;
-    _reconnectAttempt += 1;
-    _reconnectTimer = Timer(delay, () => unawaited(_attemptAutoReconnect()));
-  }
-
-  Future<void> _attemptAutoReconnect() async {
-    _reconnectTimer = null;
-    if (_disposed ||
-        _userDisconnected ||
-        _status == TerminalConnectionStatus.connected ||
-        _status == TerminalConnectionStatus.connecting) {
-      return;
-    }
-    await _reconnectSilently();
-    if (!_disposed &&
-        !_userDisconnected &&
-        _status != TerminalConnectionStatus.connected) {
-      _scheduleAutoReconnect();
-    }
-  }
-
-  Future<void> _reconnectSilently() async {
-    if (_disposed) return;
-    _silentReconnect = true;
-    try {
-      _disconnecting = true;
-      try {
-        await _closeSession(reason: 'reconnect');
-      } finally {
-        // Unconditional: a throw from the teardown must not leave
-        // _disconnecting latched. connect() and disconnect() both early-return
-        // on it, so a stuck flag wedges the session permanently — the Reconnect
-        // button could never clear it and only "end session" would escape.
-        _disconnecting = false;
-      }
-      if (_disposed) {
-        return;
-      }
-      _setStatus(TerminalConnectionStatus.disconnected, reason: 'reconnect');
-      notifyListeners();
-      await connect();
-    } finally {
-      _silentReconnect = false;
-    }
-  }
+  Future<void> handleAppResumed({bool isActive = true}) =>
+      _reconnect.handleAppResumed(isActive: isActive);
 
   void sendKey(TerminalKey key, {bool shift = false}) {
     terminal.keyInput(
@@ -968,9 +744,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _writeTerminalOutput(String data) {
     terminal.write(data);
-    if (_awaitingSwitchRedraw && data.isNotEmpty) {
-      _clearTabSwitch(notify: true);
-    }
+    _ctrl.onTerminalOutput(data);
   }
 
   void _rehome() {
@@ -1008,120 +782,17 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed || _status != TerminalConnectionStatus.connected) {
       return;
     }
-    _stopStatusPolling();
-    _clearNodeStatus();
+    _ctrl.stopPolling();
+    _ctrl.clearStatus();
     unawaited(_resetFilesCache());
     _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
-    if (_userDisconnected) {
+    if (_reconnect.userDisconnected) {
       terminal.write('\r\n$error\r\n');
       notifyListeners();
       return;
     }
     notifyListeners();
-    _scheduleAutoReconnect();
-  }
-
-  /// Begins polling the terminal state for a session that exposes
-  /// [SshSessionAux]. A session without those capabilities polls nothing.
-  void _startStatusPolling() {
-    _stopStatusPolling();
-    if (_aux == null) {
-      return;
-    }
-    _statePollCount = 0;
-    unawaited(_pollState());
-    _cpuWarmupTimer = Timer(cpuWarmupDelay, () {
-      if (_nodeStats == null || _nodeStats!.cpu < 0) {
-        unawaited(_pollState());
-      }
-    });
-    _stateTimer = Timer.periodic(
-      statePollInterval,
-      (_) => unawaited(_pollState()),
-    );
-  }
-
-  void _stopStatusPolling() {
-    _statusEpoch += 1;
-    _resetTabMutations();
-    _repollQueued = false;
-    _stateTimer?.cancel();
-    _cpuWarmupTimer?.cancel();
-    _stateTimer = null;
-    _cpuWarmupTimer = null;
-    _pollingState = false;
-    _statePollCount = 0;
-  }
-
-  /// Forgets every outstanding tab action, so a disconnect / reconnect starts
-  /// from the node's tab list rather than a stale optimistic one.
-  void _resetTabMutations() {
-    _tabMutationEpoch += 1;
-    _inFlightTabActions = 0;
-  }
-
-  void _clearNodeStatus() {
-    _resetTabMutations();
-    _clearTabSwitch(notify: false);
-    _expectedBlockedTabId = null;
-    _cwd = null;
-    _gitBranch = null;
-    _nodeStats = null;
-    _muxer = '';
-    _tabs = const [];
-    _harnesses = const [];
-    _hasLiveState = false;
-    _ctrlDegraded = false;
-    _warnedCtrlDegraded = false;
-    _tabActionFailure = null;
-    _preOptimisticTabs = null;
-  }
-
-  void _markCtrlDegraded() {
-    final wasDegraded = _ctrlDegraded;
-    final wasUsingSnapshot = isUsingSnapshotTabs;
-    _ctrlDegraded = true;
-    _maybeWarnCtrlDegraded();
-    if (!wasUsingSnapshot && isUsingSnapshotTabs) {
-      _emitStateApplied();
-    }
-    if (!wasDegraded) {
-      _notifyStatus();
-    }
-  }
-
-  void _maybeWarnCtrlDegraded() {
-    if (_warnedCtrlDegraded || _disposed) {
-      return;
-    }
-    if (_hasLiveState || _snapshotTabs.isNotEmpty || _muxer.isNotEmpty) {
-      _warnedCtrlDegraded = true;
-      terminal.write(
-        '\r\n[control channel unavailable: tab controls degraded; retrying]\r\n',
-      );
-    }
-  }
-
-  void _reportTabActionFailure(
-    TerminalTabAction action, {
-    required bool ctrlUnavailable,
-  }) {
-    if (_disposed) {
-      return;
-    }
-    final (phrase, verb) = switch (action) {
-      TerminalTabAction.select => ('Could not switch tab', 'tab switch'),
-      TerminalTabAction.newTab => ('Could not create tab', 'new tab'),
-      TerminalTabAction.close => ('Could not close tab', 'close tab'),
-    };
-    _tabActionFailure = ctrlUnavailable
-        ? '$phrase: control channel unavailable'
-        : '$phrase.';
-    final line = ctrlUnavailable
-        ? '\r\n[$verb failed: control channel unavailable]\r\n'
-        : '\r\n[$verb failed]\r\n';
-    terminal.write(line);
-    _notifyStatus();
+    _reconnect.scheduleAutoReconnect();
   }
 
   /// Debounces a files prefetch for a new [cwd], so a shell that walks through
@@ -1145,455 +816,30 @@ class TerminalSessionController extends ChangeNotifier {
     await filesCache.reset();
   }
 
-  Future<void> _pollState() async {
-    if (_disposed || !isConnected || _pollingState) {
-      return;
-    }
-    final aux = _aux;
-    if (aux == null) {
-      return;
-    }
-    _pollingState = true;
-    final epoch = _statusEpoch;
-    final tabEpoch = _tabMutationEpoch;
-    try {
-      final state = await aux.fetchState();
-      if (_disposed || !isConnected || epoch != _statusEpoch) {
-        return;
-      }
-      if (state == null) {
-        // Keep the last live snapshot (or fall back to room snapshot agents)
-        // and surface degraded state rather than failing silently.
-        _markCtrlDegraded();
-        return;
-      }
-      // A snapshot taken before a tab mutation, or while a tab action is still
-      // unanswered, would put the old tab list back: keep the optimistic one
-      // and take everything else.
-      _applyState(
-        state,
-        applyTabs: _inFlightTabActions == 0 && tabEpoch == _tabMutationEpoch,
-      );
-      _statePollCount += 1;
-      // `git checkout` does not move the folder, so refresh the branch every
-      // few polls as well as on a folder change.
-      final current = _cwd;
-      if (current != null && _statePollCount % 3 == 0) {
-        unawaited(_resolveBranch(current));
-      }
-    } catch (_) {
-      if (!_disposed && isConnected && epoch == _statusEpoch) {
-        _markCtrlDegraded();
-      }
-    } finally {
-      _pollingState = false;
-      // A refused tab action asked for a reconcile while this (stale) poll was
-      // on the wire: read the node's tab list again now.
-      if (_repollQueued && epoch == _statusEpoch) {
-        _repollQueued = false;
-        unawaited(_pollState());
-      }
-    }
-  }
-
   /// Triggers an immediate state poll when connected (or queues one behind an
   /// in-flight poll), e.g. when jumping to a tab not yet in [tabs].
-  void refreshState() {
-    if (!isConnected || _aux == null) {
-      return;
-    }
-    _reconcileTabs();
-  }
-
-  /// Re-reads the node's state to roll a refused optimistic tab mutation back.
-  /// A poll already on the wire left before the mutation, so its tab list is
-  /// discarded; queue a fresh one behind it instead of dropping the request.
-  void _reconcileTabs() {
-    if (_pollingState) {
-      _repollQueued = true;
-      return;
-    }
-    unawaited(_pollState());
-  }
-
-  /// Folds one [TermState] snapshot (a poll, or a tab action's reply) into
-  /// the controller and notifies once if anything visible changed.
-  ///
-  /// With [applyTabs] false the snapshot's tab list is ignored and the current
-  /// (optimistic) one kept: a stale poll, or the reply to a tab action that a
-  /// later one has already superseded.
-  void _applyState(TermState state, {bool applyTabs = true}) {
-    var changed = false;
-    final wasUsingSnapshot = isUsingSnapshotTabs;
-    if (!_hasLiveState) {
-      _hasLiveState = true;
-    }
-    if (_ctrlDegraded) {
-      _ctrlDegraded = false;
-      _warnedCtrlDegraded = false;
-      changed = true;
-    }
-    if (_tabActionFailure != null) {
-      _tabActionFailure = null;
-      changed = true;
-    }
-    final cwd = state.cwd;
-    if (cwd.isNotEmpty) {
-      if (cwd != _cwd) {
-        _cwd = cwd;
-        _gitBranch = null;
-        changed = true;
-        unawaited(_resolveBranch(cwd));
-        _schedulePrefetch(cwd);
-      }
-    } else if (_cwd != null) {
-      _cwd = null;
-      _gitBranch = null;
-      changed = true;
-    }
-    // A snapshot without a stats sample keeps the last one rather than
-    // blanking the meta row.
-    final stats = state.stats;
-    if (stats != null && stats != _nodeStats) {
-      _nodeStats = stats;
-      changed = true;
-    }
-    if (state.muxer != _muxer) {
-      _muxer = state.muxer;
-      changed = true;
-    }
-    if (applyTabs && !listEquals(state.tabs, _tabs)) {
-      _tabs = state.tabs;
-      changed = true;
-    }
-    if (wasUsingSnapshot != isUsingSnapshotTabs) {
-      changed = true;
-    }
-    if (applyTabs && _expectedBlockedTabId != null) {
-      final expectedId = _expectedBlockedTabId!;
-      final hasExpected = state.tabs.any((tab) => tab.id == expectedId);
-      final isExpectedActive = activeTab?.id == expectedId;
-      // Clear once live TermState confirms the expected tab is active (so its
-      // real status takes over) or proves that tab no longer exists. Keep the
-      // hint while the expected tab is present but not yet active (selectTab
-      // is still in flight).
-      if (!hasExpected || isExpectedActive) {
-        _expectedBlockedTabId = null;
-        changed = true;
-      }
-    }
-    if (!listEquals(state.harnesses, _harnesses)) {
-      _harnesses = state.harnesses;
-      changed = true;
-    }
-    _emitStateApplied();
-    if (changed) {
-      _notifyStatus();
-    }
-  }
+  void refreshState() => _ctrl.refreshState();
 
   /// Whether [id] is the local placeholder of a new tab the node has not
   /// confirmed yet. It has no muxer id, so no tab action can address it.
-  static bool isPendingTabId(String id) => id.startsWith(_pendingTabIdPrefix);
-
-  /// Swaps in an optimistic tab list: shown at once, guarded from stale polls
-  /// until the tab action that motivated it is answered.
-  void _setOptimisticTabs(List<TerminalTab> tabs) {
-    if (_inFlightTabActions == 0) {
-      _preOptimisticTabs = _tabs;
-    }
-    _tabMutationEpoch += 1;
-    _tabs = List.unmodifiable(tabs);
-    _notifyStatus();
-  }
+  static bool isPendingTabId(String id) =>
+      TerminalCtrlCoordinator.isPendingTabId(id);
 
   /// Focuses tab [id] on the attached muxer.
-  Future<bool> selectTab(String id) async {
-    if (!isConnected || isPendingTabId(id)) {
-      if (_switchingTabId == id) {
-        _clearTabSwitch(notify: true);
-      }
-      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
-      return false;
-    }
-    if (_aux == null) {
-      if (_switchingTabId == id) {
-        _clearTabSwitch(notify: false);
-      }
-      _reportTabActionFailure(TerminalTabAction.select, ctrlUnavailable: true);
-      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
-      return false;
-    }
-    if (_expectedBlockedTabId != null && _expectedBlockedTabId != id) {
-      _expectedBlockedTabId = null;
-    }
-    final alreadyActive =
-        activeTab?.id == id &&
-        _switchingTabId == null &&
-        _inFlightTabActions == 0;
-    if (!alreadyActive) {
-      final preservedTitle =
-          _switchingTabId == id ? _switchingTabTitle : null;
-      _switchingTabId = id;
-      _switchingTabTitle = _tabTitleFor(id) ?? preservedTitle;
-      _awaitingSwitchRedraw = false;
-      _switchRedrawTimer?.cancel();
-      _switchRedrawTimer = null;
-    }
-    // Optimistically move the highlight so a swipe or tap feels instant; the
-    // node's reply (or the next poll) is the source of truth.
-    if (_tabs.any((tab) => tab.id == id)) {
-      _setOptimisticTabs([
-        for (final tab in _tabs) tab.copyWith(active: tab.id == id),
-      ]);
-    } else if (!alreadyActive) {
-      _notifyStatus();
-    }
-    return _runTabAction(TerminalTabAction.select, id: id);
-  }
+  Future<bool> selectTab(String id) => _ctrl.selectTab(id);
 
   /// Opens a new tab; [cwd] sets the starting directory, and [harness] starts a
   /// coding agent in it (`claude` / `codex` / `opencode` / `pi` /
   /// `antigravity`), empty for a plain shell.
-  ///
-  /// A focused placeholder tab appears at once (after the last tab of its
-  /// workspace/folder group) so the `[N]` count and the tab list move on the
-  /// tap; the node's reply replaces it with the real tab, a refusal re-polls
-  /// it away.
-  Future<bool> newTab({
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    if (!isConnected) {
-      _emitTabAction(TerminalTabAction.newTab, ok: false);
-      return false;
-    }
-    if (_aux == null) {
-      _reportTabActionFailure(TerminalTabAction.newTab, ctrlUnavailable: true);
-      _emitTabAction(TerminalTabAction.newTab, ok: false);
-      return false;
-    }
-    _expectedBlockedTabId = null;
-    _clearTabSwitch(notify: false);
-    if (_muxer.isNotEmpty) {
-      final space = cwd ?? '';
-      final agent = harness ?? '';
-      var label = '';
-      var insertAt = _tabs.length;
-      if (space.isNotEmpty) {
-        final last = _tabs.lastIndexWhere((tab) => tab.workspace == space);
-        if (last >= 0) {
-          insertAt = last + 1;
-          label = _tabs[last].workspaceLabel;
-        }
-      }
-      _pendingTabSeq += 1;
-      final placeholder = TerminalTab(
-        id: '$_pendingTabIdPrefix$_pendingTabSeq',
-        title: agent.isEmpty ? 'New tab' : agent,
-        app: agent,
-        workspace: space,
-        workspaceLabel: label,
-        active: true,
-      );
-      final tabs = [for (final tab in _tabs) tab.copyWith(active: false)]
-        ..insert(insertAt, placeholder);
-      _setOptimisticTabs(tabs);
-    }
-    return _runTabAction(
-      TerminalTabAction.newTab,
-      cwd: cwd,
-      harness: harness,
-      prompt: prompt,
-    );
-  }
+  Future<bool> newTab({String? cwd, String? harness, String? prompt}) =>
+      _ctrl.newTab(cwd: cwd, harness: harness, prompt: prompt);
 
   /// Closes tab [id] on the attached muxer.
-  ///
-  /// The row leaves the list at once — a swiped-away `Dismissible` must not
-  /// survive the next frame — and focus moves to its neighbour when it was the
-  /// focused tab; a refusal re-polls the tab back.
-  Future<bool> closeTab(String id) async {
-    if (!isConnected || isPendingTabId(id)) {
-      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
-      return false;
-    }
-    if (_aux == null) {
-      _reportTabActionFailure(TerminalTabAction.close, ctrlUnavailable: true);
-      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
-      return false;
-    }
-    if (_expectedBlockedTabId == id) {
-      _expectedBlockedTabId = null;
-    }
-    _clearTabSwitch(notify: false);
-    final index = _tabs.indexWhere((tab) => tab.id == id);
-    if (index >= 0) {
-      final closed = _tabs[index];
-      final remaining = [
-        for (final tab in _tabs)
-          if (tab.id != id) tab,
-      ];
-      if (closed.active && remaining.isNotEmpty) {
-        final next = index < remaining.length ? index : remaining.length - 1;
-        remaining[next] = remaining[next].copyWith(active: true);
-      }
-      _setOptimisticTabs(remaining);
-    }
-    return _runTabAction(TerminalTabAction.close, id: id);
-  }
+  Future<bool> closeTab(String id) => _ctrl.closeTab(id);
 
   /// Focuses the tab [offset] places from the active one (−1 previous, +1
   /// next), clamped to the ends: a header swipe past the last tab is a no-op.
-  Future<bool> selectAdjacentTab(int offset) async {
-    final currentTabs = tabs;
-    if (currentTabs.length < 2) {
-      return false;
-    }
-    final current = currentTabs.indexWhere((tab) => tab.active);
-    final from = current < 0 ? 0 : current;
-    final target = (from + offset).clamp(0, currentTabs.length - 1);
-    if (target == from) {
-      return false;
-    }
-    return selectTab(currentTabs[target].id);
-  }
-
-  /// Runs one tab action and applies the node's updated state immediately.
-  /// Returns whether the node accepted it; a refusal rolls back any optimistic
-  /// mutation, surfaces a visible failure notice, and re-polls so live state
-  /// reconciles when reachable.
-  Future<bool> _runTabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    final aux = _aux;
-    if (aux == null || !isConnected) {
-      _emitTabAction(action, id: id, ok: false);
-      return false;
-    }
-    if (_ctrlDegraded || isUsingSnapshotTabs) {
-      // Explicit user action: bypass backoff and attempt control-channel
-      // recovery immediately.
-      aux.resetCtrlBackoff();
-    }
-    final epoch = _statusEpoch;
-    _inFlightTabActions += 1;
-    TermState? state;
-    var threw = false;
-    try {
-      state = await aux.tabAction(
-        action,
-        id: id,
-        cwd: cwd,
-        harness: harness,
-        prompt: prompt,
-      );
-    } catch (_) {
-      state = null;
-      threw = true;
-    }
-    if (_disposed || !isConnected || epoch != _statusEpoch) {
-      _emitTabAction(action, id: id, ok: false);
-      return false;
-    }
-    _inFlightTabActions -= 1;
-    // With more tab actions still unanswered, this reply predates their
-    // optimistic mutations: its tab list would flicker them back, so only the
-    // last reply to land carries the tabs.
-    final last = _inFlightTabActions == 0;
-    if (state == null) {
-      if (last) {
-        if (action == TerminalTabAction.select && _switchingTabId == id) {
-          _clearTabSwitch(notify: false);
-        }
-        final rollback = _preOptimisticTabs;
-        _preOptimisticTabs = null;
-        if (rollback != null) {
-          _tabs = rollback;
-        }
-        _reportTabActionFailure(
-          action,
-          ctrlUnavailable: _ctrlDegraded || isUsingSnapshotTabs || threw,
-        );
-        _reconcileTabs();
-      }
-      _emitTabAction(action, id: id, ok: false);
-      return false;
-    }
-    if (last) {
-      _preOptimisticTabs = null;
-    }
-    _applyState(state, applyTabs: last);
-    if (last && action == TerminalTabAction.select && _switchingTabId == id) {
-      // The node accepted the switch and queued the muxer retarget; hold the
-      // scrim until the target tab's redraw bytes land on stdout (or the short
-      // grace timer expires for quiet/already-drawn tabs).
-      _awaitingSwitchRedraw = true;
-      _switchRedrawTimer?.cancel();
-      _switchRedrawTimer = Timer(
-        switchRedrawGrace,
-        () => _clearTabSwitch(notify: true),
-      );
-    }
-    _emitTabAction(action, id: id, ok: true);
-    return true;
-  }
-
-  Future<void> _resolveBranch(String cwd) async {
-    final aux = _aux;
-    if (aux == null) {
-      return;
-    }
-    final epoch = _statusEpoch;
-    String? branch;
-    try {
-      final result = await aux.exec(gitCmd(cwd, 'rev-parse --abbrev-ref HEAD'));
-      if (result.exitCode == 0) {
-        final name = result.stdout.trim();
-        if (name.isNotEmpty) {
-          final head = name.split('\n').first.trim();
-          branch = head == 'HEAD' ? await _detachedHead(aux, cwd) : head;
-        }
-      }
-    } catch (_) {
-      // git missing or the folder is not a repository: no branch.
-      branch = null;
-    }
-    if (_disposed || !isConnected || epoch != _statusEpoch || cwd != _cwd) {
-      return;
-    }
-    _setGitBranch(branch);
-  }
-
-  /// A detached HEAD's short commit id, or the literal `HEAD` when git cannot
-  /// resolve one.
-  Future<String?> _detachedHead(SshSessionAux aux, String cwd) async {
-    try {
-      final result = await aux.exec(gitCmd(cwd, 'rev-parse --short HEAD'));
-      if (result.exitCode == 0) {
-        final sha = result.stdout.trim();
-        if (sha.isNotEmpty) {
-          return sha.split('\n').first.trim();
-        }
-      }
-    } catch (_) {
-      // Fall through to the literal label.
-    }
-    return 'HEAD';
-  }
-
-  void _setGitBranch(String? branch) {
-    if (branch == _gitBranch) {
-      return;
-    }
-    _gitBranch = branch;
-    _notifyStatus();
-  }
+  Future<bool> selectAdjacentTab(int offset) => _ctrl.selectAdjacentTab(offset);
 
   void _notifyStatus() {
     if (_disposed) {
@@ -1638,29 +884,6 @@ class TerminalSessionController extends ChangeNotifier {
     });
   }
 
-  void _emitTabAction(
-    TerminalTabAction action, {
-    String? id,
-    required bool ok,
-  }) {
-    _emit('tab_action', {
-      'action': action.wireName,
-      'id': id,
-      'ok': ok,
-      'active_after': activeTab?.id,
-      'count_after': tabs.length,
-    });
-  }
-
-  void _emitStateApplied() {
-    _emit('state_applied', {
-      'muxer': _muxer,
-      'tab_count': tabs.length,
-      'active_tab': activeTab?.id,
-      'source': isUsingSnapshotTabs ? 'room_fallback' : 'ctrl',
-    });
-  }
-
   /// Repaints the header when the engine's live route changes (a background
   /// upgrade moves the session off the relay without any session event).
   void _handleTunnelRouteChanged() {
@@ -1679,9 +902,9 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
-    _clearTabSwitch(notify: false);
+    _ctrl.onConnectionFailed();
     _setStatus(TerminalConnectionStatus.failed, reason: 'failure');
-    if (!_silentReconnect) {
+    if (!_reconnect.isSilentReconnect) {
       terminal.write('\r\n$message\r\n');
     }
     notifyListeners();
@@ -1690,10 +913,9 @@ class TerminalSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _cancelAutoReconnect();
+    _reconnect.dispose();
     _connectionGeneration += 1;
-    _stopStatusPolling();
-    _clearNodeStatus();
+    _ctrl.dispose();
     unawaited(_resetFilesCache());
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
@@ -1701,7 +923,6 @@ class TerminalSessionController extends ChangeNotifier {
     unawaited(_stdoutSubscription?.cancel());
     unawaited(_stderrSubscription?.cancel());
     unawaited(_doneSubscription?.cancel());
-    unawaited(_connectivitySubscription?.cancel());
     final session = _session;
     _session = null;
     if (session != null) {

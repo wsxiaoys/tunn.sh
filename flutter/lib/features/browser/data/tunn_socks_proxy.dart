@@ -2,67 +2,9 @@ import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/native/tunn_socks_library.dart';
+import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
 
-/// One room node the SOCKS5 proxy may route to, as the Go bridge takes it: the
-/// node's name and the inner SSH host key it must present (an `authorized_keys`
-/// line). A node without a pinned key is not routed by the engine.
-class SocksNode {
-  const SocksNode({required this.name, required this.hostKey});
-
-  /// The node name as `tunn dial` knows it (e.g. `laptop`).
-  final String name;
-
-  /// The node's inner SSH host key (an `authorized_keys` line); empty means the
-  /// node is unpinned and the engine refuses to route to it.
-  final String hostKey;
-
-  Map<String, Object?> toJson() => {'name': name, 'host_key': hostKey};
-
-  @override
-  bool operator ==(Object other) =>
-      other is SocksNode && other.name == name && other.hostKey == hostKey;
-
-  @override
-  int get hashCode => Object.hash(name, hostKey);
-
-  @override
-  String toString() => 'SocksNode($name)';
-}
-
-/// The loopback endpoint a running SOCKS5 proxy listens on, plus the fresh
-/// username/password the engine generated for this run. The WebView's proxy
-/// configuration and its credentials come from here.
-class TunnSocksEndpoint {
-  const TunnSocksEndpoint({
-    required this.addr,
-    required this.user,
-    required this.password,
-  });
-
-  /// The proxy's loopback address (`127.0.0.1:<port>`).
-  final String addr;
-  final String user;
-  final String password;
-
-  /// The host half of [addr].
-  String get host => addr.substring(0, addr.lastIndexOf(':'));
-
-  /// The port half of [addr].
-  int get port => int.parse(addr.substring(addr.lastIndexOf(':') + 1));
-
-  @override
-  bool operator ==(Object other) =>
-      other is TunnSocksEndpoint &&
-      other.addr == addr &&
-      other.user == user &&
-      other.password == password;
-
-  @override
-  int get hashCode => Object.hash(addr, user, password);
-
-  @override
-  String toString() => 'TunnSocksEndpoint($addr)';
-}
+export 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
 
 /// Encodes the node list the C API takes: a JSON array of `{name, host_key}`.
 /// An empty list renders `[]`, which the engine reads as "no nodes".
@@ -169,7 +111,7 @@ typedef SocksResetInvoker = Future<String> Function(String addr);
 ///
 /// The backend is injectable so Card 3 and the unit tests can drive the manager
 /// with a fake, with no native library present.
-class TunnSocksProxy {
+class TunnSocksProxy implements BrowserSocksProxy {
   TunnSocksProxy(this._backend, {this.resetInvoker});
 
   final TunnSocksBackend _backend;
@@ -177,17 +119,13 @@ class TunnSocksProxy {
 
   TunnSocksEndpoint? _endpoint;
 
-  /// The running proxy's loopback endpoint and credentials, or null when the
-  /// proxy is not running.
+  @override
   TunnSocksEndpoint? get endpoint => _endpoint;
 
-  /// Whether the proxy is running.
+  @override
   bool get isRunning => _endpoint != null;
 
-  /// Starts the proxy for one room ([relay], [user], the caller's [keyPem], the
-  /// pinned relay [relayHostKey] or `""`, and the room's [nodes]) and returns
-  /// the endpoint the WebView is configured with. Throws [AppFailure] on a
-  /// bridge error.
+  @override
   TunnSocksEndpoint start({
     required String relay,
     required String user,
@@ -207,9 +145,7 @@ class TunnSocksProxy {
     return endpoint;
   }
 
-  /// Replaces the running proxy's node list, leaving its listener and
-  /// credentials untouched. Throws [AppFailure] when the proxy is not running
-  /// or the bridge refuses the update.
+  @override
   void updateNodes(List<SocksNode> nodes) {
     final endpoint = _requireEndpoint('update nodes on');
     parseTunnSocksAck(
@@ -217,12 +153,7 @@ class TunnSocksProxy {
     );
   }
 
-  /// Drops the proxy's pooled node connections and closes its stale loopback
-  /// connections, re-binding its listener, so a foregrounded browser redials on
-  /// the next request. Returns the endpoint in effect afterwards: the same one
-  /// unless the engine could not reuse the loopback port (then its [addr]
-  /// changed and the caller must re-point every live web view at it). Throws
-  /// [AppFailure] when the proxy is not running or the bridge refuses the reset.
+  @override
   TunnSocksEndpoint reset() {
     final endpoint = _requireEndpoint('reset');
     final updated = parseTunnSocksReset(_backend.reset(endpoint.addr), endpoint);
@@ -230,13 +161,7 @@ class TunnSocksProxy {
     return updated;
   }
 
-  /// Off-UI-isolate counterpart to [reset], used on foreground resume so Go
-  /// mutex acquisition, socket teardown, and TCP listener rebinding never block
-  /// the UI thread.
-  ///
-  /// Uses the injected reset invoker when provided, [isolateSocksReset] when
-  /// backed by the real FFI [TunnSocksLibrary], and calls [_backend.reset]
-  /// directly for non-FFI test doubles.
+  @override
   Future<TunnSocksEndpoint> resetAsync() async {
     final endpoint = _requireEndpoint('reset');
     final String reply;
@@ -255,8 +180,7 @@ class TunnSocksProxy {
     return updated;
   }
 
-  /// Stops the proxy. It is idempotent: a second [stop] (or a [stop] before any
-  /// [start]) does nothing.
+  @override
   void stop() {
     final endpoint = _endpoint;
     if (endpoint == null) {
