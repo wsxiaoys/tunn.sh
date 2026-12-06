@@ -87,32 +87,32 @@ func TestAttachUnitEnsurerRegistry(t *testing.T) {
 	}
 }
 
-// TestAttachRetargeterRegistry pins which registered providers implement
-// attachRetargeter: only hc retargets by re-exec'ing its attach child;
-// herdr/zellij/tuios focus natively and rex retargets its in-process stream.
-func TestAttachRetargeterRegistry(t *testing.T) {
+// TestProtoSourceRegistry pins which registered providers implement
+// protoSource: rex and hc open in-process framed streams; herdr/zellij/tuios
+// exec their interactive TUI clients on a PTY.
+func TestProtoSourceRegistry(t *testing.T) {
 	want := map[string]bool{
 		"hc":     true,
+		"rex":    true,
 		"herdr":  false,
 		"zellij": false,
 		"tuios":  false,
-		"rex":    false,
 	}
 	seen := make(map[string]bool, len(muxers))
 	for _, mp := range muxers {
 		name := mp.Name()
 		seen[name] = true
-		_, ok := mp.Muxer.(attachRetargeter)
+		_, ok := mp.Muxer.(protoSource)
 		expected, known := want[name]
 		if !known {
-			t.Errorf("unexpected registered provider %q; update TestAttachRetargeterRegistry", name)
+			t.Errorf("unexpected registered provider %q; update TestProtoSourceRegistry", name)
 			continue
 		}
 		if ok != expected {
-			t.Errorf("provider %q implements attachRetargeter = %v, want %v", name, ok, expected)
+			t.Errorf("provider %q implements protoSource = %v, want %v", name, ok, expected)
 		}
-		if got := isAttachRetargeter(mp); got != expected {
-			t.Errorf("isAttachRetargeter(%q) = %v, want %v", name, got, expected)
+		if got := asProtoSource(mp) != nil; got != expected {
+			t.Errorf("asProtoSource(%q) != nil = %v, want %v", name, got, expected)
 		}
 	}
 	for name := range want {
@@ -1194,14 +1194,11 @@ func TestTermStateWorkspaceFallback(t *testing.T) {
 	dirB := t.TempDir()
 
 	t.Run("hc falls back to paneCwd", func(t *testing.T) {
-		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-			if name == "hc" && len(args) >= 2 && args[0] == "ls" {
-				return []byte(`{"terminals":[` +
-					`{"address":"t1","name":"api","cwd":` + strconv.Quote(dirA) + `,"state":"live"},` +
-					`{"address":"t2","name":"web","cwd":` + strconv.Quote(dirB) + `,"state":"live"}]}`), nil
-			}
-			return nil, errors.New("unexpected " + name)
-		})
+		srv := startFakeHCServer(t,
+			hcTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live"},
+			hcTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live"},
+		)
+		withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
 		st := termState(context.Background(), term{shell: "hc attach", unit: "t1"})
 		if len(st.Tabs) != 2 {
 			t.Fatalf("len(st.Tabs) = %d, want 2", len(st.Tabs))

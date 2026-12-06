@@ -20,6 +20,10 @@ type muxQuery struct {
 	pid     int
 	unit    string
 	needCwd bool
+	cols    uint16
+	rows    uint16
+	cellW   uint16
+	cellH   uint16
 }
 
 // muxQuery builds a muxQuery from this terminal snapshot.
@@ -95,8 +99,8 @@ var muxers = []muxProvider{
 type hostedCore interface{ hostEnv() []string }
 
 // protoStream is an in-process bidirectional terminal stream supplied by a
-// protoSource provider (e.g. rex over its terminal WebSocket) rather than a
-// child process on a PTY.
+// protoSource provider (e.g. rex over its terminal WebSocket, or hc over its
+// framed Unix socket) rather than a child process on a PTY.
 type protoStream interface {
 	io.ReadWriteCloser
 	Resize(cols, rows uint16) error
@@ -131,9 +135,9 @@ type protoPixelResizer interface {
 }
 
 // protoFocuser is an optional capability on a protoStream for terminal cores
-// with dynamic multi-client block ownership (e.g. rex). Focus claims ownership
-// when the client gains focus; Blur releases ownership so another connected
-// client (such as a desktop app) can reclaim its geometry.
+// with dynamic multi-client geometry ownership (e.g. rex, hc). Focus claims
+// ownership when the client gains focus; Blur releases ownership so another
+// connected client (such as a desktop app) can reclaim its geometry.
 type protoFocuser interface {
 	Focus() error
 	Blur() error
@@ -149,10 +153,10 @@ type protoSource interface {
 }
 
 // unitFallbacker is an optional capability for headless-core providers whose
-// per-unit stream or attach child exits when its unit terminates (rex, hc).
-// When the attached unit exits on its own (e.g. `exit` in the shell) rather
-// than via client hangup, the session asks fallbackUnit for a surviving unit
-// to attach to so the SSH session stays alive while other tabs remain.
+// per-unit stream exits when its unit terminates (rex, hc). When the attached
+// unit exits on its own (e.g. `exit` in the shell) rather than via client
+// hangup, the session asks fallbackUnit for a surviving unit to attach to so
+// the SSH session stays alive while other tabs remain.
 type unitFallbacker interface {
 	fallbackUnit(ctx context.Context, q muxQuery, closedUnit string) string
 }
@@ -171,10 +175,9 @@ func asUnitFallbacker(m Muxer) unitFallbacker {
 // ZERO units: hc's flat terminals, tuios's windows, rex's blocks. ensureAttachUnit
 // creates one unit when the target reports none, so an interactive attach lands in
 // a usable terminal instead of an empty picker, and returns the attach command to
-// exec ("" keeps AttachCmd unchanged — a CLI provider such as hc names the created
-// unit). It runs ONCE at attach, never on a state refresh, so closing the last unit
-// never respawns one. Providers that already create on attach (zellij's `attach -c`,
-// herdr) do not implement it.
+// exec ("" keeps AttachCmd unchanged). It runs ONCE at attach, never on a state
+// refresh, so closing the last unit never respawns one. Providers that already
+// create on attach (zellij's `attach -c`, herdr) do not implement it.
 type attachUnitEnsurer interface {
 	ensureAttachUnit(ctx context.Context, q muxQuery) (string, error)
 }
@@ -192,32 +195,6 @@ func ensureAttachUnit(ctx context.Context, m Muxer, q muxQuery) string {
 		}
 	}
 	return ""
-}
-
-// attachRetargeter is an optional Muxer capability for a provider whose
-// interactive attach names a unit in the exec'd child (hc's `hc attach <id>`).
-// Such a provider has no focus verb, so a tab select moves the live view by
-// ending that child and re-exec'ing the attach for the new unit in the same
-// session. Providers that focus natively (herdr/zellij/tuios) or retarget an
-// in-process stream (rex) do NOT implement it.
-type attachRetargeter interface {
-	attachCommand(q muxQuery, id string) string
-}
-
-// asAttachRetargeter unwraps a Muxer (including muxProvider) to
-// attachRetargeter, or returns nil when m does not implement it.
-func asAttachRetargeter(m Muxer) attachRetargeter {
-	if mp, ok := m.(muxProvider); ok {
-		m = mp.Muxer
-	}
-	r, _ := m.(attachRetargeter)
-	return r
-}
-
-// isAttachRetargeter reports whether m implements attachRetargeter (unwrapping
-// muxProvider).
-func isAttachRetargeter(m Muxer) bool {
-	return asAttachRetargeter(m) != nil
 }
 
 // sampleBudgeter is an optional provider capability: a muxer whose per-sample
