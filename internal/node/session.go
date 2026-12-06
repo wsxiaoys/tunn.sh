@@ -17,6 +17,8 @@ import (
 	"github.com/creack/pty"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/muxer"
 )
 
 type ptyRequest struct {
@@ -49,12 +51,12 @@ type session struct {
 	// ID from tabAction so runProto restarts the stream on the new unit.
 	// protoCancel cancels an in-flight dial or close-wait in runProto when
 	// hangup fires. Guarded by mu.
-	proto       protoStream
+	proto       muxer.ProtoStream
 	protoSwitch chan string
 	protoCancel context.CancelFunc
 
 	// attachSwitch carries the attach command to re-exec when an
-	// attachRetargeter provider's focus moved via tabAction ("select", "new",
+	// AttachRetargeter provider's focus moved via tabAction ("select", "new",
 	// or "close"): runAttach re-execs it on the existing PTY so the pipe-a-TUI
 	// client repaints to the focused unit without dropping the SSH session.
 	// attachRetarget is that provider (nil otherwise). attachIn is the current
@@ -63,7 +65,7 @@ type session struct {
 	// (or about to start) in runAttach, so tabAction skips needless restarts
 	// when the focused unit has not changed. All guarded by mu.
 	attachSwitch   chan string
-	attachRetarget attachRetargeter
+	attachRetarget muxer.AttachRetargeter
 	attachIn       io.WriteCloser
 	attachCmd      string
 
@@ -365,9 +367,9 @@ func attachCommand(ctx context.Context, shell string) string {
 	if shell == "" {
 		return shell
 	}
-	q := muxQuery{shell: shell}
-	if m := activeMuxer(ctx, q); m != nil {
-		if cmd := ensureAttachUnit(ctx, m, q); cmd != "" {
+	q := muxer.Query{Shell: shell}
+	if m := muxer.Active(ctx, q); m != nil {
+		if cmd := muxer.EnsureAttachUnit(ctx, m, q); cmd != "" {
 			return cmd
 		}
 	}
@@ -377,28 +379,28 @@ func attachCommand(ctx context.Context, shell string) string {
 // shellAttach resolves the active muxer for s.srv.shell and runs its
 // attach-time ensure step under a bounded context, returning the muxer (if any)
 // and the attach command to exec.
-func (s *session) shellAttach() (Muxer, string) {
+func (s *session) shellAttach() (muxer.Muxer, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
 	q := s.term().muxQuery(false)
-	if q.shell == "" {
+	if q.Shell == "" {
 		return nil, ""
 	}
-	m := activeMuxer(ctx, q)
+	m := muxer.Active(ctx, q)
 	if m != nil {
-		if cmd := ensureAttachUnit(ctx, m, q); cmd != "" {
+		if cmd := muxer.EnsureAttachUnit(ctx, m, q); cmd != "" {
 			return m, cmd
 		}
 	}
-	return m, q.shell
+	return m, q.Shell
 }
 
 // runShellAttach runs the bounded attach-time ensure off the serve(reqs)
 // goroutine, then hands off to run — or to runAttach for a pipe-a-TUI provider
-// that opts into in-session attach retargeting (see attachRetargeter).
+// that opts into in-session attach retargeting (see muxer.AttachRetargeter).
 func (s *session) runShellAttach() {
 	m, cmd := s.shellAttach()
-	r, _ := m.(attachRetargeter)
+	r, _ := m.(muxer.AttachRetargeter)
 	if r == nil {
 		s.run(customShell(cmd))
 		return
@@ -411,11 +413,11 @@ func (s *session) runShellAttach() {
 
 // runProtoEnsure runs the provider's attach-time ensure step under a bounded
 // context off the serve(reqs) goroutine before handing off to runProto.
-func (s *session) runProtoEnsure(src protoSource) {
+func (s *session) runProtoEnsure(src muxer.ProtoSource) {
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	q := s.term().muxQuery(false)
-	if m := activeMuxer(ctx, q); m != nil {
-		_ = ensureAttachUnit(ctx, m, q)
+	if m := muxer.Active(ctx, q); m != nil {
+		_ = muxer.EnsureAttachUnit(ctx, m, q)
 	}
 	cancel()
 	s.runProto(src)
@@ -468,21 +470,21 @@ func (noClose) Close() error { return nil }
 // a protoSource core with an explicitly selected unit. Returning non-nil causes
 // launch to open an in-process stream instead of exec'ing a child (critical
 // for rex, whose CLI `rex attach` is print-only).
-func (s *session) protoSource() protoSource {
+func (s *session) protoSource() muxer.ProtoSource {
 	q := s.term().muxQuery(false)
-	if q.shell != "" {
-		prog := programName(q.shell)
-		for _, m := range muxers {
+	if q.Shell != "" {
+		prog := muxer.ProgramName(q.Shell)
+		for _, m := range muxer.All() {
 			if m.Name() == prog {
-				ps, _ := m.Muxer.(protoSource)
+				ps, _ := m.Muxer.(muxer.ProtoSource)
 				return ps
 			}
 		}
 		return nil
 	}
-	if q.unit != "" {
-		if m := activeMuxer(context.Background(), q); m != nil {
-			ps, _ := m.(protoSource)
+	if q.Unit != "" {
+		if m := muxer.Active(context.Background(), q); m != nil {
+			ps, _ := m.(muxer.ProtoSource)
 			return ps
 		}
 	}
@@ -571,7 +573,7 @@ func (s *session) awaitRetarget(ctx context.Context, switchCh <-chan string) (ne
 // session channel without exec'ing a child process. Selecting, creating, or
 // closing a unit retargets the stream onto the next unit without dropping the
 // SSH session.
-func (s *session) runProto(src protoSource) {
+func (s *session) runProto(src muxer.ProtoSource) {
 	defer close(s.done)
 	defer s.closeAgent()
 	if s.cs != nil {
@@ -630,11 +632,11 @@ func (s *session) runProto(src protoSource) {
 		q := s.term().muxQuery(false)
 		s.mu.Lock()
 		if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
-			q.cols, q.rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
-			q.cellW, q.cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
+			q.Cols, q.Rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
+			q.CellW, q.CellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
 		}
 		s.mu.Unlock()
-		stream, err := src.source(ctx, q, unit)
+		stream, err := src.Source(ctx, q, unit)
 		if err != nil {
 			nextUnit, retarget, hangingUp := s.awaitRetarget(ctx, switchCh)
 			if retarget {
@@ -665,7 +667,7 @@ func (s *session) runProto(src protoSource) {
 		default:
 		}
 		s.proto = stream
-		if u, ok := stream.(protoUnit); ok {
+		if u, ok := stream.(muxer.ProtoUnit); ok {
 			if resolved := u.UnitID(); resolved != "" {
 				unit = resolved
 				if s.selectedUnit == "" {
@@ -681,7 +683,7 @@ func (s *session) runProto(src protoSource) {
 		s.mu.Unlock()
 
 		if cols > 0 && rows > 0 {
-			if pr, ok := stream.(protoPixelResizer); ok && cellW > 0 && cellH > 0 {
+			if pr, ok := stream.(muxer.ProtoPixelResizer); ok && cellW > 0 && cellH > 0 {
 				_ = pr.ResizePixels(cols, rows, cellW, cellH)
 			} else {
 				_ = stream.Resize(cols, rows)
@@ -693,7 +695,7 @@ func (s *session) runProto(src protoSource) {
 		// avoids a blank flash while a client's tab-switch scrim waits for the
 		// first stdout bytes.
 		var preamble []byte
-		if replayer, ok := stream.(protoReplayer); ok {
+		if replayer, ok := stream.(muxer.ProtoReplayer); ok {
 			replay, rerr := replayer.Replay(ctx)
 			reset := protoAttachReset
 			if switched {
@@ -745,9 +747,9 @@ func (s *session) runProto(src protoSource) {
 		// while other blocks remain, switch to a surviving block instead of
 		// dropping the SSH session.
 		if !hangingUp && (copyErr == nil || errors.Is(copyErr, io.EOF)) {
-			if fb, ok := src.(unitFallbacker); ok {
+			if fb, ok := src.(muxer.UnitFallbacker); ok {
 				fbCtx, fbCancel := context.WithTimeout(ctx, stateTimeout)
-				fallback := fb.fallbackUnit(fbCtx, s.term().muxQuery(false), unit)
+				fallback := fb.FallbackUnit(fbCtx, s.term().muxQuery(false), unit)
 				fbCancel()
 				nextUnit, retarget, hangingUp = s.awaitRetarget(ctx, switchCh)
 				if retarget {
@@ -806,7 +808,7 @@ func (s *session) serveCmd(cmd *exec.Cmd, readInput bool) error {
 	agentSock := s.agentSock
 	cmd.Env = buildEnv(s.env, p, agentSock, s.addrConn())
 	s.mu.Unlock()
-	if m := activeMuxer(context.Background(), muxQuery{shell: s.srv.shell}); m != nil {
+	if m := muxer.Active(context.Background(), muxer.Query{Shell: s.srv.shell}); m != nil {
 		cmd.Env = append(cmd.Env, m.ChildEnv()...)
 	}
 	if home, err := os.UserHomeDir(); err == nil {
@@ -1096,7 +1098,7 @@ func (s *session) focus() error {
 	s.mu.Lock()
 	ps := s.proto
 	s.mu.Unlock()
-	if f, ok := ps.(protoFocuser); ok {
+	if f, ok := ps.(muxer.ProtoFocuser); ok {
 		return f.Focus()
 	}
 	return nil
@@ -1106,7 +1108,7 @@ func (s *session) blur() error {
 	s.mu.Lock()
 	ps := s.proto
 	s.mu.Unlock()
-	if f, ok := ps.(protoFocuser); ok {
+	if f, ok := ps.(muxer.ProtoFocuser); ok {
 		return f.Blur()
 	}
 	return nil
@@ -1123,7 +1125,7 @@ func (s *session) tabAction(req tabRequest) error {
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
 	q := s.term().muxQuery(false)
-	next, err := muxerTabAction(ctx, s.term(), req)
+	next, err := muxer.DoTabAction(ctx, q, req)
 	if err != nil {
 		if req.Action == "close" {
 			s.mu.Lock()
@@ -1143,13 +1145,13 @@ func (s *session) tabAction(req tabRequest) error {
 		hasAttachSwitch := s.attachSwitch != nil
 		s.mu.Unlock()
 		if r != nil && hasAttachSwitch {
-			attachCmd = r.retargetCmd(ctx, q)
+			attachCmd = r.RetargetCmd(ctx, q)
 		}
 	}
 	s.mu.Lock()
 	prev := s.selectedUnit
 	s.selectedUnit = next
-	var retarget protoStream
+	var retarget muxer.ProtoStream
 	if next != "" && (req.Action == "select" || ((req.Action == "new" || req.Action == "close") && next != prev)) {
 		if s.protoSwitch != nil {
 			// Replace any queued target and close the active stream so runProto
@@ -1275,7 +1277,7 @@ func (s *session) resizePixels(cols, rows, width, height uint32) {
 	s.ptmxMu.RUnlock()
 	if ps != nil {
 		cellW, cellH := cellPixelSize(cols, rows, width, height)
-		if pr, ok := ps.(protoPixelResizer); ok && cellW > 0 && cellH > 0 {
+		if pr, ok := ps.(muxer.ProtoPixelResizer); ok && cellW > 0 && cellH > 0 {
 			_ = pr.ResizePixels(uint16(cols), uint16(rows), cellW, cellH)
 		} else {
 			_ = ps.Resize(uint16(cols), uint16(rows))
@@ -1451,7 +1453,7 @@ func buildEnv(extra []string, p *ptyRequest, agentSock string, conn addrConn) []
 		// (as with OpenSSH). SSH_CLIENT/SSH_CONNECTION are likewise
 		// re-derived below: a daemon started from an SSH shell must never
 		// leak its own parent's endpoints into a child session.
-		if k == "SSH_TTY" || k == "SSH_CLIENT" || k == "SSH_CONNECTION" || nestingEnv(k) {
+		if k == "SSH_TTY" || k == "SSH_CLIENT" || k == "SSH_CONNECTION" || muxer.NestingEnv(k) {
 			continue
 		}
 		// ssh -A: the forwarded socket must be the only SSH_AUTH_SOCK the

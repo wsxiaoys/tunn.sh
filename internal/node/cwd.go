@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"tunn.sh/internal/muxer"
 )
 
 // term is what a cwd reader may look at: the PTY a web terminal runs on, the
@@ -23,6 +25,11 @@ type term struct {
 	// app's tab strip — and the Chat view that follows it — move with the pick.
 	// "" means no pick yet, and herdr's own focused pane leads.
 	unit string
+}
+
+// muxQuery builds a muxer.Query from this terminal snapshot.
+func (t term) muxQuery(needCwd bool) muxer.Query {
+	return muxer.Query{Shell: t.shell, PID: t.pid, Unit: t.unit, NeedCwd: needCwd}
 }
 
 // procTermCwd is the folder a terminal's own process is in, without asking a

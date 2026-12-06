@@ -31,6 +31,24 @@ func TestClientDeps(t *testing.T) {
 	}
 }
 
+// internal/node and internal/muxer must stay free of the TUI/Charm stack (the
+// interactive install picker lives in cmd/tunn).
+func TestNodeDeps(t *testing.T) {
+	bad := []string{
+		"charm.land/",
+		"github.com/charmbracelet/",
+	}
+	for _, pkg := range []string{"./internal/node", "./internal/muxer"} {
+		for _, d := range deps(t, pkg) {
+			for _, b := range bad {
+				if d == b || strings.HasPrefix(d, b+"/") || (strings.HasSuffix(b, "/") && strings.HasPrefix(d, b)) {
+					t.Errorf("%s links %s", pkg, d)
+				}
+			}
+		}
+	}
+}
+
 // The embedded mobile/desktop library stays lean: no server-side state, no
 // node daemon/muxers, no self-updater/skill installer, no TUI/Charm stack, and
 // no Redis or WebSocket clients.
@@ -43,10 +61,12 @@ func TestLibtunnDeps(t *testing.T) {
 		"tunn.sh/internal/tui",
 		"tunn.sh/internal/pair",
 		"tunn.sh/internal/node",
+		"tunn.sh/internal/muxer",
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",
 		"tunn.sh/internal/clientsync",
 		"github.com/redis/go-redis",
+		"charm.land/",
 		"github.com/charmbracelet/",
 		"github.com/coder/websocket",
 	}

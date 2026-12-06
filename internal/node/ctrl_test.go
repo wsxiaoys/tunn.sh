@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/muxer"
+	"tunn.sh/internal/muxer/muxertest"
 )
 
 // ctrlClient speaks the JSON-lines control protocol over one direct-tcpip
@@ -238,7 +241,7 @@ func TestCtrlStatePlainShellHasNoAgentStatus(t *testing.T) {
 	// so its own echoed command line cannot satisfy the wait: the pty echoes
 	// input as it arrives, so a literal marker would match before the escape's
 	// output was ever produced.
-	report := esc + "state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/" + st
+	report := "\x1b]7501;" + "state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/" + "\x1b\\"
 	if _, err := io.WriteString(pw, "printf '%s' '"+report+"'\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -357,15 +360,15 @@ func TestCtrlFocusAndBlur(t *testing.T) {
 // preserves the last good tab list when muxerTabs returns a transient error
 // (avoiding a 0-tab flash), and clears it when muxerTabs succeeds with 0 tabs.
 func TestSessionStateRetainsTabsOnTransientError(t *testing.T) {
-	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs := muxertest.NewFakeRexServer(t)
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{BlockID: "block:1", Label: "one"},
 			{BlockID: "block:2", Label: "two"},
 		},
 	})
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 	srv := newInnerServer(hostKey(t), "rex attach")
 	sess := &session{srv: srv, selectedUnit: "block:1"}
@@ -389,11 +392,11 @@ func TestSessionStateRetainsTabsOnTransientError(t *testing.T) {
 	}
 
 	// When the server legitimately reports 0 blocks (err == nil), tabs clear to 0.
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
-	if _, err := (rexMuxer{}).CloseTab(context.Background(), muxQuery{unit: "block:1"}, "block:1"); err != nil {
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
+	if _, err := muxer.DoTabAction(context.Background(), muxer.Query{Shell: "rex attach", Unit: "block:1"}, muxer.TabRequest{Action: "close", ID: "block:1"}); err != nil {
 		t.Fatalf("CloseTab 1: %v", err)
 	}
-	if _, err := (rexMuxer{}).CloseTab(context.Background(), muxQuery{unit: "block:2"}, "block:2"); err != nil {
+	if _, err := muxer.DoTabAction(context.Background(), muxer.Query{Shell: "rex attach", Unit: "block:2"}, muxer.TabRequest{Action: "close", ID: "block:2"}); err != nil {
 		t.Fatalf("CloseTab 2: %v", err)
 	}
 	stEmpty := sess.state()
