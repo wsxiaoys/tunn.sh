@@ -367,7 +367,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _syncInboxAcks();
     _syncInAppAlerts();
     _maybeAutoAckViewedDoneTab();
-    _syncRoomWatch();
+    _syncRoomWatch(
+      allowBypassBackoff: widget.roomController.status == RoomStatus.ready,
+    );
   }
 
   void _syncBrowserNodes() {
@@ -652,7 +654,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Keeps the `info --json --watch` stream subscribed whenever the app is
   /// foregrounded, unlocked, and the room is loaded — including while
   /// [TerminalPage], [BrowserPage], or [RoomInfoPage] is pushed.
-  void _syncRoomWatch({bool resetBackoff = true}) {
+  void _syncRoomWatch({
+    bool resetBackoff = true,
+    bool allowBypassBackoff = true,
+  }) {
     if (!_shouldWatchRoom) {
       _stopRoomWatch();
       return;
@@ -663,11 +668,15 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     final identity = controller.identity!;
     final idKey = identity.publicKeyOpenSsh;
     final relayHostKey = _effectiveRelayHostKey;
-    if (_watchHandle != null &&
+    final sameTarget =
         identical(_watchedSource, source) &&
         _watchedRelay == relay &&
         _watchedIdentityKey == idKey &&
-        _watchedRelayHostKey == relayHostKey) {
+        _watchedRelayHostKey == relayHostKey;
+    if (_watchHandle != null && sameTarget) {
+      return;
+    }
+    if (_watchReconnectTimer != null && !allowBypassBackoff && sameTarget) {
       return;
     }
     _stopRoomWatch(resetBackoff: resetBackoff);
@@ -698,10 +707,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         if (identical(_watchHandle, handle)) {
           _watchSubscription = null;
           _watchHandle = null;
-          _watchedSource = null;
-          _watchedRelay = null;
-          _watchedIdentityKey = null;
-          _watchedRelayHostKey = null;
           _scheduleWatchReconnect();
         }
       },
@@ -1014,7 +1019,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _openTerminal(RoomNode node, {String? initialTabId}) async {
     if (_terminalPageOpen) return;
     _terminalPageOpen = true;
-    _syncRoomWatch();
     _preparingTerminalSession = true;
     try {
       _prepareTerminalSession(node, initialTabId: initialTabId);
@@ -1033,6 +1037,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     );
     _terminalRoute = route;
     await Navigator.of(context).push(route);
+    _terminalPageOpen = false;
     if (identical(_terminalRoute, route)) {
       _terminalRoute = null;
     }
@@ -1042,10 +1047,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     )) {
       s.clearExpectedBlockedTab();
       s.cancelTabSwitch();
-    }
-    _terminalPageOpen = false;
-    if (mounted) {
-      _syncRoomWatch();
     }
   }
 
@@ -1192,7 +1193,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _openBrowser() async {
     if (_browserPageOpen) return;
     _browserPageOpen = true;
-    _syncRoomWatch();
     unawaited(_browserWorkspace.ensureProxy());
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -1208,7 +1208,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     if (mounted) {
       _dismissWatchedTargetAlert();
       _maybeAutoAckViewedDoneTab();
-      _syncRoomWatch();
     }
   }
 
@@ -1224,7 +1223,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _openRoomInfo() async {
     if (_roomInfoPageOpen) return;
     _roomInfoPageOpen = true;
-    _syncRoomWatch();
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => RoomInfoPage(
@@ -1240,7 +1238,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     if (mounted) {
       _dismissWatchedTargetAlert();
       _maybeAutoAckViewedDoneTab();
-      _syncRoomWatch();
     }
   }
 
