@@ -134,6 +134,50 @@ func TestRedisRemoveMemberCleansUpPushEndpoint(t *testing.T) {
 	}
 }
 
+func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
+	mr, s := newRedis(t)
+	reg := s.(PushRegistry)
+
+	room, err := s.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app1, err := s.AddDevice(room.ID, newKey(t), "iphone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2, err := s.AddDevice(room.ID, newKey(t), "ipad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mem := range []Member{app1, app2} {
+		fp := mem.Fingerprint()
+		if err := reg.PutPushEndpoint(PushEndpoint{
+			FP:        fp,
+			RoomID:    room.ID,
+			Platform:  "ios",
+			Env:       "prod",
+			Token:     "cafebabe",
+			UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !mr.Exists("tunn:push:" + fp) {
+			t.Fatalf("expected tunn:push:%s to exist before CloseRoom", fp)
+		}
+	}
+
+	if _, err := s.CloseRoom(room.ID); err != nil {
+		t.Fatalf("CloseRoom: %v", err)
+	}
+	for _, mem := range []Member{app1, app2} {
+		rawKey := "tunn:push:" + mem.Fingerprint()
+		if mr.Exists(rawKey) {
+			t.Fatalf("key %q still exists after CloseRoom", rawKey)
+		}
+	}
+}
+
 func TestLocalStoreHasNoPushRegistry(t *testing.T) {
 	s, err := Open("")
 	if err != nil {

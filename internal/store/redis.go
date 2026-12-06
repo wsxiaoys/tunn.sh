@@ -636,6 +636,13 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 	if err != nil {
 		return Room{}, err
 	}
+	for _, m := range r.Members {
+		if m.Kind == KindApp {
+			if fp := m.Fingerprint(); fp != "" {
+				_ = s.DeletePushEndpoint(fp)
+			}
+		}
+	}
 	return *r, nil
 }
 

@@ -25,6 +25,7 @@ import (
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/push"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
@@ -151,6 +152,10 @@ type Mesh struct {
 	// replace itself when the server publishes a newer build. Nil (e.g. in
 	// tests and non-server uses) simply omits Build from the welcome.
 	ClientSum func(platform string) (string, bool)
+
+	// Push, when set, dispatches sealed TypeAlert frames to registered paired
+	// apps. Nil disables push fan-out (e.g. when APNs env is unset).
+	Push *push.Sender
 
 	// SessionRate caps each session's node stream, both directions sharing
 	// one token bucket, in bytes per second once SessionBurst bytes are
@@ -290,12 +295,68 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 						m.bump()
 					}
 				}
+			case proto.TypeAlert:
+				m.handleAlert(n, msg.Alert)
 			}
 		}
 	}()
 	<-sess.CloseChan()
 	<-ctrlDone
 	return nil
+}
+
+// handleAlert fans out a sealed TypeAlert from n to every registered KindApp
+// member of n's room that has a wrapped DEK in env.Keys. Each recipient gets a
+// copy of env trimmed to its own key only, enqueued unconditionally (presence
+// is not consulted) onto the non-blocking push sender.
+func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
+	if m.Push == nil || !proto.AlertEnvelopeWithinCap(env) {
+		return
+	}
+	reg, ok := m.Store.(store.PushRegistry)
+	if !ok {
+		return
+	}
+	room, ok, err := m.Store.Room(n.Room)
+	if err != nil || !ok {
+		return
+	}
+	nodeMem, ok := room.MemberByKey(n.Key)
+	if !ok || !nodeMem.Node {
+		return
+	}
+	for _, mem := range room.Members {
+		if mem.Kind != store.KindApp {
+			continue
+		}
+		fp := mem.Fingerprint()
+		if fp == "" {
+			continue
+		}
+		wrappedDEK, ok := env.Keys[fp]
+		if !ok || wrappedDEK == "" {
+			continue
+		}
+		ep, found, err := reg.GetPushEndpoint(fp)
+		if err != nil || !found {
+			continue
+		}
+		trimmed := &proto.AlertEnvelope{
+			ID:   env.ID,
+			CT:   env.CT,
+			Sig:  env.Sig,
+			Keys: map[string]string{fp: wrappedDEK},
+		}
+		m.Push.Enqueue(push.Endpoint{
+			FP:          ep.FP,
+			Platform:    ep.Platform,
+			Env:         ep.Env,
+			Token:       ep.Token,
+			Room:        n.Room,
+			Node:        nodeMem.Name,
+			HostEd25519: n.HostKey,
+		}, trimmed)
+	}
 }
 
 func cleanPlatform(p string) string { return printable(p, 32) }
