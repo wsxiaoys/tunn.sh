@@ -569,6 +569,7 @@ class _FakeAuxSession extends _FakePlainSession implements SshSessionAux {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
     switch (action) {
       case TerminalTabAction.newTab:

@@ -848,13 +848,13 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	return tabs, cwd, nil
 }
 
-func rexShellBlockLayout(cwd, cmd string) map[string]any {
+func rexShellBlockLayout(cwd string, argv []string) map[string]any {
 	opts := map[string]any{}
 	if d := dir(strings.TrimSpace(cwd)); d != "" {
 		opts["cwd"] = d
 	}
-	if cmd != "" {
-		opts["command"] = []string{cmd}
+	if len(argv) > 0 {
+		opts["command"] = argv
 	}
 	block := map[string]any{
 		"flavor": rexTerminalFlavor,
@@ -977,8 +977,8 @@ func (h *rexHub) listBlockIDs(scopeSession string) []string {
 // NewTab creates a new unfocused terminal window via session.new_window (or a
 // new session via session.create when no session exists yet) and returns the
 // created block ID.
-func (h *rexHub) NewTab(ctx context.Context, q muxQuery, cwd, harness string) (string, error) {
-	cmd, err := harnessCommand(harness)
+func (h *rexHub) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
+	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
 		return q.unit, err
 	}
@@ -992,7 +992,7 @@ func (h *rexHub) NewTab(ctx context.Context, q muxQuery, cwd, harness string) (s
 	if sess == "" {
 		sess = h.findBlockSession(ctx, hc, firstNonEmpty(q.unit, envLookup("REX_BLOCK")))
 	}
-	layout := rexShellBlockLayout(cwd, cmd)
+	layout := rexShellBlockLayout(opts.Cwd, argv)
 
 	var raw json.RawMessage
 	if sess != "" {
@@ -1086,7 +1086,7 @@ func (h *rexHub) EnsureAttachUnit(ctx context.Context, q muxQuery) error {
 	if sess == "" {
 		raw, err := hc.ctrl.Call(ctx, "session.create", map[string]any{
 			"initial_windows": []any{
-				map[string]any{"layout": rexShellBlockLayout("", "")},
+				map[string]any{"layout": rexShellBlockLayout("", nil)},
 			},
 		})
 		if err != nil {
@@ -1112,7 +1112,7 @@ func (h *rexHub) EnsureAttachUnit(ctx context.Context, q muxQuery) error {
 	_, err = hc.ctrl.Call(ctx, "session.new_window", map[string]any{
 		"session_id": sess,
 		"focus":      false,
-		"layout":     rexShellBlockLayout("", ""),
+		"layout":     rexShellBlockLayout("", nil),
 	})
 	if err != nil {
 		return err

@@ -306,7 +306,7 @@ func (zellijMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string
 }
 
 func (zellijMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
-	cmd, err := harnessCommand(opts.Harness)
+	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
 		return q.unit, err
 	}
@@ -314,8 +314,9 @@ func (zellijMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (str
 	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
 		args = append(args, "--cwd", d)
 	}
-	if cmd != "" {
-		args = append(args, "--", cmd)
+	if len(argv) > 0 {
+		args = append(args, "--")
+		args = append(args, argv...)
 	}
 	return q.unit, runMuxer(ctx, "zellij", zellijArgs(q.shell, args...)...)
 }

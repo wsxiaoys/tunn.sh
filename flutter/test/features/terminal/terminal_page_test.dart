@@ -37,6 +37,7 @@ class _FilesAuxTerminalSession extends TrackableTerminalSession
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async => null;
 
   @override

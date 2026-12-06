@@ -280,29 +280,30 @@ func (rexMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, err
 // or `session.create`), falling back to `rex new --json` only when no local rex
 // server socket exists yet so rex can autostart its server.
 func (rexMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
-	cmd, err := harnessCommand(opts.Harness)
+	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
 		return q.unit, err
 	}
 	sock, err := rexSocketPath()
 	if err != nil {
 		if envLookup("REX_SERVER") == "" {
-			return rexCLINewTab(ctx, q, opts.Cwd, cmd)
+			return rexCLINewTab(ctx, q, opts.Cwd, argv)
 		}
 		return q.unit, err
 	}
-	return rexHubFor(sock).NewTab(ctx, q, opts.Cwd, opts.Harness)
+	return rexHubFor(sock).NewTab(ctx, q, opts)
 }
 
 // rexCLINewTab runs `rex new --json` as an autostart fallback when no local
 // rex server socket exists yet.
-func rexCLINewTab(ctx context.Context, q muxQuery, cwd, cmd string) (string, error) {
+func rexCLINewTab(ctx context.Context, q muxQuery, cwd string, argv []string) (string, error) {
 	args := []string{"new", "--json"}
 	if d := dir(strings.TrimSpace(cwd)); d != "" {
 		args = append(args, "--cwd", d)
 	}
-	if cmd != "" {
-		args = append(args, "--", cmd)
+	if len(argv) > 0 {
+		args = append(args, "--")
+		args = append(args, argv...)
 	}
 	out, err := runContextDir(ctx, homeDir(), "rex", args...)
 	if err != nil {

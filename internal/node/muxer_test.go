@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1201,6 +1202,99 @@ func TestZellijNewTabCwd(t *testing.T) {
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
 	}
+}
+
+func TestNewTabPromptHerdrAndZellij(t *testing.T) {
+	herdrReply := func(string, []string) ([]byte, error) {
+		return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
+	}
+
+	t.Run("herdr shell-quotes prompt safely with workspace and cwd", func(t *testing.T) {
+		work := t.TempDir()
+		var gotArgs [][]string
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			gotArgs = append(gotArgs, append([]string{name}, args...))
+			return herdrReply(name, args)
+		})
+		if _, err := muxerTabAction(context.Background(), term{shell: "herdr"}, tabRequest{
+			Action:    "new",
+			Workspace: "w1F",
+			Cwd:       work,
+			Harness:   "claude",
+			Prompt:    "it's a --flag\nline 2",
+		}); err != nil {
+			t.Fatalf("herdr claude prompt: %v", err)
+		}
+		if _, err := muxerTabAction(context.Background(), term{shell: "herdr"}, tabRequest{
+			Action:    "new",
+			Workspace: "w1F",
+			Harness:   "antigravity",
+			Prompt:    "review PR",
+		}); err != nil {
+			t.Fatalf("herdr agy prompt: %v", err)
+		}
+		if len(gotArgs) != 4 {
+			t.Fatalf("calls = %#v, want 4", gotArgs)
+		}
+		wantCreate1 := []string{"herdr", "tab", "create", "--focus", "--workspace", "w1F", "--cwd", work}
+		wantRun1 := []string{"herdr", "pane", "run", "w1F:p9", "claude -- 'it'\\''s a --flag\nline 2'"}
+		wantRun2 := []string{"herdr", "pane", "run", "w1F:p9", "agy --prompt-interactive 'review PR'"}
+		if !slices.Equal(gotArgs[0], wantCreate1) {
+			t.Errorf("call[0] = %#v, want %#v", gotArgs[0], wantCreate1)
+		}
+		if !slices.Equal(gotArgs[1], wantRun1) {
+			t.Errorf("call[1] = %#v, want %#v", gotArgs[1], wantRun1)
+		}
+		if !slices.Equal(gotArgs[3], wantRun2) {
+			t.Errorf("call[3] = %#v, want %#v", gotArgs[3], wantRun2)
+		}
+	})
+
+	t.Run("zellij passes prompt argv verbatim after --", func(t *testing.T) {
+		var gotArgs [][]string
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			gotArgs = append(gotArgs, append([]string{name}, args...))
+			return nil, nil
+		})
+		work := t.TempDir()
+		zl := term{shell: "zellij attach -c tunn"}
+		if _, err := muxerTabAction(context.Background(), zl, tabRequest{
+			Action:  "new",
+			Cwd:     work,
+			Harness: "opencode",
+			Prompt:  "check 'quotes' & spaces",
+		}); err != nil {
+			t.Fatalf("zellij opencode prompt: %v", err)
+		}
+		if _, err := muxerTabAction(context.Background(), zl, tabRequest{
+			Action:  "new",
+			Harness: "pi",
+			Prompt:  "--weird-prompt",
+		}); err != nil {
+			t.Fatalf("zellij pi prompt: %v", err)
+		}
+		want0 := []string{"zellij", "-s", "tunn", "action", "new-tab", "--cwd", work, "--", "opencode", "--prompt", "check 'quotes' & spaces"}
+		want1 := []string{"zellij", "-s", "tunn", "action", "new-tab", "--", "pi", "--", "--weird-prompt"}
+		if len(gotArgs) != 2 || !slices.Equal(gotArgs[0], want0) || !slices.Equal(gotArgs[1], want1) {
+			t.Fatalf("calls = %#v, want [%#v, %#v]", gotArgs, want0, want1)
+		}
+	})
+
+	t.Run("prompt without harness fails before running muxer", func(t *testing.T) {
+		withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			t.Fatalf("ran %q unexpectedly", name)
+			return nil, nil
+		})
+		for _, shell := range []string{"herdr", "zellij attach -c tunn"} {
+			if _, err := muxerTabAction(context.Background(), term{shell: shell}, tabRequest{
+				Action:    "new",
+				Workspace: "w1F",
+				Prompt:    "fix tests",
+			}); err == nil {
+				t.Errorf("%s accepted a prompt without harness", shell)
+			}
+		}
+	})
 }
 
 func TestApplyWorkspaceFallback(t *testing.T) {

@@ -89,6 +89,7 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
     tabCalls.add((action, id, workspace, cwd, harness));
     if (failTabActions || state == null) {

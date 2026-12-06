@@ -630,6 +630,7 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) {
     if (failTabs) {
       throw StateError('the node dropped the tab action');

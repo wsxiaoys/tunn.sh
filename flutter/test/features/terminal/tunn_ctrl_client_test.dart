@@ -181,6 +181,7 @@ void main() {
         workspace: '',
         cwd: '',
         harness: '',
+        prompt: '   \n\t  ',
       );
       await pumpEventQueue();
       expect(transport.sentLines, [
@@ -188,6 +189,29 @@ void main() {
       ]);
       transport.respond('{"muxer":"herdr","tabs":[]}\n');
       expect(await future, const TermState(muxer: 'herdr'));
+    });
+
+    test('tab new sends trimmed prompt alongside workspace, cwd, and harness', () async {
+      final future = client.tabAction(
+        TerminalTabAction.newTab,
+        workspace: 'webapp',
+        cwd: '/tmp/work',
+        harness: 'claude',
+        prompt: '  fix the build\nnow  ',
+      );
+      await pumpEventQueue();
+      expect(transport.sentLines, [
+        jsonEncode({
+          'op': 'tab',
+          'action': 'new',
+          'workspace': 'webapp',
+          'cwd': '/tmp/work',
+          'harness': 'claude',
+          'prompt': 'fix the build\nnow',
+        }),
+      ]);
+      transport.respond('{"muxer":"rex","tabs":[]}\n');
+      expect(await future, const TermState(muxer: 'rex'));
     });
 
     test('tab close sends the id; an error reply resolves with null', () async {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -457,6 +458,9 @@ func TestTuiosTabActions(t *testing.T) {
 	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Harness: "gpt"}); err == nil {
 		t.Error("tuios accepted an unknown harness")
 	}
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Prompt: "hello"}); err == nil {
+		t.Error("tuios accepted a prompt without harness")
+	}
 
 	want := []string{
 		"tuios focus-window -s work win-2",
@@ -469,6 +473,25 @@ func TestTuiosTabActions(t *testing.T) {
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
+	}
+
+	var gotArgs [][]string
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		gotArgs = append(gotArgs, append([]string{name}, args...))
+		return nil, nil
+	})
+	if _, err := muxerTabAction(ctx, tu, tabRequest{
+		Action:    "new",
+		Workspace: "3",
+		Cwd:       work,
+		Harness:   "codex",
+		Prompt:    "refactor parser",
+	}); err != nil {
+		t.Fatalf("new codex with prompt: %v", err)
+	}
+	wantPrompt := []string{"tuios", "new-window", "-s", "work", "--workspace", "3", "--cwd", work, "codex", "--", "codex", "--", "refactor parser"}
+	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantPrompt) {
+		t.Fatalf("tuios prompt args = %#v, want [%#v]", gotArgs, wantPrompt)
 	}
 }
 

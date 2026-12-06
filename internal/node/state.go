@@ -72,6 +72,7 @@ type tabRequest struct {
 	Workspace string `json:"workspace,omitempty"`
 	Cwd       string `json:"cwd,omitempty"`
 	Harness   string `json:"harness,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
 }
 
 // termState samples one terminal for a client's poll. The folder comes from
