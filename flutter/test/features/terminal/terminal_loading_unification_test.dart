@@ -10,7 +10,7 @@ import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart'
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -483,7 +483,7 @@ void main() {
     );
 
     testWidgets(
-      'RoomShell does not prematurely expire tab-jump overlay while still connecting',
+      'AppShell does not prematurely expire tab-jump overlay while still connecting',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -518,7 +518,7 @@ void main() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: RoomShell(
+            home: AppShell(
               roomController: roomController,
               terminalRepository: repo,
               workspaceController: workspace,

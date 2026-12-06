@@ -1,7 +1,7 @@
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
-import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
@@ -163,7 +163,7 @@ void main() {
       return MaterialApp(
         home: RoomPage(
           controller: controller,
-          workspace: ws,
+          hasOpenWork: () => ws.sessions.isNotEmpty,
           palette: AppPalette.catppuccin,
           onOpenTerminal: (_, {String? initialTabId}) {},
           onOpenAppearance: () {},
@@ -180,7 +180,7 @@ void main() {
       return MaterialApp(
         home: InboxPage(
           controller: controller,
-          workspace: ws,
+          hasOpenWork: () => ws.sessions.isNotEmpty,
           palette: AppPalette.catppuccin,
           ackedSince: const {},
           onAck: (_) {},

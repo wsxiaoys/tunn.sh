@@ -1,4 +1,4 @@
-import 'package:conduit/features/room/data/pairing_link.dart';
+import 'package:conduit/features/room/domain/pairing_link.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

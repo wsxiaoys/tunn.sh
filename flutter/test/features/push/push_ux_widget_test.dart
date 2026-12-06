@@ -17,7 +17,7 @@ import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
@@ -199,7 +199,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        home: RoomShell(
+        home: AppShell(
           roomController: roomController,
           terminalRepository: terminalRepo,
           workspaceController: workspaceController,
@@ -207,7 +207,7 @@ void main() {
           lockController: lockController,
           sftpRepository: ThrowingSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          inboxAckRepository: InboxAckRepository(MemoryKvStore()),
+          inboxAckRepository: KvInboxAckRepository(MemoryKvStore()),
           pushController: pushController,
         ),
       ),

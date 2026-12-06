@@ -1,12 +1,13 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/agent_harness_icon.dart';
+import 'package:conduit/core/presentation/agent_status_dot.dart';
 import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/agent_display.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -89,79 +90,6 @@ const terminalTabDegradedNoticeKey = Key('terminalTabDegradedNotice');
 
 /// The inline tab-action failure banner inside the tab sheet.
 const terminalTabActionErrorKey = Key('terminalTabActionError');
-
-/// The chromatic accent colour for an attention-worthy agent [state], or null
-/// for passive states ([AgentState.working] and [AgentState.idle]) that do not
-/// need human attention and render in toned-down monochrome instead.
-Color? agentStatusColor(
-  AgentState state,
-  AppPalette palette,
-  Brightness brightness,
-) => switch (state) {
-  AgentState.idle || AgentState.working => null,
-  // Warm coral: urgent, but distinct from a hard error's red.
-  AgentState.blocked => Color.lerp(
-    palette.dangerFor(brightness),
-    palette.warningFor(brightness),
-    0.35,
-  )!,
-  AgentState.done => palette.success,
-  AgentState.error => palette.dangerFor(brightness),
-};
-
-/// The dot colour for an agent [state] in compact tab rows: chromatic for
-/// attention states ([AgentState.blocked], [AgentState.done],
-/// [AgentState.error]), muted monochrome for [AgentState.working], and null
-/// for [AgentState.idle] so resting tabs draw nothing.
-Color? agentStatusDotColor(
-  AgentState state,
-  AppPalette palette,
-  Brightness brightness,
-) =>
-    agentStatusColor(state, palette, brightness) ??
-    switch (state) {
-      AgentState.working => palette
-          .foregroundFor(brightness)
-          .withValues(alpha: 0.45),
-      AgentState.idle => null,
-      _ => null,
-    };
-
-/// A small status dot (solid by default, or a hollow ring when [outlined]).
-class AgentStatusDot extends StatelessWidget {
-  const AgentStatusDot({
-    required this.color,
-    this.size = 8,
-    this.ring,
-    this.outlined = false,
-    super.key,
-  });
-
-  final Color color;
-  final double size;
-
-  /// An optional outline that separates a solid dot from what it overlaps.
-  final Color? ring;
-
-  /// Draws a hollow monochrome ring instead of a solid filled circle.
-  final bool outlined;
-
-  @override
-  Widget build(BuildContext context) {
-    final ring = this.ring;
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: outlined ? Colors.transparent : color,
-        shape: BoxShape.circle,
-        border: outlined
-            ? Border.all(color: color, width: 1.5)
-            : (ring == null ? null : Border.all(color: ring, width: 1.5)),
-      ),
-    );
-  }
-}
 
 /// The `[N]` badge itself: the muxer's tab count in a rounded square, plus the
 /// coral corner dot when a background tab's agent is blocked. Drawn by the

@@ -5,13 +5,10 @@ import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 
 /// Callback to open a node's terminal, optionally jumping straight to a
@@ -26,23 +23,34 @@ typedef OpenTerminalCallback =
 class RoomPage extends StatelessWidget {
   const RoomPage({
     required this.controller,
-    required this.workspace,
+    required this.hasOpenWork,
     required this.palette,
     required this.onOpenTerminal,
     required this.onOpenAppearance,
     required this.onOpenRoomInfo,
     required this.onLock,
     required this.onDisconnect,
-    this.browser,
+    this.sessionListenable,
+    this.isSessionLive,
+    this.onEndSession,
     this.clock = DateTime.now,
     super.key,
   });
 
   final RoomController controller;
 
-  /// The live terminal sessions. The room list is the session switcher: a node
-  /// card reads its state from here and long-press ends the node's session.
-  final TerminalWorkspaceController workspace;
+  /// Returns true when any terminal session or browser tab is open, so the
+  /// Disconnect menu action asks for confirmation first.
+  final bool Function() hasOpenWork;
+
+  /// Optional listenable notified when live terminal sessions change.
+  final Listenable? sessionListenable;
+
+  /// Returns true when [node] currently has an open terminal session.
+  final bool Function(RoomNode node)? isSessionLive;
+
+  /// Ends [node]'s live terminal session when confirmed via long-press.
+  final ValueChanged<RoomNode>? onEndSession;
 
   final AppPalette palette;
   final OpenTerminalCallback onOpenTerminal;
@@ -57,23 +65,21 @@ class RoomPage extends StatelessWidget {
   /// screen. The shell tears down live sessions and browser tabs first.
   final VoidCallback onDisconnect;
 
-  /// The room-wide Browser workspace, passed to the app bar menu so Disconnect
-  /// can warn when browser tabs are open.
-  final BrowserWorkspaceController? browser;
-
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
 
   @override
   Widget build(BuildContext context) {
+    final listenable = sessionListenable == null
+        ? controller
+        : Listenable.merge([controller, sessionListenable]);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Room'),
         actions: buildRoomAppBarActions(
           context: context,
           controller: controller,
-          workspace: workspace,
-          browser: browser,
+          hasOpenWork: hasOpenWork,
           onOpenAppearance: onOpenAppearance,
           onLock: onLock,
           onDisconnect: onDisconnect,
@@ -84,7 +90,7 @@ class RoomPage extends StatelessWidget {
         palette: palette,
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: Listenable.merge([controller, workspace]),
+            listenable: listenable,
             builder: (context, _) => _buildBody(context),
           ),
         ),
@@ -92,30 +98,16 @@ class RoomPage extends StatelessWidget {
     );
   }
 
-  /// The open session for [node], matched by the same `RoomTarget.id` the
-  /// terminal opens with, or null when the node has no session yet.
-  TerminalSessionController? _sessionFor(
-    RoomController controller,
-    RoomNode node,
-  ) {
-    final hostId = controller.hostFor(node).id;
-    for (final session in workspace.sessions) {
-      if (session.host.id == hostId) {
-        return session;
-      }
-    }
-    return null;
-  }
-
-  Widget _nodeCard(RoomController controller, RoomNode node) {
-    final session = _sessionFor(controller, node);
+  Widget _nodeCard(RoomNode node) {
+    final sessionLive = isSessionLive?.call(node) ?? false;
+    final endSession = onEndSession;
     return _NodeCard(
       node: node,
-      sessionLive: session != null,
+      sessionLive: sessionLive,
       onOpenTerminal: () => onOpenTerminal(node),
-      onEndSession: session == null
+      onEndSession: !sessionLive || endSession == null
           ? null
-          : () => unawaited(workspace.close(session)),
+          : () => endSession(node),
     );
   }
 
@@ -161,7 +153,7 @@ class RoomPage extends StatelessWidget {
             const _EmptyNodes()
           else
             for (final node in room.nodes) ...[
-              _nodeCard(controller, node),
+              _nodeCard(node),
               const SizedBox(height: 8),
             ],
           if (allAgents.isNotEmpty) ...[

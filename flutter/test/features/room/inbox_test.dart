@@ -328,7 +328,7 @@ void main() {
   group('InboxAckRepository', () {
     test('persists and isolates ack maps per room', () async {
       final store = MemoryKvStore();
-      final repo = InboxAckRepository(store);
+      final repo = KvInboxAckRepository(store);
 
       expect(await repo.load('room-a'), isEmpty);
 
@@ -343,13 +343,13 @@ void main() {
       expect(await repo.load('room-b'), {'gpu:p2': '2026-12-05T11:00:00Z'});
 
       await repo.save('room-b', const <String, String>{});
-      expect(await store.read(InboxAckRepository.acksKey), isNull);
+      expect(await store.read(KvInboxAckRepository.acksKey), isNull);
     });
 
     test('degrades cleanly on malformed JSON', () async {
       final store = MemoryKvStore();
-      await store.write(InboxAckRepository.acksKey, '{not valid json');
-      final repo = InboxAckRepository(store);
+      await store.write(KvInboxAckRepository.acksKey, '{not valid json');
+      final repo = KvInboxAckRepository(store);
 
       expect(await repo.load('room-a'), isEmpty);
     });

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
@@ -6,8 +8,8 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:conduit/core/presentation/agent_harness_icon.dart';
+import 'package:conduit/core/presentation/agent_status_dot.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -47,17 +49,30 @@ void main() {
     final ws =
         workspace ?? TerminalWorkspaceController(NoNetworkTerminalRepository());
     addTearDown(ws.dispose);
+    final bws = browser ?? browserWorkspace();
     return MaterialApp(
       home: RoomPage(
         controller: controller,
-        workspace: ws,
+        hasOpenWork: () => ws.sessions.isNotEmpty || bws.tabCount > 0,
+        sessionListenable: ws,
+        isSessionLive: (node) => ws.sessions.any(
+          (session) => session.host.id == controller.hostFor(node).id,
+        ),
+        onEndSession: (node) {
+          final hostId = controller.hostFor(node).id;
+          for (final session in ws.sessions) {
+            if (session.host.id == hostId) {
+              unawaited(ws.close(session));
+              break;
+            }
+          }
+        },
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
         onOpenAppearance: onAppearance ?? () {},
         onOpenRoomInfo: onRoomInfo ?? () {},
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
-        browser: browser ?? browserWorkspace(),
         clock: clock,
       ),
     );
@@ -470,7 +485,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Neither the header nor a node card carries a NAT/edge affordance (it
-    // lives on the Room info page); the Browser has its own tab in RoomShell.
+    // lives on the Room info page); the Browser has its own tab in AppShell.
     expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
     expect(find.byIcon(Icons.folder_outlined), findsNothing);
     expect(find.byTooltip('Browser'), findsNothing);

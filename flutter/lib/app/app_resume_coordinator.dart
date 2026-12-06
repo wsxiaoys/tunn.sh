@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -16,7 +16,7 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
     state == AppLifecycleState.detached;
 
 /// Coordinates app background/foreground transitions across the app root and
-/// `RoomShell` with a single observer and strict phase ordering:
+/// `AppShell` with a single observer and strict phase ordering:
 ///
 /// - Transient `inactive -> resumed` transitions resize terminals but do NOT
 ///   drop pooled relay/SOCKS5 sockets or stop/restart the room watch.
@@ -44,7 +44,7 @@ class AppResumeCoordinator {
 
   RoomController roomController;
   TerminalWorkspaceController workspaceController;
-  TunnSocksProxy? socksProxy;
+  BrowserSocksProxy? socksProxy;
   TunnDialBackend? dialLibrary;
   Future<void> Function()? resetRelay;
   PushController? pushController;
@@ -66,7 +66,7 @@ class AppResumeCoordinator {
   void update({
     required RoomController roomController,
     required TerminalWorkspaceController workspaceController,
-    TunnSocksProxy? socksProxy,
+    BrowserSocksProxy? socksProxy,
     TunnDialBackend? dialLibrary,
     Future<void> Function()? resetRelay,
     PushController? pushController,
@@ -79,7 +79,7 @@ class AppResumeCoordinator {
     this.pushController = pushController;
   }
 
-  /// Attaches shell hooks so `RoomShell` stops its watch on background, updates
+  /// Attaches shell hooks so `AppShell` stops its watch on background, updates
   /// browser tabs if a SOCKS5 reset rebound the loopback port, and restarts its
   /// watch after Phase 1 resets complete.
   void attachShell({

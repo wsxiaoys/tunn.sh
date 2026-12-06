@@ -3,7 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:conduit/features/room/data/pairing_client.dart';
-import 'package:conduit/features/room/data/pairing_link.dart';
+import 'package:conduit/features/room/domain/pairing_client.dart';
+import 'package:conduit/features/room/domain/pairing_link.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -113,7 +114,7 @@ void main() {
     setUp(() {
       socket = _FakeSocket();
       connects = [];
-      client = PairingClient(
+      client = SocketPairingClient(
         connect: (uri, {required origin}) async {
           connects.add((uri, origin));
           return socket;
@@ -249,7 +250,7 @@ void main() {
     });
 
     test('a connect failure names the relay', () async {
-      final failing = PairingClient(
+      final failing = SocketPairingClient(
         connect: (uri, {required origin}) async =>
             throw const SocketException('refused'),
       );
@@ -318,7 +319,7 @@ void main() {
       'http://localhost:5173/pair#t=tok&relay=ws://127.0.0.1:${server.port}',
     );
     final pending = <String>[];
-    final session = PairingClient().start(
+    final session = SocketPairingClient().start(
       link: link,
       identity: identity,
       label: 'iphone',

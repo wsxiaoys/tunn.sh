@@ -3,8 +3,8 @@ import 'dart:async';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/features/room/data/pairing_client.dart';
-import 'package:conduit/features/room/data/pairing_link.dart';
+import 'package:conduit/features/room/domain/pairing_client.dart';
+import 'package:conduit/features/room/domain/pairing_link.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -45,12 +45,12 @@ class RoomController extends ChangeNotifier {
     this._client, {
     PairingClient? pairingClient,
     Future<void> Function(RoomIdentity? identity, RelayConfig relay)? onUnpair,
-  }) : _pairingClient = pairingClient ?? PairingClient(),
+  }) : _pairingClient = pairingClient,
        _onUnpair = onUnpair;
 
   final RoomRepository _repository;
   final RoomClient _client;
-  final PairingClient _pairingClient;
+  final PairingClient? _pairingClient;
   Future<void> Function(RoomIdentity? identity, RelayConfig relay)? _onUnpair;
 
   /// Registers a callback invoked on unpair (`disconnect` / `regenerateIdentity`)
@@ -258,13 +258,19 @@ class RoomController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    final pairingClient = _pairingClient;
+    if (pairingClient == null) {
+      _pairingError = 'Pairing is unavailable.';
+      notifyListeners();
+      return;
+    }
     _pairingPhase = PairingPhase.connecting;
     _pairingFingerprint = null;
     _pairingError = null;
     _errorMessage = null;
     notifyListeners();
     late final PairingSession session;
-    session = _pairingClient.start(
+    session = pairingClient.start(
       link: link,
       identity: identity,
       onPending: (fingerprint) {

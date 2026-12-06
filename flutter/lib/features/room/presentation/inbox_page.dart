@@ -4,20 +4,18 @@ import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 
 /// Actionable agent inbox across all online nodes in the room.
 class InboxPage extends StatelessWidget {
   const InboxPage({
     required this.controller,
-    required this.workspace,
+    required this.hasOpenWork,
     required this.palette,
     required this.ackedSince,
     required this.onAck,
@@ -26,7 +24,6 @@ class InboxPage extends StatelessWidget {
     required this.onOpenAppearance,
     required this.onLock,
     required this.onDisconnect,
-    this.browser,
     this.showPushDeniedHint = false,
     this.onOpenPushSettings,
     this.onDismissPushDeniedHint,
@@ -35,7 +32,7 @@ class InboxPage extends StatelessWidget {
   });
 
   final RoomController controller;
-  final TerminalWorkspaceController workspace;
+  final bool Function() hasOpenWork;
   final AppPalette palette;
   final Map<String, String> ackedSince;
   final ValueChanged<InboxItem> onAck;
@@ -44,7 +41,6 @@ class InboxPage extends StatelessWidget {
   final VoidCallback onOpenAppearance;
   final VoidCallback onLock;
   final VoidCallback onDisconnect;
-  final BrowserWorkspaceController? browser;
 
   /// True when iOS push authorization is denied and the passive hint has not
   /// been dismissed.
@@ -67,8 +63,7 @@ class InboxPage extends StatelessWidget {
         actions: buildRoomAppBarActions(
           context: context,
           controller: controller,
-          workspace: workspace,
-          browser: browser,
+          hasOpenWork: hasOpenWork,
           onOpenAppearance: onOpenAppearance,
           onLock: onLock,
           onDisconnect: onDisconnect,

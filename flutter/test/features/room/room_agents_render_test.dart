@@ -81,17 +81,17 @@ void main() {
   Widget wrap(RoomController controller) {
     final ws = TerminalWorkspaceController(NoNetworkTerminalRepository());
     addTearDown(ws.dispose);
+    final bws = browserWorkspace();
     return MaterialApp(
       home: RoomPage(
         controller: controller,
-        workspace: ws,
+        hasOpenWork: () => ws.sessions.isNotEmpty || bws.tabCount > 0,
         palette: AppPalette.catppuccin,
         onOpenTerminal: (_, {String? initialTabId}) {},
         onOpenAppearance: () {},
         onOpenRoomInfo: () {},
         onLock: () {},
         onDisconnect: () {},
-        browser: browserWorkspace(),
       ),
     );
   }

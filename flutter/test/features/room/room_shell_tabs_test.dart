@@ -6,11 +6,12 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
-import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
+import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
@@ -68,7 +69,7 @@ void main() {
     final lockController = AppLockController(AlwaysAuthenticates());
     await lockController.unlock();
     return MaterialApp(
-      home: RoomShell(
+      home: AppShell(
         roomController: controller,
         terminalRepository: NoNetworkTerminalRepository(),
         workspaceController: workspace,
@@ -90,7 +91,7 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final ackRepo = KvInboxAckRepository(MemoryKvStore());
       final watchSource = _FakeRoomWatchSource();
       final client = FakeRoomClient(
         info: const RoomInfo(
@@ -186,7 +187,7 @@ void main() {
     'tapping done auto-acks, hides badge at zero, persists ack, and Inbox Zero hint switches to Room',
     (tester) async {
       final store = MemoryKvStore();
-      final ackRepo = InboxAckRepository(store);
+      final ackRepo = KvInboxAckRepository(store);
       final client = FakeRoomClient(
         info: const RoomInfo(
           room: 'ab12',

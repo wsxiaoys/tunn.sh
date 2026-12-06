@@ -9,7 +9,7 @@ import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart'
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
@@ -347,7 +347,7 @@ void main() {
     });
   });
 
-  group('RoomShell -> TerminalPage tab-switch UX', () {
+  group('AppShell -> TerminalPage tab-switch UX', () {
     testWidgets(
       'returning from tab1 to Room and tapping tab3 hides stale tab1 screen and cwd until tab3 redraws',
       (tester) async {
@@ -397,7 +397,7 @@ void main() {
 
         await tester.pumpWidget(
           MaterialApp(
-            home: RoomShell(
+            home: AppShell(
               roomController: controller,
               terminalRepository: repo,
               workspaceController: workspace,

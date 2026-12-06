@@ -7,12 +7,13 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
-import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
+import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
@@ -195,7 +196,7 @@ void main() {
   }) async {
     await tester.pumpWidget(
       MaterialApp(
-        home: RoomShell(
+        home: AppShell(
           roomController: roomController,
           terminalRepository: terminalRepository,
           workspaceController: workspaceController,
@@ -490,7 +491,7 @@ void main() {
   testWidgets(
     'swipe-up and auto-dismiss hide banner without acking Inbox items',
     (tester) async {
-      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final ackRepo = KvInboxAckRepository(MemoryKvStore());
       final client = _MutableRoomClient(_buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -690,7 +691,7 @@ void main() {
   testWidgets(
     'viewing a done tab in TerminalPage auto-acks it in Inbox; error is NOT auto-acked',
     (tester) async {
-      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final ackRepo = KvInboxAckRepository(MemoryKvStore());
       final client = _MutableRoomClient(
         _buildRoom(
           workstationAgents: const [
@@ -931,7 +932,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controllerA,
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
@@ -946,7 +947,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: RoomShell(
+          home: AppShell(
             roomController: controllerB,
             terminalRepository: NoNetworkTerminalRepository(),
             workspaceController: workspace,
@@ -965,7 +966,7 @@ void main() {
   testWidgets(
     'jumping straight to another tab on an existing session does not falsely auto-ack an unviewed done tab',
     (tester) async {
-      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final ackRepo = KvInboxAckRepository(MemoryKvStore());
       final session = _AuxTerminalSession(
         const TermState(
           muxer: 'rex',
@@ -1107,7 +1108,7 @@ void main() {
       await tester.pump();
       expect(watchSource.handles, hasLength(1));
 
-      // After 1s initial backoff, RoomShell automatically reconnects.
+      // After 1s initial backoff, AppShell automatically reconnects.
       await tester.pump(const Duration(seconds: 1));
       expect(watchSource.handles, hasLength(2));
 
@@ -1142,7 +1143,7 @@ void main() {
   testWidgets(
     'in-flight done snapshot arriving while backgrounded or locked does NOT auto-ack active TerminalPage tab',
     (tester) async {
-      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final ackRepo = KvInboxAckRepository(MemoryKvStore());
       final initialRoom = _buildRoom(
         workstationAgents: const [
           RoomAgent(
@@ -1480,7 +1481,7 @@ void main() {
   testWidgets(
     'popping TerminalPage while a tab switch is in progress over a done tab does NOT falsely auto-ack the done tab',
     (tester) async {
-      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final ackRepo = KvInboxAckRepository(MemoryKvStore());
       final selectGate = Completer<void>();
       final session = _AuxTerminalSession(
         const TermState(

@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
-import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';

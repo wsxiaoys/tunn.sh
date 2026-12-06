@@ -4,9 +4,9 @@ import 'dart:collection';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
-import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -37,8 +37,8 @@ class RoomInfoPage extends StatefulWidget {
   const RoomInfoPage({
     required this.roomController,
     required this.palette,
-    this.netcheckProbe = const IsolateNetcheckProbe(),
-    this.pingProbe = const IsolatePingProbe(),
+    required this.netcheckProbe,
+    required this.pingProbe,
     this.relayHostKey = '',
     this.maxConcurrentPings = defaultMaxConcurrentPings,
     super.key,
