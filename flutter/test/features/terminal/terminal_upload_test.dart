@@ -75,6 +75,30 @@ class _StalledSftpSession extends FakeSftpSession {
   }
 }
 
+/// An SFTP session that fails on the Nth write (1-indexed), so a test can
+/// verify partial-batch failures keep the sheet open and allow manual insert.
+class _FailOnWriteSftpSession extends FakeSftpSession {
+  _FailOnWriteSftpSession({required this.failOnWrite})
+    : super(home: '/home/u', tree: {'/home/u': []});
+
+  final int failOnWrite;
+  int _writes = 0;
+
+  @override
+  Future<void> write(
+    String path,
+    Stream<Uint8List> data,
+    int length, {
+    void Function(int bytesSent)? onProgress,
+  }) async {
+    _writes += 1;
+    if (_writes >= failOnWrite) {
+      throw StateError('disk full');
+    }
+    return super.write(path, data, length, onProgress: onProgress);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -318,37 +342,145 @@ void main() {
     });
   });
 
-  group('Terminal upload flow', () {
-    testWidgets('picker → confirm → progress → insert quoted path', (
-      tester,
-    ) async {
-      final terminalSession = TrackableTerminalSession();
-      final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(terminalSession),
+  group('insertSpacedToken', () {
+    test('returns current unchanged when token is empty or whitespace', () {
+      const value = TextEditingValue(
+        text: 'hello',
+        selection: TextSelection.collapsed(offset: 5),
       );
-      final themeController = ThemeController(InMemoryThemePreferences());
-      final sftpSession = FakeSftpSession(
-        home: '/home/u',
-        tree: {'/home/u': []},
-      );
-      final controller = workspace.open(buildHost('h1'));
-      await tester.runAsync(controller.connect);
-      addTearDown(workspace.dispose);
+      expect(insertSpacedToken(value, ''), value);
+      expect(insertSpacedToken(value, '   '), value);
+    });
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: TerminalPage(
-            workspace: workspace,
-            themeController: themeController,
-            sftpRepository: FakeSftpRepository(sftpSession),
-            uploadFilePicker: () async => [
-              _file('my shot.png', [9, 9]),
-            ],
-          ),
-        ),
+    test('adds trailing space when inserting into an empty field', () {
+      final result = insertSpacedToken(
+        TextEditingValue.empty,
+        "'/a/my shot.png'",
       );
-      await tester.pump();
-      // The Upload keycap sits in the scrolling key bar, beside Paste.
+      expect(result.text, "'/a/my shot.png' ");
+      expect(
+        result.selection,
+        const TextSelection.collapsed(offset: "'/a/my shot.png' ".length),
+      );
+    });
+
+    test('adds leading and trailing space after existing non-space text', () {
+      const current = TextEditingValue(
+        text: 'check this',
+        selection: TextSelection.collapsed(offset: 10),
+      );
+      final result = insertSpacedToken(current, "'/a/shot.png'");
+      expect(result.text, "check this '/a/shot.png' ");
+      expect(
+        result.selection,
+        TextSelection.collapsed(offset: result.text.length),
+      );
+    });
+
+    test('does not double-space when existing text ends with whitespace', () {
+      const current = TextEditingValue(
+        text: 'check this ',
+        selection: TextSelection.collapsed(offset: 11),
+      );
+      final result = insertSpacedToken(current, "'/a/shot.png'");
+      expect(result.text, "check this '/a/shot.png' ");
+      expect(
+        result.selection,
+        TextSelection.collapsed(offset: result.text.length),
+      );
+    });
+
+    test('pads both sides when cursor is in the middle of non-space text', () {
+      const current = TextEditingValue(
+        text: 'foobar',
+        selection: TextSelection.collapsed(offset: 3),
+      );
+      final result = insertSpacedToken(current, "'/a.png'");
+      expect(result.text, "foo '/a.png' bar");
+      expect(
+        result.selection,
+        const TextSelection.collapsed(offset: "foo '/a.png' ".length),
+      );
+    });
+
+    test('avoids extra spaces when cursor is adjacent to existing spaces', () {
+      const afterSpace = TextEditingValue(
+        text: 'foo bar',
+        selection: TextSelection.collapsed(offset: 4),
+      );
+      expect(
+        insertSpacedToken(afterSpace, "'/a.png'").text,
+        "foo '/a.png' bar",
+      );
+
+      const beforeSpace = TextEditingValue(
+        text: 'foo bar',
+        selection: TextSelection.collapsed(offset: 3),
+      );
+      final beforeRes = insertSpacedToken(beforeSpace, "'/a.png'");
+      expect(beforeRes.text, "foo '/a.png' bar");
+      expect(
+        beforeRes.selection,
+        const TextSelection.collapsed(offset: "foo '/a.png'".length),
+      );
+
+      const betweenSpaces = TextEditingValue(
+        text: 'foo  bar',
+        selection: TextSelection.collapsed(offset: 4),
+      );
+      final betweenRes = insertSpacedToken(betweenSpaces, "'/a.png'");
+      expect(betweenRes.text, "foo '/a.png' bar");
+      expect(
+        betweenRes.selection,
+        const TextSelection.collapsed(offset: "foo '/a.png'".length),
+      );
+    });
+
+    test('replaces active selection cleanly', () {
+      const surrounded = TextEditingValue(
+        text: 'check OLD now',
+        selection: TextSelection(baseOffset: 6, extentOffset: 9),
+      );
+      final res = insertSpacedToken(surrounded, "'/a.png'");
+      expect(res.text, "check '/a.png' now");
+      expect(
+        res.selection,
+        const TextSelection.collapsed(offset: "check '/a.png'".length),
+      );
+
+      const tight = TextEditingValue(
+        text: 'fooBARbaz',
+        selection: TextSelection(baseOffset: 6, extentOffset: 3),
+      );
+      expect(insertSpacedToken(tight, "'/a.png'").text, "foo '/a.png' baz");
+    });
+
+    test('appends at end when selection is invalid', () {
+      const invalid = TextEditingValue(text: 'check this');
+      final result = insertSpacedToken(invalid, "'/a.png'");
+      expect(result.text, "check this '/a.png' ");
+      expect(
+        result.selection,
+        TextSelection.collapsed(offset: result.text.length),
+      );
+    });
+
+    test('handles multi-path tokens with clean outer spacing', () {
+      const current = TextEditingValue(
+        text: 'compare',
+        selection: TextSelection.collapsed(offset: 7),
+      );
+      final result = insertSpacedToken(current, " '/a/1.png' '/a/2.png' ");
+      expect(result.text, "compare '/a/1.png' '/a/2.png' ");
+      expect(
+        result.selection,
+        TextSelection.collapsed(offset: result.text.length),
+      );
+    });
+  });
+
+  group('Terminal upload flow', () {
+    Future<void> tapUploadKeycap(WidgetTester tester) async {
       await tester.scrollUntilVisible(
         find.byIcon(Icons.upload_file_rounded),
         80,
@@ -362,41 +494,210 @@ void main() {
       await tester.tap(find.byIcon(Icons.upload_file_rounded));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
+    }
 
-      // Confirmation state: filename, size, and explicit Upload action.
-      expect(find.byType(TerminalUploadSheet), findsOneWidget);
-      expect(find.text('my shot.png'), findsOneWidget);
-      expect(find.text('2 B'), findsOneWidget);
-      expect(sftpSession.writtenFiles, isEmpty);
+    testWidgets(
+      'compose mode auto-inserts quoted path into compose box and closes sheet',
+      (tester) async {
+        final terminalSession = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        final themeController = ThemeController(InMemoryThemePreferences());
+        final sftpSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final controller = workspace.open(buildHost('h1'));
+        await tester.runAsync(controller.connect);
+        addTearDown(workspace.dispose);
 
-      await tester.tap(find.text('Upload'));
-      await tester.pump();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: FakeSftpRepository(sftpSession),
+              uploadFilePicker: () async => [
+                _file('my shot.png', [9, 9]),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
 
-      expect(find.text('Uploaded'), findsOneWidget);
-      expect(sftpSession.writtenFiles.keys.single, endsWith('/my shot.png'));
+        await tapUploadKeycap(tester);
 
-      await tester.tap(find.text('Insert path'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
+        // Confirmation state: filename, size, and explicit Upload action.
+        expect(find.byType(TerminalUploadSheet), findsOneWidget);
+        expect(find.text('my shot.png'), findsOneWidget);
+        expect(find.text('2 B'), findsOneWidget);
+        expect(sftpSession.writtenFiles, isEmpty);
 
-      expect(find.byType(TerminalUploadSheet), findsNothing);
-      final sent = terminalSession.sent
-          .map((bytes) => utf8.decode(bytes))
-          .join();
-      expect(sent, contains("'"));
-      expect(sent, contains('/my shot.png'));
-      // Inserted, not executed: no Enter was sent.
-      expect(sent, isNot(contains('\r')));
+        await tester.tap(find.text('Upload'));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
 
-      // Flush the terminal resize debounce timer.
-      await tester.pump(const Duration(milliseconds: 300));
-    });
+        // Sheet auto-dismissed without tapping "Insert path".
+        expect(find.byType(TerminalUploadSheet), findsNothing);
+        expect(sftpSession.writtenFiles.keys.single, endsWith('/my shot.png'));
 
-    testWidgets('failed uploads surface an error state', (tester) async {
+        // Nothing sent to the PTY yet; the quoted path + trailing space is in
+        // the compose box.
+        expect(terminalSession.sent, isEmpty);
+        final field = tester.widget<TextField>(find.byType(TextField));
+        final text = field.controller!.text;
+        expect(text, startsWith("'/home/u/.cache/tunn.sh/uploads/"));
+        expect(text, endsWith("/my shot.png' "));
+
+        // Flush the terminal resize debounce timer.
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+
+    testWidgets(
+      'compose mode smart-spaces after existing draft and across consecutive uploads',
+      (tester) async {
+        final terminalSession = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        final themeController = ThemeController(InMemoryThemePreferences());
+        final sftpSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final controller = workspace.open(buildHost('h1'));
+        await tester.runAsync(controller.connect);
+        addTearDown(workspace.dispose);
+
+        var pickCount = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: FakeSftpRepository(sftpSession),
+              uploadFilePicker: () async {
+                pickCount += 1;
+                return [
+                  _file(pickCount == 1 ? 'my shot.png' : 'second.png', [1, 2]),
+                ];
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        await tester.enterText(find.byType(TextField), 'check this');
+        await tester.pump();
+
+        await tapUploadKeycap(tester);
+        await tester.tap(find.text('Upload'));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        final field = tester.widget<TextField>(find.byType(TextField));
+        final afterFirst = field.controller!.text;
+        expect(
+          afterFirst,
+          matches(
+            RegExp(
+              r"^check this '/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/my shot\.png' $",
+            ),
+          ),
+        );
+
+        // Second upload appends cleanly with a single space between paths.
+        await tapUploadKeycap(tester);
+        await tester.tap(find.text('Upload'));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        final afterSecond = field.controller!.text;
+        expect(afterSecond, isNot(contains('  ')));
+        expect(
+          afterSecond,
+          matches(
+            RegExp(
+              r"^check this '/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/my shot\.png' /home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/second\.png $",
+            ),
+          ),
+        );
+        expect(terminalSession.sent, isEmpty);
+
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+
+    testWidgets(
+      'direct mode auto-inserts quoted path with trailing space to terminal and closes sheet',
+      (tester) async {
+        final terminalSession = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        final themeController = ThemeController(InMemoryThemePreferences());
+        final sftpSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        final controller = workspace.open(buildHost('h1'));
+        await tester.runAsync(controller.connect);
+        addTearDown(workspace.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: FakeSftpRepository(sftpSession),
+              uploadFilePicker: () async => [
+                _file('my shot.png', [9, 9]),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Hide the Input line to enter direct keyboard mode.
+        await tester.tap(find.byTooltip('Hide input line'));
+        await tester.pump();
+        expect(find.byType(TextField), findsNothing);
+
+        await tapUploadKeycap(tester);
+        await tester.tap(find.text('Upload'));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.byType(TerminalUploadSheet), findsNothing);
+        final sent = terminalSession.sent
+            .map((bytes) => utf8.decode(bytes))
+            .join();
+        expect(
+          sent,
+          matches(
+            RegExp(
+              r"^'/home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/my shot\.png' $",
+            ),
+          ),
+        );
+        expect(sent, isNot(contains('\r')));
+
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+
+    testWidgets('failed uploads keep sheet open and do not auto-insert', (
+      tester,
+    ) async {
+      final terminalSession = TrackableTerminalSession();
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(TrackableTerminalSession()),
+        ImmediateTerminalRepository(terminalSession),
       );
       final themeController = ThemeController(InMemoryThemePreferences());
       final controller = workspace.open(buildHost('h1'));
@@ -416,25 +717,136 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.scrollUntilVisible(
-        find.byIcon(Icons.upload_file_rounded),
-        80,
-        scrollable: find
-            .descendant(
-              of: find.byType(TerminalKeyboardBar),
-              matching: find.byType(Scrollable),
-            )
-            .first,
-      );
-      await tester.tap(find.byIcon(Icons.upload_file_rounded));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
+      await tapUploadKeycap(tester);
       await tester.tap(find.text('Upload'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
 
+      expect(find.byType(TerminalUploadSheet), findsOneWidget);
       expect(find.text('Upload failed'), findsOneWidget);
       expect(find.textContaining('Nothing was inserted'), findsOneWidget);
+      expect(terminalSession.sent, isEmpty);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+
+      await tester.tap(find.text('Close'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.byType(TerminalUploadSheet), findsNothing);
+
+      await tester.pump(const Duration(milliseconds: 300));
+    });
+
+    testWidgets(
+      'partial upload before failure stays open and lets manual Insert path route to compose box',
+      (tester) async {
+        final terminalSession = TrackableTerminalSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        final themeController = ThemeController(InMemoryThemePreferences());
+        final sftpSession = _FailOnWriteSftpSession(failOnWrite: 2);
+        final controller = workspace.open(buildHost('h1'));
+        await tester.runAsync(controller.connect);
+        addTearDown(workspace.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: FakeSftpRepository(sftpSession),
+              uploadFilePicker: () async => [
+                _file('first.png', [1]),
+                _file('second.png', [2]),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.enterText(find.byType(TextField), 'look');
+        await tester.pump();
+
+        await tapUploadKeycap(tester);
+        await tester.tap(find.text('Upload'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+
+        // Stays open on failed; did NOT auto-insert.
+        expect(find.byType(TerminalUploadSheet), findsOneWidget);
+        expect(find.text('Upload failed'), findsOneWidget);
+        final field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.controller!.text, 'look');
+
+        // Manual Insert path is offered for the first file and routes to the
+        // compose box with smart spacing.
+        expect(find.text('Insert path'), findsOneWidget);
+        await tester.tap(find.text('Insert path'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.byType(TerminalUploadSheet), findsNothing);
+        expect(terminalSession.sent, isEmpty);
+        expect(
+          field.controller!.text,
+          matches(
+            RegExp(
+              r'^look /home/u/\.cache/tunn\.sh/uploads/\d{4}-\d{2}-\d{2}/first\.png $',
+            ),
+          ),
+        );
+
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
+
+    testWidgets('cancelled uploads keep sheet open and do not auto-insert', (
+      tester,
+    ) async {
+      final connect = Completer<SftpSession>();
+      final terminalSession = TrackableTerminalSession();
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(terminalSession),
+      );
+      final themeController = ThemeController(InMemoryThemePreferences());
+      final controller = workspace.open(buildHost('h1'));
+      await tester.runAsync(controller.connect);
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: _GatedSftpRepository(connect.future),
+            uploadFilePicker: () async => [
+              _file('a.txt', [1]),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+      await tapUploadKeycap(tester);
+      await tester.tap(find.text('Upload'));
+      await tester.pump();
+
+      expect(find.text('Connecting…'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+
+      expect(find.byType(TerminalUploadSheet), findsOneWidget);
+      expect(find.text('Upload cancelled'), findsOneWidget);
+      expect(terminalSession.sent, isEmpty);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+
+      final lateSession = FakeSftpSession(home: '/home/u', tree: {'/home/u': []});
+      connect.complete(lateSession);
+      await tester.pump();
 
       await tester.tap(find.text('Close'));
       await tester.pump();
