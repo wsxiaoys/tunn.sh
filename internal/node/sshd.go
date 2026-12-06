@@ -24,6 +24,47 @@ import (
 	"tunn.sh/internal/resume"
 )
 
+// defaultQuietWindow is how long an inner SSH session may go silent before it
+// stops blocking a deferred self-upgrade.
+const defaultQuietWindow = 2 * time.Minute
+
+// defaultQuietCheck is how often an armed-but-deferred upgrade re-checks
+// whether the node has gone quiet. A node that keeps a session open forever
+// produces no teardown event, so without this a build armed while busy would
+// never be re-examined once the session falls silent.
+const defaultQuietCheck = 30 * time.Second
+
+// sshActivityConn wraps an inner SSH transport and records the last time it
+// carried inbound bytes, so the server can tell a session that is actively in
+// use from one that is merely held open.
+type sshActivityConn struct {
+	net.Conn
+	mu      sync.Mutex
+	last    time.Time
+	resumed bool // a resume.VirtualConn: the transport may detach while the entry lives
+}
+
+func newSSHActivityConn(c net.Conn) *sshActivityConn {
+	_, resumed := c.(*resume.VirtualConn)
+	return &sshActivityConn{Conn: c, last: time.Now(), resumed: resumed}
+}
+
+func (a *sshActivityConn) Read(p []byte) (int, error) {
+	n, err := a.Conn.Read(p)
+	if n > 0 {
+		a.mu.Lock()
+		a.last = time.Now()
+		a.mu.Unlock()
+	}
+	return n, err
+}
+
+func (a *sshActivityConn) lastActive() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.last
+}
+
 // innerServer is the embedded SSH server terminating callers' end-to-end
 // encrypted sessions. Only keys pushed by tunn.sh for this node may
 // authenticate (devices and the other nodes in the room).
@@ -65,6 +106,23 @@ type innerServer struct {
 	// direct (non-relay) session has no relay in its data path, so the node must
 	// close it itself in setKeys — see §5d of the direct-connect PRD.
 	sshConns map[*ssh.ServerConn]string
+
+	// connActive records the last inbound-byte time of each tracked inner SSH
+	// connection (keyed like sshConns), so idle() can tell a session in active
+	// use from one merely held open.
+	connActive map[*ssh.ServerConn]*sshActivityConn
+
+	// quietWindow is the activity quiet-window: a session is only busy while it
+	// carried traffic within this window. Injectable for tests.
+	quietWindow time.Duration
+
+	// quietCheck is the interval at which an armed-but-deferred upgrade
+	// re-checks whether the node has gone quiet. Injectable (<= 0 disables).
+	quietCheck time.Duration
+
+	// quietWatch is set while the quiet-watch goroutine runs, so an armed build
+	// starts at most one.
+	quietWatch bool
 
 	// pendingBuild and pendingCfg are the deferred self-upgrade: the build the
 	// server advertised as newer in a welcome that arrived while the node was
@@ -110,7 +168,10 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	}
 	s := &innerServer{hostKey: signer, hostPriv: hostKey, shell: shell,
 		keys: map[string]bool{}, fps: map[string]bool{},
-		sshConns: map[*ssh.ServerConn]string{}}
+		sshConns:    map[*ssh.ServerConn]string{},
+		connActive:  map[*ssh.ServerConn]*sshActivityConn{},
+		quietWindow: defaultQuietWindow,
+		quietCheck:  defaultQuietCheck}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -215,25 +276,135 @@ func (s *innerServer) trackConn(sc *ssh.ServerConn) bool {
 func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 	s.mu.Lock()
 	delete(s.sshConns, sc)
+	delete(s.connActive, sc)
 	s.mu.Unlock()
 	s.upgradeIfIdle()
 }
 
-// idle reports whether the node is serving no sessions: no live inner SSH
-// connection and no resumable session (active or detached).
-// Self-upgrade re-execs only when idle, so a live or resumable session is never
-// dropped mid-flight by replacing the process image under it.
+// idle reports whether the node is quiet: no inner SSH connection is actively
+// in use and no resumable session is. A session is busy only while it has a
+// live transport and has carried traffic within quietWindow; a session with no
+// transport (a detached resumable session) or one that has been silent for the
+// whole window is not busy. Self-upgrade re-execs only when idle, so a session
+// is never replaced mid-keystroke.
 func (s *innerServer) idle() bool {
+	n, _ := s.busySessions()
+	return n == 0
+}
+
+// busySessions reports how many sessions currently block a deferred
+// self-upgrade, plus the most recent time any of them carried traffic (zero
+// when none).
+func (s *innerServer) busySessions() (int, time.Time) {
+	now := time.Now()
+	q := s.activeQuietWindow()
+	n := 0
+	var last time.Time
 	s.mu.RLock()
-	busy := len(s.sshConns) > 0
+	for _, ac := range s.connActive {
+		if ac.resumed {
+			continue // a resumed conn is counted through the resume manager
+		}
+		if t := ac.lastActive(); now.Sub(t) < q {
+			n++
+			if t.After(last) {
+				last = t
+			}
+		}
+	}
 	s.mu.RUnlock()
-	if busy {
-		return false
+	if s.resume != nil {
+		if c, t := s.resume.BusySessions(q); c > 0 {
+			n += c
+			if t.After(last) {
+				last = t
+			}
+		}
 	}
-	if s.resume != nil && s.resume.SessionCount() > 0 {
-		return false
+	return n, last
+}
+
+// activeQuietWindow returns the effective quiet window, defaulting when unset.
+func (s *innerServer) activeQuietWindow() time.Duration {
+	if s.quietWindow > 0 {
+		return s.quietWindow
 	}
-	return true
+	return defaultQuietWindow
+}
+
+// mostRecentActivity returns the most recent inbound-byte time across every
+// tracked inner connection, or the zero time when none.
+func (s *innerServer) mostRecentActivity() time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var last time.Time
+	for _, ac := range s.connActive {
+		if t := ac.lastActive(); t.After(last) {
+			last = t
+		}
+	}
+	return last
+}
+
+// quietFor renders how long the node has been quiet (since the most recent
+// activity), for the upgrade log.
+func (s *innerServer) quietFor() string {
+	last := s.mostRecentActivity()
+	if last.IsZero() {
+		return "0s"
+	}
+	d := time.Since(last)
+	if d < 0 {
+		d = 0
+	}
+	return roundDur(d)
+}
+
+// quietIn renders how long until a busy session falls quiet, for the deferred log.
+func (s *innerServer) quietIn(last time.Time) string {
+	d := s.activeQuietWindow() - time.Since(last)
+	if d < 0 {
+		d = 0
+	}
+	return roundDur(d)
+}
+
+// roundDur renders a duration at a readable precision.
+func roundDur(d time.Duration) string {
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	return d.Round(time.Second).String()
+}
+
+// startQuietWatch re-checks an armed-but-deferred upgrade every quietCheck
+// until the build clears (or the process re-execs). A node that keeps a session
+// open forever produces no teardown event, so this is what lets an armed build
+// fire once the session finally falls silent.
+func (s *innerServer) startQuietWatch() {
+	s.mu.Lock()
+	interval := s.quietCheck
+	if s.quietWatch || interval <= 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.quietWatch = true
+	s.mu.Unlock()
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for range t.C {
+			s.mu.Lock()
+			pending := s.pendingBuild
+			if pending == "" {
+				s.quietWatch = false
+				s.mu.Unlock()
+				return
+			}
+			s.mu.Unlock()
+			s.upgradeIfIdle()
+		}
+	}()
 }
 
 // upgradeIfIdle installs a deferred upgrade once the node has gone idle. It is
@@ -258,13 +429,14 @@ func (s *innerServer) upgradeIfIdle() {
 	s.mu.Unlock()
 
 	if !s.idle() {
-		// A session is still live (or resumable): leave the build armed and let
-		// its own teardown trigger the next attempt.
+		// still busy: leave the build armed; the quiet-watch ticker or the
+		// next teardown retries it.
 		s.mu.Lock()
 		s.upgrading = false
 		s.mu.Unlock()
 		return
 	}
+	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
 	go s.runUpgrade(cfg, build)
 }
 
@@ -472,7 +644,8 @@ func (s *innerServer) dialRelayTarget(c net.Conn, d *directLink, ctrl proto.Rela
 // socket, tracking it so a revoked caller key closes it (setKeys).
 func (s *innerServer) serveConn(c net.Conn) {
 	defer c.Close()
-	sc, chans, reqs, err := ssh.NewServerConn(c, s.cfg)
+	ac := newSSHActivityConn(c)
+	sc, chans, reqs, err := ssh.NewServerConn(ac, s.cfg)
 	if err != nil {
 		return
 	}
@@ -480,6 +653,9 @@ func (s *innerServer) serveConn(c net.Conn) {
 	if !s.trackConn(sc) {
 		return
 	}
+	s.mu.Lock()
+	s.connActive[sc] = ac
+	s.mu.Unlock()
 	defer s.untrackConn(sc)
 	cs := &connState{} // Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the

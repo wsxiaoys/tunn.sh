@@ -47,6 +47,7 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 		s.lastRecv = time.Now()
 		switch typ {
 		case frameData:
+			s.lastData = s.lastRecv
 			s.inc.push(payload)
 			s.recvOffset += uint64(len(payload))
 			s.broadcastLocked()

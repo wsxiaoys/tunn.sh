@@ -113,6 +113,37 @@ func (m *Manager) SessionCount() int {
 	return len(m.sessions)
 }
 
+// BusySessions reports the number of sessions whose transport is live and that
+// carried a data frame within window, plus the most recent such frame time (the
+// zero time when none). Control frames (PING/PONG) do not refresh the activity
+// clock, and a detached session has no transport, so neither blocks a deferred
+// node self-upgrade.
+func (m *Manager) BusySessions(window time.Duration) (int, time.Time) {
+	m.mu.Lock()
+	live := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		live = append(live, s)
+	}
+	m.mu.Unlock()
+	now := time.Now()
+	n := 0
+	var last time.Time
+	for _, s := range live {
+		if !s.isConnected() {
+			continue
+		}
+		t := s.lastDataTime()
+		if now.Sub(t) >= window {
+			continue
+		}
+		n++
+		if t.After(last) {
+			last = t
+		}
+	}
+	return n, last
+}
+
 // forget removes a terminated session from the table.
 func (m *Manager) forget(s *session) {
 	m.mu.Lock()

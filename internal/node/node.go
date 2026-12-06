@@ -735,17 +735,16 @@ func isUpgradeLeft(cfg Config, build string) bool {
 }
 
 // upgradeOnWelcome acts on a welcome advertising a newer client build. When the
-// node is idle it installs the build at once, as before; when it is busy — a
-// live inner SSH session or a resumable one — it remembers the
-// build and installs it the moment the last session ends (upgradeIfIdle). The
-// remembered build is what makes an upgrade skipped at welcome happen at the end
-// of that session instead of waiting for the next relay disconnect, which may be
-// weeks away.
+// node is quiet (no session with a live transport that carried traffic within
+// quietWindow) it installs the build at once; when it is busy it arms the build
+// and starts the quiet-watch ticker (startQuietWatch) so upgradeIfIdle installs
+// it once every active session ends or falls quiet — without waiting for the
+// next relay disconnect, which may be weeks away.
 //
-// The build is armed BEFORE the idle check, so a session that opens between the
-// check and the re-exec still leaves it pending for that session's own teardown
-// (the abort inside upgrade() skips the re-exec rather than dropping a live
-// session mid-flight).
+// The build is armed BEFORE the busy check, so a session that opens between the
+// check and the re-exec still leaves it pending: the abort inside upgrade()
+// skips the re-exec rather than dropping a live session mid-flight, and starts
+// the quiet-watch ticker so the armed build is retried once the node is quiet.
 func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 	s.mu.Lock()
 	s.pendingBuild, s.pendingCfg = build, cfg
@@ -756,21 +755,27 @@ func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 	s.upgrading = true
 	s.mu.Unlock()
 
-	if !s.idle() {
+	if n, last := s.busySessions(); n > 0 {
 		s.mu.Lock()
 		s.upgrading = false
 		s.mu.Unlock()
-		s.logf("newer client (%s…) available; will upgrade once active sessions end", sumPrefix(build))
+		s.logf("upgrade deferred: %d session(s) busy (quiet in %s)", n, s.quietIn(last))
 		// If the last session ended while s.upgrading was temporarily held,
-		// untrackConn's upgradeIfIdle skipped; re-check now.
+		// untrackConn's upgradeIfIdle skipped; re-check now. Then keep
+		// re-checking on a short ticker while the build stays armed.
 		s.upgradeIfIdle()
+		s.startQuietWatch()
 		return
 	}
-	s.logf("the server serves a newer client (%s…); upgrading", sumPrefix(build))
+	s.logf("the server serves a newer client (%s…); upgrading (quiet for %s)", sumPrefix(build), s.quietFor())
 	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
 	s.mu.Lock()
 	s.upgrading = false
 	s.mu.Unlock()
+	if errors.Is(err, errUpgradeAborted) {
+		s.startQuietWatch()
+		return
+	}
 	if err != nil {
 		s.logf("upgrade: %v; will retry on the next connect", err)
 	}

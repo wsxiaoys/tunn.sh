@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/resume"
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {
@@ -306,8 +309,19 @@ func trackBusy(srv *innerServer) *ssh.ServerConn {
 	sc := &ssh.ServerConn{}
 	srv.mu.Lock()
 	srv.sshConns[sc] = "fp"
+	srv.connActive[sc] = &sshActivityConn{last: time.Now()}
 	srv.mu.Unlock()
 	return sc
+}
+
+// touchBusy refreshes sc's activity clock as a frame would.
+func touchBusy(srv *innerServer, sc *ssh.ServerConn) {
+	srv.mu.RLock()
+	ac := srv.connActive[sc]
+	srv.mu.RUnlock()
+	ac.mu.Lock()
+	ac.last = time.Now()
+	ac.mu.Unlock()
 }
 
 // pending returns the build currently armed for a deferred upgrade.
@@ -315,6 +329,21 @@ func pending(srv *innerServer) string {
 	srv.mu.RLock()
 	defer srv.mu.RUnlock()
 	return srv.pendingBuild
+}
+
+// disarm clears the armed build and waits for the quiet watch to stop, so a
+// test that leaves a build armed does not let a leaked ticker (or a later
+// teardown) fire an upgrade against the restored seams after it returns.
+func disarm(t *testing.T, srv *innerServer) {
+	t.Helper()
+	srv.mu.Lock()
+	srv.pendingBuild, srv.pendingCfg = "", Config{}
+	srv.mu.Unlock()
+	waitFor(t, func() bool {
+		srv.mu.RLock()
+		defer srv.mu.RUnlock()
+		return !srv.quietWatch
+	}, "the quiet watch did not stop after the build cleared")
 }
 
 func waitFor(t *testing.T, cond func() bool, msg string) {
@@ -336,6 +365,7 @@ func TestDeferredUpgradeArmsWhileBusyAtWelcome(t *testing.T) {
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
+	srv.quietCheck = 10 * time.Millisecond
 	trackBusy(srv)
 
 	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
@@ -349,9 +379,10 @@ func TestDeferredUpgradeArmsWhileBusyAtWelcome(t *testing.T) {
 	if got := pending(srv); got != "bbbb" {
 		t.Errorf("pendingBuild = %q, want %q", got, "bbbb")
 	}
-	if s := log.String(); !strings.Contains(s, "will upgrade once active sessions end") {
+	if s := log.String(); !strings.Contains(s, "upgrade deferred: 1 session(s) busy") {
 		t.Errorf("welcome did not announce the deferred upgrade; log = %q", s)
 	}
+	disarm(t, srv)
 }
 
 // Ending the last session must install the build armed while the node was busy —
@@ -712,4 +743,159 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 	if got := len(p.downloaded()); got != 1 {
 		t.Errorf("downloads = %d, want 1", got)
 	}
+}
+
+func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	srv.quietWindow = 40 * time.Millisecond
+	srv.quietCheck = 10 * time.Millisecond
+	sc := trackBusy(srv) // active now → busy at welcome
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	if n := p.execCount(); n != 0 {
+		t.Fatalf("exec ran %d times while the session was active; want 0", n)
+	}
+	// No teardown, no new welcome: only the quiet window lapsing and the ticker.
+	waitFor(t, func() bool { return p.execCount() == 1 },
+		"the deferred upgrade did not fire once the session fell quiet")
+	if got := pending(srv); got != "" {
+		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
+	}
+	disarm(t, srv)
+	_ = sc
+}
+
+func TestDeferredUpgradeStaysArmedWhileSessionActive(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	srv.quietWindow = 5 * time.Second
+	srv.quietCheck = 10 * time.Millisecond
+	sc := trackBusy(srv)
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	time.Sleep(120 * time.Millisecond) // many ticks; window not yet lapsed
+	if n := p.execCount(); n != 0 {
+		t.Fatalf("exec ran %d times while the session was active within the window; want 0", n)
+	}
+	touchBusy(srv, sc) // a keystroke: refresh the clock
+	time.Sleep(120 * time.Millisecond)
+	if n := p.execCount(); n != 0 {
+		t.Fatalf("exec ran %d times after a refresh within the window; want 0", n)
+	}
+	if got := pending(srv); got != "bbbb" {
+		t.Errorf("pendingBuild = %q, want it still armed", got)
+	}
+	disarm(t, srv)
+}
+
+func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(hostKey(t), "")
+	srv.enableResume()
+	defer srv.closeResume()
+	srv.quietCheck = 10 * time.Millisecond
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv.log = &log
+
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
+	cl, _ := runResumeClient(t, d)
+	_ = sshOverResume(t, cl, srv, k) // an inner SSH conn over a resumed transport
+
+	// Detach: the transport is cut and cannot reattach.
+	d.setOffline(true)
+	d.cut()
+	waitFor(t, func() bool { return srv.idle() },
+		"the detached resume session is still counted busy")
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	waitFor(t, func() bool { return p.execCount() == 1 },
+		"the upgrade did not fire with only a detached resume session")
+	// Clear the armed build so closeResume's teardown does not start a second
+	// upgrade against the restored test seams.
+	disarm(t, srv)
+}
+
+// A connected resume session carrying only periodic keepalive PING/PONG frames
+// (with PingInterval far below quietWindow) must still fall quiet and let an
+// armed deferred upgrade fire on the ticker — no teardown and no new welcome.
+func TestDeferredUpgradeFiresWhenConnectedResumeSessionFallsQuiet(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(hostKey(t), "")
+	srv.enableResume()
+	defer srv.closeResume()
+	srv.quietWindow = 400 * time.Millisecond
+	srv.quietCheck = 20 * time.Millisecond
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv.log = &log
+
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
+	cfg := resume.ClientDefaults()
+	cfg.PingInterval = 40 * time.Millisecond
+	cl, _ := runResumeClientWith(t, d, cfg)
+	_ = sshOverResume(t, cl, srv, k)
+
+	// Freshly handshaked session is busy at welcome: upgrade defers and arms.
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	if n := p.execCount(); n != 0 {
+		t.Fatalf("exec ran %d times while the resumed session was freshly active; want 0", n)
+	}
+	if got := pending(srv); got != "bbbb" {
+		t.Fatalf("pendingBuild = %q, want %q", got, "bbbb")
+	}
+
+	// No teardown, no new welcome, and PINGs arrive every 40ms (< 400ms quietWindow):
+	// the session must still become quiet and the ticker must fire the upgrade.
+	waitFor(t, func() bool { return srv.idle() },
+		"connected resumed session with periodic PINGs never became quiet")
+	waitFor(t, func() bool { return p.execCount() == 1 },
+		"the deferred upgrade did not fire once the connected resumed session fell quiet")
+	if got := pending(srv); got != "" {
+		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
+	}
+	disarm(t, srv)
+}
+
+// When a welcome-path upgrade starts on an idle node but aborts mid-download
+// because a session opened, it must start the quiet-watch ticker so a session
+// that stays open and later falls quiet still triggers the armed upgrade.
+func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	srv.quietWindow = 40 * time.Millisecond
+	srv.quietCheck = 10 * time.Millisecond
+
+	var once sync.Once
+	var sc *ssh.ServerConn
+	p.download = func(string) error {
+		once.Do(func() { sc = trackBusy(srv) })
+		return nil
+	}
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	if n := p.execCount(); n != 0 {
+		t.Fatalf("exec ran %d times after mid-download abort; want 0", n)
+	}
+	if got := pending(srv); got != "bbbb" {
+		t.Fatalf("pendingBuild = %q after mid-download abort, want it still armed", got)
+	}
+
+	// No teardown: once the session that aborted the download falls quiet,
+	// the quiet-watch ticker started on errUpgradeAborted must fire the upgrade.
+	waitFor(t, func() bool { return p.execCount() == 1 },
+		"welcome-path aborted upgrade did not fire once the session fell quiet")
+	if got := pending(srv); got != "" {
+		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
+	}
+	disarm(t, srv)
+	_ = sc
 }
