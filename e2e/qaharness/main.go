@@ -236,22 +236,30 @@ func runMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "qaharness: start tunn node:", err)
 		return 1
 	}
+	nodeDone := make(chan error, 1)
+	go func() {
+		nodeDone <- nodeCmd.Wait()
+	}()
+	var nodeStopped bool
+	var nodeExitDesc string
 	stopNode := func() {
-		if nodeCmd.Process == nil {
+		if nodeStopped || nodeCmd.Process == nil {
 			return
 		}
-		_ = nodeCmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() {
-			_ = nodeCmd.Wait()
-			close(done)
-		}()
+		nodeStopped = true
+		var waitErr error
 		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			_ = nodeCmd.Process.Kill()
-			<-done
+		case waitErr = <-nodeDone:
+		default:
+			_ = nodeCmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case waitErr = <-nodeDone:
+			case <-time.After(3 * time.Second):
+				_ = nodeCmd.Process.Kill()
+				waitErr = <-nodeDone
+			}
 		}
+		nodeExitDesc = formatProcessExit(nodeCmd.ProcessState, waitErr)
 	}
 	defer stopNode()
 
@@ -316,8 +324,51 @@ func runMain(args []string) int {
 		<-sig
 	}
 
-	// Flush logs before reading them for report.md.
+	// Collect real post-run node/muxer/harness evidence before tearing down the node.
+	aliveBeforeTeardown := true
+	select {
+	case err := <-nodeDone:
+		aliveBeforeTeardown = false
+		nodeStopped = true
+		nodeExitDesc = formatProcessExit(nodeCmd.ProcessState, err)
+	default:
+	}
+	daemonJSON := readTrimmed(filepath.Join(nodeState, "daemon.json"))
+	muxSummary := mux.PostRunSummary()
+	var relayBytesIn, relayBytesOut int64
+	nodeOnlineAtEnd := false
+	for _, n := range srv.Mesh.Online(room.ID) {
+		if n.Name == *nodeName {
+			nodeOnlineAtEnd = true
+			relayBytesIn = n.BytesIn
+			relayBytesOut = n.BytesOut
+			break
+		}
+	}
+
+	// Stop the node and flush its log before appending post-run evidence and writing report.md.
 	stopNode()
+	_ = nodeLogFile.Sync()
+
+	var post strings.Builder
+	post.WriteString("\n=== post-run node & harness evidence ===\n")
+	if daemonJSON != "" {
+		fmt.Fprintf(&post, "[node-state] daemon.json: %s\n", daemonJSON)
+	} else {
+		post.WriteString("[node-state] daemon.json: (absent)\n")
+	}
+	for _, l := range muxSummary {
+		fmt.Fprintf(&post, "%s\n", l)
+	}
+	outcomeLabel := "PASS"
+	if exitCode != 0 {
+		outcomeLabel = "FAIL"
+	}
+	fmt.Fprintf(&post, "[harness] node process pid=%d alive_before_teardown=%v online_in_relay=%v relay_bytes_in=%d relay_bytes_out=%d; teardown=%s\n",
+		nodeCmd.Process.Pid, aliveBeforeTeardown, nodeOnlineAtEnd, relayBytesIn, relayBytesOut, nodeExitDesc)
+	fmt.Fprintf(&post, "[harness] session-log note: tunn daemon (internal/node/session.go) emits no per-session open/close/retarget log; client_result=%s (exit=%d)\n",
+		outcomeLabel, exitCode)
+	_, _ = nodeLogFile.WriteString(post.String())
 	_ = nodeLogFile.Sync()
 
 	// 8. Write compact report.md.
@@ -326,6 +377,28 @@ func runMain(args []string) int {
 	}
 
 	return exitCode
+}
+
+func readTrimmed(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func formatProcessExit(ps *os.ProcessState, waitErr error) string {
+	if ps == nil {
+		if waitErr != nil {
+			return fmt.Sprintf("err=%v", waitErr)
+		}
+		return "unknown"
+	}
+	code := ps.ExitCode()
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return fmt.Sprintf("code=%d signal=%s", code, ws.Signal())
+	}
+	return fmt.Sprintf("code=%d signal=none", code)
 }
 
 func freePort() (int, error) {
@@ -402,9 +475,10 @@ func writeReport(m EnvManifest, passed bool) error {
 }
 
 // buildTimeline extracts up to maxLines key events from client_events.jsonl
-// and notable session-end lines from node.log.
+// and notable lines from node.log, reserving up to 2 slots for [node.log] lines
+// so node-side / harness-observed evidence always reaches report.md.
 func buildTimeline(outDir string, maxLines int) []string {
-	var lines []string
+	var clientLines []string
 	if f, err := os.Open(filepath.Join(outDir, "client_events.jsonl")); err == nil {
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
@@ -425,32 +499,48 @@ func buildTimeline(outDir string, maxLines int) []string {
 						detail = string(raw)
 					}
 				}
-				lines = append(lines, fmt.Sprintf("`%s` [%s] %s", ts, kind, detail))
+				clientLines = append(clientLines, fmt.Sprintf("`%s` [%s] %s", ts, kind, detail))
 			}
 		}
 		_ = f.Close()
 	}
 
+	var nodeLines []string
 	if f, err := os.Open(filepath.Join(outDir, "node.log")); err == nil {
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
 			txt := strings.TrimSpace(sc.Text())
 			low := strings.ToLower(txt)
-			if strings.Contains(low, "exit") || strings.Contains(low, "closed") || strings.Contains(low, "eof") || strings.Contains(low, "retarget") || strings.Contains(low, "session") {
-				lines = append(lines, fmt.Sprintf("[node.log] %s", txt))
+			if strings.HasPrefix(txt, "[muxer-state]") ||
+				strings.HasPrefix(txt, "[harness]") ||
+				strings.Contains(low, "exit") ||
+				strings.Contains(low, "closed") ||
+				strings.Contains(low, "eof") ||
+				strings.Contains(low, "retarget") ||
+				strings.Contains(low, "session") {
+				nodeLines = append(nodeLines, fmt.Sprintf("[node.log] %s", txt))
 			}
 		}
 		_ = f.Close()
 	}
 
-	if len(lines) > maxLines {
-		// Keep the first few and the last few so both connect and failure/summary show up.
-		head := maxLines / 2
-		tail := maxLines - head
-		out := make([]string, 0, maxLines)
-		out = append(out, lines[:head]...)
-		out = append(out, lines[len(lines)-tail:]...)
-		return out
+	// Keep up to 2 node.log lines (prioritizing muxer-state + harness summary)
+	// and fit the rest with client timeline head+tail so total <= maxLines.
+	const maxNode = 2
+	if len(nodeLines) > maxNode {
+		nodeLines = nodeLines[len(nodeLines)-maxNode:]
 	}
-	return lines
+	clientBudget := maxLines - len(nodeLines)
+	if clientBudget < 0 {
+		clientBudget = 0
+	}
+	if len(clientLines) > clientBudget {
+		head := clientBudget / 2
+		tail := clientBudget - head
+		trimmed := make([]string, 0, clientBudget)
+		trimmed = append(trimmed, clientLines[:head]...)
+		trimmed = append(trimmed, clientLines[len(clientLines)-tail:]...)
+		clientLines = trimmed
+	}
+	return append(clientLines, nodeLines...)
 }

@@ -18,7 +18,15 @@ type isolatedMuxer struct {
 	ShellCmd  string   // passed to `tunn daemon --shell`
 	Env       []string // KEY=VAL overrides for the node process
 	ExtraPath string   // directory to prepend to PATH
+	postRun   func() []string
 	cleanup   func()
+}
+
+func (m *isolatedMuxer) PostRunSummary() []string {
+	if m != nil && m.postRun != nil {
+		return m.postRun()
+	}
+	return nil
 }
 
 func (m *isolatedMuxer) Close() {
@@ -70,12 +78,24 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 	homeDir := filepath.Join(sockDir, "home")
 	_ = os.MkdirAll(homeDir, 0o700)
 
-	cmd := exec.Command(rexBin, "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
-	cmd.Env = mergeEnv(os.Environ(), []string{
+	rexLogPath := filepath.Join(sockDir, "rex-server.log")
+	rexLogFile, err := os.OpenFile(rexLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = os.RemoveAll(sockDir)
+		return nil, fmt.Errorf("open rex log: %w", err)
+	}
+
+	rexEnv := mergeEnv(os.Environ(), []string{
 		"HOME=" + homeDir,
+		"REX_SERVER=unix://" + sockPath,
 		"PATH=" + filepath.Dir(rexBin) + ":" + os.Getenv("PATH"),
 	})
+	cmd := exec.Command(rexBin, "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
+	cmd.Env = rexEnv
+	cmd.Stdout = rexLogFile
+	cmd.Stderr = rexLogFile
 	if err := cmd.Start(); err != nil {
+		_ = rexLogFile.Close()
 		_ = os.RemoveAll(sockDir)
 		return nil, fmt.Errorf("start rex server: %w", err)
 	}
@@ -104,6 +124,29 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 			"REX_SERVER=unix://" + sockPath,
 			"HOME=" + homeDir,
 		},
+		postRun: func() []string {
+			var lines []string
+			lsCmd := exec.Command(rexBin, "ls", "--json")
+			lsCmd.Env = rexEnv
+			if out, err := lsCmd.CombinedOutput(); err == nil {
+				s := strings.TrimSpace(string(out))
+				if len(s) > 240 {
+					s = s[:240] + "..."
+				}
+				if s != "" {
+					lines = append(lines, "[muxer-state] rex ls: "+s)
+				}
+			}
+			_ = rexLogFile.Sync()
+			if raw, err := os.ReadFile(rexLogPath); err == nil {
+				for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+					if l = strings.TrimSpace(l); l != "" {
+						lines = append(lines, "[muxer-log] "+l)
+					}
+				}
+			}
+			return lines
+		},
 		cleanup: func() {
 			if cmd.Process != nil {
 				_ = cmd.Process.Signal(syscall.SIGTERM)
@@ -119,6 +162,7 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 					<-done
 				}
 			}
+			_ = rexLogFile.Close()
 			_ = os.RemoveAll(sockDir)
 		},
 	}, nil
@@ -187,6 +231,35 @@ func startIsolatedHC() (*isolatedMuxer, error) {
 		ShellCmd:  "hc attach",
 		ExtraPath: filepath.Dir(hcBin),
 		Env:       hcOverrides,
+		postRun: func() []string {
+			var lines []string
+			lsCmd := exec.Command(hcBin, "ls", "--all", "--json")
+			lsCmd.Env = hcEnv
+			if out, err := lsCmd.CombinedOutput(); err == nil {
+				var parsed struct {
+					Terminals []struct {
+						Address string `json:"address"`
+						State   string `json:"state"`
+					} `json:"terminals"`
+				}
+				if json.Unmarshal(out, &parsed) == nil {
+					var parts []string
+					for _, t := range parsed.Terminals {
+						parts = append(parts, fmt.Sprintf("%s=%s", t.Address, t.State))
+					}
+					lines = append(lines, "[muxer-state] hc terminals: "+strings.Join(parts, ", "))
+				}
+			}
+			coreLog := filepath.Join(stateDir, "herdr-core", "default", "core.log")
+			if raw, err := os.ReadFile(coreLog); err == nil {
+				for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+					if l = strings.TrimSpace(l); l != "" {
+						lines = append(lines, "[muxer-log] "+l)
+					}
+				}
+			}
+			return lines
+		},
 		cleanup: func() {
 			stopCmd := exec.Command(hcBin, "server", "stop")
 			stopCmd.Env = hcEnv
