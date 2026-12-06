@@ -3,14 +3,16 @@ name: dev
 description: >-
   Canonical development loop for tunn.sh (this repo). Use when asked to
   implement, change, fix, or improve tunn.sh: accept the request, decide
-  whether it needs a milestone plan, start a worktree, and land the change by
-  pull request. Use also when planning a milestone or opening a PR here.
+  whether it needs a milestone plan, start a worktree, implement and
+  independently review (including a qaharness QA check when applicable), and
+  land the change by pull request. Use also when planning a milestone or
+  opening a PR here.
 ---
 
 # Developing tunn.sh
 
 The loop: **request → (optional milestone) → worktree → implement in a
-subagent → pull request.**
+subagent → independent review & QA gate → pull request.**
 
 ## 1. Accept the request
 
@@ -51,7 +53,41 @@ the worktree path) and let it run async; the parent does the review and the PR.
 
 Trivial edits — a doc line, a one-file fix — can be made inline.
 
-## 5. Pull request (the default)
+## 5. Independent review & QA gate
+
+Before opening (or merging) the PR on any non-trivial change, run two explicit
+checks — do not wait for the user to ask:
+
+### Independent review subagent
+
+After implementation and unit tests pass, launch a **separate, fresh subagent**
+(not the implementer) against the worktree diff (`git diff master...HEAD`). Ask
+it to review critically for correctness, regressions, edge cases, boundary /
+dependency leaks, and missing tests. Fix real findings before reporting the PR.
+Skip only for trivial doc or one-line edits.
+
+### Cross-stack QA (`qaharness`) decision
+
+Explicitly judge whether the live cross-stack harness (`e2e/qaharness` +
+`flutter/test_live/terminal_qa_test.dart`) applies, and record the decision
+(pass summary or one-line skip reason) in the PR body:
+
+- **Run it** when the change touches the live end-to-end path: `internal/node`
+  (muxers, `sshd`, `session`, `ctrl`, `direct`, `resume`, `agents`),
+  `internal/dial`, `cmd/libtunn`, `internal/server` relay/info/watch, or
+  Flutter's FFI / SSH / `tunn.ctrl:0` / reconnect / room-watch / SOCKS layers.
+- **Skip it** for pure UI/theme/layout work, docs, or isolated refactors with no
+  live transport, muxer, or FFI behavior change.
+
+Run it via `make qa` on Linux (supports `QA_MUXERS=hc,rex,herdr,tuios`,
+`QA_NETS=clean,slow`, `QA_RACE=1`). On macOS, build `make build dial-lib` and
+`go build -o bin/qaharness ./e2e/qaharness`, then run `./bin/qaharness --muxer
+<m> --net <n> --tunn-bin ./bin/tunn --workdir ./flutter -- flutter test
+test_live/terminal_qa_test.dart` with
+`TUNN_DIAL_LIB=$PWD/flutter/macos/Frameworks/libtunn.dylib` (the review subagent
+can run this directly).
+
+## 6. Pull request (the default)
 
 PR-first, unless the user explicitly says "commit and deploy" / "merge":
 
