@@ -56,12 +56,17 @@ class InboxCoordinator extends ChangeNotifier {
     PushController? pushController,
     DateTime Function()? clock,
   }) {
+    final repoChanged = _repository != repository;
     _roomController = roomController;
     _workspaceController = workspaceController;
     _repository = repository;
     _pushController = pushController;
     if (clock != null) {
       _clock = clock;
+    }
+    if (repoChanged) {
+      _loadedForRoom = null;
+      _loadingForRoom = null;
     }
   }
 
@@ -85,6 +90,18 @@ class InboxCoordinator extends ChangeNotifier {
     }
     final roomId = room.room;
     if (_loadedForRoom != roomId) {
+      final switchingRooms =
+          (_loadedForRoom != null && _loadedForRoom != roomId) ||
+          (_loadingForRoom != null && _loadingForRoom != roomId);
+      if (switchingRooms) {
+        final hadEntries = _entries.isNotEmpty;
+        _entries = const <InboxEntry>[];
+        _loadedForRoom = null;
+        _loadingForRoom = null;
+        if (hadEntries) {
+          notifyListeners();
+        }
+      }
       final repo = _repository;
       if (repo == null) {
         _loadedForRoom = roomId;

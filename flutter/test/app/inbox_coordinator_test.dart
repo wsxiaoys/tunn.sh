@@ -460,5 +460,95 @@ void main() {
       expect(coordinator.entries.any((e) => e.tab == 'tab-1'), isTrue);
       expect(delayedRepo.saved, isNotEmpty);
     });
+
+    test('direct room switch clears previous room entries without leaking into the new room', () async {
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+
+      const roomA = RoomInfo(
+        room: 'room-a',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-a',
+                title: 'Room A alert',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-06T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      const roomB = RoomInfo(
+        room: 'room-b',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-b',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-b',
+                title: 'Room B alert',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T11:55:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomControllerA = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: roomA),
+      );
+      await roomControllerA.init();
+      final roomControllerB = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: roomB),
+      );
+      await roomControllerB.init();
+
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final coordinator = InboxCoordinator(
+        roomController: roomControllerA,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.entries.map((e) => e.tab), ['tab-a']);
+
+      // Direct switch from room-a to room-b without going through needsSetup.
+      coordinator.update(
+        roomController: roomControllerB,
+        workspaceController: workspace,
+        repository: repo,
+      );
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(coordinator.entries.map((e) => e.tab), ['tab-b']);
+      expect(
+        (await repo.load('room-b')).map((e) => e.tab),
+        ['tab-b'],
+      );
+      expect(
+        (await repo.load('room-a')).map((e) => e.tab),
+        ['tab-a'],
+      );
+    });
   });
 }

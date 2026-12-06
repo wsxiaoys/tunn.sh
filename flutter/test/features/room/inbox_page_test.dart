@@ -116,7 +116,16 @@ void main() {
         ),
       ];
 
-      await tester.pumpWidget(wrap(controller, entries: entries));
+      var markAllReadCalls = 0;
+      var archiveReadCalls = 0;
+      await tester.pumpWidget(
+        wrap(
+          controller,
+          entries: entries,
+          onMarkAllRead: () => markAllReadCalls += 1,
+          onArchiveRead: () => archiveReadCalls += 1,
+        ),
+      );
       await tester.pumpAndSettle();
 
       // Unread live blocked row has dot + live pill.
@@ -141,7 +150,7 @@ void main() {
         findsOneWidget,
       );
 
-      // Read resolved row has no unread dot and shows "Done · Working".
+      // Read resolved row has no unread dot and shows concise "Working" pill.
       final resolvedRow = find.byKey(
         const ValueKey('inbox-item:workstation-a:p-resolved'),
       );
@@ -155,20 +164,28 @@ void main() {
         findsNothing,
       );
       expect(
-        find.descendant(of: resolvedRow, matching: find.text('Done · Working')),
+        find.descendant(of: resolvedRow, matching: find.text('Working')),
         findsOneWidget,
       );
 
-      // Filter bar shows Unread (1), and both header actions are visible.
+      // Filter bar shows Unread (1), and both compact AppBar actions are visible
+      // and wired.
       expect(find.text('Unread (1)'), findsOneWidget);
+      final markAllBtn = find.byKey(const ValueKey('inbox-mark-all-read'));
+      final archiveReadBtn = find.byKey(const ValueKey('inbox-archive-read'));
       expect(
-        find.byKey(const ValueKey('inbox-action-mark-all-read')),
+        find.descendant(of: find.byType(AppBar), matching: markAllBtn),
         findsOneWidget,
       );
       expect(
-        find.byKey(const ValueKey('inbox-action-archive-read')),
+        find.descendant(of: find.byType(AppBar), matching: archiveReadBtn),
         findsOneWidget,
       );
+      await tester.tap(markAllBtn);
+      await tester.tap(archiveReadBtn);
+      await tester.pump();
+      expect(markAllReadCalls, 1);
+      expect(archiveReadCalls, 1);
     },
   );
 

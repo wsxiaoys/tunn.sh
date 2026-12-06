@@ -624,7 +624,7 @@ void main() {
         find.byKey(const ValueKey('inbox-item:workstation-a:tab-9')),
         findsOneWidget,
       );
-      expect(find.text('Error · Working'), findsOneWidget);
+      expect(find.text('Working'), findsOneWidget);
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('nav-inbox-badge')),
