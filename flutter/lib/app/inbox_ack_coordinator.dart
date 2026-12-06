@@ -14,14 +14,11 @@ import 'package:flutter/foundation.dart';
 /// actively viewing their terminal tab.
 class InboxAckCoordinator extends ChangeNotifier {
   InboxAckCoordinator({
-    required RoomController roomController,
-    required TerminalWorkspaceController workspaceController,
-    required bool Function() isTerminalActivelyViewed,
-    InboxAckRepository? repository,
-  }) : _roomController = roomController,
-       _workspaceController = workspaceController,
-       _isTerminalActivelyViewed = isTerminalActivelyViewed,
-       _repository = repository;
+    required this._roomController,
+    required this._workspaceController,
+    required this._isTerminalActivelyViewed,
+    this._repository,
+  });
 
   RoomController _roomController;
   TerminalWorkspaceController _workspaceController;

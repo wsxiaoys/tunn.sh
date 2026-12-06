@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
@@ -11,10 +12,10 @@ import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/data/pairing_client.dart';
-import 'package:conduit/features/room/domain/ping_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -23,7 +24,6 @@ import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_info_page.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
-import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';

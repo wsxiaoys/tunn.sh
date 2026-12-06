@@ -159,12 +159,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   AppResumeCoordinator? _ownedResumeCoordinator;
   late AppResumeCoordinator _resumeCoordinator;
 
-  late final BrowserWorkspaceController _browserWorkspace;
-  late final bool _ownsBrowserWorkspace;
-  late final SocksSyncCoordinator _socksSyncCoordinator;
-  late final bool _ownsSocksSyncCoordinator;
-  late final InAppAlertController _alertController;
-  late final bool _ownsAlertController;
+  late BrowserWorkspaceController _browserWorkspace;
+  late bool _ownsBrowserWorkspace;
+  late SocksSyncCoordinator _socksSyncCoordinator;
+  late bool _ownsSocksSyncCoordinator;
+  late InAppAlertController _alertController;
+  late bool _ownsAlertController;
 
   late final RoomWatchCoordinator _watchCoordinator;
   late final InboxAckCoordinator _inboxAckCoordinator;
@@ -173,48 +173,52 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
 
-  @override
-  void initState() {
-    super.initState();
+  void _initAlertController() {
     final providedAlert = widget.alertController;
     _ownsAlertController = providedAlert == null;
     _alertController =
         providedAlert ??
         InAppAlertController(autoDismissAfter: widget.alertAutoDismissAfter);
+  }
 
+  void _initBrowserAndSocks() {
     final providedBrowser = widget.browserWorkspace;
     final providedSocks = widget.socksSyncCoordinator;
-    if (providedBrowser != null && providedSocks != null) {
+    if (providedBrowser != null) {
       _browserWorkspace = providedBrowser;
       _ownsBrowserWorkspace = false;
+    } else {
+      _ownsBrowserWorkspace = true;
+      _browserWorkspace = BrowserWorkspaceController(
+        startProxy: () => _socksSyncCoordinator.ensureProxy(),
+        storage: widget.browserStorage,
+      );
+    }
+    if (providedSocks != null) {
       _socksSyncCoordinator = providedSocks;
       _ownsSocksSyncCoordinator = false;
-    } else if (providedBrowser != null) {
-      _browserWorkspace = providedBrowser;
-      _ownsBrowserWorkspace = false;
+      _socksSyncCoordinator.update(
+        roomController: widget.roomController,
+        browserWorkspace: _browserWorkspace,
+        socksProxy: widget.socksProxy,
+        relayHostKey: widget.relayHostKey,
+      );
+    } else {
+      _ownsSocksSyncCoordinator = true;
       _socksSyncCoordinator = SocksSyncCoordinator(
         roomController: widget.roomController,
         browserWorkspace: _browserWorkspace,
         socksProxy: widget.socksProxy,
         relayHostKey: widget.relayHostKey,
       );
-      _ownsSocksSyncCoordinator = true;
-    } else {
-      _ownsBrowserWorkspace = true;
-      _ownsSocksSyncCoordinator = providedSocks == null;
-      _browserWorkspace = BrowserWorkspaceController(
-        startProxy: () => _socksSyncCoordinator.ensureProxy(),
-        storage: widget.browserStorage,
-      );
-      _socksSyncCoordinator =
-          providedSocks ??
-          SocksSyncCoordinator(
-            roomController: widget.roomController,
-            browserWorkspace: _browserWorkspace,
-            socksProxy: widget.socksProxy,
-            relayHostKey: widget.relayHostKey,
-          );
     }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initAlertController();
+    _initBrowserAndSocks();
 
     _attachResumeCoordinator();
 
@@ -292,6 +296,33 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     var resyncWatch = false;
     var deferAlertSync = false;
     var deferOverlayRebuild = false;
+
+    if (oldWidget.alertController != widget.alertController) {
+      if (_ownsAlertController) {
+        _alertController.dispose();
+      }
+      _initAlertController();
+      deferAlertSync = true;
+      deferOverlayRebuild = true;
+    }
+
+    if (oldWidget.browserWorkspace != widget.browserWorkspace ||
+        oldWidget.socksSyncCoordinator != widget.socksSyncCoordinator) {
+      if (_ownsSocksSyncCoordinator) {
+        _socksSyncCoordinator.dispose();
+      }
+      if (_ownsBrowserWorkspace) {
+        _browserWorkspace.dispose();
+      }
+      _initBrowserAndSocks();
+      unawaited(_browserWorkspace.loadPersisted());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _syncBrowserNodes();
+        }
+      });
+      _socksSyncCoordinator.sync();
+    }
 
     _socksSyncCoordinator.update(
       roomController: widget.roomController,

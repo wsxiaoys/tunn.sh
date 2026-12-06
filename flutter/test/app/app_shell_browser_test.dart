@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:conduit/app/app_shell.dart';
+import 'package:conduit/app/socks_sync_coordinator.dart';
 import 'package:conduit/core/native/tunn_socks_library.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -8,9 +10,9 @@ import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -18,7 +20,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import '../../support/test_doubles.dart';
+import '../support/test_doubles.dart';
 
 /// A [TunnSocksBackend] with no native library behind it: it records every
 /// bridge call and reports success.
@@ -27,6 +29,10 @@ class _FakeSocksBackend implements TunnSocksBackend {
   final List<String> updates = <String>[];
   final List<String> resets = <String>[];
   final List<String> stops = <String>[];
+
+  /// The reply `start` returns; tests can override it to simulate a new
+  /// loopback port after a stop/restart cycle.
+  String startReply = '{"addr":"127.0.0.1:54321","user":"u","pass":"p"}';
 
   /// The reply `reset` returns; a test sets it to a new `addr` to drive a
   /// re-bind on a foreground resume.
@@ -47,7 +53,7 @@ class _FakeSocksBackend implements TunnSocksBackend {
       'relayHostKey': relayHostKey,
       'nodesJson': nodesJson,
     });
-    return '{"addr":"127.0.0.1:54321","user":"u","pass":"p"}';
+    return startReply;
   }
 
   @override
@@ -101,6 +107,8 @@ void main() {
   Widget shell(
     RoomController controller, {
     BrowserStorageRepository? browserStorage,
+    BrowserWorkspaceController? browserWorkspace,
+    SocksSyncCoordinator? socksSyncCoordinator,
     TerminalWorkspaceController? workspaceController,
     AppLockController? lockController,
   }) {
@@ -117,6 +125,8 @@ void main() {
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage:
             browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
+        browserWorkspace: browserWorkspace,
+        socksSyncCoordinator: socksSyncCoordinator,
         socksProxy: proxy,
       ),
     );
@@ -672,6 +682,67 @@ void main() {
         expect(find.byType(BrowserPage), findsNothing);
         expect(find.byType(BrowserHubPage), findsOneWidget);
         expect(find.text('OPEN TABS'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'hoisted browserWorkspace + socksSyncCoordinator restart proxy after unmount/remount (Lock -> Unlock)',
+      (tester) async {
+        final controller = await readyController();
+        final storage = BrowserStorageRepository(MemoryKvStore());
+        late final SocksSyncCoordinator socksSync;
+        final browserWs = BrowserWorkspaceController(
+          startProxy: () => socksSync.ensureProxy(),
+          storage: storage,
+        );
+        socksSync = SocksSyncCoordinator(
+          roomController: controller,
+          browserWorkspace: browserWs,
+          socksProxy: proxy,
+        );
+        addTearDown(() {
+          socksSync.dispose();
+          browserWs.dispose();
+        });
+
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+          ),
+        );
+        await settle(tester);
+        await openBrowser(tester);
+        expect(proxy.isRunning, isTrue);
+        expect(browserWs.endpoint?.addr, '127.0.0.1:54321');
+        expect(backend.starts, hasLength(1));
+
+        // Simulate Lock replacing AppShell with LockPage (unmounts AppShell).
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump();
+        expect(proxy.isRunning, isFalse);
+        expect(browserWs.endpoint, isNull);
+
+        // Simulate Unlock remounting AppShell with the same hoisted instances,
+        // and the engine binding a new loopback port on restart.
+        backend.startReply =
+            '{"addr":"127.0.0.1:54322","user":"u2","pass":"p2"}';
+        await tester.pumpWidget(
+          shell(
+            controller,
+            browserStorage: storage,
+            browserWorkspace: browserWs,
+            socksSyncCoordinator: socksSync,
+          ),
+        );
+        await settle(tester);
+        await openBrowser(tester);
+
+        expect(proxy.isRunning, isTrue);
+        expect(backend.starts, hasLength(2));
+        expect(browserWs.endpoint?.addr, '127.0.0.1:54322');
       },
     );
   });

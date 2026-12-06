@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -7,17 +8,16 @@ import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart'
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/room/data/inbox_ack_repository.dart';
 import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
-import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import '../../support/test_doubles.dart';
+import '../support/test_doubles.dart';
 
 class _FakeWatchHandle implements RoomWatchHandle {
   final StreamController<String> controller = StreamController<String>();

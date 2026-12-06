@@ -1,8 +1,8 @@
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/domain/netcheck_probe.dart';
-import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
+import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';

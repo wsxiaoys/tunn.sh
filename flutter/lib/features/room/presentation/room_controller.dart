@@ -43,10 +43,9 @@ class RoomController extends ChangeNotifier {
   RoomController(
     this._repository,
     this._client, {
-    PairingClient? pairingClient,
-    Future<void> Function(RoomIdentity? identity, RelayConfig relay)? onUnpair,
-  }) : _pairingClient = pairingClient,
-       _onUnpair = onUnpair;
+    this._pairingClient,
+    this._onUnpair,
+  });
 
   final RoomRepository _repository;
   final RoomClient _client;
@@ -90,7 +89,7 @@ class RoomController extends ChangeNotifier {
   RefreshTrigger get refreshTrigger => _refreshTrigger;
 
   /// True while pairing has just been approved and the initial room fetch is
-  /// still in flight, so [RoomShell] keeps [OnboardingPage] mounted instead of
+  /// still in flight, so `AppShell` keeps `OnboardingPage` mounted instead of
   /// flashing buttons or snapping to a blank bare-spinner screen.
   bool get isFinishingPairing => _finishingPairing;
   String? get errorMessage => _errorMessage;

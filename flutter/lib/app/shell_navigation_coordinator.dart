@@ -14,31 +14,19 @@ import 'package:flutter/foundation.dart';
 /// alert banner / push notification tap routing.
 class ShellNavigationCoordinator extends ChangeNotifier {
   ShellNavigationCoordinator({
-    required RoomController roomController,
-    required TerminalWorkspaceController workspaceController,
-    required InAppAlertController alertController,
-    required bool Function() isActive,
-    required bool Function() isUnlocked,
-    required bool Function() isTerminalOpen,
-    required VoidCallback popToRoot,
-    required VoidCallback popToTerminalRoute,
-    required Future<void> Function(RoomNode node, {String? initialTabId})
-    openTerminal,
-    required VoidCallback onTerminalTargetPrepared,
-    PushController? pushController,
-    Duration tabJumpTimeout = const Duration(seconds: 15),
-  }) : _roomController = roomController,
-       _workspaceController = workspaceController,
-       _alertController = alertController,
-       _isActive = isActive,
-       _isUnlocked = isUnlocked,
-       _isTerminalOpen = isTerminalOpen,
-       _popToRoot = popToRoot,
-       _popToTerminalRoute = popToTerminalRoute,
-       _openTerminal = openTerminal,
-       _onTerminalTargetPrepared = onTerminalTargetPrepared,
-       _pushController = pushController,
-       _tabJumpTimeout = tabJumpTimeout;
+    required this._roomController,
+    required this._workspaceController,
+    required this._alertController,
+    required this._isActive,
+    required this._isUnlocked,
+    required this._isTerminalOpen,
+    required this._popToRoot,
+    required this._popToTerminalRoute,
+    required this._openTerminal,
+    required this._onTerminalTargetPrepared,
+    this._pushController,
+    this._tabJumpTimeout = const Duration(seconds: 15),
+  });
 
   RoomController _roomController;
   TerminalWorkspaceController _workspaceController;

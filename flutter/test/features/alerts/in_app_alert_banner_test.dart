@@ -1,9 +1,9 @@
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/presentation/agent_harness_icon.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
 import 'package:conduit/features/alerts/presentation/in_app_alert_banner.dart';
-import 'package:conduit/core/presentation/agent_harness_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 

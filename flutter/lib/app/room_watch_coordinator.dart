@@ -10,18 +10,13 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 /// on stream end, and pause/resume when foreground/lock/demo state changes.
 class RoomWatchCoordinator {
   RoomWatchCoordinator({
-    required RoomController roomController,
-    required bool Function() canWatch,
-    RoomWatchSource? source,
-    String relayHostKey = '',
-    Duration baseDelay = const Duration(seconds: 1),
-    Duration maxDelay = const Duration(seconds: 30),
-  }) : _roomController = roomController,
-       _canWatch = canWatch,
-       _source = source,
-       _relayHostKey = relayHostKey,
-       _baseDelay = baseDelay,
-       _maxDelay = maxDelay;
+    required this._roomController,
+    required this._canWatch,
+    this._source,
+    this._relayHostKey = '',
+    this._baseDelay = const Duration(seconds: 1),
+    this._maxDelay = const Duration(seconds: 30),
+  });
 
   RoomController _roomController;
   final bool Function() _canWatch;
