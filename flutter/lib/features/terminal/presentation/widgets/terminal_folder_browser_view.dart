@@ -259,7 +259,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
     final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
+    final canvas = palette.canvasFor(brightness);
     final hairline = palette.hairlineFor(brightness);
     final display = _displayPath(_cwd);
 
@@ -295,7 +295,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                   key: terminalFolderBrowserHomeKey,
                   tooltip: 'Home',
                   visualDensity: VisualDensity.compact,
-                  color: _cwd == _home ? accent : muted,
+                  color: _cwd == _home ? foreground : muted,
                   icon: const Icon(Icons.home_outlined, size: 20),
                   onPressed: () => unawaited(_navigate(_home!)),
                 ),
@@ -303,7 +303,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                 key: terminalFolderBrowserMkdirKey,
                 tooltip: 'New folder',
                 visualDensity: VisualDensity.compact,
-                color: _creatingFolder ? accent : muted,
+                color: _creatingFolder ? foreground : muted,
                 icon: const Icon(Icons.create_new_folder_outlined, size: 20),
                 onPressed: () => setState(() {
                   _creatingFolder = !_creatingFolder;
@@ -388,7 +388,9 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                           ),
                           focusedBorder: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(8),
-                            borderSide: BorderSide(color: accent),
+                            borderSide: BorderSide(
+                              color: foreground.withValues(alpha: 0.55),
+                            ),
                           ),
                         ),
                       ),
@@ -400,8 +402,8 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                           ? null
                           : () => unawaited(_createFolder()),
                       style: FilledButton.styleFrom(
-                        backgroundColor: accent,
-                        foregroundColor: palette.onAccentFor(brightness),
+                        backgroundColor: foreground,
+                        foregroundColor: canvas,
                         minimumSize: const Size(0, 38),
                         padding: const EdgeInsets.symmetric(horizontal: 14),
                       ),
@@ -440,8 +442,8 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
               key: terminalFolderBrowserSelectKey,
               onPressed: () => widget.onSelect(_cwd),
               style: FilledButton.styleFrom(
-                backgroundColor: accent,
-                foregroundColor: palette.onAccentFor(brightness),
+                backgroundColor: foreground,
+                foregroundColor: canvas,
                 minimumSize: const Size.fromHeight(44),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(10),
@@ -465,7 +467,6 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
     final brightness = widget.brightness;
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
 
     if (_busy && _entries == null) {
       return const Padding(
@@ -552,7 +553,9 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
               leading: Icon(
                 Icons.folder_rounded,
                 size: 19,
-                color: entry.isDirectory ? accent : muted,
+                color: entry.isDirectory
+                    ? foreground.withValues(alpha: 0.78)
+                    : muted,
               ),
               title: Text(
                 entry.name,

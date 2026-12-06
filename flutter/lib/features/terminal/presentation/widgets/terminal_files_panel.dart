@@ -683,7 +683,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
               ),
               style: TextButton.styleFrom(
-                foregroundColor: palette.accentFor(brightness),
+                foregroundColor: foreground,
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 minimumSize: const Size(0, 30),
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
