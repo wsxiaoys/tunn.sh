@@ -29,6 +29,8 @@ class BrowserHubPage extends StatefulWidget {
     required this.onLock,
     required this.onDisconnect,
     this.quickPorts = defaultBrowserPorts,
+    this.focusAddress = false,
+    this.onAddressFocused,
     super.key,
   });
 
@@ -41,6 +43,8 @@ class BrowserHubPage extends StatefulWidget {
   final VoidCallback onLock;
   final VoidCallback onDisconnect;
   final List<int> quickPorts;
+  final bool focusAddress;
+  final VoidCallback? onAddressFocused;
 
   @override
   State<BrowserHubPage> createState() => _BrowserHubPageState();
@@ -49,6 +53,32 @@ class BrowserHubPage extends StatefulWidget {
 class _BrowserHubPageState extends State<BrowserHubPage> {
   final TextEditingController _addressController = TextEditingController();
   final FocusNode _addressFocus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.focusAddress) {
+      _scheduleAddressFocus();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant BrowserHubPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.focusAddress && !oldWidget.focusAddress) {
+      _scheduleAddressFocus();
+    }
+  }
+
+  void _scheduleAddressFocus() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      _addressFocus.requestFocus();
+      widget.onAddressFocused?.call();
+    });
+  }
 
   @override
   void dispose() {
@@ -72,7 +102,7 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
     }
     _addressController.clear();
     _addressFocus.unfocus();
-    unawaited(widget.workspace.openUrl(url));
+    unawaited(widget.workspace.openUrl(url, inNewTab: true));
     widget.onOpenBrowser();
   }
 
@@ -82,7 +112,7 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
   }
 
   void _openBookmark(BrowserBookmark bookmark) {
-    unawaited(widget.workspace.openBookmark(bookmark));
+    unawaited(widget.workspace.openBookmark(bookmark, inNewTab: true));
     widget.onOpenBrowser();
   }
 
@@ -95,12 +125,14 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
     if (!mounted || port == null) {
       return;
     }
-    unawaited(widget.workspace.openUrl('${node.name}.tunn:$port'));
+    unawaited(
+      widget.workspace.openUrl('${node.name}.tunn:$port', inNewTab: true),
+    );
     widget.onOpenBrowser();
   }
 
   void _openRecent(String url) {
-    unawaited(widget.workspace.openUrl(url));
+    unawaited(widget.workspace.openUrl(url, inNewTab: true));
     widget.onOpenBrowser();
   }
 

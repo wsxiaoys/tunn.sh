@@ -9,9 +9,8 @@ enum BrowserBodyView {
   /// The proxy could not start.
   unavailable,
 
-  /// The Browser Home / launcher overlay is shown (either no tabs or Home
-  /// toggled on).
-  home,
+  /// No open tab is available to display.
+  empty,
 
   /// A fresh tab navigation is in flight before first paint.
   connecting,
@@ -27,7 +26,7 @@ enum BrowserBodyView {
 ///
 /// Keeping both the body view and the top AppBar progress indicator in one
 /// pure resolver ensures the top `LinearProgressIndicator` never competes with
-/// the centered connecting overlay, Home launcher, address-bar suggestions, or
+/// the centered connecting overlay, empty state, address-bar suggestions, or
 /// load-error screen.
 class BrowserSurfaceState {
   const BrowserSurfaceState({
@@ -56,7 +55,6 @@ class BrowserSurfaceState {
 BrowserSurfaceState resolveBrowserSurfaceState({
   required BrowserProxyStatus proxyStatus,
   required bool hasTabs,
-  required bool homeShowing,
   required bool addressEditing,
   required BrowserTab? activeTab,
 }) {
@@ -68,8 +66,8 @@ BrowserSurfaceState resolveBrowserSurfaceState({
     case BrowserProxyStatus.unavailable:
       body = BrowserBodyView.unavailable;
     case BrowserProxyStatus.ready:
-      if (!hasTabs || homeShowing || activeTab == null) {
-        body = BrowserBodyView.home;
+      if (!hasTabs || activeTab == null) {
+        body = BrowserBodyView.empty;
       } else if (activeTab.lastError != null) {
         body = BrowserBodyView.error;
       } else if (activeTab.isConnecting) {
@@ -81,7 +79,7 @@ BrowserSurfaceState resolveBrowserSurfaceState({
 
   final activeLoading = activeTab?.isLoading ?? false;
   // Only show the AppBar progress bar when the live page is actually visible
-  // and neither the connecting overlay, Home launcher, error view, nor
+  // and neither the connecting overlay, empty state, error view, nor
   // address-bar suggestions are covering it.
   final showTopProgressBar =
       body == BrowserBodyView.page && !addressEditing && activeLoading;

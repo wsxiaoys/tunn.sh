@@ -50,6 +50,8 @@ void main() {
     required BrowserWorkspaceController workspace,
     required RoomController roomController,
     VoidCallback? onOpenBrowser,
+    bool focusAddress = false,
+    VoidCallback? onAddressFocused,
   }) {
     final terminalWorkspace = TerminalWorkspaceController(
       NoNetworkTerminalRepository(),
@@ -69,6 +71,8 @@ void main() {
         onOpenAppearance: () {},
         onLock: () {},
         onDisconnect: () {},
+        focusAddress: focusAddress,
+        onAddressFocused: onAddressFocused,
       ),
     );
   }
@@ -318,4 +322,208 @@ void main() {
       findsOneWidget,
     );
   });
+
+  testWidgets('focusAddress focuses address input on mount and fires onAddressFocused', (
+    tester,
+  ) async {
+    var focusedCallbacks = 0;
+    final ws = createWorkspace();
+    final room = await createRoom(const []);
+
+    await tester.pumpWidget(
+      wrap(
+        workspace: ws,
+        roomController: room,
+        focusAddress: true,
+        onAddressFocused: () => focusedCallbacks += 1,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final input = tester.widget<TextField>(
+      find.byKey(const ValueKey('browser-hub-address-input')),
+    );
+    expect(input.focusNode!.hasFocus, isTrue);
+    expect(focusedCallbacks, 1);
+  });
+
+  testWidgets(
+    'focusAddress transitioning false -> true focuses address input and fires onAddressFocused',
+    (tester) async {
+      var focusedCallbacks = 0;
+      final ws = createWorkspace();
+      final room = await createRoom(const []);
+      final terminalWorkspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(terminalWorkspace.dispose);
+
+      Widget buildHub(bool focus) => MaterialApp(
+        theme: AppTheme.build(
+          brightness: Brightness.dark,
+          palette: AppPalette.catppuccin,
+        ),
+        home: BrowserHubPage(
+          workspace: ws,
+          roomController: room,
+          terminalWorkspace: terminalWorkspace,
+          palette: AppPalette.catppuccin,
+          onOpenBrowser: () {},
+          onOpenAppearance: () {},
+          onLock: () {},
+          onDisconnect: () {},
+          focusAddress: focus,
+          onAddressFocused: () => focusedCallbacks += 1,
+        ),
+      );
+
+      await tester.pumpWidget(buildHub(false));
+      await tester.pumpAndSettle();
+
+      final inputFinder = find.byKey(const ValueKey('browser-hub-address-input'));
+      expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isFalse);
+      expect(focusedCallbacks, 0);
+
+      await tester.pumpWidget(buildHub(true));
+      await tester.pumpAndSettle();
+
+      expect(tester.widget<TextField>(inputFinder).focusNode!.hasFocus, isTrue);
+      expect(focusedCallbacks, 1);
+    },
+  );
+
+  testWidgets('bookmarks render captured favicon or tonal monogram fallback', (
+    tester,
+  ) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://workstation-a.tunn:3000',
+        title: 'App with icon',
+        createdAt: DateTime.utc(2026),
+        iconDataUrl: _onePixelPng,
+      ),
+      BrowserBookmark(
+        url: 'http://build-node.tunn:8080',
+        title: 'App without icon',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    final ws = createWorkspace(storage: storage);
+    await ws.loadPersisted();
+    final room = await createRoom(const []);
+
+    await tester.pumpWidget(wrap(workspace: ws, roomController: room));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('bookmark-favicon')), findsOneWidget);
+    expect(find.byKey(const ValueKey('bookmark-monogram')), findsOneWidget);
+
+    // Cancelling the bookmark edit sheet leaves the bookmark unchanged.
+    await tester.tap(find.byTooltip('Edit bookmark').first);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('bookmark-edit-name')),
+      'Changed',
+    );
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(ws.bookmarks.first.title, 'App with icon');
+  });
+
+  testWidgets('swiping a recent tile left removes it', (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveRecents(['http://workstation-a.tunn:8080']);
+    final ws = createWorkspace(storage: storage);
+    await ws.loadPersisted();
+    final room = await createRoom(const []);
+
+    await tester.pumpWidget(wrap(workspace: ws, roomController: room));
+    await tester.pumpAndSettle();
+
+    await tester.drag(
+      find.byKey(const ValueKey('recent-http://workstation-a.tunn:8080')),
+      const Offset(-500, 0),
+    );
+    await tester.pumpAndSettle();
+
+    expect(ws.recentUrls, isEmpty);
+  });
+
+  testWidgets(
+    'launching URL, bookmark, node, or recent with an open tab creates a new tab',
+    (tester) async {
+      var opened = 0;
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      await storage.saveBookmarks([
+        BrowserBookmark(
+          url: 'http://workstation-a.tunn:5173',
+          title: 'Workstation Dev',
+          createdAt: DateTime.utc(2026),
+        ),
+      ]);
+      await storage.saveRecents(['http://build-node.tunn:9090']);
+      const nodes = [
+        RoomNode(name: 'build-node', online: true, platform: 'linux/amd64'),
+      ];
+      final ws = createWorkspace(storage: storage, nodes: nodes);
+      await ws.loadPersisted();
+      ws.newTab(url: 'http://workstation-a.tunn:3000');
+      final room = await createRoom(nodes);
+
+      await tester.pumpWidget(
+        wrap(
+          workspace: ws,
+          roomController: room,
+          onOpenBrowser: () => opened += 1,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Address input opens a 2nd tab without overwriting tab 1.
+      final inputFinder = find.byKey(const ValueKey('browser-hub-address-input'));
+      await tester.enterText(inputFinder, 'build-node:4000');
+      await tester.testTextInput.receiveAction(TextInputAction.go);
+      await tester.pumpAndSettle();
+      expect(ws.tabCount, 2);
+      expect(ws.tabs[0].url, 'http://workstation-a.tunn:3000');
+      expect(ws.tabs[1].url, 'http://build-node.tunn:4000');
+
+      // 2. Bookmark opens a 3rd tab.
+      await tester.tap(find.text('Workstation Dev'));
+      await tester.pumpAndSettle();
+      expect(ws.tabCount, 3);
+      expect(ws.tabs[2].url, 'http://workstation-a.tunn:5173');
+
+      // 3. Node + port picker opens a 4th tab.
+      await tester.scrollUntilVisible(
+        find.text('build-node'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('build-node'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('8000'));
+      await tester.pumpAndSettle();
+      expect(ws.tabCount, 4);
+      expect(ws.tabs[3].url, 'http://build-node.tunn:8000');
+
+      // 4. Recent opens a 5th tab.
+      await tester.scrollUntilVisible(
+        find.text('build-node.tunn:9090'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('build-node.tunn:9090'));
+      await tester.pumpAndSettle();
+      expect(ws.tabCount, 5);
+      expect(ws.tabs[4].url, 'http://build-node.tunn:9090');
+      expect(opened, 4);
+    },
+  );
 }
+
+/// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.
+const String _onePixelPng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE'
+    'QVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';

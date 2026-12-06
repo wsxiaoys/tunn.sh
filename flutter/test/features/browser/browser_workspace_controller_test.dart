@@ -253,7 +253,7 @@ void main() {
       expect(factory.last.loads, ['http://example.com']);
     });
 
-    test('navigates the active tab rather than opening a new one', () async {
+    test('navigates the active tab rather than opening a new one by default', () async {
       final controller = build();
       controller.newTab();
 
@@ -262,6 +262,41 @@ void main() {
 
       expect(controller.tabCount, 1);
       expect(factory.last.loads, ['http://a.tunn', 'http://b.tunn']);
+    });
+
+    test('inNewTab opens a new tab without overwriting an existing tab', () async {
+      final controller = build();
+      await controller.openUrl('http://workstation-a.tunn:3000');
+      await controller.openUrl('http://build-node.tunn:8080', inNewTab: true);
+
+      expect(controller.tabCount, 2);
+      expect(controller.tabs.map((tab) => tab.url), [
+        'http://workstation-a.tunn:3000',
+        'http://build-node.tunn:8080',
+      ]);
+      expect(controller.activeTab?.url, 'http://build-node.tunn:8080');
+    });
+
+    test('openBookmark with inNewTab opens a new tab and preserves existing tab', () async {
+      final controller = build();
+      await controller.openUrl('http://workstation-a.tunn:3000');
+
+      await controller.openBookmark(
+        BrowserBookmark(
+          url: 'http://build-node.tunn:5173',
+          title: 'Build App',
+          createdAt: DateTime.utc(2026),
+          standalone: true,
+        ),
+        inNewTab: true,
+      );
+
+      expect(controller.tabCount, 2);
+      expect(controller.tabs[0].url, 'http://workstation-a.tunn:3000');
+      expect(controller.tabs[0].standalone, isFalse);
+      expect(controller.tabs[1].url, 'http://build-node.tunn:5173');
+      expect(controller.tabs[1].standalone, isTrue);
+      expect(controller.activeTab?.url, 'http://build-node.tunn:5173');
     });
 
     test('a blank address is ignored', () async {

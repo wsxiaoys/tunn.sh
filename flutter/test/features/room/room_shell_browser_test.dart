@@ -6,6 +6,7 @@ import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart'
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -270,12 +271,6 @@ void main() {
     await openBrowser(tester);
     expect(proxy.isRunning, isTrue);
 
-    // A live tab, so the re-bind has a web view to re-point.
-    await tester.tap(find.byTooltip('Tabs'));
-    await settle(tester);
-    await tester.tap(find.text('New tab'));
-    await settle(tester);
-
     // iOS reclaimed the loopback socket and the engine could not rebind the old
     // port, so the reset reports a fresh one.
     backend.resetReply = '{"ok":true,"addr":"127.0.0.1:60000"}';
@@ -414,10 +409,6 @@ void main() {
     await tester.binding.handlePopRoute();
     await settle(tester);
     await openBrowser(tester);
-    await tester.tap(find.byTooltip('Tabs'));
-    await settle(tester);
-    await tester.tap(find.text('New tab'));
-    await settle(tester);
     expect(backend.starts, hasLength(1));
     expect(proxy.isRunning, isTrue);
 
@@ -534,5 +525,154 @@ void main() {
       expect(controller.status, RoomStatus.needsSetup);
       expect(find.text('Pair with your room'), findsOneWidget);
     });
+  });
+
+  group('BrowserPage Home-to-Hub flows', () {
+    testWidgets(
+      'tapping Home in BrowserPage returns to BrowserHubPage keeping the tab alive',
+      (tester) async {
+        final controller = await readyController();
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        await openBrowser(tester, address: 'workstation-a.tunn:3000');
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(tabBadge('1'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(BrowserHubPage), findsOneWidget);
+        expect(find.text('OPEN TABS'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-hub-tab:tab-0')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'tapping Home in BrowserPage opened from TerminalPage returns to BrowserHubPage while system back returns to TerminalPage',
+      (tester) async {
+        final controller = await readyController();
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        await openRoomTab(tester);
+
+        await tester.tap(find.text('laptop'));
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        // Open Browser from terminal link; system back returns to TerminalPage.
+        final terminal = tester.widget<TerminalPage>(find.byType(TerminalPage));
+        terminal.onOpenBrowserUrl!('http://workstation-a.tunn:5173');
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        // Open again and tap Home: returns to RoomShell on the Browser tab.
+        terminal.onOpenBrowserUrl!('http://build-node.tunn:8080');
+        await settle(tester);
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(TerminalPage), findsNothing);
+        expect(find.byType(BrowserHubPage), findsOneWidget);
+        expect(find.text('OPEN TABS'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'tapping Tabs -> New tab returns to BrowserHubPage with address focused and opens a 2nd tab on submit',
+      (tester) async {
+        final controller = await readyController();
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        await openBrowser(tester, address: 'workstation-a.tunn:3000');
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(tabBadge('1'), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.text('New tab'));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(BrowserHubPage), findsOneWidget);
+        final inputFinder = find.byKey(
+          const ValueKey('browser-hub-address-input'),
+        );
+        expect(
+          tester.widget<TextField>(inputFinder).focusNode!.hasFocus,
+          isTrue,
+        );
+
+        // Submitting a URL creates a 2nd tab without overwriting the 1st.
+        await tester.enterText(inputFinder, 'build-node.tunn:8080');
+        await tester.testTextInput.receiveAction(TextInputAction.go);
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsOneWidget);
+        expect(tabBadge('2'), findsOneWidget);
+        final page = tester.widget<BrowserPage>(find.byType(BrowserPage));
+        expect(page.workspace.tabs.map((tab) => tab.url), [
+          'http://workstation-a.tunn:3000',
+          'http://build-node.tunn:8080',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'closing the last tab and Close all automatically return to BrowserHubPage',
+      (tester) async {
+        final controller = await readyController();
+
+        await tester.pumpWidget(shell(controller));
+        await settle(tester);
+        await openBrowser(tester, address: 'workstation-a.tunn:3000');
+        expect(find.byType(BrowserPage), findsOneWidget);
+
+        // Close the single open tab via TabSwitcherSheet -> returns to Hub with Undo.
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.byTooltip('Close tab'));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(BrowserHubPage), findsOneWidget);
+        expect(find.text('OPEN TABS'), findsNothing);
+        expect(find.text('Undo'), findsOneWidget);
+
+        // Open two tabs, then tap Close all -> returns to Hub with no tabs.
+        await openBrowser(tester, address: 'workstation-a.tunn:3000');
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.text('New tab'));
+        await settle(tester);
+        await openBrowser(tester, address: 'build-node.tunn:8080');
+        expect(tabBadge('2'), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Tabs'));
+        await settle(tester);
+        await tester.tap(find.byKey(const ValueKey('close-all-tabs')));
+        await settle(tester);
+        await tester.tap(find.widgetWithText(FilledButton, 'Close all'));
+        await settle(tester);
+
+        expect(find.byType(BrowserPage), findsNothing);
+        expect(find.byType(BrowserHubPage), findsOneWidget);
+        expect(find.text('OPEN TABS'), findsNothing);
+      },
+    );
   });
 }

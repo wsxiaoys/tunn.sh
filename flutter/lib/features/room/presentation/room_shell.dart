@@ -126,6 +126,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   late AppResumeCoordinator _resumeCoordinator;
 
   int _selectedTab = 0;
+  bool _pendingBrowserHubFocus = false;
   late final InboxAckRepository _ackRepository;
   Map<String, String> _ackedSince = const <String, String>{};
   String? _acksLoadedForRoom;
@@ -620,6 +621,12 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
               onOpenAppearance: _openAppearance,
               onLock: _lock,
               onDisconnect: _disconnect,
+              focusAddress: _pendingBrowserHubFocus,
+              onAddressFocused: () {
+                if (_pendingBrowserHubFocus && mounted) {
+                  setState(() => _pendingBrowserHubFocus = false);
+                }
+              },
             )
           else
             const SizedBox.shrink(),
@@ -841,9 +848,23 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     }
   }
 
-  /// Opens the room-wide Browser on its active tab (Home only when no tab is
-  /// open), starting the room's SOCKS5 proxy lazily. The tabs belong to the
-  /// shell, so popping the page keeps every tab (and its `WKWebView`) alive.
+  /// Exits [BrowserPage] back to the shell's Browser Hub tab, optionally
+  /// focusing the hub's address input (e.g. from `Tabs -> New tab`).
+  void _exitBrowserToHub({bool focusAddress = false}) {
+    if (focusAddress) {
+      _pendingBrowserHubFocus = true;
+    }
+    if (_selectedTab != 2) {
+      setState(() => _selectedTab = 2);
+    } else if (focusAddress) {
+      setState(() {});
+    }
+    Navigator.of(context).popUntil((route) => route.isFirst);
+  }
+
+  /// Opens the room-wide Browser on its active tab, starting the room's SOCKS5
+  /// proxy lazily. The tabs belong to the shell, so popping the page keeps
+  /// every tab (and its `WKWebView`) alive.
   Future<void> _openBrowser() async {
     if (_browserPageOpen) return;
     _browserPageOpen = true;
@@ -855,6 +876,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           workspace: _browserWorkspace,
           roomController: widget.roomController,
           palette: widget.themeController.palette,
+          onExitToHub: _exitBrowserToHub,
         ),
       ),
     );

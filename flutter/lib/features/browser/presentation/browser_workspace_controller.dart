@@ -379,11 +379,11 @@ class BrowserWorkspaceController extends ChangeNotifier {
       _tabs.isEmpty ? 0 : _activeIndex.clamp(0, _tabs.length - 1);
 
   /// The room's nodes, so the address bar can auto-qualify bare node names and
-  /// the home state can list them.
+  /// the Browser Hub can list them.
   List<RoomNode> get nodes => List<RoomNode>.unmodifiable(_nodes);
 
   /// Updates the room's nodes (the page keeps this in step with the room
-  /// controller), so node refreshes reach the home state and the address bar's
+  /// controller), so node refreshes reach the Browser Hub and the address bar's
   /// node auto-qualification.
   void updateNodes(List<RoomNode> nodes) {
     _nodes = List<RoomNode>.of(nodes);
@@ -544,10 +544,13 @@ class BrowserWorkspaceController extends ChangeNotifier {
     await _persistBookmarks();
   }
 
-  /// Opens [bookmark] in the active tab (creating one when none is open),
-  /// applies its [BrowserBookmark.standalone] flag to that tab, and remembers
-  /// the URL. The page exits the Home overlay once it navigates.
-  Future<void> openBookmark(BrowserBookmark bookmark) async {
+  /// Opens [bookmark] in the active tab (creating one when none is open, or
+  /// always creating a new tab when [inNewTab] is true), applies its
+  /// [BrowserBookmark.standalone] flag to that tab, and remembers the URL.
+  Future<void> openBookmark(
+    BrowserBookmark bookmark, {
+    bool inNewTab = false,
+  }) async {
     final resolved = normalizeBrowserUrl(
       bookmark.url,
       knownNodes: _knownNodeNames,
@@ -555,7 +558,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
     if (resolved.isEmpty) {
       return;
     }
-    final tab = activeTab ?? newTab();
+    final tab = inNewTab ? newTab() : (activeTab ?? newTab());
     tab.setStandalone(bookmark.standalone);
     _remember(resolved);
     await tab.navigate(resolved);
@@ -787,7 +790,8 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   /// Closes the tab with [id]. Closing the active tab falls back to the next
   /// one (or the previous, at the end); closing the last tab leaves the
-  /// workspace with no tabs, which the page renders as the home state.
+  /// workspace with no tabs, prompting [BrowserPage] to exit back to the
+  /// Browser Hub.
   Future<void> closeTab(String id) async {
     final index = _tabs.indexWhere((tab) => tab.id == id);
     if (index == -1) {
@@ -851,14 +855,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
   }
 
   /// Normalizes [input] (auto-qualifying a bare room node name), navigates the
-  /// active tab to it — creating a tab when none is open — and remembers the
-  /// resolved URL. A blank input is ignored.
-  Future<void> openUrl(String input) async {
+  /// active tab to it — creating a tab when none is open, or always creating a
+  /// new tab when [inNewTab] is true — and remembers the resolved URL. A blank
+  /// input is ignored.
+  Future<void> openUrl(String input, {bool inNewTab = false}) async {
     final resolved = normalizeBrowserUrl(input, knownNodes: _knownNodeNames);
     if (resolved.isEmpty) {
       return;
     }
-    final tab = activeTab ?? newTab();
+    final tab = inNewTab ? newTab() : (activeTab ?? newTab());
     _remember(resolved);
     await tab.navigate(resolved);
     _persistTabsIfChanged();
