@@ -124,6 +124,8 @@ class RoomShell extends StatefulWidget {
 
 class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   static const _tabJumpTimeout = Duration(seconds: 15);
+  static const _watchReconnectBaseDelay = Duration(seconds: 1);
+  static const _watchReconnectMaxDelay = Duration(seconds: 30);
 
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
@@ -146,6 +148,8 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   RelayConfig? _watchedRelay;
   String? _watchedIdentityKey;
   String? _watchedRelayHostKey;
+  Timer? _watchReconnectTimer;
+  int _watchReconnectAttempt = 0;
 
   TerminalSessionController? _pendingJumpSession;
   VoidCallback? _pendingJumpListener;
@@ -447,7 +451,11 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Auto-acks a `done` agent in the Inbox when the user is actively viewing
   /// its `(node, tab)` in [TerminalPage]. Never auto-acks `error` or `blocked`.
   void _maybeAutoAckViewedDoneTab() {
-    if (!_terminalPageOpen || _browserPageOpen || _roomInfoPageOpen) {
+    if (!_resumeCoordinator.isForeground ||
+        !widget.lockController.isUnlocked ||
+        !_terminalPageOpen ||
+        _browserPageOpen ||
+        _roomInfoPageOpen) {
       return;
     }
     final controller = widget.roomController;
@@ -644,7 +652,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Keeps the `info --json --watch` stream subscribed whenever the app is
   /// foregrounded, unlocked, and the room is loaded — including while
   /// [TerminalPage], [BrowserPage], or [RoomInfoPage] is pushed.
-  void _syncRoomWatch() {
+  void _syncRoomWatch({bool resetBackoff = true}) {
     if (!_shouldWatchRoom) {
       _stopRoomWatch();
       return;
@@ -662,7 +670,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         _watchedRelayHostKey == relayHostKey) {
       return;
     }
-    _stopRoomWatch();
+    _stopRoomWatch(resetBackoff: resetBackoff);
     final handle = source.start(
       relay: relay,
       identity: identity,
@@ -676,11 +684,15 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _watchSubscription = handle.lines.listen(
       (line) {
         if (!identical(_watchHandle, handle)) return;
-        widget.roomController.applyWatchedLine(line);
+        final parsed = RoomInfo.tryParse(line);
+        if (parsed != null) {
+          _watchReconnectAttempt = 0;
+          widget.roomController.applyWatchedRoom(parsed);
+        }
       },
       onError: (Object _) {
         // Ignore watch stream errors: never enter RoomStatus.error or wipe the
-        // room. Mount/resume refreshSilently() is the recovery backstop.
+        // room. Exponential-backoff reconnect and resume refresh recover it.
       },
       onDone: () {
         if (identical(_watchHandle, handle)) {
@@ -690,12 +702,35 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           _watchedRelay = null;
           _watchedIdentityKey = null;
           _watchedRelayHostKey = null;
+          _scheduleWatchReconnect();
         }
       },
     );
   }
 
-  void _stopRoomWatch() {
+  void _scheduleWatchReconnect() {
+    if (!mounted || !_shouldWatchRoom || _watchReconnectTimer != null) {
+      return;
+    }
+    final shift = _watchReconnectAttempt.clamp(0, 10);
+    final rawMs = _watchReconnectBaseDelay.inMilliseconds << shift;
+    final cappedMs = rawMs > _watchReconnectMaxDelay.inMilliseconds
+        ? _watchReconnectMaxDelay.inMilliseconds
+        : rawMs;
+    _watchReconnectAttempt += 1;
+    _watchReconnectTimer = Timer(Duration(milliseconds: cappedMs), () {
+      _watchReconnectTimer = null;
+      if (!mounted || !_shouldWatchRoom) return;
+      _syncRoomWatch(resetBackoff: false);
+    });
+  }
+
+  void _stopRoomWatch({bool resetBackoff = true}) {
+    _watchReconnectTimer?.cancel();
+    _watchReconnectTimer = null;
+    if (resetBackoff) {
+      _watchReconnectAttempt = 0;
+    }
     final handle = _watchHandle;
     final sub = _watchSubscription;
     _watchHandle = null;
@@ -980,10 +1015,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     if (_terminalPageOpen) return;
     _terminalPageOpen = true;
     _syncRoomWatch();
-    late final TerminalSessionController session;
     _preparingTerminalSession = true;
     try {
-      session = _prepareTerminalSession(node, initialTabId: initialTabId);
+      _prepareTerminalSession(node, initialTabId: initialTabId);
     } finally {
       _preparingTerminalSession = false;
     }
@@ -1003,14 +1037,11 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       _terminalRoute = null;
     }
     _cancelPendingTabJump(clearExpectedBlocked: true, clearTabSwitch: true);
-    if (widget.workspaceController.sessions.contains(session)) {
-      session.clearExpectedBlockedTab();
-      session.cancelTabSwitch();
-    }
-    final activeSession = widget.workspaceController.activeSession;
-    if (activeSession != null && !identical(activeSession, session)) {
-      activeSession.clearExpectedBlockedTab();
-      activeSession.cancelTabSwitch();
+    for (final s in List<TerminalSessionController>.of(
+      widget.workspaceController.sessions,
+    )) {
+      s.clearExpectedBlockedTab();
+      s.cancelTabSwitch();
     }
     _terminalPageOpen = false;
     if (mounted) {
@@ -1125,6 +1156,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _openDemo() async {
     if (_demoPageOpen) return;
     _demoPageOpen = true;
+    _alertController.dismiss();
     _syncRoomWatch();
     await Navigator.of(context).push(
       MaterialPageRoute<void>(

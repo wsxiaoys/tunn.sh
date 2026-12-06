@@ -73,13 +73,20 @@ class _FakeRoomWatchSource implements RoomWatchSource {
 }
 
 class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
-  _AuxTerminalSession(this.state);
+  _AuxTerminalSession(this.state, {this.fetchGate});
 
   TermState state;
+  final Completer<void>? fetchGate;
   final List<String> selectedTabs = [];
 
   @override
-  Future<TermState?> fetchState() async => state;
+  Future<TermState?> fetchState() async {
+    final gate = fetchGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+    return state;
+  }
 
   @override
   Future<TermState?> tabAction(
@@ -961,7 +968,7 @@ void main() {
           muxer: 'rex',
           tabs: [
             TerminalTab(id: 'pane-done', title: 'finished', active: true),
-            TerminalTab(id: 'pane-2', title: 'second', active: false),
+            TerminalTab(id: 'pane-2', title: 'second'),
           ],
         ),
       );
@@ -1052,6 +1059,321 @@ void main() {
 
       // `pane-done` must NOT have been falsely auto-acked!
       expect(await ackRepo.load('room-a'), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'RoomWatch automatically reconnects with backoff after stream drop while on TerminalPage',
+    (tester) async {
+      final client = _MutableRoomClient(_buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final wsSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'pane-1', title: 'shell', active: true)],
+        ),
+      );
+      final termRepo = _PerNodeTerminalRepo({'workstation-a': wsSession});
+      final workspace = TerminalWorkspaceController(termRepo);
+      addTearDown(workspace.dispose);
+      final watchSource = _FakeRoomWatchSource();
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: termRepo,
+        lockController: lock,
+        roomWatch: watchSource,
+      );
+
+      // Push TerminalPage for workstation-a.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('node-status-dot')).first);
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(watchSource.handles, hasLength(1));
+
+      // Unexpected stream drop while staying on TerminalPage.
+      await watchSource.handles[0].controller.close();
+      await tester.pump();
+      expect(watchSource.handles, hasLength(1));
+
+      // After 1s initial backoff, RoomShell automatically reconnects.
+      await tester.pump(const Duration(seconds: 1));
+      expect(watchSource.handles, hasLength(2));
+
+      // Second immediate drop backs off to 2s (not 1s).
+      await watchSource.handles[1].controller.close();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(watchSource.handles, hasLength(2));
+      await tester.pump(const Duration(seconds: 1));
+      expect(watchSource.handles, hasLength(3));
+
+      // Backgrounding cancels pending reconnect timers cleanly.
+      await watchSource.handles[2].controller.close();
+      await tester.pump();
+      addTearDown(() {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      });
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(seconds: 10));
+      expect(watchSource.handles, hasLength(3));
+    },
+  );
+
+  testWidgets(
+    'in-flight done snapshot arriving while backgrounded or locked does NOT auto-ack active TerminalPage tab',
+    (tester) async {
+      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final initialRoom = _buildRoom(
+        workstationAgents: const [
+          RoomAgent(
+            tab: 'pane-1',
+            title: 'build-job',
+            status: AgentStatus(state: AgentState.working),
+            since: '2026-12-06T09:00:00Z',
+          ),
+        ],
+      );
+      final client = _MutableRoomClient(initialRoom);
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final wsSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'pane-1', title: 'build-job', active: true)],
+        ),
+      );
+      final termRepo = _PerNodeTerminalRepo({'workstation-a': wsSession});
+      final workspace = TerminalWorkspaceController(termRepo);
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: termRepo,
+        lockController: lock,
+        ackRepository: ackRepo,
+      );
+
+      // Open workstation-a:pane-1 in TerminalPage.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('node-status-dot')).first);
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.activeTab?.id, 'pane-1');
+
+      // Background the app (resumed -> inactive -> hidden -> paused), then an
+      // in-flight snapshot reports pane-1 = done.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-1',
+              title: 'build-job',
+              status: AgentStatus(state: AgentState.done),
+              since: '2026-12-06T09:05:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+
+      // Must NOT have auto-acked while backgrounded!
+      expect(await ackRepo.load('room-a'), isEmpty);
+
+      // Resume to a working state (paused -> hidden -> inactive -> resumed),
+      // then lock and deliver done while locked.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester);
+      lock.lock();
+      await tester.pump();
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-1',
+              title: 'build-job',
+              status: AgentStatus(state: AgentState.done),
+              since: '2026-12-06T09:06:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+
+      // Must NOT have auto-acked while locked either!
+      expect(await ackRepo.load('room-a'), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'popping TerminalPage after multi-node banner jumps clears expectedBlockedTab on intermediate sessions too',
+    (tester) async {
+      const room = RoomInfo(
+        room: 'room-a',
+        self: 'dev-user',
+        nodes: [
+          RoomNode(name: 'workstation-a', online: true),
+          RoomNode(name: 'build-box', online: true),
+          RoomNode(name: 'dev-node', online: true),
+        ],
+      );
+      final client = _MutableRoomClient(room);
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      // Gate build-box's fetchState so expectedBlockedTab stays armed on it
+      // when the user hops onward to dev-node before build-box finishes loading.
+      final buildBoxGate = Completer<void>();
+      final wsSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p1', title: 's1', active: true)],
+        ),
+      );
+      final buildBoxSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p2', title: 's2', active: true)],
+        ),
+        fetchGate: buildBoxGate,
+      );
+      final devNodeSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'p3', title: 's3', active: true)],
+        ),
+      );
+      final termRepo = _PerNodeTerminalRepo({
+        'workstation-a': wsSession,
+        'build-box': buildBoxSession,
+        'dev-node': devNodeSession,
+      });
+      final workspace = TerminalWorkspaceController(termRepo);
+      addTearDown(() {
+        if (!buildBoxGate.isCompleted) buildBoxGate.complete();
+        workspace.dispose();
+      });
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: termRepo,
+        lockController: lock,
+      );
+
+      // 1. Open TerminalPage on workstation-a.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('node-status-dot')).first);
+      await settle(tester);
+
+      // 2. Alert on build-box:p2 -> tap banner (arms expectedBlockedTab on build-box).
+      controller.applyWatchedRoom(
+        const RoomInfo(
+          room: 'room-a',
+          self: 'dev-user',
+          nodes: [
+            RoomNode(name: 'workstation-a', online: true),
+            RoomNode(
+              name: 'build-box',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'p2',
+                  title: 'ci',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                    msg: 'Allow?',
+                  ),
+                  since: '2026-12-06T09:01:00Z',
+                ),
+              ],
+            ),
+            RoomNode(name: 'dev-node', online: true),
+          ],
+        ),
+      );
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('in-app-alert-card')));
+      await settle(tester);
+      final buildBoxCtrl = workspace.sessions.firstWhere(
+        (s) => s.host.name == 'build-box',
+      );
+      expect(buildBoxCtrl.isActiveTabBlocked, isTrue);
+
+      // 3. Alert on dev-node:p3 -> tap banner before build-box finishes connecting.
+      controller.applyWatchedRoom(
+        const RoomInfo(
+          room: 'room-a',
+          self: 'dev-user',
+          nodes: [
+            RoomNode(name: 'workstation-a', online: true),
+            RoomNode(name: 'build-box', online: true),
+            RoomNode(
+              name: 'dev-node',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'p3',
+                  title: 'deploy',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                    msg: 'Deploy?',
+                  ),
+                  since: '2026-12-06T09:02:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('in-app-alert-card')));
+      await settle(tester);
+      expect(workspace.activeSession?.host.name, 'dev-node');
+
+      // 4. Pop TerminalPage -> EVERY session (including intermediate build-box)
+      // must have expectedBlockedTab and switchingTabId cleared!
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await settle(tester);
+
+      for (final s in workspace.sessions) {
+        expect(s.isSwitchingTab, isFalse, reason: 'session ${s.host.name}');
+        expect(s.isActiveTabBlocked, isFalse, reason: 'session ${s.host.name}');
+      }
     },
   );
 }

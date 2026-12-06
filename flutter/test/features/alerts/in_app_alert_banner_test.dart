@@ -215,4 +215,78 @@ void main() {
     expect(tapped, 1);
     expect(focusNode.hasFocus, isTrue);
   });
+
+  testWidgets(
+    'renders without RenderFlex overflow on 320px narrow screen at 2.0x text scale with +N pill',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            textScaler: TextScaler.linear(2.0),
+          ),
+          child: wrapBanner(
+            alert: const AgentAlertEvent(
+              nodeName: 'production-workstation-alpha',
+              tab: 'pane-9',
+              app: 'claude',
+              title: 'long-refactoring-branch-name',
+              cwdLabel: 'monorepo',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Allow running terraform apply on staging?',
+                since: '2026-12-06T09:05:00Z',
+              ),
+              since: '2026-12-06T09:05:00Z',
+            ),
+            overflowCount: 3,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('in-app-alert-overflow')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'new alert arriving mid-exit resumes smoothly without snapping slide animation back to -1.0',
+    (tester) async {
+      await tester.pumpWidget(wrapBanner(alert: blockedEvent));
+      await tester.pumpAndSettle();
+
+      // Begin 180ms exit animation, advance 60ms (~33% exited).
+      await tester.pumpWidget(wrapBanner(alert: null));
+      await tester.pump(const Duration(milliseconds: 60));
+
+      final slideFinder = find.descendant(
+        of: find.byType(InAppAlertBanner),
+        matching: find.byType(SlideTransition),
+      );
+      final midExitSlide = tester.widget<SlideTransition>(slideFinder.first);
+      final midExitY = midExitSlide.position.value.dy;
+      expect(midExitY, greaterThan(-0.7));
+      expect(midExitY, lessThan(0));
+
+      // New alert arrives mid-exit: must resume smoothly from >= midExitY
+      // instead of snapping backward toward -1.0.
+      await tester.pumpWidget(wrapBanner(alert: errorEvent));
+      await tester.pump(const Duration(milliseconds: 16));
+
+      final resumedSlide = tester.widget<SlideTransition>(slideFinder.first);
+      expect(resumedSlide.position.value.dy, greaterThanOrEqualTo(midExitY));
+      await tester.pumpAndSettle();
+      expect(resumedSlide.position.value.dy, 0.0);
+    },
+  );
 }
