@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/agent_display.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
@@ -626,7 +627,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       prompt: prompt,
     );
     if (!ok) {
-      _showFailureSnackBar(
+      showTunnToastForMessenger(
         messenger,
         widget.session.tabActionFailure ??
             'Could not create tab: control channel unavailable',
@@ -642,19 +643,12 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     }
     final ok = await widget.session.selectTab(tab.id);
     if (!ok) {
-      _showFailureSnackBar(
+      showTunnToastForMessenger(
         messenger,
         widget.session.tabActionFailure ??
             'Could not switch tab: control channel unavailable',
       );
     }
-  }
-
-  void _showFailureSnackBar(ScaffoldMessengerState? messenger, String message) {
-    if (messenger == null || !messenger.mounted) {
-      return;
-    }
-    messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _submitNewTab() {

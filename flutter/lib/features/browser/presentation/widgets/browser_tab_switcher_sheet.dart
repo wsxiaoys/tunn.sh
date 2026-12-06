@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
@@ -173,17 +174,15 @@ class TabSwitcherSheet extends StatelessWidget {
     if (url.isEmpty) {
       return;
     }
-    messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text('Closed $label'),
-          action: SnackBarAction(
-            label: 'Undo',
-            onPressed: () => workspace.reopenTab(url: url, index: index),
-          ),
-        ),
-      );
+    showTunnToastForMessenger(
+      messenger,
+      'Closed $label',
+      action: SnackBarAction(
+        label: 'Undo',
+        onPressed: () => workspace.reopenTab(url: url, index: index),
+      ),
+      duration: const Duration(seconds: 4),
+    );
   }
 
   /// Closes every tab. With more than one open, a brief confirmation guards the

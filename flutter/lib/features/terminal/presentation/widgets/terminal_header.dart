@@ -1,3 +1,4 @@
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
@@ -311,12 +312,7 @@ class _CwdLabel extends StatelessWidget {
     if (!context.mounted) {
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Copied path'),
-        duration: Duration(seconds: 1),
-      ),
-    );
+    showTunnToast(context, 'Copied path');
   }
 
   @override

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
+import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:flutter/material.dart';
@@ -204,12 +205,7 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
       return;
     }
     setState(() => _copied = true);
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      const SnackBar(
-        content: Text('Copied contents'),
-        duration: Duration(seconds: 1),
-      ),
-    );
+    showTunnToast(context, 'Copied contents');
     Future<void>.delayed(const Duration(milliseconds: 1500), () {
       if (mounted) {
         setState(() => _copied = false);
