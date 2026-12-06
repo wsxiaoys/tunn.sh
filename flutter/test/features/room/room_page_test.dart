@@ -42,8 +42,7 @@ void main() {
     TerminalWorkspaceController? workspace,
   }) {
     final ws =
-        workspace ??
-        TerminalWorkspaceController(NoNetworkTerminalRepository());
+        workspace ?? TerminalWorkspaceController(NoNetworkTerminalRepository());
     addTearDown(ws.dispose);
     return MaterialApp(
       home: RoomPage(
@@ -124,10 +123,7 @@ void main() {
   Color dotColor(WidgetTester tester, String nodeName) {
     final container = tester.widget<Container>(
       find.descendant(
-        of: find.ancestor(
-          of: find.text(nodeName),
-          matching: find.byType(Card),
-        ),
+        of: find.ancestor(of: find.text(nodeName), matching: find.byType(Card)),
         matching: find.byKey(const ValueKey('node-status-dot')),
       ),
     );
@@ -167,7 +163,9 @@ void main() {
   ) async {
     const node = RoomNode(name: 'laptop', online: true);
     final controller = await readyController(const [node]);
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final workspace = TerminalWorkspaceController(
+      NoNetworkTerminalRepository(),
+    );
     workspace.open(controller.hostFor(node));
 
     await tester.pumpWidget(wrap(controller, workspace: workspace));
@@ -183,7 +181,9 @@ void main() {
   ) async {
     const node = RoomNode(name: 'laptop', online: true);
     final controller = await readyController(const [node]);
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final workspace = TerminalWorkspaceController(
+      NoNetworkTerminalRepository(),
+    );
     workspace.open(controller.hostFor(node));
 
     await tester.pumpWidget(wrap(controller, workspace: workspace));
@@ -205,7 +205,9 @@ void main() {
   ) async {
     const node = RoomNode(name: 'laptop', online: true);
     final controller = await readyController(const [node]);
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final workspace = TerminalWorkspaceController(
+      NoNetworkTerminalRepository(),
+    );
     workspace.open(controller.hostFor(node));
 
     await tester.pumpWidget(wrap(controller, workspace: workspace));
@@ -229,8 +231,9 @@ void main() {
     expect(find.textContaining('No nodes yet'), findsOneWidget);
   });
 
-  testWidgets('the room menu offers Appearance, trusted keys, and lock',
-      (tester) async {
+  testWidgets('the room menu offers Appearance, trusted keys, and lock', (
+    tester,
+  ) async {
     var appearanceOpened = 0;
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
@@ -279,7 +282,10 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: header, matching: find.textContaining('you are meng')),
+      find.descendant(
+        of: header,
+        matching: find.textContaining('you are meng'),
+      ),
       findsOneWidget,
     );
     expect(
@@ -348,7 +354,9 @@ void main() {
     expect(find.byIcon(Icons.info_outline_rounded), findsNothing);
   });
 
-  testWidgets('the room menu disconnects immediately when idle', (tester) async {
+  testWidgets('the room menu disconnects immediately when idle', (
+    tester,
+  ) async {
     var disconnects = 0;
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
@@ -376,7 +384,9 @@ void main() {
   ) async {
     const node = RoomNode(name: 'laptop', online: true);
     final controller = await readyController(const [node]);
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final workspace = TerminalWorkspaceController(
+      NoNetworkTerminalRepository(),
+    );
     workspace.open(controller.hostFor(node));
     var disconnects = 0;
 
@@ -445,8 +455,9 @@ void main() {
     expect(disconnects, 0);
   });
 
-  testWidgets('a node card carries no per-node NAT / edge toggle',
-      (tester) async {
+  testWidgets('a node card carries no per-node NAT / edge toggle', (
+    tester,
+  ) async {
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
     ]);
@@ -463,59 +474,61 @@ void main() {
   });
 
   testWidgets(
-      'a node card ellipsizes a long description and shows a trailing chevron',
-      (tester) async {
-    final controller = await readyController(const [
-      RoomNode(
-        name: 'gpu-box',
-        online: true,
-        platform: 'linux/amd64',
-        note: 'A long description that runs on and on well past the second '
-            'line, clipping mid-sentence without an ellipsis if unhandled',
-      ),
-      RoomNode(name: 'raspberry', online: false),
-    ]);
+    'a node card ellipsizes a long description and shows a trailing chevron',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'gpu-box',
+          online: true,
+          platform: 'linux/amd64',
+          note:
+              'A long description that runs on and on well past the second '
+              'line, clipping mid-sentence without an ellipsis if unhandled',
+        ),
+        RoomNode(name: 'raspberry', online: false),
+      ]);
 
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
+      await tester.pumpWidget(wrap(controller));
+      await tester.pumpAndSettle();
 
-    final onlineCard = find.ancestor(
-      of: find.text('gpu-box'),
-      matching: find.byType(Card),
-    );
-    final description = tester.widget<Text>(
-      find.descendant(
-        of: onlineCard,
-        matching: find.textContaining('linux/amd64'),
-      ),
-    );
-    // The description caps at two lines and truncates cleanly with an ellipsis,
-    // rather than hard-clipping mid-word.
-    expect(description.maxLines, 2);
-    expect(description.overflow, TextOverflow.ellipsis);
+      final onlineCard = find.ancestor(
+        of: find.text('gpu-box'),
+        matching: find.byType(Card),
+      );
+      final description = tester.widget<Text>(
+        find.descendant(
+          of: onlineCard,
+          matching: find.textContaining('linux/amd64'),
+        ),
+      );
+      // The description caps at two lines and truncates cleanly with an ellipsis,
+      // rather than hard-clipping mid-word.
+      expect(description.maxLines, 2);
+      expect(description.overflow, TextOverflow.ellipsis);
 
-    // A tappable (online) node reads as a disclosure row.
-    expect(
-      find.descendant(
-        of: onlineCard,
-        matching: find.byIcon(Icons.chevron_right_rounded),
-      ),
-      findsOneWidget,
-    );
+      // A tappable (online) node reads as a disclosure row.
+      expect(
+        find.descendant(
+          of: onlineCard,
+          matching: find.byIcon(Icons.chevron_right_rounded),
+        ),
+        findsOneWidget,
+      );
 
-    // An offline node opens nothing, so it carries no chevron.
-    final offlineCard = find.ancestor(
-      of: find.text('raspberry'),
-      matching: find.byType(Card),
-    );
-    expect(
-      find.descendant(
-        of: offlineCard,
-        matching: find.byIcon(Icons.chevron_right_rounded),
-      ),
-      findsNothing,
-    );
-  });
+      // An offline node opens nothing, so it carries no chevron.
+      final offlineCard = find.ancestor(
+        of: find.text('raspberry'),
+        matching: find.byType(Card),
+      );
+      expect(
+        find.descendant(
+          of: offlineCard,
+          matching: find.byIcon(Icons.chevron_right_rounded),
+        ),
+        findsNothing,
+      );
+    },
+  );
 
   testWidgets('carries no Browser entry or AppBar action', (tester) async {
     final controller = await readyController(const [
@@ -621,10 +634,14 @@ void main() {
 
         // Flat urgency ordering: blocked -> error -> done -> working -> idle.
         final blkY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-blk')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:laptop:t-blk')),
+            )
             .dy;
         final errY = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:laptop:t-err')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:laptop:t-err')),
+            )
             .dy;
         final doneY = tester
             .getTopLeft(find.byKey(const ValueKey('room-agent-row:gpu:t-done')))
@@ -731,13 +748,19 @@ void main() {
         await tester.pumpAndSettle();
 
         final a9Y = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:alpha:tab-9')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:alpha:tab-9')),
+            )
             .dy;
         final z1Y = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-1')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:zebra:tab-1')),
+            )
             .dy;
         final z2Y = tester
-            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-2')))
+            .getTopLeft(
+              find.byKey(const ValueKey('room-agent-row:zebra:tab-2')),
+            )
             .dy;
         expect(a9Y, lessThan(z1Y));
         expect(z1Y, lessThan(z2Y));
@@ -808,7 +831,7 @@ void main() {
     );
 
     testWidgets(
-      'combines workspace label and tab label in agent row title with node name subtitle',
+      'renders agent rows with title primary line and WorkspaceNodeTag subtitle',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -853,14 +876,24 @@ void main() {
           const ValueKey('room-agent-row:laptop:w1:p0'),
         );
         expect(
-          find.descendant(of: numberedRow, matching: find.text('backend/1')),
+          find.descendant(of: numberedRow, matching: find.text('1')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: numberedRow, matching: find.text('backend')),
           findsOneWidget,
         );
         expect(
           find.descendant(of: numberedRow, matching: find.text('laptop')),
           findsOneWidget,
         );
+        expect(
+          find.descendant(of: numberedRow, matching: find.textContaining('/')),
+          findsNothing,
+        );
 
+        // When workspaceLabel matches title, subtitle omits the duplicate
+        // workspace label and renders only the node tag chip.
         final sameLabelRow = find.byKey(
           const ValueKey('room-agent-row:laptop:w2:p0'),
         );
