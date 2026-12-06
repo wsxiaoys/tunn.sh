@@ -92,12 +92,13 @@ void main() {
       expect(tester.getRect(fade).right, lessThanOrEqualTo(toggleRect.left));
       expect(toggleRect.right, lessThanOrEqualTo(390));
 
-      // Esc, Tab, ^C, Ctrl, Alt, Upload, Paste, Up, Down — in that order, each
-      // reachable by scrolling right, none narrowed below its natural minimum
-      // (the text and icon keys are 44pt wide).
+      // Esc, Tab, Enter, ^C, Ctrl, Alt, Upload, Paste, Up, Down — in that
+      // order, each reachable by scrolling right, none narrowed below its
+      // natural minimum (the text and icon keys are 44pt wide).
       final order = <Finder>[
         find.text('Esc'),
         find.text('Tab'),
+        find.byIcon(Icons.keyboard_return_rounded),
         find.text('^C'),
         find.text('Ctrl'),
         find.text('Alt'),
@@ -230,7 +231,7 @@ void main() {
 
     await tester.pumpWidget(buildBar(controller, focusNode));
 
-    await tester.drag(find.byType(Scrollable), const Offset(-160, 0));
+    await tester.drag(find.byType(Scrollable), const Offset(-220, 0));
     await tester.pumpAndSettle();
 
     // The bar drops the Upload key entirely, and the strip still runs
@@ -308,6 +309,30 @@ void main() {
     await tester.pump();
     // The release after a long press sends nothing more.
     expect(session.sent.map(String.fromCharCodes), ['\t', '\x1b[Z']);
+  });
+
+  testWidgets('Enter sends CR and keeps soft keyboard hidden in input line mode', (
+    tester,
+  ) async {
+    usePhoneViewport(tester);
+    final session = TrackableTerminalSession();
+    final controller = TerminalSessionController(
+      host: buildHost('ovis-enter'),
+      repository: ImmediateTerminalRepository(session),
+    );
+    addTearDown(controller.dispose);
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+    await tester.runAsync(controller.connect);
+
+    await tester.pumpWidget(
+      buildBar(controller, focusNode, inputLineActive: true),
+    );
+
+    await tester.tap(find.byKey(keyboardBarEnterKey));
+    await tester.pump();
+    expect(session.sent.map(String.fromCharCodes), ['\r']);
+    expect(focusNode.hasFocus, isFalse);
   });
 
   testWidgets(
@@ -862,13 +887,20 @@ void main() {
       await tester.pump();
       expect(opened, 1);
 
-      // Expanded, its left edge lines up with ^C directly underneath.
+      // Expanded, its left edge lines up with Enter directly underneath.
       await tester.tap(find.byKey(keyboardBarToggleKey));
       await tester.pumpAndSettle();
-      final ctrlC = tester.getRect(keycapOf('^C'));
+      final enterKeycap = tester.getRect(
+        find
+            .descendant(
+              of: find.byKey(keyboardBarEnterKey),
+              matching: find.byType(Container),
+            )
+            .first,
+      );
       final expanded = tester.getRect(button);
-      expect((expanded.left - ctrlC.left).abs(), lessThan(0.5));
-      expect(expanded.height, ctrlC.height);
+      expect((expanded.left - enterKeycap.left).abs(), lessThan(0.5));
+      expect(expanded.height, enterKeycap.height);
 
       // A TermState update still redraws the keycap's count live.
       controller.setTabs(const [

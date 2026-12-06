@@ -73,6 +73,7 @@ enum TerminalKeyboardAction {
   dash,
   paste,
   upload,
+  enter,
   functionKeys,
 }
 
@@ -141,6 +142,7 @@ class TerminalKeyboardItem {
 const defaultTerminalKeyboardActions = [
   TerminalKeyboardAction.escape,
   TerminalKeyboardAction.tab,
+  TerminalKeyboardAction.enter,
   TerminalKeyboardAction.controlC,
   TerminalKeyboardAction.control,
   TerminalKeyboardAction.alt,
@@ -247,10 +249,10 @@ const preTrackingTerminalKeyboardActionNames = <String>{
 
 const defaultTerminalKeyboardItems = [
   // Order matters: the collapsed strip shows these primary keys, in this
-  // order, and must fit a phone without scrolling: Esc, Tab, ^C, Ctrl, Alt,
-  // Upload, Paste, then Up / Down.
+  // order: Esc, Tab, Enter, ^C, Ctrl, Alt, Upload, Paste, then Up / Down.
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.enter),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.alt),
@@ -381,6 +383,7 @@ extension TerminalKeyboardActionDetails on TerminalKeyboardAction {
     TerminalKeyboardAction.dash => '-',
     TerminalKeyboardAction.paste => 'Paste',
     TerminalKeyboardAction.upload => 'Upload',
+    TerminalKeyboardAction.enter => 'Enter',
     TerminalKeyboardAction.functionKeys => 'Fn',
   };
 }
