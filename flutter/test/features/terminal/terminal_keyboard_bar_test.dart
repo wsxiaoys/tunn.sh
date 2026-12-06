@@ -92,17 +92,17 @@ void main() {
       expect(tester.getRect(fade).right, lessThanOrEqualTo(toggleRect.left));
       expect(toggleRect.right, lessThanOrEqualTo(390));
 
-      // Esc, Tab, Enter, ^C, Ctrl, Alt, Upload, Paste, Up, Down — in that
+      // Esc, Tab, Upload, Enter, ^C, Ctrl, Alt, Paste, Up, Down — in that
       // order, each reachable by scrolling right, none narrowed below its
       // natural minimum (the text and icon keys are 44pt wide).
       final order = <Finder>[
         find.text('Esc'),
         find.text('Tab'),
+        find.byIcon(Icons.upload_file_rounded),
         find.byIcon(Icons.keyboard_return_rounded),
         find.text('^C'),
         find.text('Ctrl'),
         find.text('Alt'),
-        find.byIcon(Icons.upload_file_rounded),
         find.byIcon(Icons.content_paste_rounded),
         find.byIcon(Icons.keyboard_arrow_up_rounded),
         find.byIcon(Icons.keyboard_arrow_down_rounded),
@@ -176,7 +176,7 @@ void main() {
     },
   );
 
-  testWidgets('Paste sits right of Upload, and Upload fires its callback', (
+  testWidgets('Upload sits right of Tab, and fires its callback', (
     tester,
   ) async {
     usePhoneViewport(tester);
@@ -193,18 +193,20 @@ void main() {
       buildBar(controller, focusNode, onUpload: () => uploads += 1),
     );
 
-    // The strip scrolls, so bring the Upload / Paste pair fully into view.
-    await tester.drag(find.byType(Scrollable), const Offset(-160, 0));
-    await tester.pumpAndSettle();
-
-    final paste = find.byIcon(Icons.content_paste_rounded);
+    final tab = find.byKey(keyboardBarTabKey);
     final upload = find.byIcon(Icons.upload_file_rounded);
-    expect(paste, findsOneWidget);
+    final enter = find.byKey(keyboardBarEnterKey);
+    expect(tab, findsOneWidget);
     expect(upload, findsOneWidget);
+    expect(enter, findsOneWidget);
     // Upload is an icon key, so it keeps the 44pt icon-key minimum width and
-    // sits immediately to the left of Paste.
+    // sits immediately between Tab and Enter — visible without scrolling.
     expect(
-      tester.getRect(paste).left,
+      tester.getRect(upload).left,
+      greaterThanOrEqualTo(tester.getRect(tab).right),
+    );
+    expect(
+      tester.getRect(enter).left,
       greaterThanOrEqualTo(tester.getRect(upload).right),
     );
     final keycap = find
