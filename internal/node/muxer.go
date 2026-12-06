@@ -124,6 +124,21 @@ type protoUnit interface {
 	UnitID() string
 }
 
+// protoPixelResizer is an optional capability on a protoStream that accepts
+// character cell pixel dimensions alongside column and row counts.
+type protoPixelResizer interface {
+	ResizePixels(cols, rows, cellW, cellH uint16) error
+}
+
+// protoFocuser is an optional capability on a protoStream for terminal cores
+// with dynamic multi-client block ownership (e.g. rex). Focus claims ownership
+// when the client gains focus; Blur releases ownership so another connected
+// client (such as a desktop app) can reclaim its geometry.
+type protoFocuser interface {
+	Focus() error
+	Blur() error
+}
+
 // protoSource is a provider capability for cores that supply a framed terminal
 // stream directly in-process instead of an interactive CLI client to exec.
 type protoSource interface {

@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -290,5 +291,113 @@ func readCtrlUntil(r io.Reader, marker string, timeout time.Duration) (string, e
 		return res.out, res.err
 	case <-time.After(timeout):
 		return "", fmt.Errorf("timeout waiting for %q", marker)
+	}
+}
+
+type fakeFocusStream struct {
+	*fakeProtoStream
+	focusCount int
+	blurCount  int
+}
+
+func (f *fakeFocusStream) Focus() error {
+	f.mu.Lock()
+	f.focusCount++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeFocusStream) Blur() error {
+	f.mu.Lock()
+	f.blurCount++
+	f.mu.Unlock()
+	return nil
+}
+
+// TestCtrlFocusAndBlur verifies {"op":"focus"} and {"op":"blur"} return {} as a
+// no-op when no shell or protoFocuser is active, and invoke Focus/Blur when a
+// protoFocuser stream is active.
+func TestCtrlFocusAndBlur(t *testing.T) {
+	// No shell: both ops return {} cleanly.
+	cc := openCtrl(t, newCtrlServer(t))
+	if got := cc.send(t, `{"op":"focus"}`); got != `{}` {
+		t.Fatalf("focus with no shell = %q, want {}", got)
+	}
+	if got := cc.send(t, `{"op":"blur"}`); got != `{}` {
+		t.Fatalf("blur with no shell = %q, want {}", got)
+	}
+
+	// Active protoFocuser stream wired through connState -> serveCtrl.
+	st := &fakeFocusStream{fakeProtoStream: newFakeProtoStream("block:1")}
+	defer st.Close()
+	sess := &session{proto: st}
+	cs := &connState{}
+	cs.setShell(sess)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go serveCtrl(c2, cs)
+
+	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	if got := client.send(t, `{"op":"focus"}`); got != `{}` {
+		t.Fatalf("focus reply = %q, want {}", got)
+	}
+	if got := client.send(t, `{"op":"blur"}`); got != `{}` {
+		t.Fatalf("blur reply = %q, want {}", got)
+	}
+	st.mu.Lock()
+	fc, bc := st.focusCount, st.blurCount
+	st.mu.Unlock()
+	if fc != 1 || bc != 1 {
+		t.Fatalf("focus/blur counts = (%d, %d), want (1, 1)", fc, bc)
+	}
+}
+
+// TestSessionStateRetainsTabsOnTransientError verifies that session.state()
+// preserves the last good tab list when muxerTabs returns a transient error
+// (avoiding a 0-tab flash), and clears it when muxerTabs succeeds with 0 tabs.
+func TestSessionStateRetainsTabsOnTransientError(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.addSession(&fakeRexSession{
+		SessionID: "session:1",
+		Blocks: []*fakeRexBlock{
+			{BlockID: "block:1", Label: "one"},
+			{BlockID: "block:2", Label: "two"},
+		},
+	})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+
+	srv := newInnerServer(hostKey(t), "rex attach")
+	sess := &session{srv: srv, selectedUnit: "block:1"}
+
+	st1 := sess.state()
+	if st1.Muxer != "rex" || len(st1.Tabs) != 2 {
+		t.Fatalf("initial state = (%q, %d tabs), want (rex, 2)", st1.Muxer, len(st1.Tabs))
+	}
+
+	// Point REX_SERVER at a nonexistent socket to simulate a transient error.
+	withEnviron(t, []string{"REX_SERVER=unix://" + filepath.Join(t.TempDir(), "down.sock")})
+	sess.mu.Lock()
+	sess.selectedUnit = "block:2"
+	sess.mu.Unlock()
+	stTransient := sess.state()
+	if stTransient.Muxer != "rex" || len(stTransient.Tabs) != 2 {
+		t.Fatalf("state on transient error = (%q, %d tabs), want cached 2 tabs", stTransient.Muxer, len(stTransient.Tabs))
+	}
+	if !stTransient.Tabs[1].Active || stTransient.Tabs[0].Active {
+		t.Errorf("cached tabs Active did not reflect selectedUnit=block:2: %+v", stTransient.Tabs)
+	}
+
+	// When the server legitimately reports 0 blocks (err == nil), tabs clear to 0.
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	if _, err := (rexMuxer{}).CloseTab(context.Background(), muxQuery{unit: "block:1"}, "block:1"); err != nil {
+		t.Fatalf("CloseTab 1: %v", err)
+	}
+	if _, err := (rexMuxer{}).CloseTab(context.Background(), muxQuery{unit: "block:2"}, "block:2"); err != nil {
+		t.Fatalf("CloseTab 2: %v", err)
+	}
+	stEmpty := sess.state()
+	if stEmpty.Muxer != "rex" || len(stEmpty.Tabs) != 0 {
+		t.Fatalf("state after closing all blocks = (%q, %d tabs), want (rex, 0)", stEmpty.Muxer, len(stEmpty.Tabs))
 	}
 }

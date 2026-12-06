@@ -42,9 +42,10 @@ func (c *connState) state() TermState {
 	s := c.shell
 	c.mu.Unlock()
 	if s == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+		t := term{}
+		ctx, cancel := context.WithTimeout(context.Background(), termSampleBudget(t))
 		defer cancel()
-		return termState(ctx, term{})
+		return termState(ctx, t)
 	}
 	return s.state()
 }
@@ -61,11 +62,41 @@ func (c *connState) tabAction(action, id, workspace, harness string) error {
 	return s.tabAction(action, id, workspace, harness)
 }
 
+// focus notifies the active shell's protoStream (if any) that the client
+// gained focus. It is a no-op when no shell or protoFocuser is active.
+func (c *connState) focus() error {
+	c.mu.Lock()
+	s := c.shell
+	c.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return s.focus()
+}
+
+// blur notifies the active shell's protoStream (if any) that the client lost
+// focus. It is a no-op when no shell or protoFocuser is active.
+func (c *connState) blur() error {
+	c.mu.Lock()
+	s := c.shell
+	c.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return s.blur()
+}
+
 // ctrlProvider is the terminal backing a JSON-lines control stream: either an
 // SSH connection's connState or a web session's webCtrl.
 type ctrlProvider interface {
 	state() TermState
 	tabAction(action, id, workspace, harness string) error
+}
+
+// ctrlFocuser is an optional capability on ctrlProvider for focus/blur signals.
+type ctrlFocuser interface {
+	focus() error
+	blur() error
 }
 
 // ctrlMaxLine bounds one control request line (64 KiB).
@@ -112,6 +143,30 @@ func serveCtrl(rw io.ReadWriteCloser, p ctrlProvider) {
 				continue
 			}
 			if !writeCtrl(rw, p.state()) {
+				return
+			}
+		case "focus":
+			if f, ok := p.(ctrlFocuser); ok {
+				if err := f.focus(); err != nil {
+					if !writeCtrl(rw, map[string]string{"error": err.Error()}) {
+						return
+					}
+					continue
+				}
+			}
+			if !writeCtrl(rw, struct{}{}) {
+				return
+			}
+		case "blur":
+			if f, ok := p.(ctrlFocuser); ok {
+				if err := f.blur(); err != nil {
+					if !writeCtrl(rw, map[string]string{"error": err.Error()}) {
+						return
+					}
+					continue
+				}
+			}
+			if !writeCtrl(rw, struct{}{}) {
 				return
 			}
 		default:

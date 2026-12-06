@@ -93,6 +93,12 @@ type session struct {
 	// Chat view that follows it — move with the pick. Empty means no pick yet.
 	// Guarded by mu.
 	selectedUnit string
+
+	// lastMuxer and lastTabs retain the most recent successful muxer tab list
+	// so a transient muxerTabs error during state() does not flash 0 tabs.
+	// Guarded by mu.
+	lastMuxer string
+	lastTabs  []Tab
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
@@ -132,7 +138,7 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 		case "window-change":
 			var w struct{ Cols, Rows, Width, Height uint32 }
 			if ssh.Unmarshal(req.Payload, &w) == nil {
-				s.resize(w.Cols, w.Rows)
+				s.resizePixels(w.Cols, w.Rows, w.Width, w.Height)
 			}
 			_ = req.Reply(true, nil)
 		case "signal":
@@ -657,14 +663,19 @@ func (s *session) runProto(src protoSource) {
 				}
 			}
 		}
-		var cols, rows uint16
+		var cols, rows, cellW, cellH uint16
 		if s.pty != nil && s.pty.Cols > 0 && s.pty.Rows > 0 {
 			cols, rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
+			cellW, cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
 		}
 		s.mu.Unlock()
 
 		if cols > 0 && rows > 0 {
-			_ = stream.Resize(cols, rows)
+			if pr, ok := stream.(protoPixelResizer); ok && cellW > 0 && cellH > 0 {
+				_ = pr.ResizePixels(cols, rows, cellW, cellH)
+			} else {
+				_ = stream.Resize(cols, rows)
+			}
 		}
 
 		// Build any attach/switch preamble (terminal reset + screen replay or
@@ -1018,14 +1029,65 @@ func (s *session) term() term {
 // state is this session's TermState, for the control channel's "state"
 // request: the status sample, the working directory, and the muxer's tabs. A
 // fresh session that has not started yet reports just the sample. termState
-// may run for up to stateTimeout, so ptmxMu (not mu) is held across it to
-// keep runPty from closing the pty fd underneath.
+// may run for up to the muxer's sampling budget, so ptmxMu (not mu) is held
+// across it to keep runPty from closing the pty fd underneath.
 func (s *session) state() TermState {
 	s.ptmxMu.RLock()
 	defer s.ptmxMu.RUnlock()
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+	t := s.term()
+	ctx, cancel := context.WithTimeout(context.Background(), termSampleBudget(t))
 	defer cancel()
-	return termState(ctx, s.term())
+	st, tabsOK := termStateResult(ctx, t)
+	s.mu.Lock()
+	if tabsOK {
+		s.lastMuxer = st.Muxer
+		s.lastTabs = cloneTabs(st.Tabs)
+	} else if st.Muxer != "" && st.Muxer == s.lastMuxer && len(s.lastTabs) > 0 {
+		cached := cloneTabs(s.lastTabs)
+		if t.unit != "" {
+			for i := range cached {
+				cached[i].Active = cached[i].ID == t.unit
+			}
+		}
+		st.Tabs = cached
+	}
+	s.mu.Unlock()
+	return st
+}
+
+func cloneTabs(tabs []Tab) []Tab {
+	if len(tabs) == 0 {
+		return nil
+	}
+	out := make([]Tab, len(tabs))
+	copy(out, tabs)
+	for i := range out {
+		if out[i].Status != nil {
+			st := *out[i].Status
+			out[i].Status = &st
+		}
+	}
+	return out
+}
+
+func (s *session) focus() error {
+	s.mu.Lock()
+	ps := s.proto
+	s.mu.Unlock()
+	if f, ok := ps.(protoFocuser); ok {
+		return f.Focus()
+	}
+	return nil
+}
+
+func (s *session) blur() error {
+	s.mu.Lock()
+	ps := s.proto
+	s.mu.Unlock()
+	if f, ok := ps.(protoFocuser); ok {
+		return f.Blur()
+	}
+	return nil
 }
 
 // tabAction drives the tab action on this session's muxer, or fails when
@@ -1124,22 +1186,49 @@ func startPty(cmd *exec.Cmd, ws *pty.Winsize) (*os.File, error) {
 	return ptmx, nil
 }
 
+func cellPixelSize(cols, rows, width, height uint32) (uint16, uint16) {
+	if cols == 0 || rows == 0 || width == 0 || height == 0 {
+		return 0, 0
+	}
+	cw := width / cols
+	ch := height / rows
+	if cw == 0 || ch == 0 || cw > 0xffff || ch > 0xffff {
+		return 0, 0
+	}
+	return uint16(cw), uint16(ch)
+}
+
 func (s *session) resize(cols, rows uint32) {
+	s.resizePixels(cols, rows, 0, 0)
+}
+
+func (s *session) resizePixels(cols, rows, width, height uint32) {
 	if cols == 0 || rows == 0 {
 		return
 	}
 	s.mu.Lock()
 	if s.pty != nil {
 		s.pty.Cols, s.pty.Rows = cols, rows
+		s.pty.Width, s.pty.H = width, height
 	}
 	ptmx := s.ptmx
 	ps := s.proto
 	s.mu.Unlock()
 	if ptmx != nil {
-		_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+		_ = pty.Setsize(ptmx, &pty.Winsize{
+			Cols: uint16(cols),
+			Rows: uint16(rows),
+			X:    uint16(width),
+			Y:    uint16(height),
+		})
 	}
 	if ps != nil {
-		_ = ps.Resize(uint16(cols), uint16(rows))
+		cellW, cellH := cellPixelSize(cols, rows, width, height)
+		if pr, ok := ps.(protoPixelResizer); ok && cellW > 0 && cellH > 0 {
+			_ = pr.ResizePixels(uint16(cols), uint16(rows), cellW, cellH)
+		} else {
+			_ = ps.Resize(uint16(cols), uint16(rows))
+		}
 	}
 }
 
