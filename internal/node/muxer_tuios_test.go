@@ -422,7 +422,7 @@ func TestTuiosFocusedCwd(t *testing.T) {
 }
 
 // TestTuiosTabActions pins the argv each tab action issues: focus-window for a
-// select, new-window (session- and workspace-scoped, harness after --) for a
+// select, new-window (session- and cwd-scoped, harness after --) for a
 // new, and close-window for a close.
 func TestTuiosTabActions(t *testing.T) {
 	work := t.TempDir()

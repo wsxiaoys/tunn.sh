@@ -934,6 +934,30 @@ func TestRexStreamReplayFallbackNotice(t *testing.T) {
 			t.Errorf("Replay(format error) = %q, want %q", string(got), rexAttachNotice)
 		}
 	})
+
+	t.Run("format_rpc_canceled_ctx_returns_error", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		ctrl := dialFakeRexControl(t, func(string, map[string]any) (any, any) {
+			close(entered)
+			<-release
+			return nil, map[string]any{"code": "canceled", "message": "aborted"}
+		})
+		t.Cleanup(func() { close(release) })
+		rs := &rexStream{ctrl: ctrl, sessionID: "session:1", blockID: "block:1"}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-entered
+			cancel()
+		}()
+		got, err := rs.Replay(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Replay(canceled during format) err = %v, want context.Canceled", err)
+		}
+		if len(got) != 0 {
+			t.Errorf("Replay(canceled during format) bytes = %q, want empty", string(got))
+		}
+	})
 }
 
 type ctxBlockingProtoSource struct {
