@@ -3,9 +3,90 @@ import Foundation
 import XCTest
 
 final class AlertEnvelopeTests: XCTestCase {
-  private struct GoldenVector: Decodable {
-    let hostSeed: String
-    let recipientSeed: String
+  private struct EnvelopeVectors: Decodable {
+    let version: Int
+    let identities: Identities
+    let alertEnvelope: AlertEnvelopeSection
+
+    enum CodingKeys: String, CodingKey {
+      case version
+      case identities
+      case alertEnvelope = "alert_envelope"
+    }
+  }
+
+  private struct Identities: Decodable {
+    let host: HostIdentity
+    let recipient: RecipientIdentity
+    let otherRecipient: RecipientIdentity
+
+    enum CodingKeys: String, CodingKey {
+      case host
+      case recipient
+      case otherRecipient = "other_recipient"
+    }
+  }
+
+  private struct HostIdentity: Decodable {
+    let seed: String
+    let ed25519Pub: String
+    let sshPub: String
+
+    enum CodingKeys: String, CodingKey {
+      case seed
+      case ed25519Pub = "ed25519_pub"
+      case sshPub = "ssh_pub"
+    }
+  }
+
+  private struct RecipientIdentity: Decodable {
+    let seed: String
+    let ed25519Pub: String
+    let sshPub: String
+    let fingerprint: String
+    let x25519PrivUnclamped: String
+    let x25519Pub: String
+
+    enum CodingKeys: String, CodingKey {
+      case seed
+      case ed25519Pub = "ed25519_pub"
+      case sshPub = "ssh_pub"
+      case fingerprint
+      case x25519PrivUnclamped = "x25519_priv_unclamped"
+      case x25519Pub = "x25519_pub"
+    }
+  }
+
+  private struct AlertEnvelopeSection: Decodable {
+    let domainPrefix: String
+    let dekInfo: String
+    let valid: [ValidAlertVector]
+    let invalid: [InvalidAlertVector]
+
+    enum CodingKeys: String, CodingKey {
+      case domainPrefix = "domain_prefix"
+      case dekInfo = "dek_info"
+      case valid
+      case invalid
+    }
+  }
+
+  private struct ExpectedPresentation: Decodable {
+    let title: String
+    let subtitle: String
+    let body: String
+    let threadID: String
+
+    enum CodingKeys: String, CodingKey {
+      case title
+      case subtitle
+      case body
+      case threadID = "thread_id"
+    }
+  }
+
+  private struct ValidAlertVector: Decodable {
+    let name: String
     let roomID: String
     let nodeName: String
     let id: String
@@ -13,10 +94,11 @@ final class AlertEnvelopeTests: XCTestCase {
     let ct: String
     let sig: String
     let keys: [String: String]
+    let expectedAgent: PushAlertAgent
+    let expectedPresentation: ExpectedPresentation
 
     enum CodingKeys: String, CodingKey {
-      case hostSeed = "host_seed"
-      case recipientSeed = "recipient_seed"
+      case name
       case roomID = "room_id"
       case nodeName = "node_name"
       case id
@@ -24,117 +106,176 @@ final class AlertEnvelopeTests: XCTestCase {
       case ct
       case sig
       case keys
+      case expectedAgent = "expected_agent"
+      case expectedPresentation = "expected_presentation"
     }
   }
 
-  private func loadGoldenFixture() throws -> (GoldenVector, PushAlertEnvelope, SharedPushKeychain) {
+  private struct InvalidAlertVector: Decodable {
+    let name: String
+    let reason: String
+    let roomID: String
+    let nodeName: String
+    let id: String
+    let ct: String
+    let sig: String
+    let keys: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+      case name
+      case reason
+      case roomID = "room_id"
+      case nodeName = "node_name"
+      case id
+      case ct
+      case sig
+      case keys
+    }
+  }
+
+  private func loadVectors() throws -> EnvelopeVectors {
     let testFileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = testFileURL
       .deletingLastPathComponent() // RunnerTests
       .deletingLastPathComponent() // ios
       .deletingLastPathComponent() // flutter
       .deletingLastPathComponent() // repo root
-    let fixtureURL = repoRoot.appendingPathComponent("internal/proto/testdata/alert_envelope.json")
+    let fixtureURL = repoRoot.appendingPathComponent("testdata/envelopes/vectors.json")
     let data = try Data(contentsOf: fixtureURL)
-    let vec = try JSONDecoder().decode(GoldenVector.self, from: data)
+    return try JSONDecoder().decode(EnvelopeVectors.self, from: data)
+  }
 
-    guard let recipSeed = hexDecode(vec.recipientSeed, expectedBytes: 32) else {
-      XCTFail("invalid recipient_seed hex")
-      throw NSError(domain: "AlertEnvelopeTests", code: 1)
-    }
-    guard let hostSeed = hexDecode(vec.hostSeed, expectedBytes: 32) else {
-      XCTFail("invalid host_seed hex")
-      throw NSError(domain: "AlertEnvelopeTests", code: 2)
-    }
-
-    // Recipient X25519 private scalar = SHA512(recipient_seed)[0..<32], unclamped.
-    let recipScalar = Data(SHA512.hash(data: recipSeed)).prefix(32)
-    let hostPriv = try Curve25519.Signing.PrivateKey(rawRepresentation: hostSeed)
-    let hostPub = hostPriv.publicKey.rawRepresentation
-
-    let keychain = SharedPushKeychain(
-      x25519Priv: hexEncode(Data(recipScalar)),
-      roomID: vec.roomID,
-      nodes: [vec.nodeName: hexEncode(hostPub)]
+  private func makeKeychain(from vectors: EnvelopeVectors) -> SharedPushKeychain {
+    let firstValid = vectors.alertEnvelope.valid[0]
+    return SharedPushKeychain(
+      x25519Priv: vectors.identities.recipient.x25519PrivUnclamped,
+      roomID: firstValid.roomID,
+      nodes: [firstValid.nodeName: vectors.identities.host.ed25519Pub]
     )
-    let envelope = PushAlertEnvelope(
-      room: vec.roomID,
-      node: vec.nodeName,
-      id: vec.id,
-      ct: vec.ct,
-      sig: vec.sig,
-      keys: vec.keys
-    )
-    return (vec, envelope, keychain)
   }
 
   private func hexEncode(_ data: Data) -> String {
     data.map { String(format: "%02x", $0) }.joined()
   }
 
-  func testGoldenVectorOpens() throws {
-    let (_, envelope, keychain) = try loadGoldenFixture()
-    let presentation = openAlert(envelope: envelope, keychain: keychain)
-    XCTAssertNotNil(presentation)
-    guard let presentation = presentation else { return }
+  func testIdentityDerivationsMatchGoldenFixture() throws {
+    let vectors = try loadVectors()
 
-    // The golden vector has no `app` field, so title is just the node name.
-    XCTAssertEqual(presentation.title, "mac-studio")
-    XCTAssertEqual(presentation.subtitle, "Permission required")
-    XCTAssertEqual(presentation.body, "fix bug")
-    XCTAssertEqual(presentation.threadIdentifier, "mac-studio:pane-1")
-    XCTAssertEqual(presentation.agent.tab, "pane-1")
-    XCTAssertEqual(presentation.agent.state, "blocked")
-    XCTAssertEqual(presentation.agent.kind, "permission")
-    XCTAssertEqual(presentation.agent.workspace, "ws-1")
-    XCTAssertEqual(presentation.agent.workspaceLabel, "api")
-    XCTAssertEqual(presentation.target["node"], "mac-studio")
-    XCTAssertEqual(presentation.target["tab"], "pane-1")
-    XCTAssertEqual(presentation.target["state"], "blocked")
-    XCTAssertEqual(presentation.target["since"], "2026-12-04T12:00:00Z")
-  }
-
-  func testTamperedCTRejected() throws {
-    let (_, envelope, keychain) = try loadGoldenFixture()
-    guard var ctBytes = Data(base64Encoded: envelope.ct), !ctBytes.isEmpty else {
-      XCTFail("golden ct is not valid base64")
+    guard let hostSeed = hexDecode(vectors.identities.host.seed, expectedBytes: 32) else {
+      XCTFail("invalid host seed hex")
       return
     }
-    ctBytes[ctBytes.count - 1] ^= 0x01
-    let tampered = PushAlertEnvelope(
-      room: envelope.room,
-      node: envelope.node,
-      id: envelope.id,
-      ct: ctBytes.base64EncodedString(),
-      sig: envelope.sig,
-      keys: envelope.keys
-    )
-    XCTAssertNil(openAlert(envelope: tampered, keychain: keychain))
+    let hostPriv = try Curve25519.Signing.PrivateKey(rawRepresentation: hostSeed)
+    XCTAssertEqual(hexEncode(hostPriv.publicKey.rawRepresentation), vectors.identities.host.ed25519Pub)
+
+    let recipients: [(String, RecipientIdentity)] = [
+      ("recipient", vectors.identities.recipient),
+      ("other_recipient", vectors.identities.otherRecipient),
+    ]
+    for (label, recip) in recipients {
+      guard let seed = hexDecode(recip.seed, expectedBytes: 32) else {
+        XCTFail("invalid \(label) seed hex")
+        return
+      }
+      let signingPriv = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+      XCTAssertEqual(
+        hexEncode(signingPriv.publicKey.rawRepresentation),
+        recip.ed25519Pub,
+        "\(label) ed25519_pub mismatch"
+      )
+
+      let unclamped = Data(SHA512.hash(data: seed).prefix(32))
+      XCTAssertEqual(
+        hexEncode(unclamped),
+        recip.x25519PrivUnclamped,
+        "\(label) x25519_priv_unclamped mismatch"
+      )
+
+      let kaPriv = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: unclamped)
+      XCTAssertEqual(
+        hexEncode(kaPriv.publicKey.rawRepresentation),
+        recip.x25519Pub,
+        "\(label) x25519_pub mismatch"
+      )
+    }
   }
 
-  func testUnknownNodeRejected() throws {
-    let (_, envelope, keychain) = try loadGoldenFixture()
-    let unknownNode = PushAlertEnvelope(
-      room: envelope.room,
-      node: "untrusted-host",
-      id: envelope.id,
-      ct: envelope.ct,
-      sig: envelope.sig,
-      keys: envelope.keys
-    )
-    XCTAssertNil(openAlert(envelope: unknownNode, keychain: keychain))
+  func testValidAlertVectorsOpenAndRoundTripUserInfo() throws {
+    let vectors = try loadVectors()
+    let keychain = makeKeychain(from: vectors)
+    XCTAssertGreaterThanOrEqual(vectors.alertEnvelope.valid.count, 3)
+
+    for vec in vectors.alertEnvelope.valid {
+      let envelope = PushAlertEnvelope(
+        room: vec.roomID,
+        node: vec.nodeName,
+        id: vec.id,
+        ct: vec.ct,
+        sig: vec.sig,
+        keys: vec.keys
+      )
+
+      // Verify PushAlertEnvelope.from(userInfo:) for both Dictionary and Data forms.
+      let dictPayload: [String: Any] = [
+        "room": vec.roomID,
+        "node": vec.nodeName,
+        "id": vec.id,
+        "ct": vec.ct,
+        "sig": vec.sig,
+        "keys": vec.keys,
+      ]
+      let fromDict = PushAlertEnvelope.from(userInfo: ["tunn": dictPayload])
+      XCTAssertEqual(fromDict, envelope, "from(userInfo: dict) failed for \(vec.name)")
+
+      let jsonData = try JSONEncoder().encode(envelope)
+      let fromData = PushAlertEnvelope.from(userInfo: ["tunn": jsonData])
+      XCTAssertEqual(fromData, envelope, "from(userInfo: data) failed for \(vec.name)")
+
+      let presentation = openAlert(envelope: envelope, keychain: keychain)
+      XCTAssertNotNil(presentation, "openAlert returned nil for valid vector \(vec.name)")
+      guard let presentation = presentation else { continue }
+
+      XCTAssertEqual(presentation.title, vec.expectedPresentation.title, vec.name)
+      XCTAssertEqual(presentation.subtitle, vec.expectedPresentation.subtitle, vec.name)
+      XCTAssertEqual(presentation.body, vec.expectedPresentation.body, vec.name)
+      XCTAssertEqual(presentation.threadIdentifier, vec.expectedPresentation.threadID, vec.name)
+
+      XCTAssertEqual(presentation.target["node"], vec.nodeName, vec.name)
+      XCTAssertEqual(presentation.target["tab"], vec.expectedAgent.tab, vec.name)
+      XCTAssertEqual(presentation.target["state"], vec.expectedAgent.state, vec.name)
+      XCTAssertEqual(presentation.target["since"], vec.expectedAgent.since ?? "", vec.name)
+
+      XCTAssertEqual(presentation.agent.tab, vec.expectedAgent.tab, vec.name)
+      XCTAssertEqual(presentation.agent.title, vec.expectedAgent.title, vec.name)
+      XCTAssertEqual(presentation.agent.app, vec.expectedAgent.app, vec.name)
+      XCTAssertEqual(presentation.agent.workspace, vec.expectedAgent.workspace, vec.name)
+      XCTAssertEqual(presentation.agent.workspaceLabel, vec.expectedAgent.workspaceLabel, vec.name)
+      XCTAssertEqual(presentation.agent.cwdLabel, vec.expectedAgent.cwdLabel, vec.name)
+      XCTAssertEqual(presentation.agent.state, vec.expectedAgent.state, vec.name)
+      XCTAssertEqual(presentation.agent.kind, vec.expectedAgent.kind, vec.name)
+      XCTAssertEqual(presentation.agent.msg, vec.expectedAgent.msg, vec.name)
+      XCTAssertEqual(presentation.agent.since, vec.expectedAgent.since, vec.name)
+    }
   }
 
-  func testWrongRoomRejected() throws {
-    let (_, envelope, keychain) = try loadGoldenFixture()
-    let wrongRoom = PushAlertEnvelope(
-      room: "other-room-99",
-      node: envelope.node,
-      id: envelope.id,
-      ct: envelope.ct,
-      sig: envelope.sig,
-      keys: envelope.keys
-    )
-    XCTAssertNil(openAlert(envelope: wrongRoom, keychain: keychain))
+  func testInvalidAlertVectorsRejected() throws {
+    let vectors = try loadVectors()
+    let keychain = makeKeychain(from: vectors)
+    XCTAssertEqual(vectors.alertEnvelope.invalid.count, 9)
+
+    for vec in vectors.alertEnvelope.invalid {
+      let envelope = PushAlertEnvelope(
+        room: vec.roomID,
+        node: vec.nodeName,
+        id: vec.id,
+        ct: vec.ct,
+        sig: vec.sig,
+        keys: vec.keys
+      )
+      XCTAssertNil(
+        openAlert(envelope: envelope, keychain: keychain),
+        "invalid vector \(vec.name) (\(vec.reason)) unexpectedly opened"
+      )
+    }
   }
 }

@@ -183,28 +183,41 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 	}
 }
 
-func TestSealAlertEnvelopeMatchesGoldenVector(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "proto", "testdata", "alert_envelope.json"))
+func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
 	if err != nil {
-		t.Fatalf("read golden vector: %v", err)
+		t.Fatalf("read golden vectors: %v", err)
 	}
-	var vec struct {
-		HostSeed      string            `json:"host_seed"`
-		RecipientSeed string            `json:"recipient_seed"`
-		EphSeed       string            `json:"eph_seed"`
-		RoomID        string            `json:"room_id"`
-		NodeName      string            `json:"node_name"`
-		ID            string            `json:"id"`
-		Plaintext     string            `json:"plaintext"`
-		DEK           string            `json:"dek"`
-		Nonce         string            `json:"nonce"`
-		WrapNonce     string            `json:"wrap_nonce"`
-		CT            string            `json:"ct"`
-		Sig           string            `json:"sig"`
-		Keys          map[string]string `json:"keys"`
+	var doc struct {
+		Identities struct {
+			Host struct {
+				Seed string `json:"seed"`
+			} `json:"host"`
+			Recipient struct {
+				Seed        string `json:"seed"`
+				Fingerprint string `json:"fingerprint"`
+			} `json:"recipient"`
+		} `json:"identities"`
+		AlertEnvelope struct {
+			Valid []struct {
+				Name          string            `json:"name"`
+				RoomID        string            `json:"room_id"`
+				NodeName      string            `json:"node_name"`
+				ID            string            `json:"id"`
+				Plaintext     string            `json:"plaintext"`
+				DEK           string            `json:"dek"`
+				Nonce         string            `json:"nonce"`
+				EphSeed       string            `json:"eph_seed"`
+				WrapNonce     string            `json:"wrap_nonce"`
+				CT            string            `json:"ct"`
+				Sig           string            `json:"sig"`
+				Keys          map[string]string `json:"keys"`
+				ExpectedAgent proto.Agent       `json:"expected_agent"`
+			} `json:"valid"`
+		} `json:"alert_envelope"`
 	}
-	if err := json.Unmarshal(raw, &vec); err != nil {
-		t.Fatalf("unmarshal golden vector: %v", err)
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal golden vectors: %v", err)
 	}
 
 	mustHex := func(s string) []byte {
@@ -216,41 +229,58 @@ func TestSealAlertEnvelopeMatchesGoldenVector(t *testing.T) {
 		return b
 	}
 
-	hostPriv := ed25519.NewKeyFromSeed(mustHex(vec.HostSeed))
-	recipPriv := ed25519.NewKeyFromSeed(mustHex(vec.RecipientSeed))
+	hostPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Host.Seed))
+	recipPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Recipient.Seed))
 	recipPub := recipPriv.Public().(ed25519.PublicKey)
 	sshPub, err := ssh.NewPublicKey(recipPub)
 	if err != nil {
 		t.Fatalf("ssh.NewPublicKey: %v", err)
 	}
 	fp := ssh.FingerprintSHA256(sshPub)
-
-	var payload proto.AlertPayload
-	if err := json.Unmarshal([]byte(vec.Plaintext), &payload); err != nil {
-		t.Fatalf("unmarshal golden plaintext: %v", err)
+	if fp != doc.Identities.Recipient.Fingerprint {
+		t.Fatalf("recipient fp = %q, want %q", fp, doc.Identities.Recipient.Fingerprint)
 	}
 
-	var rngBuf bytes.Buffer
-	rngBuf.Write(mustHex(vec.DEK))
-	rngBuf.Write(mustHex(vec.Nonce))
-	rngBuf.Write(mustHex(vec.EphSeed))
-	rngBuf.Write(mustHex(vec.WrapNonce))
+	if len(doc.AlertEnvelope.Valid) == 0 {
+		t.Fatal("no alert_envelope.valid vectors found")
+	}
+	for _, vec := range doc.AlertEnvelope.Valid {
+		t.Run(vec.Name, func(t *testing.T) {
+			var payload proto.AlertPayload
+			if err := json.Unmarshal([]byte(vec.Plaintext), &payload); err != nil {
+				t.Fatalf("unmarshal golden plaintext: %v", err)
+			}
 
-	env, ok, err := sealAlertEnvelopeWithRand(payload.Agent, hostPriv, vec.RoomID, vec.NodeName, map[string]ed25519.PublicKey{fp: recipPub}, &rngBuf)
-	if err != nil || !ok || env == nil {
-		t.Fatalf("sealAlertEnvelopeWithRand = (%+v, %v, %v)", env, ok, err)
-	}
-	if env.ID != vec.ID {
-		t.Fatalf("id mismatch:\ngot:  %s\nwant: %s", env.ID, vec.ID)
-	}
-	if env.CT != vec.CT {
-		t.Fatalf("ct mismatch:\ngot:  %s\nwant: %s", env.CT, vec.CT)
-	}
-	if env.Sig != vec.Sig {
-		t.Fatalf("sig mismatch:\ngot:  %s\nwant: %s", env.Sig, vec.Sig)
-	}
-	if env.Keys[fp] != vec.Keys[fp] {
-		t.Fatalf("keys[%s] mismatch:\ngot:  %s\nwant: %s", fp, env.Keys[fp], vec.Keys[fp])
+			var rngBuf bytes.Buffer
+			rngBuf.Write(mustHex(vec.DEK))
+			rngBuf.Write(mustHex(vec.Nonce))
+			rngBuf.Write(mustHex(vec.EphSeed))
+			rngBuf.Write(mustHex(vec.WrapNonce))
+
+			env, ok, err := sealAlertEnvelopeWithRand(
+				payload.Agent,
+				hostPriv,
+				vec.RoomID,
+				vec.NodeName,
+				map[string]ed25519.PublicKey{fp: recipPub},
+				&rngBuf,
+			)
+			if err != nil || !ok || env == nil {
+				t.Fatalf("sealAlertEnvelopeWithRand = (%+v, %v, %v)", env, ok, err)
+			}
+			if env.ID != vec.ID {
+				t.Fatalf("id mismatch:\ngot:  %s\nwant: %s", env.ID, vec.ID)
+			}
+			if env.CT != vec.CT {
+				t.Fatalf("ct mismatch:\ngot:  %s\nwant: %s", env.CT, vec.CT)
+			}
+			if env.Sig != vec.Sig {
+				t.Fatalf("sig mismatch:\ngot:  %s\nwant: %s", env.Sig, vec.Sig)
+			}
+			if env.Keys[fp] != vec.Keys[fp] {
+				t.Fatalf("keys[%s] mismatch:\ngot:  %s\nwant: %s", fp, env.Keys[fp], vec.Keys[fp])
+			}
+		})
 	}
 }
 

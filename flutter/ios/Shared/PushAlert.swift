@@ -6,7 +6,7 @@ import Foundation
 ///
 /// Byte fields (`x25519_priv` and every value in `nodes`) are encoded as
 /// 64-character lowercase hex strings (32 raw bytes), matching the golden
-/// vector in `internal/proto/testdata/alert_envelope.json`.
+/// vectors in `testdata/envelopes/vectors.json`.
 ///
 /// - `x25519_priv`: unclamped 32-byte X25519 private scalar derived as
 ///   `SHA512(ed25519_seed)[0..<32]`. CryptoKit clamps internally, matching Go's

@@ -8,11 +8,13 @@ import (
 	"crypto/rsa"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1099,5 +1101,85 @@ func TestAgentObserverProgressDeduplication(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for updated Progress publish")
+	}
+}
+
+func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
+	if err != nil {
+		t.Fatalf("read golden vectors: %v", err)
+	}
+	var doc struct {
+		Identities struct {
+			Host struct {
+				Seed string `json:"seed"`
+			} `json:"host"`
+			Recipient struct {
+				Seed        string `json:"seed"`
+				Fingerprint string `json:"fingerprint"`
+			} `json:"recipient"`
+		} `json:"identities"`
+		AgentsEnvelope struct {
+			Valid []struct {
+				Name           string            `json:"name"`
+				RoomID         string            `json:"room_id"`
+				DEK            string            `json:"dek"`
+				Nonce          string            `json:"nonce"`
+				EphSeed        string            `json:"eph_seed"`
+				CT             string            `json:"ct"`
+				Sig            string            `json:"sig"`
+				Keys           map[string]string `json:"keys"`
+				ExpectedAgents []proto.Agent     `json:"expected_agents"`
+			} `json:"valid"`
+		} `json:"agents_envelope"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal golden vectors: %v", err)
+	}
+
+	mustHex := func(s string) []byte {
+		t.Helper()
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatalf("decode hex %q: %v", s, err)
+		}
+		return b
+	}
+
+	hostPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Host.Seed))
+	recipPriv := ed25519.NewKeyFromSeed(mustHex(doc.Identities.Recipient.Seed))
+	recipPub := recipPriv.Public().(ed25519.PublicKey)
+	fp := doc.Identities.Recipient.Fingerprint
+
+	if len(doc.AgentsEnvelope.Valid) == 0 {
+		t.Fatal("no agents_envelope.valid vectors found")
+	}
+	for _, vec := range doc.AgentsEnvelope.Valid {
+		t.Run(vec.Name, func(t *testing.T) {
+			var rngBuf bytes.Buffer
+			rngBuf.Write(mustHex(vec.DEK))
+			rngBuf.Write(mustHex(vec.EphSeed))
+			rngBuf.Write(mustHex(vec.Nonce))
+
+			blob, ok, err := sealAgentsBlobWithRand(
+				vec.ExpectedAgents,
+				hostPriv,
+				vec.RoomID,
+				map[string]ed25519.PublicKey{fp: recipPub},
+				&rngBuf,
+			)
+			if err != nil || !ok || blob == nil {
+				t.Fatalf("sealAgentsBlobWithRand = (%+v, %v, %v)", blob, ok, err)
+			}
+			if blob.CT != vec.CT {
+				t.Fatalf("ct mismatch:\ngot:  %s\nwant: %s", blob.CT, vec.CT)
+			}
+			if blob.Sig != vec.Sig {
+				t.Fatalf("sig mismatch:\ngot:  %s\nwant: %s", blob.Sig, vec.Sig)
+			}
+			if blob.Keys[fp] != vec.Keys[fp] {
+				t.Fatalf("keys[%s] mismatch:\ngot:  %s\nwant: %s", fp, blob.Keys[fp], vec.Keys[fp])
+			}
+		})
 	}
 }

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/features/push/domain/push_keychain_material.dart';
 import 'package:conduit/features/room/domain/room_agents_codec.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -72,24 +73,51 @@ RoomAgentsBlob _sealPayload({
 }
 
 void main() {
-  final fixtureFile = File('../internal/proto/testdata/agents_envelope.json');
+  final fixtureFile = File('../testdata/envelopes/vectors.json');
   final fixture =
       jsonDecode(fixtureFile.readAsStringSync()) as Map<String, Object?>;
 
-  final hostSeed = _hexDecode(fixture['host_seed']! as String);
-  final recipientSeed = _hexDecode(fixture['recipient_seed']! as String);
-  final roomId = fixture['room_id']! as String;
-  final ct = fixture['ct']! as String;
-  final sig = fixture['sig']! as String;
-  final keys = (fixture['keys']! as Map<String, Object?>).map(
+  final identities = fixture['identities']! as Map<String, Object?>;
+  final hostIdentity = identities['host']! as Map<String, Object?>;
+  final recipientIdentityMap = identities['recipient']! as Map<String, Object?>;
+  final otherRecipientIdentityMap =
+      identities['other_recipient']! as Map<String, Object?>;
+
+  final agentsEnvelope = fixture['agents_envelope']! as Map<String, Object?>;
+  final validVectors = (agentsEnvelope['valid']! as List<Object?>)
+      .cast<Map<String, Object?>>();
+  final invalidVectors = (agentsEnvelope['invalid']! as List<Object?>)
+      .cast<Map<String, Object?>>();
+
+  final hostSeed = _hexDecode(hostIdentity['seed']! as String);
+  final recipientSeed = _hexDecode(recipientIdentityMap['seed']! as String);
+  final hostKeyLine = hostIdentity['ssh_pub']! as String;
+
+  final firstValid = validVectors.first;
+  final roomId = firstValid['room_id']! as String;
+  final ct = firstValid['ct']! as String;
+  final sig = firstValid['sig']! as String;
+  final keys = (firstValid['keys']! as Map<String, Object?>).map(
     (k, v) => MapEntry(k, v! as String),
   );
 
-  final hostPub = Uint8List.fromList(
-    ed.SigningKey.fromSeed(hostSeed).verifyKey.asTypedList,
-  );
-  final hostKeyLine = _openSshAuthorizedKey(hostPub);
-  final goldenBlob = RoomAgentsBlob(ct: ct, sig: sig, keys: keys);
+  RoomIdentity buildIdentityFromSeed(
+    Uint8List seed, {
+    required String fingerprint,
+  }) {
+    final signing = ed.SigningKey.fromSeed(seed);
+    final pub = Uint8List.fromList(signing.verifyKey.asTypedList);
+    final keyPair = OpenSSHEd25519KeyPair(
+      pub,
+      Uint8List.fromList(signing.asTypedList),
+      '',
+    );
+    return RoomIdentity(
+      privateKeyPem: keyPair.toPem(),
+      publicKeyOpenSsh: _openSshAuthorizedKey(pub),
+      fingerprintSha256: fingerprint,
+    );
+  }
 
   /// Seals [entries] with the golden host/recipient/room and opens the result,
   /// optionally rewriting the values the opener sees to model a replay,
@@ -114,39 +142,132 @@ void main() {
     );
   }
 
-  group('golden vector (internal/proto/testdata/agents_envelope.json)', () {
-    test('openRoomAgentsBlob decodes golden fixture end to end', () {
-      final agents = openRoomAgentsBlob(
-        blob: goldenBlob,
-        roomId: roomId,
-        hostKey: hostKeyLine,
-        recipientSeed: recipientSeed,
-      );
+  group('golden vectors (testdata/envelopes/vectors.json)', () {
+    test(
+      'identities derivations match golden fixture (Dart -> Swift NSE keychain contract)',
+      () {
+        final parsedHostPub = parseEd25519HostKey(
+          hostIdentity['ssh_pub']! as String,
+        );
+        expect(parsedHostPub, isNotNull);
+        expect(
+          bytesToLowerHexForTest(parsedHostPub!),
+          hostIdentity['ed25519_pub'],
+        );
 
-      expect(agents, hasLength(1));
-      final agent = agents.single;
-      expect(agent.tab, 'pane-1');
-      expect(agent.title, 'fix bug');
-      expect(agent.workspace, 'ws-1');
-      expect(agent.workspaceLabel, 'api');
-      expect(agent.state, AgentState.blocked);
-      expect(agent.kind, AgentBlockedKind.permission);
-      expect(agent.since, '2026-12-04T12:00:00Z');
-    });
+        for (final entry in [
+          ('recipient', recipientIdentityMap),
+          ('other_recipient', otherRecipientIdentityMap),
+        ]) {
+          final label = entry.$1;
+          final map = entry.$2;
+          final seed = _hexDecode(map['seed']! as String);
+          final parsedPub = parseEd25519HostKey(map['ssh_pub']! as String);
+          expect(parsedPub, isNotNull, reason: '$label ssh_pub');
+          expect(
+            bytesToLowerHexForTest(parsedPub!),
+            map['ed25519_pub'],
+            reason: '$label ed25519_pub',
+          );
+
+          final identity = buildIdentityFromSeed(
+            seed,
+            fingerprint: map['fingerprint']! as String,
+          );
+          expect(identitySeed32(identity), seed, reason: '$label seed');
+          expect(
+            deriveX25519PrivHex(identity),
+            map['x25519_priv_unclamped'],
+            reason: '$label x25519_priv_unclamped',
+          );
+        }
+
+        final roomInfo = RoomInfo.fromJson({
+          'room': roomId,
+          'self': 'me',
+          'nodes': [
+            {
+              'name': 'workstation-a',
+              'online': true,
+              'host_key': hostKeyLine,
+            },
+          ],
+        });
+        expect(extractNodeHostKeysHex(roomInfo), {
+          'workstation-a': hostIdentity['ed25519_pub'],
+        });
+      },
+    );
+
+    for (final vec in validVectors) {
+      test('valid vector: ${vec['name']}', () {
+        final vecKeys = (vec['keys']! as Map<String, Object?>).map(
+          (k, v) => MapEntry(k, v! as String),
+        );
+        final blob = RoomAgentsBlob(
+          ct: vec['ct']! as String,
+          sig: vec['sig']! as String,
+          keys: vecKeys,
+        );
+        final agents = openRoomAgentsBlob(
+          blob: blob,
+          roomId: vec['room_id']! as String,
+          hostKey: hostKeyLine,
+          recipientSeed: recipientSeed,
+        );
+
+        final expected = (vec['expected_agents']! as List<Object?>)
+            .cast<Map<String, Object?>>();
+        expect(agents, hasLength(expected.length));
+
+        for (var i = 0; i < expected.length; i++) {
+          final got = agents[i];
+          final exp = expected[i];
+          expect(got.tab, exp['tab']);
+          expect(got.title, exp['title'] as String? ?? '');
+          expect(got.app, exp['app'] as String? ?? '');
+          expect(got.workspace, exp['workspace'] as String? ?? '');
+          expect(got.workspaceLabel, exp['workspace_label'] as String? ?? '');
+          expect(got.cwdLabel, exp['cwd_label'] as String? ?? '');
+          expect(got.state, AgentState.fromWire(exp['state']));
+          final expKind = exp['kind'] as String?;
+          expect(
+            got.kind,
+            expKind == null ? null : AgentBlockedKind.fromWire(expKind),
+          );
+          expect(got.status.msg, exp['msg'] as String? ?? '');
+          expect(got.status.prevMsg, exp['prev_msg'] as bool? ?? false);
+          expect(got.status.progress, exp['progress'] as int?);
+          expect(got.since, exp['since'] as String? ?? '');
+          expect(got.status.since, exp['since'] as String? ?? '');
+        }
+      });
+    }
+
+    for (final vec in invalidVectors) {
+      test('invalid vector fails closed: ${vec['name']}', () {
+        final vecKeys = (vec['keys']! as Map<String, Object?>).map(
+          (k, v) => MapEntry(k, v! as String),
+        );
+        final blob = RoomAgentsBlob(
+          ct: vec['ct']! as String,
+          sig: vec['sig']! as String,
+          keys: vecKeys,
+        );
+        final agents = openRoomAgentsBlob(
+          blob: blob,
+          roomId: vec['room_id']! as String,
+          hostKey: hostKeyLine,
+          recipientSeed: recipientSeed,
+        );
+        expect(agents, isEmpty, reason: vec['reason']! as String);
+      });
+    }
 
     test('RoomInfo.withDecodedAgents extracts seed from identity PEM', () {
-      final recipientSigning = ed.SigningKey.fromSeed(recipientSeed);
-      final keyPair = OpenSSHEd25519KeyPair(
-        Uint8List.fromList(recipientSigning.verifyKey.asTypedList),
-        Uint8List.fromList(recipientSigning.asTypedList),
-        '',
-      );
-      final identity = RoomIdentity(
-        privateKeyPem: keyPair.toPem(),
-        publicKeyOpenSsh: _openSshAuthorizedKey(
-          Uint8List.fromList(recipientSigning.verifyKey.asTypedList),
-        ),
-        fingerprintSha256: keys.keys.single,
+      final identity = buildIdentityFromSeed(
+        recipientSeed,
+        fingerprint: recipientIdentityMap['fingerprint']! as String,
       );
 
       final info = RoomInfo.fromJson({
@@ -154,7 +275,7 @@ void main() {
         'self': 'me',
         'nodes': [
           {
-            'name': 'laptop',
+            'name': 'workstation-a',
             'online': true,
             'host_key': hostKeyLine,
             'blob': {'ct': ct, 'sig': sig, 'keys': keys},
