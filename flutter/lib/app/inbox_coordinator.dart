@@ -65,6 +65,7 @@ class InboxCoordinator extends ChangeNotifier {
       _clock = clock;
     }
     if (repoChanged) {
+      _entries = const <InboxEntry>[];
       _loadedForRoom = null;
       _loadingForRoom = null;
     }

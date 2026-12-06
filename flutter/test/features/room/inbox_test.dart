@@ -767,6 +767,69 @@ void main() {
       expect(result.any((e) => e.tab == 'tab-0'), isFalse);
       expect(result.any((e) => e.tab == 'tab-10'), isTrue);
     });
+
+    test(
+      'reconcileInboxWithRoom preserves manually unarchived older entry while a live alert remains active on the same tab',
+      () {
+        final room = RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'p1',
+                  title: 'deploy',
+                  status: const AgentStatus(state: AgentState.done),
+                  since: '2026-12-05T11:30:00Z',
+                ),
+              ],
+            ),
+          ],
+        );
+        final initial = [
+          InboxEntry(
+            id: 'workstation-a:p1:blocked:2026-12-05T11:00:00Z',
+            nodeName: 'workstation-a',
+            tab: 'p1',
+            alertState: AgentState.blocked,
+            since: '2026-12-05T11:00:00Z',
+            receivedAt: DateTime.utc(2026, 12, 5, 11, 0),
+            status: InboxItemStatus.archived,
+            readAt: DateTime.utc(2026, 12, 5, 11, 5),
+            resolvedAt: DateTime.utc(2026, 12, 5, 11, 10),
+            archivedAt: DateTime.utc(2026, 12, 5, 11, 30),
+          ),
+          InboxEntry(
+            id: 'workstation-a:p1:done:2026-12-05T11:30:00Z',
+            nodeName: 'workstation-a',
+            tab: 'p1',
+            alertState: AgentState.done,
+            since: '2026-12-05T11:30:00Z',
+            receivedAt: DateTime.utc(2026, 12, 5, 11, 30),
+            status: InboxItemStatus.unread,
+          ),
+        ];
+
+        final restored = unarchiveInboxEntry(
+          initial,
+          'workstation-a:p1:blocked:2026-12-05T11:00:00Z',
+          now: baseNow,
+        );
+        final afterPoll = reconcileInboxWithRoom(
+          restored,
+          room,
+          now: baseNow.add(const Duration(seconds: 10)),
+        );
+        final older = afterPoll.firstWhere(
+          (e) => e.id == 'workstation-a:p1:blocked:2026-12-05T11:00:00Z',
+        );
+        expect(older.status, InboxItemStatus.read);
+        expect(older.archivedAt, isNull);
+      },
+    );
   });
 
   group('formatCompactRelativeTime', () {

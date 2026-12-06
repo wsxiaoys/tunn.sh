@@ -294,4 +294,80 @@ void main() {
       expect(afterResolve.single.resolvedAt, isNotNull);
     },
   );
+
+  testWidgets(
+    'AppShell rebuilding with a new roomController does not throw during build and isolates inbox entries',
+    (tester) async {
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
+      final controllerA = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'room-a',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  RoomAgent(
+                    tab: 't-a',
+                    title: 'alpha-task',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-05T11:00:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+      await controllerA.init();
+
+      final controllerB = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'room-b',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-b',
+                online: true,
+                agents: [
+                  RoomAgent(
+                    tab: 't-b',
+                    title: 'beta-task',
+                    status: AgentStatus(state: AgentState.error),
+                    since: '2026-12-05T11:05:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+      await controllerB.init();
+
+      final appA = await buildShell(
+        controller: controllerA,
+        inboxRepo: inboxRepo,
+      );
+      await tester.pumpWidget(appA);
+      await settle(tester);
+      expect(find.text('alpha-task'), findsOneWidget);
+
+      final appB = await buildShell(
+        controller: controllerB,
+        inboxRepo: inboxRepo,
+      );
+      await tester.pumpWidget(appB);
+      await settle(tester);
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('beta-task'), findsOneWidget);
+      expect(find.text('alpha-task'), findsNothing);
+      expect(await inboxRepo.load('room-b'), hasLength(1));
+    },
+  );
 }
