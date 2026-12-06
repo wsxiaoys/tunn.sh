@@ -89,17 +89,24 @@ dial-lib-linux:
 	@mkdir -p bin
 	CGO_ENABLED=1 $(GO) build -buildmode=c-shared -o bin/libtunn.so ./cmd/libtunn
 
-QA_TUNN_BIN  ?= $(CURDIR)/bin/tunn
-QA_MUXERS    ?= auto
-QA_NETS      ?= clean,slow
-QA_SCENARIOS ?=
-QA_OUT_ROOT  ?= /tmp/tunn-qa
-FLUTTER      ?= $(shell command -v flutter 2>/dev/null || echo /opt/data/flutter-sdk/flutter/bin/flutter)
-PUB_CACHE    ?= $(if $(wildcard /opt/data/flutter-pub-cache),/opt/data/flutter-pub-cache,)
+QA_RACE        ?= 1
+QA_TUNN_BIN    ?= $(if $(filter 1 true yes,$(QA_RACE)),$(CURDIR)/bin/tunn-race,$(CURDIR)/bin/tunn)
+QA_MUXERS      ?= auto
+QA_NETS        ?= clean,slow
+QA_SCENARIOS   ?=
+QA_SEED        ?=
+QA_CHAOS_STEPS ?=
+QA_OUT_ROOT    ?= /tmp/tunn-qa
+FLUTTER        ?= $(shell command -v flutter 2>/dev/null || echo /opt/data/flutter-sdk/flutter/bin/flutter)
+PUB_CACHE      ?= $(if $(wildcard /opt/data/flutter-pub-cache),/opt/data/flutter-pub-cache,)
 
-## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_TUNN_BIN, QA_MUXERS, QA_NETS, QA_SCENARIOS)
+## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_RACE, QA_TUNN_BIN, QA_MUXERS, QA_NETS, QA_SCENARIOS, QA_SEED)
 .PHONY: qa
 qa: build dial-lib-linux
+	@if [ "$(QA_RACE)" = "1" ] || [ "$(QA_RACE)" = "true" ] || [ "$(QA_RACE)" = "yes" ]; then \
+		echo "CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-race ./cmd/tunn"; \
+		CGO_ENABLED=1 $(GO) build -race -trimpath -o bin/tunn-race ./cmd/tunn; \
+	fi
 	CGO_ENABLED=0 $(GO) build -trimpath -o bin/qaharness ./e2e/qaharness
 	@set -u; \
 	rc=0; \
@@ -119,6 +126,8 @@ qa: build dial-lib-linux
 			( \
 				export TUNN_DIAL_LIB="$(CURDIR)/bin/libtunn.so"; \
 				export QA_SCENARIOS="$(QA_SCENARIOS)"; \
+				if [ -n "$(QA_SEED)" ]; then export QA_SEED="$(QA_SEED)"; fi; \
+				if [ -n "$(QA_CHAOS_STEPS)" ]; then export QA_CHAOS_STEPS="$(QA_CHAOS_STEPS)"; fi; \
 				if [ -n "$(PUB_CACHE)" ]; then export PUB_CACHE="$(PUB_CACHE)"; fi; \
 				exec ./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --out "$$out" \
 					--workdir "$(CURDIR)/flutter" -- \

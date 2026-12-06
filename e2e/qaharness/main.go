@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -247,7 +248,8 @@ func runMain(args []string) int {
 		"TUNN_SYNC=false",
 		"TUNN_DEBUG=1",
 	}, mux.Env...)
-	nodeCmd.Env = mergeEnv(os.Environ(), nodeOverrides)
+	nodeBaseEnv := stripEnvPrefixes(os.Environ(), mux.StripEnvPrefixes...)
+	nodeCmd.Env = mergeEnv(nodeBaseEnv, nodeOverrides)
 	nodeCmd.Stdout = nodeLogFile
 	nodeCmd.Stderr = nodeLogFile
 	if err := nodeCmd.Start(); err != nil {
@@ -285,6 +287,7 @@ func runMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "qaharness:", err)
 		return 1
 	}
+	baselineFDs := openFDCount(nodeCmd.Process.Pid)
 
 	// 6. Write env.json manifest.
 	manifest := EnvManifest{
@@ -351,6 +354,10 @@ func runMain(args []string) int {
 		nodeExitDesc = formatProcessExit(nodeCmd.ProcessState, err)
 	default:
 	}
+	postRunFDs := -1
+	if aliveBeforeTeardown && nodeCmd.Process != nil {
+		postRunFDs = openFDCount(nodeCmd.Process.Pid)
+	}
 	daemonJSON := readTrimmed(filepath.Join(nodeState, "daemon.json"))
 	muxSummary := mux.PostRunSummary()
 	var relayBytesIn, relayBytesOut int64
@@ -364,9 +371,17 @@ func runMain(args []string) int {
 		}
 	}
 
-	// Stop the node and flush its log before appending post-run evidence and writing report.md.
+	// Stop the node and flush its log before scanning for race/panic and writing report.md.
 	stopNode()
 	_ = nodeLogFile.Sync()
+
+	fatalNodeLines := scanNodeLogForFatal(nodeLogPath)
+	if len(fatalNodeLines) > 0 {
+		fmt.Fprintf(os.Stderr, "qaharness: FATAL detected in node.log (%d match(es)): %s\n", len(fatalNodeLines), fatalNodeLines[0])
+		if exitCode == 0 {
+			exitCode = 1
+		}
+	}
 
 	var post strings.Builder
 	post.WriteString("\n=== post-run node & harness evidence ===\n")
@@ -382,8 +397,15 @@ func runMain(args []string) int {
 	if exitCode != 0 {
 		outcomeLabel = "FAIL"
 	}
-	fmt.Fprintf(&post, "[harness] node process pid=%d alive_before_teardown=%v online_in_relay=%v relay_bytes_in=%d relay_bytes_out=%d; teardown=%s\n",
-		nodeCmd.Process.Pid, aliveBeforeTeardown, nodeOnlineAtEnd, relayBytesIn, relayBytesOut, nodeExitDesc)
+	fdDelta := -1
+	if baselineFDs >= 0 && postRunFDs >= 0 {
+		fdDelta = postRunFDs - baselineFDs
+	}
+	fmt.Fprintf(&post, "[harness] node process pid=%d alive_before_teardown=%v online_in_relay=%v relay_bytes_in=%d relay_bytes_out=%d fds_baseline=%d fds_post=%d fds_delta=%d; teardown=%s\n",
+		nodeCmd.Process.Pid, aliveBeforeTeardown, nodeOnlineAtEnd, relayBytesIn, relayBytesOut, baselineFDs, postRunFDs, fdDelta, nodeExitDesc)
+	for _, fl := range fatalNodeLines {
+		fmt.Fprintf(&post, "[harness] FATAL in node.log: %s\n", fl)
+	}
 	fmt.Fprintf(&post, "[harness] session-log note: tunn daemon (internal/node/session.go) emits no per-session open/close/retarget log; client_result=%s (exit=%d)\n",
 		outcomeLabel, exitCode)
 	_, _ = nodeLogFile.WriteString(post.String())
@@ -403,6 +425,59 @@ func readTrimmed(path string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
+}
+
+// openFDCount returns the number of open file descriptors for pid, or -1 if
+// unavailable on this host.
+func openFDCount(pid int) int {
+	if pid <= 0 {
+		return -1
+	}
+	if runtime.GOOS == "linux" {
+		entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+		if err != nil {
+			return -1
+		}
+		return len(entries)
+	}
+	out, err := exec.Command("lsof", "-n", "-P", "-p", fmt.Sprintf("%d", pid), "-F", "f").Output()
+	if err != nil {
+		return -1
+	}
+	count := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "f") {
+			count++
+		}
+	}
+	return count
+}
+
+// scanNodeLogForFatal scans node.log for Go race detector warnings, panics, or
+// runtime fatal errors. Returns up to 5 matching lines.
+func scanNodeLogForFatal(path string) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var matches []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "[harness]") {
+			continue
+		}
+		if strings.Contains(line, "WARNING: DATA RACE") ||
+			strings.HasPrefix(line, "panic:") ||
+			strings.HasPrefix(line, "fatal error:") {
+			matches = append(matches, line)
+			if len(matches) >= 5 {
+				break
+			}
+		}
+	}
+	return matches
 }
 
 func formatProcessExit(ps *os.ProcessState, waitErr error) string {
@@ -484,6 +559,9 @@ func recordSkip(outDir, tunnBin, muxerName, netProfile, reason, detail string) i
 func writeSkipReport(m EnvManifest, reason string) error {
 	timeline := buildTimeline(m.OutDir, 10)
 	repro := fmt.Sprintf("make qa QA_TUNN_BIN=%s QA_MUXERS=%s QA_NETS=%s", m.TunnBin, m.Muxer, m.NetProfile)
+	if seed := strings.TrimSpace(os.Getenv("QA_SEED")); seed != "" {
+		repro += " QA_SEED=" + seed
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "# QA Report: SKIP\n\n")
@@ -512,6 +590,9 @@ func writeReport(m EnvManifest, passed bool) error {
 
 	timeline := buildTimeline(m.OutDir, 10)
 	repro := fmt.Sprintf("make qa QA_TUNN_BIN=%s QA_MUXERS=%s QA_NETS=%s", m.TunnBin, m.Muxer, m.NetProfile)
+	if seed := strings.TrimSpace(os.Getenv("QA_SEED")); seed != "" {
+		repro += " QA_SEED=" + seed
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "# QA Report: %s\n\n", status)
@@ -634,6 +715,7 @@ func buildTimeline(outDir string, maxLines int) []string {
 	}
 
 	var muxerStateLines []string
+	var fatalNodeLines []string
 	var otherNodeLines []string
 	if f, err := os.Open(filepath.Join(outDir, "node.log")); err == nil {
 		sc := bufio.NewScanner(f)
@@ -641,6 +723,13 @@ func buildTimeline(outDir string, maxLines int) []string {
 			txt := strings.TrimSpace(sc.Text())
 			if strings.HasPrefix(txt, "[muxer-state]") {
 				muxerStateLines = append(muxerStateLines, fmt.Sprintf("[node.log] %s", txt))
+				continue
+			}
+			if strings.HasPrefix(txt, "[harness] FATAL") ||
+				strings.Contains(txt, "WARNING: DATA RACE") ||
+				strings.HasPrefix(txt, "panic:") ||
+				strings.HasPrefix(txt, "fatal error:") {
+				fatalNodeLines = append(fatalNodeLines, fmt.Sprintf("[node.log] %s", txt))
 				continue
 			}
 			low := strings.ToLower(txt)
@@ -656,13 +745,14 @@ func buildTimeline(outDir string, maxLines int) []string {
 		_ = f.Close()
 	}
 
-	// Never drop [muxer-state] lines; cap only other notable node.log lines.
+	// Never drop [muxer-state] or fatal race/panic lines; cap only other notable node.log lines.
 	const maxOtherNode = 2
 	if len(otherNodeLines) > maxOtherNode {
 		otherNodeLines = otherNodeLines[len(otherNodeLines)-maxOtherNode:]
 	}
-	nodeLines := make([]string, 0, len(muxerStateLines)+len(otherNodeLines))
+	nodeLines := make([]string, 0, len(muxerStateLines)+len(fatalNodeLines)+len(otherNodeLines))
 	nodeLines = append(nodeLines, muxerStateLines...)
+	nodeLines = append(nodeLines, fatalNodeLines...)
 	nodeLines = append(nodeLines, otherNodeLines...)
 
 	clientBudget := maxLines - len(nodeLines)

@@ -48,12 +48,13 @@ func resolveMuxerBinary(name string) (string, error) {
 // isolatedMuxer holds a running isolated muxer instance and the env vars
 // the tunn node daemon needs in order to talk exclusively to it.
 type isolatedMuxer struct {
-	Name      string
-	ShellCmd  string   // passed to `tunn daemon --shell`
-	Env       []string // KEY=VAL overrides for the node process
-	ExtraPath string   // directory to prepend to PATH
-	postRun   func() []string
-	cleanup   func()
+	Name             string
+	ShellCmd         string   // passed to `tunn daemon --shell`
+	Env              []string // KEY=VAL overrides for the node process
+	StripEnvPrefixes []string // env var prefixes to remove from inherited env (e.g. "HC_")
+	ExtraPath        string   // directory to prepend to PATH
+	postRun          func() []string
+	cleanup          func()
 }
 
 func (m *isolatedMuxer) PostRunSummary() []string {
@@ -237,7 +238,12 @@ func startIsolatedHC() (*isolatedMuxer, error) {
 		"XDG_CONFIG_HOME=" + cfgDir,
 		"XDG_DATA_HOME=" + dataDir,
 	}
-	hcEnv := mergeEnv(os.Environ(), append(append([]string{}, hcOverrides...),
+	// Strip host HC_* variables (e.g. HC_SCOPE, HC_TERMINAL_ID,
+	// HC_TERMINAL_SOCKET, HC_SOCKET, HC_SESSION) so running `make qa` from
+	// inside a host hc terminal never leaks the host session into the isolated
+	// core or node daemon.
+	hcBaseEnv := stripEnvPrefixes(os.Environ(), "HC_")
+	hcEnv := mergeEnv(hcBaseEnv, append(append([]string{}, hcOverrides...),
 		"PATH="+filepath.Dir(hcBin)+":"+os.Getenv("PATH"),
 	))
 
@@ -265,10 +271,11 @@ func startIsolatedHC() (*isolatedMuxer, error) {
 	}
 
 	return &isolatedMuxer{
-		Name:      "hc",
-		ShellCmd:  "hc attach",
-		ExtraPath: filepath.Dir(hcBin),
-		Env:       hcOverrides,
+		Name:             "hc",
+		ShellCmd:         "hc attach",
+		ExtraPath:        filepath.Dir(hcBin),
+		Env:              hcOverrides,
+		StripEnvPrefixes: []string{"HC_"},
 		postRun: func() []string {
 			var lines []string
 			lsCmd := exec.Command(hcBin, "ls", "--all", "--json")
@@ -703,6 +710,29 @@ func compactSingleLine(s string, maxLen int) string {
 		return s[:maxLen] + "..."
 	}
 	return s
+}
+
+// stripEnvPrefixes returns a copy of base omitting any entry whose key starts
+// with one of the given prefixes.
+func stripEnvPrefixes(base []string, prefixes ...string) []string {
+	if len(prefixes) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		drop := false
+		for _, p := range prefixes {
+			if strings.HasPrefix(k, p) {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 // mergeEnv applies KEY=VAL overrides on top of base, replacing any existing
