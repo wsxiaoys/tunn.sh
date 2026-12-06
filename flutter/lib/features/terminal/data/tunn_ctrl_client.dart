@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:dartssh2/dartssh2.dart';
 
 /// The byte channel a [TunnCtrlClient] speaks the JSON-lines protocol over: a
@@ -46,6 +47,7 @@ class TunnCtrlClient {
     this._transport, {
     this.requestTimeout = const Duration(seconds: 5),
     this.onClosed,
+    this.eventSink,
   });
 
   final TunnCtrlTransport _transport;
@@ -54,6 +56,7 @@ class TunnCtrlClient {
   /// Invoked once when the client transitions to closed (EOF, stream error,
   /// write error, or explicit [close]).
   final void Function()? onClosed;
+  final TerminalEventSink? eventSink;
 
   final List<_PendingRequest> _queue = [];
   final List<int> _lineBuffer = [];
@@ -122,15 +125,49 @@ class TunnCtrlClient {
     return TermState.fromJson(response);
   }
 
+  void _emit(String kind, Map<String, Object?> fields) {
+    final sink = eventSink;
+    if (sink == null) return;
+    try {
+      sink(
+        TerminalEvent(
+          timestamp: DateTime.now(),
+          kind: kind,
+          fields: fields,
+        ),
+      );
+    } catch (_) {}
+  }
+
   Future<Map<String, dynamic>?> _request(Map<String, String> body) {
+    final op = body['op'];
     if (_closed) {
+      _emit('ctrl_error', {'op': op, 'error': 'client closed'});
       return Future<Map<String, dynamic>?>.value();
     }
+    final stopwatch = eventSink == null ? null : (Stopwatch()..start());
     final request = _PendingRequest(body);
     _queue.add(request);
     _ensureListening();
     _pump();
-    return request.completer.future;
+    if (eventSink == null) {
+      return request.completer.future;
+    }
+    return request.completer.future.then((response) {
+      stopwatch!.stop();
+      final hasError = response != null && response.containsKey('error');
+      final ok = response != null && !hasError;
+      final error = hasError
+          ? response['error']?.toString()
+          : (ok ? null : request.failureReason);
+      _emit('ctrl_req', {
+        'op': op ?? '',
+        'ok': ok,
+        'ms': stopwatch.elapsedMilliseconds,
+        'error': error,
+      });
+      return response;
+    });
   }
 
   void _ensureListening() {
@@ -139,8 +176,8 @@ class TunnCtrlClient {
     }
     _subscription = _transport.incoming.listen(
       _onData,
-      onError: (_) => _close(),
-      onDone: _close,
+      onError: (Object error) => _close(reason: error.toString()),
+      onDone: () => _close(reason: 'eof'),
       cancelOnError: true,
     );
   }
@@ -154,9 +191,12 @@ class TunnCtrlClient {
     request.timer = Timer(requestTimeout, () => _onTimeout(request));
     try {
       _transport.send(utf8.encode('${jsonEncode(request.body)}\n'));
-    } catch (_) {
+    } catch (error) {
       // A write error means the underlying channel is broken; close the client
       // so the session clears it and re-opens `tunn.ctrl:0` on the next call.
+      final errorText = error.toString();
+      request.failureReason = errorText;
+      _emit('ctrl_error', {'op': request.body['op'], 'error': errorText});
       unawaited(close());
     }
   }
@@ -187,6 +227,9 @@ class TunnCtrlClient {
     } catch (_) {
       decoded = null;
     }
+    if (decoded == null && _pendingDrops == 0 && _queue.isNotEmpty) {
+      _queue.first.failureReason ??= 'malformed json';
+    }
     _settle(decoded);
   }
 
@@ -202,6 +245,7 @@ class TunnCtrlClient {
     _queue.removeAt(0);
     _busy = false;
     _pendingDrops += 1;
+    request.failureReason = 'timeout';
     request.completer.complete(null);
     _pump();
   }
@@ -230,7 +274,7 @@ class TunnCtrlClient {
 
   /// Closes the client, resolving every pending request with null. Safe to
   /// call repeatedly.
-  void _close() {
+  void _close({String? reason}) {
     if (_closed) {
       return;
     }
@@ -242,6 +286,7 @@ class TunnCtrlClient {
     _queue.clear();
     for (final request in pending) {
       request.timer?.cancel();
+      request.failureReason ??= reason ?? 'closed';
       if (!request.completer.isCompleted) {
         request.completer.complete(null);
       }
@@ -267,6 +312,7 @@ class _PendingRequest {
   final Completer<Map<String, dynamic>?> completer =
       Completer<Map<String, dynamic>?>();
   Timer? timer;
+  String? failureReason;
 }
 
 /// Manages a lazily-opened [TunnCtrlClient] over `tunn.ctrl:0` with bounded
@@ -281,6 +327,7 @@ class TunnCtrlChannel {
     this.maxRetryDelay = const Duration(seconds: 15),
     this.requestTimeout = const Duration(seconds: 5),
     DateTime Function()? clock,
+    this.eventSink,
   }) : _clock = clock ?? DateTime.now;
 
   final Future<TunnCtrlTransport> Function() openTransport;
@@ -288,6 +335,7 @@ class TunnCtrlChannel {
   final Duration maxRetryDelay;
   final Duration requestTimeout;
   final DateTime Function() _clock;
+  final TerminalEventSink? eventSink;
 
   TunnCtrlClient? _client;
   Future<TunnCtrlClient?>? _opening;
@@ -309,7 +357,32 @@ class TunnCtrlChannel {
     _nextRetryAt = null;
   }
 
-  Future<TermState?> fetchState() async => (await _ctrl())?.fetchState();
+  void _emit(String kind, Map<String, Object?> fields) {
+    final sink = eventSink;
+    if (sink == null) return;
+    try {
+      sink(
+        TerminalEvent(
+          timestamp: DateTime.now(),
+          kind: kind,
+          fields: fields,
+        ),
+      );
+    } catch (_) {}
+  }
+
+  Future<TermState?> fetchState() async {
+    final client = await _acquireClient('state');
+    if (client == null) {
+      return null;
+    }
+    try {
+      return await client.fetchState();
+    } catch (error) {
+      _emit('ctrl_error', {'op': 'state', 'error': error.toString()});
+      rethrow;
+    }
+  }
 
   Future<TermState?> tabAction(
     TerminalTabAction action, {
@@ -317,47 +390,74 @@ class TunnCtrlChannel {
     String? workspace,
     String? cwd,
     String? harness,
-  }) async => (await _ctrl())?.tabAction(
-    action,
-    id: id,
-    workspace: workspace,
-    cwd: cwd,
-    harness: harness,
-  );
+  }) async {
+    final client = await _acquireClient('tab');
+    if (client == null) {
+      return null;
+    }
+    try {
+      return await client.tabAction(
+        action,
+        id: id,
+        workspace: workspace,
+        cwd: cwd,
+        harness: harness,
+      );
+    } catch (error) {
+      _emit('ctrl_error', {'op': 'tab', 'error': error.toString()});
+      rethrow;
+    }
+  }
 
   Future<void> focus() async {
+    final client = await _acquireClient('focus');
+    if (client == null) {
+      return;
+    }
     try {
-      await (await _ctrl())?.focus();
-    } catch (_) {
+      await client.focus();
+    } catch (error) {
+      _emit('ctrl_error', {'op': 'focus', 'error': error.toString()});
       // Best-effort.
     }
   }
 
   Future<void> blur() async {
+    final client = await _acquireClient('blur');
+    if (client == null) {
+      return;
+    }
     try {
-      await (await _ctrl())?.blur();
-    } catch (_) {
+      await client.blur();
+    } catch (error) {
+      _emit('ctrl_error', {'op': 'blur', 'error': error.toString()});
       // Best-effort.
     }
   }
 
-  Future<TunnCtrlClient?> _ctrl() {
+  Future<TunnCtrlClient?> _acquireClient(String op) async {
     if (_closed) {
-      return Future<TunnCtrlClient?>.value();
+      _emit('ctrl_error', {'op': op, 'error': 'channel closed'});
+      return null;
     }
     final existing = _client;
     if (existing != null) {
       if (!existing.isClosed) {
-        return Future<TunnCtrlClient?>.value(existing);
+        return existing;
       }
       _client = null;
     }
     if (isBackedOff) {
-      return Future<TunnCtrlClient?>.value();
+      _emit('ctrl_error', {'op': op, 'error': 'backed off'});
+      return null;
     }
-    return _opening ??= _open().whenComplete(() {
+    final client = await (_opening ??= _open().whenComplete(() {
       _opening = null;
-    });
+    }));
+    if (client == null) {
+      _emit('ctrl_error', {'op': op, 'error': 'channel unavailable'});
+    }
+    return client;
   }
 
   Future<TunnCtrlClient?> _open() async {
@@ -376,15 +476,26 @@ class TunnCtrlChannel {
             _client = null;
           }
         },
+        eventSink: eventSink,
       );
       _client = created;
+      _emit('ctrl_open', const {'ok': true, 'error': null});
+      if (_retryAttempt > 0) {
+        _emit('ctrl_recovered', {'attempts': _retryAttempt});
+      }
       _retryAttempt = 0;
       _nextRetryAt = null;
       return created;
-    } catch (_) {
+    } catch (error) {
+      final errorText = error.toString();
+      _emit('ctrl_open', {'ok': false, 'error': errorText});
       final shift = _retryAttempt.clamp(0, 10);
       final rawDelay = initialRetryDelay * (1 << shift);
       final delay = rawDelay > maxRetryDelay ? maxRetryDelay : rawDelay;
+      _emit('ctrl_degraded', {
+        'reason': errorText,
+        'backoff_ms': delay.inMilliseconds,
+      });
       _retryAttempt += 1;
       _nextRetryAt = _clock().add(delay);
       return null;

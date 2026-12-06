@@ -15,14 +15,19 @@ import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 
 class DartSshTerminalRepository implements SshTerminalRepository {
-  const DartSshTerminalRepository({this.resolveBastionHost});
+  const DartSshTerminalRepository({
+    this.resolveBastionHost,
+    this.eventSink,
+  });
 
   final BastionHostResolver? resolveBastionHost;
+  final TerminalEventSink? eventSink;
   SshClientFactory get _clientFactory => SshClientFactory(
     resolveBastionHost: resolveBastionHost,
   );
@@ -48,6 +53,7 @@ class DartSshTerminalRepository implements SshTerminalRepository {
         client: client,
         shell: shell,
         tunnelRoute: socket is TunnDialSocket ? socket.route : null,
+        eventSink: eventSink,
       );
     } catch (error) {
       client?.close();
@@ -64,6 +70,7 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
     required this.client,
     required this.shell,
     this.tunnelRoute,
+    this.eventSink,
   }) {
     shell.done.then(
       (_) => _shellEnded = true,
@@ -77,11 +84,14 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
   @override
   final ValueListenable<TunnelRoute?>? tunnelRoute;
 
+  final TerminalEventSink? eventSink;
+
   bool _closed = false;
   bool _shellEnded = false;
   late final TunnCtrlChannel _ctrlChannel = TunnCtrlChannel(
     openTransport: () async =>
         SshForwardChannelTransport(await client.forwardLocal('tunn.ctrl', 0)),
+    eventSink: eventSink,
   );
 
   @override
