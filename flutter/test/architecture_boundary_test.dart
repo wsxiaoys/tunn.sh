@@ -28,14 +28,12 @@ const Set<({String from, String to})> _presentationToDataWhitelist =
       ),
     };
 
-final RegExp _featureDomainPattern = RegExp(r'^features/[^/]+/domain/');
+final RegExp _domainLayerPattern = RegExp(r'^(?:features/[^/]+|core)/domain/');
 final RegExp _featurePresentationPattern = RegExp(
   r'^features/[^/]+/presentation/',
 );
-final RegExp _dataLayerPattern = RegExp(r'^(?:features/[^/]+/)?data/');
-final RegExp _presentationLayerPattern = RegExp(
-  r'^(?:features/[^/]+/)?presentation/',
-);
+final RegExp _dataLayerPattern = RegExp(r'(?:^|/)data/');
+final RegExp _presentationLayerPattern = RegExp(r'(?:^|/)presentation/');
 final RegExp _featureNamePattern = RegExp(r'^features/([^/]+)/');
 
 void main() {
@@ -116,12 +114,12 @@ void main() {
     });
 
     test(
-      'features/*/domain/ never depends on data/, presentation/, or Flutter UI packages',
+      'domain/ (features/*/domain/ and core/domain/) never depends on data/, presentation/, or Flutter UI packages',
       () {
         final violations = <String>[];
 
         for (final file in libFiles) {
-          if (!_featureDomainPattern.hasMatch(file)) {
+          if (!_domainLayerPattern.hasMatch(file)) {
             continue;
           }
           for (final directive in directivesByFile[file]!) {
@@ -147,8 +145,9 @@ void main() {
           violations,
           isEmpty,
           reason:
-              'features/*/domain/ must stay pure and must not depend on '
-              'data/, presentation/, or Flutter UI widget packages:\n'
+              'domain/ (features/*/domain/ and core/domain/) must stay pure '
+              'and must not depend on data/, presentation/, or Flutter UI '
+              'widget packages:\n'
               '${violations.join('\n')}',
         );
       },
@@ -234,7 +233,8 @@ void main() {
 
     test('cross-feature dependency graph is strictly acyclic (DAG)', () {
       final featureGraph = <String, Set<String>>{};
-      final fileEdgesByFeaturePair = <({String from, String to}), List<String>>{};
+      final fileEdgesByFeaturePair =
+          <({String from, String to}), Set<String>>{};
 
       for (final file in libFiles) {
         final srcFeature = _extractFeatureName(file);
@@ -257,7 +257,7 @@ void main() {
 
           final pair = (from: srcFeature, to: dstFeature);
           fileEdgesByFeaturePair
-              .putIfAbsent(pair, () => <String>[])
+              .putIfAbsent(pair, () => <String>{})
               .add('$file -> $target');
         }
       }
@@ -273,8 +273,9 @@ void main() {
           report.writeln('  Offending file-level edges:');
           for (var i = 0; i < cycle.path.length - 1; i++) {
             final pair = (from: cycle.path[i], to: cycle.path[i + 1]);
-            final edges = (fileEdgesByFeaturePair[pair] ?? const <String>[])
-              ..sort();
+            final edges =
+                (fileEdgesByFeaturePair[pair] ?? const <String>{}).toList()
+                  ..sort();
             for (final edge in edges) {
               report.writeln('    [${pair.from} -> ${pair.to}] $edge');
             }
@@ -397,6 +398,72 @@ String buildSnippet(String name) {
         equals(<String?>['core/result.dart']),
       );
     });
+
+    test('parses adjacent string literal URIs, annotations, and part directives', () {
+      const source = '''
+@Deprecated('use v2')
+import 'package:conduit/' 'app/app.dart' deferred as app;
+import 'stub.dart'
+    if (dart.library.io) '../data/' 'io_impl.dart';
+part '../data/part_file.dart';
+part of 'parent.dart';
+''';
+
+      final directives = _extractAndResolveDirectives(
+        source,
+        'features/demo/presentation/page.dart',
+      );
+
+      expect(
+        directives
+            .map((d) => (kind: d.kind, internal: d.internalPath))
+            .toList(),
+        equals(<({String kind, String? internal})>[
+          (kind: 'import', internal: 'app/app.dart'),
+          (kind: 'import', internal: 'features/demo/presentation/stub.dart'),
+          (kind: 'import', internal: 'features/demo/data/io_impl.dart'),
+          (kind: 'part', internal: 'features/demo/data/part_file.dart'),
+        ]),
+      );
+    });
+
+    test('does not treat top-level variables or getters named import/export as directives', () {
+      const source = '''
+const export = '../data/foo.dart';
+String get import => '../data/bar.dart';
+const part = '../data/baz.dart';
+''';
+
+      final directives = _extractAndResolveDirectives(
+        source,
+        'features/demo/presentation/page.dart',
+      );
+
+      expect(directives, isEmpty);
+    });
+
+    test('layer patterns match core/presentation/, core/data/, and core/domain/', () {
+      expect(
+        _presentationLayerPattern.hasMatch('core/presentation/theme_sheet.dart'),
+        isTrue,
+      );
+      expect(
+        _dataLayerPattern.hasMatch('core/data/storage.dart'),
+        isTrue,
+      );
+      expect(
+        _domainLayerPattern.hasMatch('core/domain/entity.dart'),
+        isTrue,
+      );
+      expect(
+        _domainLayerPattern.hasMatch('features/room/domain/node.dart'),
+        isTrue,
+      );
+      expect(
+        _domainLayerPattern.hasMatch('features/room/presentation/page.dart'),
+        isFalse,
+      );
+    });
   });
 
   group('Tarjan SCC and cycle detector self-tests', () {
@@ -446,6 +513,24 @@ String buildSnippet(String name) {
         _formatCyclePath(cycles.single.path),
         equals('a -> b -> c -> a'),
       );
+    });
+
+    test('detects multiple disjoint SCCs deterministically', () {
+      final graph = <String, Set<String>>{
+        'x': <String>{'y'},
+        'y': <String>{'x', 'bridge'},
+        'bridge': <String>{'a'},
+        'a': <String>{'b'},
+        'b': <String>{'c'},
+        'c': <String>{'a'},
+      };
+
+      final cycles = _findCycles(graph);
+      expect(cycles, hasLength(2));
+      expect(cycles[0].scc, equals(<String>['a', 'b', 'c']));
+      expect(_formatCyclePath(cycles[0].path), equals('a -> b -> c -> a'));
+      expect(cycles[1].scc, equals(<String>['x', 'y']));
+      expect(_formatCyclePath(cycles[1].path), equals('x -> y -> x'));
     });
   });
 }
@@ -512,12 +597,15 @@ List<_ResolvedDirective> _extractAndResolveDirectives(
 
     if (depth == 0 &&
         token.kind == _TokenKind.identifier &&
-        (token.value == 'import' || token.value == 'export') &&
+        (token.value == 'import' ||
+            token.value == 'export' ||
+            token.value == 'part') &&
         i + 1 < tokens.length &&
         tokens[i + 1].kind == _TokenKind.string) {
       final kind = token.value;
-      final uris = <String>[tokens[i + 1].value];
-      i += 2;
+      final primaryUri = _readAdjacentStrings(tokens, i + 1);
+      final uris = <String>[primaryUri.value];
+      i = primaryUri.nextIndex;
 
       var directiveParenDepth = 0;
       while (i < tokens.length) {
@@ -548,8 +636,9 @@ List<_ResolvedDirective> _extractAndResolveDirectives(
             i++;
           }
           if (i < tokens.length && tokens[i].kind == _TokenKind.string) {
-            uris.add(tokens[i].value);
-            i++;
+            final condUri = _readAdjacentStrings(tokens, i);
+            uris.add(condUri.value);
+            i = condUri.nextIndex;
           }
           continue;
         }
@@ -579,6 +668,19 @@ List<_ResolvedDirective> _extractAndResolveDirectives(
   }
 
   return results;
+}
+
+({String value, int nextIndex}) _readAdjacentStrings(
+  List<_Token> tokens,
+  int startIndex,
+) {
+  final buffer = StringBuffer();
+  var index = startIndex;
+  while (index < tokens.length && tokens[index].kind == _TokenKind.string) {
+    buffer.write(tokens[index].value);
+    index++;
+  }
+  return (value: buffer.toString(), nextIndex: index);
 }
 
 String? _resolveInternalLibPath(String rawUri, String sourceRelativePath) {
@@ -615,7 +717,7 @@ String _normalizePosixPath(String path) {
   return parts.join('/');
 }
 
-enum _TokenKind { identifier, string, punctuation }
+enum _TokenKind { identifier, string, punctuation, other }
 
 class _Token {
   const _Token(this.kind, this.value);
@@ -703,7 +805,7 @@ List<_Token> _tokenizeDart(String source) {
       continue;
     }
 
-    // Relevant punctuation.
+    // Relevant punctuation and other symbols.
     final ch = source[i];
     if (ch == ';' ||
         ch == '{' ||
@@ -713,6 +815,8 @@ List<_Token> _tokenizeDart(String source) {
         ch == '[' ||
         ch == ']') {
       tokens.add(_Token(_TokenKind.punctuation, ch));
+    } else {
+      tokens.add(_Token(_TokenKind.other, ch));
     }
     i++;
   }
