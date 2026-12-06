@@ -57,19 +57,6 @@ void main() {
       expect(native, isNull);
     });
 
-    test('non-iOS host does not consult processLibrary', () {
-      var calls = 0;
-      TunnNativeLibrary.tryLoad(
-        isIOS: false,
-        overridePath: '/nonexistent/libtunn.dylib',
-        processLibrary: () {
-          calls++;
-          return DynamicLibrary.process();
-        },
-      );
-      expect(calls, 0);
-    });
-
     test('iOS falls through a missing overridePath to processLibrary', () {
       var calls = 0;
       final native = TunnNativeLibrary.tryLoad(
@@ -82,6 +69,19 @@ void main() {
       );
       expect(calls, 1);
       expect(native, isNull);
+    });
+
+    test('non-iOS host does not consult processLibrary', () {
+      var calls = 0;
+      TunnNativeLibrary.tryLoad(
+        isIOS: false,
+        overridePath: '/nonexistent/libtunn.dylib',
+        processLibrary: () {
+          calls++;
+          return DynamicLibrary.process();
+        },
+      );
+      expect(calls, 0);
     });
 
     test('explicit overridePath takes precedence over iOS processLibrary when '
@@ -114,7 +114,10 @@ void main() {
       );
       expect(native, isNotNull);
       expect(native!.dial, isNotNull);
+      expect(native.socks, isNotNull);
       expect(processCalls, 0);
+      expect(native.dial!.resetRelay(), contains('"ok":true'));
+      expect(native.socks!.reset('127.0.0.1:0'), contains('"error"'));
     });
   });
 
