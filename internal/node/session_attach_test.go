@@ -543,3 +543,260 @@ func TestSessionRunAttachRestartsOnSelect(t *testing.T) {
 		t.Fatal("session did not finish after hangup")
 	}
 }
+
+// TestSessionTabActionSkipsNoOpAttachRestart verifies that tabAction does not
+// queue a restart or SIGTERM the running attach child when the resolved
+// attach command matches the currently running s.attachCmd (e.g. closing a
+// non-active tab or selecting the already-focused tab), while still replacing
+// an already-queued restart in attachSwitch so a rapid switch back never lands
+// on a stale target.
+func TestSessionTabActionSkipsNoOpAttachRestart(t *testing.T) {
+	startChild := func(t *testing.T) (*exec.Cmd, <-chan error) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperAttachChild$")
+		cmd.Env = append(os.Environ(), "GO_WANT_ATTACH_HELPER=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatalf("stdout pipe: %v", err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start helper child: %v", err)
+		}
+		ready := make(chan struct{})
+		go func() {
+			sc := bufio.NewScanner(stdout)
+			for sc.Scan() {
+				if strings.TrimSpace(sc.Text()) == "READY" {
+					close(ready)
+					return
+				}
+			}
+		}()
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		})
+		select {
+		case <-ready:
+		case err := <-exited:
+			t.Fatalf("helper child exited before READY: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for helper child READY")
+		}
+		return cmd, exited
+	}
+
+	for _, tc := range []struct {
+		name string
+		req  tabRequest
+	}{
+		{"close non-active tab keeps child running", tabRequest{Action: "close", ID: "win-2"}},
+		{"select already-focused tab keeps child running", tabRequest{Action: "select", ID: "win-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withRunDir(t, func(context.Context, string, string, ...string) ([]byte, error) {
+				return nil, nil
+			})
+			withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+					return []byte(`{"windows":[{"window_id":"win-1","focused":true}]}`), nil
+				}
+				return nil, nil
+			})
+			cmd, exited := startChild(t)
+			switchCh := make(chan string, 1)
+			s := &session{
+				srv:            &innerServer{shell: "tuios attach work"},
+				ch:             discardSSHChannel{},
+				cmd:            cmd,
+				done:           make(chan struct{}),
+				attachSwitch:   switchCh,
+				attachRetarget: tuiosMuxer{},
+				attachCmd:      "tuios -s work pane-view -w win-1",
+			}
+
+			if err := s.tabAction(tc.req); err != nil {
+				t.Fatalf("tabAction(%s) err = %v", tc.req.Action, err)
+			}
+
+			select {
+			case got := <-switchCh:
+				t.Fatalf("unexpected attachSwitch restart queued for no-op %s: %q", tc.req.Action, got)
+			default:
+			}
+			select {
+			case err := <-exited:
+				t.Fatalf("child exited unexpectedly on no-op %s: %v", tc.req.Action, err)
+			case <-time.After(150 * time.Millisecond):
+			}
+		})
+	}
+
+	t.Run("pending switch back to current attachCmd replaces stale queued target", func(t *testing.T) {
+		withRunDir(t, func(context.Context, string, string, ...string) ([]byte, error) {
+			return nil, nil
+		})
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+				return []byte(`{"windows":[{"window_id":"win-1","focused":true}]}`), nil
+			}
+			return nil, nil
+		})
+		switchCh := make(chan string, 1)
+		switchCh <- "tuios -s work pane-view -w win-2"
+		s := &session{
+			srv:            &innerServer{shell: "tuios attach work"},
+			ch:             discardSSHChannel{},
+			done:           make(chan struct{}),
+			attachSwitch:   switchCh,
+			attachRetarget: tuiosMuxer{},
+			attachCmd:      "tuios -s work pane-view -w win-1",
+		}
+
+		if err := s.tabAction(tabRequest{Action: "select", ID: "win-1"}); err != nil {
+			t.Fatalf("tabAction(select) err = %v", err)
+		}
+
+		select {
+		case got := <-switchCh:
+			want := "tuios -s work pane-view -w win-1"
+			if got != want {
+				t.Fatalf("queued attachSwitch = %q, want %q", got, want)
+			}
+		default:
+			t.Fatal("expected attachSwitch to contain replacement target")
+		}
+	})
+}
+
+// TestSessionRunAttachSkipsNoOpRestart exercises runShellAttach -> runAttach
+// end-to-end: after retargeting to pane-view -w w2, closing a non-active tab
+// and re-selecting w2 must leave the running pane-view child untouched (no
+// restart, no extra protoSwitchReset), while selecting w3 still restarts it.
+func TestSessionRunAttachSkipsNoOpRestart(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "starts.log")
+	fakeTuios := filepath.Join(dir, "tuios")
+	script := fmt.Sprintf("#!/bin/sh\nexport GO_WANT_ATTACH_HELPER=1\nexport GO_ATTACH_HELPER_LOG=%q\nexport GO_ATTACH_HELPER_ARGS=\"$*\"\nexec %q -test.run=^TestHelperAttachChild$\n", logFile, os.Args[0])
+	if err := os.WriteFile(fakeTuios, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake tuios: %v", err)
+	}
+
+	var focusedMu sync.Mutex
+	focusedWin := "w1"
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+			focusedMu.Lock()
+			w := focusedWin
+			focusedMu.Unlock()
+			return []byte(fmt.Sprintf(`{"windows":[{"window_id":%q,"display_name":"sh","workspace":1,"focused":true}]}`, w)), nil
+		}
+		return nil, nil
+	})
+	withRunDir(t, func(context.Context, string, string, ...string) ([]byte, error) {
+		return nil, nil
+	})
+
+	ch := newRecordingSSHChannel()
+	s := &session{
+		srv:  &innerServer{shell: fakeTuios + " attach"},
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		s.hangup()
+		_ = ch.Close()
+		select {
+		case <-s.done:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	go s.runShellAttach()
+
+	waitForLog := func(substr string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if data, err := os.ReadFile(logFile); err == nil {
+				if strings.Contains(string(data), substr) {
+					return
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		data, _ := os.ReadFile(logFile)
+		t.Fatalf("timed out waiting for %q in log; got %q", substr, string(data))
+	}
+
+	waitForLog("start attach\n")
+
+	// Switch to w2 so runAttach transitions to `pane-view -w w2`.
+	focusedMu.Lock()
+	focusedWin = "w2"
+	focusedMu.Unlock()
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w2"}); err != nil {
+		t.Fatalf("tabAction(select w2) err = %v", err)
+	}
+	waitForLog("start pane-view -w w2\n")
+
+	var w2In io.WriteCloser
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		if s.attachIn != nil && s.attachCmd == fakeTuios+" pane-view -w w2" {
+			w2In = s.attachIn
+		}
+		s.mu.Unlock()
+		if w2In != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w2In == nil {
+		t.Fatal("timed out waiting for w2 attach child")
+	}
+
+	// Close non-active w1 and re-select w2 while focus stays on w2.
+	if err := s.tabAction(tabRequest{Action: "close", ID: "w1"}); err != nil {
+		t.Fatalf("tabAction(close w1) err = %v", err)
+	}
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w2"}); err != nil {
+		t.Fatalf("tabAction(select w2 again) err = %v", err)
+	}
+
+	// Input must still reach the exact same w2 child without any restart.
+	ch.feedInput("still-alive\n")
+	waitForLog("in pane-view -w w2:still-alive\n")
+
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if got := strings.Count(string(data), "start pane-view -w w2\n"); got != 1 {
+		t.Fatalf("pane-view -w w2 started %d times, want 1; log:\n%s", got, string(data))
+	}
+	s.mu.Lock()
+	sameIn := s.attachIn == w2In
+	s.mu.Unlock()
+	if !sameIn {
+		t.Fatal("attachIn changed across no-op close/select; expected same child to stay running")
+	}
+	if got := strings.Count(ch.output(), protoSwitchReset); got != 1 {
+		t.Fatalf("protoSwitchReset count = %d, want 1", got)
+	}
+
+	// Moving focus to w3 must still restart into pane-view -w w3.
+	focusedMu.Lock()
+	focusedWin = "w3"
+	focusedMu.Unlock()
+	if err := s.tabAction(tabRequest{Action: "select", ID: "w3"}); err != nil {
+		t.Fatalf("tabAction(select w3) err = %v", err)
+	}
+	waitForLog("start pane-view -w w3\n")
+}
