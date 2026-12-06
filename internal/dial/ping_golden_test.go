@@ -44,6 +44,8 @@ func TestPingResultGolden(t *testing.T) {
 			MinMs:     1.2,
 			AvgMs:     1.5,
 			P95Ms:     1.9,
+			UpMbs:     142.5,
+			DownMbs:   188.2,
 			ConnectMs: 8.4,
 		},
 		{

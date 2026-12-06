@@ -94,6 +94,18 @@ func TestSocksStartReplyShape(t *testing.T) {
 	}
 }
 
+// TestDialStartBadInputs: dialStart rejects a malformed private key or relay
+// host key with an {"error":"..."} reply via relayConfig.
+func TestDialStartBadInputs(t *testing.T) {
+	key, _ := testKeyPEM(t)
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", "not-a-key", "")); got["error"] == nil {
+		t.Fatalf("dialStart(bad key) = %v, want an error", got)
+	}
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", key, "not-a-host-key")); got["error"] == nil {
+		t.Fatalf("dialStart(bad host key) = %v, want an error", got)
+	}
+}
+
 // TestDialStatusJSON: the tunn_dial_status contract carries the resume link
 // state alongside the route, and adding it leaves state/route/rtt_ms untouched,
 // so a client that knows only those three keys keeps working.
