@@ -851,7 +851,7 @@ func (h *hcHub) FirstLiveID(ctx context.Context) (string, error) {
 }
 
 // NewTab starts a new terminal via `terminal.run` RPC and returns its address.
-func (h *hcHub) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
+func (h *hcHub) NewTab(ctx context.Context, q muxQuery, cwd, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
@@ -862,7 +862,7 @@ func (h *hcHub) NewTab(ctx context.Context, q muxQuery, workspace, harness strin
 	}
 
 	params := map[string]any{}
-	if d := dir(strings.TrimSpace(workspace)); d != "" {
+	if d := dir(strings.TrimSpace(cwd)); d != "" {
 		params["cwd"] = d
 	} else if home := homeDir(); home != "" {
 		params["cwd"] = home

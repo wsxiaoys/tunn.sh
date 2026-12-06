@@ -401,3 +401,52 @@ func TestSessionStateRetainsTabsOnTransientError(t *testing.T) {
 		t.Fatalf("state after closing all blocks = (%q, %d tabs), want (rex, 0)", stEmpty.Muxer, len(stEmpty.Tabs))
 	}
 }
+
+type fakeCtrlProvider struct {
+	reqs []tabRequest
+}
+
+func (f *fakeCtrlProvider) state() TermState {
+	return TermState{Muxer: "herdr"}
+}
+
+func (f *fakeCtrlProvider) tabAction(req tabRequest) error {
+	f.reqs = append(f.reqs, req)
+	return nil
+}
+
+// TestCtrlTabOrthogonalWorkspaceAndCwd verifies serveCtrl unmarshals workspace,
+// cwd, and harness orthogonally on {"op":"tab","action":"new",...}.
+func TestCtrlTabOrthogonalWorkspaceAndCwd(t *testing.T) {
+	p := &fakeCtrlProvider{}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go serveCtrl(c2, p)
+
+	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	reply := client.send(t, `{"op":"tab","action":"new","workspace":"w1F","cwd":"/work/repo","harness":"claude"}`)
+	var st TermState
+	if err := json.Unmarshal([]byte(reply), &st); err != nil {
+		t.Fatalf("reply not JSON: %q: %v", reply, err)
+	}
+	if st.Muxer != "herdr" {
+		t.Fatalf("state muxer = %q, want herdr", st.Muxer)
+	}
+
+	reply2 := client.send(t, `{"op":"tab","action":"new","cwd":"/work/other"}`)
+	if err := json.Unmarshal([]byte(reply2), &st); err != nil {
+		t.Fatalf("reply2 not JSON: %q: %v", reply2, err)
+	}
+
+	if len(p.reqs) != 2 {
+		t.Fatalf("reqs = %+v, want 2", p.reqs)
+	}
+	want0 := tabRequest{Action: "new", Workspace: "w1F", Cwd: "/work/repo", Harness: "claude"}
+	if p.reqs[0] != want0 {
+		t.Errorf("reqs[0] = %+v, want %+v", p.reqs[0], want0)
+	}
+	want1 := tabRequest{Action: "new", Cwd: "/work/other"}
+	if p.reqs[1] != want1 {
+		t.Errorf("reqs[1] = %+v, want %+v", p.reqs[1], want1)
+	}
+}

@@ -141,10 +141,24 @@ void main() {
       expect(await future, const TermState(muxer: 'herdr'));
     });
 
-    test('tab new sends the harness when one is picked', () async {
+    test('tab new sends cwd alone when workspace is absent', () async {
+      final future = client.tabAction(
+        TerminalTabAction.newTab,
+        cwd: '/work/repo',
+      );
+      await pumpEventQueue();
+      expect(transport.sentLines, [
+        jsonEncode({'op': 'tab', 'action': 'new', 'cwd': '/work/repo'}),
+      ]);
+      transport.respond('{"muxer":"rex","tabs":[]}\n');
+      expect(await future, const TermState(muxer: 'rex'));
+    });
+
+    test('tab new sends workspace, cwd, and harness orthogonally', () async {
       final future = client.tabAction(
         TerminalTabAction.newTab,
         workspace: 'webapp',
+        cwd: '/work/repo',
         harness: 'codex',
       );
       await pumpEventQueue();
@@ -153,6 +167,7 @@ void main() {
           'op': 'tab',
           'action': 'new',
           'workspace': 'webapp',
+          'cwd': '/work/repo',
           'harness': 'codex',
         }),
       ]);
@@ -160,8 +175,13 @@ void main() {
       expect(await future, const TermState(muxer: 'herdr'));
     });
 
-    test('an empty harness is omitted from the wire', () async {
-      final future = client.tabAction(TerminalTabAction.newTab, harness: '');
+    test('empty optional fields are omitted from the wire', () async {
+      final future = client.tabAction(
+        TerminalTabAction.newTab,
+        workspace: '',
+        cwd: '',
+        harness: '',
+      );
       await pumpEventQueue();
       expect(transport.sentLines, [
         jsonEncode({'op': 'tab', 'action': 'new'}),

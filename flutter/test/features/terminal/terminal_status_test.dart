@@ -229,16 +229,23 @@ void main() {
       expect(await controller.newTab(workspace: 'web'), isTrue);
       expect(
         session.tabCalls.last,
-        (TerminalTabAction.newTab, null, 'web', null),
+        (TerminalTabAction.newTab, null, 'web', null, null),
       );
       expect(controller.tabs.length, 3);
       expect(controller.activeTab?.id, '3');
 
-      // A harness rides the same request; the node starts it in the new tab.
-      expect(await controller.newTab(harness: 'claude'), isTrue);
+      // A harness and cwd ride the same request orthogonally.
+      expect(
+        await controller.newTab(
+          workspace: 'web',
+          cwd: '/work/web',
+          harness: 'claude',
+        ),
+        isTrue,
+      );
       expect(
         session.tabCalls.last,
-        (TerminalTabAction.newTab, null, null, 'claude'),
+        (TerminalTabAction.newTab, null, 'web', '/work/web', 'claude'),
       );
 
       expect(await controller.closeTab('1'), isTrue);
@@ -264,7 +271,9 @@ void main() {
       expect(await controller.selectAdjacentTab(1), isTrue);
       expect(controller.activeTab?.id, '1');
       expect(await controller.selectAdjacentTab(1), isFalse);
-      expect(session.tabCalls, [(TerminalTabAction.select, '1', null, null)]);
+      expect(session.tabCalls, [
+        (TerminalTabAction.select, '1', null, null, null),
+      ]);
     });
 
     test('a refused select snaps the optimistic highlight back', () async {
@@ -508,7 +517,8 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
 
   /// Whether the node refuses every tab action (`{"error":...}`).
   bool refuseTabs = false;
-  final List<(TerminalTabAction, String?, String?, String?)> tabCalls = [];
+  final List<(TerminalTabAction, String?, String?, String?, String?)> tabCalls =
+      [];
   final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
   final List<String> commands = <String>[];
   int stateCalls = 0;
@@ -560,9 +570,10 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   }) async {
-    tabCalls.add((action, id, workspace, harness));
+    tabCalls.add((action, id, workspace, cwd, harness));
     if (refuseTabs) {
       return null;
     }

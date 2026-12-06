@@ -31,6 +31,16 @@ func (t term) muxQuery(needCwd bool) muxQuery {
 	return muxQuery{shell: t.shell, pid: t.pid, unit: t.unit, needCwd: needCwd}
 }
 
+// NewTabOpts carries optional parameters for Muxer.NewTab.
+// Workspace names a native muxer workspace (herdr, tuios); Cwd is the
+// requested starting directory (applied when it names an existing absolute
+// directory); Harness names a coding agent to launch (empty for a plain shell).
+type NewTabOpts struct {
+	Workspace string
+	Cwd       string
+	Harness   string
+}
+
 // Muxer is a terminal multiplexer the node knows how to detect, query, and
 // drive. One implementation collects everything tunn.sh knows about it:
 //
@@ -57,7 +67,7 @@ type Muxer interface {
 	Cwd(ctx context.Context, q muxQuery) string
 	Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error)
 	SelectTab(ctx context.Context, q muxQuery, id string) (nextUnit string, err error)
-	NewTab(ctx context.Context, q muxQuery, workspace, harness string) (nextUnit string, err error)
+	NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (nextUnit string, err error)
 	CloseTab(ctx context.Context, q muxQuery, id string) (nextUnit string, err error)
 }
 
@@ -338,32 +348,36 @@ func muxerCwd(ctx context.Context, t term) string {
 // this terminal runs, returning the next remembered unit selection for the
 // session. It fails when the terminal has no muxer, the action needs an id
 // that is missing, or a "new" action names an unknown harness.
-func muxerTabAction(ctx context.Context, t term, action, id, workspace, harness string) (string, error) {
+func muxerTabAction(ctx context.Context, t term, req tabRequest) (string, error) {
 	q := t.muxQuery(false)
 	m := activeMuxer(ctx, q)
 	if m == nil {
 		return q.unit, errors.New("no muxer")
 	}
-	switch action {
+	switch req.Action {
 	case "select":
-		if id == "" {
+		if req.ID == "" {
 			return q.unit, errors.New("tab id required")
 		}
-		return m.SelectTab(ctx, q, id)
+		return m.SelectTab(ctx, q, req.ID)
 	case "new":
 		// Fail before any tab is created: an unknown harness must not
 		// leave a dead tab behind.
-		if _, err := harnessCommand(harness); err != nil {
+		if _, err := harnessCommand(req.Harness); err != nil {
 			return q.unit, err
 		}
-		return m.NewTab(ctx, q, workspace, harness)
+		return m.NewTab(ctx, q, NewTabOpts{
+			Workspace: req.Workspace,
+			Cwd:       req.Cwd,
+			Harness:   req.Harness,
+		})
 	case "close":
-		if id == "" {
+		if req.ID == "" {
 			return q.unit, errors.New("tab id required")
 		}
-		return m.CloseTab(ctx, q, id)
+		return m.CloseTab(ctx, q, req.ID)
 	}
-	return q.unit, fmt.Errorf("unknown tab action %q", action)
+	return q.unit, fmt.Errorf("unknown tab action %q", req.Action)
 }
 
 // runMuxer runs one muxer action in $HOME, discarding its output; the error

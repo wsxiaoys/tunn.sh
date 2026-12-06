@@ -52,14 +52,14 @@ func (c *connState) state() TermState {
 
 // tabAction drives a tab action on the active shell's muxer; it fails when
 // there is no shell to act on.
-func (c *connState) tabAction(action, id, workspace, harness string) error {
+func (c *connState) tabAction(req tabRequest) error {
 	c.mu.Lock()
 	s := c.shell
 	c.mu.Unlock()
 	if s == nil {
 		return errors.New("no active shell")
 	}
-	return s.tabAction(action, id, workspace, harness)
+	return s.tabAction(req)
 }
 
 // focus notifies the active shell's protoStream (if any) that the client
@@ -90,7 +90,7 @@ func (c *connState) blur() error {
 // SSH connection's connState or a web session's webCtrl.
 type ctrlProvider interface {
 	state() TermState
-	tabAction(action, id, workspace, harness string) error
+	tabAction(req tabRequest) error
 }
 
 // ctrlFocuser is an optional capability on ctrlProvider for focus/blur signals.
@@ -116,11 +116,8 @@ func serveCtrl(rw io.ReadWriteCloser, p ctrlProvider) {
 			continue
 		}
 		var req struct {
-			Op        string `json:"op"`
-			Action    string `json:"action"`
-			ID        string `json:"id"`
-			Workspace string `json:"workspace"`
-			Harness   string `json:"harness"`
+			Op string `json:"op"`
+			tabRequest
 		}
 		if err := json.Unmarshal(line, &req); err != nil {
 			if !writeCtrl(rw, map[string]string{"error": "bad request"}) {
@@ -136,7 +133,7 @@ func serveCtrl(rw io.ReadWriteCloser, p ctrlProvider) {
 		case "tab":
 			// A failed action answers with the error; a good one answers with
 			// the state the client can redraw from.
-			if err := p.tabAction(req.Action, req.ID, req.Workspace, req.Harness); err != nil {
+			if err := p.tabAction(req.tabRequest); err != nil {
 				if !writeCtrl(rw, map[string]string{"error": err.Error()}) {
 					return
 				}

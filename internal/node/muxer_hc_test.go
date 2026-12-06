@@ -157,23 +157,24 @@ func TestHCTabActionsViaHub(t *testing.T) {
 	hc := term{shell: "hc attach", unit: "t1"}
 
 	// SelectTab is identity.
-	next, err := muxerTabAction(ctx, hc, "select", "t2", "", "")
+	next, err := muxerTabAction(ctx, hc, tabRequest{Action: "select", ID: "t2"})
 	if err != nil || next != "t2" {
 		t.Fatalf("select = (%q, %v), want (t2, nil)", next, err)
 	}
 
-	// NewTab with valid directory workspace and harness passes cwd and argv.
-	next, err = muxerTabAction(ctx, hc, "new", "", work, "claude")
+	// NewTab with valid directory cwd and harness passes cwd and argv.
+	next, err = muxerTabAction(ctx, hc, tabRequest{Action: "new", Cwd: work, Harness: "claude"})
 	if err != nil || next == "" || next == "t1" {
 		t.Fatalf("new(claude) = (%q, %v)", next, err)
 	}
-	// NewTab with empty harness omits argv; non-existent workspace falls back to homeDir.
-	next2, err := muxerTabAction(ctx, hc, "new", "", "/no/such/hc/workspace", "")
+	// NewTab with empty harness omits argv; non-existent cwd falls back to homeDir
+	// and Workspace is ignored even when it names an existing directory.
+	next2, err := muxerTabAction(ctx, hc, tabRequest{Action: "new", Workspace: work, Cwd: "/no/such/hc/cwd"})
 	if err != nil || next2 == "" || next2 == next {
 		t.Fatalf("new(plain) = (%q, %v)", next2, err)
 	}
 	// Unknown harness fails before any RPC.
-	if _, err := muxerTabAction(ctx, hc, "new", "", "", "unknown-harness"); err == nil {
+	if _, err := muxerTabAction(ctx, hc, tabRequest{Action: "new", Harness: "unknown-harness"}); err == nil {
 		t.Fatal("accepted unknown harness")
 	}
 
@@ -191,17 +192,20 @@ func TestHCTabActionsViaHub(t *testing.T) {
 	if argv, ok := r0["argv"].([]any); !ok || len(argv) != 1 || argv[0] != "claude" {
 		t.Errorf("run[0].argv = %#v, want [claude]", r0["argv"])
 	}
+	if r1["cwd"] == work {
+		t.Errorf("run[1].cwd = %v, must ignore Workspace and fall back to homeDir", r1["cwd"])
+	}
 	if _, hasArgv := r1["argv"]; hasArgv {
 		t.Errorf("run[1] unexpectedly set argv = %#v", r1["argv"])
 	}
 
 	// CloseTab of non-active preserves q.unit.
-	nextClose, err := muxerTabAction(ctx, hc, "close", next2, "", "")
+	nextClose, err := muxerTabAction(ctx, hc, tabRequest{Action: "close", ID: next2})
 	if err != nil || nextClose != "t1" {
 		t.Fatalf("close non-active = (%q, %v), want (t1, nil)", nextClose, err)
 	}
 	// CloseTab of active returns surviving neighbour t2.
-	nextClose, err = muxerTabAction(ctx, hc, "close", "t1", "", "")
+	nextClose, err = muxerTabAction(ctx, hc, tabRequest{Action: "close", ID: "t1"})
 	if err != nil || nextClose != "t2" {
 		t.Fatalf("close active = (%q, %v), want (t2, nil)", nextClose, err)
 	}
@@ -306,7 +310,7 @@ func TestHCRunProtoRetargetAndFallback(t *testing.T) {
 	}
 
 	// Select t2 -> switches stream, emits protoSwitchReset, routes input to t2.
-	if err := s.tabAction("select", "t2", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "select", ID: "t2"}); err != nil {
 		t.Fatalf("tabAction(select, t2): %v", err)
 	}
 	waitOutput(t, ch, protoSwitchReset)
@@ -315,7 +319,7 @@ func TestHCRunProtoRetargetAndFallback(t *testing.T) {
 	waitOutput(t, ch, "[unit:t2]ping")
 
 	// New tab creates t3 and retargets onto it.
-	if err := s.tabAction("new", "", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "new"}); err != nil {
 		t.Fatalf("tabAction(new): %v", err)
 	}
 	waitOutput(t, ch, "[unit:t3]")
@@ -326,7 +330,7 @@ func TestHCRunProtoRetargetAndFallback(t *testing.T) {
 	s.mu.Lock()
 	psBefore := s.proto
 	s.mu.Unlock()
-	if err := s.tabAction("close", "t1", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "close", ID: "t1"}); err != nil {
 		t.Fatalf("tabAction(close, t1): %v", err)
 	}
 	s.mu.Lock()
@@ -338,7 +342,7 @@ func TestHCRunProtoRetargetAndFallback(t *testing.T) {
 	}
 
 	// Closing active t3 retargets to surviving neighbour t2 without ending session.
-	if err := s.tabAction("close", "t3", "", ""); err != nil {
+	if err := s.tabAction(tabRequest{Action: "close", ID: "t3"}); err != nil {
 		t.Fatalf("tabAction(close, t3): %v", err)
 	}
 	waitOutput(t, ch, "[unit:t2]")

@@ -58,14 +58,19 @@ type TermState struct {
 
 // tabRequest is one tab action as it arrives in the ctrl "tab" request.
 //
+// Workspace names a native muxer workspace (herdr, tuios); Cwd is the requested
+// starting directory for a "new" tab (honoured by all muxers when it names an
+// existing absolute directory). Both are orthogonal and may be sent together.
+//
 // Harness names the coding agent a "new" tab should launch ("claude",
-// "codex", "opencode", "pi", "antigravity"); empty means a plain shell,
-// today's behaviour. It is honoured only for "new", and an unknown name is
-// an error rather than a silently dead tab.
+// "codex", "opencode", "pi", "antigravity"); empty means a plain shell.
+// It is honoured only for "new", and an unknown name is an error rather than
+// a silently dead tab.
 type tabRequest struct {
 	Action    string `json:"action"`
-	ID        string `json:"id"`
-	Workspace string `json:"workspace"`
+	ID        string `json:"id,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	Cwd       string `json:"cwd,omitempty"`
 	Harness   string `json:"harness,omitempty"`
 }
 

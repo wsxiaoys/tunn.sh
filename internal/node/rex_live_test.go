@@ -450,7 +450,7 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 		t.Fatalf("unexpected fallback notice on initial attach: %q", out1)
 	}
 
-	if err := sess.tabAction("select", bid2, "", ""); err != nil {
+	if err := sess.tabAction(tabRequest{Action: "select", ID: bid2}); err != nil {
 		t.Fatalf("select bid2: %v", err)
 	}
 	waitOutput(t, ch, "BLOCK_TWO_ALT")
@@ -466,7 +466,7 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 	}
 
 	prevLen := len(ch.output())
-	if err := sess.tabAction("select", bid1, "", ""); err != nil {
+	if err := sess.tabAction(tabRequest{Action: "select", ID: bid1}); err != nil {
 		t.Fatalf("select bid1: %v", err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -541,7 +541,7 @@ func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
 		t.Fatalf("initial selectedUnit = %q, want %q", gotInitial, bid1)
 	}
 
-	if err := cs.tabAction("close", bid1, "", ""); err != nil {
+	if err := cs.tabAction(tabRequest{Action: "close", ID: bid1}); err != nil {
 		t.Fatalf("tabAction(close, bid1): %v", err)
 	}
 
@@ -870,7 +870,7 @@ func TestRexLiveHubEventDriven(t *testing.T) {
 
 	// 2. Create a second tab via rexMuxer.NewTab (native session.new_window RPC).
 	workDir := t.TempDir()
-	bid2, err := (rexMuxer{}).NewTab(ctx, muxQuery{shell: "rex attach -s " + sid, unit: bid1}, workDir, "")
+	bid2, err := (rexMuxer{}).NewTab(ctx, muxQuery{shell: "rex attach -s " + sid, unit: bid1}, NewTabOpts{Cwd: workDir})
 	if err != nil || bid2 == "" || bid2 == bid1 {
 		t.Fatalf("NewTab = (%q, %v), want distinct new block ID", bid2, err)
 	}
