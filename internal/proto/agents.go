@@ -2,6 +2,11 @@ package proto
 
 import (
 	"cmp"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -26,10 +31,22 @@ type Agent struct {
 
 // Agent sanitization and envelope bounds.
 const (
-	MaxAgentsPerNode   = 32
-	MaxAgentFieldBytes = 120
-	MaxAgentsBlobBytes = 8 * 1024
+	MaxAgentsPerNode      = 32
+	MaxAgentFieldBytes    = 120
+	MaxAgentsBlobBytes    = 8 * 1024
+	MaxAlertEnvelopeBytes = 8 * 1024
+	MaxAlertIDBytes       = 64
 )
+
+// AlertPayloadVersion is the current schema version inside a sealed
+// AlertEnvelope plaintext ({"v":1,"agent":{...}}).
+const AlertPayloadVersion = 1
+
+// AlertPayload is the plaintext JSON carried inside a sealed AlertEnvelope.
+type AlertPayload struct {
+	V     int   `json:"v"`
+	Agent Agent `json:"agent"`
+}
 
 // ValidAgentState reports whether s is one of the five contract agent states.
 func ValidAgentState(s string) bool {
@@ -264,4 +281,96 @@ func truncateUTF8(s string, maxBytes int) string {
 		i--
 	}
 	return s[:i]
+}
+
+// SanitizeAlertPayload validates and sanitizes an alert plaintext payload
+// ({"v":1,"agent":{...}}) using SanitizeAgents (which enforces ValidAgentState,
+// ValidAgentKind, ValidAgentSince, progress bounds, control-byte stripping,
+// and MaxAgentFieldBytes truncation). Returns ok=false if the version is
+// unsupported or the agent fails validation.
+func SanitizeAlertPayload(p AlertPayload) (AlertPayload, bool) {
+	if p.V != AlertPayloadVersion {
+		return AlertPayload{}, false
+	}
+	san, ok := SanitizeAgents([]Agent{p.Agent})
+	if !ok || len(san) != 1 {
+		return AlertPayload{}, false
+	}
+	return AlertPayload{
+		V:     AlertPayloadVersion,
+		Agent: san[0],
+	}, true
+}
+
+// AlertEnvelopeWithinCap reports whether env is non-nil, has a non-empty ID
+// within MaxAlertIDBytes (64 bytes), and marshals to JSON within
+// MaxAlertEnvelopeBytes (8 KiB).
+func AlertEnvelopeWithinCap(env *AlertEnvelope) bool {
+	if env == nil || env.ID == "" || len(env.ID) > MaxAlertIDBytes {
+		return false
+	}
+	raw, err := json.Marshal(env)
+	return err == nil && len(raw) <= MaxAlertEnvelopeBytes
+}
+
+// AlertID derives the opaque 32-char lowercase hex dedup/collapse ID for an
+// alert: hex(sha256(roomID+"\x00"+nodeName+"\x00"+tab+"\x00"+state+"\x00"+since)[:16]).
+func AlertID(roomID, nodeName, tab, state, since string) string {
+	h := sha256.New()
+	h.Write([]byte(roomID))
+	h.Write([]byte{0})
+	h.Write([]byte(nodeName))
+	h.Write([]byte{0})
+	h.Write([]byte(tab))
+	h.Write([]byte{0})
+	h.Write([]byte(state))
+	h.Write([]byte{0})
+	h.Write([]byte(since))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:16])
+}
+
+var (
+	// curve25519P is the Curve25519 prime 2^255 - 19.
+	curve25519P = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
+	bigOne      = big.NewInt(1)
+)
+
+// Ed25519PubToX25519 converts an Ed25519 public key to its birationally
+// equivalent Curve25519 (X25519) public key via u = (1 + y) / (1 - y) mod p.
+// Returns false for invalid lengths or degenerate/low-order keys (y ≡ 1 mod p,
+// where 1 - y has no modular inverse) instead of panicking.
+func Ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
+	if len(pub) != ed25519.PublicKeySize {
+		return [32]byte{}, false
+	}
+	var yLE [32]byte
+	copy(yLE[:], pub)
+	yLE[31] &^= 0x80 // clear sign bit
+
+	var yBE [32]byte
+	for i := range 32 {
+		yBE[i] = yLE[31-i]
+	}
+	y := new(big.Int).SetBytes(yBE[:])
+
+	den := new(big.Int).Sub(bigOne, y)
+	den.Mod(den, curve25519P)
+	inv := new(big.Int).ModInverse(den, curve25519P)
+	if inv == nil {
+		return [32]byte{}, false
+	}
+	num := new(big.Int).Add(bigOne, y)
+	num.Mod(num, curve25519P)
+
+	u := new(big.Int).Mul(num, inv)
+	u.Mod(u, curve25519P)
+
+	var uBE, uLE [32]byte
+	u.FillBytes(uBE[:])
+	for i := range 32 {
+		uLE[i] = uBE[31-i]
+	}
+	return uLE, true
 }

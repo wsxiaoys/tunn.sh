@@ -3,19 +3,23 @@ package proto
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
+	"golang.org/x/crypto/hkdf"
 	"golang.org/x/crypto/nacl/box"
 	"golang.org/x/crypto/nacl/secretbox"
 	"golang.org/x/crypto/ssh"
@@ -952,5 +956,362 @@ func TestAgentsEqual(t *testing.T) {
 		if AgentsEqual(base, cp) {
 			t.Errorf("AgentsEqual ignored %s difference", name)
 		}
+	}
+}
+
+func TestTypeAlertJSONAndHelpers(t *testing.T) {
+	msg := Msg{
+		Type: TypeAlert,
+		Alert: &AlertEnvelope{
+			ID:  "7db1c69df44fe30c6bfc54b6e4ad6da4",
+			CT:  "Y2lwaGVydGV4dA==",
+			Sig: "c2lnbmF0dXJl",
+			Keys: map[string]string{
+				"SHA256:testfp": "d3JhcHBlZGRlaw==",
+			},
+		},
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(b)
+	for _, want := range []string{
+		`"type":"alert"`,
+		`"alert":{`,
+		`"id":"7db1c69df44fe30c6bfc54b6e4ad6da4"`,
+		`"ct":"Y2lwaGVydGV4dA=="`,
+		`"sig":"c2lnbmF0dXJl"`,
+		`"keys":{"SHA256:testfp":"d3JhcHBlZGRlaw=="}`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("JSON missing %s: %s", want, raw)
+		}
+	}
+	var got Msg
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != TypeAlert || got.Alert == nil ||
+		got.Alert.ID != msg.Alert.ID || got.Alert.CT != msg.Alert.CT || got.Alert.Sig != msg.Alert.Sig ||
+		len(got.Alert.Keys) != 1 || got.Alert.Keys["SHA256:testfp"] != "d3JhcHBlZGRlaw==" {
+		t.Fatalf("round-trip = %+v, want %+v", got, msg)
+	}
+
+	// SanitizeAlertPayload validates version and delegates agent bounds to SanitizeAgents.
+	u8 := func(v uint8) *uint8 { return &v }
+	prog := u8(50)
+	san, ok := SanitizeAlertPayload(AlertPayload{
+		V: AlertPayloadVersion,
+		Agent: Agent{
+			Tab:      "pane\x00-1",
+			Title:    strings.Repeat("中", 41),
+			State:    "blocked",
+			Kind:     "permission",
+			Msg:      "\n\r",
+			PrevMsg:  true,
+			Progress: prog,
+			Since:    "2026-12-04T12:00:00Z",
+		},
+	})
+	if !ok {
+		t.Fatal("SanitizeAlertPayload rejected valid payload")
+	}
+	*prog = 99
+	if san.V != AlertPayloadVersion || san.Agent.Tab != "pane-1" ||
+		len(san.Agent.Title) != MaxAgentFieldBytes || san.Agent.PrevMsg ||
+		san.Agent.Progress == nil || *san.Agent.Progress != 50 {
+		t.Fatalf("unexpected sanitized alert payload: %+v", san)
+	}
+
+	for _, bad := range []AlertPayload{
+		{V: 0, Agent: Agent{Tab: "t1", State: "blocked"}},
+		{V: 2, Agent: Agent{Tab: "t1", State: "blocked"}},
+		{V: 1, Agent: Agent{Tab: "t1", State: "bogus"}},
+		{V: 1, Agent: Agent{Tab: "t1", State: "working", Kind: "permission"}},
+		{V: 1, Agent: Agent{Tab: "t1", State: "blocked", Since: "not-rfc3339"}},
+		{V: 1, Agent: Agent{Tab: "t1", State: "working", Progress: u8(101)}},
+	} {
+		if _, ok := SanitizeAlertPayload(bad); ok {
+			t.Errorf("SanitizeAlertPayload(%+v) = ok, want false", bad)
+		}
+	}
+
+	// AlertID is 32 lowercase hex chars and NUL-delimited to prevent ambiguity.
+	id1 := AlertID("room", "node", "tab", "blocked", "2026-12-04T12:00:00Z")
+	if len(id1) != 32 {
+		t.Fatalf("AlertID len = %d, want 32", len(id1))
+	}
+	if _, err := hex.DecodeString(id1); err != nil {
+		t.Fatalf("AlertID not valid hex: %q (%v)", id1, err)
+	}
+	id2 := AlertID("roo", "mnode", "tab", "blocked", "2026-12-04T12:00:00Z")
+	if id1 == id2 {
+		t.Fatalf("AlertID collided across boundary: %q", id1)
+	}
+
+	// AlertEnvelopeWithinCap bounds checks.
+	if AlertEnvelopeWithinCap(nil) {
+		t.Error("AlertEnvelopeWithinCap(nil) = true, want false")
+	}
+	if AlertEnvelopeWithinCap(&AlertEnvelope{ID: "", CT: "a", Sig: "b"}) {
+		t.Error("AlertEnvelopeWithinCap(empty ID) = true, want false")
+	}
+	if !AlertEnvelopeWithinCap(&AlertEnvelope{ID: strings.Repeat("a", MaxAlertIDBytes), CT: "a", Sig: "b"}) {
+		t.Error("AlertEnvelopeWithinCap(64-byte ID) = false, want true")
+	}
+	if AlertEnvelopeWithinCap(&AlertEnvelope{ID: strings.Repeat("a", MaxAlertIDBytes+1), CT: "a", Sig: "b"}) {
+		t.Error("AlertEnvelopeWithinCap(65-byte ID) = true, want false")
+	}
+	if AlertEnvelopeWithinCap(&AlertEnvelope{ID: id1, CT: strings.Repeat("A", MaxAlertEnvelopeBytes+1), Sig: "b"}) {
+		t.Error("AlertEnvelopeWithinCap(oversized) = true, want false")
+	}
+
+	// Ed25519PubToX25519 rejects bad length and degenerate y = 1.
+	if _, ok := Ed25519PubToX25519([]byte{1, 2, 3}); ok {
+		t.Error("Ed25519PubToX25519 accepted short key")
+	}
+	var yOne [32]byte
+	yOne[0] = 1
+	if _, ok := Ed25519PubToX25519(yOne[:]); ok {
+		t.Error("Ed25519PubToX25519 accepted degenerate y=1 key")
+	}
+}
+
+func TestAlertEnvelopeGoldenVector(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "alert_envelope.json"))
+	if err != nil {
+		t.Fatalf("read golden fixture: %v", err)
+	}
+	var vec struct {
+		HostSeed      string            `json:"host_seed"`
+		RecipientSeed string            `json:"recipient_seed"`
+		EphSeed       string            `json:"eph_seed"`
+		RoomID        string            `json:"room_id"`
+		NodeName      string            `json:"node_name"`
+		ID            string            `json:"id"`
+		Plaintext     string            `json:"plaintext"`
+		DEK           string            `json:"dek"`
+		Nonce         string            `json:"nonce"`
+		WrapNonce     string            `json:"wrap_nonce"`
+		CT            string            `json:"ct"`
+		Sig           string            `json:"sig"`
+		Keys          map[string]string `json:"keys"`
+	}
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+
+	decodeHex := func(name, s string, wantLen int) []byte {
+		t.Helper()
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != wantLen {
+			t.Fatalf("bad %s: %v (len %d, want %d)", name, err, len(b), wantLen)
+		}
+		return b
+	}
+	hostSeed := decodeHex("host_seed", vec.HostSeed, ed25519.SeedSize)
+	recipSeed := decodeHex("recipient_seed", vec.RecipientSeed, ed25519.SeedSize)
+	ephSeed := decodeHex("eph_seed", vec.EphSeed, 32)
+	dek := decodeHex("dek", vec.DEK, chacha20poly1305.KeySize)
+	nonce := decodeHex("nonce", vec.Nonce, chacha20poly1305.NonceSize)
+	wrapNonce := decodeHex("wrap_nonce", vec.WrapNonce, chacha20poly1305.NonceSize)
+
+	// 1) Plaintext must parse as a valid {"v":1,"agent":{...}} AlertPayload.
+	var payload AlertPayload
+	if err := json.Unmarshal([]byte(vec.Plaintext), &payload); err != nil {
+		t.Fatalf("plaintext is not valid AlertPayload: %v", err)
+	}
+	if _, ok := SanitizeAlertPayload(payload); !ok {
+		t.Fatalf("SanitizeAlertPayload rejected golden plaintext: %+v", payload)
+	}
+	if payload.V != AlertPayloadVersion || payload.Agent.Tab != "pane-1" {
+		t.Fatalf("unexpected golden plaintext payload: %+v", payload)
+	}
+
+	// 2) Reproduce id byte-for-byte via AlertID.
+	wantID := AlertID(vec.RoomID, vec.NodeName, payload.Agent.Tab, payload.Agent.State, payload.Agent.Since)
+	if vec.ID != wantID {
+		t.Fatalf("pinned id mismatch:\ngot:  %s\nwant: %s", vec.ID, wantID)
+	}
+
+	// 3) Reproduce ct byte-for-byte via ChaCha20-Poly1305 with AAD "tunn-alert-v1:"+roomID+":"+id.
+	payloadAEAD, err := chacha20poly1305.New(dek)
+	if err != nil {
+		t.Fatalf("chacha20poly1305.New(dek): %v", err)
+	}
+	aad := []byte("tunn-alert-v1:" + vec.RoomID + ":" + vec.ID)
+	ctRaw := make([]byte, len(nonce), len(nonce)+len(vec.Plaintext)+payloadAEAD.Overhead())
+	copy(ctRaw, nonce)
+	ctRaw = payloadAEAD.Seal(ctRaw, nonce, []byte(vec.Plaintext), aad)
+	wantCT := base64.StdEncoding.EncodeToString(ctRaw)
+	if vec.CT != wantCT {
+		t.Fatalf("pinned ct mismatch:\ngot:  %s\nwant: %s", vec.CT, wantCT)
+	}
+
+	// 4) Reproduce sig byte-for-byte over "tunn-alert-v1:"+roomID+":"+id+":"+ct.
+	hostPriv := ed25519.NewKeyFromSeed(hostSeed)
+	hostPub := hostPriv.Public().(ed25519.PublicKey)
+	sigMsg := []byte("tunn-alert-v1:" + vec.RoomID + ":" + vec.ID + ":" + vec.CT)
+	sigRaw := ed25519.Sign(hostPriv, sigMsg)
+	wantSig := base64.StdEncoding.EncodeToString(sigRaw)
+	if vec.Sig != wantSig {
+		t.Fatalf("pinned sig mismatch:\ngot:  %s\nwant: %s", vec.Sig, wantSig)
+	}
+	if !ed25519.Verify(hostPub, sigMsg, sigRaw) {
+		t.Fatal("ed25519.Verify failed on golden sig")
+	}
+
+	// 5) Derive recipient fingerprint and X25519 keys, reproduce keys[fp] byte-for-byte,
+	//    and check unclamped SHA512(recipient_seed)[0:32] scalar derivation.
+	recipPriv := ed25519.NewKeyFromSeed(recipSeed)
+	recipEdPub := recipPriv.Public().(ed25519.PublicKey)
+	sshPub, err := ssh.NewPublicKey(recipEdPub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	fp := ssh.FingerprintSHA256(sshPub)
+	wrappedB64, ok := vec.Keys[fp]
+	if !ok {
+		t.Fatalf("golden keys missing recipient fp %q (have %v)", fp, vec.Keys)
+	}
+	if len(vec.Keys) != 1 {
+		t.Fatalf("unexpected number of golden keys entries: %d", len(vec.Keys))
+	}
+
+	recipXPub, ok := Ed25519PubToX25519(recipEdPub)
+	if !ok {
+		t.Fatal("Ed25519PubToX25519 failed on golden recipient key")
+	}
+
+	// Recipient X25519 private scalar = SHA512(recipient_seed)[0:32], fed UNCLAMPED.
+	h := sha512.Sum512(recipSeed)
+	recipXPrivUnclamped := h[:32]
+	derivedRecipXPub, err := curve25519.X25519(recipXPrivUnclamped, curve25519.Basepoint)
+	if err != nil {
+		t.Fatalf("curve25519.X25519(unclamped, Basepoint): %v", err)
+	}
+	if !bytes.Equal(derivedRecipXPub, recipXPub[:]) {
+		t.Fatalf("unclamped scalar X25519 pub mismatch:\ngot:  %x\nwant: %x", derivedRecipXPub, recipXPub)
+	}
+
+	// Re-derive wrapped DEK entry from eph_seed + wrap_nonce.
+	ephPub, err := curve25519.X25519(ephSeed, curve25519.Basepoint)
+	if err != nil {
+		t.Fatalf("curve25519.X25519(ephSeed, Basepoint): %v", err)
+	}
+	sharedEnc, err := curve25519.X25519(ephSeed, recipXPub[:])
+	if err != nil {
+		t.Fatalf("curve25519.X25519(ephSeed, recipXPub): %v", err)
+	}
+	salt := make([]byte, 0, 64)
+	salt = append(salt, ephPub...)
+	salt = append(salt, recipXPub[:]...)
+	wrapKey := make([]byte, chacha20poly1305.KeySize)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, sharedEnc, salt, []byte("tunn-alert-dek-v1")), wrapKey); err != nil {
+		t.Fatalf("hkdf: %v", err)
+	}
+	wrapAEAD, err := chacha20poly1305.New(wrapKey)
+	if err != nil {
+		t.Fatalf("chacha20poly1305.New(wrapKey): %v", err)
+	}
+	wantWrapped := make([]byte, 0, 32+chacha20poly1305.NonceSize+32+wrapAEAD.Overhead())
+	wantWrapped = append(wantWrapped, ephPub...)
+	wantWrapped = append(wantWrapped, wrapNonce...)
+	wantWrapped = wrapAEAD.Seal(wantWrapped, wrapNonce, dek, nil)
+	wantWrappedB64 := base64.StdEncoding.EncodeToString(wantWrapped)
+	if wrappedB64 != wantWrappedB64 {
+		t.Fatalf("pinned keys[%s] mismatch:\ngot:  %s\nwant: %s", fp, wrappedB64, wantWrappedB64)
+	}
+
+	// 6) Recipient decrypt path using unclamped SHA512(recipient_seed)[0:32].
+	wrapped, err := base64.StdEncoding.DecodeString(wrappedB64)
+	if err != nil {
+		t.Fatalf("base64 decode keys[%s]: %v", fp, err)
+	}
+	if len(wrapped) != 92 {
+		t.Fatalf("wrapped DEK length = %d, want 92", len(wrapped))
+	}
+	gotEphPub := wrapped[:32]
+	gotWrapNonce := wrapped[32 : 32+chacha20poly1305.NonceSize]
+	gotWrapCT := wrapped[32+chacha20poly1305.NonceSize:]
+
+	sharedDec, err := curve25519.X25519(recipXPrivUnclamped, gotEphPub)
+	if err != nil {
+		t.Fatalf("curve25519.X25519(recipXPrivUnclamped, ephPub): %v", err)
+	}
+	decSalt := make([]byte, 0, 64)
+	decSalt = append(decSalt, gotEphPub...)
+	decSalt = append(decSalt, derivedRecipXPub...)
+	decWrapKey := make([]byte, chacha20poly1305.KeySize)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, sharedDec, decSalt, []byte("tunn-alert-dek-v1")), decWrapKey); err != nil {
+		t.Fatalf("hkdf dec: %v", err)
+	}
+	decWrapAEAD, err := chacha20poly1305.New(decWrapKey)
+	if err != nil {
+		t.Fatalf("chacha20poly1305.New(decWrapKey): %v", err)
+	}
+	recoveredDEK, err := decWrapAEAD.Open(nil, gotWrapNonce, gotWrapCT, nil)
+	if err != nil {
+		t.Fatalf("unwrap DEK failed: %v", err)
+	}
+	if !bytes.Equal(recoveredDEK, dek) {
+		t.Fatalf("recovered DEK = %x, want %x", recoveredDEK, dek)
+	}
+
+	// 7) Open ct using the recovered DEK and verify plaintext byte-for-byte.
+	ctBytes, err := base64.StdEncoding.DecodeString(vec.CT)
+	if err != nil || len(ctBytes) < chacha20poly1305.NonceSize+chacha20poly1305.Overhead {
+		t.Fatalf("decode ct: %v (len %d)", err, len(ctBytes))
+	}
+	decPayloadAEAD, err := chacha20poly1305.New(recoveredDEK)
+	if err != nil {
+		t.Fatalf("chacha20poly1305.New(recoveredDEK): %v", err)
+	}
+	plain, err := decPayloadAEAD.Open(nil, ctBytes[:chacha20poly1305.NonceSize], ctBytes[chacha20poly1305.NonceSize:], aad)
+	if err != nil {
+		t.Fatalf("open ct failed: %v", err)
+	}
+	if string(plain) != vec.Plaintext {
+		t.Fatalf("opened plaintext = %q, want %q", string(plain), vec.Plaintext)
+	}
+
+	// 8) Envelope cap check: golden envelope fits; oversized envelope is rejected.
+	env := &AlertEnvelope{ID: vec.ID, CT: vec.CT, Sig: vec.Sig, Keys: vec.Keys}
+	if !AlertEnvelopeWithinCap(env) {
+		t.Fatal("AlertEnvelopeWithinCap rejected golden envelope")
+	}
+	oversized := &AlertEnvelope{
+		ID:   vec.ID,
+		CT:   strings.Repeat("A", MaxAlertEnvelopeBytes+1),
+		Sig:  vec.Sig,
+		Keys: vec.Keys,
+	}
+	if AlertEnvelopeWithinCap(oversized) {
+		t.Fatal("AlertEnvelopeWithinCap accepted frame past MaxAlertEnvelopeBytes")
+	}
+
+	// 9) Tampering checks: tampered ct rejected by signature AND AEAD; tampered sig/AAD/wrap rejected.
+	tamperedCTBytes := append([]byte(nil), ctBytes...)
+	tamperedCTBytes[len(tamperedCTBytes)-1] ^= 0xff
+	tamperedCT := base64.StdEncoding.EncodeToString(tamperedCTBytes)
+	if ed25519.Verify(hostPub, []byte("tunn-alert-v1:"+vec.RoomID+":"+vec.ID+":"+tamperedCT), sigRaw) {
+		t.Fatal("signature unexpectedly verified over tampered ct")
+	}
+	if _, err := decPayloadAEAD.Open(nil, tamperedCTBytes[:chacha20poly1305.NonceSize], tamperedCTBytes[chacha20poly1305.NonceSize:], aad); err == nil {
+		t.Fatal("tampered ct unexpectedly decrypted")
+	}
+	if _, err := decPayloadAEAD.Open(nil, ctBytes[:chacha20poly1305.NonceSize], ctBytes[chacha20poly1305.NonceSize:], []byte("tunn-alert-v1:wrong-room:"+vec.ID)); err == nil {
+		t.Fatal("wrong AAD unexpectedly decrypted")
+	}
+	badSig := append([]byte(nil), sigRaw...)
+	badSig[0] ^= 0xff
+	if ed25519.Verify(hostPub, sigMsg, badSig) {
+		t.Fatal("tampered sig unexpectedly verified")
+	}
+	badWrapped := append([]byte(nil), wrapped...)
+	badWrapped[len(badWrapped)-1] ^= 0xff
+	if _, err := decWrapAEAD.Open(nil, badWrapped[32:32+chacha20poly1305.NonceSize], badWrapped[32+chacha20poly1305.NonceSize:], nil); err == nil {
+		t.Fatal("tampered wrapped DEK unexpectedly opened")
 	}
 }

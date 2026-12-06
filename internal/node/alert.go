@@ -1,0 +1,255 @@
+package node
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+
+	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/curve25519"
+	"golang.org/x/crypto/hkdf"
+
+	"tunn.sh/internal/proto"
+)
+
+const (
+	// alertDomainPrefix prefixes both the payload AEAD AAD and the host
+	// Ed25519 signature input for v1 sealed alert envelopes.
+	alertDomainPrefix = "tunn-alert-v1:"
+	// alertDEKInfo is the HKDF-SHA256 info string for per-recipient DEK wraps.
+	alertDEKInfo = "tunn-alert-dek-v1"
+	// maxAlertsPerTick bounds how many alerts one sample tick can emit so a
+	// burst of simultaneous transitions stays coalesced.
+	maxAlertsPerTick = 3
+)
+
+// isAlertableState reports whether an agent state triggers a one-shot alert.
+// Matches InAppAlertController.isAlertableState (blocked and error only).
+func isAlertableState(state string) bool {
+	return state == "blocked" || state == "error"
+}
+
+func alertTuple(state, since string) string {
+	return state + "\x00" + since
+}
+
+// sealAlertEnvelope sanitizes agent into a v1 AlertPayload, encrypts it with a
+// fresh ChaCha20-Poly1305 DEK under AAD "tunn-alert-v1:"+roomID+":"+id, wraps
+// the DEK to each valid Ed25519 recipient via ephemeral X25519 + HKDF-SHA256 +
+// ChaCha20-Poly1305, and signs "tunn-alert-v1:"+roomID+":"+id+":"+ct with
+// hostPriv.
+//
+// Returns ok=false, err=nil if SanitizeAlertPayload rejects agent.
+func sealAlertEnvelope(agent proto.Agent, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey) (*proto.AlertEnvelope, bool, error) {
+	return sealAlertEnvelopeWithRand(agent, hostPriv, roomID, nodeName, recipients, rand.Reader)
+}
+
+func sealAlertEnvelopeWithRand(agent proto.Agent, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey, rng io.Reader) (*proto.AlertEnvelope, bool, error) {
+	payload, ok := proto.SanitizeAlertPayload(proto.AlertPayload{
+		V:     proto.AlertPayloadVersion,
+		Agent: agent,
+	})
+	if !ok {
+		return nil, false, nil
+	}
+
+	plain, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false, err
+	}
+
+	id := proto.AlertID(roomID, nodeName, payload.Agent.Tab, payload.Agent.State, payload.Agent.Since)
+
+	var dek [chacha20poly1305.KeySize]byte
+	if _, err := io.ReadFull(rng, dek[:]); err != nil {
+		return nil, false, err
+	}
+	var nonce [chacha20poly1305.NonceSize]byte
+	if _, err := io.ReadFull(rng, nonce[:]); err != nil {
+		return nil, false, err
+	}
+
+	payloadAEAD, err := chacha20poly1305.New(dek[:])
+	if err != nil {
+		return nil, false, err
+	}
+	aad := []byte(alertDomainPrefix + roomID + ":" + id)
+	ctRaw := make([]byte, len(nonce), len(nonce)+len(plain)+payloadAEAD.Overhead())
+	copy(ctRaw, nonce[:])
+	ctRaw = payloadAEAD.Seal(ctRaw, nonce[:], plain, aad)
+	ct := base64.StdEncoding.EncodeToString(ctRaw)
+
+	keys := make(map[string]string, len(recipients))
+	for fp, edPub := range recipients {
+		recipXPub, ok := proto.Ed25519PubToX25519(edPub)
+		if !ok {
+			continue
+		}
+		var ephPriv [32]byte
+		if _, err := io.ReadFull(rng, ephPriv[:]); err != nil {
+			return nil, false, err
+		}
+		ephPub, err := curve25519.X25519(ephPriv[:], curve25519.Basepoint)
+		if err != nil {
+			return nil, false, err
+		}
+		shared, err := curve25519.X25519(ephPriv[:], recipXPub[:])
+		if err != nil {
+			continue
+		}
+
+		salt := make([]byte, 0, 64)
+		salt = append(salt, ephPub...)
+		salt = append(salt, recipXPub[:]...)
+		wrapKey := make([]byte, chacha20poly1305.KeySize)
+		if _, err := io.ReadFull(hkdf.New(sha256.New, shared, salt, []byte(alertDEKInfo)), wrapKey); err != nil {
+			return nil, false, err
+		}
+		wrapAEAD, err := chacha20poly1305.New(wrapKey)
+		if err != nil {
+			return nil, false, err
+		}
+
+		var wrapNonce [chacha20poly1305.NonceSize]byte
+		if _, err := io.ReadFull(rng, wrapNonce[:]); err != nil {
+			return nil, false, err
+		}
+		wrapped := make([]byte, 0, 32+chacha20poly1305.NonceSize+len(dek)+wrapAEAD.Overhead())
+		wrapped = append(wrapped, ephPub...)
+		wrapped = append(wrapped, wrapNonce[:]...)
+		wrapped = wrapAEAD.Seal(wrapped, wrapNonce[:], dek[:], nil)
+		keys[fp] = base64.StdEncoding.EncodeToString(wrapped)
+	}
+
+	sigRaw := ed25519.Sign(hostPriv, []byte(alertDomainPrefix+roomID+":"+id+":"+ct))
+	sig := base64.StdEncoding.EncodeToString(sigRaw)
+
+	env := &proto.AlertEnvelope{
+		ID:   id,
+		CT:   ct,
+		Sig:  sig,
+		Keys: keys,
+	}
+	if !proto.AlertEnvelopeWithinCap(env) {
+		return nil, false, fmt.Errorf("alert envelope exceeds %d cap (%d recipients)", proto.MaxAlertEnvelopeBytes, len(keys))
+	}
+	return env, true, nil
+}
+
+// collectAlerts updates the observer's per-tab alert deduplication state from
+// snap and returns up to maxAlertsPerTick newly alertable agents, ordered
+// blocked (oldest first) before error.
+//
+// The first call after observer start seeds seenAlerts silently and returns
+// nil so restarts or self-updates never storm push alerts. Reconnects do not
+// reset seenAlerts or alertsSeeded.
+func (o *agentObserver) collectAlerts(snap []proto.Agent) []proto.Agent {
+	if o.seenAlerts == nil {
+		o.seenAlerts = map[string]string{}
+	}
+	if !o.alertsSeeded {
+		for _, a := range snap {
+			if !isAlertableState(a.State) || a.Since == "" {
+				continue
+			}
+			san, ok := proto.SanitizeAgents([]proto.Agent{a})
+			if !ok || len(san) != 1 {
+				continue
+			}
+			a = san[0]
+			o.seenAlerts[a.Tab] = alertTuple(a.State, a.Since)
+		}
+		o.alertsSeeded = true
+		return nil
+	}
+
+	live := make(map[string]string, len(snap))
+	var candidates []proto.Agent
+	for _, a := range snap {
+		if !isAlertableState(a.State) || a.Since == "" {
+			continue
+		}
+		san, ok := proto.SanitizeAgents([]proto.Agent{a})
+		if !ok || len(san) != 1 {
+			continue
+		}
+		a = san[0]
+		tuple := alertTuple(a.State, a.Since)
+		live[a.Tab] = tuple
+		if o.seenAlerts[a.Tab] != tuple {
+			candidates = append(candidates, a)
+		}
+	}
+	// Clear markers for tabs that disappeared, left an alertable state, or
+	// no longer have a Since timestamp.
+	for tab := range o.seenAlerts {
+		if _, ok := live[tab]; !ok {
+			delete(o.seenAlerts, tab)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	ordered, ok := proto.SanitizeAgents(candidates)
+	if !ok || len(ordered) == 0 {
+		return nil
+	}
+	if len(ordered) > maxAlertsPerTick {
+		ordered = ordered[:maxAlertsPerTick]
+	}
+	for _, a := range ordered {
+		o.seenAlerts[a.Tab] = alertTuple(a.State, a.Since)
+	}
+	return ordered
+}
+
+// forgetAlerts rolls back the seenAlerts markers for alerts that were not
+// published, so the next collectAlerts re-emits them once the control stream is
+// healthy again. Only the marker matching the exact tuple is removed.
+func (o *agentObserver) forgetAlerts(alerts []proto.Agent) {
+	for _, a := range alerts {
+		if o.seenAlerts[a.Tab] == alertTuple(a.State, a.Since) {
+			delete(o.seenAlerts, a.Tab)
+		}
+	}
+}
+
+// sendAlerts seals and sends each alert in alerts as a TypeAlert frame on the
+// active control stream.
+func (o *agentObserver) sendAlerts(alerts []proto.Agent) {
+	if len(alerts) == 0 {
+		return
+	}
+	ctrl, roomID, nodeName, recipients := o.snapshotMeta()
+	if ctrl == nil || len(o.hostPriv) != ed25519.PrivateKeySize {
+		o.forgetAlerts(alerts)
+		return
+	}
+	for i, agent := range alerts {
+		env, ok, err := sealAlertEnvelope(agent, o.hostPriv, roomID, nodeName, recipients)
+		if err != nil {
+			if o.log != nil {
+				fmt.Fprintf(o.log, "tunn.sh: alert seal: %v\n", err)
+			}
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if err := ctrl.Send(proto.Msg{
+			Type:  proto.TypeAlert,
+			Alert: env,
+		}); err != nil {
+			o.forgetAlerts(alerts[i:])
+			if o.log != nil {
+				fmt.Fprintf(o.log, "tunn.sh: alert publish: %v\n", err)
+			}
+			return
+		}
+	}
+}

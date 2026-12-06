@@ -565,7 +565,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	defer direct.setControl(nil)
 	// Inject room ID and authorized recipients BEFORE attaching the control
 	// stream so the initial sealed agent snapshot has both populated.
-	srv.agents.setRoom(w.Room)
+	srv.agents.setRoom(w.Room, w.Name)
 	srv.setKeys(w.AuthorizedKeys)
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
