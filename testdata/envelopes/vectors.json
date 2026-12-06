@@ -1,0 +1,362 @@
+{
+  "version": 1,
+  "identities": {
+    "host": {
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "ed25519_pub": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+      "ssh_pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4"
+    },
+    "recipient": {
+      "seed": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "ed25519_pub": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+      "ssh_pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X",
+      "fingerprint": "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM",
+      "x25519_priv_unclamped": "887af58a36202e05c4c1cfec5bf6c61fad66bca851536004074b31f1b56e4ac9",
+      "x25519_pub": "5730800ab340fcb18ce5111eda9d705f91388b41e4544cbd103ba5942db2233e"
+    },
+    "other_recipient": {
+      "seed": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "ed25519_pub": "4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+      "ssh_pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE/QmczUfXiT3+nsJEFOyw2bVCAjKq0w2RxGW+M8vmXE",
+      "fingerprint": "SHA256:n6+TV0ZtzhWDFiS1+f0Totraark50Pz4BZ8D103qpqQ",
+      "x25519_priv_unclamped": "2d5041945c4da58554a87da7f52fd15b167d20f10505bffe6eb73bc0a7fe8922",
+      "x25519_pub": "0ebf980a860de51ca2e0806f41f5276624ee1ae4ce239fcb72d1b028db7e391e"
+    }
+  },
+  "agents_envelope": {
+    "valid": [
+      {
+        "name": "blocked_permission_minimal",
+        "room_id": "hazy-gecko-59",
+        "plaintext": "{\"agents\":[{\"tab\":\"pane-1\",\"title\":\"fix bug\",\"workspace\":\"ws-1\",\"workspace_label\":\"api\",\"state\":\"blocked\",\"kind\":\"permission\",\"since\":\"2026-12-04T12:00:00Z\"}]}",
+        "dek": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+        "nonce": "606162636465666768696a6b6c6d6e6f7071727374757677",
+        "eph_seed": "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+        "ct": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3bhkHrnE1zUxEeDpIt8gPbZhs/L8BrgtAwGLJ5FSO9tgU1DejkT+CqgTqxylYSiaqk+NdL2dyCq8Pm0wOY5GE14rDe1OqloLt9UgGJMhgKsyxwlseAxulkvNjD/AB+c3hRNlzwPUaC6X75veGh2tND1EUjjociinjkZOA6IjK5uEAOs2ERvhXu/KGQR/0D3Z56izvcn5kD0ZQZdAB3dE0ST1LdS7qoHsB3QgkxM147A==",
+        "sig": "smG6VErJSUF23McecseQK2NwB2VTNahGVgFtXVz12mog8hIX5LlriJ0wiTNwTVv1dYXUJkM9WzsM9wuibRM2Bw==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCPJYWf9J5GmOOOGyxq80ygz0yaAkpaBIlga2sCuIGrNAOHxFDRA8WftaIXnfTfqBPE="
+        },
+        "expected_agents": [
+          {
+            "tab": "pane-1",
+            "title": "fix bug",
+            "workspace": "ws-1",
+            "workspace_label": "api",
+            "state": "blocked",
+            "kind": "permission",
+            "since": "2026-12-04T12:00:00Z"
+          }
+        ]
+      },
+      {
+        "name": "rich_metadata_multi_agent",
+        "room_id": "hazy-gecko-59",
+        "plaintext": "{\"agents\":[{\"tab\":\"pane-auth\",\"title\":\"deploy prod\",\"app\":\"claude\",\"workspace\":\"ws-2\",\"workspace_label\":\"infra\",\"cwd_label\":\"deploy\",\"state\":\"blocked\",\"kind\":\"auth\",\"msg\":\"Re-authenticate SSO\",\"since\":\"2026-12-05T09:15:00Z\"},{\"tab\":\"pane-work\",\"title\":\"run tests\",\"app\":\"codex\",\"workspace\":\"ws-2\",\"workspace_label\":\"infra\",\"cwd_label\":\"srv\",\"state\":\"working\",\"msg\":\"Running integration suite\",\"prev_msg\":true,\"progress\":65,\"since\":\"2026-12-05T09:20:00Z\"}]}",
+        "dek": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+        "nonce": "6162636465666768696a6b6c6d6e6f707172737475767778",
+        "eph_seed": "7172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90",
+        "ct": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4VHlZlzsO9wH91MOak/0G0xqlZM35frTXtKdBxox5hk23+1DLNnD8BuUEgIx5DaHK2iF/xg407wc1dBsZDbyiMsTIIwH4LKYFUJEvTVqeWYwvnxhJ0in+DfxwP7LQFSMB8IokK8faAkcaBjKd7QRAOxTdUPmABnasL9P3RVfn9S5hU/ftJ67C9FxDXYE88ZnK/B9B0gOO8T7740qbl5PvBtkpiVpPO7uzJwPw24b6R5Re/q93l74u+s5AxP9gtuRM7iGXcesegDz1WEHQDJflUXmbmDr8ITTN5VIalpaF4RqUAEoP3idXkIYh17h8oIERmslsecCYgmmYuslVvh058Y3nKqOoYMeSeVvm5zBwRBRr4cZc38Sb1Y0Z+2LniGDoJJvSdedXdvl4dYD086+GMSZCiCgNqodGwjd70h36qtn71pkbRInAzxUN/0YgqKd47kUhYPBdM0B0YHlQ61cajQOQalKhDi/OY8cgepdKlC9BfxCdjoWLhvcFTamY0WT3dIfB5LOvuDAkkyHbfgIGWs9GoLTgD0JHYB98kPckC9wYGq+xzEixZCYtLqNd300h3i2qREWFIm6URU3btsQuvEZkCFejJgS3YjOM3fQUTwLYYxODYhbMEg==",
+        "sig": "8kiR72jRHZQaDmv/6VIceclp8cQxdtz15s7ZN4bOZWbR+wsf3TnLpHh60Feo2L3tC6Y0DWnIw41FajMJgEtZBg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "0hRyOv3+LN29ySmxil5DAX5ERF/F1sj8+IsYaMU/OVw+AIRzmPkAJ8LF6WB+SbKZBoe0o+r2OmoGNtlRVsq9GeHWiozvftPf7SOxDdoKlW4="
+        },
+        "expected_agents": [
+          {
+            "tab": "pane-auth",
+            "title": "deploy prod",
+            "app": "claude",
+            "workspace": "ws-2",
+            "workspace_label": "infra",
+            "cwd_label": "deploy",
+            "state": "blocked",
+            "kind": "auth",
+            "msg": "Re-authenticate SSO",
+            "since": "2026-12-05T09:15:00Z"
+          },
+          {
+            "tab": "pane-work",
+            "title": "run tests",
+            "app": "codex",
+            "workspace": "ws-2",
+            "workspace_label": "infra",
+            "cwd_label": "srv",
+            "state": "working",
+            "msg": "Running integration suite",
+            "prev_msg": true,
+            "progress": 65,
+            "since": "2026-12-05T09:20:00Z"
+          }
+        ]
+      }
+    ],
+    "invalid": [
+      {
+        "name": "tampered_ct",
+        "reason": "ciphertext modified after host signing",
+        "room_id": "hazy-gecko-59",
+        "ct": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3bhkHrnE1zUxEeDpIt8gPbZhs/L8BrgtAwGLJ5FSO9tgU1DejkT+CqgTqxylYSiaqk+NdL2dyCq8Pm0wOY5GE14rDe1OqloLt9UgGJMhgKsyxwlseAxulkvNjD/AB+c3hRNlzwPUaC6X75veGh2tND1EUjjociinjkZOA6IjK5uEAOs2ERvhXu/KGQR/0D3Z56izvcn5kD0ZQZdAB3dE0ST1LdS7qoHsB3QgkxM14Ew==",
+        "sig": "smG6VErJSUF23McecseQK2NwB2VTNahGVgFtXVz12mog8hIX5LlriJ0wiTNwTVv1dYXUJkM9WzsM9wuibRM2Bw==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCPJYWf9J5GmOOOGyxq80ygz0yaAkpaBIlga2sCuIGrNAOHxFDRA8WftaIXnfTfqBPE="
+        }
+      },
+      {
+        "name": "tampered_sig",
+        "reason": "host signature modified",
+        "room_id": "hazy-gecko-59",
+        "ct": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3bhkHrnE1zUxEeDpIt8gPbZhs/L8BrgtAwGLJ5FSO9tgU1DejkT+CqgTqxylYSiaqk+NdL2dyCq8Pm0wOY5GE14rDe1OqloLt9UgGJMhgKsyxwlseAxulkvNjD/AB+c3hRNlzwPUaC6X75veGh2tND1EUjjociinjkZOA6IjK5uEAOs2ERvhXu/KGQR/0D3Z56izvcn5kD0ZQZdAB3dE0ST1LdS7qoHsB3QgkxM147A==",
+        "sig": "s2G6VErJSUF23McecseQK2NwB2VTNahGVgFtXVz12mog8hIX5LlriJ0wiTNwTVv1dYXUJkM9WzsM9wuibRM2Bw==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCPJYWf9J5GmOOOGyxq80ygz0yaAkpaBIlga2sCuIGrNAOHxFDRA8WftaIXnfTfqBPE="
+        }
+      },
+      {
+        "name": "tampered_wrapped_dek",
+        "reason": "sealed DEK modified",
+        "room_id": "hazy-gecko-59",
+        "ct": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3bhkHrnE1zUxEeDpIt8gPbZhs/L8BrgtAwGLJ5FSO9tgU1DejkT+CqgTqxylYSiaqk+NdL2dyCq8Pm0wOY5GE14rDe1OqloLt9UgGJMhgKsyxwlseAxulkvNjD/AB+c3hRNlzwPUaC6X75veGh2tND1EUjjociinjkZOA6IjK5uEAOs2ERvhXu/KGQR/0D3Z56izvcn5kD0ZQZdAB3dE0ST1LdS7qoHsB3QgkxM147A==",
+        "sig": "smG6VErJSUF23McecseQK2NwB2VTNahGVgFtXVz12mog8hIX5LlriJ0wiTNwTVv1dYXUJkM9WzsM9wuibRM2Bw==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCPJYWf9J5GmOOOGyxq80ygz0yaAkpaBIlga2sCuIGrNAOHxFDRA8WftaIXnfTfqBPA="
+        }
+      },
+      {
+        "name": "wrong_room",
+        "reason": "envelope replayed under a different room_id",
+        "room_id": "other-room-99",
+        "ct": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3bhkHrnE1zUxEeDpIt8gPbZhs/L8BrgtAwGLJ5FSO9tgU1DejkT+CqgTqxylYSiaqk+NdL2dyCq8Pm0wOY5GE14rDe1OqloLt9UgGJMhgKsyxwlseAxulkvNjD/AB+c3hRNlzwPUaC6X75veGh2tND1EUjjociinjkZOA6IjK5uEAOs2ERvhXu/KGQR/0D3Z56izvcn5kD0ZQZdAB3dE0ST1LdS7qoHsB3QgkxM147A==",
+        "sig": "smG6VErJSUF23McecseQK2NwB2VTNahGVgFtXVz12mog8hIX5LlriJ0wiTNwTVv1dYXUJkM9WzsM9wuibRM2Bw==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCPJYWf9J5GmOOOGyxq80ygz0yaAkpaBIlga2sCuIGrNAOHxFDRA8WftaIXnfTfqBPE="
+        }
+      },
+      {
+        "name": "wrong_recipient",
+        "reason": "DEK sealed only to another recipient",
+        "room_id": "hazy-gecko-59",
+        "ct": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3bhkHrnE1zUxEeDpIt8gPbZhs/L8BrgtAwGLJ5FSO9tgU1DejkT+CqgTqxylYSiaqk+NdL2dyCq8Pm0wOY5GE14rDe1OqloLt9UgGJMhgKsyxwlseAxulkvNjD/AB+c3hRNlzwPUaC6X75veGh2tND1EUjjociinjkZOA6IjK5uEAOs2ERvhXu/KGQR/0D3Z56izvcn5kD0ZQZdAB3dE0ST1LdS7qoHsB3QgkxM147A==",
+        "sig": "smG6VErJSUF23McecseQK2NwB2VTNahGVgFtXVz12mog8hIX5LlriJ0wiTNwTVv1dYXUJkM9WzsM9wuibRM2Bw==",
+        "keys": {
+          "SHA256:n6+TV0ZtzhWDFiS1+f0Totraark50Pz4BZ8D103qpqQ": "h/1XDcHK2aFdSyOW/icZIaRJ492l9dbeiHO0kAmw0gk+mqlkmDP8xCn/Y/rVfnWuFXQlaSX8Jlf/Q1EqPBa1tl5FZ3/5xFYY8hlse4rGNcM="
+        }
+      },
+      {
+        "name": "empty_keys",
+        "reason": "no wrapped DEK entries",
+        "room_id": "hazy-gecko-59",
+        "ct": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3bhkHrnE1zUxEeDpIt8gPbZhs/L8BrgtAwGLJ5FSO9tgU1DejkT+CqgTqxylYSiaqk+NdL2dyCq8Pm0wOY5GE14rDe1OqloLt9UgGJMhgKsyxwlseAxulkvNjD/AB+c3hRNlzwPUaC6X75veGh2tND1EUjjociinjkZOA6IjK5uEAOs2ERvhXu/KGQR/0D3Z56izvcn5kD0ZQZdAB3dE0ST1LdS7qoHsB3QgkxM147A==",
+        "sig": "smG6VErJSUF23McecseQK2NwB2VTNahGVgFtXVz12mog8hIX5LlriJ0wiTNwTVv1dYXUJkM9WzsM9wuibRM2Bw==",
+        "keys": {}
+      }
+    ]
+  },
+  "alert_envelope": {
+    "domain_prefix": "tunn-alert-v1:",
+    "dek_info": "tunn-alert-dek-v1",
+    "valid": [
+      {
+        "name": "blocked_permission_minimal",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "plaintext": "{\"v\":1,\"agent\":{\"tab\":\"pane-1\",\"title\":\"fix bug\",\"workspace\":\"ws-1\",\"workspace_label\":\"api\",\"state\":\"blocked\",\"kind\":\"permission\",\"since\":\"2026-12-04T12:00:00Z\"}}",
+        "dek": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+        "nonce": "606162636465666768696a6b",
+        "eph_seed": "707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+        "wrap_nonce": "909192939495969798999a9b",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCOQkZKTlJWWl5iZmptj1QpQZXVesF+PhRlF8/k09WfoX+WvtPSJdW/iYMkxX4we16mbqVpHMbR4OyTtzGE="
+        },
+        "expected_agent": {
+          "tab": "pane-1",
+          "title": "fix bug",
+          "workspace": "ws-1",
+          "workspace_label": "api",
+          "state": "blocked",
+          "kind": "permission",
+          "since": "2026-12-04T12:00:00Z"
+        },
+        "expected_presentation": {
+          "title": "workstation-a",
+          "subtitle": "Permission required",
+          "body": "fix bug",
+          "thread_id": "workstation-a:pane-1"
+        }
+      },
+      {
+        "name": "blocked_question_with_app_and_msg",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "c3a0ba0106238fd2d49def75bb86776d",
+        "plaintext": "{\"v\":1,\"agent\":{\"tab\":\"pane-2\",\"title\":\"db migrate\",\"app\":\"claude\",\"workspace\":\"ws-2\",\"workspace_label\":\"backend\",\"cwd_label\":\"srv\",\"state\":\"blocked\",\"kind\":\"question\",\"msg\":\"Approve migration?\",\"since\":\"2026-12-04T12:05:00Z\"}}",
+        "dek": "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061",
+        "nonce": "62636465666768696a6b6c6d",
+        "eph_seed": "72737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f9091",
+        "wrap_nonce": "92939495969798999a9b9c9d",
+        "ct": "YmNkZWZnaGlqa2xtHv4J9SnGLdYdoPju3Dj3hU8Fn5lKy4clE87gvAMpKQljEMU4Ytau0kUoJco9xwsDLNMR21gGZwI4fhPhZ2my11IDUIOE1as50F4ieAegOhoPemjHrmPyj/G9q6XaUFWQsC9DAFbL6WCVnp2pqF90reWRAU8KFqn9ilPTxdJpjEzrxB5hofcR+kskyvUwRUD6ooxN/Oh2zJMfPCdoZzw6Fl61l9R6Ad+Hhq1kuUOfeYl1p/0ar6xOfwGtGGesILRN4nZ+lCtcCv2axkj9EyTdVT+W2y2A3xdF3N99DFBQk3oUZp2ZWv2NbDQZaK9RuV0ZryM3",
+        "sig": "ODe/gk/If/qIa7ky2IGVLUlZXW76CQ7WpPhd2nmvk8kDRDD1qaVlzUvy2tQ8ABM7zRJrYjrxDgPX7Vx3bcRmCA==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "XBF/f6FMJCvIQ/0brEmthww3uOYV2htP7+ZIWa/1JF2Sk5SVlpeYmZqbnJ1KFsz/XZwiK21127hQ2tCegCmX8PWXkj/3pN29oU92QXqpmfPoPDd1YJYLCfhU8rU="
+        },
+        "expected_agent": {
+          "tab": "pane-2",
+          "title": "db migrate",
+          "app": "claude",
+          "workspace": "ws-2",
+          "workspace_label": "backend",
+          "cwd_label": "srv",
+          "state": "blocked",
+          "kind": "question",
+          "msg": "Approve migration?",
+          "since": "2026-12-04T12:05:00Z"
+        },
+        "expected_presentation": {
+          "title": "workstation-a · claude",
+          "subtitle": "Question",
+          "body": "Approve migration?",
+          "thread_id": "workstation-a:pane-2"
+        }
+      },
+      {
+        "name": "error_state_fallback_body",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "2044584a5ecef3d06682461f58b8046a",
+        "plaintext": "{\"v\":1,\"agent\":{\"tab\":\"pane-3\",\"app\":\"codex\",\"workspace\":\"ws-3\",\"state\":\"error\",\"since\":\"2026-12-04T12:10:00Z\"}}",
+        "dek": "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162",
+        "nonce": "636465666768696a6b6c6d6e",
+        "eph_seed": "737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192",
+        "wrap_nonce": "939495969798999a9b9c9d9e",
+        "ct": "Y2RlZmdoaWprbG1uMqcL1gtghNPb/awo2kvm7/FcO+wCWBq53lDzSN7O3rgJWMKWvCenEBUZyVjIRnfhY1ymWUHReZ51AApf4aBarjFmgwhIkvnQkqlfJgJWg1oUh9KIE6A/WvwxV9pC1Hbh8j6GYkQFfSebgeYhVSVn+MXz8H8shkBG1JBvXd1Cvbg=",
+        "sig": "nDdMX4tOX6Pelx5uSrJQ27vI1+IzOTAnb6JytodX2J/In1xf6Fdo8vwz4A0aZvznEmaUZWizwp/QFUbTUSbCDA==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "hbfhlALxNZo9074Yf9ephdZ38yLppQOkTN/KHJVjuiqTlJWWl5iZmpucnZ6OHs1YFp1nPMS73ju5PEH9kIuzfa/glMQ1E55bf71UhYbR5FLKOJNQI7OX1XPUjRQ="
+        },
+        "expected_agent": {
+          "tab": "pane-3",
+          "app": "codex",
+          "workspace": "ws-3",
+          "state": "error",
+          "since": "2026-12-04T12:10:00Z"
+        },
+        "expected_presentation": {
+          "title": "workstation-a · codex",
+          "subtitle": "Error",
+          "body": "ws-3",
+          "thread_id": "workstation-a:pane-3"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "tampered_ct",
+        "reason": "ciphertext modified after host signing",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dA==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCOQkZKTlJWWl5iZmptj1QpQZXVesF+PhRlF8/k09WfoX+WvtPSJdW/iYMkxX4we16mbqVpHMbR4OyTtzGE="
+        }
+      },
+      {
+        "name": "tampered_sig",
+        "reason": "host signature modified",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "S7eZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCOQkZKTlJWWl5iZmptj1QpQZXVesF+PhRlF8/k09WfoX+WvtPSJdW/iYMkxX4we16mbqVpHMbR4OyTtzGE="
+        }
+      },
+      {
+        "name": "tampered_wrapped_dek",
+        "reason": "wrapped DEK modified",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCOQkZKTlJWWl5iZmptj1QpQZXVesF+PhRlF8/k09WfoX+WvtPSJdW/iYMkxX4we16mbqVpHMbR4OyTtzGA="
+        }
+      },
+      {
+        "name": "wrong_room",
+        "reason": "envelope replayed under a different room_id",
+        "room_id": "other-room-99",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCOQkZKTlJWWl5iZmptj1QpQZXVesF+PhRlF8/k09WfoX+WvtPSJdW/iYMkxX4we16mbqVpHMbR4OyTtzGE="
+        }
+      },
+      {
+        "name": "unknown_node",
+        "reason": "node_name not pinned in recipient keychain",
+        "room_id": "hazy-gecko-59",
+        "node_name": "untrusted-host",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCOQkZKTlJWWl5iZmptj1QpQZXVesF+PhRlF8/k09WfoX+WvtPSJdW/iYMkxX4we16mbqVpHMbR4OyTtzGE="
+        }
+      },
+      {
+        "name": "wrong_id",
+        "reason": "envelope id modified after signing and AAD binding",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "00000000000000000000000000000000",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCOQkZKTlJWWl5iZmptj1QpQZXVesF+PhRlF8/k09WfoX+WvtPSJdW/iYMkxX4we16mbqVpHMbR4OyTtzGE="
+        }
+      },
+      {
+        "name": "wrong_recipient",
+        "reason": "DEK wrapped only to another recipient",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {
+          "SHA256:n6+TV0ZtzhWDFiS1+f0Totraark50Pz4BZ8D103qpqQ": "h/1XDcHK2aFdSyOW/icZIaRJ492l9dbeiHO0kAmw0gmVlpeYmZqbnJ2en6Aiq8eTxakYSJvKITMTY7d+G452cFuBQRPbnFbFj40Ae+c6VBCGAIzeiNYhi1urSSc="
+        }
+      },
+      {
+        "name": "unsupported_payload_version",
+        "reason": "valid envelope carrying unsupported payload version v=2",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "ZGVmZ2hpamtsbW5vkgeRCgeKR9x/157naK91bKeIKOd1MVO3OCqqrkvWHddrObKX2c7e2698E9bGaaQAO/bgtfaD8fdnh+IM+gDNkzNrP1AxNmugdfFZrUXcCNGFPncYbCmkLTysOGyX23NudSfcJ4elkXjIh2nwo12Zi5MuuFiMEzt1IWbWARvO5ERJ7OCt7U8cFplZBAR7N9GAIC5PLNDg/8vO0xwVfiS2eUn8a/Dso5vXrERDyEY6A9jf7w==",
+        "sig": "xusI19Hmc+7qAieu/vHTCaSySZvKdLVZ+kzVkaM7/BnepxeKSuj5g8Bc1iR3e+04r7zQpDT73JGdRJ1NGFdsAA==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "UhoOZe/sd839tMFs+IhtAkEjLN28++zObBrFfv6DrGKUlZaXmJmam5ydnp8IR4gWkO5rzkTGb9rwmbiW8ipbTKPyAWR/nyAv+qDtfIuxl+HeNs/QAwOqHK1F1vk="
+        }
+      },
+      {
+        "name": "empty_keys",
+        "reason": "no wrapped DEK entries",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "ct": "YGFiY2RlZmdoaWprrd1xfjXRQTrFIiFcFkJwblrXQm01F/xQl8NV2NhvEwdhExa1eU/kznVCDfqU2UdGw1ii4XN9gUNV2whm3Nq+yZZrbvuvF2zMTrBFqfKe0Wq+kHMLYw3O9KkWP590M3DGAlUatmT4tHb3oCiJDXGR2ejEfbVtBz8JOoEJ3n13pwlulKifQNAhAdfN6VFgNNQFWolCRaJ1qRbSsbB2CqAcgmunjtH22YGAQYK3cOhSaDP+dQ==",
+        "sig": "SreZrxNUZ8ONFwdPmOeMp5O1uKM4934My/9koHSoC9CdlRiEnLRsK6xsftDfEoLRlo5LUqgwILkqOwzcgHuUDg==",
+        "keys": {}
+      }
+    ]
+  }
+}

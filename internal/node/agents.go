@@ -195,12 +195,16 @@ func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 // logs and retries later instead of marking sent.
 // Returns ok=false, err=nil if SanitizeAgents rejects snap (caller drops the frame).
 func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]ed25519.PublicKey) (*proto.AgentsBlob, bool, error) {
+	return sealAgentsBlobWithRand(snap, hostPriv, roomID, recipients, rand.Reader)
+}
+
+func sealAgentsBlobWithRand(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]ed25519.PublicKey, rng io.Reader) (*proto.AgentsBlob, bool, error) {
 	sanitized, ok := proto.SanitizeAgents(snap)
 	if !ok {
 		return nil, false, nil
 	}
 	var dek [32]byte
-	if _, err := io.ReadFull(rand.Reader, dek[:]); err != nil {
+	if _, err := io.ReadFull(rng, dek[:]); err != nil {
 		return nil, false, err
 	}
 
@@ -210,7 +214,7 @@ func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID stri
 		if !ok {
 			continue
 		}
-		sealed, err := box.SealAnonymous(nil, dek[:], &xPub, rand.Reader)
+		sealed, err := box.SealAnonymous(nil, dek[:], &xPub, rng)
 		if err != nil {
 			return nil, false, err
 		}
@@ -225,7 +229,7 @@ func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID stri
 			return nil, false, err
 		}
 		var nonce [24]byte
-		if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
+		if _, err := io.ReadFull(rng, nonce[:]); err != nil {
 			return nil, false, err
 		}
 		ctRaw := make([]byte, len(nonce), len(nonce)+len(payload)+secretbox.Overhead)

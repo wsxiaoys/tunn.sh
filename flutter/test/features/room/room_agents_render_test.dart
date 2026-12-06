@@ -37,23 +37,26 @@ String _openSshAuthorizedKey(Uint8List pub32) {
 }
 
 void main() {
-  final fixtureFile = File('../internal/proto/testdata/agents_envelope.json');
+  final fixtureFile = File('../testdata/envelopes/vectors.json');
   final fixture =
       jsonDecode(fixtureFile.readAsStringSync()) as Map<String, Object?>;
 
-  final hostSeed = _hexDecode(fixture['host_seed']! as String);
-  final recipientSeed = _hexDecode(fixture['recipient_seed']! as String);
-  final roomId = fixture['room_id']! as String;
-  final ct = fixture['ct']! as String;
-  final sig = fixture['sig']! as String;
-  final keys = (fixture['keys']! as Map<String, Object?>).map(
+  final identities = fixture['identities']! as Map<String, Object?>;
+  final hostIdentity = identities['host']! as Map<String, Object?>;
+  final recipientIdentityMap = identities['recipient']! as Map<String, Object?>;
+  final agentsEnvelope = fixture['agents_envelope']! as Map<String, Object?>;
+  final firstValid =
+      (agentsEnvelope['valid']! as List<Object?>).first!
+          as Map<String, Object?>;
+
+  final recipientSeed = _hexDecode(recipientIdentityMap['seed']! as String);
+  final roomId = firstValid['room_id']! as String;
+  final ct = firstValid['ct']! as String;
+  final sig = firstValid['sig']! as String;
+  final keys = (firstValid['keys']! as Map<String, Object?>).map(
     (k, v) => MapEntry(k, v! as String),
   );
-
-  final hostPub = Uint8List.fromList(
-    ed.SigningKey.fromSeed(hostSeed).verifyKey.asTypedList,
-  );
-  final hostKeyLine = _openSshAuthorizedKey(hostPub);
+  final hostKeyLine = hostIdentity['ssh_pub']! as String;
 
   final recipientSigning = ed.SigningKey.fromSeed(recipientSeed);
   final recipientPub = Uint8List.fromList(
@@ -67,7 +70,7 @@ void main() {
       '',
     ).toPem(),
     publicKeyOpenSsh: _openSshAuthorizedKey(recipientPub),
-    fingerprintSha256: keys.keys.single,
+    fingerprintSha256: recipientIdentityMap['fingerprint']! as String,
   );
 
   BrowserWorkspaceController browserWorkspace() {
