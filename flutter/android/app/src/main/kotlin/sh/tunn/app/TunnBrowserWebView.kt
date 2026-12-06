@@ -1,4 +1,4 @@
-package sh.tunn.conduit
+package sh.tunn.app
 
 import android.annotation.SuppressLint
 import android.content.Context
