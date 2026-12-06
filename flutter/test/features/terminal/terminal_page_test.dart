@@ -35,6 +35,7 @@ class _FilesAuxTerminalSession extends TrackableTerminalSession
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? cwd,
     String? harness,
   }) async => null;
 
