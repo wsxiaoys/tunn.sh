@@ -14,7 +14,6 @@ import (
 	"io"
 	"net"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,33 +113,65 @@ func TestAgentObserverSnapshotAndSince(t *testing.T) {
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 	obs.now = func() time.Time { return now }
 
+	p55 := uint8(55)
 	tabs := []Tab{
 		// Plain shell (no OSC 7501 status): omitted.
 		{ID: "shell-1", Title: "zsh"},
-		// OSC 7501 idle with workspace label: included, Msg omitted.
-		{ID: "p1", Title: "claude-tab", Workspace: "ws-1", WorkspaceLabel: "api", Status: &AgentStatus{State: "idle", Msg: "secret msg"}},
-		// OSC 7501 blocked/permission with Msg: included, Msg omitted.
-		{ID: "p3", Title: "codex-tab", Status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "run rm -rf?"}},
+		// OSC 7501 working with App, Msg, PrevMsg, Progress, CwdLabel, and native Since.
+		{
+			ID:             "p1",
+			Title:          "claude-tab",
+			App:            "claude",
+			Workspace:      "ws-1",
+			WorkspaceLabel: "api",
+			CwdLabel:       "worker",
+			Status: &AgentStatus{
+				State:    "working",
+				Msg:      "Running tests",
+				PrevMsg:  true,
+				Progress: &p55,
+				Since:    "2026-12-04T11:30:00Z",
+			},
+		},
+		// OSC 7501 blocked/permission without native Since: falls back to obs.now.
+		{
+			ID:     "p3",
+			Title:  "codex-tab",
+			App:    "codex",
+			Status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "run build?"},
+		},
 	}
 
 	got := obs.buildSnapshot(tabs)
 	if len(got) != 2 {
 		t.Fatalf("len(snapshot) = %d, want 2: %+v", len(got), got)
 	}
-	if got[0].Tab != "p1" || got[0].State != "idle" || got[0].Kind != "" || got[0].WorkspaceLabel != "api" || got[0].Since != "2026-12-04T12:00:00Z" {
+	if got[0].Tab != "p1" || got[0].App != "claude" || got[0].State != "working" || got[0].Kind != "" ||
+		got[0].WorkspaceLabel != "api" || got[0].CwdLabel != "worker" ||
+		got[0].Msg != "Running tests" || !got[0].PrevMsg ||
+		got[0].Progress == nil || *got[0].Progress != 55 ||
+		got[0].Since != "2026-12-04T11:30:00Z" {
 		t.Errorf("got[0] = %+v", got[0])
 	}
-	if got[1].Tab != "p3" || got[1].State != "blocked" || got[1].Kind != "permission" || got[1].Since != "2026-12-04T12:00:00Z" {
+	if got[1].Tab != "p3" || got[1].App != "codex" || got[1].State != "blocked" || got[1].Kind != "permission" ||
+		got[1].Msg != "run build?" || got[1].PrevMsg || got[1].Progress != nil ||
+		got[1].Since != "2026-12-04T12:00:00Z" {
 		t.Errorf("got[1] = %+v", got[1])
 	}
 
-	// Advance clock by 5 minutes; title changes on p1, kind changes on p3.
+	// Mutating source tab's Progress pointer must not affect snapshot.
+	p55 = 99
+	if *got[0].Progress != 55 {
+		t.Errorf("snapshot aliased Progress pointer: got %d, want 55", *got[0].Progress)
+	}
+
+	// Advance clock by 5 minutes; title changes on p1 (native Since kept), kind changes on p3 (fallback Since bumped).
 	now = now.Add(5 * time.Minute)
 	tabs[1].Title = "claude-renamed"
 	tabs[2].Status = &AgentStatus{State: "blocked", Kind: "question"}
 	got2 := obs.buildSnapshot(tabs)
-	if got2[0].Since != "2026-12-04T12:00:00Z" {
-		t.Errorf("p1 since changed on title-only edit: %s", got2[0].Since)
+	if got2[0].Since != "2026-12-04T11:30:00Z" {
+		t.Errorf("p1 native since changed on title-only edit: %s", got2[0].Since)
 	}
 	if got2[1].Since != "2026-12-04T12:05:00Z" || got2[1].Kind != "question" {
 		t.Errorf("p3 since did not update on kind change: %+v", got2[1])
@@ -273,6 +304,7 @@ func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
 		defer mu.Unlock()
 		return now
 	}
+	withTabStatusClock(t, obs.now)
 	go obs.serve(ctx)
 
 	c1, c2 := net.Pipe()
@@ -393,6 +425,7 @@ func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
 		defer mu.Unlock()
 		return now
 	}
+	withTabStatusClock(t, obs.now)
 	go obs.serve(ctx)
 
 	c1, c2 := net.Pipe()
@@ -486,13 +519,19 @@ func TestSealAgentsBlobRoundTripAndDegenerateKey(t *testing.T) {
 		t.Fatal("ed25519PubToX25519 accepted low-order key (y=1, sign=1)")
 	}
 
+	p75 := uint8(75)
 	snap := []proto.Agent{{
 		Tab:            "p1",
 		Title:          "build\n\x1b[31m",
+		App:            "claude\n",
 		Workspace:      "ws-1",
 		WorkspaceLabel: "api",
+		CwdLabel:       "sub\x00dir",
 		State:          "blocked",
 		Kind:           "permission",
+		Msg:            "Allow\x1b[31m push?",
+		PrevMsg:        true,
+		Progress:       &p75,
 		Since:          "2026-12-04T12:00:00Z",
 	}}
 	recipients := map[string]ed25519.PublicKey{
@@ -509,13 +548,20 @@ func TestSealAgentsBlobRoundTripAndDegenerateKey(t *testing.T) {
 		t.Fatalf("blob.Keys = %v, want only 1 valid recipient (degenerate keys skipped)", blob.Keys)
 	}
 	got := openTestBlob(t, blob, hostPub, roomID, recipPriv, recipFP)
-	if len(got) != 1 || got[0].Title != "build[31m" || got[0].State != "blocked" || got[0].Kind != "permission" {
+	if len(got) != 1 || got[0].Title != "build[31m" || got[0].App != "claude" ||
+		got[0].CwdLabel != "subdir" || got[0].State != "blocked" || got[0].Kind != "permission" ||
+		got[0].Msg != "Allow[31m push?" || !got[0].PrevMsg ||
+		got[0].Progress == nil || *got[0].Progress != 75 || got[0].Since != "2026-12-04T12:00:00Z" {
 		t.Fatalf("opened agents = %+v", got)
 	}
 
-	// Invalid agent state must drop the frame on the produce side.
+	// Invalid agent state or out-of-range progress must drop the frame on the produce side.
 	if b, ok, err := sealAgentsBlob([]proto.Agent{{Tab: "p1", State: "bogus"}}, hostPriv, roomID, recipients); err != nil || ok || b != nil {
 		t.Fatalf("invalid snapshot was not dropped: (%+v, %v, %v)", b, ok, err)
+	}
+	badProg := uint8(101)
+	if b, ok, err := sealAgentsBlob([]proto.Agent{{Tab: "p1", State: "working", Progress: &badProg}}, hostPriv, roomID, recipients); err != nil || ok || b != nil {
+		t.Fatalf("invalid progress snapshot was not dropped: (%+v, %v, %v)", b, ok, err)
 	}
 }
 
@@ -671,7 +717,7 @@ func TestSealAgentsBlobFitsCapAndTrimsPrefix(t *testing.T) {
 		if len(got) >= len(snap) {
 			t.Fatalf("recipient %s opened %d agents (want trimmed < %d)", r.fp, len(got), len(snap))
 		}
-		if !slices.Equal(got, snap[:len(got)]) {
+		if !proto.AgentsEqual(got, snap[:len(got)]) {
 			t.Fatalf("trimmed agents do not match leading prefix of snap: got %d entries, first mismatch", len(got))
 		}
 	}
@@ -904,6 +950,7 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 	dirB := t.TempDir()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	withTabStatusClock(t, func() time.Time { return now })
 
 	t.Run("hc propagates paneCwd workspace to proto.Agent", func(t *testing.T) {
 		srv := startFakeHCServer(t,
@@ -972,8 +1019,84 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 		obs := newAgentObserver("herdr", hostPriv, io.Discard)
 		obs.now = func() time.Time { return now }
 		snap := obs.buildSnapshot(tabs)
-		if len(snap) != 1 || snap[0].Workspace != "w1" || snap[0].WorkspaceLabel != "backend" {
-			t.Errorf("herdr snap = %+v, want workspace=w1 label=backend", snap)
+		if len(snap) != 1 || snap[0].Workspace != "w1" || snap[0].WorkspaceLabel != "backend" || snap[0].CwdLabel != filepath.Base(dirA) {
+			t.Errorf("herdr snap = %+v, want workspace=w1 label=backend cwdLabel=%q", snap, filepath.Base(dirA))
 		}
 	})
+}
+
+func TestAgentObserverProgressDeduplication(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var progress atomic.Uint32
+	progress.Store(40)
+
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const roomID = "prog-room-1"
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.setRoom(roomID)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.interval = 20 * time.Millisecond
+	obs.debounce = 30 * time.Millisecond
+	obs.sample = func(context.Context) ([]Tab, error) {
+		// Allocate a fresh *uint8 pointer on every poll to ensure value comparison.
+		v := uint8(progress.Load())
+		return []Tab{{
+			ID:     "p1",
+			Title:  "build",
+			App:    "claude",
+			Status: &AgentStatus{State: "working", Msg: "Compiling", Progress: &v},
+		}}, nil
+	}
+	go obs.serve(ctx)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	clientCtrl := proto.NewConn(c1)
+	serverCtrl := proto.NewConn(c2)
+
+	received := make(chan proto.Msg, 8)
+	go func() {
+		for {
+			m, err := serverCtrl.Recv()
+			if err != nil {
+				return
+			}
+			received <- m
+		}
+	}()
+
+	obs.setControl(clientCtrl)
+	select {
+	case m := <-received:
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 40 {
+			t.Fatalf("initial agents = %+v, want progress=40", agents)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeAgents")
+	}
+
+	// Same progress value with fresh pointers must NOT trigger a duplicate publish.
+	select {
+	case m := <-received:
+		t.Fatalf("unexpected duplicate publish for unchanged Progress value: %+v", m)
+	case <-time.After(90 * time.Millisecond):
+	}
+
+	// Changing progress value MUST trigger a debounced publish.
+	progress.Store(85)
+	select {
+	case m := <-received:
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Progress == nil || *agents[0].Progress != 85 {
+			t.Fatalf("updated agents = %+v, want progress=85", agents)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for updated Progress publish")
+	}
 }

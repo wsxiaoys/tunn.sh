@@ -104,6 +104,7 @@ type zellijProgramStatus struct {
 	State string `json:"state"`
 	Kind  string `json:"kind"`
 	App   string `json:"app"`
+	Title string `json:"title"`
 	Msg   string `json:"msg"`
 }
 
@@ -122,31 +123,48 @@ type zellijPane struct {
 	rawStatus
 }
 
-// paneStatusAndApp returns the pane's rolled-up AgentStatus and the winning
-// program_status app name (if any), preferring Zellij 0.46+'s program_status[]
-// (normalizing PascalCase state/kind to lowercase) and falling back to
-// rawStatus for older shapes.
-func (p zellijPane) paneStatusAndApp() (*AgentStatus, string) {
+// paneStatusMeta returns the pane's rolled-up AgentStatus and the winning
+// program_status app name and status title (if any), preferring Zellij 0.46+'s
+// program_status[] (normalizing PascalCase state/kind to lowercase) and falling
+// back to rawStatus for older shapes.
+func (p zellijPane) paneStatusMeta() (*AgentStatus, string, string) {
 	var stat *AgentStatus
 	app := ""
+	statusTitle := ""
 	for _, ps := range p.ProgramStatus {
 		psApp := strings.TrimSpace(ps.App)
+		psTitle := strings.TrimSpace(ps.Title)
 		if st, ok := newAgentStatus(strings.ToLower(ps.State), strings.ToLower(ps.Kind), ps.Msg); ok {
 			next := higherStatus(stat, &st)
-			if next != stat && psApp != "" {
-				app = psApp
-			} else if app == "" && psApp != "" {
-				app = psApp
+			if next != stat {
+				if psApp != "" {
+					app = psApp
+				}
+				if psTitle != "" {
+					statusTitle = psTitle
+				}
+			} else {
+				if app == "" && psApp != "" {
+					app = psApp
+				}
+				if statusTitle == "" && psTitle != "" {
+					statusTitle = psTitle
+				}
 			}
 			stat = next
-		} else if app == "" && psApp != "" {
-			app = psApp
+		} else {
+			if app == "" && psApp != "" {
+				app = psApp
+			}
+			if statusTitle == "" && psTitle != "" {
+				statusTitle = psTitle
+			}
 		}
 	}
 	if stat != nil {
-		return stat, app
+		return stat, app, statusTitle
 	}
-	return p.rawStatus.status(), app
+	return p.rawStatus.status(), app, statusTitle
 }
 
 // isZellijDefaultTabName reports whether name matches Zellij's auto-generated
@@ -220,12 +238,13 @@ func (zellijMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) 
 // guessed.
 func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 	type tabAcc struct {
-		tab        Tab
-		rawTabName string
-		agent      string
-		focusedCmd string
-		firstCmd   string
-		rawCwd     string
+		tab         Tab
+		rawTabName  string
+		agent       string
+		statusTitle string
+		focusedCmd  string
+		firstCmd    string
+		rawCwd      string
 	}
 	var accs []tabAcc
 	at := map[int]int{}
@@ -243,16 +262,31 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 			i = len(accs) - 1
 			at[p.TabID] = i
 		}
-		if st, app := p.paneStatusAndApp(); st != nil {
+		if st, app, stTitle := p.paneStatusMeta(); st != nil {
 			next := higherStatus(accs[i].tab.Status, st)
-			if next != accs[i].tab.Status && app != "" {
-				accs[i].agent = app
-			} else if accs[i].agent == "" && app != "" {
-				accs[i].agent = app
+			if next != accs[i].tab.Status {
+				if app != "" {
+					accs[i].agent = app
+				}
+				if stTitle != "" {
+					accs[i].statusTitle = stTitle
+				}
+			} else {
+				if accs[i].agent == "" && app != "" {
+					accs[i].agent = app
+				}
+				if accs[i].statusTitle == "" && stTitle != "" {
+					accs[i].statusTitle = stTitle
+				}
 			}
 			accs[i].tab.Status = next
-		} else if accs[i].agent == "" && app != "" {
-			accs[i].agent = app
+		} else {
+			if accs[i].agent == "" && app != "" {
+				accs[i].agent = app
+			}
+			if accs[i].statusTitle == "" && stTitle != "" {
+				accs[i].statusTitle = stTitle
+			}
 		}
 		if cmd := zellijCommandLabel(p.PaneCommand); cmd != "" {
 			if accs[i].firstCmd == "" {
@@ -287,15 +321,18 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		}
 		cmd := firstNonEmpty(a.focusedCmd, a.firstCmd)
 		rawCwd := firstNonEmpty(a.tab.paneCwd, a.rawCwd)
-		a.tab.Title = resolveTabTitle(tabLabelInput{
+		labelIn := tabLabelInput{
 			ExplicitName:   explicit,
+			StatusTitle:    a.statusTitle,
 			Agent:          a.agent,
 			Foreground:     cmd,
 			Cwd:            rawCwd,
 			WorkspaceLabel: workspaceLabelForDir(rawCwd, home),
 			HomeDir:        home,
 			Fallback:       firstNonEmpty(a.rawTabName, a.tab.ID),
-		})
+		}
+		a.tab.Title = resolveTabTitle(labelIn)
+		a.tab.App = resolveTabApp(labelIn)
 		tabs[i] = a.tab
 	}
 	return tabs, cwd

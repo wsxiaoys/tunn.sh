@@ -93,6 +93,7 @@ type rexSnapshotBlock struct {
 	BlockID     string              `json:"block_id"`
 	Label       string              `json:"label"`
 	WindowLabel string              `json:"window_label"`
+	StatusTitle string              `json:"status_title,omitempty"`
 	Title       string              `json:"title"`
 	TitleOwner  *rexTitleOwner      `json:"title_owner,omitempty"`
 	Agent       string              `json:"agent,omitempty"`
@@ -176,13 +177,7 @@ func rexBlockRawCwd(row rexSnapshotBlock) string {
 	return strings.TrimSpace(row.Pwd)
 }
 
-// rexBlockTitle chooses a human-readable tab title for a rex block through the
-// shared label pipeline: custom block label (ignoring Rex's default "shell" /
-// "Block <hex>"), cleaned meaningful terminal OSC title (skipping stale
-// shell-owned titles), custom window label (ignoring "Window <hex>"),
-// canonical agent or foreground/child process label, and finally the raw label
-// or block ID.
-func rexBlockTitle(row rexSnapshotBlock) string {
+func rexBlockLabelInput(row rexSnapshotBlock) tabLabelInput {
 	explicit := ""
 	if lbl := normalizeTabLabel(row.Label); lbl != "" && !isRexDefaultBlockLabel(lbl) {
 		explicit = lbl
@@ -193,8 +188,9 @@ func rexBlockTitle(row rexSnapshotBlock) string {
 	}
 	rawCwd := rexBlockRawCwd(row)
 	home := homeDir()
-	return resolveTabTitle(tabLabelInput{
+	return tabLabelInput{
 		ExplicitName:       explicit,
+		StatusTitle:        row.StatusTitle,
 		GroupName:          group,
 		TerminalTitle:      row.Title,
 		TerminalTitleStale: rexTitleIsStale(row),
@@ -205,7 +201,23 @@ func rexBlockTitle(row rexSnapshotBlock) string {
 		WorkspaceLabel:     workspaceLabelForDir(rawCwd, home),
 		HomeDir:            home,
 		Fallback:           firstNonEmpty(normalizeTabLabel(row.Label), row.BlockID),
-	})
+	}
+}
+
+// rexBlockTitle chooses a human-readable tab title for a rex block through the
+// shared label pipeline: custom block label (ignoring Rex's default "shell" /
+// "Block <hex>"), cleaned OSC 7501 status title, cleaned meaningful terminal
+// OSC title (skipping stale shell-owned titles), custom window label (ignoring
+// "Window <hex>"), canonical agent or foreground/child process label, and
+// finally the raw label or block ID.
+func rexBlockTitle(row rexSnapshotBlock) string {
+	return resolveTabTitle(rexBlockLabelInput(row))
+}
+
+// rexBlockApp resolves the canonical harness or explicit non-shell app for a
+// rex block.
+func rexBlockApp(row rexSnapshotBlock) string {
+	return resolveTabApp(rexBlockLabelInput(row))
 }
 
 func rexBlockCwd(row rexSnapshotBlock) string {

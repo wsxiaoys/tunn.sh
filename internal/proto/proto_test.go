@@ -820,3 +820,137 @@ func TestAgentsEnvelopeGoldenVector(t *testing.T) {
 		t.Fatal("tampered ct unexpectedly opened")
 	}
 }
+
+func TestSanitizeAgentsRichFieldsAndProgress(t *testing.T) {
+	u8 := func(v uint8) *uint8 { return &v }
+
+	longUTF8 := strings.Repeat("中", 41) // 123 B -> 120 B (40 runes)
+	prog := u8(42)
+	in := []Agent{
+		{
+			Tab:      "t1",
+			Title:    "Fix auth",
+			App:      "claude\x1b[31m\n",
+			CwdLabel: "api\x00\x7f" + longUTF8,
+			State:    "working",
+			Msg:      "Running\ntests\x00 " + longUTF8,
+			PrevMsg:  true,
+			Progress: prog,
+			Since:    "2026-12-06T08:00:00Z",
+		},
+		{
+			// Msg becomes empty after control-byte stripping -> PrevMsg must be forced false.
+			Tab:      "t2",
+			State:    "working",
+			Msg:      "\n\r\x00\x1b",
+			PrevMsg:  true,
+			Progress: u8(0),
+		},
+		{
+			// Progress 100 is valid; empty Msg forces PrevMsg false.
+			Tab:      "t3",
+			State:    "done",
+			PrevMsg:  true,
+			Progress: u8(100),
+		},
+	}
+
+	got, ok := SanitizeAgents(in)
+	if !ok || len(got) != 3 {
+		t.Fatalf("SanitizeAgents = (%+v, %v), want 3 entries, ok=true", got, ok)
+	}
+
+	// Mutating caller's Progress pointer must not alias sanitized output.
+	*prog = 99
+
+	// Order by urgency: done (t3), working with Since (t1), working without Since (t2).
+	if got[0].Tab != "t3" || got[0].PrevMsg || got[0].Progress == nil || *got[0].Progress != 100 {
+		t.Errorf("got[0] = %+v, want t3 PrevMsg=false Progress=100", got[0])
+	}
+	if got[1].Tab != "t1" || got[1].App != "claude[31m" || !got[1].PrevMsg || got[1].Progress == nil || *got[1].Progress != 42 {
+		t.Errorf("got[1] = %+v, want t1 App=claude[31m PrevMsg=true Progress=42 (no aliasing)", got[1])
+	}
+	if len(got[1].Msg) > MaxAgentFieldBytes || !strings.HasPrefix(got[1].Msg, "Runningtests ") {
+		t.Errorf("got[1].Msg = %q (%d B), want cleaned & truncated", got[1].Msg, len(got[1].Msg))
+	}
+	if len(got[1].CwdLabel) > MaxAgentFieldBytes || !strings.HasPrefix(got[1].CwdLabel, "api") {
+		t.Errorf("got[1].CwdLabel = %q (%d B), want cleaned & truncated", got[1].CwdLabel, len(got[1].CwdLabel))
+	}
+	if got[2].Tab != "t2" || got[2].Msg != "" || got[2].PrevMsg || got[2].Progress == nil || *got[2].Progress != 0 {
+		t.Errorf("got[2] = %+v, want t2 Msg=\"\" PrevMsg=false Progress=0", got[2])
+	}
+
+	// Progress > 100 drops the message, even past MaxAgentsPerNode cap.
+	for _, bad := range []uint8{101, 255} {
+		if _, ok := SanitizeAgents([]Agent{{Tab: "t1", State: "working", Progress: u8(bad)}}); ok {
+			t.Errorf("SanitizeAgents(progress=%d) = ok, want drop", bad)
+		}
+	}
+	badPastCap := make([]Agent, MaxAgentsPerNode+1)
+	for i := 0; i < MaxAgentsPerNode; i++ {
+		badPastCap[i] = Agent{Tab: "t", State: "idle"}
+	}
+	badPastCap[MaxAgentsPerNode] = Agent{Tab: "t-bad", State: "working", Progress: u8(101)}
+	if _, ok := SanitizeAgents(badPastCap); ok {
+		t.Fatal("invalid progress past MaxAgentsPerNode cap was not rejected")
+	}
+}
+
+func TestAgentsEqual(t *testing.T) {
+	u8 := func(v uint8) *uint8 { return &v }
+
+	base := []Agent{{
+		Tab:            "t1",
+		Title:          "Fix auth",
+		App:            "claude",
+		Workspace:      "ws-1",
+		WorkspaceLabel: "api",
+		CwdLabel:       "sub",
+		State:          "working",
+		Msg:            "Building",
+		PrevMsg:        true,
+		Progress:       u8(50),
+		Since:          "2026-12-06T08:00:00Z",
+	}}
+	same := []Agent{{
+		Tab:            "t1",
+		Title:          "Fix auth",
+		App:            "claude",
+		Workspace:      "ws-1",
+		WorkspaceLabel: "api",
+		CwdLabel:       "sub",
+		State:          "working",
+		Msg:            "Building",
+		PrevMsg:        true,
+		Progress:       u8(50), // distinct pointer, same value
+		Since:          "2026-12-06T08:00:00Z",
+	}}
+	if !AgentsEqual(base, same) {
+		t.Fatal("AgentsEqual returned false for equal values with distinct Progress pointers")
+	}
+
+	diffProgress := slices.Clone(same)
+	diffProgress[0].Progress = u8(51)
+	if AgentsEqual(base, diffProgress) {
+		t.Fatal("AgentsEqual returned true for different Progress values")
+	}
+
+	nilProgress := slices.Clone(same)
+	nilProgress[0].Progress = nil
+	if AgentsEqual(base, nilProgress) {
+		t.Fatal("AgentsEqual returned true for non-nil vs nil Progress")
+	}
+
+	for name, mutate := range map[string]func(*Agent){
+		"app":       func(a *Agent) { a.App = "codex" },
+		"msg":       func(a *Agent) { a.Msg = "Other" },
+		"prev_msg":  func(a *Agent) { a.PrevMsg = false },
+		"cwd_label": func(a *Agent) { a.CwdLabel = "other" },
+	} {
+		cp := slices.Clone(same)
+		mutate(&cp[0])
+		if AgentsEqual(base, cp) {
+			t.Errorf("AgentsEqual ignored %s difference", name)
+		}
+	}
+}

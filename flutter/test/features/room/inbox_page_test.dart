@@ -7,6 +7,7 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -354,4 +355,80 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.byType(TunnStatusPill), findsOneWidget);
   });
+
+  testWidgets(
+    'promotes generic agent msg and shows harness icon without putting msg inside pill',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-1',
+              title: 'Antigravity',
+              app: 'antigravity',
+              workspaceLabel: 'app',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Approve database migration',
+                since: '2026-12-05T11:55:00Z',
+              ),
+              since: '2026-12-05T11:55:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-2',
+              title: 'Refactor router',
+              app: 'claude',
+              workspaceLabel: 'app',
+              status: AgentStatus(
+                state: AgentState.done,
+                msg: 'Updated 14 handlers',
+                since: '2026-12-05T11:40:00Z',
+              ),
+              since: '2026-12-05T11:40:00Z',
+            ),
+          ],
+        ),
+      ]);
+
+      await tester.pumpWidget(wrap(controller));
+      await tester.pumpAndSettle();
+
+      final r1 = find.byKey(const ValueKey('inbox-item:workstation-a:p-1'));
+      expect(
+        find.descendant(of: r1, matching: find.byType(AgentHarnessIcon)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: r1,
+          matching: find.text('Approve database migration'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: r1, matching: find.text('Antigravity')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: r1, matching: find.text('Needs permission')),
+        findsOneWidget,
+      );
+      expect(find.descendant(of: r1, matching: find.text('5m')), findsOneWidget);
+
+      final r2 = find.byKey(const ValueKey('inbox-item:workstation-a:p-2'));
+      expect(
+        find.descendant(of: r2, matching: find.text('Refactor router')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: r2, matching: find.text('Updated 14 handlers')),
+        findsOneWidget,
+      );
+      expect(find.descendant(of: r2, matching: find.text('Done')), findsOneWidget);
+      expect(find.descendant(of: r2, matching: find.text('20m')), findsOneWidget);
+    },
+  );
 }

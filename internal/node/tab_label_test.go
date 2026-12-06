@@ -19,9 +19,10 @@ func TestResolveTabTitlePipeline(t *testing.T) {
 		want string
 	}{
 		{
-			name: "explicit name always wins",
+			name: "explicit name beats status title and terminal title",
 			in: tabLabelInput{
 				ExplicitName:  "deploy",
+				StatusTitle:   "Refactor auth",
 				TerminalTitle: "Fix login",
 				GroupName:     "backend",
 				Agent:         "claude",
@@ -31,6 +32,55 @@ func TestResolveTabTitlePipeline(t *testing.T) {
 				Fallback:      "1",
 			},
 			want: "deploy",
+		},
+		{
+			name: "status title beats terminal title and group name",
+			in: tabLabelInput{
+				StatusTitle:   "⠐ Refactor auth | api",
+				TerminalTitle: "Fix login",
+				GroupName:     "backend",
+				Agent:         "claude",
+				Cwd:           repo,
+				HomeDir:       home,
+				Fallback:      "shell",
+			},
+			want: "Refactor auth",
+		},
+		{
+			name: "status title is used even when terminal title is stale",
+			in: tabLabelInput{
+				StatusTitle:        "Migrate schema",
+				TerminalTitle:      "dev@workstation-a: ~",
+				TerminalTitleStale: true,
+				Agent:              "codex",
+				Cwd:                repo,
+				HomeDir:            home,
+				Fallback:           "shell",
+			},
+			want: "Migrate schema",
+		},
+		{
+			name: "generic status title falls through to terminal title",
+			in: tabLabelInput{
+				StatusTitle:   "Claude Code",
+				TerminalTitle: "Fix login race",
+				Agent:         "claude",
+				Cwd:           repo,
+				HomeDir:       home,
+				Fallback:      "shell",
+			},
+			want: "Fix login race",
+		},
+		{
+			name: "folder or home status title falls through to group name",
+			in: tabLabelInput{
+				StatusTitle: "~/projects/api",
+				GroupName:   "backend",
+				Cwd:         repo,
+				HomeDir:     home,
+				Fallback:    "shell",
+			},
+			want: "backend",
 		},
 		{
 			name: "strips Claude sparkle and Braille spinner prefixes",
@@ -220,6 +270,67 @@ func TestResolveTabTitlePipeline(t *testing.T) {
 	}
 }
 
+func TestResolveTabApp(t *testing.T) {
+	cases := []struct {
+		name string
+		in   tabLabelInput
+		want string
+	}{
+		{
+			name: "registered harness from agent alias",
+			in:   tabLabelInput{Agent: "claude-code", Foreground: "node", Shell: "bash"},
+			want: "claude",
+		},
+		{
+			name: "registered harness from foreground when agent empty",
+			in:   tabLabelInput{Foreground: "agy", Shell: "bash"},
+			want: "antigravity",
+		},
+		{
+			name: "registered harness from shell",
+			in:   tabLabelInput{Shell: "codex"},
+			want: "codex",
+		},
+		{
+			name: "opencode and pi aliases",
+			in:   tabLabelInput{Agent: "pi-coding-agent"},
+			want: "pi",
+		},
+		{
+			name: "opencode alias",
+			in:   tabLabelInput{Foreground: "open-code"},
+			want: "opencode",
+		},
+		{
+			name: "explicit non-shell osc 7501 app passes through lowercased",
+			in:   tabLabelInput{Agent: "Aider", Foreground: "python3", Shell: "bash"},
+			want: "aider",
+		},
+		{
+			name: "shell agent name is ignored",
+			in:   tabLabelInput{Agent: "bash", Foreground: "bash", Shell: "bash"},
+			want: "",
+		},
+		{
+			name: "plain shell with non-agent foreground returns empty",
+			in:   tabLabelInput{Foreground: "nvim", Shell: "zsh"},
+			want: "",
+		},
+		{
+			name: "empty input returns empty",
+			in:   tabLabelInput{},
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveTabApp(tc.in); got != tc.want {
+				t.Errorf("resolveTabApp = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRexTitleStaleness(t *testing.T) {
 	// Shell (pid 100) wrote the title before launching agy (pid 200) -> stale.
 	shellToAgent := rexSnapshotBlock{
@@ -265,11 +376,15 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	resetTabStatusMemory()
+	t.Cleanup(resetTabStatusMemory)
 	ctx := context.Background()
 
 	type wantTab struct {
-		wsLabel string
-		title   string
+		wsLabel  string
+		cwdLabel string
+		app      string
+		title    string
 	}
 	check := func(t *testing.T, muxName string, got []Tab, want []wantTab) {
 		t.Helper()
@@ -277,9 +392,13 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 			t.Fatalf("%s: len(tabs) = %d, want %d: %+v", muxName, len(got), len(want), got)
 		}
 		for i := range want {
-			if got[i].WorkspaceLabel != want[i].wsLabel || got[i].Title != want[i].title {
-				t.Errorf("%s tab[%d] = (wsLabel=%q, title=%q), want (wsLabel=%q, title=%q)",
-					muxName, i, got[i].WorkspaceLabel, got[i].Title, want[i].wsLabel, want[i].title)
+			if got[i].WorkspaceLabel != want[i].wsLabel ||
+				got[i].CwdLabel != want[i].cwdLabel ||
+				got[i].App != want[i].app ||
+				got[i].Title != want[i].title {
+				t.Errorf("%s tab[%d] = (wsLabel=%q, cwdLabel=%q, app=%q, title=%q), want (wsLabel=%q, cwdLabel=%q, app=%q, title=%q)",
+					muxName, i, got[i].WorkspaceLabel, got[i].CwdLabel, got[i].App, got[i].Title,
+					want[i].wsLabel, want[i].cwdLabel, want[i].app, want[i].title)
 			}
 		}
 	}
@@ -357,13 +476,13 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 			t.Fatalf("rex muxerTabs: %v", err)
 		}
 		check(t, "rex", tabs, []wantTab{
-			{wsLabel: "~", title: "Antigravity"},
-			{wsLabel: "~", title: "Antigravity"},
-			{wsLabel: "tunn.sh", title: "bash"},
-			{wsLabel: "tunn.sh", title: "Fix auth"},
-			{wsLabel: "tunn.sh", title: "Fix login"},
-			{wsLabel: "tunn.sh", title: "Pi"},
-			{wsLabel: "tunn.sh", title: "deploy"},
+			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "tunn.sh", app: "", title: "bash"},
+			{wsLabel: "tunn.sh", app: "codex", title: "Fix auth"},
+			{wsLabel: "tunn.sh", app: "claude", title: "Fix login"},
+			{wsLabel: "tunn.sh", app: "pi", title: "Pi"},
+			{wsLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 
@@ -384,13 +503,13 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 			t.Fatalf("hc muxerTabs: %v", err)
 		}
 		check(t, "hc", tabs, []wantTab{
-			{wsLabel: "~", title: "Antigravity"},
-			{wsLabel: "~", title: "Antigravity"},
-			{wsLabel: "tunn.sh", title: "bash"},
-			{wsLabel: "tunn.sh", title: "Fix auth"},
-			{wsLabel: "tunn.sh", title: "Fix login"},
-			{wsLabel: "tunn.sh", title: "Pi"},
-			{wsLabel: "tunn.sh", title: "deploy"},
+			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "tunn.sh", app: "", title: "bash"},
+			{wsLabel: "tunn.sh", app: "codex", title: "Fix auth"},
+			{wsLabel: "tunn.sh", app: "claude", title: "Fix login"},
+			{wsLabel: "tunn.sh", app: "pi", title: "Pi"},
+			{wsLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 
@@ -422,13 +541,14 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("tuios muxerTabs: %v", err)
 		}
-		// tuios preserves its native numeric Workspace with empty WorkspaceLabel.
+		// tuios preserves its native numeric Workspace with empty WorkspaceLabel
+		// and populates CwdLabel from paneCwd.
 		check(t, "tuios", tabs, []wantTab{
-			{wsLabel: "", title: "Antigravity"},
-			{wsLabel: "", title: "bash"},
-			{wsLabel: "", title: "Fix auth"},
-			{wsLabel: "", title: "Fix login"},
-			{wsLabel: "", title: "deploy"},
+			{wsLabel: "", cwdLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "bash"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "Fix auth"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "Fix login"},
+			{wsLabel: "", cwdLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 
@@ -467,13 +587,14 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("herdr muxerTabs: %v", err)
 		}
-		// herdr keeps its native workspace label and bare tab-place fallback.
+		// herdr keeps its native workspace label and bare tab-place fallback;
+		// CwdLabel is populated only when the pane's folder differs from WorkspaceLabel.
 		check(t, "herdr", tabs, []wantTab{
-			{wsLabel: "tunn.sh", title: "1"},
-			{wsLabel: "tunn.sh", title: "Fix auth"},
-			{wsLabel: "tunn.sh", title: "Fix login"},
-			{wsLabel: "tunn.sh", title: "4"},
-			{wsLabel: "tunn.sh", title: "deploy"},
+			{wsLabel: "tunn.sh", cwdLabel: "~", app: "antigravity", title: "1"},
+			{wsLabel: "tunn.sh", cwdLabel: "", app: "codex", title: "Fix auth"},
+			{wsLabel: "tunn.sh", cwdLabel: "", app: "claude", title: "Fix login"},
+			{wsLabel: "tunn.sh", cwdLabel: "", app: "pi", title: "4"},
+			{wsLabel: "tunn.sh", cwdLabel: "", app: "", title: "deploy"},
 		})
 	})
 
@@ -502,10 +623,10 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 			t.Fatalf("zellij muxerTabs: %v", err)
 		}
 		check(t, "zellij", tabs, []wantTab{
-			{wsLabel: "~", title: "Antigravity"},
-			{wsLabel: "tunn.sh", title: "zsh"},
-			{wsLabel: "tunn.sh", title: "Codex"},
-			{wsLabel: "tunn.sh", title: "deploy"},
+			{wsLabel: "~", app: "antigravity", title: "Antigravity"},
+			{wsLabel: "tunn.sh", app: "", title: "zsh"},
+			{wsLabel: "tunn.sh", app: "codex", title: "Codex"},
+			{wsLabel: "tunn.sh", app: "", title: "deploy"},
 		})
 	})
 }

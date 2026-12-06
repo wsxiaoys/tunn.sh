@@ -203,17 +203,51 @@ RoomAgent? _validateAgentEntry(Object? raw) {
   }
 
   final rawTitle = raw['title'];
+  final rawApp = raw['app'];
+  final rawMsg = raw['msg'];
+  final rawPrevMsg = raw['prev_msg'];
+  final rawProgress = raw['progress'];
   final rawWorkspace = raw['workspace'];
   final rawWorkspaceLabel = raw['workspace_label'];
+  final rawCwdLabel = raw['cwd_label'];
+
+  if (rawPrevMsg != null && rawPrevMsg is! bool) {
+    return null;
+  }
+
+  final int? progress;
+  if (rawProgress == null) {
+    progress = null;
+  } else if (rawProgress is int && rawProgress >= 0 && rawProgress <= 100) {
+    progress = rawProgress;
+  } else {
+    return null;
+  }
+
+  final app = rawApp is String ? _sanitizeField(rawApp).trim() : '';
+  final msg = rawMsg is String ? _sanitizeField(rawMsg).trim() : '';
+  final prevMsg = msg.isNotEmpty && rawPrevMsg == true;
+  final cwdLabel = rawCwdLabel is String
+      ? _sanitizeField(rawCwdLabel).trim()
+      : '';
 
   return RoomAgent(
     tab: tab,
-    status: AgentStatus(state: state, kind: kind),
+    status: AgentStatus(
+      state: state,
+      kind: kind,
+      msg: msg,
+      prevMsg: prevMsg,
+      progress: progress,
+      since: since,
+    ),
     title: rawTitle is String ? _sanitizeField(rawTitle) : '',
+    app: app,
     workspace: rawWorkspace is String ? _sanitizeField(rawWorkspace) : '',
     workspaceLabel: rawWorkspaceLabel is String
         ? _sanitizeField(rawWorkspaceLabel)
         : '',
+    cwdLabel: cwdLabel,
     since: since,
   );
 }

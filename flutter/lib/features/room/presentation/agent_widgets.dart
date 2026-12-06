@@ -6,7 +6,9 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/agent_display.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/agent_harness_icon.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 
@@ -119,10 +121,15 @@ Widget fittedAccessory(BuildContext context, Widget child) {
 
 /// Shared list row for an agent across Inbox and Room's Agents section.
 ///
-/// Renders the agent's title (falling back to its tab id) on the primary line,
-/// a [WorkspaceNodeTag] (omitting the workspace when it repeats the title) on
-/// the subtitle line, and the status pill (with optional compact relative time)
-/// in the fitted accessory slot.
+/// Uses the unified 4-slot layout:
+/// 1. Leading: harness icon (or status dot when `app` is unknown) in a
+///    status-tinted [TunnIconWell].
+/// 2. Primary line: resolved title (or promoted status `msg` when title is
+///    generic/redundant with `app`).
+/// 3. Subtitle: optional secondary `msg` (when an explicit title occupies line
+///    1) above a [WorkspaceNodeTag] showing location + node chip.
+/// 4. Accessory: structured status pill (with optional working progress %) and
+///    compact elapsed time.
 class AgentListRow extends StatelessWidget {
   const AgentListRow({
     required this.nodeName,
@@ -151,47 +158,146 @@ class AgentListRow extends StatelessWidget {
       theme.brightness,
     );
     final displayColor = statusColor ?? scheme.onSurfaceVariant;
-    final title = agent.title.isNotEmpty ? agent.title : agent.tab;
-    final workspace = agent.workspaceLabel == title ? '' : agent.workspaceLabel;
-
-    final pill = TunnStatusPill(
-      label: agentStatusLabel(agent.status),
-      color: displayColor,
+    final display = resolveAgentRowDisplay(
+      title: agent.title,
+      app: agent.app,
+      status: agent.status,
+      fallbackId: agent.tab,
     );
-    final accessoryChild = relativeTime.isEmpty
-        ? pill
-        : Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              pill,
-              const SizedBox(width: 6),
-              Text(
-                relativeTime,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-          );
+    final locationLabel = resolveAgentLocationLabel(
+      workspaceLabel: agent.workspaceLabel,
+      cwdLabel: agent.cwdLabel,
+      primaryText: display.primaryText,
+    );
+    final showSecondaryMsg =
+        display.secondaryMsg != null && !display.secondaryIsBlockedFallback;
 
-    return TunnListRow(
+    final baseTitleStyle = TunnListRow.titleStyleOf(context);
+    final TextStyle? titleStyle;
+    if (display.primaryIsPrevMsg) {
+      titleStyle = baseTitleStyle?.copyWith(
+        color: scheme.onSurface.withValues(alpha: 0.78),
+        fontWeight: FontWeight.w500,
+      );
+    } else if (display.primaryIsBlockedFallback) {
+      titleStyle = baseTitleStyle?.copyWith(color: displayColor);
+    } else {
+      titleStyle = null;
+    }
+
+    final locationTag = WorkspaceNodeTag(
+      nodeName: nodeName,
+      workspace: locationLabel,
+      onCard: true,
+    );
+    final pillLabel = display.primaryIsBlockedFallback
+        ? 'Blocked'
+        : agentStatusPillLabel(agent.status);
+    final pill = TunnStatusPill(label: pillLabel, color: displayColor);
+
+    final leading = TunnIconWell(
+      tint: statusColor,
+      child: agent.app.isNotEmpty
+          ? AgentHarnessIcon(
+              harness: agent.app,
+              color: displayColor,
+              size: 18,
+            )
+          : AgentStatusDot(color: displayColor, size: 10),
+    );
+
+    return Card(
       key: rowKey,
-      onTap: onTap,
-      leading: TunnIconWell(
-        tint: statusColor,
-        child: AgentStatusDot(color: displayColor, size: 10),
+      elevation: 0,
+      color: scheme.surfaceContainerHighest,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: tunnRowMinHeight),
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              TunnSpace.md,
+              10,
+              onTap != null ? TunnSpace.sm : TunnSpace.md,
+              10,
+            ),
+            child: Row(
+              children: [
+                leading,
+                const SizedBox(width: TunnSpace.md),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              display.primaryText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: titleStyle ?? baseTitleStyle,
+                            ),
+                          ),
+                          if (relativeTime.isNotEmpty) ...[
+                            const SizedBox(width: TunnSpace.sm),
+                            Text(
+                              relativeTime,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (showSecondaryMsg) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          display.secondaryMsg!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color:
+                                agent.status.isBlocked &&
+                                    !display.secondaryIsPrevMsg
+                                ? displayColor
+                                : display.secondaryIsPrevMsg
+                                ? scheme.onSurfaceVariant.withValues(
+                                    alpha: 0.72,
+                                  )
+                                : scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 5),
+                      Row(
+                        children: [
+                          Expanded(child: locationTag),
+                          const SizedBox(width: TunnSpace.sm),
+                          fittedAccessory(context, pill),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                if (onTap != null) ...[
+                  const SizedBox(width: TunnSpace.xs),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 20,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
       ),
-      title: title,
-      subtitleWidget: WorkspaceNodeTag(
-        nodeName: nodeName,
-        workspace: workspace,
-        onCard: true,
-      ),
-      accessory: fittedAccessory(context, accessoryChild),
-      trailing: [
-        if (onTap != null)
-          Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant),
-      ],
     );
   }
 }

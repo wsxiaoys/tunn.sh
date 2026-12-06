@@ -142,26 +142,32 @@ class RoomInfo {
 ///
 /// It is never parsed straight from `info --json`: the relay carries the agent
 /// list sealed inside [RoomAgentsBlob], so instances are produced only by
-/// [openRoomAgentsBlob], after the blob has been verified and decrypted. The
-/// relay carries only structured status metadata (no `msg`).
+/// [openRoomAgentsBlob], after the blob has been verified and decrypted.
 class RoomAgent {
   const RoomAgent({
     required this.tab,
     required this.status,
     this.title = '',
+    this.app = '',
     this.workspace = '',
     this.workspaceLabel = '',
+    this.cwdLabel = '',
     this.since = '',
   });
 
   /// The muxer-native, opaque tab id that `selectTab` addresses.
   final String tab;
 
-  /// The agent's state (and blocked kind when [AgentState.blocked]).
+  /// The agent's state, blocked kind, optional status message (`msg`/`prevMsg`),
+  /// optional `progress`, and transition timestamp (`since`).
   final AgentStatus status;
 
   /// The tab's display title.
   final String title;
+
+  /// Canonical coding-agent harness id (`claude`, `antigravity`, `codex`,
+  /// `opencode`, `pi`), or empty when unspecified.
+  final String app;
 
   /// The herdr workspace id; empty for zellij.
   final String workspace;
@@ -169,8 +175,14 @@ class RoomAgent {
   /// The workspace's human label; empty when unspecified.
   final String workspaceLabel;
 
+  /// Short directory label (e.g. basename of the tab's cwd), or empty.
+  final String cwdLabel;
+
   /// RFC3339 timestamp of the last state transition, or empty.
   final String since;
+
+  /// The effective transition timestamp, falling back to [status.since].
+  String get effectiveSince => since.isNotEmpty ? since : status.since;
 
   AgentState get state => status.state;
   AgentBlockedKind? get kind => status.kind;
@@ -181,19 +193,29 @@ class RoomAgent {
       other.tab == tab &&
       other.status == status &&
       other.title == title &&
+      other.app == app &&
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
+      other.cwdLabel == cwdLabel &&
       other.since == since;
 
   @override
-  int get hashCode =>
-      Object.hash(tab, status, title, workspace, workspaceLabel, since);
+  int get hashCode => Object.hash(
+    tab,
+    status,
+    title,
+    app,
+    workspace,
+    workspaceLabel,
+    cwdLabel,
+    since,
+  );
 
   @override
   String toString() =>
-      'RoomAgent(tab: $tab, status: $status, title: $title, '
+      'RoomAgent(tab: $tab, status: $status, title: $title, app: $app, '
       'workspace: $workspace, workspaceLabel: $workspaceLabel, '
-      'since: $since)';
+      'cwdLabel: $cwdLabel, since: $since)';
 }
 
 /// The sealed agent snapshot envelope attached to a node (`nodes[].blob`).

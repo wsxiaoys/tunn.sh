@@ -58,6 +58,9 @@ type rexProgramStatusRecord struct {
 	rawStatus
 	App          string `json:"app"`
 	EffectiveApp string `json:"effective_app"`
+	Title        string `json:"title"`
+	Progress     *uint8 `json:"progress"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 func (r rexProgramStatusRecord) app() string {
@@ -739,6 +742,7 @@ func cloneRexHubBlock(b *rexHubBlock) *rexHubBlock {
 	if len(b.records) > 0 {
 		cp.records = make(map[string]rexProgramStatusRecord, len(b.records))
 		for k, v := range b.records {
+			v.Progress = cloneUint8(v.Progress)
 			cp.records[k] = v
 		}
 	}
@@ -792,6 +796,7 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 		for _, b := range hs.blocks {
 			var status *AgentStatus
 			agentApp := ""
+			statusTitle := ""
 			if len(b.records) > 0 {
 				keys := make([]string, 0, len(b.records))
 				for k := range b.records {
@@ -801,16 +806,34 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 				for _, k := range keys {
 					rec := b.records[k]
 					app := rec.app()
+					recTitle := strings.TrimSpace(rec.Title)
 					if st := rec.status(); st != nil {
+						st.Progress = normalizeProgress(rec.Progress)
+						st.Since = normalizeStatusSince(rec.UpdatedAt)
 						next := higherStatus(status, st)
-						if next != status && app != "" {
-							agentApp = app
-						} else if agentApp == "" && app != "" {
-							agentApp = app
+						if next != status {
+							if app != "" {
+								agentApp = app
+							}
+							if recTitle != "" {
+								statusTitle = recTitle
+							}
+						} else {
+							if agentApp == "" && app != "" {
+								agentApp = app
+							}
+							if statusTitle == "" && recTitle != "" {
+								statusTitle = recTitle
+							}
 						}
 						status = next
-					} else if agentApp == "" && app != "" {
-						agentApp = app
+					} else {
+						if agentApp == "" && app != "" {
+							agentApp = app
+						}
+						if statusTitle == "" && recTitle != "" {
+							statusTitle = recTitle
+						}
 					}
 				}
 			}
@@ -818,6 +841,7 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 				BlockID:     b.blockID,
 				Label:       b.label,
 				WindowLabel: b.windowLabel,
+				StatusTitle: statusTitle,
 				Title:       b.title,
 				TitleOwner:  b.titleOwner,
 				Agent:       agentApp,
@@ -833,6 +857,7 @@ func (h *rexHub) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 			tabs = append(tabs, Tab{
 				ID:      b.blockID,
 				Title:   rexBlockTitle(row),
+				App:     rexBlockApp(row),
 				Active:  active,
 				Status:  status,
 				paneCwd: paneCwd,

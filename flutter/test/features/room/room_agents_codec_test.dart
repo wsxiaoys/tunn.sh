@@ -471,4 +471,81 @@ void main() {
       );
     });
   });
+
+  group('rich metadata fields (app, msg, prev_msg, progress, cwd_label)', () {
+    test('parses and sanitizes rich agent fields onto RoomAgent and AgentStatus', () {
+      final agents = openEntries([
+        {
+          'tab': 't-1',
+          'title': 'Antigravity',
+          'app': 'antigravity\x07',
+          'workspace': '/home/dev/app',
+          'workspace_label': 'app',
+          'cwd_label': 'app\x1b',
+          'state': 'working',
+          'msg': '  Investigating\nreconnect  ',
+          'prev_msg': true,
+          'progress': 45,
+          'since': '2026-12-06T08:01:00Z',
+        },
+        {
+          'tab': 't-2',
+          'title': 'Done tab',
+          'app': 'claude',
+          'state': 'done',
+          'msg': '',
+          'prev_msg': true,
+          'progress': 100,
+          'since': '2026-12-06T07:50:00Z',
+        },
+        {
+          'tab': 't-3',
+          'title': 'Zero progress',
+          'state': 'working',
+          'progress': 0,
+        },
+      ]);
+
+      expect(agents, hasLength(3));
+      final a1 = agents[0];
+      expect(a1.app, 'antigravity');
+      expect(a1.cwdLabel, 'app');
+      expect(a1.since, '2026-12-06T08:01:00Z');
+      expect(a1.status.msg, 'Investigatingreconnect');
+      expect(a1.status.prevMsg, isTrue);
+      expect(a1.status.progress, 45);
+      expect(a1.status.since, '2026-12-06T08:01:00Z');
+
+      // Empty msg forces prevMsg to false.
+      final a2 = agents[1];
+      expect(a2.status.msg, isEmpty);
+      expect(a2.status.prevMsg, isFalse);
+      expect(a2.status.progress, 100);
+
+      // 0 is a valid progress boundary.
+      expect(agents[2].status.progress, 0);
+    });
+
+    test('rejects entries with invalid progress or prev_msg while keeping valid siblings', () {
+      final agents = openEntries([
+        {'tab': 'bad-high', 'state': 'working', 'progress': 101},
+        {'tab': 'bad-neg', 'state': 'working', 'progress': -1},
+        {'tab': 'bad-float', 'state': 'working', 'progress': 50.5},
+        {'tab': 'bad-str', 'state': 'working', 'progress': '50'},
+        {'tab': 'bad-prev', 'state': 'working', 'prev_msg': 'yes'},
+        {
+          'tab': 'good',
+          'state': 'working',
+          'app': 'codex',
+          'msg': 'Running checks',
+          'progress': 80,
+        },
+      ]);
+
+      expect(agents, hasLength(1));
+      expect(agents.single.tab, 'good');
+      expect(agents.single.app, 'codex');
+      expect(agents.single.status.progress, 80);
+    });
+  });
 }

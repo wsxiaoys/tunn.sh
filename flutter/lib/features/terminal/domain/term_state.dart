@@ -38,9 +38,18 @@ enum AgentBlockedKind {
 }
 
 /// An agent's self-reported status (OSC 7501): its [state], why it is blocked
-/// ([kind], only kept while blocked) and a short status line ([msg]).
+/// ([kind], only kept while blocked), a short status line ([msg]), whether
+/// [msg] is carried over from the previous turn ([prevMsg]), an optional
+/// 0..100 [progress] percentage, and the RFC3339 transition time ([since]).
 class AgentStatus {
-  const AgentStatus({required this.state, this.kind, this.msg = ''});
+  const AgentStatus({
+    required this.state,
+    this.kind,
+    this.msg = '',
+    bool prevMsg = false,
+    this.progress,
+    this.since = '',
+  }) : prevMsg = msg != '' && prevMsg;
 
   final AgentState state;
 
@@ -49,6 +58,16 @@ class AgentStatus {
 
   /// A short status line; empty when the agent sent none.
   final String msg;
+
+  /// True when [msg] is carried over from the previous non-empty status while
+  /// the agent is currently working. Always false when [msg] is empty.
+  final bool prevMsg;
+
+  /// Optional completion percentage in `0..100`; null when omitted or invalid.
+  final int? progress;
+
+  /// RFC3339 timestamp of the last state transition, or empty.
+  final String since;
 
   bool get isBlocked => state == AgentState.blocked;
 
@@ -62,13 +81,25 @@ class AgentStatus {
     if (state == null) {
       return null;
     }
-    final msg = json['msg'];
+    final rawMsg = json['msg'];
+    final trimmedMsg = rawMsg is String ? rawMsg.trim() : '';
+    final prevMsg = trimmedMsg.isNotEmpty && json['prev_msg'] == true;
+    final rawProgress = json['progress'];
+    final progress =
+        rawProgress is int && rawProgress >= 0 && rawProgress <= 100
+        ? rawProgress
+        : null;
+    final rawSince = json['since'];
+    final since = rawSince is String ? rawSince.trim() : '';
     return AgentStatus(
       state: state,
       kind: state == AgentState.blocked
           ? AgentBlockedKind.fromWire(json['kind'])
           : null,
-      msg: msg is String ? msg.trim() : '',
+      msg: trimmedMsg,
+      prevMsg: prevMsg,
+      progress: progress,
+      since: since,
     );
   }
 
@@ -77,14 +108,18 @@ class AgentStatus {
       other is AgentStatus &&
       other.state == state &&
       other.kind == kind &&
-      other.msg == msg;
+      other.msg == msg &&
+      other.prevMsg == prevMsg &&
+      other.progress == progress &&
+      other.since == since;
 
   @override
-  int get hashCode => Object.hash(state, kind, msg);
+  int get hashCode => Object.hash(state, kind, msg, prevMsg, progress, since);
 
   @override
   String toString() =>
-      'AgentStatus(state: ${state.name}, kind: ${kind?.name}, msg: $msg)';
+      'AgentStatus(state: ${state.name}, kind: ${kind?.name}, msg: $msg, '
+      'prevMsg: $prevMsg, progress: $progress, since: $since)';
 }
 
 /// One attach unit of the multiplexer the active shell is attached to: a zellij
@@ -95,8 +130,10 @@ class TerminalTab {
   const TerminalTab({
     required this.id,
     required this.title,
+    this.app = '',
     this.workspace = '',
     this.workspaceLabel = '',
+    this.cwdLabel = '',
     this.active = false,
     this.status,
   });
@@ -107,6 +144,10 @@ class TerminalTab {
   /// The tab's display title.
   final String title;
 
+  /// Canonical coding-agent harness id (`claude`, `antigravity`, `codex`,
+  /// `opencode`, `pi`), or empty for a plain shell / unknown program.
+  final String app;
+
   /// The herdr workspace the tab belongs to; empty for zellij.
   final String workspace;
 
@@ -114,6 +155,9 @@ class TerminalTab {
   /// for zellij, which has no workspaces. Display falls back to the opaque
   /// [workspace] id.
   final String workspaceLabel;
+
+  /// Short directory label (e.g. basename of the tab's cwd), or empty.
+  final String cwdLabel;
 
   /// Whether this is the focused tab.
   final bool active;
@@ -133,13 +177,17 @@ class TerminalTab {
       return null;
     }
     final title = json['title'];
+    final app = json['app'];
     final workspace = json['workspace'];
     final workspaceLabel = json['workspace_label'];
+    final cwdLabel = json['cwd_label'];
     return TerminalTab(
       id: id,
       title: title is String ? title : '',
+      app: app is String ? app.trim() : '',
       workspace: workspace is String ? workspace : '',
       workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
+      cwdLabel: cwdLabel is String ? cwdLabel.trim() : '',
       active: json['active'] == true,
       status: AgentStatus.fromJson(json['status']),
     );
@@ -148,8 +196,10 @@ class TerminalTab {
   TerminalTab copyWith({bool? active}) => TerminalTab(
     id: id,
     title: title,
+    app: app,
     workspace: workspace,
     workspaceLabel: workspaceLabel,
+    cwdLabel: cwdLabel,
     active: active ?? this.active,
     status: status,
   );
@@ -159,8 +209,10 @@ class TerminalTab {
       other is TerminalTab &&
       other.id == id &&
       other.title == title &&
+      other.app == app &&
       other.workspace == workspace &&
       other.workspaceLabel == workspaceLabel &&
+      other.cwdLabel == cwdLabel &&
       other.active == active &&
       other.status == status;
 
@@ -168,16 +220,18 @@ class TerminalTab {
   int get hashCode => Object.hash(
     id,
     title,
+    app,
     workspace,
     workspaceLabel,
+    cwdLabel,
     active,
     status,
   );
 
   @override
   String toString() =>
-      'TerminalTab(id: $id, title: $title, workspace: $workspace, '
-      'workspaceLabel: $workspaceLabel, '
+      'TerminalTab(id: $id, title: $title, app: $app, workspace: $workspace, '
+      'workspaceLabel: $workspaceLabel, cwdLabel: $cwdLabel, '
       'active: $active, status: $status)';
 }
 

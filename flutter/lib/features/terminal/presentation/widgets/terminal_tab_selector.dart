@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/terminal/domain/agent_display.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -9,6 +10,8 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_folder_b
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+export 'package:conduit/features/terminal/domain/agent_display.dart'
+    show agentStatusLabel, agentStatusSubtitle;
 export 'package:conduit/features/terminal/presentation/widgets/terminal_folder_browser_view.dart'
     show
         terminalFolderBrowserBackKey,
@@ -108,39 +111,6 @@ Color? agentStatusColor(
   AgentState.done => palette.success,
   AgentState.error => palette.dangerFor(brightness),
 };
-
-/// The compact status line for [status]: its own message, or for a blocked
-/// agent without one a short reason from its kind. Null when there is nothing
-/// worth a line (no status, idle, or a non-blocked state with no message).
-String? agentStatusSubtitle(AgentStatus? status) {
-  if (status == null || status.state == AgentState.idle) {
-    return null;
-  }
-  if (status.msg.isNotEmpty) {
-    return status.msg;
-  }
-  if (!status.isBlocked) {
-    return null;
-  }
-  return switch (status.kind) {
-    AgentBlockedKind.permission => 'Needs permission',
-    AgentBlockedKind.question => 'Needs answer',
-    AgentBlockedKind.auth => 'Needs sign-in',
-    null => 'Needs input',
-  };
-}
-
-/// A short label for [status] that is never empty: [agentStatusSubtitle], or
-/// the state's own name.
-String agentStatusLabel(AgentStatus status) =>
-    agentStatusSubtitle(status) ??
-    switch (status.state) {
-      AgentState.idle => 'Idle',
-      AgentState.working => 'Working',
-      AgentState.blocked => 'Needs input',
-      AgentState.done => 'Done',
-      AgentState.error => 'Error',
-    };
 
 /// A small solid status dot.
 class AgentStatusDot extends StatelessWidget {
@@ -321,6 +291,7 @@ Future<void> showTerminalTabSelector({
   ValueChanged<String>? onHarnessSelected,
   List<String> recentFolders = const [],
   ValueChanged<String>? onDirectorySelected,
+  DateTime Function() clock = DateTime.now,
 }) {
   session.clearTabActionFailure();
   return showModalBottomSheet<void>(
@@ -337,6 +308,7 @@ Future<void> showTerminalTabSelector({
       onHarnessSelected: onHarnessSelected,
       recentFolders: recentFolders,
       onDirectorySelected: onDirectorySelected,
+      clock: clock,
     ),
   );
 }
@@ -444,6 +416,7 @@ class TerminalTabSelectorSheet extends StatefulWidget {
     this.onDirectorySelected,
     this.startOnNewTab = false,
     this.initialNewTabDirectory,
+    this.clock = DateTime.now,
     super.key,
   });
 
@@ -456,6 +429,9 @@ class TerminalTabSelectorSheet extends StatefulWidget {
   final ValueChanged<String>? onDirectorySelected;
   final bool startOnNewTab;
   final String? initialNewTabDirectory;
+
+  /// Injectable clock for deterministic relative time formatting in tests.
+  final DateTime Function() clock;
 
   @override
   State<TerminalTabSelectorSheet> createState() =>
@@ -862,6 +838,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     final grouped = groups.length > 1 || groups.first.workspace.isNotEmpty;
     final degraded = session.isCtrlDegraded || session.isUsingSnapshotTabs;
     final actionError = session.tabActionFailure;
+    final now = widget.clock();
     final defaultAgent = defaultNewTabHarness(
       session,
       lastUsedHarness: widget.lastUsedHarness,
@@ -938,6 +915,12 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                           tab: tab,
                           palette: palette,
                           brightness: brightness,
+                          now: now,
+                          groupLabel: grouped
+                              ? (group.label.isNotEmpty
+                                    ? group.label
+                                    : group.workspace)
+                              : '',
                           confirmCloseBeforeDismiss:
                               session.isUsingSnapshotTabs,
                           onSelect: () => unawaited(_selectTab(context, tab)),
@@ -1816,6 +1799,8 @@ class _TabRow extends StatelessWidget {
     required this.tab,
     required this.palette,
     required this.brightness,
+    required this.now,
+    required this.groupLabel,
     required this.confirmCloseBeforeDismiss,
     required this.onSelect,
     required this.onClose,
@@ -1824,6 +1809,8 @@ class _TabRow extends StatelessWidget {
   final TerminalTab tab;
   final AppPalette palette;
   final Brightness brightness;
+  final DateTime now;
+  final String groupLabel;
   final bool confirmCloseBeforeDismiss;
   final VoidCallback onSelect;
   final Future<bool> Function() onClose;
@@ -1832,12 +1819,47 @@ class _TabRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
-    final title = tab.title.isEmpty ? tab.id : tab.title;
     final status = tab.status;
     final dotColor = status == null
         ? null
         : agentStatusColor(status.state, palette, brightness);
-    final subtitle = agentStatusSubtitle(status);
+    final display = resolveAgentRowDisplay(
+      title: tab.title,
+      app: tab.app,
+      status: status,
+      fallbackId: tab.id,
+    );
+    final rawCwdLabel = tab.cwdLabel.trim();
+    final effectiveCwdLabel =
+        rawCwdLabel.isNotEmpty &&
+            rawCwdLabel != groupLabel &&
+            rawCwdLabel != display.primaryText
+        ? rawCwdLabel
+        : '';
+    final hasSecondary =
+        display.secondaryMsg != null || effectiveCwdLabel.isNotEmpty;
+    final metaText = formatAgentStatusMeta(status, now: now);
+
+    final Color primaryColor;
+    final FontWeight primaryWeight;
+    if (display.primaryIsPrevMsg) {
+      primaryColor = foreground.withValues(alpha: tab.active ? 0.85 : 0.72);
+      primaryWeight = tab.active ? FontWeight.w500 : FontWeight.w400;
+    } else if (display.primaryIsBlockedFallback) {
+      primaryColor = dotColor ?? foreground;
+      primaryWeight = tab.active ? FontWeight.w700 : FontWeight.w500;
+    } else {
+      primaryColor = foreground;
+      primaryWeight = tab.active ? FontWeight.w700 : FontWeight.w500;
+    }
+
+    final Color secondaryMsgColor =
+        status != null && status.isBlocked && !display.secondaryIsPrevMsg
+        ? (dotColor ?? muted)
+        : display.secondaryIsPrevMsg
+        ? muted.withValues(alpha: 0.72)
+        : muted;
+
     // A placeholder for a tab the node has not created yet has no muxer id to
     // close: it can be neither swiped away nor closed until the reply lands.
     final pending = TerminalSessionController.isPendingTabId(tab.id);
@@ -1878,10 +1900,8 @@ class _TabRow extends StatelessWidget {
               child: Row(
                 children: [
                   const SizedBox(width: 12),
-                  Icon(
-                    tab.active
-                        ? Icons.radio_button_checked_rounded
-                        : Icons.tab_rounded,
+                  AgentHarnessIcon(
+                    harness: tab.app,
                     size: 18,
                     color: tab.active ? foreground : muted,
                   ),
@@ -1889,36 +1909,61 @@ class _TabRow extends StatelessWidget {
                   Expanded(
                     child: Padding(
                       padding: EdgeInsets.symmetric(
-                        vertical: subtitle == null ? 0 : 6,
+                        vertical: hasSecondary ? 6 : 0,
                       ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            title,
+                            display.primaryText,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              color: foreground,
+                              color: primaryColor,
                               fontSize: 14,
-                              fontWeight: tab.active
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
+                              fontWeight: primaryWeight,
                             ),
                           ),
-                          if (subtitle != null) ...[
+                          if (hasSecondary) ...[
                             const SizedBox(height: 2),
-                            Text(
-                              subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: status!.isBlocked ? dotColor : muted,
-                                fontSize: 12,
-                                height: 1.2,
+                            if (display.secondaryMsg != null &&
+                                effectiveCwdLabel.isNotEmpty)
+                              Text.rich(
+                                TextSpan(
+                                  children: [
+                                    TextSpan(
+                                      text: '$effectiveCwdLabel · ',
+                                      style: TextStyle(color: muted),
+                                    ),
+                                    TextSpan(
+                                      text: display.secondaryMsg!,
+                                      style: TextStyle(
+                                        color: secondaryMsgColor,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  height: 1.2,
+                                ),
+                              )
+                            else
+                              Text(
+                                display.secondaryMsg ?? effectiveCwdLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: display.secondaryMsg != null
+                                      ? secondaryMsgColor
+                                      : muted,
+                                  fontSize: 12,
+                                  height: 1.2,
+                                ),
                               ),
-                            ),
                           ],
                         ],
                       ),
@@ -1926,6 +1971,18 @@ class _TabRow extends StatelessWidget {
                   ),
                   if (dotColor != null) ...[
                     const SizedBox(width: 8),
+                    if (metaText.isNotEmpty) ...[
+                      Text(
+                        metaText,
+                        style: TextStyle(
+                          color: muted,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     Tooltip(
                       message: agentStatusLabel(status!),
                       child: AgentStatusDot(

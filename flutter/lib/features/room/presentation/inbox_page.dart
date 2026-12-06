@@ -185,7 +185,10 @@ class _InboxItemRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final agent = item.agent;
-    final relativeTime = formatCompactRelativeTime(agent.since, now: now);
+    final relativeTime = formatCompactRelativeTime(
+      agent.effectiveSince,
+      now: now,
+    );
 
     final row = AgentListRow(
       rowKey: ValueKey('inbox-item:${item.node.name}:${agent.tab}'),
@@ -203,7 +206,7 @@ class _InboxItemRow extends StatelessWidget {
 
     return Dismissible(
       key: ValueKey(
-        'inbox-dismiss:${item.node.name}:${agent.tab}:${agent.since}',
+        'inbox-dismiss:${item.node.name}:${agent.tab}:${agent.effectiveSince}',
       ),
       direction: DismissDirection.endToStart,
       onDismissed: (_) => dismiss(),
