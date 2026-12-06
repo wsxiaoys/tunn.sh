@@ -122,6 +122,66 @@ func TestAttachRetargeterRegistry(t *testing.T) {
 	}
 }
 
+// TestUnitFallbackerRegistry pins which registered providers implement
+// unitFallbacker: rex and hc attach one unit at a time and must switch to a
+// surviving unit when the attached one closes; herdr/zellij/tuios manage focus
+// inside their TUI.
+func TestUnitFallbackerRegistry(t *testing.T) {
+	want := map[string]bool{
+		"hc":     true,
+		"herdr":  false,
+		"zellij": false,
+		"tuios":  false,
+		"rex":    true,
+	}
+	seen := make(map[string]bool, len(muxers))
+	for _, mp := range muxers {
+		name := mp.Name()
+		seen[name] = true
+		_, ok := mp.Muxer.(unitFallbacker)
+		expected, known := want[name]
+		if !known {
+			t.Errorf("unexpected registered provider %q; update TestUnitFallbackerRegistry", name)
+			continue
+		}
+		if ok != expected {
+			t.Errorf("provider %q implements unitFallbacker = %v, want %v", name, ok, expected)
+		}
+		if got := asUnitFallbacker(mp) != nil; got != expected {
+			t.Errorf("asUnitFallbacker(%q) != nil = %v, want %v", name, got, expected)
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("expected provider %q missing from muxers registry", name)
+		}
+	}
+}
+
+func TestNeighbourUnit(t *testing.T) {
+	cases := []struct {
+		name   string
+		ids    []string
+		closed string
+		want   string
+	}{
+		{name: "close first", ids: []string{"a", "b", "c"}, closed: "a", want: "b"},
+		{name: "close middle", ids: []string{"a", "b", "c"}, closed: "b", want: "c"},
+		{name: "close last", ids: []string{"a", "b", "c"}, closed: "c", want: "b"},
+		{name: "close only", ids: []string{"a"}, closed: "a", want: ""},
+		{name: "closed absent", ids: []string{"b", "c"}, closed: "a", want: "b"},
+		{name: "empty list", ids: nil, closed: "a", want: ""},
+		{name: "skips empty ids", ids: []string{"", "a", "", "b"}, closed: "a", want: "b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := neighbourUnit(tc.ids, tc.closed); got != tc.want {
+				t.Errorf("neighbourUnit(%v, %q) = %q, want %q", tc.ids, tc.closed, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestProgramName(t *testing.T) {
 	cases := map[string]string{
 		"herdr":                 "herdr",

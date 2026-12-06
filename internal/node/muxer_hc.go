@@ -225,14 +225,45 @@ func hcCreatedAddress(out []byte) string {
 	return resp.Address
 }
 
-// CloseTab ends the terminal's program via `hc kill <id>` and clears the
-// remembered pick only when the closed terminal was the picked one.
-func (hcMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, error) {
+// CloseTab ends the terminal's program via `hc kill <id>`. Closing a non-active
+// terminal preserves the remembered pick; closing the active terminal (or when
+// no pick is recorded yet) returns the surviving neighbour address (or "" when
+// none remain) so session.tabAction retargets runMuxAttach instead of dropping
+// the SSH session.
+func (h hcMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, error) {
+	closingActive := q.unit == "" || id == q.unit
+	nextUnit := ""
+	if closingActive {
+		nextUnit = h.fallbackUnit(ctx, q, id)
+	}
 	if err := runMuxer(ctx, "hc", "kill", id); err != nil {
 		return q.unit, err
 	}
-	if id == q.unit {
-		return "", nil
+	if !closingActive {
+		return q.unit, nil
 	}
-	return q.unit, nil
+	return nextUnit, nil
+}
+
+// fallbackUnit implements unitFallbacker: picks a surviving hc terminal when
+// the attached terminal exits so runMuxAttach stays alive while other tabs
+// remain.
+func (hcMuxer) fallbackUnit(ctx context.Context, _ muxQuery, closedUnit string) string {
+	out, err := runContext(ctx, "hc", "ls", "--json")
+	if err != nil {
+		return ""
+	}
+	var got struct {
+		Terminals []hcTerminalRow `json:"terminals"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return ""
+	}
+	ids := make([]string, 0, len(got.Terminals))
+	for _, row := range got.Terminals {
+		if row.Address != "" {
+			ids = append(ids, row.Address)
+		}
+	}
+	return neighbourUnit(ids, closedUnit)
 }

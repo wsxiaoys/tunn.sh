@@ -506,3 +506,137 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 		t.Fatal("session did not finish after hangup")
 	}
 }
+
+// TestRexLiveCloseTabKeepsSessionAlive verifies against a real throwaway rex
+// server that closing the currently attached block when another block remains
+// keeps the SSH session alive, retargets onto the surviving block with its
+// screen replayed, and keeps reporting the remaining tab (never dropping to 0
+// tabs or triggering a reconnect).
+func TestRexLiveCloseTabKeepsSessionAlive(t *testing.T) {
+	if os.Getenv("TUNN_REX_LIVE") != "1" {
+		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
+	}
+	if _, err := exec.LookPath("rex"); err != nil {
+		t.Skip("rex binary not in PATH")
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "rex-live-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s.sock")
+
+	serverCmd := exec.Command("rex", "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
+	if err := serverCmd.Start(); err != nil {
+		t.Fatalf("start rex server: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = serverCmd.Process.Kill()
+		_ = serverCmd.Wait()
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	t.Setenv("REX_SERVER", "unix://"+sockPath)
+	withEnviron(t, []string{"REX_SERVER=unix://" + sockPath})
+
+	rexCLI := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command("rex", args...)
+		cmd.Env = append(os.Environ(), "REX_SERVER=unix://"+sockPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("rex %v failed: %v\n%s", args, err, string(out))
+		}
+		return out
+	}
+
+	newOut := rexCLI("new", "--json", "--", "/bin/sh", "-c", `printf 'LIVE_TAB_ONE\r\n'; sleep 20`)
+	var created struct {
+		SessionID      string `json:"session_id"`
+		InitialWindows []struct {
+			BlockIDs []string `json:"block_ids"`
+		} `json:"initial_windows"`
+	}
+	if err := json.Unmarshal(newOut, &created); err != nil || created.SessionID == "" || len(created.InitialWindows) == 0 || len(created.InitialWindows[0].BlockIDs) == 0 {
+		t.Fatalf("parse rex new output: %v\n%s", err, string(newOut))
+	}
+	sid := created.SessionID
+	bid1 := created.InitialWindows[0].BlockIDs[0]
+
+	winOut := rexCLI("window", "new", "-s", sid, "--json", "--focus=false", "--", "/bin/sh", "-c", `printf 'LIVE_TAB_TWO\r\n'; sleep 20`)
+	var createdWin struct {
+		BlockIDs []string `json:"block_ids"`
+	}
+	if err := json.Unmarshal(winOut, &createdWin); err != nil || len(createdWin.BlockIDs) == 0 {
+		t.Fatalf("parse rex window new output: %v\n%s", err, string(winOut))
+	}
+	bid2 := createdWin.BlockIDs[0]
+	time.Sleep(300 * time.Millisecond)
+
+	srv := newInnerServer(hostKey(t), "rex attach")
+	ch := newFakeSSHChannel()
+	cs := &connState{}
+	sess := &session{
+		srv:  srv,
+		ch:   ch,
+		cs:   cs,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	cs.setShell(sess)
+	go sess.runProto(rexMuxer{})
+	t.Cleanup(func() {
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	waitOutput(t, ch, "LIVE_TAB_ONE")
+
+	// Initial attach must record bid1 as selectedUnit and report 2 tabs.
+	stBefore := cs.state()
+	if len(stBefore.Tabs) != 2 {
+		t.Fatalf("state before close: len(Tabs) = %d, want 2 (%+v)", len(stBefore.Tabs), stBefore.Tabs)
+	}
+	sess.mu.Lock()
+	gotInitial := sess.selectedUnit
+	sess.mu.Unlock()
+	if gotInitial != bid1 {
+		t.Fatalf("initial selectedUnit = %q, want %q", gotInitial, bid1)
+	}
+
+	// Close the active tab bid1 while bid2 remains.
+	if err := cs.tabAction("close", bid1, "", ""); err != nil {
+		t.Fatalf("tabAction(close, bid1): %v", err)
+	}
+
+	// Session must stay alive and immediately report 1 remaining active tab (never 0).
+	select {
+	case <-sess.done:
+		t.Fatal("SSH session closed after closing active tab while bid2 remained")
+	default:
+	}
+
+	stAfter := cs.state()
+	if len(stAfter.Tabs) != 1 || stAfter.Tabs[0].ID != bid2 || !stAfter.Tabs[0].Active {
+		t.Fatalf("state after close: Tabs = %+v, want single active tab %q", stAfter.Tabs, bid2)
+	}
+
+	// Terminal stream must retarget onto bid2 and replay its screen.
+	waitOutput(t, ch, "LIVE_TAB_TWO")
+	select {
+	case <-sess.done:
+		t.Fatal("SSH session closed after retargeting to bid2")
+	default:
+	}
+}
