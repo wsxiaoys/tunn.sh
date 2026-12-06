@@ -173,17 +173,25 @@ func TestHCTabActionsViaHub(t *testing.T) {
 	if err != nil || next2 == "" || next2 == next {
 		t.Fatalf("new(plain) = (%q, %v)", next2, err)
 	}
-	// Unknown harness fails before any RPC.
+	// NewTab with harness and prompt passes full interactive argv.
+	nextPrompt, err := muxerTabAction(ctx, hc, tabRequest{Action: "new", Cwd: work, Harness: "opencode", Prompt: "summarize recent commits"})
+	if err != nil || nextPrompt == "" {
+		t.Fatalf("new(opencode+prompt) = (%q, %v)", nextPrompt, err)
+	}
+	// Unknown harness or prompt without harness fails before any RPC.
 	if _, err := muxerTabAction(ctx, hc, tabRequest{Action: "new", Harness: "unknown-harness"}); err == nil {
 		t.Fatal("accepted unknown harness")
 	}
+	if _, err := muxerTabAction(ctx, hc, tabRequest{Action: "new", Prompt: "hello"}); err == nil {
+		t.Fatal("accepted prompt without harness")
+	}
 
 	srv.mu.Lock()
-	if len(srv.runReqs) != 2 {
+	if len(srv.runReqs) != 3 {
 		srv.mu.Unlock()
-		t.Fatalf("runReqs = %d, want 2", len(srv.runReqs))
+		t.Fatalf("runReqs = %d, want 3", len(srv.runReqs))
 	}
-	r0, r1 := srv.runReqs[0], srv.runReqs[1]
+	r0, r1, r2 := srv.runReqs[0], srv.runReqs[1], srv.runReqs[2]
 	srv.mu.Unlock()
 
 	if r0["cwd"] != work {
@@ -197,6 +205,9 @@ func TestHCTabActionsViaHub(t *testing.T) {
 	}
 	if _, hasArgv := r1["argv"]; hasArgv {
 		t.Errorf("run[1] unexpectedly set argv = %#v", r1["argv"])
+	}
+	if argv, ok := r2["argv"].([]any); !ok || len(argv) != 3 || argv[0] != "opencode" || argv[1] != "--prompt" || argv[2] != "summarize recent commits" {
+		t.Errorf("run[2].argv = %#v, want [opencode --prompt summarize recent commits]", r2["argv"])
 	}
 
 	// CloseTab of non-active preserves q.unit.

@@ -34,11 +34,13 @@ func (t term) muxQuery(needCwd bool) muxQuery {
 // NewTabOpts carries optional parameters for Muxer.NewTab.
 // Workspace names a native muxer workspace (herdr, tuios); Cwd is the
 // requested starting directory (applied when it names an existing absolute
-// directory); Harness names a coding agent to launch (empty for a plain shell).
+// directory); Harness names a coding agent to launch (empty for a plain shell);
+// Prompt is an optional initial interactive prompt for Harness.
 type NewTabOpts struct {
 	Workspace string
 	Cwd       string
 	Harness   string
+	Prompt    string
 }
 
 // Muxer is a terminal multiplexer the node knows how to detect, query, and
@@ -361,15 +363,16 @@ func muxerTabAction(ctx context.Context, t term, req tabRequest) (string, error)
 		}
 		return m.SelectTab(ctx, q, req.ID)
 	case "new":
-		// Fail before any tab is created: an unknown harness must not
-		// leave a dead tab behind.
-		if _, err := harnessCommand(req.Harness); err != nil {
+		// Fail before any tab is created: an unknown harness or invalid
+		// prompt combination must not leave a dead tab behind.
+		if _, err := harnessCommand(req.Harness, req.Prompt); err != nil {
 			return q.unit, err
 		}
 		return m.NewTab(ctx, q, NewTabOpts{
 			Workspace: req.Workspace,
 			Cwd:       req.Cwd,
 			Harness:   req.Harness,
+			Prompt:    req.Prompt,
 		})
 	case "close":
 		if req.ID == "" {

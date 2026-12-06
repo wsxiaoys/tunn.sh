@@ -1352,6 +1352,7 @@ class TerminalSessionController extends ChangeNotifier {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
     if (!isConnected) {
       _emitTabAction(TerminalTabAction.newTab, ok: false);
@@ -1395,6 +1396,7 @@ class TerminalSessionController extends ChangeNotifier {
       workspace: workspace,
       cwd: cwd,
       harness: harness,
+      prompt: prompt,
     );
   }
 
@@ -1459,6 +1461,7 @@ class TerminalSessionController extends ChangeNotifier {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
     final aux = _aux;
     if (aux == null || !isConnected) {
@@ -1481,6 +1484,7 @@ class TerminalSessionController extends ChangeNotifier {
         workspace: workspace,
         cwd: cwd,
         harness: harness,
+        prompt: prompt,
       );
     } catch (_) {
       state = null;

@@ -653,7 +653,7 @@ func herdrFocusDirection(from, to herdrRect) string {
 // directory (when it names an existing absolute directory), and a non-empty
 // opts.Harness is launched in that pane.
 func herdrCreateTab(ctx context.Context, opts NewTabOpts) (string, error) {
-	cmd, err := harnessCommand(opts.Harness)
+	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
 		return "", err
 	}
@@ -669,11 +669,11 @@ func herdrCreateTab(ctx context.Context, opts NewTabOpts) (string, error) {
 		return "", err
 	}
 	paneID, terminalID := herdrTabRootPane(out)
-	if cmd != "" {
+	if len(argv) > 0 {
 		if paneID == "" {
 			return "", errors.New("herdr: tab create reported no pane id")
 		}
-		if err := runMuxer(ctx, "herdr", "pane", "run", paneID, cmd); err != nil {
+		if err := runMuxer(ctx, "herdr", "pane", "run", paneID, shellJoin(argv)); err != nil {
 			return "", err
 		}
 	}

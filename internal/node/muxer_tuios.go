@@ -397,7 +397,7 @@ func (tuiosMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string,
 // runs that coding agent in the new window. Clears any remembered unit pick so
 // tuios's own focus leads again.
 func (tuiosMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
-	cmd, err := harnessCommand(opts.Harness)
+	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
 		return q.unit, err
 	}
@@ -411,8 +411,9 @@ func (tuiosMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (stri
 	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
 		args = append(args, "--cwd", d)
 	}
-	if cmd != "" {
-		args = append(args, opts.Harness, "--", cmd)
+	if len(argv) > 0 {
+		args = append(args, opts.Harness, "--")
+		args = append(args, argv...)
 	}
 	if err := runMuxer(ctx, "tuios", args...); err != nil {
 		return q.unit, err

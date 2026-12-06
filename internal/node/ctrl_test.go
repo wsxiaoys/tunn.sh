@@ -450,3 +450,44 @@ func TestCtrlTabOrthogonalWorkspaceAndCwd(t *testing.T) {
 		t.Errorf("reqs[1] = %+v, want %+v", p.reqs[1], want1)
 	}
 }
+
+// TestCtrlTabPromptForwardsJSON verifies serveCtrl unmarshals "prompt" alongside
+// workspace/cwd/harness on tab requests and rejects prompts without a harness.
+func TestCtrlTabPromptForwardsJSON(t *testing.T) {
+	p := &fakeCtrlProvider{}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go serveCtrl(c2, p)
+
+	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+	reply := client.send(t, `{"op":"tab","action":"new","workspace":"w1F","cwd":"/tmp/work","harness":"claude","prompt":"fix the tests\nplease"}`)
+	if !strings.Contains(reply, `"muxer":"herdr"`) {
+		t.Fatalf("unexpected reply: %q", reply)
+	}
+	want := tabRequest{
+		Action:    "new",
+		Workspace: "w1F",
+		Cwd:       "/tmp/work",
+		Harness:   "claude",
+		Prompt:    "fix the tests\nplease",
+	}
+	if len(p.reqs) != 1 || p.reqs[0] != want {
+		t.Fatalf("forwarded = %+v, want [%+v]", p.reqs, want)
+	}
+
+	// End-to-end through connState -> session -> muxerTabAction rejects prompt without harness.
+	srv := newInnerServer(hostKey(t), "zellij attach -c tunn")
+	sess := &session{srv: srv}
+	cs := &connState{}
+	cs.setShell(sess)
+
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	go serveCtrl(p2, cs)
+
+	c2Client := &ctrlClient{c: p1, r: bufio.NewReader(p1)}
+	errReply := c2Client.send(t, `{"op":"tab","action":"new","prompt":"no harness"}`)
+	if !strings.Contains(errReply, `"error":"prompt requires a coding agent harness"`) {
+		t.Fatalf("prompt without harness reply = %q, want error", errReply)
+	}
+}

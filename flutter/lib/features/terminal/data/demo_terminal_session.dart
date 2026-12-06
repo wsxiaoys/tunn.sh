@@ -166,6 +166,7 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async => null;
 
   @override

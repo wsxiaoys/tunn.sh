@@ -22,13 +22,15 @@ abstract interface class SshSessionAux {
   /// `select` / `close`; [workspace] scopes a native workspace (`herdr` /
   /// `tuios`); [cwd] sets the starting directory for `new`; [harness] starts a
   /// coding agent there (`claude` / `codex` / `opencode` / `pi` /
-  /// `antigravity`), empty for a plain shell.
+  /// `antigravity`), empty for a plain shell; [prompt] passes an optional
+  /// initial interactive prompt to a coding agent harness.
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   });
 
   /// Signals that the terminal gained focus (`{"op":"focus"}`) over

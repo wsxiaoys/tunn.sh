@@ -83,15 +83,18 @@ class TunnCtrlClient {
   /// any other failure. [id] addresses `select` / `close`; [workspace] scopes
   /// a native workspace (`herdr` / `tuios`); [cwd] sets the starting directory
   /// for `new`; [harness] starts a coding agent in it (`claude` / `codex` /
-  /// `opencode` / `pi` / `antigravity`), empty for a plain shell. Optional
-  /// fields are omitted when empty.
+  /// `opencode` / `pi` / `antigravity`), empty for a plain shell; [prompt]
+  /// sends an optional initial interactive prompt (trimmed, omitted when
+  /// empty). Optional fields are omitted when empty.
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
+    final trimmedPrompt = prompt?.trim();
     return _stateOf(
       await _request({
         'op': 'tab',
@@ -100,6 +103,8 @@ class TunnCtrlClient {
         if (workspace != null && workspace.isNotEmpty) 'workspace': workspace,
         if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
         if (harness != null && harness.isNotEmpty) 'harness': harness,
+        if (trimmedPrompt != null && trimmedPrompt.isNotEmpty)
+          'prompt': trimmedPrompt,
       }),
     );
   }
@@ -390,6 +395,7 @@ class TunnCtrlChannel {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
     final client = await _acquireClient('tab');
     if (client == null) {
@@ -402,6 +408,7 @@ class TunnCtrlChannel {
         workspace: workspace,
         cwd: cwd,
         harness: harness,
+        prompt: prompt,
       );
     } catch (error) {
       _emit('ctrl_error', {'op': 'tab', 'error': error.toString()});

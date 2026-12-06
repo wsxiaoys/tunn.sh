@@ -115,6 +115,7 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) {
     if (holdTabActions) {
       return Completer<TermState?>().future;

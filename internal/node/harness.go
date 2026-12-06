@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -30,6 +31,7 @@ type harness struct {
 	id         string
 	label      string
 	cmd        string
+	promptFlag string
 	aliases    []string
 	cleanTitle func(string) string
 }
@@ -39,35 +41,40 @@ type harness struct {
 // by the remaining agents alphabetically by label.
 var harnesses = []harness{
 	{
-		id:      harnessClaude,
-		label:   "Claude Code",
-		cmd:     "claude",
-		aliases: []string{"claude", "claude-code", "claudecode"},
+		id:         harnessClaude,
+		label:      "Claude Code",
+		cmd:        "claude",
+		promptFlag: "--",
+		aliases:    []string{"claude", "claude-code", "claudecode"},
 	},
 	{
-		id:      harnessAntigravity,
-		label:   "Antigravity",
-		cmd:     "agy",
-		aliases: []string{"antigravity", "agy"},
+		id:         harnessAntigravity,
+		label:      "Antigravity",
+		cmd:        "agy",
+		promptFlag: "--prompt-interactive",
+		aliases:    []string{"antigravity", "agy"},
 	},
 	{
 		id:         harnessCodex,
 		label:      "Codex",
 		cmd:        "codex",
+		promptFlag: "--",
 		aliases:    []string{"codex", "codex-cli"},
 		cleanTitle: codexThreadTitle,
 	},
 	{
-		id:      harnessOpencode,
-		label:   "OpenCode",
-		cmd:     "opencode",
-		aliases: []string{"opencode", "open-code"},
+		id:         harnessOpencode,
+		label:      "OpenCode",
+		cmd:        "opencode",
+		promptFlag: "--prompt",
+		aliases:    []string{"opencode", "open-code"},
 	},
 	{
-		id:      harnessPi,
-		label:   "Pi",
-		cmd:     "pi",
-		aliases: []string{"pi", "pi-coding-agent"},
+		id:         harnessPi,
+		label:      "Pi",
+		cmd:        "pi",
+		promptFlag: "--",
+		aliases:    []string{"pi", "pi-coding-agent"},
 	},
 }
 
@@ -106,18 +113,64 @@ func harnessDisplayLabel(name string) string {
 	return ""
 }
 
-// harnessCommand is the shell command a harness name launches in a new tab.
-// An empty harness launches nothing (a plain shell); a registered harness
-// returns its cmd; any other name is an error (strict allowlist) so a tab is
-// never left silently dead.
-func harnessCommand(name string) (string, error) {
+// harnessCommand builds the argv a harness name (with optional initial prompt)
+// launches in a new tab. An empty harness launches nothing (a plain shell) and
+// rejects a non-empty prompt; a registered harness returns [cmd] or its
+// interactive initial-prompt argv; any other name is an error (strict
+// allowlist) so a tab is never left silently dead.
+func harnessCommand(name, prompt string) ([]string, error) {
+	p := strings.TrimSpace(prompt)
 	if name == "" {
-		return "", nil
+		if p != "" {
+			return nil, errors.New("prompt requires a coding agent harness")
+		}
+		return nil, nil
 	}
-	if h := harnessByName(name); h != nil {
-		return h.cmd, nil
+	h := harnessByName(name)
+	if h == nil {
+		return nil, fmt.Errorf("unknown harness %q", name)
 	}
-	return "", fmt.Errorf("unknown harness %q", name)
+	if p == "" {
+		return []string{h.cmd}, nil
+	}
+	return []string{h.cmd, h.promptFlag, p}, nil
+}
+
+// shellJoin joins argv into a POSIX shell command line for muxers that execute
+// a command string (herdr). Non-empty words matching ^[A-Za-z0-9_@%+=:,./-]+$
+// are left unquoted; everything else is POSIX single-quoted.
+func shellJoin(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	parts := make([]string, len(argv))
+	for i, w := range argv {
+		if shellWordSafe(w) {
+			parts[i] = w
+		} else {
+			parts[i] = "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func shellWordSafe(w string) bool {
+	if len(w) == 0 {
+		return false
+	}
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '_', '@', '%', '+', '=', ':', ',', '.', '/', '-':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeHarness maps a muxer-reported agent label to our canonical harness

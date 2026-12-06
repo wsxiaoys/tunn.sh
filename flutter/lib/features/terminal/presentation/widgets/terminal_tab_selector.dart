@@ -52,6 +52,12 @@ Key terminalNewTabHarnessKey(String harness) =>
 /// Directory text field in the New tab view (shown for cwd-capable muxers).
 const terminalNewTabDirectoryFieldKey = Key('terminalNewTabDirectoryField');
 
+/// Toggle expanding or collapsing the compact directory pill in the New tab view.
+const terminalNewTabDirectoryToggleKey = Key('terminalNewTabDirectoryToggle');
+
+/// Multiline initial prompt field in the New tab view (shown for coding agents).
+const terminalNewTabPromptFieldKey = Key('terminalNewTabPromptField');
+
 /// Browse button opening the in-sheet folder browser.
 const terminalNewTabBrowseKey = Key('terminalNewTabBrowse');
 
@@ -469,8 +475,11 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   String? _home;
   bool _homeResolveStarted = false;
   bool _userEditedDir = false;
+  bool _dirExpanded = false;
+  bool _hasPrompt = false;
   bool _submitting = false;
   final TextEditingController _dirController = TextEditingController();
+  final TextEditingController _promptController = TextEditingController();
 
   bool get _supportsCwd => muxerSupportsCwdNewTab(widget.session.muxer);
   bool get _supportsNativeWorkspaces =>
@@ -485,12 +494,22 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         cwd: widget.initialNewTabDirectory,
       );
     }
+    _promptController.addListener(_onPromptChanged);
   }
 
   @override
   void dispose() {
+    _promptController.removeListener(_onPromptChanged);
+    _promptController.dispose();
     _dirController.dispose();
     super.dispose();
+  }
+
+  void _onPromptChanged() {
+    final next = _promptController.text.trim().isNotEmpty;
+    if (next != _hasPrompt && mounted) {
+      setState(() => _hasPrompt = next);
+    }
   }
 
   void _ensureHomeResolved() {
@@ -569,6 +588,9 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
 
   void _prepareNewTab({String? workspace, String? cwd}) {
     _userEditedDir = false;
+    _dirExpanded = false;
+    _promptController.clear();
+    _hasPrompt = false;
     _selectedHarness = defaultNewTabHarness(
       widget.session,
       lastUsedHarness: widget.lastUsedHarness,
@@ -609,10 +631,29 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     });
   }
 
+  String _effectiveHarness() {
+    final choices = _harnessChoices(widget.session);
+    if (_selectedHarness.isEmpty) {
+      return '';
+    }
+    for (final c in choices) {
+      if (c.harness == _selectedHarness) {
+        return _selectedHarness;
+      }
+    }
+    return choices.first.harness;
+  }
+
+  void _openFolderBrowser() {
+    FocusScope.of(context).unfocus();
+    setState(() => _view = _TabSelectorView.browseFolder);
+  }
+
   void _launch({
     required String harness,
     required String? workspace,
     required String? cwd,
+    String? prompt,
   }) {
     if (_submitting) {
       return;
@@ -630,7 +671,13 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     Navigator.of(context).pop();
     unawaited(
-      _runNewTab(messenger, workspace: workspace, cwd: cwd, harness: harness),
+      _runNewTab(
+        messenger,
+        workspace: workspace,
+        cwd: cwd,
+        harness: harness,
+        prompt: prompt,
+      ),
     );
   }
 
@@ -639,11 +686,13 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     required String? workspace,
     required String? cwd,
     required String harness,
+    String? prompt,
   }) async {
     final ok = await widget.session.newTab(
       workspace: workspace,
       cwd: cwd,
       harness: harness,
+      prompt: prompt,
     );
     if (!ok) {
       _showFailureSnackBar(
@@ -678,6 +727,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
   }
 
   void _submitNewTab() {
+    final harness = _effectiveHarness();
     final workspace =
         _supportsNativeWorkspaces &&
             (_selectedNativeWorkspace?.isNotEmpty ?? false)
@@ -687,7 +737,16 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         ? expandTildePath(_dirController.text, _home)
         : '';
     final cwd = expanded.isNotEmpty ? expanded : null;
-    _launch(harness: _selectedHarness, workspace: workspace, cwd: cwd);
+    final trimmedPrompt = _promptController.text.trim();
+    final prompt = harness.isEmpty || trimmedPrompt.isEmpty
+        ? null
+        : trimmedPrompt;
+    _launch(
+      harness: harness,
+      workspace: workspace,
+      cwd: cwd,
+      prompt: prompt,
+    );
   }
 
   bool get _canPopSheet {
@@ -963,14 +1022,11 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
     final muted = palette.mutedForegroundFor(brightness);
     final canvas = palette.canvasFor(brightness);
     final hairline = palette.hairlineFor(brightness);
+    final panelElevated = palette.panelElevatedFor(brightness);
 
     final choices = _harnessChoices(session);
-    // Keep the selected harness valid if availableHarnesses changed live.
-    final validHarnesses = {for (final c in choices) c.harness};
-    final effectiveHarness =
-        _selectedHarness.isEmpty || validHarnesses.contains(_selectedHarness)
-        ? _selectedHarness
-        : choices.first.harness;
+    final effectiveHarness = _effectiveHarness();
+    final isAgent = effectiveHarness.isNotEmpty;
     String selectedLabel = 'Shell';
     for (final c in choices) {
       if (c.harness == effectiveHarness) {
@@ -979,11 +1035,20 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       }
     }
 
-    final recentDirs = _supportsCwd ? _recentFolderSuggestions() : const <String>[];
+    final recentDirs = _supportsCwd
+        ? _recentFolderSuggestions()
+        : const <String>[];
     final recentLabels = disambiguatedFolderLabels(recentDirs, home: _home);
     final currentExpandedDir = _supportsCwd
         ? expandTildePath(_dirController.text, _home)
         : '';
+    final rawDirText = _dirController.text.trim();
+    final hasDirText = rawDirText.isNotEmpty;
+    final dirDisplayText = !hasDirText
+        ? 'Default folder'
+        : (_home != null && rawDirText.startsWith('/')
+              ? tildePath(normalizeFolderPath(rawDirText), _home!)
+              : rawDirText);
 
     final nativeGroups = _supportsNativeWorkspaces
         ? [
@@ -991,6 +1056,7 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
               if (g.workspace.isNotEmpty) g,
           ]
         : const <TerminalTabGroup>[];
+    final hasPrompt = _promptController.text.trim().isNotEmpty;
 
     return Column(
       key: terminalNewTabViewKey,
@@ -1036,8 +1102,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _SectionLabel('LAUNCH', color: muted),
-                const SizedBox(height: 8),
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
@@ -1066,10 +1130,10 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                         leading: AgentHarnessIcon(
                           harness: '',
                           size: 15,
-                          color: effectiveHarness.isEmpty ? foreground : muted,
+                          color: !isAgent ? foreground : muted,
                         ),
                         label: 'Shell',
-                        selected: effectiveHarness.isEmpty,
+                        selected: !isAgent,
                         palette: palette,
                         brightness: brightness,
                         onTap: () => setState(() => _selectedHarness = ''),
@@ -1078,114 +1142,242 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                   ),
                 ),
                 if (_supportsCwd) ...[
-                  const SizedBox(height: 16),
-                  _SectionLabel('DIRECTORY', color: muted),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          key: terminalNewTabDirectoryFieldKey,
-                          controller: _dirController,
-                          onChanged: (_) => setState(() {
-                            _userEditedDir = true;
-                          }),
-                          textInputAction: TextInputAction.done,
-                          onSubmitted: (_) => _submitNewTab(),
-                          style: TextStyle(
-                            color: foreground,
-                            fontSize: 13,
-                            fontFamily: 'monospace',
+                  const SizedBox(height: 12),
+                  if (isAgent && !_dirExpanded)
+                    Material(
+                      color: panelElevated,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        side: BorderSide(color: hairline),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 40),
+                        child: IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(
+                                child: InkWell(
+                                  key: terminalNewTabDirectoryToggleKey,
+                                  onTap: () =>
+                                      setState(() => _dirExpanded = true),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 9,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          Icons.folder_outlined,
+                                          size: 16,
+                                          color: muted,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            dirDisplayText,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: hasDirText
+                                                  ? foreground
+                                                  : muted,
+                                              fontSize: 13,
+                                              fontFamily: hasDirText
+                                                  ? 'monospace'
+                                                  : null,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Icon(
+                                          Icons.expand_more_rounded,
+                                          size: 18,
+                                          color: muted,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              VerticalDivider(
+                                width: 1,
+                                thickness: 1,
+                                color: hairline,
+                              ),
+                              Tooltip(
+                                message: 'Browse folders',
+                                child: InkWell(
+                                  key: terminalNewTabBrowseKey,
+                                  onTap: _openFolderBrowser,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 11,
+                                    ),
+                                    child: Center(
+                                      child: Text(
+                                        'Browse',
+                                        style: TextStyle(
+                                          color: foreground,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          decoration: InputDecoration(
-                            hintText: _home != null
-                                ? '~/Projects/app'
-                                : '/path/to/folder',
-                            hintStyle: TextStyle(
-                              color: muted.withValues(alpha: 0.7),
+                        ),
+                      ),
+                    )
+                  else ...[
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _SectionLabel('DIRECTORY', color: muted),
+                        ),
+                        if (isAgent)
+                          InkWell(
+                            key: terminalNewTabDirectoryToggleKey,
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () => setState(() => _dirExpanded = false),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    'Done',
+                                    style: TextStyle(
+                                      color: muted,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.expand_less_rounded,
+                                    size: 16,
+                                    color: muted,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: terminalNewTabDirectoryFieldKey,
+                            controller: _dirController,
+                            onChanged: (_) => setState(() {
+                              _userEditedDir = true;
+                            }),
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) => _submitNewTab(),
+                            style: TextStyle(
+                              color: foreground,
                               fontSize: 13,
                               fontFamily: 'monospace',
                             ),
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(color: hairline),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(color: hairline),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(8),
-                              borderSide: BorderSide(
-                                color: foreground.withValues(alpha: 0.55),
+                            decoration: InputDecoration(
+                              hintText: _home != null
+                                  ? '~/Projects/app'
+                                  : '/path/to/folder',
+                              hintStyle: TextStyle(
+                                color: muted.withValues(alpha: 0.7),
+                                fontSize: 13,
+                                fontFamily: 'monospace',
+                              ),
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide(color: hairline),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide(color: hairline),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(8),
+                                borderSide: BorderSide(
+                                  color: foreground.withValues(alpha: 0.55),
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        key: terminalNewTabBrowseKey,
-                        onPressed: () {
-                          FocusScope.of(context).unfocus();
-                          setState(() => _view = _TabSelectorView.browseFolder);
-                        },
-                        icon: Icon(
-                          Icons.folder_open_rounded,
-                          size: 16,
-                          color: muted,
-                        ),
-                        label: const Text('Browse'),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: foreground,
-                          side: BorderSide(color: hairline),
-                          minimumSize: const Size(0, 40),
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          key: terminalNewTabBrowseKey,
+                          onPressed: _openFolderBrowser,
+                          icon: Icon(
+                            Icons.folder_open_rounded,
+                            size: 16,
+                            color: muted,
                           ),
+                          label: const Text('Browse'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: foreground,
+                            side: BorderSide(color: hairline),
+                            minimumSize: const Size(0, 40),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (recentDirs.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (var i = 0; i < recentDirs.length; i += 1) ...[
+                              if (i > 0) const SizedBox(width: 6),
+                              _ChoiceChip(
+                                key: terminalNewTabRecentDirKey(recentDirs[i]),
+                                label:
+                                    recentLabels[recentDirs[i]] ??
+                                    baseName(recentDirs[i]),
+                                selected: currentExpandedDir == recentDirs[i],
+                                compact: true,
+                                palette: palette,
+                                brightness: brightness,
+                                onTap: () => setState(() {
+                                  _userEditedDir = true;
+                                  _setDirectoryText(
+                                    tildePath(recentDirs[i], _home ?? ''),
+                                  );
+                                }),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                     ],
-                  ),
-                  if (recentDirs.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          for (var i = 0; i < recentDirs.length; i += 1) ...[
-                            if (i > 0) const SizedBox(width: 6),
-                            _ChoiceChip(
-                              key: terminalNewTabRecentDirKey(recentDirs[i]),
-                              label: recentLabels[recentDirs[i]] ??
-                                  baseName(recentDirs[i]),
-                              selected: currentExpandedDir == recentDirs[i],
-                              compact: true,
-                              palette: palette,
-                              brightness: brightness,
-                              onTap: () => setState(() {
-                                _userEditedDir = true;
-                                _setDirectoryText(
-                                  tildePath(recentDirs[i], _home ?? ''),
-                                );
-                              }),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
                   ],
                 ],
                 if (_supportsNativeWorkspaces && nativeGroups.isNotEmpty) ...[
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   _SectionLabel('WORKSPACE', color: muted),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: Row(
@@ -1215,6 +1407,51 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                     ),
                   ),
                 ],
+                if (isAgent) ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    key: terminalNewTabPromptFieldKey,
+                    controller: _promptController,
+                    cursorColor: foreground,
+                    minLines: 2,
+                    maxLines: 5,
+                    keyboardType: TextInputType.multiline,
+                    textInputAction: TextInputAction.newline,
+                    style: TextStyle(
+                      color: foreground,
+                      fontSize: 14,
+                      height: 1.35,
+                    ),
+                    decoration: InputDecoration(
+                      hintText: 'Ask $selectedLabel (optional)…',
+                      hintStyle: TextStyle(
+                        color: muted.withValues(alpha: 0.75),
+                        fontSize: 14,
+                      ),
+                      filled: true,
+                      fillColor: panelElevated,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(color: hairline),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(color: hairline),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide(
+                          color: foreground.withValues(alpha: 0.55),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1235,12 +1472,31 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
                   borderRadius: BorderRadius.circular(10),
                 ),
               ),
-              child: Text(
-                effectiveHarness.isEmpty
-                    ? 'Open Shell'
-                    : 'Start $selectedLabel',
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
+              child: !isAgent
+                  ? const Text(
+                      'Open Shell',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    )
+                  : hasPrompt
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            'Start $selectedLabel & Send',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        const Icon(Icons.arrow_upward_rounded, size: 16),
+                      ],
+                    )
+                  : Text(
+                      'Start $selectedLabel',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
             ),
           ),
         ),

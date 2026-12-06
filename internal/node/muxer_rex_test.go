@@ -1713,4 +1713,60 @@ func TestRexNewTabCwd(t *testing.T) {
 			t.Fatalf("session.create missing cwd=%q; calls=%v", workDir, fs.recordedCalls())
 		}
 	})
+
+	t.Run("prompt passed as command argv", func(t *testing.T) {
+		fs := newFakeRexServer(t)
+		fs.addSession(&fakeRexSession{SessionID: "session:demo", Label: "demo"})
+		fs.newBlockIDs = []string{"block:p1", "block:p2"}
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+
+		rex := term{shell: "rex attach -s session:demo"}
+		cases := []struct {
+			harness string
+			prompt  string
+			want    []string
+		}{
+			{"claude", "fix the failing test", []string{"claude", "--", "fix the failing test"}},
+			{"antigravity", "--help\nsecond line", []string{"agy", "--prompt-interactive", "--help\nsecond line"}},
+		}
+		for _, tc := range cases {
+			fs.clearCalls()
+			if _, err := muxerTabAction(context.Background(), rex, tabRequest{
+				Action:  "new",
+				Cwd:     workDir,
+				Harness: tc.harness,
+				Prompt:  tc.prompt,
+			}); err != nil {
+				t.Fatalf("new %s with prompt: %v", tc.harness, err)
+			}
+			var gotCmd []string
+			for _, c := range fs.recordedCalls() {
+				if c.Method != "session.new_window" {
+					continue
+				}
+				layout, _ := c.Payload["layout"].(map[string]any)
+				blk, _ := layout["block"].(map[string]any)
+				opts, _ := blk["options"].(map[string]any)
+				for _, v := range opts["command"].([]any) {
+					gotCmd = append(gotCmd, v.(string))
+				}
+			}
+			if len(gotCmd) != len(tc.want) {
+				t.Fatalf("%s options.command = %#v, want %#v", tc.harness, gotCmd, tc.want)
+			}
+			for i := range tc.want {
+				if gotCmd[i] != tc.want[i] {
+					t.Errorf("%s options.command[%d] = %q, want %q", tc.harness, i, gotCmd[i], tc.want[i])
+				}
+			}
+		}
+
+		fs.clearCalls()
+		if _, err := muxerTabAction(context.Background(), rex, tabRequest{Action: "new", Prompt: "hello"}); err == nil {
+			t.Error("rex accepted a prompt without harness")
+		}
+		if len(fs.recordedCalls()) != 0 {
+			t.Errorf("rejected prompt issued RPCs: %v", fs.recordedCalls())
+		}
+	})
 }

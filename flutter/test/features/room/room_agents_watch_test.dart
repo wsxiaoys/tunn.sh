@@ -143,6 +143,7 @@ class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
     if (action == TerminalTabAction.select && id != null) {
       selectedTabs.add(id);

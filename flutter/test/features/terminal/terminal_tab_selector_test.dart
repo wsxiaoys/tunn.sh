@@ -337,14 +337,15 @@ void main() {
         await tester.pumpAndSettle();
 
         // Switched in-place to the New tab view with flat launch chips,
-        // DIRECTORY input, and native WORKSPACE chips simultaneously.
+        // compact directory pill, native WORKSPACE chips, and prompt field.
         expect(find.byKey(terminalNewTabViewKey), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('')), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('claude')), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('codex')), findsOneWidget);
-        expect(find.text('DIRECTORY'), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
         expect(find.text('WORKSPACE'), findsOneWidget);
-        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsOneWidget);
         expect(find.byKey(terminalNewTabWorkspaceKey('webapp')), findsOneWidget);
         expect(find.byKey(terminalNewTabWorkspaceKey('infra')), findsOneWidget);
         expect(session.calls, isEmpty);
@@ -415,7 +416,9 @@ void main() {
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
-        // Pick a recent folder and switch native workspace from active `infra` to `webapp`.
+        // Expand directory to pick a recent folder, and switch native workspace from active `infra` to `webapp`.
+        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(terminalNewTabRecentDirKey('/home/u/Projects/zealt')),
         );
@@ -471,8 +474,11 @@ void main() {
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
         await tester.pumpAndSettle();
 
-        expect(find.text('DIRECTORY'), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
         expect(find.text('WORKSPACE'), findsOneWidget);
+        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
+        await tester.pumpAndSettle();
+        expect(find.text('DIRECTORY'), findsOneWidget);
         await tester.enterText(
           find.byKey(terminalNewTabDirectoryFieldKey),
           '/home/u/other',
@@ -578,7 +584,7 @@ void main() {
 
       await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
-      expect(find.text('DIRECTORY'), findsOneWidget);
+      expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
       expect(find.text('WORKSPACE'), findsNothing);
       await tester.tap(find.byKey(terminalNewTabHarnessKey('codex')));
       await tester.pumpAndSettle();
@@ -731,6 +737,12 @@ void main() {
         await tester.tap(find.byKey(terminalTabCountButtonKey));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+
+        // Directory starts collapsed for agents; expand to edit and pick recent chips.
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
+        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
         await tester.pumpAndSettle();
 
         // Colliding basenames are disambiguated, and folder-grouped rex has no WORKSPACE section.
@@ -1210,6 +1222,319 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'compact directory pill expands, collapses, and opens Browse in 1 tap',
+      (tester) async {
+        final sftp = _FakeSelectorSftp(
+          home: '/home/u',
+          tree: {
+            '/home/u': [
+              const SftpEntry(
+                name: 'app',
+                path: '/home/u/app',
+                kind: SftpEntryKind.directory,
+              ),
+            ],
+            '/home/u/app': const [],
+          },
+        );
+        final session = _TabsController(
+          muxer: 'rex',
+          cwd: '/home/u/app',
+          sftp: sftp,
+          tabs: const [
+            TerminalTab(
+              id: 'b1',
+              title: 'claude',
+              workspace: '/home/u/app',
+              workspaceLabel: 'app',
+              active: true,
+            ),
+          ],
+        );
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(page(session));
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+
+        // Collapsed by default for agents, showing tilde-shortened path and 1-tap Browse label.
+        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
+        expect(find.byKey(terminalNewTabBrowseKey), findsOneWidget);
+        expect(find.text('Browse'), findsOneWidget);
+        expect(find.text('~/app'), findsOneWidget);
+
+        // Expand shows DIRECTORY field, Browse button, and collapse toggle.
+        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsOneWidget);
+        expect(find.text('DIRECTORY'), findsOneWidget);
+        expect(find.text('Done'), findsOneWidget);
+
+        // Collapse returns to the 1-row pill.
+        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
+        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
+
+        // 1-tap Browse from collapsed bar opens the folder browser directly.
+        await tester.tap(find.byKey(terminalNewTabBrowseKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalFolderBrowserViewKey), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'prompt composer visibility, Shell auto-expand, CTA label, and draft preservation',
+      (tester) async {
+        final sftp = _FakeSelectorSftp(
+          home: '/home/u',
+          tree: {
+            '/home/u': [
+              const SftpEntry(
+                name: 'repo',
+                path: '/home/u/repo',
+                kind: SftpEntryKind.directory,
+              ),
+            ],
+            '/home/u/repo': const [],
+          },
+        );
+        final session = _TabsController(
+          muxer: 'rex',
+          cwd: '/home/u/repo',
+          sftp: sftp,
+          tabs: const [
+            TerminalTab(
+              id: 'b1',
+              title: 'claude',
+              workspace: '/home/u/repo',
+              workspaceLabel: 'repo',
+              active: true,
+            ),
+          ],
+        );
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(page(session));
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+
+        // Agent selected: prompt composer visible, CTA is Start Claude Code.
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
+        expect(find.text('Start Claude Code'), findsOneWidget);
+        expect(find.text('Start Claude Code & Send'), findsNothing);
+
+        // Whitespace-only keeps CTA as Start Claude Code.
+        await tester.enterText(
+          find.byKey(terminalNewTabPromptFieldKey),
+          '   \n  ',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Start Claude Code'), findsOneWidget);
+        expect(find.text('Start Claude Code & Send'), findsNothing);
+
+        // Non-empty prompt flips CTA to Start Claude Code & Send with arrow icon.
+        await tester.enterText(
+          find.byKey(terminalNewTabPromptFieldKey),
+          '  fix the failing test  ',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Start Claude Code & Send'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(terminalNewTabSubmitKey),
+            matching: find.byIcon(Icons.arrow_upward_rounded),
+          ),
+          findsOneWidget,
+        );
+
+        // Switching agent preserves draft and updates CTA label.
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('codex')));
+        await tester.pumpAndSettle();
+        expect(find.text('Start Codex & Send'), findsOneWidget);
+        expect(
+          tester
+              .widget<TextField>(find.byKey(terminalNewTabPromptFieldKey))
+              .controller
+              ?.text,
+          '  fix the failing test  ',
+        );
+
+        // Switching to Shell hides prompt composer and expands Directory automatically.
+        await tester.ensureVisible(find.byKey(terminalNewTabHarnessKey('')));
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsNothing);
+        expect(find.byKey(terminalNewTabDirectoryFieldKey), findsOneWidget);
+        expect(find.text('Open Shell'), findsOneWidget);
+
+        // Switching back to an agent restores prompt composer with draft intact.
+        await tester.ensureVisible(
+          find.byKey(terminalNewTabHarnessKey('claude')),
+        );
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('claude')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
+        expect(
+          tester
+              .widget<TextField>(find.byKey(terminalNewTabPromptFieldKey))
+              .controller
+              ?.text,
+          '  fix the failing test  ',
+        );
+
+        // Round-tripping through folder browser preserves draft too.
+        await tester.tap(find.byKey(terminalNewTabBrowseKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(terminalFolderBrowserViewKey), findsOneWidget);
+        await tester.tap(find.byKey(terminalFolderBrowserSelectKey));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<TextField>(find.byKey(terminalNewTabPromptFieldKey))
+              .controller
+              ?.text,
+          '  fix the failing test  ',
+        );
+
+        // Submitting passes trimmed prompt to session.newTab.
+        await tester.tap(find.byKey(terminalNewTabSubmitKey));
+        await tester.pumpAndSettle();
+        expect(session.calls, [
+          (TerminalTabAction.newTab, null, null, '/home/u/repo', 'claude'),
+        ]);
+        expect(session.newTabPrompts, ['fix the failing test']);
+      },
+    );
+
+    testWidgets(
+      'blank prompt and Shell submit null prompt',
+      (tester) async {
+        final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(page(session));
+
+        // 1. Agent with whitespace-only prompt sends prompt: null.
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(terminalNewTabPromptFieldKey),
+          '   \t\n ',
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabSubmitKey));
+        await tester.pumpAndSettle();
+        expect(session.calls.last, (
+          TerminalTabAction.newTab,
+          null,
+          null,
+          null,
+          'claude',
+        ));
+        expect(session.newTabPrompts.last, isNull);
+
+        // 2. Typing a prompt then switching to Shell sends prompt: null.
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(terminalNewTabPromptFieldKey),
+          'ignored for shell',
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byKey(terminalNewTabHarnessKey('')));
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabSubmitKey));
+        await tester.pumpAndSettle();
+        expect(session.calls.last, (
+          TerminalTabAction.newTab,
+          null,
+          null,
+          null,
+          '',
+        ));
+        expect(session.newTabPrompts.last, isNull);
+      },
+    );
+
+    testWidgets(
+      'New tab sheet renders with zero overflow at 390x844 with keyboard insets',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final session = _TabsController(
+          muxer: 'herdr',
+          cwd: '/home/u/Projects/very-long-workspace-folder-name',
+          tabs: _herdrTabs,
+        );
+        addTearDown(session.dispose);
+
+        Widget buildSheet(double keyboardBottom) => MaterialApp(
+          theme: ThemeData.dark(),
+          home: MediaQuery(
+            data: MediaQueryData(
+              size: const Size(390, 844),
+              viewInsets: EdgeInsets.only(bottom: keyboardBottom),
+            ),
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: Material(
+                  color: palette.panelFor(Brightness.dark),
+                  child: TerminalTabSelectorSheet(
+                    session: session,
+                    palette: palette,
+                    brightness: Brightness.dark,
+                    startOnNewTab: true,
+                    recentFolders: const [
+                      '/home/u/Projects/alpha',
+                      '/home/u/Projects/beta',
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.pumpWidget(buildSheet(0));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabSubmitKey), findsOneWidget);
+        expect(find.text('WORKSPACE'), findsOneWidget);
+
+        await tester.pumpWidget(buildSheet(310));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
+        expect(find.byKey(terminalNewTabSubmitKey), findsOneWidget);
+
+        // Expand directory while keyboard is up and type a multiline prompt: still zero overflow.
+        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(terminalNewTabPromptFieldKey),
+          'line 1\nline 2\nline 3\nline 4',
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('agent status', () {
@@ -1473,6 +1798,7 @@ class _TabsController extends TerminalSessionController {
   final SftpSession? _sftpValue;
   final List<(TerminalTabAction, String?, String?, String?, String?)> calls =
       [];
+  final List<String?> newTabPrompts = [];
 
   @override
   bool get isConnected => true;
@@ -1532,8 +1858,10 @@ class _TabsController extends TerminalSessionController {
     String? workspace,
     String? cwd,
     String? harness,
+    String? prompt,
   }) async {
     calls.add((TerminalTabAction.newTab, null, workspace, cwd, harness));
+    newTabPrompts.add(prompt);
     return true;
   }
 
