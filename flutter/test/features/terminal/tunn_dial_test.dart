@@ -12,6 +12,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../support/native_test_helpers.dart';
 import '../../support/test_doubles.dart';
 
 class FakeTunnDialBackend implements TunnDialBackend {
@@ -701,21 +702,22 @@ void main() {
       var consulted = false;
       final library = TunnDialLibrary.tryLoad(
         isIOS: true,
+        environment: const {},
         processLibrary: () {
           consulted = true;
-          return DynamicLibrary.process();
+          return libraryWithoutTunnSymbols();
         },
       );
       expect(consulted, isTrue);
-      // The test process carries no tunn_dial_* symbols, so the loader must
-      // degrade to null (the caller then uses the relay bastion) rather than
-      // throwing.
+      // A library carrying no tunn_dial_* symbols must degrade to null (the
+      // caller then uses the relay bastion) rather than throwing.
       expect(library, isNull);
     });
 
     test('iOS falls back to null when the process lookup throws', () {
       final library = TunnDialLibrary.tryLoad(
         isIOS: true,
+        environment: const {},
         processLibrary: () => throw StateError('no process image'),
       );
       expect(library, isNull);
@@ -726,9 +728,11 @@ void main() {
       TunnDialLibrary.tryLoad(
         isIOS: false,
         overridePath: '/nonexistent/libtunn.dylib',
+        environment: const {},
+        openLibrary: (_) => throw ArgumentError('missing dylib'),
         processLibrary: () {
           consulted = true;
-          return DynamicLibrary.process();
+          return libraryWithoutTunnSymbols();
         },
       );
       expect(consulted, isFalse);
