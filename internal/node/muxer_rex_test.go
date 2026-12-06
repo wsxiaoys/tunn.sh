@@ -627,3 +627,231 @@ func TestRexEnsureAttachUnit(t *testing.T) {
 		}
 	})
 }
+
+// TestRexBlockTitlePriority verifies the tab title fallback chain for rex
+// blocks: custom block label > terminal OSC title > custom window label >
+// foreground process > child process > raw label > block ID, ignoring Rex's
+// default "shell", "Block <8-hex>", and "Window <8-hex>" labels.
+func TestRexBlockTitlePriority(t *testing.T) {
+	cases := []struct {
+		name string
+		row  rexSnapshotBlock
+		want string
+	}{
+		{
+			name: "custom block label wins over title, window, and process",
+			row: rexSnapshotBlock{
+				BlockID:     "block:1",
+				Label:       "api",
+				WindowLabel: "backend",
+				Title:       "vim main.go",
+				Foreground:  &rexSnapshotProcess{Name: "nvim", Argv0: "nvim"},
+			},
+			want: "api",
+		},
+		{
+			name: "default shell label yields to terminal OSC title",
+			row: rexSnapshotBlock{
+				BlockID:     "block:2",
+				Label:       "shell",
+				WindowLabel: "backend",
+				Title:       "  dev@workstation: ~/repo\nextra",
+				Foreground:  &rexSnapshotProcess{Name: "bash", Argv0: "-bash"},
+			},
+			want: "dev@workstation: ~/repo",
+		},
+		{
+			name: "auto Block label yields to custom window label",
+			row: rexSnapshotBlock{
+				BlockID:     "block:3",
+				Label:       "Block 89abcdef",
+				WindowLabel: "logs",
+				Foreground:  &rexSnapshotProcess{Name: "tail", Argv0: "tail"},
+			},
+			want: "logs",
+		},
+		{
+			name: "default shell and auto Window label yield to foreground process",
+			row: rexSnapshotBlock{
+				BlockID:     "block:4",
+				Label:       "shell",
+				WindowLabel: "Window 2c9adc7b",
+				Foreground:  &rexSnapshotProcess{Name: "agy", Argv0: "agy"},
+			},
+			want: "agy",
+		},
+		{
+			name: "process label prefers script basename over interpreter argv0 and name",
+			row: rexSnapshotBlock{
+				BlockID:     "block:5",
+				Label:       "shell",
+				WindowLabel: "Window 30d40f0d",
+				Foreground: &rexSnapshotProcess{
+					Name:   "node",
+					Argv0:  "/usr/bin/node",
+					Script: "/usr/local/bin/codex",
+				},
+			},
+			want: "codex",
+		},
+		{
+			name: "process label strips login shell dash and path from argv0",
+			row: rexSnapshotBlock{
+				BlockID:     "block:6",
+				Label:       "shell",
+				WindowLabel: "Window 00112233",
+				Foreground:  &rexSnapshotProcess{Name: "zsh", Argv0: "-/bin/zsh"},
+			},
+			want: "zsh",
+		},
+		{
+			name: "falls back to child process when foreground is absent",
+			row: rexSnapshotBlock{
+				BlockID:     "block:7",
+				Label:       "shell",
+				WindowLabel: "Window deadbeef",
+				Child:       &rexSnapshotProcess{Name: "claude"},
+			},
+			want: "claude",
+		},
+		{
+			name: "non-hex Window label is treated as custom",
+			row: rexSnapshotBlock{
+				BlockID:     "block:8",
+				Label:       "shell",
+				WindowLabel: "Window main",
+				Foreground:  &rexSnapshotProcess{Name: "bash"},
+			},
+			want: "Window main",
+		},
+		{
+			name: "falls back to shell when no metadata is available",
+			row: rexSnapshotBlock{
+				BlockID:     "block:9",
+				Label:       "shell",
+				WindowLabel: "Window 12345678",
+			},
+			want: "shell",
+		},
+		{
+			name: "falls back to block ID when label is empty",
+			row: rexSnapshotBlock{
+				BlockID: "block:10",
+			},
+			want: "block:10",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rexBlockTitle(tc.row); got != tc.want {
+				t.Errorf("rexBlockTitle = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRexTabsCwdAndWorkspaceFallback verifies rexMuxer.Tabs extracts each
+// block's cwd from foreground/child process info, returns the active block's
+// cwd when needCwd is set, and feeds applyWorkspaceFallback through muxerTabs.
+func TestRexTabsCwdAndWorkspaceFallback(t *testing.T) {
+	dirA := filepath.Join(t.TempDir(), "alpha")
+	dirB := filepath.Join(t.TempDir(), "beta")
+	if err := os.Mkdir(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := map[string]any{
+		"sessions": []map[string]any{
+			{
+				"session_id": "session:1",
+				"blocks": []map[string]any{
+					{
+						"block_id":     "block:a",
+						"label":        "shell",
+						"window_label": "Window 11111111",
+						"title":        "",
+						"foreground":   map[string]any{"name": "agy", "argv0": "agy", "cwd": dirA},
+						"child":        map[string]any{"name": "agy", "argv0": "agy", "cwd": "/nonexistent/path"},
+						"records":      map[string]any{},
+					},
+					{
+						"block_id":     "block:b",
+						"label":        "shell",
+						"window_label": "Window 22222222",
+						"title":        "editor",
+						"foreground":   map[string]any{"name": "nvim", "cwd": "/nonexistent/fg"},
+						"child":        map[string]any{"name": "bash", "cwd": dirB},
+						"records":      map[string]any{},
+					},
+				},
+			},
+		},
+	}
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+		return snapBytes, nil
+	})
+
+	tabs, cwd, err := muxerTabs(context.Background(), rexMuxer{}, muxQuery{unit: "block:b", needCwd: true})
+	if err != nil {
+		t.Fatalf("muxerTabs err = %v", err)
+	}
+	if cwd != dirB {
+		t.Errorf("cwd = %q, want %q", cwd, dirB)
+	}
+	if len(tabs) != 2 {
+		t.Fatalf("len(tabs) = %d, want 2", len(tabs))
+	}
+	if tabs[0].Title != "agy" || tabs[0].Workspace != dirA || tabs[0].WorkspaceLabel != "alpha" || tabs[0].Active {
+		t.Errorf("tab[0] = %+v, want title=agy workspace=%q label=alpha active=false", tabs[0], dirA)
+	}
+	if tabs[1].Title != "editor" || tabs[1].Workspace != dirB || tabs[1].WorkspaceLabel != "beta" || !tabs[1].Active {
+		t.Errorf("tab[1] = %+v, want title=editor workspace=%q label=beta active=true", tabs[1], dirB)
+	}
+}
+
+// TestRexNewTabWorkspaceCwd verifies NewTab forwards an existing directory
+// workspace as --cwd for both `rex window new` and zero-session `rex new`.
+func TestRexNewTabWorkspaceCwd(t *testing.T) {
+	workDir := t.TempDir()
+	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+
+	t.Run("existing session", func(t *testing.T) {
+		calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
+		rex := term{shell: "rex attach -s session:demo"}
+		if _, err := muxerTabAction(context.Background(), rex, "new", "", workDir, "claude"); err != nil {
+			t.Fatalf("new with cwd: %v", err)
+		}
+		want := []string{"rex window new -s session:demo --json --focus=false --cwd " + workDir + " -- claude"}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("ran %q, want %q", *calls, want)
+		}
+	})
+
+	t.Run("zero sessions", func(t *testing.T) {
+		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+			if name == "rex" && len(args) > 0 && args[0] == "ls" {
+				return []byte(`{"sessions":[]}`), nil
+			}
+			return nil, nil
+		})
+		rex := term{shell: "rex attach"}
+		if _, err := muxerTabAction(context.Background(), rex, "new", "", workDir, ""); err != nil {
+			t.Fatalf("new zero-session with cwd: %v", err)
+		}
+		want := []string{
+			"rex ls --json",
+			"rex new --json --cwd " + workDir,
+		}
+		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+			t.Errorf("ran %q, want %q", *calls, want)
+		}
+	})
+}

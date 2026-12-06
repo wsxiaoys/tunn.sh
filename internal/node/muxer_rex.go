@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -91,8 +92,8 @@ func (rexMuxer) hostEnv() []string {
 	return []string{"REX_SERVER", "REX_BLOCK"}
 }
 
-// Cwd returns "" because rex has no focused-pane query; termState falls back
-// to procTermCwd.
+// Cwd returns "" because rex has no focused-pane query; the picked unit's
+// own cwd comes back from Tabs, and termState falls back to procTermCwd.
 func (rexMuxer) Cwd(context.Context, muxQuery) string { return "" }
 
 // rexSessionRow is one entry of `rex ls --json`.
@@ -108,7 +109,8 @@ type rexBlockRow struct {
 }
 
 // rexSnapshotScript is run via `rex do -e <script> --json` to fetch every
-// session, block, and OSC 7501 program_status record in a single connection.
+// session, block, terminal title, running process (for title and cwd), and
+// OSC 7501 program_status record in a single connection.
 const rexSnapshotScript = `-- tunn.sh agent-state snapshot for the rex node sampler.
 --
 -- Emitted in one "rex do -e <this> --json" exec so the poll costs one process
@@ -121,15 +123,19 @@ const rexSnapshotScript = `-- tunn.sh agent-state snapshot for the rex node samp
 --     view: without it rex.session.view fails "stream is not attached to session
 --     <sid>" (409/conflict). The attach leaves no lingering client once the
 --     script exits, so it is kept on purpose -- do not remove it.
---   rex.session.view{session_id=sid}       -> {windows=[{layers=[{blocks=[...]}]}]}
+--   rex.session.view{session_id=sid}       -> {windows=[{label,layers=[{blocks=[...]}]}]}
 --   rex.block.call("com.superlogical.terminal","program_status",
 --                  {session_id=sid, block_id=bid}) -> {records=[...]}
+--   rex.block.call("com.superlogical.terminal","title",
+--                  {session_id=sid, block_id=bid}) -> {title=...}
+--   rex.block.call("com.superlogical.terminal","process",
+--                  {session_id=sid, block_id=bid}) -> {foreground=..., child=...}
 --
 -- rex.session_id / rex.block_id are nil in a standalone rex do run, so every id
 -- is passed explicitly. Every call returns (result, err); a failed per-block
--- call degrades that block to no records (nil status), while a failed session
--- enumeration raises so the node skips the poll instead of publishing a
--- snapshot with every status missing.
+-- call degrades that field to empty/nil, while a failed session enumeration
+-- raises so the node skips the poll instead of publishing a snapshot with
+-- every status missing.
 --
 -- Order is deterministic: the API's own arrays are walked with ipairs (never
 -- pairs over a map), so two identical polls produce byte-equal arrays.
@@ -162,9 +168,45 @@ for _, s in ipairs(sessions.sessions or {}) do
         if res ~= nil and res.records ~= nil then
           records = res.records
         end
+        local title = ""
+        local tres = rex.block.call("com.superlogical.terminal", "title", {
+          session_id = sid,
+          block_id = b.block_id,
+        })
+        if tres ~= nil and tres.title ~= nil then
+          title = tres.title
+        end
+        local proc = rex.block.call("com.superlogical.terminal", "process", {
+          session_id = sid,
+          block_id = b.block_id,
+        })
+        local fg = nil
+        local child = nil
+        if proc ~= nil then
+          if proc.foreground ~= nil then
+            fg = {
+              name = proc.foreground.name,
+              argv0 = proc.foreground.argv0,
+              script = proc.foreground.script,
+              cwd = proc.foreground.cwd,
+            }
+          end
+          if proc.child ~= nil then
+            child = {
+              name = proc.child.name,
+              argv0 = proc.child.argv0,
+              script = proc.child.script,
+              cwd = proc.child.cwd,
+            }
+          end
+        end
         entry.blocks[#entry.blocks + 1] = {
           block_id = b.block_id,
           label = b.label,
+          window_label = w.label,
+          title = title,
+          foreground = fg,
+          child = child,
           records = records,
         }
       end
@@ -201,17 +243,112 @@ type rexSnapshotSession struct {
 	Blocks    rexList[rexSnapshotBlock] `json:"blocks"`
 }
 
+type rexSnapshotProcess struct {
+	Name   string `json:"name"`
+	Argv0  string `json:"argv0"`
+	Script string `json:"script"`
+	Cwd    string `json:"cwd"`
+}
+
 type rexSnapshotBlock struct {
-	BlockID string             `json:"block_id"`
-	Label   string             `json:"label"`
-	Records rexList[rawStatus] `json:"records"`
+	BlockID     string              `json:"block_id"`
+	Label       string              `json:"label"`
+	WindowLabel string              `json:"window_label"`
+	Title       string              `json:"title"`
+	Foreground  *rexSnapshotProcess `json:"foreground"`
+	Child       *rexSnapshotProcess `json:"child"`
+	Records     rexList[rawStatus]  `json:"records"`
+}
+
+// isRexAutoLabel reports whether label matches Rex's auto-generated
+// "<prefix><8-hex>" default (e.g. "Window 2c9adc7b" or "Block 89abcdef").
+func isRexAutoLabel(label, prefix string) bool {
+	hex, ok := strings.CutPrefix(label, prefix)
+	if !ok || len(hex) != 8 {
+		return false
+	}
+	for i := 0; i < len(hex); i++ {
+		c := hex[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isRexDefaultBlockLabel(label string) bool {
+	return label == "" || label == "shell" || isRexAutoLabel(label, "Block ")
+}
+
+func isRexDefaultWindowLabel(label string) bool {
+	return label == "" || isRexAutoLabel(label, "Window ")
+}
+
+// rexProcessLabel names a running process following Rex's process schema:
+// script basename first, then argv0 (stripping a login-shell leading '-'),
+// then the executable name.
+func rexProcessLabel(p *rexSnapshotProcess) string {
+	if p == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(p.Script); s != "" {
+		if base := filepath.Base(s); base != "" && base != "." && base != "/" {
+			return normalizeTabLabel(base)
+		}
+	}
+	if a := strings.TrimPrefix(strings.TrimSpace(p.Argv0), "-"); a != "" {
+		if prog := strings.TrimPrefix(programName(a), "-"); prog != "" && prog != "." && prog != "/" {
+			return normalizeTabLabel(prog)
+		}
+	}
+	if n := strings.TrimPrefix(strings.TrimSpace(p.Name), "-"); n != "" {
+		return normalizeTabLabel(n)
+	}
+	return ""
+}
+
+// rexBlockTitle chooses a human-readable tab title for a rex block:
+// custom block label (ignoring Rex's default "shell" / "Block <hex>"),
+// terminal OSC title, custom window label (ignoring "Window <hex>"),
+// foreground or child process name, and finally the raw label or block ID.
+func rexBlockTitle(row rexSnapshotBlock) string {
+	if lbl := normalizeTabLabel(row.Label); lbl != "" && !isRexDefaultBlockLabel(lbl) {
+		return lbl
+	}
+	if title := normalizeTabLabel(row.Title); title != "" {
+		return title
+	}
+	if wlbl := normalizeTabLabel(row.WindowLabel); wlbl != "" && !isRexDefaultWindowLabel(wlbl) {
+		return wlbl
+	}
+	if proc := rexProcessLabel(row.Foreground); proc != "" {
+		return proc
+	}
+	if proc := rexProcessLabel(row.Child); proc != "" {
+		return proc
+	}
+	return firstNonEmpty(normalizeTabLabel(row.Label), row.BlockID)
+}
+
+func rexBlockCwd(row rexSnapshotBlock) string {
+	if row.Foreground != nil {
+		if d := dir(row.Foreground.Cwd); d != "" {
+			return d
+		}
+	}
+	if row.Child != nil {
+		if d := dir(row.Child.Cwd); d != "" {
+			return d
+		}
+	}
+	return ""
 }
 
 // Tabs lists rex's blocks across all sessions as flat units (empty Workspace)
 // in one `rex do` snapshot exec that enumerates sessions, views, and each
-// block's OSC 7501 program_status records. Because rex's own focus is
-// deliberately dropped, Active simply follows the session's remembered pick
-// (q.unit).
+// block's terminal title, running process, and OSC 7501 program_status records.
+// Because rex's own focus is deliberately dropped, Active simply follows the
+// session's remembered pick (q.unit).
 func (rexMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	out, err := runContext(ctx, "rex", "do", "-e", rexSnapshotScript, "--json")
 	if err != nil {
@@ -223,6 +360,7 @@ func (rexMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 	}
 
 	var tabs []Tab
+	cwd := ""
 	for _, sess := range snap.Sessions {
 		for _, row := range sess.Blocks {
 			var status *AgentStatus
@@ -231,18 +369,24 @@ func (rexMuxer) Tabs(ctx context.Context, q muxQuery) ([]Tab, string, error) {
 					status = higherStatus(status, st)
 				}
 			}
+			active := q.unit != "" && row.BlockID == q.unit
+			paneCwd := rexBlockCwd(row)
 			tabs = append(tabs, Tab{
-				ID:     row.BlockID,
-				Title:  firstNonEmpty(row.Label, row.BlockID),
-				Active: q.unit != "" && row.BlockID == q.unit,
-				Status: status,
+				ID:      row.BlockID,
+				Title:   rexBlockTitle(row),
+				Active:  active,
+				Status:  status,
+				paneCwd: paneCwd,
 			})
+			if q.needCwd && active && paneCwd != "" {
+				cwd = paneCwd
+			}
 		}
 	}
 	if len(tabs) == 0 {
 		return nil, "", nil
 	}
-	return tabs, "", nil
+	return tabs, cwd, nil
 }
 
 // source opens an in-process terminal stream for unit id (or $REX_BLOCK, or
@@ -325,13 +469,14 @@ func (rexMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, err
 }
 
 // NewTab starts a new unfocused terminal window in rex: `rex window new -s
-// <session> --json --focus=false [-- COMMAND]` when a session exists (scoped
-// to --shell or the active/hosted block), or `rex new --json [-- COMMAND]`
-// when no session exists yet. `rex run` requires `-- COMMAND`, whereas `rex
-// new` and `rex window new` default to the user's shell when no command is
-// given. Workspace is ignored because rex blocks are surfaced flat. Clears the
-// remembered pick so no stale selection lingers.
-func (rexMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (string, error) {
+// <session> --json --focus=false [--cwd <dir>] [-- COMMAND]` when a session
+// exists (scoped to --shell or the active/hosted block), or `rex new --json
+// [--cwd <dir>] [-- COMMAND]` when no session exists yet. `rex run` requires
+// `-- COMMAND`, whereas `rex new` and `rex window new` default to the user's
+// shell when no command is given. When workspace names an existing directory
+// it is passed via --cwd (matching hc and zellij). Clears the remembered pick
+// so no stale selection lingers.
+func (rexMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
@@ -345,6 +490,9 @@ func (rexMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (stri
 		args = []string{"window", "new", "-s", sess, "--json", "--focus=false"}
 	} else {
 		args = []string{"new", "--json"}
+	}
+	if d := dir(strings.TrimSpace(workspace)); d != "" {
+		args = append(args, "--cwd", d)
 	}
 	if cmd != "" {
 		args = append(args, "--", cmd)
