@@ -215,6 +215,24 @@ type Store interface {
 	Warnings() []string
 }
 
+// PushEndpoint is a paired app's registered push notification endpoint.
+type PushEndpoint struct {
+	FP        string    `json:"fp"`
+	RoomID    string    `json:"room_id"`
+	Platform  string    `json:"platform"`
+	Env       string    `json:"env"`
+	Token     string    `json:"token"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// PushRegistry is the durable push-endpoint registry. Only the Redis store
+// implements it (the in-memory Local store has no push registry).
+type PushRegistry interface {
+	PutPushEndpoint(PushEndpoint) error
+	GetPushEndpoint(fp string) (PushEndpoint, bool, error)
+	DeletePushEndpoint(fp string) error
+}
+
 // Local is the Store's default implementation: one JSON file per room (the
 // `--rooms DIR` path, <dir>/room-<id>.json). An empty dir keeps state in
 // memory only.
@@ -552,6 +570,7 @@ func (s *Local) RemoveMember(roomID, name string) (Member, error) {
 		s.byKey[m.Key] = roomID
 		return Member{}, err
 	}
+	// The in-memory store has no push registry, so there is nothing to clean up.
 	return m, nil
 }
 
