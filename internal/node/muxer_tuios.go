@@ -517,7 +517,6 @@ func (tuiosMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string,
 }
 
 // NewTab opens a new window in the session from --shell (`tuios new-window`),
-// in the named workspace when one is given (tuios numbers its workspaces) and
 // in opts.Cwd when it names an existing absolute directory. A non-empty harness
 // runs that coding agent in the new window. Clears any remembered unit pick so
 // tuios's own focus leads again.
@@ -529,9 +528,6 @@ func (tuiosMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (stri
 	args := []string{"new-window"}
 	if sess := tuiosSessionFlag(q.shell); sess != "" {
 		args = append(args, "-s", sess)
-	}
-	if ws := strings.TrimSpace(opts.Workspace); ws != "" {
-		args = append(args, "--workspace", ws)
 	}
 	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
 		args = append(args, "--cwd", d)

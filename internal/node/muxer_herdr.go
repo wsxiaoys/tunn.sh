@@ -104,11 +104,10 @@ func (herdrMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string,
 	return q.unit, nil
 }
 
-// NewTab creates a tab and focuses it, in the given workspace when one is
-// named (else herdr's active workspace) and in opts.Cwd when it names an
-// existing absolute directory. A non-empty harness runs that coding agent in
-// the new tab's root pane. Clears any remembered unit pick so herdr's focus
-// leads again.
+// NewTab creates a tab and focuses it in herdr's active workspace, in opts.Cwd
+// when it names an existing absolute directory. A non-empty harness runs that
+// coding agent in the new tab's root pane. Clears any remembered unit pick so
+// herdr's focus leads again.
 func (herdrMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
 	if _, err := herdrCreateTab(ctx, opts); err != nil {
 		return q.unit, err
@@ -655,18 +654,14 @@ func herdrFocusDirection(from, to herdrRect) string {
 
 // herdrCreateTab creates a focused herdr tab and returns the client-visible
 // unit id (its root pane's pane id, else its terminal id) of that pane.
-// opts.Workspace selects the native workspace, opts.Cwd selects the starting
-// directory (when it names an existing absolute directory), and a non-empty
-// opts.Harness is launched in that pane.
+// opts.Cwd selects the starting directory (when it names an existing absolute
+// directory), and a non-empty opts.Harness is launched in that pane.
 func herdrCreateTab(ctx context.Context, opts NewTabOpts) (string, error) {
 	argv, err := harnessCommand(opts.Harness, opts.Prompt)
 	if err != nil {
 		return "", err
 	}
 	args := []string{"tab", "create", "--focus"}
-	if ws := strings.TrimSpace(opts.Workspace); ws != "" {
-		args = append(args, "--workspace", ws)
-	}
 	if d := dir(strings.TrimSpace(opts.Cwd)); d != "" {
 		args = append(args, "--cwd", d)
 	}

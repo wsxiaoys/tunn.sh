@@ -27,10 +27,10 @@ func TestHCProviderRegistry(t *testing.T) {
 	if found.kind != kindSpeakCore {
 		t.Errorf("hc kind = %q, want %q", found.kind, kindSpeakCore)
 	}
-	if asProtoSource(*found) == nil {
+	if _, ok := found.Muxer.(protoSource); !ok {
 		t.Error("hcMuxer does not implement protoSource")
 	}
-	if asUnitFallbacker(*found) == nil {
+	if _, ok := found.Muxer.(unitFallbacker); !ok {
 		t.Error("hcMuxer does not implement unitFallbacker")
 	}
 	if got := found.AttachCmd(); got != "hc attach" {
@@ -167,9 +167,8 @@ func TestHCTabActionsViaHub(t *testing.T) {
 	if err != nil || next == "" || next == "t1" {
 		t.Fatalf("new(claude) = (%q, %v)", next, err)
 	}
-	// NewTab with empty harness omits argv; non-existent cwd falls back to homeDir
-	// and Workspace is ignored even when it names an existing directory.
-	next2, err := muxerTabAction(ctx, hc, tabRequest{Action: "new", Workspace: work, Cwd: "/no/such/hc/cwd"})
+	// NewTab with empty harness omits argv; non-existent cwd falls back to homeDir.
+	next2, err := muxerTabAction(ctx, hc, tabRequest{Action: "new", Cwd: "/no/such/hc/cwd"})
 	if err != nil || next2 == "" || next2 == next {
 		t.Fatalf("new(plain) = (%q, %v)", next2, err)
 	}

@@ -69,31 +69,23 @@ func TestHelperAttachChild(t *testing.T) {
 	os.Exit(0)
 }
 
-// TestTuiosAttachRetargeter pins that only tuios opts into attachRetargeter
-// (both bare and wrapped as muxProvider), how it builds the single-pane
-// retarget command from a session's --shell, and that it resolves the focused
-// window before doing so.
+// TestTuiosAttachRetargeter pins that only tuios opts into attachRetargeter,
+// how it builds the single-pane retarget command from a session's --shell, and
+// that it resolves the focused window before doing so.
 func TestTuiosAttachRetargeter(t *testing.T) {
-	r := asAttachRetargeter(tuiosMuxer{})
-	if r == nil {
-		t.Fatal("asAttachRetargeter(tuiosMuxer{}) = nil, want non-nil")
-	}
-	if r2 := asAttachRetargeter(muxProvider{Muxer: tuiosMuxer{}, kind: kindPipeTUI}); r2 == nil {
-		t.Fatal("asAttachRetargeter(muxProvider{tuiosMuxer{}}) = nil, want non-nil")
+	r, ok := Muxer(tuiosMuxer{}).(attachRetargeter)
+	if !ok || r == nil {
+		t.Fatal("tuiosMuxer{} does not implement attachRetargeter")
 	}
 	for _, m := range []Muxer{
 		herdrMuxer{},
-		muxProvider{Muxer: herdrMuxer{}, kind: kindPipeTUI},
 		zellijMuxer{},
-		muxProvider{Muxer: zellijMuxer{}, kind: kindPipeTUI},
 		hcMuxer{},
-		muxProvider{Muxer: hcMuxer{}, kind: kindSpeakCore},
 		rexMuxer{},
-		muxProvider{Muxer: rexMuxer{}, kind: kindSpeakCore},
 		nil,
 	} {
-		if got := asAttachRetargeter(m); got != nil {
-			t.Errorf("asAttachRetargeter(%T) = %v, want nil", m, got)
+		if got, ok := m.(attachRetargeter); ok {
+			t.Errorf("%T unexpectedly implements attachRetargeter: %v", m, got)
 		}
 	}
 

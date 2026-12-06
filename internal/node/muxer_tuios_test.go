@@ -440,14 +440,14 @@ func TestTuiosTabActions(t *testing.T) {
 	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new"}); err != nil {
 		t.Fatalf("new plain: %v", err)
 	}
-	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Workspace: "2", Harness: "claude"}); err != nil {
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Harness: "claude"}); err != nil {
 		t.Fatalf("new claude: %v", err)
 	}
 	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Cwd: work}); err != nil {
 		t.Fatalf("new cwd only: %v", err)
 	}
-	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Workspace: "3", Cwd: work, Harness: "claude"}); err != nil {
-		t.Fatalf("new workspace+cwd+harness: %v", err)
+	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Cwd: work, Harness: "claude"}); err != nil {
+		t.Fatalf("new cwd+harness: %v", err)
 	}
 	if _, err := muxerTabAction(ctx, tu, tabRequest{Action: "new", Cwd: "/no/such/tuios/dir", Harness: "antigravity"}); err != nil {
 		t.Fatalf("new antigravity: %v", err)
@@ -469,9 +469,9 @@ func TestTuiosTabActions(t *testing.T) {
 	want := []string{
 		"tuios focus-window -s work win-2",
 		"tuios new-window -s work",
-		"tuios new-window -s work --workspace 2 claude -- claude",
+		"tuios new-window -s work claude -- claude",
 		"tuios new-window -s work --cwd " + work,
-		"tuios new-window -s work --workspace 3 --cwd " + work + " claude -- claude",
+		"tuios new-window -s work --cwd " + work + " claude -- claude",
 		"tuios new-window -s work antigravity -- agy",
 		"tuios close-window -s work win-2",
 	}
@@ -485,15 +485,14 @@ func TestTuiosTabActions(t *testing.T) {
 		return nil, nil
 	})
 	if _, err := muxerTabAction(ctx, tu, tabRequest{
-		Action:    "new",
-		Workspace: "3",
-		Cwd:       work,
-		Harness:   "codex",
-		Prompt:    "refactor parser",
+		Action:  "new",
+		Cwd:     work,
+		Harness: "codex",
+		Prompt:  "refactor parser",
 	}); err != nil {
 		t.Fatalf("new codex with prompt: %v", err)
 	}
-	wantPrompt := []string{"tuios", "new-window", "-s", "work", "--workspace", "3", "--cwd", work, "codex", "--", "codex", "--", "refactor parser"}
+	wantPrompt := []string{"tuios", "new-window", "-s", "work", "--cwd", work, "codex", "--", "codex", "--", "refactor parser"}
 	if len(gotArgs) != 1 || !slices.Equal(gotArgs[0], wantPrompt) {
 		t.Fatalf("tuios prompt args = %#v, want [%#v]", gotArgs, wantPrompt)
 	}

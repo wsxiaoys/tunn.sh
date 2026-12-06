@@ -112,7 +112,6 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,

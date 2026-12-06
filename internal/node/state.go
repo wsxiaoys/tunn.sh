@@ -71,21 +71,19 @@ type TermState struct {
 
 // tabRequest is one tab action as it arrives in the ctrl "tab" request.
 //
-// Workspace names a native muxer workspace (herdr, tuios); Cwd is the requested
-// starting directory for a "new" tab (honoured by all muxers when it names an
-// existing absolute directory). Both are orthogonal and may be sent together.
+// Cwd is the requested starting directory for a "new" tab (honoured by all
+// muxers when it names an existing absolute directory).
 //
 // Harness names the coding agent a "new" tab should launch ("claude",
 // "codex", "opencode", "pi", "antigravity"); empty means a plain shell.
 // It is honoured only for "new", and an unknown name is an error rather than
 // a silently dead tab.
 type tabRequest struct {
-	Action    string `json:"action"`
-	ID        string `json:"id,omitempty"`
-	Workspace string `json:"workspace,omitempty"`
-	Cwd       string `json:"cwd,omitempty"`
-	Harness   string `json:"harness,omitempty"`
-	Prompt    string `json:"prompt,omitempty"`
+	Action  string `json:"action"`
+	ID      string `json:"id,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
+	Harness string `json:"harness,omitempty"`
+	Prompt  string `json:"prompt,omitempty"`
 }
 
 // termState samples one terminal for a client's poll. The folder comes from
@@ -127,8 +125,5 @@ func termStateResult(ctx context.Context, t term) (TermState, bool) {
 func termSampleBudget(t term) time.Duration {
 	probeCtx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
-	if m := activeMuxer(probeCtx, t.muxQuery(false)); m != nil {
-		return muxerSampleBudget(m)
-	}
-	return stateTimeout
+	return activeProvider(probeCtx, t.muxQuery(false)).effectiveSampleBudget()
 }

@@ -681,7 +681,7 @@ func TestRexProviderRegistry(t *testing.T) {
 	if got := found.AttachCmd(); got != "rex attach" {
 		t.Errorf("rex AttachCmd = %q, want %q", got, "rex attach")
 	}
-	if asProtoSource(*found) == nil {
+	if _, ok := found.Muxer.(protoSource); !ok {
 		t.Error("rexMuxer does not implement protoSource")
 	}
 	if got := found.ChildEnv(); got != nil {
@@ -1116,30 +1116,36 @@ func TestRexTabsDeterministic(t *testing.T) {
 	}
 }
 
-// TestRexSampleBudget verifies that only rex declares a custom sampleBudgeter
-// capability and that agentObserver.sampleBudget resolves it per active muxer.
+// TestRexSampleBudget verifies that only rex declares a custom sampleBudget
+// in muxers and that agentObserver.sampleBudget resolves it per active muxer.
 func TestRexSampleBudget(t *testing.T) {
 	withEnviron(t, nil)
 
-	for _, p := range muxers {
-		_, ok := p.Muxer.(sampleBudgeter)
+	for i := range muxers {
+		p := &muxers[i]
 		if p.Name() == "rex" {
-			if !ok {
-				t.Error("rexMuxer does not implement sampleBudgeter")
+			if p.sampleBudget != rexSampleBudget {
+				t.Errorf("rex provider sampleBudget = %v, want %v", p.sampleBudget, rexSampleBudget)
 			}
-		} else if ok {
-			t.Errorf("provider %q unexpectedly implements sampleBudgeter", p.Name())
+			if got := p.effectiveSampleBudget(); got != rexSampleBudget {
+				t.Errorf("rex effectiveSampleBudget = %v, want %v", got, rexSampleBudget)
+			}
+		} else {
+			if p.sampleBudget != 0 {
+				t.Errorf("provider %q unexpectedly declares sampleBudget = %v", p.Name(), p.sampleBudget)
+			}
+			if got := p.effectiveSampleBudget(); got != stateTimeout {
+				t.Errorf("provider %q effectiveSampleBudget = %v, want %v", p.Name(), got, stateTimeout)
+			}
 		}
 	}
 
-	if got := muxerSampleBudget(rexMuxer{}); got != rexSampleBudget {
-		t.Errorf("muxerSampleBudget(rexMuxer) = %v, want %v", got, rexSampleBudget)
-	}
 	if rexSampleBudget <= stateTimeout || rexSampleBudget > 10*time.Second {
 		t.Errorf("rexSampleBudget = %v, want within (%v, 10s]", rexSampleBudget, stateTimeout)
 	}
-	if got := muxerSampleBudget(herdrMuxer{}); got != stateTimeout {
-		t.Errorf("muxerSampleBudget(herdrMuxer) = %v, want %v", got, stateTimeout)
+	var nilProvider *muxProvider
+	if got := nilProvider.effectiveSampleBudget(); got != stateTimeout {
+		t.Errorf("nilProvider.effectiveSampleBudget() = %v, want %v", got, stateTimeout)
 	}
 
 	ctx := context.Background()
@@ -1219,7 +1225,7 @@ func TestRexTabActions(t *testing.T) {
 		{"antigravity", "agy", "block:new-3"},
 	} {
 		fs.clearCalls()
-		next, err = muxerTabAction(ctx, rex, tabRequest{Action: "new", Workspace: "ignored", Harness: tc.harness})
+		next, err = muxerTabAction(ctx, rex, tabRequest{Action: "new", Harness: tc.harness})
 		if err != nil || next != tc.wantUnit {
 			t.Fatalf("new %s = (%q, %v), want (%q, nil)", tc.harness, next, err, tc.wantUnit)
 		}
@@ -1666,27 +1672,6 @@ func TestRexNewTabCwd(t *testing.T) {
 		}
 		if !saw {
 			t.Fatalf("session.new_window missing cwd=%q command=[claude]; calls=%v", workDir, fs.recordedCalls())
-		}
-	})
-
-	t.Run("workspace ignored", func(t *testing.T) {
-		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{SessionID: "session:demo", Label: "demo"})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
-
-		rex := term{shell: "rex attach -s session:demo"}
-		if _, err := muxerTabAction(context.Background(), rex, tabRequest{Action: "new", Workspace: workDir}); err != nil {
-			t.Fatalf("new with workspace only: %v", err)
-		}
-		for _, c := range fs.recordedCalls() {
-			if c.Method != "session.new_window" {
-				continue
-			}
-			layout, _ := c.Payload["layout"].(map[string]any)
-			blk, _ := layout["block"].(map[string]any)
-			if opts, ok := blk["options"].(map[string]any); ok && opts["cwd"] != nil {
-				t.Fatalf("session.new_window must ignore Workspace, got options=%+v", opts)
-			}
 		}
 	})
 

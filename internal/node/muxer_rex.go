@@ -21,8 +21,6 @@ type rexMuxer struct{}
 // initial session.view and per-block metadata RPCs).
 const rexSampleBudget = 8 * time.Second
 
-func (rexMuxer) sampleBudget() time.Duration { return rexSampleBudget }
-
 func (rexMuxer) Name() string { return "rex" }
 
 // AttachCmd returns the attach form offered in the install picker. rex's own
@@ -55,13 +53,6 @@ func (rexMuxer) StripEnv(key string) bool {
 }
 
 func (rexMuxer) ChildEnv() []string { return nil }
-
-// hostEnv names the environment variables rex sets in every terminal block it
-// opens, allowing activeMuxer to recognise a rex-hosted node without a --shell
-// attach client.
-func (rexMuxer) hostEnv() []string {
-	return []string{"REX_SERVER", "REX_BLOCK"}
-}
 
 // Cwd returns "" because rex has no focused-pane query; the picked unit's
 // own cwd comes back from Tabs, and termState falls back to procTermCwd.

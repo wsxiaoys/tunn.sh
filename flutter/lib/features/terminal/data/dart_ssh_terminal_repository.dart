@@ -132,7 +132,6 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,
@@ -141,7 +140,6 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
       : _ctrlChannel.tabAction(
           action,
           id: id,
-          workspace: workspace,
           cwd: cwd,
           harness: harness,
           prompt: prompt,

@@ -128,20 +128,7 @@ void main() {
       ]);
     });
 
-    test('tab new sends "new" with the workspace and no id', () async {
-      final future = client.tabAction(
-        TerminalTabAction.newTab,
-        workspace: 'webapp',
-      );
-      await pumpEventQueue();
-      expect(transport.sentLines, [
-        jsonEncode({'op': 'tab', 'action': 'new', 'workspace': 'webapp'}),
-      ]);
-      transport.respond('{"muxer":"herdr","tabs":[]}\n');
-      expect(await future, const TermState(muxer: 'herdr'));
-    });
-
-    test('tab new sends cwd alone when workspace is absent', () async {
+    test('tab new sends cwd alone', () async {
       final future = client.tabAction(
         TerminalTabAction.newTab,
         cwd: '/work/repo',
@@ -154,10 +141,9 @@ void main() {
       expect(await future, const TermState(muxer: 'rex'));
     });
 
-    test('tab new sends workspace, cwd, and harness orthogonally', () async {
+    test('tab new sends cwd and harness together', () async {
       final future = client.tabAction(
         TerminalTabAction.newTab,
-        workspace: 'webapp',
         cwd: '/work/repo',
         harness: 'codex',
       );
@@ -166,7 +152,6 @@ void main() {
         jsonEncode({
           'op': 'tab',
           'action': 'new',
-          'workspace': 'webapp',
           'cwd': '/work/repo',
           'harness': 'codex',
         }),
@@ -178,7 +163,6 @@ void main() {
     test('empty optional fields are omitted from the wire', () async {
       final future = client.tabAction(
         TerminalTabAction.newTab,
-        workspace: '',
         cwd: '',
         harness: '',
         prompt: '   \n\t  ',
@@ -191,10 +175,9 @@ void main() {
       expect(await future, const TermState(muxer: 'herdr'));
     });
 
-    test('tab new sends trimmed prompt alongside workspace, cwd, and harness', () async {
+    test('tab new sends trimmed prompt alongside cwd and harness', () async {
       final future = client.tabAction(
         TerminalTabAction.newTab,
-        workspace: 'webapp',
         cwd: '/tmp/work',
         harness: 'claude',
         prompt: '  fix the build\nnow  ',
@@ -204,7 +187,6 @@ void main() {
         jsonEncode({
           'op': 'tab',
           'action': 'new',
-          'workspace': 'webapp',
           'cwd': '/tmp/work',
           'harness': 'claude',
           'prompt': 'fix the build\nnow',

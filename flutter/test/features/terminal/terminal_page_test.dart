@@ -34,7 +34,6 @@ class _FilesAuxTerminalSession extends TrackableTerminalSession
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
-    String? workspace,
     String? cwd,
     String? harness,
     String? prompt,

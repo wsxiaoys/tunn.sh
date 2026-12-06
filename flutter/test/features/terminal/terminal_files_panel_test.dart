@@ -244,19 +244,19 @@ void main() {
           expect(muxerDir, '/home/u');
         }
 
-        // Hidden for unknown muxers and plain shells.
-        final unknownSession = _FakeFilesSession(
+        // Shown for any non-empty muxer; hidden for plain shells.
+        final otherMuxerSession = _FakeFilesSession(
           sftp: sftp,
           cwdValue: '/home/u',
           muxerValue: 'screen',
         );
-        addTearDown(unknownSession.dispose);
+        addTearDown(otherMuxerSession.dispose);
         await _pumpPanel(
           tester,
-          session: unknownSession,
+          session: otherMuxerSession,
           onOpenNewTabInDirectory: (_) {},
         );
-        expect(find.byKey(terminalFilesOpenTabKey), findsNothing);
+        expect(find.byKey(terminalFilesOpenTabKey), findsOneWidget);
 
         final plainSession = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
         addTearDown(plainSession.dispose);
