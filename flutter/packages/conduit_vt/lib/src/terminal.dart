@@ -158,7 +158,17 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   bool _altBufferMouseScrollMode = false;
 
+  static const _maxSynchronizedOutputBytes = 256 * 1024;
+
   bool _bracketedPasteMode = false;
+
+  bool _synchronizedOutputMode = false;
+
+  bool _syncDirty = false;
+
+  int _syncBufferedBytes = 0;
+
+  bool _inWrite = false;
 
   /* State getters */
 
@@ -224,6 +234,9 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   bool get bracketedPasteMode => _bracketedPasteMode;
 
+  @override
+  bool get synchronizedOutputMode => _synchronizedOutputMode;
+
   /// Current active buffer of the terminal. This is initially [mainBuffer] and
   /// can be switched back and forth from [altBuffer] to [mainBuffer] when
   /// the underlying program requests it.
@@ -247,7 +260,27 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   /// updates the states of the terminal and emits events such as [onBell] or
   /// [onTitleChange] when the escape sequences in [data] request it.
   void write(String data) {
-    _parser.write(data);
+    _inWrite = true;
+    try {
+      _parser.write(data);
+    } finally {
+      _inWrite = false;
+    }
+
+    if (_synchronizedOutputMode) {
+      _syncDirty = true;
+      _syncBufferedBytes += data.length;
+      if (_syncBufferedBytes > _maxSynchronizedOutputBytes) {
+        _synchronizedOutputMode = false;
+        _syncDirty = false;
+        _syncBufferedBytes = 0;
+        notifyListeners();
+      }
+      return;
+    }
+
+    _syncDirty = false;
+    _syncBufferedBytes = 0;
     notifyListeners();
   }
 
@@ -394,6 +427,15 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
     _altBuffer.resetVerticalMargins();
     _mainBuffer.resetVerticalMargins();
+
+    if (_synchronizedOutputMode) {
+      _synchronizedOutputMode = false;
+      _syncBufferedBytes = 0;
+      if (_syncDirty) {
+        _syncDirty = false;
+        notifyListeners();
+      }
+    }
   }
 
   @override
@@ -428,8 +470,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     if (nextStop != null) {
       _buffer.setCursorX(nextStop);
     } else {
-      _buffer.setCursorX(_viewWidth);
-      _buffer.cursorGoForward(); // Enter pending-wrap state
+      _buffer.setCursorX(_viewWidth - 1);
     }
   }
 
@@ -768,6 +809,23 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   void setBracketedPasteMode(bool enabled) {
     _bracketedPasteMode = enabled;
+  }
+
+  @override
+  void setSynchronizedOutputMode(bool enabled) {
+    if (enabled) {
+      _synchronizedOutputMode = true;
+      return;
+    }
+    if (!_synchronizedOutputMode) {
+      return;
+    }
+    _synchronizedOutputMode = false;
+    _syncBufferedBytes = 0;
+    if (_syncDirty && !_inWrite) {
+      _syncDirty = false;
+      notifyListeners();
+    }
   }
 
   @override
