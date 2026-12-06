@@ -185,26 +185,44 @@ func (hcMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, erro
 	return id, nil
 }
 
-// NewTab starts a new background terminal in hc (`hc run --bg [--cwd <dir>]
-// [cmd]`). An empty harness starts the machine's own shell; when workspace
-// names an existing directory it is passed via --cwd. Clears the remembered
-// pick so no stale selection lingers.
+// NewTab starts a new background terminal in hc (`hc run --bg --json
+// [--cwd <dir>] [cmd]`). An empty harness starts the machine's own shell; when
+// workspace names an existing directory it is passed via --cwd. Returns the
+// newly created terminal's address parsed from stdout so session.tabAction
+// updates selectedUnit and retargets the live PTY attach to it (falling back
+// to q.unit if stdout cannot be decoded).
 func (hcMuxer) NewTab(ctx context.Context, q muxQuery, workspace, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
 	}
-	args := []string{"run", "--bg"}
+	args := []string{"run", "--bg", "--json"}
 	if d := dir(strings.TrimSpace(workspace)); d != "" {
 		args = append(args, "--cwd", d)
 	}
 	if cmd != "" {
 		args = append(args, cmd)
 	}
-	if err := runMuxer(ctx, "hc", args...); err != nil {
+	out, err := runContextDir(ctx, homeDir(), "hc", args...)
+	if err != nil {
 		return q.unit, err
 	}
-	return "", nil
+	if addr := hcCreatedAddress(out); addr != "" {
+		return addr, nil
+	}
+	return q.unit, nil
+}
+
+// hcCreatedAddress extracts the created terminal's address from `hc run --bg
+// --json` output, returning "" when absent or malformed.
+func hcCreatedAddress(out []byte) string {
+	var resp struct {
+		Address string `json:"address"`
+	}
+	if json.Unmarshal(out, &resp) != nil {
+		return ""
+	}
+	return resp.Address
 }
 
 // CloseTab ends the terminal's program via `hc kill <id>` and clears the

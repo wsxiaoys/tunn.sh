@@ -45,15 +45,15 @@ type session struct {
 
 	// proto holds the active in-process terminal stream when the session is
 	// backed by a protoSource provider (e.g. rex) instead of a child process.
-	// protoSwitch carries a newly selected unit ID from tabAction("select") so
-	// runProto restarts the stream on the new block. protoCancel cancels an
+	// protoSwitch carries a newly selected or created unit ID from tabAction
+	// so runProto restarts the stream on the new block. protoCancel cancels an
 	// in-flight src.source(ctx, ...) dial when hangup fires. Guarded by mu.
 	proto       protoStream
 	protoSwitch chan string
 	protoCancel context.CancelFunc
 
 	// ptySwitch is the shell-attach analogue of protoSwitch: it carries a newly
-	// selected unit ID from tabAction("select") so runMuxAttach re-execs the
+	// selected or created unit ID from tabAction so runMuxAttach re-execs the
 	// provider's attach command for the new unit in the same session. Guarded
 	// by mu.
 	ptySwitch chan string
@@ -674,8 +674,8 @@ func (s *session) runProto(src protoSource) {
 }
 
 // runMuxAttach is the shell-attach analogue of runProto: it runs a provider's
-// attach child on the session's PTY and re-execs it whenever tabAction("select")
-// queues a new unit on ptySwitch.
+// attach child on the session's PTY and re-execs it whenever tabAction
+// ("select" or "new") queues a new unit on ptySwitch.
 func (s *session) runMuxAttach(m Muxer, first *exec.Cmd) {
 	defer close(s.done)
 	defer s.closeAgent()
@@ -922,13 +922,14 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 		return err
 	}
 	s.mu.Lock()
+	prev := s.selectedUnit
 	s.selectedUnit = next
 	var retarget protoStream
 	var retargetCmd *exec.Cmd
-	if action == "select" && next != "" {
+	if next != "" && (action == "select" || (action == "new" && next != prev)) {
 		if s.protoSwitch != nil {
 			// Replace any queued target and close the active stream so runProto
-			// immediately re-opens on the newly picked unit.
+			// immediately re-opens on the newly picked or created unit.
 			select {
 			case <-s.protoSwitch:
 			default:
@@ -937,7 +938,7 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 			retarget = s.proto
 		} else if s.ptySwitch != nil {
 			// Replace any queued target and hang up the active attach child so
-			// runMuxAttach immediately re-execs on the newly picked unit.
+			// runMuxAttach immediately re-execs on the newly picked or created unit.
 			select {
 			case <-s.ptySwitch:
 			default:

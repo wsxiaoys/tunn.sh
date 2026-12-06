@@ -228,10 +228,29 @@ func TestHCTabsCwdAndFallbacks(t *testing.T) {
 }
 
 // TestHCTabActions verifies SelectTab (identity, no subprocess), NewTab
-// (`hc run --bg [--cwd <dir>] [cmd]`), and CloseTab (`hc kill <id>`).
+// (`hc run --bg --json [--cwd <dir>] [cmd]`, returning the created terminal
+// address or falling back to q.unit on unparseable stdout), and CloseTab
+// (`hc kill <id>`).
 func TestHCTabActions(t *testing.T) {
 	work := t.TempDir()
-	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
+	newOutputs := []string{
+		`{"address":"t2","agent":"bash","cwd":"/home/meng","state":"live","turn":0}`,
+		`{"address":"t3","agent":"bash","cwd":"` + work + `","state":"live","turn":0}`,
+		`{"address":"t4","agent":"claude","cwd":"` + work + `","state":"live","turn":0}`,
+		`{"address":"t5","agent":"bash","cwd":"/home/meng","state":"live","turn":0}`,
+		`{"address":"t6","agent":"claude","cwd":"/home/meng","state":"live","turn":0}`,
+		`{"address":"t7","agent":"agy","cwd":"/home/meng","state":"live","turn":0}`,
+		``, // malformed/empty fallback
+	}
+	newIdx := 0
+	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+		if name == "hc" && len(args) > 0 && args[0] == "run" {
+			out := newOutputs[newIdx]
+			newIdx++
+			return []byte(out), nil
+		}
+		return nil, nil
+	})
 	ctx := context.Background()
 	hc := term{shell: "hc attach", unit: "t1"}
 
@@ -247,43 +266,53 @@ func TestHCTabActions(t *testing.T) {
 		t.Errorf("select forked %v, want no subprocess", *calls)
 	}
 
-	// NewTab with empty harness starts the machine's own shell; non-path workspace is omitted.
+	// NewTab with empty harness starts the machine's own shell and returns its address;
+	// non-path workspace is omitted.
 	next, err = muxerTabAction(ctx, hc, "new", "", "w1", "")
 	if err != nil {
 		t.Fatalf("new plain: %v", err)
 	}
-	if next != "" {
-		t.Errorf("new plain nextUnit = %q, want empty", next)
+	if next != "t2" {
+		t.Errorf("new plain nextUnit = %q, want %q", next, "t2")
 	}
 
-	// NewTab with an existing directory workspace passes --cwd.
-	if _, err := muxerTabAction(ctx, hc, "new", "", work, ""); err != nil {
-		t.Fatalf("new plain with cwd: %v", err)
+	// NewTab with an existing directory workspace passes --cwd and returns its address.
+	if next, err := muxerTabAction(ctx, hc, "new", "", work, ""); err != nil || next != "t3" {
+		t.Fatalf("new plain with cwd = (%q, %v), want (%q, nil)", next, err, "t3")
 	}
-	if _, err := muxerTabAction(ctx, hc, "new", "", work, "claude"); err != nil {
-		t.Fatalf("new claude with cwd: %v", err)
+	if next, err := muxerTabAction(ctx, hc, "new", "", work, "claude"); err != nil || next != "t4" {
+		t.Fatalf("new claude with cwd = (%q, %v), want (%q, nil)", next, err, "t4")
 	}
 	// Non-existent path workspace omits --cwd.
-	if _, err := muxerTabAction(ctx, hc, "new", "", "/no/such/directory/for/hc", ""); err != nil {
-		t.Fatalf("new missing dir: %v", err)
+	if next, err := muxerTabAction(ctx, hc, "new", "", "/no/such/directory/for/hc", ""); err != nil || next != "t5" {
+		t.Fatalf("new missing dir = (%q, %v), want (%q, nil)", next, err, "t5")
 	}
 
-	// NewTab with a harness passes its command as argv to `hc run --bg`.
-	for _, tc := range []struct{ harness, want string }{
-		{"claude", "hc run --bg claude"},
-		{"antigravity", "hc run --bg agy"},
+	// NewTab with a harness passes its command as argv to `hc run --bg --json`.
+	for _, tc := range []struct{ harness, want, wantUnit string }{
+		{"claude", "hc run --bg --json claude", "t6"},
+		{"antigravity", "hc run --bg --json agy", "t7"},
 	} {
 		before := len(*calls)
 		next, err = muxerTabAction(ctx, hc, "new", "", "ignored", tc.harness)
 		if err != nil {
 			t.Fatalf("new %s: %v", tc.harness, err)
 		}
-		if next != "" {
-			t.Errorf("new %s nextUnit = %q, want empty", tc.harness, next)
+		if next != tc.wantUnit {
+			t.Errorf("new %s nextUnit = %q, want %q", tc.harness, next, tc.wantUnit)
 		}
 		if got := (*calls)[before:]; len(got) != 1 || got[0] != tc.want {
 			t.Errorf("new %s ran %q, want [%q]", tc.harness, got, tc.want)
 		}
+	}
+
+	// NewTab falls back to q.unit when stdout carries no terminal address.
+	next, err = muxerTabAction(ctx, hc, "new", "", "", "")
+	if err != nil {
+		t.Fatalf("new fallback: %v", err)
+	}
+	if next != "t1" {
+		t.Errorf("new fallback nextUnit = %q, want %q", next, "t1")
 	}
 
 	// CloseTab of a non-active terminal kills it and preserves the remembered pick.
@@ -310,12 +339,13 @@ func TestHCTabActions(t *testing.T) {
 	}
 
 	want := []string{
-		"hc run --bg",
-		"hc run --bg --cwd " + work,
-		"hc run --bg --cwd " + work + " claude",
-		"hc run --bg",
-		"hc run --bg claude",
-		"hc run --bg agy",
+		"hc run --bg --json",
+		"hc run --bg --json --cwd " + work,
+		"hc run --bg --json --cwd " + work + " claude",
+		"hc run --bg --json",
+		"hc run --bg --json claude",
+		"hc run --bg --json agy",
+		"hc run --bg --json",
 		"hc kill t4",
 		"hc kill t1",
 	}
@@ -597,6 +627,78 @@ func TestHCSelectRetargetsLivePTY(t *testing.T) {
 	case <-s.done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("session did not finish after hangup")
+	}
+}
+
+// TestHCNewTabRetargetsLivePTY verifies that tabAction("new") for hc updates
+// selectedUnit to the created terminal's address and re-execs runMuxAttach
+// onto it, while closing an unrelated tab preserves the live attach child.
+func TestHCNewTabRetargetsLivePTY(t *testing.T) {
+	stubAbs := filepath.Join(t.TempDir(), "hc")
+	stub := "#!/bin/sh\necho \"[unit:${2}:pid:$$]\"\nwhile IFS= read -r line; do echo \"[unit:${2}]$line\"; done\n"
+	if err := os.WriteFile(stubAbs, []byte(stub), 0o755); err != nil {
+		t.Fatalf("write stub hc: %v", err)
+	}
+
+	withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+		if name == "hc" && len(args) > 0 && args[0] == "run" {
+			return []byte(`{"address":"t5","agent":"bash","state":"live","turn":0}`), nil
+		}
+		return nil, nil
+	})
+
+	ch := newFakeSSHChannel()
+	s := &session{
+		srv:  &innerServer{shell: stubAbs + " attach"},
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		s.hangup()
+		_ = ch.Close()
+		select {
+		case <-s.done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	first := customShell(stubAbs + " attach t1")
+	go s.runMuxAttach(hcMuxer{}, first)
+
+	waitOutput(t, ch, "[unit:t1:")
+	if err := s.tabAction("new", "", "", ""); err != nil {
+		t.Fatalf("tabAction(new): %v", err)
+	}
+	waitOutput(t, ch, "[unit:t5:")
+
+	ch.feedInput("hello\n")
+	waitOutput(t, ch, "[unit:t5]hello")
+
+	s.mu.Lock()
+	selected := s.selectedUnit
+	pidBeforeClose := s.cmd.Process.Pid
+	s.mu.Unlock()
+	if selected != "t5" {
+		t.Errorf("selectedUnit = %q, want %q", selected, "t5")
+	}
+
+	// Closing an unrelated tab preserves selectedUnit and must not restart the child.
+	if err := s.tabAction("close", "t9", "", ""); err != nil {
+		t.Fatalf("tabAction(close, t9): %v", err)
+	}
+	ch.feedInput("still-here\n")
+	waitOutput(t, ch, "[unit:t5]still-here")
+
+	s.mu.Lock()
+	selected = s.selectedUnit
+	pidAfterClose := s.cmd.Process.Pid
+	s.mu.Unlock()
+	if selected != "t5" {
+		t.Errorf("selectedUnit after unrelated close = %q, want %q", selected, "t5")
+	}
+	if pidAfterClose != pidBeforeClose {
+		t.Errorf("unrelated close restarted attach child (pid %d -> %d)", pidBeforeClose, pidAfterClose)
 	}
 }
 
