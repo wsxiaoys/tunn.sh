@@ -1,0 +1,370 @@
+// Package push sends end-to-end encrypted agent alerts to paired mobile apps
+// over APNs HTTP/2. The edge holds no key that opens an AlertEnvelope: it
+// relays only the opaque ciphertext, signature, and the single recipient's
+// wrapped DEK, with generic placeholder alert copy.
+package push
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"tunn.sh/internal/proto"
+)
+
+const (
+	apnsProdBaseURL    = "https://api.push.apple.com"
+	apnsSandboxBaseURL = "https://api.sandbox.push.apple.com"
+
+	// APNs expires provider JWTs after 60 minutes; rotate at 50 minutes to
+	// leave comfortable margin against clock skew and in-flight requests.
+	defaultJWTTTL = 50 * time.Minute
+
+	defaultHTTPTimeout = 10 * time.Second
+)
+
+// ErrBadToken indicates APNs rejected the device token as invalid or
+// unregistered (410 Unregistered or 400 BadDeviceToken). Callers may prune the
+// stored endpoint if its token has not changed.
+var ErrBadToken = errors.New("push: invalid or unregistered device token")
+
+// Endpoint identifies a target device and the node context needed to build the
+// APNs payload.
+type Endpoint struct {
+	FP          string
+	Platform    string
+	Env         string
+	Token       string
+	Room        string
+	Node        string
+	HostEd25519 string
+}
+
+// Provider delivers one sealed alert envelope (already trimmed to ep.FP) to a
+// single push endpoint.
+type Provider interface {
+	Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error
+}
+
+// Config configures the APNs HTTP/2 provider.
+type Config struct {
+	KeyID    string
+	TeamID   string
+	BundleID string
+	KeyP8    string
+
+	// Optional overrides for tests.
+	BaseURL    string
+	HTTPClient *http.Client
+	Now        func() time.Time
+	JWTTTL     time.Duration
+}
+
+// APNs delivers sealed alerts to Apple Push Notification service over HTTP/2.
+type APNs struct {
+	keyID    string
+	teamID   string
+	bundleID string
+	key      *ecdsa.PrivateKey
+	baseURL  string
+	client   *http.Client
+	now      func() time.Time
+	jwtTTL   time.Duration
+
+	mu          sync.Mutex
+	jwtToken    string
+	jwtIssuedAt time.Time
+}
+
+// NewFromEnv builds an APNs Provider from operator environment variables:
+// TUNN_APNS_KEY_ID, TUNN_APNS_TEAM_ID, TUNN_APNS_BUNDLE_ID, and
+// TUNN_APNS_KEY_P8. If any variable is unset, it returns a real nil Provider
+// and nil error so self-hosted relays run with push disabled.
+func NewFromEnv() (Provider, error) {
+	cfg := Config{
+		KeyID:    strings.TrimSpace(os.Getenv("TUNN_APNS_KEY_ID")),
+		TeamID:   strings.TrimSpace(os.Getenv("TUNN_APNS_TEAM_ID")),
+		BundleID: strings.TrimSpace(os.Getenv("TUNN_APNS_BUNDLE_ID")),
+		KeyP8:    strings.TrimSpace(os.Getenv("TUNN_APNS_KEY_P8")),
+	}
+	if cfg.KeyID == "" || cfg.TeamID == "" || cfg.BundleID == "" || cfg.KeyP8 == "" {
+		return nil, nil
+	}
+	return NewAPNs(cfg)
+}
+
+// NewAPNs constructs an APNs provider from cfg.
+func NewAPNs(cfg Config) (*APNs, error) {
+	if cfg.KeyID == "" || cfg.TeamID == "" || cfg.BundleID == "" || cfg.KeyP8 == "" {
+		return nil, errors.New("push: incomplete APNs config")
+	}
+	key, err := parseP8Key(cfg.KeyP8)
+	if err != nil {
+		return nil, err
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	ttl := cfg.JWTTTL
+	if ttl <= 0 {
+		ttl = defaultJWTTTL
+	}
+	return &APNs{
+		keyID:    cfg.KeyID,
+		teamID:   cfg.TeamID,
+		bundleID: cfg.BundleID,
+		key:      key,
+		baseURL:  strings.TrimRight(cfg.BaseURL, "/"),
+		client:   client,
+		now:      nowFn,
+		jwtTTL:   ttl,
+	}, nil
+}
+
+// parseP8Key accepts either raw PEM PKCS#8 content or base64-encoded PEM.
+func parseP8Key(raw string) (*ecdsa.PrivateKey, error) {
+	raw = strings.TrimSpace(raw)
+	pemBytes := []byte(raw)
+	if !strings.HasPrefix(raw, "-----BEGIN") {
+		// Strip embedded whitespace/newlines before base64 decoding.
+		compact := strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+				return -1
+			}
+			return r
+		}, raw)
+		dec, err := base64.StdEncoding.DecodeString(compact)
+		if err != nil {
+			dec, err = base64.RawStdEncoding.DecodeString(compact)
+			if err != nil {
+				return nil, fmt.Errorf("push: decode APNs p8 key: %w", err)
+			}
+		}
+		pemBytes = dec
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		return nil, errors.New("push: APNs p8 key is not valid PEM")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("push: parse APNs PKCS8 key: %w", err)
+	}
+	ecKey, ok := parsed.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("push: APNs p8 key is not ECDSA")
+	}
+	if ecKey.Curve != elliptic.P256() {
+		return nil, errors.New("push: APNs p8 key must use P-256 curve")
+	}
+	return ecKey, nil
+}
+
+type apnsPayload struct {
+	APS  apsBody     `json:"aps"`
+	Tunn tunnPayload `json:"tunn"`
+}
+
+type apsBody struct {
+	Alert             apsAlert `json:"alert"`
+	MutableContent    int      `json:"mutable-content"`
+	Sound             string   `json:"sound"`
+	InterruptionLevel string   `json:"interruption-level"`
+}
+
+type apsAlert struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+type tunnPayload struct {
+	V           int    `json:"v"`
+	ID          string `json:"id"`
+	Room        string `json:"room"`
+	Node        string `json:"node"`
+	HostEd25519 string `json:"host_ed25519"`
+	CT          string `json:"ct"`
+	Sig         string `json:"sig"`
+	Key         string `json:"key"`
+}
+
+type apnsErrorResp struct {
+	Reason string `json:"reason"`
+}
+
+// Push sends one sealed alert envelope to ep via APNs. The caller must have
+// already trimmed env.Keys to contain only ep.FP.
+func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
+	if env == nil {
+		return errors.New("push: nil alert envelope")
+	}
+	if ep.FP == "" || ep.Token == "" {
+		return errors.New("push: endpoint missing fingerprint or token")
+	}
+	if len(env.Keys) != 1 {
+		return fmt.Errorf("push: envelope must carry exactly 1 recipient key, got %d", len(env.Keys))
+	}
+	wrappedKey, ok := env.Keys[ep.FP]
+	if !ok || wrappedKey == "" {
+		return errors.New("push: envelope key does not match endpoint fingerprint")
+	}
+
+	base, err := a.endpointBaseURL(ep.Env)
+	if err != nil {
+		return err
+	}
+	jwt, err := a.bearerToken()
+	if err != nil {
+		return err
+	}
+
+	body, err := json.Marshal(apnsPayload{
+		APS: apsBody{
+			Alert: apsAlert{
+				Title: "tunn.sh",
+				Body:  "An agent needs your attention",
+			},
+			MutableContent:    1,
+			Sound:             "default",
+			InterruptionLevel: "active",
+		},
+		Tunn: tunnPayload{
+			V:           1,
+			ID:          env.ID,
+			Room:        ep.Room,
+			Node:        ep.Node,
+			HostEd25519: ep.HostEd25519,
+			CT:          env.CT,
+			Sig:         env.Sig,
+			Key:         wrappedKey,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("push: marshal payload: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/3/device/"+ep.Token, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("push: build request: %w", err)
+	}
+	req.Header.Set("authorization", "bearer "+jwt)
+	req.Header.Set("apns-topic", a.bundleID)
+	req.Header.Set("apns-push-type", "alert")
+	req.Header.Set("apns-priority", "10")
+	req.Header.Set("apns-collapse-id", env.ID)
+	req.Header.Set("content-type", "application/json")
+
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("push: apns request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil
+	}
+
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var errBody apnsErrorResp
+	_ = json.Unmarshal(respBytes, &errBody)
+	reason := errBody.Reason
+
+	if (resp.StatusCode == http.StatusGone && (reason == "" || reason == "Unregistered")) ||
+		(resp.StatusCode == http.StatusBadRequest && reason == "BadDeviceToken") {
+		return fmt.Errorf("%w (status %d, reason %q)", ErrBadToken, resp.StatusCode, reason)
+	}
+	if reason != "" {
+		return fmt.Errorf("push: apns status %d (%s)", resp.StatusCode, reason)
+	}
+	return fmt.Errorf("push: apns status %d", resp.StatusCode)
+}
+
+func (a *APNs) endpointBaseURL(env string) (string, error) {
+	if a.baseURL != "" {
+		return a.baseURL, nil
+	}
+	switch env {
+	case "prod":
+		return apnsProdBaseURL, nil
+	case "sandbox":
+		return apnsSandboxBaseURL, nil
+	default:
+		return "", fmt.Errorf("push: unsupported APNs env %q", env)
+	}
+}
+
+func (a *APNs) bearerToken() (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := a.now()
+	if a.jwtToken != "" && now.Sub(a.jwtIssuedAt) < a.jwtTTL {
+		return a.jwtToken, nil
+	}
+	tok, err := signES256JWT(a.key, a.keyID, a.teamID, now.Unix())
+	if err != nil {
+		return "", err
+	}
+	a.jwtToken = tok
+	a.jwtIssuedAt = now
+	return tok, nil
+}
+
+func signES256JWT(key *ecdsa.PrivateKey, keyID, teamID string, iat int64) (string, error) {
+	header, err := json.Marshal(struct {
+		Alg string `json:"alg"`
+		Kid string `json:"kid"`
+		Typ string `json:"typ"`
+	}{
+		Alg: "ES256",
+		Kid: keyID,
+		Typ: "JWT",
+	})
+	if err != nil {
+		return "", err
+	}
+	claims, err := json.Marshal(struct {
+		Iss string `json:"iss"`
+		Iat int64  `json:"iat"`
+	}{
+		Iss: teamID,
+		Iat: iat,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	signingInput := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
+	digest := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		return "", fmt.Errorf("push: sign JWT: %w", err)
+	}
+
+	// JWS ES256 encodes (r, s) as fixed 32-byte big-endian integers concatenated.
+	var sig [64]byte
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig[:]), nil
+}

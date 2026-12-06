@@ -37,6 +37,7 @@ import (
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
 	"tunn.sh/internal/tui"
@@ -284,6 +285,16 @@ func New(cfg Config) (*Server, error) {
 		}
 		sum := c.sum()
 		return sum, sum != ""
+	}
+	pushProv, err := push.NewFromEnv()
+	if err != nil {
+		return nil, fmt.Errorf("push: %w", err)
+	}
+	if pushProv == nil {
+		log.Printf("push: disabled (APNs env not configured)")
+	} else {
+		reg, _ := s.Mesh.Store.(store.PushRegistry)
+		s.Mesh.Push = push.NewSender(pushProv, reg, push.SenderOptions{})
 	}
 	if cfg.WebAddr != "" {
 		origins := cfg.WebOrigins
