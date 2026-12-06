@@ -22,14 +22,14 @@ import 'package:conduit/features/push/data/method_channel_push_service.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
-import 'package:conduit/features/room/data/inbox_ack_repository.dart';
+import 'package:conduit/features/room/data/inbox_repository.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/data/pairing_client.dart';
 import 'package:conduit/features/room/data/ping_probe.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
-import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
+import 'package:conduit/features/room/domain/inbox_repository.dart';
 import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/ping_probe.dart';
 import 'package:conduit/features/room/domain/room_watch_source.dart';
@@ -126,7 +126,7 @@ void main() {
   // The Browser's bookmarks and recent URLs, so pinning a dev URL survives an
   // app restart.
   final BrowserStorage browserStorage = BrowserStorageRepository(kvStore);
-  final InboxAckRepository inboxAckRepository = KvInboxAckRepository(kvStore);
+  final InboxRepository inboxRepository = KvInboxRepository(kvStore);
 
   late final SocksSyncCoordinator socksSyncCoordinator;
   final browserWorkspace = BrowserWorkspaceController(
@@ -159,7 +159,7 @@ void main() {
       browserWorkspace: browserWorkspace,
       socksSyncCoordinator: socksSyncCoordinator,
       alertController: alertController,
-      inboxAckRepository: inboxAckRepository,
+      inboxRepository: inboxRepository,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
@@ -182,7 +182,7 @@ class TunnApp extends StatefulWidget {
     this.browserWorkspace,
     this.socksSyncCoordinator,
     this.alertController,
-    this.inboxAckRepository,
+    this.inboxRepository,
     this.socksProxy,
     this.dialLibrary,
     this.resetRelay,
@@ -212,8 +212,8 @@ class TunnApp extends StatefulWidget {
   /// Optional pre-constructed in-app alert controller (created in `main`).
   final InAppAlertController? alertController;
 
-  /// Per-room Inbox acknowledgement persistence.
-  final InboxAckRepository? inboxAckRepository;
+  /// Per-room persistent Inbox storage.
+  final InboxRepository? inboxRepository;
 
   /// The room's SOCKS5 proxy for the standalone Browser, or null when the
   /// embedded engine is absent.
@@ -351,7 +351,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 browserWorkspace: widget.browserWorkspace,
                 socksSyncCoordinator: widget.socksSyncCoordinator,
                 alertController: widget.alertController,
-                inboxAckRepository: widget.inboxAckRepository,
+                inboxRepository: widget.inboxRepository,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,
                 resetRelay: widget.resetRelay,

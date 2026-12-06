@@ -92,7 +92,7 @@ enum PushKeychainStore {
   /// a transient failure (e.g. probing before first unlock, which returns
   /// `errSecInteractionNotAllowed`) is retried on subsequent calls instead of
   /// being cached for the whole process lifetime.
-  private static func sharedAccessGroup() -> String? {
+  static func sharedAccessGroup() -> String? {
     cacheLock.lock()
     defer { cacheLock.unlock() }
     if let cached = cachedAccessGroup {
@@ -197,5 +197,167 @@ enum PushKeychainStore {
       return nil
     }
     return String(accessGroup[...dotIndex])
+  }
+}
+
+/// Shared-keychain queue storing decrypted push alerts written by the
+/// NotificationService extension so the main app can ingest them into the
+/// persistent Inbox on next launch or foreground resume.
+///
+/// Reuses `PushKeychainStore.sharedAccessGroup()` so it shares the exact same
+/// keychain access group and fail-closed entitlement behavior.
+enum PushInboxQueueStore {
+  static let service = "sh.tunn.push.inbox"
+  static let defaultMaxItems = 100
+
+  @discardableResult
+  static func enqueue(
+    _ alert: DeliveredPushAlert,
+    maxItems: Int = defaultMaxItems
+  ) -> OSStatus {
+    guard let group = PushKeychainStore.sharedAccessGroup() else {
+      return errSecMissingEntitlement
+    }
+    guard !alert.id.isEmpty, let data = try? JSONEncoder().encode(alert) else {
+      return errSecParam
+    }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: alert.id,
+      kSecAttrAccessGroup as String: group,
+    ]
+    let updateAttributes: [String: Any] = [
+      kSecValueData as String: data,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+    ]
+    var status = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
+    if status == errSecItemNotFound {
+      var addQuery = query
+      addQuery[kSecValueData as String] = data
+      addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+      status = SecItemAdd(addQuery as CFDictionary, nil)
+    }
+    if status == errSecSuccess && maxItems > 0 {
+      pruneExcess(group: group, maxItems: maxItems)
+    }
+    return status
+  }
+
+  /// Reads all queued alerts and deletes ONLY the exact accounts that were
+  /// read, so concurrent writes from the NotificationService extension are
+  /// never lost.
+  static func drainAll() -> [DeliveredPushAlert] {
+    guard let group = PushKeychainStore.sharedAccessGroup() else {
+      return []
+    }
+    let items = readAllRaw(group: group)
+    if items.isEmpty {
+      return []
+    }
+    var alerts: [DeliveredPushAlert] = []
+    var accountsToDelete: [String] = []
+    let decoder = JSONDecoder()
+    for item in items {
+      accountsToDelete.append(item.account)
+      if let decoded = try? decoder.decode(DeliveredPushAlert.self, from: item.data) {
+        alerts.append(decoded)
+      }
+    }
+    for account in accountsToDelete {
+      deleteAccount(account, group: group)
+    }
+    alerts.sort { lhs, rhs in
+      let lDate = DeliveredPushAlert.parseTimestamp(lhs.receivedAt) ?? .distantPast
+      let rDate = DeliveredPushAlert.parseTimestamp(rhs.receivedAt) ?? .distantPast
+      if lDate != rDate {
+        return lDate < rDate
+      }
+      return lhs.id < rhs.id
+    }
+    return alerts
+  }
+
+  @discardableResult
+  static func clear() -> OSStatus {
+    guard let group = PushKeychainStore.sharedAccessGroup() else {
+      return errSecMissingEntitlement
+    }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccessGroup as String: group,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecItemNotFound ? errSecSuccess : status
+  }
+
+  private struct RawQueueItem {
+    let account: String
+    let data: Data
+  }
+
+  private static func readAllRaw(group: String) -> [RawQueueItem] {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccessGroup as String: group,
+      kSecReturnAttributes as String: true,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitAll,
+    ]
+    var result: AnyObject?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status == errSecSuccess else {
+      return []
+    }
+    let rows: [[String: Any]]
+    if let array = result as? [[String: Any]] {
+      rows = array
+    } else if let single = result as? [String: Any] {
+      rows = [single]
+    } else {
+      return []
+    }
+    var out: [RawQueueItem] = []
+    for row in rows {
+      guard let account = row[kSecAttrAccount as String] as? String,
+            let data = row[kSecValueData as String] as? Data
+      else {
+        continue
+      }
+      out.append(RawQueueItem(account: account, data: data))
+    }
+    return out
+  }
+
+  private static func pruneExcess(group: String, maxItems: Int) {
+    let items = readAllRaw(group: group)
+    guard items.count > maxItems else { return }
+    let decoder = JSONDecoder()
+    let sorted = items.sorted { lhs, rhs in
+      let lDate = (try? decoder.decode(DeliveredPushAlert.self, from: lhs.data))
+        .flatMap { DeliveredPushAlert.parseTimestamp($0.receivedAt) } ?? .distantPast
+      let rDate = (try? decoder.decode(DeliveredPushAlert.self, from: rhs.data))
+        .flatMap { DeliveredPushAlert.parseTimestamp($0.receivedAt) } ?? .distantPast
+      if lDate != rDate {
+        return lDate < rDate
+      }
+      return lhs.account < rhs.account
+    }
+    let dropCount = items.count - maxItems
+    for item in sorted.prefix(dropCount) {
+      deleteAccount(item.account, group: group)
+    }
+  }
+
+  private static func deleteAccount(_ account: String, group: String) {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecAttrAccessGroup as String: group,
+    ]
+    SecItemDelete(query as CFDictionary)
   }
 }

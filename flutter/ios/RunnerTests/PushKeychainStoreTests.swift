@@ -49,4 +49,60 @@ final class PushKeychainStoreTests: XCTestCase {
     XCTAssertEqual(PushKeychainStore.clear(), errSecSuccess)
     XCTAssertNil(PushKeychainStore.readData())
   }
+
+  func testInboxQueueFailsClosedWhenUnresolved() {
+    PushKeychainStore.accessGroupResolver = { nil }
+    let alert = makeAlert(id: "env-1", receivedAt: Date(timeIntervalSince1970: 1_700_000_000))
+
+    XCTAssertEqual(PushInboxQueueStore.enqueue(alert), errSecMissingEntitlement)
+    XCTAssertTrue(PushInboxQueueStore.drainAll().isEmpty)
+    XCTAssertEqual(PushInboxQueueStore.clear(), errSecMissingEntitlement)
+  }
+
+  func testInboxQueueEnqueueDrainAndCap() throws {
+    guard let group = PushKeychainStore.defaultAccessGroupForTesting() else {
+      throw XCTSkip("no entitled keychain access group available in this environment")
+    }
+    PushKeychainStore.accessGroupResolver = { group }
+    _ = PushInboxQueueStore.clear()
+    defer { _ = PushInboxQueueStore.clear() }
+
+    let t1 = Date(timeIntervalSince1970: 1_700_000_001)
+    let t2 = Date(timeIntervalSince1970: 1_700_000_002)
+    let t3 = Date(timeIntervalSince1970: 1_700_000_003)
+
+    let a1 = makeAlert(id: "env-1", receivedAt: t1)
+    let a2 = makeAlert(id: "env-2", receivedAt: t2)
+    let a3 = makeAlert(id: "env-3", receivedAt: t3)
+
+    XCTAssertEqual(PushInboxQueueStore.enqueue(a1, maxItems: 2), errSecSuccess)
+    XCTAssertEqual(PushInboxQueueStore.enqueue(a2, maxItems: 2), errSecSuccess)
+    XCTAssertEqual(PushInboxQueueStore.enqueue(a3, maxItems: 2), errSecSuccess)
+
+    // Cap of 2 should have pruned oldest (env-1).
+    let drained = PushInboxQueueStore.drainAll()
+    XCTAssertEqual(drained.map { $0.id }, ["env-2", "env-3"])
+
+    // Second drain is empty.
+    XCTAssertTrue(PushInboxQueueStore.drainAll().isEmpty)
+  }
+
+  private func makeAlert(id: String, receivedAt: Date) -> DeliveredPushAlert {
+    DeliveredPushAlert(
+      id: id,
+      room: "room-1",
+      node: "workstation-a",
+      tab: "tab-1",
+      state: "blocked",
+      kind: "permission",
+      title: "Fix tests",
+      app: "claude",
+      workspace: "ws-1",
+      workspaceLabel: "main",
+      cwdLabel: "repo",
+      msg: "Approve tool call",
+      since: "2026-12-06T12:00:00Z",
+      receivedAt: DeliveredPushAlert.formatTimestamp(receivedAt)
+    )
+  }
 }

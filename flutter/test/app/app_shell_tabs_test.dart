@@ -6,8 +6,9 @@ import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/room/data/inbox_ack_repository.dart';
-import 'package:conduit/features/room/domain/inbox_ack_repository.dart';
+import 'package:conduit/features/room/data/inbox_repository.dart';
+import 'package:conduit/features/room/domain/inbox.dart';
+import 'package:conduit/features/room/domain/inbox_repository.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_watch_source.dart';
@@ -59,7 +60,7 @@ void main() {
 
   Future<Widget> buildShell({
     required RoomController controller,
-    required InboxAckRepository ackRepo,
+    required InboxRepository inboxRepo,
     RoomWatchSource? roomWatch,
   }) async {
     final workspace = TerminalWorkspaceController(
@@ -77,9 +78,9 @@ void main() {
         lockController: lockController,
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),
-        inboxAckRepository: ackRepo,
+        inboxRepository: inboxRepo,
         roomWatch: roomWatch,
-        clock: () => DateTime.utc(2026, 12, 5, 12, 0, 0),
+        clock: () => DateTime.utc(2026, 12, 5, 12),
       ),
     );
   }
@@ -91,7 +92,7 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
 
-      final ackRepo = KvInboxAckRepository(MemoryKvStore());
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
       final watchSource = _FakeRoomWatchSource();
       final client = FakeRoomClient(
         info: const RoomInfo(
@@ -135,7 +136,7 @@ void main() {
       await tester.pumpWidget(
         await buildShell(
           controller: controller,
-          ackRepo: ackRepo,
+          inboxRepo: inboxRepo,
           roomWatch: watchSource,
         ),
       );
@@ -184,10 +185,10 @@ void main() {
   );
 
   testWidgets(
-    'tapping done auto-acks, hides badge at zero, persists ack, and Inbox Zero hint switches to Room',
+    'tapping done marks read, hides badge at zero, persists read status, keeps resolved reminder in Inbox, and Unread empty hint switches to Room',
     (tester) async {
       final store = MemoryKvStore();
-      final ackRepo = KvInboxAckRepository(store);
+      final inboxRepo = KvInboxRepository(store);
       final client = FakeRoomClient(
         info: const RoomInfo(
           room: 'ab12',
@@ -219,7 +220,7 @@ void main() {
       );
 
       await tester.pumpWidget(
-        await buildShell(controller: controller, ackRepo: ackRepo),
+        await buildShell(controller: controller, inboxRepo: inboxRepo),
       );
       await settle(tester);
 
@@ -230,17 +231,20 @@ void main() {
         findsOneWidget,
       );
 
-      // Tap done row -> opens Terminal and auto-acks.
+      // Tap done row -> opens Terminal and marks entry read.
       await tester.tap(find.byKey(const ValueKey('inbox-item:laptop:p-done')));
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
 
-      // Pop back to Inbox -> item is gone, badge hidden, Inbox Zero visible.
+      // Pop back to Inbox -> item remains in Inbox as read, badge hidden.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       expect(find.byType(TerminalPage), findsNothing);
-      expect(find.text('All clear'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-item:laptop:p-done')),
+        findsOneWidget,
+      );
       expect(
         tester
             .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
@@ -248,17 +252,22 @@ void main() {
         isFalse,
       );
 
-      // Persisted to local storage.
-      expect(await ackRepo.load('ab12'), {
-        'laptop:p-done': '2026-12-05T11:55:00Z',
-      });
+      // Persisted as read to local storage.
+      final persisted = await inboxRepo.load('ab12');
+      expect(persisted, hasLength(1));
+      expect(persisted.single.status, InboxItemStatus.read);
 
-      // Tapping Inbox Zero hint switches to Room tab.
+      // Switching to Unread filter shows empty state with Room hint.
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-unread')));
+      await settle(tester);
+      expect(find.text('All caught up'), findsOneWidget);
+
+      // Tapping empty state hint switches to Room tab.
       await tester.tap(find.byKey(const ValueKey('inbox-zero-room-hint')));
       await settle(tester);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
 
-      // When agent moves back to working, GC prunes the stale ack on ready update.
+      // When agent moves back to working, entry stays persisted with resolvedAt stamped.
       controller.applyWatchedRoom(
         const RoomInfo(
           room: 'ab12',
@@ -280,7 +289,9 @@ void main() {
         ),
       );
       await settle(tester);
-      expect(await ackRepo.load('ab12'), isEmpty);
+      final afterResolve = await inboxRepo.load('ab12');
+      expect(afterResolve, hasLength(1));
+      expect(afterResolve.single.resolvedAt, isNotNull);
     },
   );
 }

@@ -12,7 +12,7 @@ import 'package:conduit/features/push/data/native_push_relay_client.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
-import 'package:conduit/features/room/data/inbox_ack_repository.dart';
+import 'package:conduit/features/room/data/inbox_repository.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -206,7 +206,7 @@ void main() {
           lockController: lockController,
           sftpRepository: ThrowingSftpRepository(),
           browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          inboxAckRepository: KvInboxAckRepository(MemoryKvStore()),
+          inboxRepository: KvInboxRepository(MemoryKvStore()),
           pushController: pushController,
         ),
       ),
@@ -564,6 +564,74 @@ void main() {
       expect(pushService.clearedDeliveries, [
         {'node': 'gpu', 'tab': 'tab-7'},
       ]);
+    },
+  );
+
+  testWidgets(
+    'AppShell drains delivered background push alerts into persistent Inbox even after agent recovers',
+    (tester) async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'ios',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-9',
+                title: 'Build worker',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T12:05:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final pushService = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+        ),
+        deliveredAlerts: [
+          DeliveredPushAlert(
+            id: 'env-bg-1',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-9',
+            state: 'error',
+            title: 'Build worker',
+            app: 'codex',
+            msg: 'Step failed',
+            since: '2026-12-06T12:00:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 2),
+          ),
+        ],
+      );
+      final harness = await pumpShell(
+        tester,
+        room: room,
+        pushService: pushService,
+      );
+      addTearDown(() {
+        harness.pushController.dispose();
+        harness.roomController.dispose();
+        harness.workspaceController.dispose();
+        harness.pushService.dispose();
+      });
+
+      expect(pushService.drainDeliveredAlertsCalls, greaterThanOrEqualTo(1));
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-9')),
+        findsOneWidget,
+      );
+      expect(find.text('Error · Working'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
     },
   );
 }

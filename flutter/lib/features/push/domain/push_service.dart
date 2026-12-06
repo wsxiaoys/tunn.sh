@@ -45,6 +45,10 @@ abstract interface class PushService {
   /// Opens the app's page in the iOS system Settings app.
   Future<bool> openSystemSettings();
 
+  /// Drains decrypted push alerts queued by the iOS NotificationService
+  /// extension in the shared Keychain.
+  Future<List<DeliveredPushAlert>> drainDeliveredAlerts();
+
   void dispose();
 }
 
