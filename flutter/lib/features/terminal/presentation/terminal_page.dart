@@ -99,6 +99,8 @@ class _TerminalPageState extends State<TerminalPage> {
   final ScrollController _terminalScrollController = ScrollController();
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
+  TerminalSessionController? _lastSnapSession;
+  int _lastSnapToBottomRevision = 0;
   // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
   // while reading/scrolling, and a dedicated field composes lines. ON by default
   // so opening a terminal never pops the keyboard; the Compose key and the
@@ -121,10 +123,14 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusNode.addListener(_handleFocusNodeChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _focusedSession = widget.workspace.activeSession;
+      if (!mounted) return;
+      final active = widget.workspace.activeSession;
+      _focusedSession = active;
       _focusedSession?.notifyFocus();
-      _lastScopeKey =
-          _focusedSession == null ? null : _scopeKeyOf(_focusedSession!);
+      _lastScopeKey = active == null ? null : _scopeKeyOf(active);
+      if (active != null && _takePendingSnapToBottom(active)) {
+        _snapTerminalToBottom();
+      }
       _focusTerminalIfDirect();
     });
   }
@@ -149,6 +155,24 @@ class _TerminalPageState extends State<TerminalPage> {
 
   String _scopeKeyOf(TerminalSessionController session) =>
       '${session.host.id}:${session.effectiveActiveTabId ?? ''}';
+
+  bool _takePendingSnapToBottom(TerminalSessionController session) {
+    final revision = session.snapToBottomRevision;
+    if (identical(session, _lastSnapSession) &&
+        revision == _lastSnapToBottomRevision) {
+      return false;
+    }
+    _lastSnapSession = session;
+    _lastSnapToBottomRevision = revision;
+    return revision > 0;
+  }
+
+  void _snapTerminalToBottom() {
+    if (!mounted || !_terminalScrollController.hasClients) return;
+    _terminalScrollController.jumpTo(
+      _terminalScrollController.position.maxScrollExtent,
+    );
+  }
 
   bool _effectiveInputLineMode(TerminalSessionController? session) {
     if (!_inputLineMode) {
@@ -185,13 +209,10 @@ class _TerminalPageState extends State<TerminalPage> {
     }
     final scopeChanged = _lastScopeKey != null && scopeKey != _lastScopeKey;
     _lastScopeKey = scopeKey;
-    if (scopeChanged) {
+    final snapRequested = _takePendingSnapToBottom(active);
+    if (scopeChanged || snapRequested) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _terminalScrollController.hasClients) {
-          _terminalScrollController.jumpTo(
-            _terminalScrollController.position.maxScrollExtent,
-          );
-        }
+        _snapTerminalToBottom();
       });
     }
     if (active == _focusedSession) return;

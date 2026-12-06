@@ -249,6 +249,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     } else {
       session.cancelTabSwitch();
     }
+    session.requestSnapToBottom();
     return session;
   }
 

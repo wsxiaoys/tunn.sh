@@ -225,6 +225,8 @@ class TerminalViewState extends State<TerminalView> {
   /// Interval between edge auto-scroll steps.
   static const _autoScrollInterval = Duration(milliseconds: 16);
 
+  static const _bottomEpsilon = 0.5;
+
   RenderTerminal get renderTerminal =>
       _viewportKey.currentContext!.findRenderObject() as RenderTerminal;
 
@@ -292,28 +294,31 @@ class TerminalViewState extends State<TerminalView> {
 
   @override
   Widget build(BuildContext context) {
-    Widget child = Scrollable(
-      key: _scrollableKey,
-      controller: _scrollController,
-      viewportBuilder: (context, offset) {
-        return _TerminalView(
-          key: _viewportKey,
-          terminal: widget.terminal,
-          controller: _controller,
-          offset: offset,
-          padding: MediaQuery.of(context).padding,
-          autoResize: widget.autoResize,
-          textStyle: widget.textStyle,
-          textScaler: widget.textScaler ?? MediaQuery.textScalerOf(context),
-          theme: widget.theme,
-          overlays: widget.overlays,
-          focusNode: _focusNode,
-          cursorType: widget.cursorType,
-          alwaysShowCursor: widget.alwaysShowCursor,
-          onEditableRect: _onEditableRect,
-          composingText: _composingText,
-        );
-      },
+    Widget child = NotificationListener<ScrollNotification>(
+      onNotification: _handleScrollNotification,
+      child: Scrollable(
+        key: _scrollableKey,
+        controller: _scrollController,
+        viewportBuilder: (context, offset) {
+          return _TerminalView(
+            key: _viewportKey,
+            terminal: widget.terminal,
+            controller: _controller,
+            offset: offset,
+            padding: MediaQuery.of(context).padding,
+            autoResize: widget.autoResize,
+            textStyle: widget.textStyle,
+            textScaler: widget.textScaler ?? MediaQuery.textScalerOf(context),
+            theme: widget.theme,
+            overlays: widget.overlays,
+            focusNode: _focusNode,
+            cursorType: widget.cursorType,
+            alwaysShowCursor: widget.alwaysShowCursor,
+            onEditableRect: _onEditableRect,
+            composingText: _composingText,
+          );
+        },
+      ),
     );
 
     child = TerminalScrollGestureHandler(
@@ -988,7 +993,52 @@ class TerminalViewState extends State<TerminalView> {
     _customTextEditKey.currentState?.setEditableRect(rect, caretRect);
   }
 
+  bool _handleScrollNotification(ScrollNotification notification) {
+    if (_viewportKey.currentContext == null) {
+      return false;
+    }
+    final render = renderTerminal;
+    final metrics = notification.metrics;
+    final atBottom = metrics.pixels >= metrics.maxScrollExtent - _bottomEpsilon;
+
+    if (notification is UserScrollNotification) {
+      if (notification.direction == ScrollDirection.forward) {
+        render.stickToBottom = false;
+      } else if (notification.direction == ScrollDirection.reverse && atBottom) {
+        render.stickToBottom = true;
+      }
+      return false;
+    }
+
+    if (notification is ScrollUpdateNotification) {
+      final delta = notification.scrollDelta ?? 0.0;
+      if (atBottom && delta >= 0) {
+        render.stickToBottom = true;
+      } else if (delta < 0) {
+        final isBallistic = notification.dragDetails == null &&
+            (_scrollableKey.currentState?.position.isScrollingNotifier.value ??
+                false);
+        if (!isBallistic) {
+          render.stickToBottom = false;
+        }
+      }
+      return false;
+    }
+
+    if (notification is ScrollEndNotification) {
+      if (atBottom) {
+        render.stickToBottom = true;
+      }
+      return false;
+    }
+
+    return false;
+  }
+
   void _scrollToBottom() {
+    if (_viewportKey.currentContext != null) {
+      renderTerminal.stickToBottom = true;
+    }
     final position = _scrollableKey.currentState?.position;
     if (position != null) {
       position.jumpTo(position.maxScrollExtent);
