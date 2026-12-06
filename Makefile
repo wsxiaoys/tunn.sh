@@ -89,14 +89,15 @@ dial-lib-linux:
 	@mkdir -p bin
 	CGO_ENABLED=1 $(GO) build -buildmode=c-shared -o bin/libtunn.so ./cmd/libtunn
 
-QA_TUNN_BIN ?= $(CURDIR)/bin/tunn
-QA_MUXERS   ?= hc,rex
-QA_NETS     ?= clean,slow
-QA_OUT_ROOT ?= /tmp/tunn-qa
-FLUTTER     ?= /opt/data/flutter-sdk/flutter/bin/flutter
-PUB_CACHE   ?= /opt/data/flutter-pub-cache
+QA_TUNN_BIN  ?= $(CURDIR)/bin/tunn
+QA_MUXERS    ?= auto
+QA_NETS      ?= clean,slow
+QA_SCENARIOS ?=
+QA_OUT_ROOT  ?= /tmp/tunn-qa
+FLUTTER      ?= $(shell command -v flutter 2>/dev/null || echo /opt/data/flutter-sdk/flutter/bin/flutter)
+PUB_CACHE    ?= $(if $(wildcard /opt/data/flutter-pub-cache),/opt/data/flutter-pub-cache,)
 
-## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_TUNN_BIN, QA_MUXERS, QA_NETS)
+## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_TUNN_BIN, QA_MUXERS, QA_NETS, QA_SCENARIOS)
 .PHONY: qa
 qa: build dial-lib-linux
 	CGO_ENABLED=0 $(GO) build -trimpath -o bin/qaharness ./e2e/qaharness
@@ -104,6 +105,9 @@ qa: build dial-lib-linux
 	rc=0; \
 	ts=$$(date -u +%Y%m%d-%H%M%S); \
 	muxers="$(QA_MUXERS)"; \
+	if [ "$$muxers" = "auto" ]; then \
+		muxers="hc,rex,herdr,tuios"; \
+	fi; \
 	nets="$(QA_NETS)"; \
 	old_ifs="$$IFS"; \
 	IFS=','; \
@@ -112,10 +116,14 @@ qa: build dial-lib-linux
 			IFS="$$old_ifs"; \
 			out="$(QA_OUT_ROOT)/$$ts-$$m-$$n"; \
 			echo "=== QA run: muxer=$$m net=$$n tunn=$(QA_TUNN_BIN) out=$$out ==="; \
-			TUNN_DIAL_LIB="$(CURDIR)/bin/libtunn.so" PUB_CACHE="$(PUB_CACHE)" \
-			./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --out "$$out" \
-				--workdir "$(CURDIR)/flutter" -- \
-				"$(FLUTTER)" test --reporter=expanded test_live/terminal_qa_test.dart || rc=1; \
+			( \
+				export TUNN_DIAL_LIB="$(CURDIR)/bin/libtunn.so"; \
+				export QA_SCENARIOS="$(QA_SCENARIOS)"; \
+				if [ -n "$(PUB_CACHE)" ]; then export PUB_CACHE="$(PUB_CACHE)"; fi; \
+				exec ./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --out "$$out" \
+					--workdir "$(CURDIR)/flutter" -- \
+					"$(FLUTTER)" test --reporter=expanded test_live/terminal_qa_test.dart \
+			) || rc=1; \
 			IFS=','; \
 		done; \
 	done; \

@@ -1,10 +1,10 @@
-// Headless cross-stack QA test for the real Flutter terminal stack:
+// Headless cross-stack QA test suite for the real Flutter terminal stack:
 //   NativeTunnDial -> DartSshTerminalRepository -> TunnCtrlClient ->
 //   TerminalSessionController -> conduit_vt Terminal.
 //
-// Driven by `e2e/qaharness` via `make qa` (sets TUNN_QA_ENV=<out>/env.json and
-// TUNN_DIAL_LIB=<repo>/bin/libtunn.so). Plain `test()` — no testWidgets, no
-// FakeAsync.
+// Driven by `e2e/qaharness` via `make qa` (sets TUNN_QA_ENV=<out>/env.json,
+// TUNN_DIAL_LIB=<repo>/bin/libtunn.so, and optionally QA_SCENARIOS=<csv>).
+// Plain `test()` — no testWidgets, no FakeAsync.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -17,9 +17,26 @@ import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
+import 'package:conduit/features/terminal/domain/terminal_event.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+const _allScenarios = <String>[
+  'attach',
+  'new-tab',
+  'switch-tab-replay',
+  'close-active-tab',
+  'ctrl-recover',
+];
+
+const _validTunnelRouteKinds = <String>{
+  TunnelRouteKind.direct,
+  TunnelRouteKind.directWan,
+  TunnelRouteKind.peerRelay,
+  TunnelRouteKind.relay,
+};
 
 class _QaEnv {
   const _QaEnv({
@@ -29,6 +46,7 @@ class _QaEnv {
     required this.nodeName,
     required this.muxer,
     required this.netProfile,
+    required this.faultCtrlUrl,
     required this.outDir,
   });
 
@@ -38,6 +56,7 @@ class _QaEnv {
   final String nodeName;
   final String muxer;
   final String netProfile;
+  final String faultCtrlUrl;
   final String outDir;
 
   /// Expected RTT for deadline math (`3s + 4*RTT`).
@@ -45,12 +64,16 @@ class _QaEnv {
       ? const Duration(milliseconds: 250)
       : Duration.zero;
 
+  Duration get responseBudget =>
+      const Duration(seconds: 3) + expectedRtt * 4;
+
   static _QaEnv? loadFromEnvironment() {
     final path = Platform.environment['TUNN_QA_ENV'];
     if (path == null || path.isEmpty) {
       return null;
     }
-    final raw = jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
+    final raw =
+        jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
     final proxyAddr = raw['proxy_addr'] as String;
     final colon = proxyAddr.lastIndexOf(':');
     return _QaEnv(
@@ -60,9 +83,23 @@ class _QaEnv {
       nodeName: raw['node_name'] as String,
       muxer: raw['muxer'] as String,
       netProfile: raw['net_profile'] as String,
+      faultCtrlUrl: (raw['fault_ctrl_url'] as String?) ?? '',
       outDir: raw['out_dir'] as String,
     );
   }
+}
+
+List<String> _selectedScenarios() {
+  final raw = Platform.environment['QA_SCENARIOS']?.trim() ?? '';
+  if (raw.isEmpty) {
+    return _allScenarios;
+  }
+  final parsed = raw
+      .split(',')
+      .map((entry) => entry.trim())
+      .where((entry) => entry.isNotEmpty)
+      .toList();
+  return parsed.isEmpty ? _allScenarios : parsed;
 }
 
 class _QaRoomRepository implements RoomRepository {
@@ -104,7 +141,8 @@ class _UnusedRoomClient implements RoomClient {
   Future<RoomInfo> fetchRoom({
     required RelayConfig relay,
     required RoomIdentity identity,
-  }) async => throw UnsupportedError('QA harness connects directly to the node');
+  }) async =>
+      throw UnsupportedError('QA harness connects directly to the node');
 }
 
 class _EventLogger {
@@ -114,8 +152,13 @@ class _EventLogger {
 
   final File _file;
   final String _outDir;
+  final List<TerminalEvent> events = <TerminalEvent>[];
 
-  void log(String event, String detail, {Map<String, Object?> extra = const {}}) {
+  void log(
+    String event,
+    String detail, {
+    Map<String, Object?> extra = const {},
+  }) {
     final entry = <String, Object?>{
       'ts': DateTime.now().toUtc().toIso8601String(),
       'event': event,
@@ -123,6 +166,14 @@ class _EventLogger {
       ...extra,
     };
     _file.writeAsStringSync('${jsonEncode(entry)}\n', mode: FileMode.append);
+  }
+
+  void recordTerminalEvent(TerminalEvent event) {
+    events.add(event);
+    _file.writeAsStringSync(
+      '${jsonEncode(event.toJson())}\n',
+      mode: FileMode.append,
+    );
   }
 
   void dumpVt(String step, Terminal terminal) {
@@ -145,22 +196,65 @@ String activeScreenText(Terminal terminal) {
   return out.toString();
 }
 
-bool _hasOutputLine(String screen, String expected) {
-  for (final line in screen.split('\n')) {
-    if (line.trim() == expected) {
-      return true;
-    }
-  }
-  return false;
+/// Shell command that PRINTS [marker] while the ECHOED command line never
+/// contains the contiguous marker (bash concatenates the adjacent quoted
+/// halves). This keeps a substring VT check from being satisfied by the
+/// command echo rather than the shell's output.
+String _echoMarker(String marker) {
+  final mid = marker.length ~/ 2;
+  return 'echo "${marker.substring(0, mid)}""${marker.substring(mid)}"\n';
 }
 
-Future<void> _waitUntil(
+/// Checks whether [marker] appears anywhere in the visible VT [screen].
+///
+/// Uses a substring check instead of exact line equality because muxer chrome
+/// (e.g. tuios dock/rail, herdr sidebar) can share the same VT row as shell
+/// output. Markers are sent via [_echoMarker] so the echoed command line never
+/// contains the contiguous marker.
+bool _vtHasMarker(String screen, String marker) => screen.contains(marker);
+
+void _assertTerminalBufferSane(Terminal terminal, {required String context}) {
+  final buffer = terminal.buffer;
+  expect(
+    buffer.viewHeight,
+    greaterThan(0),
+    reason: '$context: viewHeight must be positive',
+  );
+  expect(
+    buffer.scrollBack,
+    greaterThanOrEqualTo(0),
+    reason: '$context: scrollBack must be non-negative',
+  );
+  expect(
+    buffer.lines.length,
+    greaterThan(0),
+    reason: '$context: buffer.lines must be non-empty',
+  );
+  expect(
+    buffer.scrollBack,
+    lessThan(buffer.lines.length),
+    reason: '$context: scrollBack must stay within buffer.lines',
+  );
+  expect(
+    buffer.cursorY,
+    inInclusiveRange(0, buffer.viewHeight - 1),
+    reason: '$context: cursorY must stay within viewport height',
+  );
+  expect(
+    buffer.cursorX,
+    greaterThanOrEqualTo(0),
+    reason: '$context: cursorX must be non-negative',
+  );
+  // Ensure active screen reads cleanly without index errors.
+  activeScreenText(terminal);
+}
+
+Future<void> _waitUntilDeadline(
   bool Function() predicate, {
-  required Duration timeout,
+  required DateTime deadline,
   required String description,
   Duration poll = const Duration(milliseconds: 50),
 }) async {
-  final deadline = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(deadline)) {
     if (predicate()) {
       return;
@@ -168,26 +262,113 @@ Future<void> _waitUntil(
     await Future<void>.delayed(poll);
   }
   if (!predicate()) {
-    throw TimeoutException('Timed out after $timeout waiting for: $description');
+    throw TimeoutException(
+      'Timed out at ${DateTime.now().toUtc().toIso8601String()} waiting for: $description',
+    );
   }
 }
 
-void main() {
-  final env = _QaEnv.loadFromEnvironment();
-  if (env == null) {
-    test(
-      'close-active-tab (skipped: TUNN_QA_ENV not set)',
-      () {},
-      skip: 'TUNN_QA_ENV not set',
-    );
-    return;
+Future<void> _waitUntil(
+  bool Function() predicate, {
+  required Duration timeout,
+  required String description,
+  Duration poll = const Duration(milliseconds: 50),
+}) => _waitUntilDeadline(
+  predicate,
+  deadline: DateTime.now().add(timeout),
+  description: description,
+  poll: poll,
+);
+
+Future<void> _postFaultJson(
+  String baseUrl,
+  String path, [
+  Map<String, Object?>? body,
+]) async {
+  final client = HttpClient();
+  try {
+    final normalizedBase = baseUrl.endsWith('/')
+        ? baseUrl.substring(0, baseUrl.length - 1)
+        : baseUrl;
+    final uri = Uri.parse('$normalizedBase$path');
+    final request = await client.postUrl(uri);
+    request.headers.contentType = ContentType.json;
+    if (body != null) {
+      request.write(jsonEncode(body));
+    }
+    final response = await request.close();
+    final responseBody = await response.transform(utf8.decoder).join();
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw HttpException(
+        'POST $uri returned ${response.statusCode}: $responseBody',
+        uri: uri,
+      );
+    }
+  } finally {
+    client.close(force: true);
+  }
+}
+
+class _QaSessionHarness {
+  _QaSessionHarness._({
+    required this.log,
+    required this.roomController,
+    required this.session,
+    required this.scenario,
+  }) : _lastStatus = session.status {
+    session.addListener(_onControllerChange);
   }
 
-  test('close-active-tab', () async {
+  final _EventLogger log;
+  final RoomController roomController;
+  final TerminalSessionController session;
+  final String scenario;
+
+  TerminalConnectionStatus _lastStatus;
+  bool _connectedOnce = false;
+  bool _observedTabs = false;
+  int disconnectCount = 0;
+  int minTabCountAfterAttach = 999;
+
+  void _onControllerChange() {
+    final st = session.status;
+    if (st != _lastStatus) {
+      log.log(
+        'status',
+        '[$scenario] ${_lastStatus.name} -> ${st.name}',
+        extra: {
+          'scenario': scenario,
+          'from': _lastStatus.name,
+          'to': st.name,
+        },
+      );
+      if (_connectedOnce && st != TerminalConnectionStatus.connected) {
+        disconnectCount += 1;
+      }
+      if (st == TerminalConnectionStatus.connected) {
+        _connectedOnce = true;
+      }
+      _lastStatus = st;
+    }
+    if (session.isConnected && session.muxer.isNotEmpty) {
+      final count = session.tabs.length;
+      if (count > 0) {
+        _observedTabs = true;
+      }
+      if (_observedTabs && count < minTabCountAfterAttach) {
+        minTabCountAfterAttach = count;
+      }
+    }
+  }
+
+  static Future<_QaSessionHarness> open(
+    _QaEnv env, {
+    required String scenario,
+    int maxAutoReconnectAttempts = 0,
+  }) async {
     final log = _EventLogger(env.outDir);
 
-    // Ensure libtunn.so is actually loaded via TUNN_DIAL_LIB so we exercise
-    // NativeTunnDial rather than falling back silently.
+    // Ensure libtunn.so is loaded via TUNN_DIAL_LIB.
     final dialLib = TunnDialLibrary.tryLoad();
     expect(
       dialLib,
@@ -221,6 +402,7 @@ void main() {
 
     final repository = DartSshTerminalRepository(
       resolveBastionHost: resolve,
+      eventSink: log.recordTerminalEvent,
     );
     final session = TerminalSessionController(
       host: nodeHost,
@@ -228,54 +410,29 @@ void main() {
       statePollInterval: const Duration(milliseconds: 500),
       // Disable silent auto-reconnect masking disconnects so any session drop
       // is observed immediately and cleanly.
-      maxAutoReconnectAttempts: 0,
+      maxAutoReconnectAttempts: maxAutoReconnectAttempts,
+      eventSink: log.recordTerminalEvent,
     );
 
-    var lastStatus = session.status;
-    var connectedOnce = false;
-    var disconnectCount = 0;
-    var observedTabs = false;
-    var minTabCountAfterAttach = 999;
-
-    void onControllerChange() {
-      final st = session.status;
-      if (st != lastStatus) {
-        log.log(
-          'status',
-          '${lastStatus.name} -> ${st.name}',
-          extra: {'from': lastStatus.name, 'to': st.name},
-        );
-        if (connectedOnce && st != TerminalConnectionStatus.connected) {
-          disconnectCount += 1;
-        }
-        if (st == TerminalConnectionStatus.connected) {
-          connectedOnce = true;
-        }
-        lastStatus = st;
-      }
-      if (session.isConnected && session.muxer.isNotEmpty) {
-        final count = session.tabs.length;
-        if (count > 0) {
-          observedTabs = true;
-        }
-        if (observedTabs && count < minTabCountAfterAttach) {
-          minTabCountAfterAttach = count;
-        }
-      }
-    }
-
-    session.addListener(onControllerChange);
+    final harness = _QaSessionHarness._(
+      log: log,
+      roomController: roomController,
+      session: session,
+      scenario: scenario,
+    );
 
     try {
       log.log(
         'step',
-        'connect muxer=${env.muxer} net=${env.netProfile} proxy=${env.proxyHost}:${env.proxyPort}',
+        '[$scenario] connect muxer=${env.muxer} net=${env.netProfile} proxy=${env.proxyHost}:${env.proxyPort}',
+        extra: {'scenario': scenario},
       );
       await session.connect();
       if (session.status == TerminalConnectionStatus.failed) {
-        log.dumpVt('00_connect_failed', session.terminal);
+        log.dumpVt('0_${scenario}_connect_failed', session.terminal);
         fail(
-          'Initial connect failed:\n${activeScreenText(session.terminal).trim()}',
+          '[$scenario] Initial connect failed:\n'
+          '${activeScreenText(session.terminal).trim()}',
         );
       }
       await _waitUntil(
@@ -285,190 +442,759 @@ void main() {
                 session.muxer.isNotEmpty &&
                 session.tabs.isNotEmpty),
         timeout: const Duration(seconds: 20),
-        description: 'connected with live muxer state and Tab A',
+        description: '[$scenario] connected with live muxer state and initial tab',
       );
       if (session.status == TerminalConnectionStatus.failed) {
-        log.dumpVt('00_connect_failed', session.terminal);
+        log.dumpVt('0_${scenario}_connect_failed', session.terminal);
         fail(
-          'Connect transitioned to failed:\n${activeScreenText(session.terminal).trim()}',
+          '[$scenario] Connect transitioned to failed:\n'
+          '${activeScreenText(session.terminal).trim()}',
         );
       }
 
-      final tabAId = (session.activeTab ?? session.tabs.first).id;
+      // Explicitly assert NativeTunnDial was actually selected and used (not a
+      // silent fallback to bastion/ssh transport). NativeTunnDial polls the
+      // bridge's winning route every 1s, so allow up to 5s for the first ready
+      // status before asserting.
+      final routeDeadline = DateTime.now().add(const Duration(seconds: 5));
+      while (session.tunnelRoute == null &&
+          DateTime.now().isBefore(routeDeadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      expect(
+        session.tunnelRoute,
+        isNotNull,
+        reason:
+            '[$scenario] NativeTunnDial must be used (tunnelRoute was null; '
+            'session may have fallen back to bastion/ssh transport)',
+      );
+      expect(
+        _validTunnelRouteKinds.contains(session.tunnelRoute!.kind),
+        isTrue,
+        reason:
+            '[$scenario] tunnelRoute.kind must be a valid TunnelRouteKind '
+            '(got "${session.tunnelRoute!.kind}")',
+      );
+      final linkEvents = log.events.where((e) => e.kind == 'link').toList();
+      expect(
+        linkEvents.any((e) {
+          final route = e.fields['route'];
+          return route is String && _validTunnelRouteKinds.contains(route);
+        }),
+        isTrue,
+        reason:
+            '[$scenario] TerminalEventSink must observe a structured `link` '
+            'event with a valid TunnelRouteKind route',
+      );
+
+      final initialTabId = (session.activeTab ?? session.tabs.first).id;
       log.log(
         'step',
-        'attached tabA=$tabAId muxer=${session.muxer} tabs=${session.tabs.length}',
+        '[$scenario] attached tab=$initialTabId muxer=${session.muxer} '
+            'tabs=${session.tabs.length} route=${session.tunnelRoute!.kind}',
         extra: {
-          'tab_a': tabAId,
+          'scenario': scenario,
+          'tab': initialTabId,
           'muxer': session.muxer,
           'tab_count': session.tabs.length,
+          'route': session.tunnelRoute!.kind,
         },
       );
+      return harness;
+    } catch (_) {
+      await harness.close();
+      rethrow;
+    }
+  }
 
-      // Step 1: send `echo TAB_A_MARK\n` and wait for TAB_A_MARK on screen.
-      session.sendText('echo TAB_A_MARK\n');
+  Future<void> cleanupTabIfPresent(String? tabId) async {
+    if (tabId == null || !session.isConnected) {
+      return;
+    }
+    if (!session.tabs.any((t) => t.id == tabId)) {
+      return;
+    }
+    try {
+      await session.closeTab(tabId);
       await _waitUntil(
-        () => _hasOutputLine(activeScreenText(session.terminal), 'TAB_A_MARK'),
-        timeout: const Duration(seconds: 15),
-        description: 'TAB_A_MARK in conduit_vt screen',
+        () => !session.isConnected || session.tabs.every((t) => t.id != tabId),
+        timeout: const Duration(seconds: 5),
+        description: '[$scenario] cleanup closeTab($tabId)',
       );
-      log.dumpVt('01_tab_a', session.terminal);
-      log.log('step', 'TAB_A_MARK observed on tabA=$tabAId');
+    } catch (_) {
+      // Best-effort cleanup so a prior scenario leaves the shared muxer tidy.
+    }
+  }
 
-      // Step 2: call newTab(), confirm focus switched to Tab B, send TAB_B_MARK.
-      log.log('tab_action', 'newTab()');
-      final created = await session.newTab();
-      expect(created, isTrue, reason: 'newTab() must succeed');
-      await _waitUntil(
-        () =>
-            session.tabs.length == 2 &&
-            session.activeTab != null &&
-            session.activeTab!.id != tabAId &&
-            !TerminalSessionController.isPendingTabId(session.activeTab!.id),
-        timeout: const Duration(seconds: 15),
-        description: 'focus switched to Tab B (2 tabs total)',
+  Future<void> close() async {
+    session.removeListener(_onControllerChange);
+    await session.disconnect();
+    session.dispose();
+    roomController.dispose();
+  }
+}
+
+void main() {
+  final env = _QaEnv.loadFromEnvironment();
+  if (env == null) {
+    test(
+      'terminal_qa_test (skipped: TUNN_QA_ENV not set)',
+      () {},
+      skip: 'TUNN_QA_ENV not set',
+    );
+    return;
+  }
+
+  final selected = _selectedScenarios();
+  final unknown = selected
+      .where((name) => !_allScenarios.contains(name))
+      .toList();
+  if (unknown.isNotEmpty) {
+    test('qa-scenarios-validation', () {
+      fail(
+        'Unknown QA_SCENARIOS: ${unknown.join(', ')} '
+        '(supported: ${_allScenarios.join(', ')})',
       );
-      final tabBId = session.activeTab!.id;
-      log.log(
-        'tab_action',
-        'newTab() settled: tabB=$tabBId tabs=${session.tabs.length}',
-        extra: {'tab_b': tabBId, 'tab_count': session.tabs.length},
+    });
+  }
+
+  // Scenario 1: attach
+  if (selected.contains('attach')) {
+    test('attach', () async {
+      final harness = await _QaSessionHarness.open(env, scenario: 'attach');
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        final budget = env.responseBudget;
+        final t0 = DateTime.now();
+        final deadline = t0.add(budget);
+        session.sendText(_echoMarker('ATTACH_OK'));
+        await _waitUntilDeadline(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(activeScreenText(session.terminal), 'ATTACH_OK'),
+          deadline: deadline,
+          description: 'ATTACH_OK in conduit_vt within $budget',
+        );
+        log.dumpVt('1_attach_ok', session.terminal);
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[attach] disconnectCount=${harness.disconnectCount} '
+              'has_attach_ok=${_vtHasMarker(screen, 'ATTACH_OK')}',
+          extra: {
+            'scenario': 'attach',
+            'disconnect_count': harness.disconnectCount,
+            'has_attach_ok': _vtHasMarker(screen, 'ATTACH_OK'),
+          },
+        );
+
+        expect(
+          harness.disconnectCount,
+          0,
+          reason: 'expected zero disconnects during attach',
+        );
+        expect(
+          session.status,
+          TerminalConnectionStatus.connected,
+          reason: 'session must remain connected',
+        );
+        expect(
+          _vtHasMarker(screen, 'ATTACH_OK'),
+          isTrue,
+          reason: 'ATTACH_OK must appear in active conduit_vt screen',
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_attach', session.terminal);
+        log.log('assert_fail', '[attach] $err', extra: {'scenario': 'attach'});
+        rethrow;
+      } finally {
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 2: new-tab
+  if (selected.contains('new-tab')) {
+    test('new-tab', () async {
+      final harness = await _QaSessionHarness.open(env, scenario: 'new-tab');
+      final session = harness.session;
+      final log = harness.log;
+      String? tabBId;
+      try {
+        final tabAId = (session.activeTab ?? session.tabs.first).id;
+        final initialCount = session.tabs.length;
+
+        log.log('tab_action', '[new-tab] newTab()', extra: {'scenario': 'new-tab'});
+        final created = await session.newTab();
+        expect(created, isTrue, reason: 'newTab() must succeed');
+        await _waitUntil(
+          () =>
+              session.tabs.length == 2 &&
+              session.activeTab != null &&
+              session.activeTab!.id != tabAId &&
+              !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: 'controller auto-switched to settled Tab B (2 tabs total)',
+        );
+        tabBId = session.activeTab!.id;
+
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        session.sendText(_echoMarker('NEW_TAB_B_MARK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(session.terminal),
+            'NEW_TAB_B_MARK',
+          ),
+          timeout: const Duration(seconds: 15),
+          description: 'NEW_TAB_B_MARK in conduit_vt screen',
+        );
+        log.dumpVt('2_new_tab_b', session.terminal);
+
+        // Verify the latest muxer state_applied event agrees on tab count == 2.
+        final ctrlStateEvents = log.events
+            .where(
+              (e) =>
+                  e.kind == 'state_applied' &&
+                  e.fields['source'] == 'ctrl',
+            )
+            .toList();
+        expect(
+          ctrlStateEvents,
+          isNotEmpty,
+          reason: 'expected live ctrl state_applied events',
+        );
+        final latestCtrlTabCount = ctrlStateEvents.last.fields['tab_count'];
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[new-tab] initial=$initialCount tabs=${session.tabs.length} '
+              'active=$tabBId ctrlTabCount=$latestCtrlTabCount',
+          extra: {
+            'scenario': 'new-tab',
+            'initial_tab_count': initialCount,
+            'tab_count': session.tabs.length,
+            'tab_b': tabBId,
+            'ctrl_tab_count': latestCtrlTabCount,
+          },
+        );
+
+        expect(harness.disconnectCount, 0);
+        expect(session.tabs.length, 2, reason: '[N] tab count must be 2');
+        expect(
+          latestCtrlTabCount,
+          session.tabs.length,
+          reason: 'tab count must match muxer ground truth',
+        );
+        expect(
+          session.activeTab?.id,
+          tabBId,
+          reason: 'controller must be focused on Tab B',
+        );
+        expect(
+          TerminalSessionController.isPendingTabId(tabBId),
+          isFalse,
+          reason: 'Tab B id must be settled (not pending)',
+        );
+        expect(
+          _vtHasMarker(screen, 'NEW_TAB_B_MARK'),
+          isTrue,
+          reason: 'NEW_TAB_B_MARK must appear in active conduit_vt screen',
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_new-tab', session.terminal);
+        log.log('assert_fail', '[new-tab] $err', extra: {'scenario': 'new-tab'});
+        rethrow;
+      } finally {
+        await harness.cleanupTabIfPresent(tabBId);
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 3: switch-tab-replay
+  if (selected.contains('switch-tab-replay')) {
+    test('switch-tab-replay', () async {
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'switch-tab-replay',
       );
+      final session = harness.session;
+      final log = harness.log;
+      String? tabBId;
+      try {
+        final tabAId = (session.activeTab ?? session.tabs.first).id;
 
-      // Give the newly attached shell a brief moment to initialize before sending.
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      session.sendText('echo TAB_B_MARK\n');
-      await _waitUntil(
-        () => _hasOutputLine(activeScreenText(session.terminal), 'TAB_B_MARK'),
-        timeout: const Duration(seconds: 15),
-        description: 'TAB_B_MARK in conduit_vt screen',
-      );
-      log.dumpVt('02_tab_b', session.terminal);
-      log.log('step', 'TAB_B_MARK observed on tabB=$tabBId');
+        // Mark Tab A.
+        session.sendText(_echoMarker('A_MARK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(session.terminal), 'A_MARK'),
+          timeout: const Duration(seconds: 15),
+          description: 'A_MARK on Tab A',
+        );
+        log.dumpVt('3_tab_a', session.terminal);
+        _assertTerminalBufferSane(session.terminal, context: 'initial Tab A');
 
-      // Step 3: closeTab(B) — closing the ACTIVE tab while Tab A survives.
-      log.log('tab_action', 'closeTab($tabBId)');
-      final closed = await session.closeTab(tabBId);
-      log.log(
-        'tab_action',
-        'closeTab($tabBId) returned=$closed status=${session.status.name} tabs=${session.tabs.length} active=${session.activeTab?.id}',
-        extra: {
-          'returned': closed,
-          'status': session.status.name,
-          'tab_count': session.tabs.length,
-          'active_tab': session.activeTab?.id,
-        },
-      );
+        // Create and mark Tab B.
+        final created = await session.newTab();
+        expect(created, isTrue, reason: 'newTab() must succeed');
+        await _waitUntil(
+          () =>
+              session.tabs.length == 2 &&
+              session.activeTab != null &&
+              session.activeTab!.id != tabAId &&
+              !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: 'focus switched to Tab B',
+        );
+        tabBId = session.activeTab!.id;
 
-      // Wait briefly for any async shell EOF / retarget to settle, then check
-      // whether the session survived.
-      final afterCloseDeadline =
-          const Duration(seconds: 3) + env.expectedRtt * 4;
-      final closeStart = DateTime.now();
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        session.sendText(_echoMarker('B_MARK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(session.terminal), 'B_MARK'),
+          timeout: const Duration(seconds: 15),
+          description: 'B_MARK on Tab B',
+        );
+        log.dumpVt('3_tab_b', session.terminal);
+        _assertTerminalBufferSane(session.terminal, context: 'initial Tab B');
 
-      // Wait for retarget to Tab A (or early abort if session disconnected).
-      await _waitUntil(
-        () =>
-            disconnectCount > 0 ||
-            !session.isConnected ||
-            (session.tabs.length == 1 && session.activeTab?.id == tabAId),
-        timeout: afterCloseDeadline,
-        description: 'retarget to Tab A after closeTab($tabBId)',
-      );
-      log.dumpVt('03_after_close_tab_b', session.terminal);
+        // Switch B -> A.
+        log.log(
+          'tab_action',
+          '[switch-tab-replay] selectTab($tabAId) (B -> A)',
+          extra: {'scenario': 'switch-tab-replay', 'target': tabAId},
+        );
+        final switchedToA = await session.selectTab(tabAId);
+        expect(switchedToA, isTrue, reason: 'selectTab(tabA) must succeed');
+        await _waitUntil(
+          () {
+            final screen = activeScreenText(session.terminal);
+            return session.activeTab?.id == tabAId &&
+                _vtHasMarker(screen, 'A_MARK') &&
+                !screen.contains('B_MARK');
+          },
+          timeout: const Duration(seconds: 15),
+          description: 'B -> A replay shows A_MARK and hides B_MARK',
+        );
+        log.dumpVt('3_switch_b_to_a', session.terminal);
+        _assertTerminalBufferSane(session.terminal, context: 'after B -> A');
+        final screenA = activeScreenText(session.terminal);
+        expect(_vtHasMarker(screenA, 'A_MARK'), isTrue);
+        expect(screenA.contains('B_MARK'), isFalse);
 
-      if (disconnectCount > 0 || !session.isConnected) {
+        // Switch A -> B.
+        log.log(
+          'tab_action',
+          '[switch-tab-replay] selectTab($tabBId) (A -> B)',
+          extra: {'scenario': 'switch-tab-replay', 'target': tabBId},
+        );
+        final switchedToB = await session.selectTab(tabBId);
+        expect(switchedToB, isTrue, reason: 'selectTab(tabB) must succeed');
+        await _waitUntil(
+          () {
+            final screen = activeScreenText(session.terminal);
+            return session.activeTab?.id == tabBId &&
+                _vtHasMarker(screen, 'B_MARK') &&
+                !screen.contains('A_MARK');
+          },
+          timeout: const Duration(seconds: 15),
+          description: 'A -> B replay shows B_MARK and hides A_MARK',
+        );
+        log.dumpVt('3_switch_a_to_b', session.terminal);
+        _assertTerminalBufferSane(session.terminal, context: 'after A -> B');
+        final screenB = activeScreenText(session.terminal);
+        expect(_vtHasMarker(screenB, 'B_MARK'), isTrue);
+        expect(screenB.contains('A_MARK'), isFalse);
+
+        log.log(
+          'summary',
+          '[switch-tab-replay] B->A->B verified disconnectCount=${harness.disconnectCount}',
+          extra: {
+            'scenario': 'switch-tab-replay',
+            'tab_a': tabAId,
+            'tab_b': tabBId,
+            'disconnect_count': harness.disconnectCount,
+          },
+        );
+        expect(harness.disconnectCount, 0);
+        expect(session.status, TerminalConnectionStatus.connected);
+      } on Object catch (err) {
+        log.dumpVt('FAIL_switch-tab-replay', session.terminal);
         log.log(
           'assert_fail',
-          'session disconnected after closeTab($tabBId): status=${session.status.name} disconnectCount=$disconnectCount',
+          '[switch-tab-replay] $err',
+          extra: {'scenario': 'switch-tab-replay'},
         );
-        fail(
-          'Session disconnected after closeTab($tabBId): '
-          'status=${session.status.name}, disconnectCount=$disconnectCount',
-        );
+        rethrow;
+      } finally {
+        await harness.cleanupTabIfPresent(tabBId);
+        await harness.close();
       }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
 
-      // Step 4: send `echo AFTER_CLOSE_OK\n` and assert within 3s + 4*RTT.
-      // Give the retargeted PTY a short beat if the redraw is still streaming,
-      // while staying inside the overall `3s + 4*RTT` budget.
-      session.sendText('echo AFTER_CLOSE_OK\n');
-      final remainingBudget =
-          afterCloseDeadline - DateTime.now().difference(closeStart);
-      final waitBudget = remainingBudget > const Duration(milliseconds: 500)
-          ? remainingBudget
-          : afterCloseDeadline;
+  // Scenario 4: close-active-tab
+  if (selected.contains('close-active-tab')) {
+    test('close-active-tab', () async {
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'close-active-tab',
+      );
+      final session = harness.session;
+      final log = harness.log;
+      String? tabBId;
+      try {
+        final tabAId = (session.activeTab ?? session.tabs.first).id;
 
-      await _waitUntil(
-        () =>
-            disconnectCount > 0 ||
-            !session.isConnected ||
-            _hasOutputLine(
-              activeScreenText(session.terminal),
-              'AFTER_CLOSE_OK',
-            ),
-        timeout: waitBudget,
-        description: 'AFTER_CLOSE_OK in conduit_vt within $afterCloseDeadline',
-      );
-      log.dumpVt('04_after_close_ok', session.terminal);
+        // Step 1: send `echo TAB_A_MARK\n` and wait for TAB_A_MARK on screen.
+        session.sendText(_echoMarker('TAB_A_MARK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(session.terminal), 'TAB_A_MARK'),
+          timeout: const Duration(seconds: 15),
+          description: 'TAB_A_MARK in conduit_vt screen',
+        );
+        log.dumpVt('4_01_tab_a', session.terminal);
+        log.log(
+          'step',
+          '[close-active-tab] TAB_A_MARK observed on tabA=$tabAId',
+          extra: {'scenario': 'close-active-tab'},
+        );
 
-      final finalScreen = activeScreenText(session.terminal);
-      log.log(
-        'summary',
-        'disconnectCount=$disconnectCount active=${session.activeTab?.id} tabs=${session.tabs.length} minTabs=$minTabCountAfterAttach',
-        extra: {
-          'disconnect_count': disconnectCount,
-          'active_tab': session.activeTab?.id,
-          'tab_a': tabAId,
-          'tab_count': session.tabs.length,
-          'min_tab_count': minTabCountAfterAttach,
-          'has_after_close_ok': _hasOutputLine(finalScreen, 'AFTER_CLOSE_OK'),
-          'has_tab_b_mark': finalScreen.contains('TAB_B_MARK'),
-        },
-      );
+        // Step 2: call newTab(), confirm focus switched to Tab B, send TAB_B_MARK.
+        log.log(
+          'tab_action',
+          '[close-active-tab] newTab()',
+          extra: {'scenario': 'close-active-tab'},
+        );
+        final created = await session.newTab();
+        expect(created, isTrue, reason: 'newTab() must succeed');
+        await _waitUntil(
+          () =>
+              session.tabs.length == 2 &&
+              session.activeTab != null &&
+              session.activeTab!.id != tabAId &&
+              !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: 'focus switched to Tab B (2 tabs total)',
+        );
+        tabBId = session.activeTab!.id;
+        log.log(
+          'tab_action',
+          '[close-active-tab] newTab() settled: tabB=$tabBId tabs=${session.tabs.length}',
+          extra: {
+            'scenario': 'close-active-tab',
+            'tab_b': tabBId,
+            'tab_count': session.tabs.length,
+          },
+        );
 
+        // Give the newly attached shell a brief moment to initialize before sending.
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        session.sendText(_echoMarker('TAB_B_MARK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(session.terminal), 'TAB_B_MARK'),
+          timeout: const Duration(seconds: 15),
+          description: 'TAB_B_MARK in conduit_vt screen',
+        );
+        log.dumpVt('4_02_tab_b', session.terminal);
+        log.log(
+          'step',
+          '[close-active-tab] TAB_B_MARK observed on tabB=$tabBId',
+          extra: {'scenario': 'close-active-tab'},
+        );
+
+        // Step 3: closeTab(B) — closing the ACTIVE tab while Tab A survives.
+        log.log(
+          'tab_action',
+          '[close-active-tab] closeTab($tabBId)',
+          extra: {'scenario': 'close-active-tab'},
+        );
+        final closed = await session.closeTab(tabBId);
+        log.log(
+          'tab_action',
+          '[close-active-tab] closeTab($tabBId) returned=$closed '
+              'status=${session.status.name} tabs=${session.tabs.length} '
+              'active=${session.activeTab?.id}',
+          extra: {
+            'scenario': 'close-active-tab',
+            'returned': closed,
+            'status': session.status.name,
+            'tab_count': session.tabs.length,
+            'active_tab': session.activeTab?.id,
+          },
+        );
+
+        // Wait for retarget to Tab A (or early abort if session disconnected).
+        final retargetBudget = env.responseBudget;
+        await _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tabs.length == 1 && session.activeTab?.id == tabAId),
+          timeout: retargetBudget,
+          description: 'retarget to Tab A after closeTab($tabBId)',
+        );
+        log.dumpVt('4_03_after_close_tab_b', session.terminal);
+
+        if (harness.disconnectCount > 0 || !session.isConnected) {
+          log.log(
+            'assert_fail',
+            '[close-active-tab] session disconnected after closeTab($tabBId): '
+                'status=${session.status.name} disconnectCount=${harness.disconnectCount}',
+            extra: {'scenario': 'close-active-tab'},
+          );
+          fail(
+            'Session disconnected after closeTab($tabBId): '
+            'status=${session.status.name}, disconnectCount=${harness.disconnectCount}',
+          );
+        }
+
+        // Step 4: send `echo AFTER_CLOSE_OK\n` and measure the `3s + 4*RTT`
+        // budget strictly from the instant `sendText` is called.
+        final afterCloseBudget = env.responseBudget;
+        final t0 = DateTime.now();
+        final afterCloseDeadline = t0.add(afterCloseBudget);
+        session.sendText(_echoMarker('AFTER_CLOSE_OK'));
+
+        await _waitUntilDeadline(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(
+                activeScreenText(session.terminal),
+                'AFTER_CLOSE_OK',
+              ),
+          deadline: afterCloseDeadline,
+          description: 'AFTER_CLOSE_OK in conduit_vt within $afterCloseBudget',
+        );
+        log.dumpVt('4_04_after_close_ok', session.terminal);
+
+        final finalScreen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[close-active-tab] disconnectCount=${harness.disconnectCount} '
+              'active=${session.activeTab?.id} tabs=${session.tabs.length} '
+              'minTabs=${harness.minTabCountAfterAttach}',
+          extra: {
+            'scenario': 'close-active-tab',
+            'disconnect_count': harness.disconnectCount,
+            'active_tab': session.activeTab?.id,
+            'tab_a': tabAId,
+            'tab_count': session.tabs.length,
+            'min_tab_count': harness.minTabCountAfterAttach,
+            'has_after_close_ok': _vtHasMarker(finalScreen, 'AFTER_CLOSE_OK'),
+            'has_tab_b_mark': finalScreen.contains('TAB_B_MARK'),
+          },
+        );
+
+        expect(
+          harness.disconnectCount,
+          0,
+          reason: 'expected zero disconnects after initial connect',
+        );
+        expect(
+          session.status,
+          TerminalConnectionStatus.connected,
+          reason: 'session must remain connected',
+        );
+        expect(
+          session.activeTab?.id,
+          tabAId,
+          reason: 'active tab must converge back to Tab A ($tabAId)',
+        );
+        expect(
+          session.tabs.length,
+          1,
+          reason: 'tab count must be 1 after closing Tab B',
+        );
+        expect(
+          harness.minTabCountAfterAttach,
+          greaterThanOrEqualTo(1),
+          reason: 'tab count must never drop to 0',
+        );
+        expect(
+          _vtHasMarker(finalScreen, 'AFTER_CLOSE_OK'),
+          isTrue,
+          reason: 'AFTER_CLOSE_OK must appear in active conduit_vt screen',
+        );
+        expect(
+          finalScreen.contains('TAB_B_MARK'),
+          isFalse,
+          reason: 'TAB_B_MARK must be absent from the active screen',
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_close-active-tab', session.terminal);
+        log.log(
+          'assert_fail',
+          '[close-active-tab] $err',
+          extra: {'scenario': 'close-active-tab'},
+        );
+        rethrow;
+      } finally {
+        await harness.cleanupTabIfPresent(tabBId);
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 5: ctrl-recover
+  if (selected.contains('ctrl-recover')) {
+    test('ctrl-recover', () async {
       expect(
-        disconnectCount,
-        0,
-        reason: 'expected zero disconnects after initial connect',
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason: 'env.json must provide fault_ctrl_url for ctrl-recover',
       );
-      expect(
-        session.status,
-        TerminalConnectionStatus.connected,
-        reason: 'session must remain connected',
+      // Deliberate: reset the netfault profile to `clean` before connecting.
+      // A `drop` initial profile rejects every new connection at accept time,
+      // so the session could never attach to inject a fault MID-session as the
+      // card requires. This reset is intentional and means `ctrl-recover`
+      // never exercises the `slow` RTT profile — it starts on a clean link,
+      // then injects blackhole (8s) + TCP drop after PRE_FAULT_OK and asserts
+      // recovery from there.
+      try {
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/profile',
+          <String, Object?>{'profile': 'clean'},
+        );
+      } catch (_) {}
+      // Keep maxAutoReconnectAttempts: 0 so recovery must come from the
+      // embedded dial resume engine + TunnCtrlChannel's own backoff/re-open,
+      // not a silent SSH session teardown/reconnect.
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'ctrl-recover',
       );
-      expect(
-        session.activeTab?.id,
-        tabAId,
-        reason: 'active tab must converge back to Tab A ($tabAId)',
-      );
-      expect(
-        session.tabs.length,
-        1,
-        reason: 'tab count must be 1 after closing Tab B',
-      );
-      expect(
-        minTabCountAfterAttach,
-        greaterThanOrEqualTo(1),
-        reason: 'tab count must never drop to 0',
-      );
-      expect(
-        _hasOutputLine(finalScreen, 'AFTER_CLOSE_OK'),
-        isTrue,
-        reason: 'AFTER_CLOSE_OK must appear in active conduit_vt screen',
-      );
-      expect(
-        finalScreen.contains('TAB_B_MARK'),
-        isFalse,
-        reason: 'TAB_B_MARK must be absent from the active screen',
-      );
-    } on Object catch (err) {
-      log.log('assert_fail', err.toString());
-      rethrow;
-    } finally {
-      session.removeListener(onControllerChange);
-      await session.disconnect();
-      session.dispose();
-      roomController.dispose();
-    }
-  }, timeout: const Timeout(Duration(minutes: 2)));
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        session.sendText(_echoMarker('PRE_FAULT_OK'));
+        await _waitUntil(
+          () =>
+              _vtHasMarker(activeScreenText(session.terminal), 'PRE_FAULT_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'PRE_FAULT_OK before fault injection',
+        );
+        log.dumpVt('5_01_pre_fault', session.terminal);
+
+        final faultEventIndex = log.events.length;
+        log.log(
+          'step',
+          '[ctrl-recover] injecting 8s blackhole + TCP drop via ${env.faultCtrlUrl}',
+          extra: {'scenario': 'ctrl-recover'},
+        );
+        await _postFaultJson(env.faultCtrlUrl, '/profile', <String, Object?>{
+          'profile': 'blackhole',
+          'duration_ms': 8000,
+        });
+        await _postFaultJson(env.faultCtrlUrl, '/drop');
+
+        // Wait for the 8s blackhole window to elapse so recovery checks cannot
+        // match pre-blackhole state.
+        await Future<void>.delayed(const Duration(milliseconds: 8500));
+        final postBlackholeIndex = log.events.length;
+        session.refreshState();
+
+        bool hasCtrlRecovered() => log.events
+            .skip(faultEventIndex)
+            .any((e) => e.kind == 'ctrl_recovered');
+
+        bool hasPostBlackholeCtrlSuccess() => log.events
+            .skip(postBlackholeIndex)
+            .any(
+              (e) =>
+                  (e.kind == 'ctrl_req' &&
+                      (e.fields['op'] == 'state' || e.fields['op'] == 'tab') &&
+                      e.fields['ok'] == true) ||
+                  (e.kind == 'state_applied' && e.fields['source'] == 'ctrl'),
+            );
+
+        await _waitUntil(
+          () =>
+              session.status == TerminalConnectionStatus.disconnected ||
+              session.status == TerminalConnectionStatus.failed ||
+              (session.isConnected &&
+                  !session.isCtrlDegraded &&
+                  (hasCtrlRecovered() || hasPostBlackholeCtrlSuccess())),
+          timeout: const Duration(seconds: 30),
+          description: 'control channel recovery after 8s blackhole + drop',
+        );
+
+        expect(
+          session.isConnected,
+          isTrue,
+          reason:
+              'session must remain connected (status=${session.status.name}, '
+              'disconnectCount=${harness.disconnectCount})',
+        );
+        expect(
+          session.isCtrlDegraded,
+          isFalse,
+          reason: 'isCtrlDegraded must not remain stuck true after recovery',
+        );
+        expect(
+          hasCtrlRecovered() || hasPostBlackholeCtrlSuccess(),
+          isTrue,
+          reason:
+              'expected ctrl_recovered event or successful post-blackhole '
+              'ctrl state/tab operation',
+        );
+
+        session.sendText(_echoMarker('RECOVERED_OK'));
+        await _waitUntil(
+          () =>
+              _vtHasMarker(activeScreenText(session.terminal), 'RECOVERED_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'RECOVERED_OK in conduit_vt after ctrl recovery',
+        );
+        log.dumpVt('5_02_ctrl_recovered', session.terminal);
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[ctrl-recover] ctrlRecovered=${hasCtrlRecovered()} '
+              'postBlackholeCtrlOk=${hasPostBlackholeCtrlSuccess()} '
+              'isCtrlDegraded=${session.isCtrlDegraded} '
+              'hasRecoveredOk=${_vtHasMarker(screen, 'RECOVERED_OK')}',
+          extra: {
+            'scenario': 'ctrl-recover',
+            'ctrl_recovered': hasCtrlRecovered(),
+            'post_blackhole_ctrl_ok': hasPostBlackholeCtrlSuccess(),
+            'is_ctrl_degraded': session.isCtrlDegraded,
+            'has_recovered_ok': _vtHasMarker(screen, 'RECOVERED_OK'),
+            'disconnect_count': harness.disconnectCount,
+          },
+        );
+        expect(
+          _vtHasMarker(screen, 'RECOVERED_OK'),
+          isTrue,
+          reason: 'RECOVERED_OK must appear in active conduit_vt screen',
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_ctrl-recover', session.terminal);
+        log.log(
+          'assert_fail',
+          '[ctrl-recover] $err',
+          extra: {'scenario': 'ctrl-recover'},
+        );
+        rethrow;
+      } finally {
+        if (env.netProfile == 'clean' || env.netProfile == 'slow') {
+          try {
+            await _postFaultJson(
+              env.faultCtrlUrl,
+              '/profile',
+              <String, Object?>{'profile': env.netProfile},
+            );
+          } catch (_) {}
+        }
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
 }

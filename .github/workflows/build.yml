@@ -52,3 +52,38 @@ jobs:
         run: flutter analyze --no-fatal-infos
       - name: flutter test
         run: flutter test
+
+  # Manual-only, non-blocking cross-stack QA matrix (not a required check).
+  # Muxers (hc/rex/herdr/tuios) are not installed on stock ubuntu-latest, so
+  # QA_MUXERS=auto records explicit SKIPs and exits 0 for any missing muxer.
+  qa:
+    name: qa matrix (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: flutter pub get
+        working-directory: flutter
+        run: flutter pub get
+      - name: build tunn binaries
+        run: make build
+      - name: build libtunn.so
+        run: make dial-lib-linux
+      - name: run QA matrix
+        run: make qa QA_MUXERS=auto QA_NETS=clean,slow
+      - name: upload QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunn-qa-evidence
+          path: /tmp/tunn-qa/
+          if-no-files-found: ignore
