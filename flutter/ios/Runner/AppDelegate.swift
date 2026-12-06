@@ -94,12 +94,16 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
   private var pendingInitialNotification: [String: Any]?
   private var initialNotificationConsumed = false
 
+  /// The APNs environment reported to Dart must always agree with the
+  /// `aps-environment` entitlement Xcode signs: a sandbox token sent to the
+  /// production APNs (or vice versa) is rejected as `BadDeviceToken`. Deriving it
+  /// from `$(APS_ENVIRONMENT)` (surfaced as `TunnAPNsEnvironment` in Info.plist)
+  /// keeps the report and the entitlement on the same source of truth. `#if DEBUG`
+  /// is unusable here: `Runner`'s Debug/Profile configs carry no Swift
+  /// compilation condition, so it is false in every configuration.
   private var apnsEnvironment: String {
-    #if DEBUG
-      return "sandbox"
-    #else
-      return "prod"
-    #endif
+    let configured = Bundle.main.object(forInfoDictionaryKey: "TunnAPNsEnvironment") as? String
+    return configured == "development" ? "sandbox" : "prod"
   }
 
   func register(with registry: FlutterPluginRegistry) {

@@ -21,6 +21,8 @@
 		78F100142EC4000100C636F1 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100022EC4000100C636F1 /* PushKeychainStore.swift */; };
 		78F100152EC4000100C636F1 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100032EC4000100C636F1 /* NotificationService.swift */; };
 		78F100162EC4000100C636F1 /* AlertEnvelopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */; };
+		78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100022EC4000100C636F1 /* PushKeychainStore.swift */; };
+		78F100182EC4000100C636F1 /* PushKeychainStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */; };
 		78F100172EC4000100C636F1 /* NotificationService.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F100062EC4000100C636F1 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
@@ -87,6 +89,7 @@
 		78F100052EC4000100C636F1 /* NotificationService.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NotificationService.entitlements; sourceTree = "<group>"; };
 		78F100062EC4000100C636F1 /* NotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertEnvelopeTests.swift; sourceTree = "<group>"; };
+		78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushKeychainStoreTests.swift; sourceTree = "<group>"; };
 		78F100082EC4000100C636F1 /* Runner.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Runner.entitlements; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
@@ -122,6 +125,7 @@
 			children = (
 				331C807B294A618700263BE5 /* RunnerTests.swift */,
 				78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */,
+				78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -376,7 +380,9 @@
 			files = (
 				331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */,
 				78F100162EC4000100C636F1 /* AlertEnvelopeTests.swift in Sources */,
+				78F100182EC4000100C636F1 /* PushKeychainStoreTests.swift in Sources */,
 				78F100122EC4000100C636F1 /* PushAlert.swift in Sources */,
+				78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
