@@ -91,7 +91,9 @@ class _InAppAlertBannerState extends State<InAppAlertBanner>
     final prevAlert = oldWidget.alert;
 
     if (nextAlert != null) {
-      final isFreshEntry = prevAlert == null || _displayedAlert == null;
+      final isFreshEntry =
+          _displayedAlert == null ||
+          _animController.status == AnimationStatus.dismissed;
       _dismissedBySwipe = false;
       _displayedAlert = nextAlert;
       _displayedOverflowCount = widget.overflowCount;
@@ -319,9 +321,16 @@ class _AlertBannerCard extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(width: TunnSpace.sm),
-                              _CompactAlertStatusPill(
-                                label: pillLabel,
-                                color: displayColor,
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 96),
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: _CompactAlertStatusPill(
+                                    label: pillLabel,
+                                    color: displayColor,
+                                  ),
+                                ),
                               ),
                             ],
                           ),
@@ -349,34 +358,40 @@ class _AlertBannerCard extends StatelessWidget {
           if (overflowCount > 0)
             Padding(
               padding: const EdgeInsets.only(right: TunnSpace.sm),
-              child: Material(
-                color: Color.alphaBlend(
-                  displayColor.withValues(alpha: isDark ? 0.16 : 0.12),
-                  palette.panelFor(brightness),
-                ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(TunnRadius.pill),
-                  side: BorderSide(
-                    color: displayColor.withValues(alpha: 0.35),
-                    width: 1,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 52),
+                child: Material(
+                  color: Color.alphaBlend(
+                    displayColor.withValues(alpha: isDark ? 0.16 : 0.12),
+                    palette.panelFor(brightness),
                   ),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  key: const ValueKey('in-app-alert-overflow'),
-                  canRequestFocus: false,
-                  onTap: onTapOverflow,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 7,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(TunnRadius.pill),
+                    side: BorderSide(
+                      color: displayColor.withValues(alpha: 0.35),
+                      width: 1,
                     ),
-                    child: Text(
-                      '+$overflowCount',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: displayColor,
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    key: const ValueKey('in-app-alert-overflow'),
+                    canRequestFocus: false,
+                    onTap: onTapOverflow,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '+$overflowCount',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: displayColor,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
                       ),
                     ),
                   ),
