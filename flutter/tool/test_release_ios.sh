@@ -270,6 +270,11 @@ want "$repo/flutter/ios/Flutter/ReleaseSigning.xcconfig" "DRY_RUN prints the Rel
 want "TUNN_CODE_SIGN_STYLE = Manual" "DRY_RUN sets TUNN_CODE_SIGN_STYLE = Manual"
 want "CODE_SIGN_IDENTITY = Apple Distribution" "DRY_RUN sets CODE_SIGN_IDENTITY = Apple Distribution"
 want "TUNN_APP_PROFILE_SPECIFIER = $test_profile" "DRY_RUN sets TUNN_APP_PROFILE_SPECIFIER"
+if grep -q "TUNN_NSE_CODE_SIGN_STYLE = Automatic" "$work/manual.out"; then
+	ok "app-only DRY_RUN keeps the NotificationService on automatic signing"
+else
+	bad "app-only DRY_RUN did not keep the NotificationService on automatic signing"
+fi
 want "--export-options-plist=$manual_plist" "passes the generated manual plist to flutter build ipa"
 if [ -f "$manual_plist" ]; then
 	ok "the manual ExportOptions.plist is generated at run time"
@@ -332,6 +337,11 @@ if grep -q "TUNN_NSE_PROFILE_SPECIFIER = $test_nse_profile" "$work/manual-nse.ou
 else
 	bad "DRY_RUN did not set TUNN_NSE_PROFILE_SPECIFIER"
 fi
+if grep -q "TUNN_NSE_CODE_SIGN_STYLE = Manual" "$work/manual-nse.out"; then
+	ok "DRY_RUN sets TUNN_NSE_CODE_SIGN_STYLE = Manual when NSE profile is given"
+else
+	bad "DRY_RUN did not set TUNN_NSE_CODE_SIGN_STYLE = Manual"
+fi
 rm -f "$manual_plist"
 
 # --- 4e3. automatic path leaves ReleaseSigning.xcconfig untouched -----------
@@ -353,10 +363,17 @@ xcconfig_dir=$repo/flutter/ios/Flutter
 pbxproj=$repo/flutter/ios/Runner.xcodeproj/project.pbxproj
 # shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
 n_sign_style=$(grep -cF 'CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)";' "$pbxproj" || true)
-if [ "$n_sign_style" = 4 ]; then
-	ok "project.pbxproj has 4 CODE_SIGN_STYLE = \"\$(TUNN_CODE_SIGN_STYLE)\" configs"
+if [ "$n_sign_style" = 2 ]; then
+	ok "project.pbxproj has 2 CODE_SIGN_STYLE = \"\$(TUNN_CODE_SIGN_STYLE)\" configs (Runner Release/Profile)"
 else
-	bad "expected 4 CODE_SIGN_STYLE = \"\$(TUNN_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_sign_style"
+	bad "expected 2 CODE_SIGN_STYLE = \"\$(TUNN_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_sign_style"
+fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_nse_style=$(grep -cF 'CODE_SIGN_STYLE = "$(TUNN_NSE_CODE_SIGN_STYLE)";' "$pbxproj" || true)
+if [ "$n_nse_style" = 2 ]; then
+	ok "project.pbxproj has 2 CODE_SIGN_STYLE = \"\$(TUNN_NSE_CODE_SIGN_STYLE)\" configs (NotificationService Release/Profile)"
+else
+	bad "expected 2 CODE_SIGN_STYLE = \"\$(TUNN_NSE_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_nse_style"
 fi
 # shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
 n_app_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_APP_PROFILE_SPECIFIER)";' "$pbxproj" || true)
@@ -372,7 +389,7 @@ if [ "$n_nse_spec" = 2 ]; then
 else
 	bad "expected 2 TUNN_NSE_PROFILE_SPECIFIER entries in project.pbxproj, found $n_nse_spec"
 fi
-for k in TUNN_CODE_SIGN_STYLE TUNN_APP_PROFILE_SPECIFIER TUNN_NSE_PROFILE_SPECIFIER; do
+for k in TUNN_CODE_SIGN_STYLE TUNN_NSE_CODE_SIGN_STYLE TUNN_APP_PROFILE_SPECIFIER TUNN_NSE_PROFILE_SPECIFIER; do
 	if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$xcconfig_dir/SigningDefaults.xcconfig"; then
 		ok "SigningDefaults.xcconfig declares $k"
 	else

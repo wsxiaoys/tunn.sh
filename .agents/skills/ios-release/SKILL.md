@@ -109,8 +109,9 @@ installs it into `~/Library/MobileDevice/Provisioning Profiles/`, and drives
 `flutter/ios/Flutter/ReleaseSigning.xcconfig` (included by `Debug.xcconfig` and
 `Release.xcconfig`, removed when the run ends) that pins
 `CODE_SIGN_STYLE`/specifier per target so `xcodebuild archive` signs manually
-(`project.pbxproj` sets `CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"`, because
-a plain xcconfig assignment loses to the pbxproj's own setting), and exports
+(`project.pbxproj` sets `CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"` for the app
+and `"$(TUNN_NSE_CODE_SIGN_STYLE)"` for the extension, because a plain xcconfig
+assignment loses to the pbxproj's own setting), and exports
 with a generated `signingStyle=manual` plist. The manual plist is written at run
 time into `flutter/build/ios/`; `flutter/ios/ExportOptions.plist` (automatic) is
 left untouched. `TUNN_IOS_PROFILE_UUID` is optional: when set, the profile
@@ -119,8 +120,10 @@ resolved by name. To also sign the `NotificationService` app extension manually,
 set `TUNN_IOS_NSE_PROFILE_NAME` (and optionally `TUNN_IOS_NSE_PROFILE_UUID`);
 the script resolves-or-creates that profile for `<bundle>.NotificationService`,
 writes its specifier into `ReleaseSigning.xcconfig`, and adds a second entry to
-the generated manual plist. All four variables are operator values — unset by
-default, never committed.
+the generated manual plist. The extension is only forced to manual signing when
+that profile is given, so an app-only run leaves it on Xcode automatic signing
+(and never Manual with an empty specifier). All four variables are operator
+values — unset by default, never committed.
 
 **No login, but the keychain still asks.** Removing the Apple-ID login does not
 remove macOS's per-key authorization, and an operator *will* be prompted unless it

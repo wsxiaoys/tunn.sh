@@ -574,12 +574,19 @@ explain_export_failure() {
 # archive pass. Removed on exit by the staging trap above.
 # CODE_SIGN_STYLE = Manual is inert on its own (project.pbxproj's own setting
 # overrides a base xcconfig) and is kept only to match intent;
-# TUNN_CODE_SIGN_STYLE is the key that actually takes effect.
+# TUNN_CODE_SIGN_STYLE / TUNN_NSE_CODE_SIGN_STYLE are the keys that actually
+# take effect, per target. The NSE style follows its profile: an app-only release
+# (no TUNN_IOS_NSE_PROFILE_NAME) leaves the NotificationService target on Xcode
+# automatic signing rather than forcing Manual with an empty specifier.
 write_signing_xcconfig() {
 	app_profile=$1
 	ext_profile=${2:-}
+	nse_style=Automatic
+	if [ -n "$ext_profile" ]; then
+		nse_style=Manual
+	fi
 	if [ "$dry_run" = 1 ]; then
-		echo "release-ios: DRY_RUN: write $generated_signing (TUNN_CODE_SIGN_STYLE = Manual, CODE_SIGN_IDENTITY = Apple Distribution, TUNN_APP_PROFILE_SPECIFIER = $app_profile, TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile})"
+		echo "release-ios: DRY_RUN: write $generated_signing (TUNN_CODE_SIGN_STYLE = Manual, CODE_SIGN_IDENTITY = Apple Distribution, TUNN_APP_PROFILE_SPECIFIER = $app_profile, TUNN_NSE_CODE_SIGN_STYLE = $nse_style, TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile})"
 		return 0
 	fi
 	cat > "$generated_signing" <<EOF
@@ -589,6 +596,7 @@ CODE_SIGN_STYLE = Manual
 TUNN_CODE_SIGN_STYLE = Manual
 CODE_SIGN_IDENTITY = Apple Distribution
 TUNN_APP_PROFILE_SPECIFIER = $app_profile
+TUNN_NSE_CODE_SIGN_STYLE = $nse_style
 TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile}
 EOF
 }
