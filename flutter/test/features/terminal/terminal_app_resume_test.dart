@@ -77,14 +77,21 @@ class _EmittingTerminalSession implements SshTerminalSession {
 
 class _MuxerAuxSession extends _EmittingTerminalSession
     implements SshSessionAux {
-  _MuxerAuxSession({this.state});
+  _MuxerAuxSession({this.state, this.fetchStateGate});
 
   TermState? state;
+  Future<void>? fetchStateGate;
 
   @override
   Future<TermState?> fetchState({
     Duration timeout = const Duration(seconds: 4),
-  }) async => state;
+  }) async {
+    final gate = fetchStateGate;
+    if (gate != null) {
+      await gate;
+    }
+    return state;
+  }
 
   @override
   Future<TermState?> tabAction(
@@ -719,7 +726,7 @@ void main() {
         expect(controller.isReconnecting, isTrue);
 
         // Wait for auto-reconnect to connect sessions[1].
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await _waitUntil(() => sessions.length == 2);
         expect(sessions.length, 2);
         expect(controller.status, TerminalConnectionStatus.connected);
 
@@ -831,7 +838,8 @@ void main() {
 
         // 3rd silent reconnect: split preamble that enters alt-screen in chunk
         // 1 (`\x1b[?1049h\x1b[2`) and finishes `CSI 2 J` in chunk 2 must stay
-        // in alt-screen while clearing pre-reconnect main-buffer scrollback.
+        // in alt-screen while clearing pre-reconnect main-buffer scrollback
+        // AND viewport.
         sessions[2].alive = false;
         await controller.handleAppResumed();
         expect(sessions.length, 4);
@@ -844,10 +852,266 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(controller.terminal.isUsingAltBuffer, isTrue);
         expect(controller.terminal.mainBuffer.scrollBack, 0);
+        final mainAfterAlt = _bufferText(controller.terminal.mainBuffer);
+        expect(mainAfterAlt, isNot(contains('LOGO-BANNER')));
+        expect(mainAfterAlt, isNot(contains('SCROLLBACK-LINE-30')));
         expect(
           _bufferText(controller.terminal.altBuffer),
           contains('ALT-REPLAY-BODY'),
         );
+
+        // 4th silent reconnect: unterminated OSC aborted by `CSI 2 J` must
+        // still detect `CSI 2 J` and clear stale scrollback.
+        sessions[3].emitStdout('\x1b[?1049l$replay');
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
+          1,
+        );
+
+        sessions[3].alive = false;
+        await controller.handleAppResumed();
+        expect(sessions.length, 5);
+
+        sessions[4].emitStdout('\x1b]0;unterminated\x1b[2J\x1b[H$replay');
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
+          1,
+        );
+        expect(
+          _countOccurrences(
+            _terminalText(controller.terminal),
+            'SCROLLBACK-LINE-01',
+          ),
+          1,
+        );
+      },
+    );
+
+    test(
+      'fetchState resolving muxer between split alt-screen preamble chunks preserves alt-screen and parser state',
+      () async {
+        const rexState = TermState(
+          muxer: 'rex',
+          tabs: [TerminalTab(id: 'block:1', title: 'vim', active: true)],
+        );
+        final initialGate = Completer<void>();
+        final reconnectGate = Completer<void>();
+        final sessions = <_MuxerAuxSession>[];
+        final repository = CountingTerminalRepository((count) {
+          final session = _MuxerAuxSession(
+            state: rexState,
+            fetchStateGate: count == 0
+                ? initialGate.future
+                : reconnectGate.future,
+          );
+          sessions.add(session);
+          return session;
+        });
+        final controller = TerminalSessionController(
+          host: buildHost('race-split-alt'),
+          repository: repository,
+          statePollInterval: const Duration(minutes: 5),
+          cpuWarmupDelay: const Duration(minutes: 5),
+        );
+        addTearDown(() {
+          if (!initialGate.isCompleted) initialGate.complete();
+          if (!reconnectGate.isCompleted) reconnectGate.complete();
+          controller.dispose();
+        });
+
+        await controller.connect();
+        // Initial connection drops before fetchState ever resolves, so hadMuxer
+        // is still false when the silent reconnect begins.
+        sessions[0].emitStdout(_buildScrollbackReplay());
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.terminal.mainBuffer.scrollBack, greaterThan(0));
+
+        sessions[0].alive = false;
+        await controller.handleAppResumed();
+        expect(sessions.length, 2);
+
+        // Chunk 1 enters alt-screen and starts a split CSI 2 J.
+        sessions[1].emitStdout('\x1b[?1049h\x1b[2');
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.terminal.isUsingAltBuffer, isTrue);
+
+        // Now fetchState resolves muxer: 'rex' BETWEEN chunk 1 and chunk 2!
+        reconnectGate.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.muxer, 'rex');
+
+        // Chunk 2 finishes `CSI 2 J` and renders alt-screen replay.
+        sessions[1].emitStdout('J\x1b[HALT-REPLAY-BODY');
+        await Future<void>.delayed(Duration.zero);
+
+        expect(controller.terminal.isUsingAltBuffer, isTrue);
+        expect(controller.terminal.mainBuffer.scrollBack, 0);
+        final mainText = _bufferText(controller.terminal.mainBuffer);
+        expect(mainText, isNot(contains('LOGO-BANNER')));
+        expect(mainText, isNot(contains('SCROLLBACK-LINE-30')));
+
+        final altText = _bufferText(controller.terminal.altBuffer);
+        expect(altText, contains('ALT-REPLAY-BODY'));
+        expect(altText, isNot(contains('JALT-REPLAY-BODY')));
+      },
+    );
+
+    test(
+      'fetchState resolving hc muxer between control-only chunk 1 and raw history chunk 2 resets without duplicating',
+      () async {
+        const hcState = TermState(
+          muxer: 'hc',
+          tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+        );
+        final initialGate = Completer<void>();
+        final reconnectGate = Completer<void>();
+        final sessions = <_MuxerAuxSession>[];
+        final repository = CountingTerminalRepository((count) {
+          final session = _MuxerAuxSession(
+            state: hcState,
+            fetchStateGate: count == 0
+                ? initialGate.future
+                : reconnectGate.future,
+          );
+          sessions.add(session);
+          return session;
+        });
+        final controller = TerminalSessionController(
+          host: buildHost('race-hc-osc'),
+          repository: repository,
+          statePollInterval: const Duration(minutes: 5),
+          cpuWarmupDelay: const Duration(minutes: 5),
+        );
+        addTearDown(() {
+          if (!initialGate.isCompleted) initialGate.complete();
+          if (!reconnectGate.isCompleted) reconnectGate.complete();
+          controller.dispose();
+        });
+
+        final replay = _buildScrollbackReplay();
+
+        await controller.connect();
+        sessions[0].emitStdout(replay);
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
+          1,
+        );
+
+        sessions[0].alive = false;
+        await controller.handleAppResumed();
+        expect(sessions.length, 2);
+
+        // Chunk 1 is control-only (OSC title) while hadMuxer is still false.
+        sessions[1].emitStdout('\x1b]0;tab\x07');
+        await Future<void>.delayed(Duration.zero);
+
+        // fetchState resolves muxer: 'hc' before chunk 2 arrives.
+        reconnectGate.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.muxer, 'hc');
+
+        // Chunk 2 emits raw history with no CSI 2 J.
+        sessions[1].emitStdout(replay);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(
+          _countOccurrences(_terminalText(controller.terminal), 'LOGO-BANNER'),
+          1,
+        );
+        expect(
+          _countOccurrences(
+            _terminalText(controller.terminal),
+            'SCROLLBACK-LINE-01',
+          ),
+          1,
+        );
+        expect(
+          _countOccurrences(
+            _terminalText(controller.terminal),
+            'SCROLLBACK-LINE-30',
+          ),
+          1,
+        );
+      },
+    );
+
+    test(
+      'dropped session mid-OSC and mid-CSI does not corrupt output after silent or manual reconnect',
+      () async {
+        // 1. Plain shell silent reconnect after mid-OSC and mid-CSI drops.
+        final plainSessions = <_EmittingTerminalSession>[];
+        final plainController = TerminalSessionController(
+          host: buildHost('parser-reset-plain'),
+          repository: CountingTerminalRepository((_) {
+            final s = _EmittingTerminalSession();
+            plainSessions.add(s);
+            return s;
+          }),
+        );
+        addTearDown(plainController.dispose);
+
+        await plainController.connect();
+        plainSessions[0].emitStdout('BEFORE-OSC\r\n\x1b]0;partial');
+        await Future<void>.delayed(Duration.zero);
+
+        plainSessions[0].alive = false;
+        await plainController.handleAppResumed();
+        plainSessions[1].emitStdout('AFTER-OSC\r\n\x1b[1');
+        await Future<void>.delayed(Duration.zero);
+
+        expect(_terminalText(plainController.terminal), contains('BEFORE-OSC'));
+        expect(_terminalText(plainController.terminal), contains('AFTER-OSC'));
+
+        // Silent reconnect after mid-CSI drop (`\x1b[1`).
+        plainSessions[1].alive = false;
+        await plainController.handleAppResumed();
+        plainSessions[2].emitStdout('mAFTER-CSI\r\n');
+        await Future<void>.delayed(Duration.zero);
+        expect(_terminalText(plainController.terminal), contains('mAFTER-CSI'));
+
+        // Manual reconnect after mid-OSC drop resets both parser and buffer.
+        plainSessions[2].emitStdout('\x1b]0;stuck-before-manual');
+        await Future<void>.delayed(Duration.zero);
+        await plainController.reconnect();
+        plainSessions[3].emitStdout('MANUAL-FRESH\r\n');
+        await Future<void>.delayed(Duration.zero);
+        final manualText = _terminalText(plainController.terminal);
+        expect(manualText, contains('MANUAL-FRESH'));
+        expect(manualText, isNot(contains('BEFORE-OSC')));
+
+        // 2. hc muxer silent reconnect after mid-OSC drop.
+        const hcState = TermState(
+          muxer: 'hc',
+          tabs: [TerminalTab(id: 't1', title: 'shell', active: true)],
+        );
+        final hcSessions = <_MuxerAuxSession>[];
+        final hcController = TerminalSessionController(
+          host: buildHost('parser-reset-hc'),
+          repository: CountingTerminalRepository((_) {
+            final s = _MuxerAuxSession(state: hcState);
+            hcSessions.add(s);
+            return s;
+          }),
+          statePollInterval: const Duration(minutes: 5),
+          cpuWarmupDelay: const Duration(minutes: 5),
+        );
+        addTearDown(hcController.dispose);
+
+        await hcController.connect();
+        await Future<void>.delayed(Duration.zero);
+        hcSessions[0].emitStdout('OLD-HC-LINE\r\n\x1b]0;partial');
+        await Future<void>.delayed(Duration.zero);
+
+        hcSessions[0].alive = false;
+        await hcController.handleAppResumed();
+        hcSessions[1].emitStdout('FRESH-HC-REPLAY\r\n');
+        await Future<void>.delayed(Duration.zero);
+        final hcText = _terminalText(hcController.terminal);
+        expect(hcText, contains('FRESH-HC-REPLAY'));
+        expect(hcText, isNot(contains('OLD-HC-LINE')));
       },
     );
 
@@ -929,7 +1193,14 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        sessions[0].emitStdout('SENTINEL-BUFFER\r\n\$ ');
+        // Push SENTINEL-BUFFER into scrollback above the 24-row viewport so a
+        // later in-session `clear` (`CSI 2 J`) proves scrollback stays intact.
+        final preScrollback = StringBuffer('SENTINEL-BUFFER\r\n');
+        for (var i = 1; i <= 26; i += 1) {
+          preScrollback.write('shell-line-$i\r\n');
+        }
+        preScrollback.write('\$ ');
+        sessions[0].emitStdout(preScrollback.toString());
         await Future<void>.delayed(Duration.zero);
         expect(_terminalText(controller.terminal), contains('SENTINEL-BUFFER'));
 
@@ -943,6 +1214,13 @@ void main() {
         final text = _terminalText(controller.terminal);
         expect(text, contains('SENTINEL-BUFFER'));
         expect(text, contains('Last login: Mon Dec 6 12:00:00'));
+
+        // A later `clear` (`\x1b[2J\x1b[H`) sent after the login banner must
+        // NOT trigger a silent-reconnect fullReset or wipe SENTINEL-BUFFER
+        // from scrollback.
+        sessions[1].emitStdout('\x1b[2J\x1b[H\$ ');
+        await Future<void>.delayed(Duration.zero);
+        expect(_terminalText(controller.terminal), contains('SENTINEL-BUFFER'));
       },
     );
 
@@ -999,6 +1277,19 @@ void main() {
       },
     );
   });
+}
+
+Future<void> _waitUntil(
+  bool Function() predicate, {
+  Duration timeout = const Duration(seconds: 2),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!predicate()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out waiting for condition');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
 }
 
 String _bufferText(Buffer buffer) {

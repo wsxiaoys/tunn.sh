@@ -256,6 +256,13 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   bool reflowEnabled;
 
+  /// Drops any buffered incomplete escape sequence in the VT parser queue.
+  ///
+  /// Call this at transport boundaries (e.g. before a new SSH connection starts
+  /// streaming) so a dropped session that ended mid-OSC or mid-CSI cannot
+  /// swallow or corrupt output from the replacement session.
+  void resetParser() => _parser.reset();
+
   /// Writes the data from the underlying program to the terminal. Calling this
   /// updates the states of the terminal and emits events such as [onBell] or
   /// [onTitleChange] when the escape sequences in [data] request it.
@@ -539,6 +546,9 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   @override
   void fullReset() {
+    if (!_inWrite) {
+      _parser.reset();
+    }
     softReset();
     _precedingCodepoint = 0;
     _lineFeedMode = false;
