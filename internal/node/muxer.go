@@ -195,7 +195,8 @@ func asUnitFallbacker(m Muxer) unitFallbacker {
 // client already follows focus).
 type attachRetargeter interface {
 	// retargetCmd returns the attach command to (re)exec for this query's
-	// session after its focus has moved. It is called only for "select".
+	// session after its focus has moved. It is called for "select", "new",
+	// and "close".
 	retargetCmd(ctx context.Context, q muxQuery) string
 }
 

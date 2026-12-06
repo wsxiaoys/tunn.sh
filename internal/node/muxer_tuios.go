@@ -100,6 +100,7 @@ func tuiosPaneViewCmd(shell, window string) string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
+			keep = args[:i]
 			break
 		}
 		if tuiosValueFlag(a) {
