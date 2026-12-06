@@ -59,10 +59,13 @@ type session struct {
 	// client repaints to the focused unit without dropping the SSH session.
 	// attachRetarget is that provider (nil otherwise). attachIn is the current
 	// attach child's input sink (ptmx or stdin pipe) fed by runAttach's single
-	// pumpAttachInput goroutine. All guarded by mu.
+	// pumpAttachInput goroutine. attachCmd is the command currently running
+	// (or about to start) in runAttach, so tabAction skips needless restarts
+	// when the focused unit has not changed. All guarded by mu.
 	attachSwitch   chan string
 	attachRetarget attachRetargeter
 	attachIn       io.WriteCloser
+	attachCmd      string
 
 	// closing and closingDone coordinate tabAction("close") with runProto:
 	// killing the active unit can close its stream before CloseTab returns and
@@ -810,7 +813,11 @@ func (s *session) run(cmd *exec.Cmd) {
 // single session-lifetime input pump writing to s.attachIn.
 func (s *session) serveCmd(cmd *exec.Cmd, readInput bool) error {
 	s.mu.Lock()
-	p := s.pty
+	var p *ptyRequest
+	if s.pty != nil {
+		cp := *s.pty
+		p = &cp
+	}
 	agentSock := s.agentSock
 	cmd.Env = buildEnv(s.env, p, agentSock, s.addrConn())
 	s.mu.Unlock()
@@ -871,12 +878,14 @@ func (s *session) runAttach(cmdStr string) {
 		return
 	}
 	s.attachSwitch = switchCh
+	s.attachCmd = cmdStr
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		s.attachSwitch = nil
 		s.attachRetarget = nil
 		s.attachIn = nil
+		s.attachCmd = ""
 		s.mu.Unlock()
 	}()
 
@@ -920,6 +929,7 @@ func (s *session) awaitAttachRetarget(switchCh <-chan string) (next string, reta
 		if !hangingUp {
 			select {
 			case next = <-switchCh:
+				s.attachCmd = next
 				s.mu.Unlock()
 				return next, true, false
 			default:
@@ -1169,14 +1179,21 @@ func (s *session) tabAction(req tabRequest) error {
 	}
 	queuedAttach := false
 	if attachCmd != "" && s.attachSwitch != nil {
-		// Replace any pending restart so runAttach wakes with an empty PTY
-		// and re-execs the attach command on the newly focused unit.
-		select {
-		case <-s.attachSwitch:
-		default:
+		// Only restart when the resolved attach target actually changed or a
+		// restart is already in flight. Skipping no-op restarts (e.g. closing
+		// a non-active tab or selecting the already-focused tab) avoids
+		// tearing down and re-attaching tuios pane-view, which would trigger a
+		// shrink/grow SIGWINCH cycle that makes readline erase recent output.
+		if len(s.attachSwitch) > 0 || attachCmd != s.attachCmd {
+			// Replace any pending restart so runAttach wakes with an empty PTY
+			// and re-execs the attach command on the newly focused unit.
+			select {
+			case <-s.attachSwitch:
+			default:
+			}
+			s.attachSwitch <- attachCmd
+			queuedAttach = true
 		}
-		s.attachSwitch <- attachCmd
-		queuedAttach = true
 	}
 	cmd := s.cmd
 	if req.Action == "close" {
@@ -1253,6 +1270,7 @@ func (s *session) resizePixels(cols, rows, width, height uint32) {
 	if cols == 0 || rows == 0 {
 		return
 	}
+	s.ptmxMu.RLock()
 	s.mu.Lock()
 	if s.pty != nil {
 		s.pty.Cols, s.pty.Rows = cols, rows
@@ -1269,6 +1287,7 @@ func (s *session) resizePixels(cols, rows, width, height uint32) {
 			Y:    uint16(height),
 		})
 	}
+	s.ptmxMu.RUnlock()
 	if ps != nil {
 		cellW, cellH := cellPixelSize(cols, rows, width, height)
 		if pr, ok := ps.(protoPixelResizer); ok && cellW > 0 && cellH > 0 {
