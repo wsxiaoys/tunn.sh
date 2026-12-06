@@ -787,54 +787,40 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
         SafeArea(
           top: false,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
             child: Row(
               children: [
-                Flexible(
-                  child: _QuickLaunchButton(
-                    key: terminalTabSelectorQuickAgentKey,
-                    harness: defaultAgent.harness,
-                    label: defaultAgent.label,
-                    palette: palette,
-                    brightness: brightness,
-                    onTap: () => _launch(
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: _QuickLaunchButton(
+                      key: terminalTabSelectorQuickAgentKey,
                       harness: defaultAgent.harness,
-                      workspace: _quickLaunchWorkspace(),
+                      label: defaultAgent.label,
+                      palette: palette,
+                      brightness: brightness,
+                      onTap: () => _launch(
+                        harness: defaultAgent.harness,
+                        workspace: _quickLaunchWorkspace(),
+                      ),
                     ),
                   ),
                 ),
-                const Spacer(),
-                TextButton(
+                const SizedBox(width: 8),
+                IconButton(
                   key: terminalTabSelectorNewTabKey,
+                  tooltip: _supportsCwd ? 'New tab in folder' : 'New tab',
                   onPressed: () =>
                       _openNewTabView(workspace: _quickLaunchWorkspace()),
-                  style: TextButton.styleFrom(
-                    foregroundColor: foreground,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    minimumSize: const Size(0, 36),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  color: foreground,
+                  iconSize: 20,
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 36,
+                    minHeight: 36,
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _supportsCwd ? 'New in…' : 'New…',
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      Icon(
-                        Icons.chevron_right_rounded,
-                        size: 18,
-                        color: muted,
-                      ),
-                    ],
-                  ),
+                  icon: const Icon(Icons.add_rounded),
                 ),
               ],
             ),
