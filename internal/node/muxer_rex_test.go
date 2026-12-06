@@ -126,8 +126,14 @@ func newFakeRexServer(t *testing.T) *fakeRexServer {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sockPath := filepath.Join(dir, "s.sock")
+	return newFakeRexServerAt(t, filepath.Join(dir, "s.sock"))
+}
 
+func newFakeRexServerAt(t *testing.T, sockPath string) *fakeRexServer {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll %s: %v", filepath.Dir(sockPath), err)
+	}
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix %s: %v", sockPath, err)
@@ -2009,4 +2015,273 @@ func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
 	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
 		t.Errorf("nil status did not clear lastMsg: %+v", tabs[0].Status)
 	}
+}
+
+func withRexRunUserDir(t *testing.T, dir string) {
+	t.Helper()
+	prev := rexRunUserDir
+	rexRunUserDir = func() string { return dir }
+	t.Cleanup(func() { rexRunUserDir = prev })
+}
+
+func withRexSystemdScope(t *testing.T, allow bool) {
+	t.Helper()
+	prev := rexCanUseSystemdScope
+	rexCanUseSystemdScope = func() bool { return allow }
+	t.Cleanup(func() { rexCanUseSystemdScope = prev })
+}
+
+func newColdRexEnv(t *testing.T) (xdgDir, sockPath string) {
+	t.Helper()
+	xdgDir, err := os.MkdirTemp("/tmp", "rex-cold-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(xdgDir) })
+	withRexRunUserDir(t, "")
+	withEnviron(t, []string{
+		"XDG_RUNTIME_DIR=" + xdgDir,
+		"XDG_STATE_HOME=" + filepath.Join(xdgDir, "state"),
+		"HOME=" + filepath.Join(xdgDir, "home"),
+	})
+	return xdgDir, filepath.Join(xdgDir, "rex", "server.sock")
+}
+
+// TestRexEnsureSocket covers socket reuse, explicit REX_SERVER suppression,
+// systemd transient scope launch, and fallback to direct `rex server start`.
+func TestRexEnsureSocket(t *testing.T) {
+	wantScopeCmd := []string{
+		"systemd-run", "--user", "--scope", "--quiet", "--collect",
+		"--description=rex server", "--", "rex", "server", "start",
+	}
+	wantDirectCmd := []string{"rex", "server", "start"}
+
+	t.Run("existing socket runs no command", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		_ = newFakeRexServerAt(t, sockPath)
+		withRexSystemdScope(t, true)
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		got, err := rexEnsureSocket(context.Background())
+		if err != nil || got != sockPath {
+			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+	})
+
+	t.Run("explicit REX_SERVER does not autostart", func(t *testing.T) {
+		withRexRunUserDir(t, "")
+		withRexSystemdScope(t, true)
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			t.Fatalf("unexpected start command with REX_SERVER set: %s %v", name, args)
+			return nil, errors.New("unexpected")
+		})
+
+		// Non-local / unparseable REX_SERVER returns error without starting.
+		withEnviron(t, []string{"REX_SERVER=ssh://example/rex.sock"})
+		if got, err := rexEnsureSocket(context.Background()); err == nil || got != "" {
+			t.Fatalf("rexEnsureSocket(remote) = (%q, %v), want error", got, err)
+		}
+
+		// Explicit missing unix socket path returns the path without starting.
+		missing := filepath.Join(t.TempDir(), "missing.sock")
+		withEnviron(t, []string{"REX_SERVER=unix://" + missing})
+		if got, err := rexEnsureSocket(context.Background()); err != nil || got != missing {
+			t.Fatalf("rexEnsureSocket(missing unix) = (%q, %v), want (%q, nil)", got, err, missing)
+		}
+	})
+
+	t.Run("uses systemd-run scope when available", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		withRexSystemdScope(t, true)
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			_ = newFakeRexServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		got, err := rexEnsureSocket(context.Background())
+		if err != nil || got != sockPath {
+			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{wantScopeCmd}) {
+			t.Fatalf("commands = %#v, want %#v", cmds, [][]string{wantScopeCmd})
+		}
+	})
+
+	t.Run("falls back to rex server start when systemd-run fails", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		withRexSystemdScope(t, true)
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			if name == "systemd-run" {
+				return nil, errors.New("scope failed")
+			}
+			_ = newFakeRexServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		got, err := rexEnsureSocket(context.Background())
+		if err != nil || got != sockPath {
+			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+		want := [][]string{wantScopeCmd, wantDirectCmd}
+		if !reflect.DeepEqual(cmds, want) {
+			t.Fatalf("commands = %#v, want %#v", cmds, want)
+		}
+	})
+
+	t.Run("does not fall back when systemd-run fails after socket appeared", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		withRexSystemdScope(t, true)
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			_ = newFakeRexServerAt(t, sockPath)
+			return nil, errors.New("nonzero exit after start")
+		})
+
+		got, err := rexEnsureSocket(context.Background())
+		if err != nil || got != sockPath {
+			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{wantScopeCmd}) {
+			t.Fatalf("commands = %#v, want %#v", cmds, [][]string{wantScopeCmd})
+		}
+	})
+
+	t.Run("runs rex server start directly when systemd scope unavailable", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		withRexSystemdScope(t, false)
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			_ = newFakeRexServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		got, err := rexEnsureSocket(context.Background())
+		if err != nil || got != sockPath {
+			t.Fatalf("rexEnsureSocket = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{wantDirectCmd}) {
+			t.Fatalf("commands = %#v, want %#v", cmds, [][]string{wantDirectCmd})
+		}
+	})
+}
+
+// TestRexColdStartEnsureAttachAndNewTab verifies that cold-starting rex uses
+// rexEnsureSocket (`rex server start`) instead of `rex new`, preserving
+// restored sessions without spawning an extra one while still creating a block
+// on an empty server or via NewTab.
+func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
+	t.Run("ensureAttachUnit preserves restored blocks without creating extra session", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		withRexSystemdScope(t, false)
+		var fs *fakeRexServer
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			fs = newFakeRexServerAt(t, sockPath)
+			fs.addSession(&fakeRexSession{
+				SessionID: "session:restored",
+				Label:     "restored",
+				Blocks:    []*fakeRexBlock{{BlockID: "block:restored-1", Label: "shell"}},
+			})
+			return nil, nil
+		})
+
+		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "rex attach"})
+		if err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"rex", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[rex server start]]", cmds)
+		}
+		if fs == nil {
+			t.Fatal("fake server was not started")
+		}
+		for _, c := range fs.recordedCalls() {
+			if c.Method == "session.create" || c.Method == "session.new_window" {
+				t.Errorf("unexpected create RPC %s on restored server", c.Method)
+			}
+		}
+	})
+
+	t.Run("ensureAttachUnit creates one session when cold-started server is empty", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		withRexSystemdScope(t, false)
+		var fs *fakeRexServer
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			fs = newFakeRexServerAt(t, sockPath)
+			return nil, nil
+		})
+
+		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), muxQuery{shell: "rex attach"})
+		if err != nil || got != "" {
+			t.Fatalf("ensureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
+		}
+		if !reflect.DeepEqual(cmds, [][]string{{"rex", "server", "start"}}) {
+			t.Fatalf("commands = %#v, want [[rex server start]]", cmds)
+		}
+		if fs == nil {
+			t.Fatal("fake server was not started")
+		}
+		var sawCreate bool
+		for _, c := range fs.recordedCalls() {
+			if c.Method == "session.create" {
+				sawCreate = true
+			}
+		}
+		if !sawCreate {
+			t.Errorf("expected session.create on empty server; calls=%v", fs.recordedCalls())
+		}
+	})
+
+	t.Run("NewTab cold-starts server via rexEnsureSocket and creates tab via rexHub", func(t *testing.T) {
+		_, sockPath := newColdRexEnv(t)
+		workDir := t.TempDir()
+		withRexSystemdScope(t, true)
+		var fs *fakeRexServer
+		var cmds [][]string
+		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
+			cmds = append(cmds, append([]string{name}, args...))
+			fs = newFakeRexServerAt(t, sockPath)
+			fs.newBlockIDs = []string{"block:cold-1"}
+			return nil, nil
+		})
+
+		got, err := (rexMuxer{}).NewTab(context.Background(), muxQuery{shell: "rex attach"}, NewTabOpts{
+			Cwd:     workDir,
+			Harness: "claude",
+		})
+		if err != nil || got != "block:cold-1" {
+			t.Fatalf("NewTab = (%q, %v), want (block:cold-1, nil)", got, err)
+		}
+		wantCmd := [][]string{{
+			"systemd-run", "--user", "--scope", "--quiet", "--collect",
+			"--description=rex server", "--", "rex", "server", "start",
+		}}
+		if !reflect.DeepEqual(cmds, wantCmd) {
+			t.Fatalf("commands = %#v, want %#v", cmds, wantCmd)
+		}
+		if fs == nil {
+			t.Fatal("fake server was not started")
+		}
+		var sawCreate bool
+		for _, c := range fs.recordedCalls() {
+			if c.Method == "session.create" {
+				sawCreate = true
+			}
+		}
+		if !sawCreate {
+			t.Errorf("expected session.create via rexHub; calls=%v", fs.recordedCalls())
+		}
+	})
 }

@@ -30,20 +30,17 @@ func (rexMuxer) Name() string { return "rex" }
 // and opens an in-process WebSocket stream instead of exec'ing the CLI.
 func (rexMuxer) AttachCmd() string { return "rex attach" }
 
-// ensureAttachUnit implements attachUnitEnsurer: scopes to the target session
+// ensureAttachUnit implements attachUnitEnsurer: ensures a local rex server is
+// running (starting it once via `rex server start` through rexEnsureSocket when
+// no socket exists and REX_SERVER is unset) and scopes to the target session
 // (`rexSessionFlag(q.shell)`, or the first session when unset — matching
 // rexResolveTarget). When there are no sessions at all, it creates one via
 // session.create; when the target session exists with zero blocks, it opens an
 // unfocused window via session.new_window so an interactive proto attach has a
-// block to open. When no local rex server socket exists yet (and REX_SERVER is
-// unset), it falls back to `rex new` so rex can autostart its server. Always
-// returns "" because rex attaches in-process.
+// block to open. Always returns "" because rex attaches in-process.
 func (rexMuxer) ensureAttachUnit(ctx context.Context, q muxQuery) (string, error) {
-	sock, err := rexSocketPath()
+	sock, err := rexEnsureSocket(ctx)
 	if err != nil {
-		if envLookup("REX_SERVER") == "" {
-			_ = runMuxer(ctx, "rex", "new")
-		}
 		return "", nil
 	}
 	_ = rexHubFor(sock).EnsureAttachUnit(ctx, q)
@@ -289,46 +286,22 @@ func (rexMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, err
 }
 
 // NewTab starts a new unfocused terminal window via rexHub (`session.new_window`
-// or `session.create`), falling back to `rex new --json` only when no local rex
-// server socket exists yet so rex can autostart its server.
+// or `session.create`), starting the local rex server once via
+// `rex server start` (through rexEnsureSocket) when no socket exists yet and
+// REX_SERVER is unset.
 func (rexMuxer) NewTab(ctx context.Context, q muxQuery, opts NewTabOpts) (string, error) {
-	argv, err := harnessCommand(opts.Harness, opts.Prompt)
-	if err != nil {
+	if _, err := harnessCommand(opts.Harness, opts.Prompt); err != nil {
 		return q.unit, err
 	}
-	sock, err := rexSocketPath()
+	sock, err := rexEnsureSocket(ctx)
 	if err != nil {
-		if envLookup("REX_SERVER") == "" {
-			return rexCLINewTab(ctx, q, opts.Cwd, argv)
-		}
 		return q.unit, err
 	}
 	return rexHubFor(sock).NewTab(ctx, q, opts)
 }
 
-// rexCLINewTab runs `rex new --json` as an autostart fallback when no local
-// rex server socket exists yet.
-func rexCLINewTab(ctx context.Context, q muxQuery, cwd string, argv []string) (string, error) {
-	args := []string{"new", "--json"}
-	if d := dir(strings.TrimSpace(cwd)); d != "" {
-		args = append(args, "--cwd", d)
-	}
-	if len(argv) > 0 {
-		args = append(args, "--")
-		args = append(args, argv...)
-	}
-	out, err := runContextDir(ctx, homeDir(), "rex", args...)
-	if err != nil {
-		return q.unit, err
-	}
-	if id := rexCreatedBlockID(out); id != "" {
-		return id, nil
-	}
-	return q.unit, nil
-}
-
 // rexCreatedBlockID extracts the first created block ID from the JSON output
-// of either `session.new_window` (`block_ids`) or `session.create` / `rex new`
+// of either `session.new_window` (`block_ids`) or `session.create`
 // (`initial_windows[].block_ids`), returning "" when none is present.
 func rexCreatedBlockID(out []byte) string {
 	var resp struct {

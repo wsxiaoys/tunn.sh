@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"tunn.sh/internal/usersvc"
 )
 
 const (
@@ -98,6 +100,31 @@ func isRexBadRequest(err error) bool {
 	return errors.As(err, &re) && (re.Code == "bad_request" || re.Code == "not_found" || re.Code == "session_not_found")
 }
 
+var (
+	rexStartMu sync.Mutex
+
+	// rexRunUserDir returns the Linux fallback runtime directory
+	// (/run/user/<uid>) checked by rexSocketPath. Overridden in tests so
+	// cold-start tests never probe a host's live rex server.
+	rexRunUserDir = func() string {
+		return fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+
+	// rexCanUseSystemdScope reports whether this Linux host has systemd-run
+	// and a reachable systemd --user manager, allowing `rex server start` to
+	// run in its own transient scope outside tunn.service's cgroup. Overridden
+	// in tests.
+	rexCanUseSystemdScope = func() bool {
+		if goos != "linux" {
+			return false
+		}
+		if _, err := exec.LookPath("systemd-run"); err != nil {
+			return false
+		}
+		return usersvc.SystemdReachable(runService)
+	}
+)
+
 // rexSocketPath resolves the local rex server Unix socket.
 //
 // Note on remote clients: rex's own remote client address form is
@@ -112,7 +139,9 @@ func rexSocketPath() (string, error) {
 	if xdg := envLookup("XDG_RUNTIME_DIR"); xdg != "" {
 		candidates = append(candidates, filepath.Join(xdg, "rex", "server.sock"))
 	}
-	candidates = append(candidates, fmt.Sprintf("/run/user/%d/rex/server.sock", os.Getuid()))
+	if runUser := rexRunUserDir(); runUser != "" {
+		candidates = append(candidates, filepath.Join(runUser, "rex", "server.sock"))
+	}
 	if state := envLookup("XDG_STATE_HOME"); state != "" {
 		candidates = append(candidates, filepath.Join(state, "rex", "server.sock"))
 	} else if home := envLookup("HOME"); home != "" {
@@ -125,6 +154,42 @@ func rexSocketPath() (string, error) {
 		}
 	}
 	return "", errors.New("rex: no local server socket found")
+}
+
+// rexEnsureSocket returns the local rex Unix socket path, starting the local
+// server once via `rex server start` when no socket exists yet and REX_SERVER
+// is unset. On Linux hosts with a reachable systemd --user manager, it wraps
+// the start in a transient systemd user scope so the rex server explicitly
+// escapes tunn.service's cgroup and survives tunn restarts while tunn.service
+// keeps default control-group teardown for its own children.
+func rexEnsureSocket(ctx context.Context) (string, error) {
+	if sock, err := rexSocketPath(); err == nil {
+		return sock, nil
+	} else if strings.TrimSpace(envLookup("REX_SERVER")) != "" {
+		return "", err
+	}
+	rexStartMu.Lock()
+	defer rexStartMu.Unlock()
+	if sock, err := rexSocketPath(); err == nil {
+		return sock, nil
+	}
+	if err := rexStartServer(ctx); err != nil {
+		return "", err
+	}
+	return rexSocketPath()
+}
+
+func rexStartServer(ctx context.Context) error {
+	if rexCanUseSystemdScope() {
+		err := runMuxer(ctx, "systemd-run", "--user", "--scope", "--quiet", "--collect", "--description=rex server", "--", "rex", "server", "start")
+		if err == nil {
+			return nil
+		}
+		if _, serr := rexSocketPath(); serr == nil {
+			return nil
+		}
+	}
+	return runMuxer(ctx, "rex", "server", "start")
 }
 
 // parseRexSocketEnv decodes $REX_SERVER as an absolute path or a (possibly
