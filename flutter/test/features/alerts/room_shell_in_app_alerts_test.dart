@@ -846,6 +846,212 @@ void main() {
       );
       await settle(tester);
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Unlocking then receiving a fresh snapshot with alerts that occurred
+      // while locked does NOT replay banners (re-baselines for Inbox).
+      await lock.unlock();
+      await settle(tester);
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-lock-2',
+              title: 'task-2',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Crashed while locked',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
+
+      // Subsequent live transition after unlock DOES fire.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'p-lock-3',
+              title: 'task-3',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Approve post-unlock',
+              ),
+              since: '2026-12-06T09:03:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'swapping roomController, lockController, and themeController in didUpdateWidget does not throw during build',
+    (tester) async {
+      final clientA = _MutableRoomClient(_buildRoom());
+      final controllerA = RoomController(
+        InMemoryRoomRepository(paired: true),
+        clientA,
+      );
+      final clientB = _MutableRoomClient(
+        const RoomInfo(
+          room: 'room-b',
+          self: 'dev-user',
+          nodes: [RoomNode(name: 'workstation-a', online: true)],
+        ),
+      );
+      final controllerB = RoomController(
+        InMemoryRoomRepository(paired: true),
+        clientB,
+      );
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final lockA = await unlockedLock();
+      final lockB = await unlockedLock();
+      final themeA = ThemeController(InMemoryThemePreferences());
+      final themeB = ThemeController(InMemoryThemePreferences());
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controllerA,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: themeA,
+            lockController: lockA,
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controllerB,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: themeB,
+            lockController: lockB,
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          ),
+        ),
+      );
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'jumping straight to another tab on an existing session does not falsely auto-ack an unviewed done tab',
+    (tester) async {
+      final ackRepo = InboxAckRepository(MemoryKvStore());
+      final session = _AuxTerminalSession(
+        const TermState(
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'pane-done', title: 'finished', active: true),
+            TerminalTab(id: 'pane-2', title: 'second', active: false),
+          ],
+        ),
+      );
+      final termRepo = _PerNodeTerminalRepo({'workstation-a': session});
+      final workspace = TerminalWorkspaceController(termRepo);
+      addTearDown(workspace.dispose);
+
+      // Pre-open workstation-a while its active tab is `pane-done` BEFORE
+      // `pane-done` is done (simulating a previously opened session).
+      final initialRoom = _buildRoom(
+        workstationAgents: const [
+          RoomAgent(
+            tab: 'pane-done',
+            title: 'finished',
+            status: AgentStatus(state: AgentState.working),
+            since: '2026-12-06T09:00:00Z',
+          ),
+          RoomAgent(
+            tab: 'pane-2',
+            title: 'second',
+            status: AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              msg: 'Allow step?',
+            ),
+            since: '2026-12-06T09:01:00Z',
+          ),
+        ],
+      );
+      final client = _MutableRoomClient(initialRoom);
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: termRepo,
+        lockController: lock,
+        ackRepository: ackRepo,
+      );
+
+      // Open workstation-a (connects session on pane-done), then go back home.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.byKey(const ValueKey('node-status-dot')).first);
+      await settle(tester);
+      expect(workspace.activeSession?.activeTab?.id, 'pane-done');
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await settle(tester);
+
+      // Now pane-done finishes while user is back on Room/Inbox!
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-done',
+              title: 'finished',
+              status: AgentStatus(state: AgentState.done),
+              since: '2026-12-06T09:02:00Z',
+            ),
+            RoomAgent(
+              tab: 'pane-2',
+              title: 'second',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Allow step?',
+              ),
+              since: '2026-12-06T09:01:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+
+      // Go to Inbox and tap ONLY `pane-2` (blocked), never viewing `pane-done`.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+      await settle(tester);
+      await tester.tap(
+        find.byKey(const ValueKey('inbox-item:workstation-a:pane-2')),
+      );
+      await settle(tester);
+      expect(workspace.activeSession?.activeTab?.id, 'pane-2');
+
+      // `pane-done` must NOT have been falsely auto-acked!
+      expect(await ackRepo.load('room-a'), isEmpty);
     },
   );
 }
