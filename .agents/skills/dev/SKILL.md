@@ -68,24 +68,19 @@ Skip only for trivial doc or one-line edits.
 
 ### Cross-stack QA (`qaharness`) decision
 
-Explicitly judge whether the live cross-stack harness (`e2e/qaharness` +
-`flutter/test_live/terminal_qa_test.dart`) applies, and record the decision
-(pass summary or one-line skip reason) in the PR body:
+Explicitly judge whether `e2e/qaharness` applies, and record the decision (pass
+summary or one-line skip reason) in the PR body:
 
 - **Run it** when the change touches the live end-to-end path: `internal/node`
   (muxers, `sshd`, `session`, `ctrl`, `direct`, `resume`, `agents`),
-  `internal/dial`, `cmd/libtunn`, `internal/server` relay/info/watch, or
-  Flutter's FFI / SSH / `tunn.ctrl:0` / reconnect / room-watch / SOCKS layers.
-- **Skip it** for pure UI/theme/layout work, docs, or isolated refactors with no
-  live transport, muxer, or FFI behavior change.
+  `internal/dial`, `cmd/libtunn`, `internal/server` relay/info/watch, or client
+  transport / reconnect / control-channel layers.
+- **Skip it** for pure UI/layout work, docs, or isolated refactors with no live
+  transport, muxer, or end-to-end behavior change.
 
-Run it via `make qa` on Linux (supports `QA_MUXERS=hc,rex,herdr,tuios`,
-`QA_NETS=clean,slow`, `QA_RACE=1`). On macOS, build `make build dial-lib` and
-`go build -o bin/qaharness ./e2e/qaharness`, then run `./bin/qaharness --muxer
-<m> --net <n> --tunn-bin ./bin/tunn --workdir ./flutter -- flutter test
-test_live/terminal_qa_test.dart` with
-`TUNN_DIAL_LIB=$PWD/flutter/macos/Frameworks/libtunn.dylib` (the review subagent
-can run this directly).
+Run it via `make qa` (supports `QA_MUXERS=hc,rex,herdr,tuios`,
+`QA_NETS=clean,slow`, `QA_RACE=1`) or `bin/qaharness` directly; the review
+subagent can run it as part of its pass.
 
 ## 6. Pull request (the default)
 
