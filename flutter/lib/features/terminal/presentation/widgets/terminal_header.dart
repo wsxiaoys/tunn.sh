@@ -502,12 +502,16 @@ class TunnelRouteChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = switch (route.kind) {
-      TunnelRouteKind.direct ||
-      TunnelRouteKind.directWan => palette.accentFor(brightness),
-      TunnelRouteKind.peerRelay => palette.warningFor(brightness),
-      _ => palette.mutedForegroundFor(brightness),
-    };
+    final reconnecting = route.linkDown;
+    final color = reconnecting
+        ? palette.warningFor(brightness)
+        : switch (route.kind) {
+            TunnelRouteKind.direct ||
+            TunnelRouteKind.directWan => palette.accentFor(brightness),
+            TunnelRouteKind.peerRelay => palette.warningFor(brightness),
+            _ => palette.mutedForegroundFor(brightness),
+          };
+    final label = reconnecting ? 'Reconnecting' : tunnelRouteLabel(route);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
       decoration: BoxDecoration(
@@ -516,7 +520,7 @@ class TunnelRouteChip extends StatelessWidget {
         border: Border.all(color: color.withValues(alpha: 0.35)),
       ),
       child: Text(
-        tunnelRouteLabel(route),
+        label,
         style: TextStyle(
           color: color,
           fontSize: 10.5,

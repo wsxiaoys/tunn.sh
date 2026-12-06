@@ -794,7 +794,18 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
             ),
           ),
         ),
-        if (degraded)
+        if (actionError != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: _SheetStatusBanner(
+              key: terminalTabActionErrorKey,
+              icon: Icons.error_outline_rounded,
+              color: palette.dangerFor(brightness),
+              textColor: foreground,
+              message: actionError,
+            ),
+          )
+        else if (degraded)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: _SheetStatusBanner(
@@ -805,17 +816,6 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
               message: session.isUsingSnapshotTabs
                   ? 'Control channel unavailable · showing room snapshot'
                   : 'Control channel unavailable · retrying',
-            ),
-          ),
-        if (actionError != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: _SheetStatusBanner(
-              key: terminalTabActionErrorKey,
-              icon: Icons.error_outline_rounded,
-              color: palette.dangerFor(brightness),
-              textColor: foreground,
-              message: actionError,
             ),
           ),
         Flexible(

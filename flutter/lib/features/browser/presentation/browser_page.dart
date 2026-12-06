@@ -1,12 +1,14 @@
 import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_address_suggestions.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
+import 'package:conduit/features/browser/presentation/browser_surface_state.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -847,59 +849,78 @@ class _BrowserPageState extends State<BrowserPage>
                 ),
                 ListenableBuilder(
                   listenable: workspace,
-                  builder: (context, _) => IconButton(
-                    tooltip: workspace.isLoading
-                        ? 'Stop loading'
-                        : 'Reload page',
-                    visualDensity: VisualDensity.compact,
-                    icon: Icon(
-                      workspace.isLoading
-                          ? Icons.close_rounded
-                          : Icons.refresh_rounded,
-                    ),
-                    onPressed: !workspace.hasPage
-                        ? null
-                        : () => unawaited(
-                            workspace.isLoading
-                                ? _stopActive()
-                                : _reloadActive(),
-                          ),
-                  ),
+                  builder: (context, _) {
+                    final surface = _surfaceState(workspace);
+                    final showStop = surface.showStopAction;
+                    return IconButton(
+                      tooltip: showStop ? 'Stop loading' : 'Reload page',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        showStop
+                            ? Icons.close_rounded
+                            : Icons.refresh_rounded,
+                      ),
+                      onPressed: !workspace.hasPage
+                          ? null
+                          : () => unawaited(
+                              showStop ? _stopActive() : _reloadActive(),
+                            ),
+                    );
+                  },
                 ),
               ],
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(2),
           child: ListenableBuilder(
             listenable: workspace,
-            builder: (context, _) => SizedBox(
-              height: 2,
-              child: workspace.isLoading
-                  ? LinearProgressIndicator(
-                      minHeight: 2,
-                      value: workspace.progress > 0 && workspace.progress < 1
-                          ? workspace.progress
-                          : null,
-                    )
-                  // At rest the strip is the top chrome's hairline edge, the
-                  // mirror of the bottom toolbar's.
-                  : Align(
-                      alignment: Alignment.bottomCenter,
-                      child: Divider(
-                        height: 1,
-                        color: Theme.of(context).colorScheme.outlineVariant,
+            builder: (context, _) {
+              final surface = _surfaceState(workspace);
+              return SizedBox(
+                height: 2,
+                child: surface.showTopProgressBar
+                    ? LinearProgressIndicator(
+                        minHeight: 2,
+                        value: workspace.progress > 0 && workspace.progress < 1
+                            ? workspace.progress
+                            : null,
+                      )
+                    // At rest (or when a full-surface overlay, Home, or
+                    // address-bar dropdown is shown) the strip stays a calm
+                    // hairline edge, avoiding duplicate progress indicators.
+                    : Align(
+                        alignment: Alignment.bottomCenter,
+                        child: Divider(
+                          height: 1,
+                          color: Theme.of(context).colorScheme.outlineVariant,
+                        ),
                       ),
-                    ),
-            ),
+              );
+            },
           ),
         ),
       );
   }
 
+  BrowserSurfaceState _surfaceState(BrowserWorkspaceController workspace) {
+    return resolveBrowserSurfaceState(
+      proxyStatus: workspace.status,
+      hasTabs: workspace.tabs.isNotEmpty,
+      homeShowing: _homeShowing,
+      addressEditing: _addressEditing,
+      activeTab: workspace.activeTab,
+    );
+  }
+
   Future<void> _reloadActive() async {
     final tab = widget.workspace.activeTab;
-    if (tab != null) {
-      await tab.reload();
+    if (tab == null) {
+      return;
     }
+    if (tab.lastError != null) {
+      await tab.retry();
+      return;
+    }
+    await tab.reload();
   }
 
   Future<void> _stopActive() async {
@@ -914,7 +935,15 @@ class _BrowserPageState extends State<BrowserPage>
     switch (workspace.status) {
       case BrowserProxyStatus.idle:
       case BrowserProxyStatus.starting:
-        return const Center(child: CircularProgressIndicator());
+        final active = workspace.activeTab;
+        final host = active == null ? '' : _connectingHost(active);
+        return TunnSurfaceOverlay(
+          key: const ValueKey('browser-proxy-starting'),
+          loading: true,
+          framedIndicator: true,
+          title: host.isEmpty ? 'Starting browser…' : 'Connecting to $host…',
+          titleKey: const ValueKey('browser-proxy-starting-label'),
+        );
       case BrowserProxyStatus.unavailable:
         return _UnavailableState(
           message: workspace.unavailableMessage,
@@ -2518,11 +2547,10 @@ class _ConnectingOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _BrowserStateView(
-      badge: const SizedBox.square(
-        dimension: 22,
-        child: CircularProgressIndicator(strokeWidth: 2.2),
-      ),
+    return TunnSurfaceOverlay(
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      loading: true,
+      framedIndicator: true,
       title: host.isEmpty ? 'Connecting…' : 'Connecting to $host…',
       titleKey: const ValueKey('connecting-label'),
     );

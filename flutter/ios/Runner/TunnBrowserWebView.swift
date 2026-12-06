@@ -390,10 +390,12 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     return value
   }
 
-  /// Reloads the page when the pull-to-refresh control is dragged down. The
-  /// stop happens in the navigation delegate once the load finishes or fails.
+  /// Reloads the page when the pull-to-refresh control is dragged down. End
+  /// the native spinner immediately so Flutter's top chrome progress bar is
+  /// the single loading indicator (no stacked UIRefreshControl + progress bar).
   @objc private func handleRefresh(_ sender: UIRefreshControl) {
     webView.reload()
+    sender.endRefreshing()
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -425,6 +427,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       webView.reload()
       result(nil)
     case "stopLoading":
+      webView.scrollView.refreshControl?.endRefreshing()
       webView.stopLoading()
       result(nil)
     case "findInPage":

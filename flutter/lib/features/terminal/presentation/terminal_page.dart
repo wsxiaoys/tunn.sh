@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/core/platform/external_url_opener.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -10,6 +11,7 @@ import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:conduit/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -462,50 +464,51 @@ class _TerminalPageState extends State<TerminalPage> {
                     : _handleTerminalUrlTap,
               ),
             ),
-            if (activeSession.isSwitchingTab &&
-                activeSession.status !=
-                    TerminalConnectionStatus.disconnected &&
-                activeSession.status != TerminalConnectionStatus.failed)
-              Positioned.fill(
-                child: TerminalSwitchingOverlay(
-                  palette: palette,
-                  brightness: brightness,
-                  tabTitle: activeSession.switchingTabTitle,
+            switch (resolveTerminalOverlayState(activeSession)) {
+              TerminalOverlayLive() => const SizedBox.shrink(),
+              TerminalOverlaySwitching(:final tabTitle, :final blocker) =>
+                Positioned.fill(
+                  child: TerminalSwitchingOverlay(
+                    palette: palette,
+                    brightness: brightness,
+                    tabTitle: tabTitle,
+                    blocker: blocker,
+                  ),
                 ),
-              ),
-            // The resume link is detached but the session is
-            // intact: a banner, not a takeover — the engine is
-            // redialing, the shell keeps running, and the compose
-            // input below stays usable (buffered keystrokes replay
-            // on reattach), so it must not intercept pointers.
-            if (activeSession.linkReconnecting)
-              Positioned(
+              // The resume link is detached but the session is intact: a
+              // banner, not a takeover — the engine is redialing, the shell
+              // keeps running, and the compose input below stays usable
+              // (buffered keystrokes replay on reattach), so it must not
+              // intercept pointers. Wrapped in TunnTransientBanner so it
+              // yields automatically while a modal sheet covers the terminal.
+              TerminalOverlayReconnectingBanner() => Positioned(
                 top: 0,
                 left: 0,
                 right: 0,
-                child: IgnorePointer(
-                  child: TerminalReconnectingNotice(
-                    palette: palette,
-                    brightness: brightness,
+                child: TunnTransientBanner(
+                  child: IgnorePointer(
+                    child: TerminalReconnectingNotice(
+                      palette: palette,
+                      brightness: brightness,
+                    ),
                   ),
                 ),
               ),
-            if (activeSession.status ==
-                    TerminalConnectionStatus.disconnected ||
-                activeSession.status ==
-                    TerminalConnectionStatus.failed)
-              Positioned.fill(
-                child: TerminalDisconnectedOverlay(
-                  isReconnecting: activeSession.isReconnecting,
-                  failed:
-                      activeSession.status ==
-                      TerminalConnectionStatus.failed,
-                  palette: palette,
-                  brightness: brightness,
-                  onReconnect: () =>
-                      unawaited(activeSession.reconnect()),
+              TerminalOverlayDisconnected(
+                :final isReconnecting,
+                :final failed,
+              ) =>
+                Positioned.fill(
+                  child: TerminalDisconnectedOverlay(
+                    isReconnecting: isReconnecting,
+                    failed: failed,
+                    palette: palette,
+                    brightness: brightness,
+                    onReconnect: () =>
+                        unawaited(activeSession.reconnect()),
+                  ),
                 ),
-              ),
+            },
           ],
         ),
       ),

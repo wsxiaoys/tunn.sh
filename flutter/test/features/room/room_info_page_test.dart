@@ -560,7 +560,7 @@ void main() {
     },
   );
 
-  testWidgets('a superseded netcheck attempt never overwrites the newer one', (
+  testWidgets('netcheck reload is disabled while a probe is already in flight', (
     tester,
   ) async {
     final controller = await readyController(const [
@@ -572,19 +572,22 @@ void main() {
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
 
-    // Reload while the first netcheck is still in flight.
+    // While the initial probe is still running, tapping reload is a no-op and
+    // does not launch a second overlapping netcheck isolate.
+    await tester.tap(find.byKey(const ValueKey('room-info-netcheck-reload')));
+    await tester.pump();
+    expect(netcheck.relays, hasLength(1));
+
+    netcheck.calls[0].complete(_netcheck);
+    await tester.pumpAndSettle();
+    expect(find.text('cone'), findsOneWidget);
+
+    // Once idle again, tapping reload starts a fresh check.
     await tester.tap(find.byKey(const ValueKey('room-info-netcheck-reload')));
     await tester.pump();
     expect(netcheck.relays, hasLength(2));
-
     netcheck.calls[1].complete(_netcheck);
-    await tester.pump();
-    expect(find.text('cone'), findsOneWidget);
-
-    // The stale first run settles late with an error and is dropped.
-    netcheck.calls[0].completeError(StateError('stale'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Network check failed'), findsNothing);
     expect(find.text('cone'), findsOneWidget);
   });
 

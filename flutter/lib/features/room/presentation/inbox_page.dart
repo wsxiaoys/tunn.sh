@@ -95,7 +95,7 @@ class InboxPage extends StatelessWidget {
     if (projection.items.isEmpty) {
       return RefreshIndicator(
         color: colorScheme.primary,
-        onRefresh: controller.refresh,
+        onRefresh: controller.pullRefresh,
         child: LayoutBuilder(
           builder: (context, constraints) => SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
@@ -114,7 +114,7 @@ class InboxPage extends StatelessWidget {
 
     return RefreshIndicator(
       color: colorScheme.primary,
-      onRefresh: controller.refresh,
+      onRefresh: controller.pullRefresh,
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(

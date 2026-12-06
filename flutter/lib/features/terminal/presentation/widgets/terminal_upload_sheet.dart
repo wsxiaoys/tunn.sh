@@ -54,6 +54,10 @@ class TerminalUploadSheet extends StatelessWidget {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
+        final activeUploadIndex =
+            controller.phase == TerminalUploadPhase.uploading
+            ? controller.items.indexWhere((item) => !item.done)
+            : -1;
         return SafeArea(
           // The modal sheet's surface bleeds behind the home indicator, so the
           // content insets its own bottom to keep the action row clear of it.
@@ -66,6 +70,12 @@ class TerminalUploadSheet extends StatelessWidget {
               children: [
                 Text(_title, style: theme.textTheme.titleMedium),
                 const SizedBox(height: 8),
+                if (controller.phase == TerminalUploadPhase.connecting) ...[
+                  const LinearProgressIndicator(
+                    key: ValueKey('terminal-upload-connecting-progress'),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 if (controller.destination != null) ...[
                   Text(
                     controller.destination!,
@@ -79,8 +89,12 @@ class TerminalUploadSheet extends StatelessWidget {
                   child: ListView(
                     shrinkWrap: true,
                     children: [
-                      for (final item in controller.items)
-                        _UploadItemTile(item: item, phase: controller.phase),
+                      for (var i = 0; i < controller.items.length; i++)
+                        _UploadItemTile(
+                          item: controller.items[i],
+                          phase: controller.phase,
+                          isActive: i == activeUploadIndex,
+                        ),
                     ],
                   ),
                 ),
@@ -182,16 +196,25 @@ class TerminalUploadSheet extends StatelessWidget {
 }
 
 class _UploadItemTile extends StatelessWidget {
-  const _UploadItemTile({required this.item, required this.phase});
+  const _UploadItemTile({
+    required this.item,
+    required this.phase,
+    required this.isActive,
+  });
 
   final TerminalUploadItem item;
   final TerminalUploadPhase phase;
+  final bool isActive;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isQueued =
+        phase == TerminalUploadPhase.uploading && !item.done && !isActive;
     final subtitle = item.done
         ? item.remotePath ?? formatUploadSize(item.file.size)
+        : isQueued
+        ? 'Queued'
         : '${formatUploadSize(item.bytesSent)} of '
               '${formatUploadSize(item.file.size)}';
     return Padding(
@@ -204,6 +227,8 @@ class _UploadItemTile extends StatelessWidget {
               Icon(
                 item.done
                     ? Icons.check_circle_rounded
+                    : isQueued
+                    ? Icons.schedule_rounded
                     : Icons.insert_drive_file_outlined,
                 size: 18,
                 color: item.done
@@ -224,11 +249,15 @@ class _UploadItemTile extends StatelessWidget {
               ),
             ],
           ),
-          if (phase == TerminalUploadPhase.uploading && !item.done) ...[
+          if (phase == TerminalUploadPhase.uploading &&
+              isActive &&
+              !item.done) ...[
             const SizedBox(height: 4),
             LinearProgressIndicator(value: item.fraction),
           ],
-          if (item.done || phase != TerminalUploadPhase.confirming)
+          if (item.done ||
+              (phase != TerminalUploadPhase.confirming &&
+                  phase != TerminalUploadPhase.connecting))
             Padding(
               padding: const EdgeInsets.only(left: 26, top: 2),
               child: Text(
@@ -236,7 +265,8 @@ class _UploadItemTile extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(
-                  fontFamily: 'monospace',
+                  fontFamily: isQueued ? null : 'monospace',
+                  color: isQueued ? theme.colorScheme.onSurfaceVariant : null,
                 ),
               ),
             ),

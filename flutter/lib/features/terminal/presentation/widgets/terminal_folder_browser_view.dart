@@ -230,16 +230,24 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
       if (!mounted) {
         return;
       }
-      await _cache.loadEntries(_cwd, force: true);
-      if (!mounted) {
-        return;
-      }
+      // Refresh the parent cache in the background without blocking or showing
+      // a second loading state; the brand-new directory is already known to be
+      // empty so we step straight into it cleanly.
+      final parentDir = _cwd;
+      unawaited(
+        _cache
+            .loadEntries(parentDir, force: true)
+            .then<void>((_) {}, onError: (Object _) {}),
+      );
       setState(() {
+        _cwd = target;
+        _entries = const <SftpEntry>[];
+        _busy = false;
+        _error = null;
         _mkdirBusy = false;
         _creatingFolder = false;
         _mkdirController.clear();
       });
-      await _navigate(target);
     } catch (error) {
       if (!mounted) {
         return;
@@ -262,6 +270,7 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
     final canvas = palette.canvasFor(brightness);
     final hairline = palette.hairlineFor(brightness);
     final display = _displayPath(_cwd);
+    final initialLoading = _busy && _entries == null;
 
     return Column(
       key: terminalFolderBrowserViewKey,
@@ -305,13 +314,15 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
                 visualDensity: VisualDensity.compact,
                 color: _creatingFolder ? foreground : muted,
                 icon: const Icon(Icons.create_new_folder_outlined, size: 20),
-                onPressed: () => setState(() {
-                  _creatingFolder = !_creatingFolder;
-                  _mkdirError = null;
-                  if (!_creatingFolder) {
-                    _mkdirController.clear();
-                  }
-                }),
+                onPressed: (initialLoading || _mkdirBusy)
+                    ? null
+                    : () => setState(() {
+                        _creatingFolder = !_creatingFolder;
+                        _mkdirError = null;
+                        if (!_creatingFolder) {
+                          _mkdirController.clear();
+                        }
+                      }),
               ),
             ],
           ),
@@ -440,7 +451,9 @@ class _TerminalFolderBrowserViewState extends State<TerminalFolderBrowserView> {
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
             child: FilledButton(
               key: terminalFolderBrowserSelectKey,
-              onPressed: () => widget.onSelect(_cwd),
+              onPressed: (_cwd.isEmpty || _mkdirBusy)
+                  ? null
+                  : () => widget.onSelect(_cwd),
               style: FilledButton.styleFrom(
                 backgroundColor: foreground,
                 foregroundColor: canvas,

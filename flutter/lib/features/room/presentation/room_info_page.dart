@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/data/ping_probe.dart';
@@ -399,18 +400,11 @@ class _NetcheckCardState extends State<_NetcheckCard> {
                   SizedBox.square(
                     dimension: _netcheckRowHeight,
                     child: Center(
-                      child: IconButton(
+                      child: TunnRefreshButton(
                         key: const ValueKey('room-info-netcheck-reload'),
                         tooltip: 'Reload network check',
+                        busy: widget.loading,
                         onPressed: widget.onReload,
-                        icon: widget.loading
-                            ? const SizedBox.square(
-                                dimension: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.refresh_rounded, size: 20),
                         style: IconButton.styleFrom(
                           fixedSize: const Size.square(_netcheckRowHeight),
                           minimumSize: const Size.square(_netcheckRowHeight),
@@ -557,8 +551,9 @@ class _NodePingCard extends StatelessWidget {
     );
     final result = ping.result;
     final idle = ping.phase == _PingPhase.idle;
-    final busy =
-        ping.phase == _PingPhase.queued || ping.phase == _PingPhase.running;
+    final queued = ping.phase == _PingPhase.queued;
+    final running = ping.phase == _PingPhase.running;
+    final busy = queued || running;
     final canExpand = result != null && !busy && !idle;
 
     final String summary;
@@ -636,12 +631,21 @@ class _NodePingCard extends StatelessWidget {
                   SizedBox.square(
                     dimension: tunnRowActionExtent,
                     child: Center(
-                      child: busy
+                      child: running
                           ? const SizedBox.square(
                               dimension: 16,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2,
                               ),
+                            )
+                          : queued
+                          ? Icon(
+                              Icons.schedule_rounded,
+                              key: ValueKey(
+                                'room-info-ping-queued-${ping.node.name}',
+                              ),
+                              size: 18,
+                              color: scheme.onSurfaceVariant,
                             )
                           : IconButton(
                               key: ValueKey(
