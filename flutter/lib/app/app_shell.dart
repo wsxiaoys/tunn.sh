@@ -780,40 +780,50 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             const SizedBox.shrink(),
         ],
       ),
-      bottomNavigationBar: NavigationBar(
-        key: const ValueKey('room-shell-nav-bar'),
-        selectedIndex: selectedTab,
-        onDestinationSelected: _navigationCoordinator.selectTab,
-        destinations: [
-          NavigationDestination(
-            key: const ValueKey('nav-tab-inbox'),
-            icon: Badge.count(
-              key: const ValueKey('nav-inbox-badge'),
-              count: inboxCount,
-              isLabelVisible: inboxCount > 0,
-              child: const Icon(Icons.inbox_outlined),
+      bottomNavigationBar: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(
+              color: Theme.of(context).colorScheme.outlineVariant,
             ),
-            selectedIcon: Badge.count(
-              key: const ValueKey('nav-inbox-badge'),
-              count: inboxCount,
-              isLabelVisible: inboxCount > 0,
-              child: const Icon(Icons.inbox_rounded),
+          ),
+        ),
+        child: NavigationBar(
+          key: const ValueKey('room-shell-nav-bar'),
+          selectedIndex: selectedTab,
+          onDestinationSelected: _navigationCoordinator.selectTab,
+          destinations: [
+            NavigationDestination(
+              key: const ValueKey('nav-tab-inbox'),
+              icon: Badge.count(
+                key: const ValueKey('nav-inbox-badge'),
+                count: inboxCount,
+                isLabelVisible: inboxCount > 0,
+                child: const Icon(Icons.inbox_outlined),
+              ),
+              selectedIcon: Badge.count(
+                key: const ValueKey('nav-inbox-badge'),
+                count: inboxCount,
+                isLabelVisible: inboxCount > 0,
+                child: const Icon(Icons.inbox_rounded),
+              ),
+              label: 'Inbox',
             ),
-            label: 'Inbox',
-          ),
-          const NavigationDestination(
-            key: ValueKey('nav-tab-room'),
-            icon: Icon(Icons.groups_outlined),
-            selectedIcon: Icon(Icons.groups_rounded),
-            label: 'Room',
-          ),
-          const NavigationDestination(
-            key: ValueKey('nav-tab-browser'),
-            icon: Icon(Icons.public_outlined),
-            selectedIcon: Icon(Icons.public_rounded),
-            label: 'Browser',
-          ),
-        ],
+            const NavigationDestination(
+              key: ValueKey('nav-tab-room'),
+              icon: Icon(Icons.dns_outlined),
+              selectedIcon: Icon(Icons.dns_rounded),
+              label: 'Room',
+            ),
+            const NavigationDestination(
+              key: ValueKey('nav-tab-browser'),
+              icon: Icon(Icons.explore_outlined),
+              selectedIcon: Icon(Icons.explore_rounded),
+              label: 'Browser',
+            ),
+          ],
+        ),
       ),
     );
   }
