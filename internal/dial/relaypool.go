@@ -141,7 +141,7 @@ var muxSetupTimeout = relaySetupTimeout
 // errRelayConnStalled marks a relay connection whose setup or signaling RPC
 // timed out (e.g. a half-open TCP socket after a network change). Unlike
 // errSessionAbandoned (caller cancellation), this is treated as a dead
-// connection so withRelay drops the poisoned entry and retries on a fresh dial.
+// connection so withRelay retires the poisoned entry and retries on a fresh dial.
 var errRelayConnStalled = errors.New("tunn.sh: relay connection stalled")
 
 // muxCall tracks one in-flight newRelaySignalMux for a relayConn so concurrent
@@ -918,8 +918,15 @@ func (m *relaySignalMux) do(parentCtx, opCtx context.Context, op, target string,
 				return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 			}
 			if oerr := opCtx.Err(); oerr != nil {
-				m.close()
-				return proto.SignalResp{}, fmt.Errorf("%w: %w", errRelayConnStalled, oerr)
+				serr := fmt.Errorf("%w: %w", errRelayConnStalled, oerr)
+				m.stall(serr)
+				return proto.SignalResp{}, serr
+			}
+			m.mu.Lock()
+			derr := m.dead
+			m.mu.Unlock()
+			if derr != nil {
+				return proto.SignalResp{}, derr
 			}
 			return proto.SignalResp{}, err
 		}
@@ -928,8 +935,9 @@ func (m *relaySignalMux) do(parentCtx, opCtx context.Context, op, target string,
 		if perr := parentCtx.Err(); perr != nil {
 			return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 		}
-		m.close()
-		return proto.SignalResp{}, fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
+		serr := fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
+		m.stall(serr)
+		return proto.SignalResp{}, serr
 	}
 
 	select {
@@ -946,8 +954,9 @@ func (m *relaySignalMux) do(parentCtx, opCtx context.Context, op, target string,
 		if perr := parentCtx.Err(); perr != nil {
 			return proto.SignalResp{}, fmt.Errorf("%w: %w", errSessionAbandoned, perr)
 		}
-		m.close()
-		return proto.SignalResp{}, fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
+		serr := fmt.Errorf("%w: %w", errRelayConnStalled, opCtx.Err())
+		m.stall(serr)
+		return proto.SignalResp{}, serr
 	}
 }
 
@@ -995,6 +1004,15 @@ func (m *relaySignalMux) fail(err error) {
 	for _, ch := range pend {
 		ch <- signalResult{err: err}
 	}
+}
+
+// stall records a stalled-mux error for every pending and future caller before
+// closing the underlying session, so concurrent waiters see errRelayConnStalled
+// (retiring rc) instead of a readLoop EOF (which would drop rc and kill active
+// streams sharing it).
+func (m *relaySignalMux) stall(err error) {
+	m.fail(err)
+	m.close()
 }
 
 // close tears down the session once.

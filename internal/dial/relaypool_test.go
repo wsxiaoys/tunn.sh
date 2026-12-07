@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -2266,5 +2267,133 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		if _, _, err := rc1.client.SendRequest("keepalive@test", true, nil); err == nil {
 			t.Fatal("retired rc1 was not closed after its last active stream closed")
 		}
+	})
+
+	t.Run("concurrent-op-timeouts-preserve-active-stream", func(t *testing.T) {
+		origPunch := punchTimeout
+		punchTimeout = 120 * time.Millisecond
+		t.Cleanup(func() { punchTimeout = origPunch })
+
+		hostSigner := testSigner(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+		srvCfg.AddHostKey(hostSigner)
+
+		var connNum atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				n := connNum.Add(1)
+				go func(c net.Conn, n int32) {
+					defer c.Close()
+					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+					if err != nil {
+						return
+					}
+					defer sc.Close()
+					go ssh.DiscardRequests(reqs)
+					for nc := range chans {
+						switch nc.ChannelType() {
+						case "direct-tcpip":
+							ch, creqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							go ssh.DiscardRequests(creqs)
+							go func() {
+								defer ch.Close()
+								_, _ = io.Copy(ch, ch)
+							}()
+						case "session":
+							ch, creqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							go func() {
+								defer ch.Close()
+								for r := range creqs {
+									if r.Type != "exec" {
+										_ = r.Reply(false, nil)
+										continue
+									}
+									_ = r.Reply(true, nil)
+									fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
+									if n == 1 {
+										fr.hangPunch.Store(true)
+									}
+									fr.serveSignal(ch)
+									return
+								}
+							}()
+						default:
+							_ = nc.Reject(ssh.UnknownChannelType, "")
+						}
+					}
+				}(c, n)
+			}
+		}()
+
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(RelayClientConfig{
+			Relay:      ln.Addr().String(),
+			User:       "tunn",
+			Target:     "gpu.tunn",
+			Port:       "22",
+			Signer:     testSigner(t),
+			HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
+			HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+			Pool:       pool,
+		})
+
+		rw, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer rw.Close()
+		echoCheck(t, rw, "before-concurrent-timeout\n")
+
+		// Launch two concurrent signaling ops on rc1 while it carries a live
+		// DialRelay stream. When one hits punchTimeout, m.stall() must deliver
+		// errRelayConnStalled (not readLoop EOF) to the sibling waiter so both
+		// retire rc1 without dropping it and killing the live stream.
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				p, err := c.StartPunch(t.Context())
+				if err != nil {
+					errs <- err
+					return
+				}
+				defer p.Close()
+				resp, err := p.Exchange(proto.PunchReq{Token: fmt.Sprintf("concurrent-%d", idx)})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !resp.OK || resp.HostKey != "ssh-ed25519 AAAA fresh" {
+					errs <- fmt.Errorf("unexpected resp: %+v", resp)
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent Exchange failed: %v", err)
+		}
+
+		// The live DialRelay stream on retired rc1 must still be alive.
+		echoCheck(t, rw, "after-concurrent-timeout\n")
 	})
 }
