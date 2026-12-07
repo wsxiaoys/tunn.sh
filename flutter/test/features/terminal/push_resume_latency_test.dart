@@ -463,11 +463,21 @@ void main() {
           isTerminalOpen: () => false,
           popToRoot: () {},
           popToTerminalRoute: () {},
-          openTerminal: (node, {String? initialTabId, bool expectBlocked = false}) async {
+          openTerminal: (
+            node, {
+            String? initialTabId,
+            bool expectBlocked = false,
+            String? previewSnippet,
+            String? previewTimestamp,
+            AgentState? previewAlertState,
+          }) async {
             preparedSession = nav.prepareTerminalSession(
               node,
               initialTabId: initialTabId,
               expectBlocked: expectBlocked,
+              previewSnippet: previewSnippet,
+              previewTimestamp: previewTimestamp,
+              previewAlertState: previewAlertState,
             );
           },
           onTerminalTargetPrepared: () {},
@@ -626,7 +636,14 @@ void main() {
           isTerminalOpen: () => true,
           popToRoot: () {},
           popToTerminalRoute: () {},
-          openTerminal: (n, {String? initialTabId, bool expectBlocked = false}) async {},
+          openTerminal: (
+            n, {
+            String? initialTabId,
+            bool expectBlocked = false,
+            String? previewSnippet,
+            String? previewTimestamp,
+            AgentState? previewAlertState,
+          }) async {},
           onTerminalTargetPrepared: () {},
         );
         addTearDown(nav.dispose);
@@ -811,7 +828,14 @@ void main() {
           isTerminalOpen: () => false,
           popToRoot: () {},
           popToTerminalRoute: () {},
-          openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {},
+          openTerminal: (
+            _, {
+            String? initialTabId,
+            bool expectBlocked = false,
+            String? previewSnippet,
+            String? previewTimestamp,
+            AgentState? previewAlertState,
+          }) async {},
           onTerminalTargetPrepared: () {},
         );
         addTearDown(nav.dispose);
