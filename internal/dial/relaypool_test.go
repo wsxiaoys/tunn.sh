@@ -1599,3 +1599,102 @@ func TestRoomInfoWithHostKey(t *testing.T) {
 		t.Fatal("mismatched host key succeeded, want verification error")
 	}
 }
+
+// TestRelayPoolResetRetiresActiveStream (R4) proves that RelayPool.Reset()
+// retires a pooled connection that still has active long-lived streams
+// (activeRefs > 0, e.g. a live DialRelay Eternal Terminal stream) instead of
+// force-closing it: the existing stream keeps exchanging data cleanly, new
+// callers dial a fresh relay connection, and the retired connection closes as
+// soon as its last active stream releases it.
+func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(c net.Conn) {
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+	})
+	proxy := startKillableProxy(t, fr.addr)
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	signer := testSigner(t)
+
+	c := NewRelayClient(RelayClientConfig{
+		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
+		Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Open a live DialRelay stream on connection #1 (pins activeRefs == 1).
+	rw, err := c.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	rc1 := pool.cached(c.key)
+	if rc1 == nil {
+		t.Fatal("pooled connection missing after DialRelay")
+	}
+	if _, err := rw.Write([]byte("before-reset\n")); err != nil {
+		t.Fatalf("Write before Reset: %v", err)
+	}
+	buf := make([]byte, len("before-reset\n"))
+	if _, err := io.ReadFull(rw, buf); err != nil {
+		t.Fatalf("Read before Reset: %v", err)
+	}
+	if string(buf) != "before-reset\n" {
+		t.Fatalf("echo before Reset = %q", buf)
+	}
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("relay connections before Reset = %d, want 1", got)
+	}
+
+	// Reset must evict rc1 from the pool WITHOUT closing the live stream.
+	pool.Reset()
+	if pool.cached(c.key) != nil {
+		t.Fatal("Reset left retired connection cached in pool")
+	}
+
+	// The live DialRelay stream must continue exchanging bytes uninterrupted.
+	if _, err := rw.Write([]byte("after-reset\n")); err != nil {
+		t.Fatalf("Write on active stream after Reset failed: %v", err)
+	}
+	buf2 := make([]byte, len("after-reset\n"))
+	if _, err := io.ReadFull(rw, buf2); err != nil {
+		t.Fatalf("Read on active stream after Reset failed: %v", err)
+	}
+	if string(buf2) != "after-reset\n" {
+		t.Fatalf("echo after Reset = %q, want %q", buf2, "after-reset\n")
+	}
+
+	// A new operation on the pool must dial a fresh connection (#2).
+	p, err := c.StartPunch(ctx)
+	if err != nil {
+		t.Fatalf("StartPunch after Reset: %v", err)
+	}
+	if _, err := p.Exchange(proto.PunchReq{Token: "fresh"}); err != nil {
+		t.Fatalf("Exchange after Reset: %v", err)
+	}
+	if got := proxy.connTotal(); got != 2 {
+		t.Fatalf("relay connections after Reset + StartPunch = %d, want 2", got)
+	}
+
+	// Closing the live stream drops activeRefs to 0, closing retired rc1.
+	if err := rw.Close(); err != nil {
+		t.Fatalf("rw.Close: %v", err)
+	}
+	if _, _, err := rc1.client.SendRequest("keepalive@test", true, nil); err == nil {
+		t.Fatal("retired relayConn was not closed after its last active stream released")
+	}
+
+	// Reset must still immediately close an IDLE pooled connection (activeRefs == 0).
+	rc2 := pool.cached(c.key)
+	if rc2 == nil {
+		t.Fatal("expected fresh pooled connection rc2 after StartPunch")
+	}
+	pool.Reset()
+	if pool.cached(c.key) != nil {
+		t.Fatal("Reset left idle connection rc2 cached")
+	}
+	if _, _, err := rc2.client.SendRequest("keepalive@test", true, nil); err == nil {
+		t.Fatal("idle relayConn was not closed immediately by Reset")
+	}
+}

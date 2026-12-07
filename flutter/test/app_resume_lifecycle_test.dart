@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:ffi';
+import 'dart:typed_data';
 
+import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/core/native/tunn_socks_library.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -95,6 +98,85 @@ class _FakeSocksBackend implements TunnSocksBackend {
 
   @override
   void stop(String addr) {}
+}
+
+class _RecordingDialProbeBackend implements TunnDialBackend {
+  _RecordingDialProbeBackend(this.events);
+
+  final List<String> events;
+  final List<String> probedIds = <String>[];
+
+  @override
+  void probe(String id) {
+    probedIds.add(id);
+    events.add('dial_probe:$id');
+  }
+
+  @override
+  String resetRelay() {
+    events.add('relay_reset');
+    return '{"ok":true}';
+  }
+
+  @override
+  String start({
+    required String relay,
+    required String target,
+    required String port,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int dartPort,
+    required Pointer<Void> dartApi,
+  }) => throw UnimplementedError();
+
+  @override
+  int write(String id, Uint8List data) => throw UnimplementedError();
+
+  @override
+  void stop(String id) => throw UnimplementedError();
+
+  @override
+  String netcheck(String relay) => throw UnimplementedError();
+
+  @override
+  String roomInfo({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) => throw UnimplementedError();
+
+  @override
+  String ping({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) => throw UnimplementedError();
+
+  @override
+  String relayExec({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String cmd,
+  }) => throw UnimplementedError();
+
+  @override
+  String roomWatchStart({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) => throw UnimplementedError();
+
+  @override
+  void roomWatchStop(String id) => throw UnimplementedError();
 }
 
 void main() {
@@ -553,6 +635,67 @@ void main() {
       expect(lockController.isUnlocked, isFalse);
       expect(events, isEmpty);
       expect(watchSource.handles, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'foreground resume invokes dialLibrary.probe("") after resetRelay, while transient inactive -> resumed does not',
+    (tester) async {
+      final events = <String>[];
+      final dialBackend = _RecordingDialProbeBackend(events);
+      final roomClient = _RecordingRoomClient(events, testRoom);
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        roomClient,
+      );
+      final workspaceController = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspaceController.dispose);
+      final watchSource = _RecordingRoomWatchSource(events);
+      final lockController = AppLockController(AlwaysAuthenticates());
+      await lockController.unlock();
+
+      await tester.pumpWidget(
+        TunnApp(
+          themeController: ThemeController(InMemoryThemePreferences()),
+          lockController: lockController,
+          roomController: roomController,
+          terminalRepository: NoNetworkTerminalRepository(),
+          workspaceController: workspaceController,
+          sftpRepository: NoNetworkSftpRepository(),
+          browserStorage: BrowserStorageRepository(MemoryKvStore()),
+          dialLibrary: dialBackend,
+          roomWatch: watchSource,
+        ),
+      );
+      await settle(tester);
+      events.clear();
+      dialBackend.probedIds.clear();
+
+      // Transient inactive -> resumed must NOT probe dial sessions.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester);
+
+      expect(dialBackend.probedIds, isEmpty);
+      expect(events, isEmpty);
+
+      // Real background (paused -> inactive -> resumed) must run resetRelay
+      // first, then invoke dialLibrary.probe('').
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester);
+
+      expect(dialBackend.probedIds, ['']);
+      final resetIdx = events.indexOf('relay_reset');
+      final probeIdx = events.indexOf('dial_probe:');
+      expect(resetIdx, greaterThanOrEqualTo(0));
+      expect(probeIdx, greaterThan(resetIdx));
     },
   );
 }

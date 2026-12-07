@@ -9,6 +9,8 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -311,4 +313,382 @@ func TestRunResumeReattachRevoked(t *testing.T) {
 		mu.Unlock()
 		t.Fatalf("Run did not exit promptly after revocation; got %q (transports=%d, sessions=%d)", out.String(), n, mgr.SessionCount())
 	}
+}
+
+// breakablePacketConn wraps a loopback net.PacketConn and, once broken, fails
+// every WriteTo with ENOTCONN (mimicking an iOS/mobile UDP socket invalidated
+// across suspend or Wi-Fi↔5G roaming).
+type breakablePacketConn struct {
+	net.PacketConn
+	broken atomic.Bool
+}
+
+func (b *breakablePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if b.broken.Load() {
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: syscall.ENOTCONN}
+	}
+	return b.PacketConn.WriteTo(p, addr)
+}
+
+type failingRelayTransport struct{}
+
+func (failingRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return nil, errors.New("relay disabled")
+}
+func (failingRelayTransport) DialRelay(context.Context) (duplex, error) {
+	return nil, errors.New("relay disabled")
+}
+func (failingRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay"}, nil
+}
+
+// TestRunResumeRebindsBrokenUDPSocketOnRedial (R2) proves that when the initial
+// UDP socket turns broken (ENOTCONN) after a disconnect, redial() rebinds a
+// fresh UDP socket via newSocket and reattaches the same resume session over
+// direct QUIC instead of staying wedged on the broken socket forever.
+func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
+	key := testHostKey(t)
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	var mu sync.Mutex
+	var conns []net.Conn
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		mu.Lock()
+		conns = append(conns, c)
+		mu.Unlock()
+		_ = mgr.Serve(c)
+	})
+
+	var (
+		sockCount atomic.Int32
+		firstSock *breakablePacketConn
+		sockMu    sync.Mutex
+	)
+	newSocket := func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		n := sockCount.Add(1)
+		if n == 1 {
+			bp := &breakablePacketConn{PacketConn: pc}
+			sockMu.Lock()
+			firstSock = bp
+			sockMu.Unlock()
+			return bp, nil
+		}
+		return pc, nil
+	}
+
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22",
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart:      300 * time.Millisecond,
+			RelayTransport: failingRelayTransport{},
+			newSocket:      newSocket,
+			learnPeer:      resumePeerSeam(key, node.port, true),
+		})
+	}()
+
+	if _, err := pw.Write([]byte("before-break\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before-break\n"), 6*time.Second) {
+		t.Fatalf("no initial echo; got %q", out.String())
+	}
+
+	// Simulate the UDP socket turning defunct (ENOTCONN) and severing the
+	// first transport.
+	sockMu.Lock()
+	bp := firstSock
+	sockMu.Unlock()
+	if bp == nil {
+		t.Fatal("first socket was never created")
+	}
+	mu.Lock()
+	var firstConn net.Conn
+	if len(conns) > 0 {
+		firstConn = conns[0]
+	}
+	mu.Unlock()
+	if firstConn == nil {
+		t.Fatal("no transport was recorded")
+	}
+	bp.broken.Store(true)
+	_ = firstConn.Close()
+
+	if _, err := pw.Write([]byte("after-rebind\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before-break\nafter-rebind\n"), 5*time.Second) {
+		t.Fatalf("failed to reattach over direct QUIC after UDP socket broke (newSocket calls=%d, got=%q)", sockCount.Load(), out.String())
+	}
+	if got := sockCount.Load(); got < 2 {
+		t.Fatalf("newSocket calls = %d, want >= 2 (UDP socket must be rebound)", got)
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+	cancel()
+	<-done
+}
+
+// blackholeDuplex wraps a duplex so once blackholed it silently drops writes
+// and blocks reads until Close (no FIN/RST).
+type blackholeDuplex struct {
+	duplex
+	bh     atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newBlackholeDuplex(d duplex) *blackholeDuplex {
+	return &blackholeDuplex{duplex: d, closed: make(chan struct{})}
+}
+
+func (b *blackholeDuplex) blackhole() { b.bh.Store(true) }
+
+func (b *blackholeDuplex) Read(p []byte) (int, error) {
+	if b.bh.Load() {
+		<-b.closed
+		return 0, io.EOF
+	}
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := b.duplex.Read(p)
+		ch <- res{n, err}
+	}()
+	select {
+	case r := <-ch:
+		if b.bh.Load() {
+			<-b.closed
+			return 0, io.EOF
+		}
+		return r.n, r.err
+	case <-b.closed:
+		return 0, io.EOF
+	}
+}
+
+func (b *blackholeDuplex) Write(p []byte) (int, error) {
+	if b.bh.Load() {
+		return len(p), nil
+	}
+	return b.duplex.Write(p)
+}
+
+func (b *blackholeDuplex) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return b.duplex.Close()
+}
+
+type pipeDuplexResume struct{ net.Conn }
+
+func (pipeDuplexResume) CloseWrite() error { return nil }
+
+// TestRunResumeBlackholeRecoveryWithProbe (R3) proves that a silently
+// blackholed live resume transport (no FIN/RST, no interface change) does NOT
+// detach on its own quickly, and requires an explicit Probe trigger to sever
+// within ProbeTimeout (~2s) and reattach well under DeadTimeout (15s).
+func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
+	key := testHostKey(t)
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	var (
+		mu      sync.Mutex
+		firstBH *blackholeDuplex
+		dials   int
+	)
+	startRelay := func(ctx context.Context, ch chan<- *winner) {
+		c1, c2 := net.Pipe()
+		go func() { _ = mgr.Serve(c2) }()
+		mu.Lock()
+		dials++
+		n := dials
+		var d duplex = pipeDuplexResume{c1}
+		if n == 1 {
+			bh := newBlackholeDuplex(d)
+			firstBH = bh
+			d = bh
+		}
+		mu.Unlock()
+		ch <- &winner{kind: "relay", rw: d}
+	}
+
+	linkCh := make(chan bool, 16)
+	probeCh := make(chan struct{}, 1)
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart: 10 * time.Millisecond,
+			OnLink:    func(up bool) { linkCh <- up },
+			Probe:     probeCh,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{resume: true, hostPub: key.Public().(ed25519.PublicKey)}, nil
+			},
+			startRelayFn: startRelay,
+		})
+	}()
+
+	if _, err := pw.Write([]byte("live\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("live\n"), 5*time.Second) {
+		t.Fatalf("no initial echo; got %q", out.String())
+	}
+	// Drain initial link up.
+	select {
+	case up := <-linkCh:
+		if !up {
+			t.Fatal("initial OnLink = false, want true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial OnLink(true)")
+	}
+
+	// Silently blackhole transport #1 (no FIN/RST, no interface change).
+	mu.Lock()
+	bh := firstBH
+	mu.Unlock()
+	if bh == nil {
+		t.Fatal("first transport not recorded")
+	}
+	bh.blackhole()
+
+	// Without probing, a silent blackhole does NOT detach on its own quickly.
+	select {
+	case up := <-linkCh:
+		t.Fatalf("unexpected OnLink(%v) before Probe on silent blackhole", up)
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	// Trigger Probe -> resume.Client.ProbeNow() severs after ProbeTimeout (~2s)
+	// and redials a working transport well under DeadTimeout (15s).
+	if _, err := pw.Write([]byte("after-blackhole\n")); err != nil {
+		t.Fatal(err)
+	}
+	probeCh <- struct{}{}
+
+	if !out.waitFor(len("live\nafter-blackhole\n"), 5*time.Second) {
+		mu.Lock()
+		n := dials
+		mu.Unlock()
+		t.Fatalf("silently blackholed transport did not recover after Probe within 5s (dials=%d, got=%q)", n, out.String())
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+	cancel()
+	<-done
+}
+
+// TestRunResumeRebindUDPFailsFallsBackToRelay proves that if rebindUDP fails
+// to bind a fresh UDP socket during redial, runner leaves r.pc/r.tr nil safely
+// (no nil-pointer panic) and falls back to the relay cleanly.
+func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
+	key := testHostKey(t)
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	var (
+		mu       sync.Mutex
+		conns    []net.Conn
+		sockNum  atomic.Int32
+		relayCnt atomic.Int32
+	)
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		mu.Lock()
+		conns = append(conns, c)
+		mu.Unlock()
+		_ = mgr.Serve(c)
+	})
+
+	newSocket := func() (net.PacketConn, error) {
+		if sockNum.Add(1) == 1 {
+			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		}
+		return nil, errors.New("simulated bind failure")
+	}
+
+	startRelay := func(ctx context.Context, ch chan<- *winner) {
+		relayCnt.Add(1)
+		c1, c2 := net.Pipe()
+		go func() { _ = mgr.Serve(c2) }()
+		ch <- &winner{kind: "relay", rw: pipeDuplexResume{c1}}
+	}
+
+	probeCh := make(chan struct{}, 1)
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart:    200 * time.Millisecond,
+			Probe:        probeCh,
+			newSocket:    newSocket,
+			learnPeer:    resumePeerSeam(key, node.port, true),
+			startRelayFn: startRelay,
+		})
+	}()
+
+	if _, err := pw.Write([]byte("one\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("one\n"), 6*time.Second) {
+		t.Fatalf("no initial echo; got %q", out.String())
+	}
+
+	// Arm rebindNeeded via Probe, then drop the direct QUIC transport.
+	probeCh <- struct{}{}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	var first net.Conn
+	if len(conns) > 0 {
+		first = conns[0]
+	}
+	mu.Unlock()
+	if first == nil {
+		t.Fatal("no initial direct transport recorded")
+	}
+	_ = first.Close()
+
+	if _, err := pw.Write([]byte("two\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("one\ntwo\n"), 6*time.Second) {
+		t.Fatalf("did not recover via relay after failed UDP rebind (got=%q, relayCnt=%d)", out.String(), relayCnt.Load())
+	}
+	if relayCnt.Load() == 0 {
+		t.Fatal("expected relay fallback after UDP rebind failure")
+	}
+	cancel()
+	<-done
 }

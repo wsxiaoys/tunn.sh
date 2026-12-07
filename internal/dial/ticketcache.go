@@ -59,7 +59,7 @@ type ticketFile struct {
 // accessors, so a machine's two entry points share one ticket store.
 func (r *runner) ticketCacheFor(hostPub ed25519.PublicKey) *ticketCache {
 	return newTicketCache(hostPub,
-		!env.Bool("TUNN_0RTT", true), r.cfg.TicketCachePath, r.cfg.newSocket, r.pc, r.cfg.CacheDir)
+		!env.Bool("TUNN_0RTT", true), r.cfg.TicketCachePath, r.cfg.newSocket, r.currentPC(), r.cfg.CacheDir)
 }
 
 // ticketCacheFor is the pinger's twin of runner.ticketCacheFor: `tunn ping`

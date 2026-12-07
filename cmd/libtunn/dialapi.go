@@ -19,6 +19,7 @@ import (
 // *dialbridge.Session, allowing unit tests to swap dialStartSession.
 type dialSession interface {
 	Write(p []byte) error
+	Probe()
 	Close() error
 }
 
@@ -170,6 +171,27 @@ func dialWrite(id string, data []byte) int32 {
 		return -2
 	}
 	return -1
+}
+
+// dialProbe triggers an immediate liveness probe of the live resume transport
+// for the session identified by id, or for every live session when id == "".
+// Strictly non-blocking.
+func dialProbe(id string) {
+	var targets []dialSession
+	dialMu.Lock()
+	if id == "" {
+		for _, entry := range dialSessions {
+			if entry != nil && !entry.closed && !entry.stopped.Load() && entry.sess != nil {
+				targets = append(targets, entry.sess)
+			}
+		}
+	} else if entry := dialSessions[id]; entry != nil && !entry.closed && !entry.stopped.Load() && entry.sess != nil {
+		targets = append(targets, entry.sess)
+	}
+	dialMu.Unlock()
+	for _, sess := range targets {
+		sess.Probe()
+	}
 }
 
 // dialStop unregisters the session identified by id and closes it

@@ -144,6 +144,8 @@ type relayConn struct {
 	mux        *relaySignalMux
 	lastUsed   time.Time
 	activeRefs int
+	retired    bool
+	closeOnce  sync.Once
 }
 
 // touch marks the connection as recently used.
@@ -164,14 +166,33 @@ func (rc *relayConn) acquire() {
 }
 
 // release drops a pin from acquire and refreshes lastUsed so the idle window
-// starts after the stream closes.
+// starts after the stream closes. If the connection was retired by Reset while
+// active, dropping the last pin closes it cleanly.
 func (rc *relayConn) release() {
 	rc.mu.Lock()
 	if rc.activeRefs > 0 {
 		rc.activeRefs--
 	}
 	rc.lastUsed = time.Now()
+	shouldClose := rc.retired && rc.activeRefs == 0
 	rc.mu.Unlock()
+	if shouldClose {
+		rc.close()
+	}
+}
+
+// retire marks rc as removed from the pool without interrupting active
+// long-lived streams (activeRefs > 0). Idle connections (activeRefs == 0) close
+// immediately; active ones close automatically when their last stream calls
+// release().
+func (rc *relayConn) retire() {
+	rc.mu.Lock()
+	rc.retired = true
+	shouldClose := rc.activeRefs == 0
+	rc.mu.Unlock()
+	if shouldClose {
+		rc.close()
+	}
 }
 
 // ensureMux returns the connection's signal mux, opening it on first use.
@@ -189,18 +210,20 @@ func (rc *relayConn) ensureMux() (*relaySignalMux, error) {
 	return m, nil
 }
 
-// close tears down the connection and its mux.
+// close tears down the connection and its mux. It is idempotent.
 func (rc *relayConn) close() {
-	rc.mu.Lock()
-	m := rc.mux
-	rc.mux = nil
-	rc.mu.Unlock()
-	if m != nil {
-		m.close()
-	}
-	if rc.client != nil {
-		_ = rc.client.Close()
-	}
+	rc.closeOnce.Do(func() {
+		rc.mu.Lock()
+		m := rc.mux
+		rc.mux = nil
+		rc.mu.Unlock()
+		if m != nil {
+			m.close()
+		}
+		if rc.client != nil {
+			_ = rc.client.Close()
+		}
+	})
 }
 
 // conns lazily initializes the entry map. The caller holds p.mu.
@@ -368,9 +391,11 @@ func (p *RelayPool) drop(rc *relayConn) {
 	rc.close()
 }
 
-// Reset drops every pooled connection and invalidates any in-flight dials. An
-// app calls it on foreground resume or a network switch, when the cached
-// sockets are likely half-open.
+// Reset retires every pooled connection and invalidates any in-flight dials. An
+// app calls it on foreground resume or a network switch, when idle cached
+// sockets are likely half-open: idle connections close immediately while active
+// long-lived streams (e.g. Eternal Terminal relay streams) keep running until
+// they close or detach on their own, and new callers dial fresh connections.
 func (p *RelayPool) Reset() {
 	p.mu.Lock()
 	p.gen++
@@ -383,7 +408,7 @@ func (p *RelayPool) Reset() {
 		call.cancel()
 	}
 	for _, rc := range conns {
-		rc.close()
+		rc.retire()
 	}
 }
 

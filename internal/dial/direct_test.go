@@ -430,7 +430,7 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	r.tr = &quic.Transport{Conn: pc}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh)
 	t.Cleanup(func() {
 		cancel()
 		close(closed)

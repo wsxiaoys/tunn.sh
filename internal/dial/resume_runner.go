@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
@@ -15,66 +14,50 @@ import (
 )
 
 // probeOnNetworkChange watches for a userspace network change or a wake from
-// sleep (internal/netmon) and asks the live resume transport to prove liveness
-// at once, so a Wi-Fi↔5G roam or a laptop wake redials within the probe window
-// instead of waiting out the full resume DeadTimeout. A probe on a healthy
-// transport costs one round trip and changes nothing.
+// sleep (internal/netmon), as well as explicit caller-triggered Probe signals
+// (mobile foreground wake / OS connectivity callbacks), and asks the live
+// resume transport to prove liveness at once while marking the runner's UDP
+// socket to be rebound on the next redial. A probe on a healthy transport costs
+// one round trip and changes nothing.
 func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	changes, unsub := netmon.Subscribe(ctx)
 	if unsub != nil {
 		defer unsub()
 	}
+	probe := r.cfg.Probe
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-changes:
+		case _, ok := <-changes:
+			if !ok {
+				changes = nil
+				continue
+			}
+			r.rebindNeeded.Store(true)
+			cl.ProbeNow()
+		case _, ok := <-probe:
+			if !ok {
+				probe = nil
+				continue
+			}
+			r.rebindNeeded.Store(true)
 			cl.ProbeNow()
 		}
 	}
 }
 
-// linkPollInterval is how often watchLink samples the resume transport's state.
-// It is the UI's notification cadence, not a protocol timer: the resume engine
-// owns the ping/dead/grace timing, and this only turns a state change into a
-// callback within half a second.
-const linkPollInterval = 500 * time.Millisecond
-
-// watchLink reports the resume transport's link state through Config.OnLink.
-// The first report is always up — it runs after Ready(), so a caller never sees
-// a spurious "down" while the session is still being established — and after
-// that only transitions are delivered, so a caller can drive a level-triggered
-// indicator (the GUI's "reconnecting" notice) without debouncing.
-func (r *runner) watchLink(ctx context.Context, cl *resume.Client) {
-	onLink := r.cfg.OnLink
-	if onLink == nil {
-		return
-	}
-	up := true
-	onLink(up)
-	t := time.NewTicker(linkPollInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			next := cl.Connected()
-			if next != up {
-				up = next
-				onLink(up)
-			}
-		}
-	}
-}
-
-// redial acquires a fresh transport for a resume reconnect: a new punch (so the
-// node issues a new one-time token and current candidates) and a fresh race on
-// the same UDP socket, so the caller's NAT mapping is reused.
+// redial acquires a fresh transport for a resume reconnect: rebinding the UDP
+// socket first if a wake/network change or prior redial failure invalidated it,
+// then a new punch (so the node issues a new one-time token and current
+// candidates) and a fresh race.
 func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	r.dbg("resume: transport dropped; reconnecting")
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
+	if r.rebindNeeded.Swap(false) {
+		r.rebindUDP(ctx)
+	}
 	r.token = newToken()
 	r.resetRace()
 	p, err := r.learn(ctx)
@@ -106,6 +89,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	}
 	w, err := r.race(ctx, p)
 	if err != nil {
+		r.rebindNeeded.Store(true)
 		return nil, err
 	}
 	r.dbg("resume: reattached over %s", w.kind)

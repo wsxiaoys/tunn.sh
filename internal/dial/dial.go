@@ -192,6 +192,12 @@ type Config struct {
 	// not run on the resume engine.
 	OnLink func(up bool)
 
+	// Probe, when non-nil, triggers an immediate liveness probe of the live
+	// resume transport whenever a signal is received (e.g. mobile foreground
+	// wake or connectivity change) and marks the runner's UDP socket for
+	// rebinding on the next redial.
+	Probe <-chan struct{}
+
 	// Test seams. Nil in production, where Run wires the real implementations.
 	newSocket    func() (net.PacketConn, error)
 	learnPeer    func(ctx context.Context) (peer, error)
@@ -248,10 +254,17 @@ type runner struct {
 	port      string
 	token     string
 
-	pc     net.PacketConn
-	stunPC *stun.ChanConn
-	stunCh chan stun.Datagram
-	tr     *quic.Transport
+	udpMu     sync.RWMutex
+	pc        net.PacketConn
+	stunPC    *stun.ChanConn
+	stunCh    chan stun.Datagram
+	tr        *quic.Transport
+	udpClosed chan struct{}
+	udpCtx    context.Context
+	udpCancel context.CancelFunc
+	// rebindNeeded requests a fresh UDP socket before the next resume redial
+	// (set on wake/network-change probes and on redial race failures).
+	rebindNeeded atomic.Bool
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
 	waiter punchWaiter

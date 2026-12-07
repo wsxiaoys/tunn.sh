@@ -39,6 +39,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
   final starts = <Map<String, Object?>>[];
   final writes = <({String id, Uint8List data})>[];
   final stops = <String>[];
+  final probes = <String>[];
   final netchecks = <String>[];
   final roomInfos = <Map<String, String>>[];
   final relayExecs = <Map<String, String>>[];
@@ -82,6 +83,9 @@ class FakeTunnDialBackend implements TunnDialBackend {
 
   @override
   void stop(String id) => stops.add(id);
+
+  @override
+  void probe(String id) => probes.add(id);
 
   @override
   String netcheck(String relay) {
@@ -955,6 +959,32 @@ void main() {
         },
       );
       expect(consulted, isFalse);
+    });
+  });
+
+  group('TunnDialSocket.probe', () {
+    test('forwards probe to backend while open and becomes a no-op after close',
+        () async {
+      final backend = FakeTunnDialBackend('{"id":"d-probe-1"}');
+      final dial = NativeTunnDial(backend, dartApi: nullptr);
+      final socket =
+          await dial.connect(
+                const TunnDialTarget(
+                  relay: 'tunn.sh',
+                  relayPort: 22,
+                  target: 'gpu.tunn',
+                ),
+                keyPem: 'KEY',
+                timeout: const Duration(seconds: 5),
+              )
+              as TunnDialSocket;
+
+      socket.probe();
+      expect(backend.probes, ['d-probe-1']);
+
+      await socket.close();
+      socket.probe();
+      expect(backend.probes, ['d-probe-1']);
     });
   });
 }

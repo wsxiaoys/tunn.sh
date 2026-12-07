@@ -34,6 +34,7 @@
 _tunn_dial_start
 _tunn_dial_stop
 _tunn_dial_write
+_tunn_dial_probe
 _tunn_dial_free
 _tunn_netcheck
 _tunn_ping

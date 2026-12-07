@@ -45,6 +45,7 @@ class TerminalSessionController extends ChangeNotifier {
     this.reconnectMaxDelay = const Duration(seconds: 15),
     this.maxAutoReconnectAttempts = 6,
     this.switchRedrawGrace = const Duration(milliseconds: 400),
+    this.linkReconnectNoticeDelay = const Duration(milliseconds: 1500),
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     List<RoomAgent> snapshotAgents = const [],
     this.eventSink,
@@ -117,6 +118,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// while waiting for the target tab's redraw bytes on stdout.
   final Duration switchRedrawGrace;
 
+  /// Grace period before surfacing [linkReconnecting] (and the non-destructive
+  /// `TerminalReconnectingNotice`) after the resume link drops, so sub-second
+  /// foreground wake or roam reattaches stay visually seamless.
+  final Duration linkReconnectNoticeDelay;
+
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
   late final TerminalFilesCache filesCache = TerminalFilesCache(
@@ -139,6 +145,8 @@ class TerminalSessionController extends ChangeNotifier {
   SshTerminalSession? _session;
   ValueListenable<TunnelRoute?>? _tunnelRouteListenable;
   TunnelRoute? _tunnelRoute;
+  bool _linkReconnectNoticeVisible = false;
+  Timer? _linkReconnectTimer;
   StreamSubscription<String>? _stdoutSubscription;
   StreamSubscription<String>? _stderrSubscription;
   StreamSubscription<void>? _doneSubscription;
@@ -191,7 +199,7 @@ class TerminalSessionController extends ChangeNotifier {
   /// must not tear the session down.
   bool get linkReconnecting =>
       _status == TerminalConnectionStatus.connected &&
-      (_tunnelRoute?.linkDown ?? false);
+      _linkReconnectNoticeVisible;
 
   /// Whether an automatic or foreground-resume reconnect is in flight or
   /// pending. The disconnect overlay uses it to decide between "Reconnecting…"
@@ -665,6 +673,7 @@ class TerminalSessionController extends ChangeNotifier {
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
     _tunnelRoute = null;
+    _syncLinkReconnectNotice();
 
     final session = _session;
     _session = null;
@@ -1066,10 +1075,43 @@ class TerminalSessionController extends ChangeNotifier {
     }
     final prev = _status;
     _status = next;
+    _syncLinkReconnectNotice();
     _emit('status', {
       'from': prev.name,
       'to': next.name,
       'reason': reason,
+    });
+  }
+
+  void _syncLinkReconnectNotice() {
+    final shouldShow =
+        !_disposed &&
+        _status == TerminalConnectionStatus.connected &&
+        (_tunnelRoute?.linkDown ?? false);
+    if (!shouldShow) {
+      _linkReconnectTimer?.cancel();
+      _linkReconnectTimer = null;
+      _linkReconnectNoticeVisible = false;
+      return;
+    }
+    if (linkReconnectNoticeDelay <= Duration.zero) {
+      _linkReconnectTimer?.cancel();
+      _linkReconnectTimer = null;
+      _linkReconnectNoticeVisible = true;
+      return;
+    }
+    if (_linkReconnectNoticeVisible || _linkReconnectTimer != null) {
+      return;
+    }
+    _linkReconnectTimer = Timer(linkReconnectNoticeDelay, () {
+      _linkReconnectTimer = null;
+      if (_disposed ||
+          _status != TerminalConnectionStatus.connected ||
+          !(_tunnelRoute?.linkDown ?? false)) {
+        return;
+      }
+      _linkReconnectNoticeVisible = true;
+      _notifyStatus();
     });
   }
 
@@ -1093,6 +1135,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (next != null) {
       _emitLink(next);
     }
+    _syncLinkReconnectNotice();
     notifyListeners();
   }
 
@@ -1118,6 +1161,9 @@ class TerminalSessionController extends ChangeNotifier {
     unawaited(_resetFilesCache());
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
+    _linkReconnectTimer?.cancel();
+    _linkReconnectTimer = null;
+    _linkReconnectNoticeVisible = false;
     _resizeTimer?.cancel();
     unawaited(_stdoutSubscription?.cancel());
     unawaited(_stderrSubscription?.cancel());

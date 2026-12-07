@@ -352,6 +352,13 @@ func (c *Client) takeSwap() *swapConn {
 // Connected reports whether the session currently has a live transport.
 func (c *Client) Connected() bool { return c.s.isConnected() }
 
+// OnTransport registers f to observe transport up/down transitions: true when a
+// transport is installed (OPEN or REATTACH) and false when the session detaches
+// or terminates. When the session already has a live transport at registration,
+// f is called with true at once. Pass nil to unregister. f runs without the
+// session mutex held and must not call back into the Client.
+func (c *Client) OnTransport(f func(up bool)) { c.s.setConnCallback(f) }
+
 // LastRTT returns the most recent PING/PONG round-trip sample and whether one
 // has been recorded yet.
 func (c *Client) LastRTT() (time.Duration, bool) { return c.s.rttOf() }

@@ -71,6 +71,9 @@ class _RecordingDialBackend implements TunnDialBackend {
   void stop(String id) => stops.add(id);
 
   @override
+  void probe(String id) {}
+
+  @override
   String roomInfo({
     required String relay,
     required String user,

@@ -71,7 +71,7 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, make(chan struct{}))
-	go r.readNonQUIC(ctx)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh)
 	t.Cleanup(func() {
 		cancel()
 		_ = r.tr.Close()

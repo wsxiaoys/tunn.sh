@@ -31,6 +31,11 @@ abstract interface class TunnDialBackend {
   /// Stops the session whose opaque ID [start] returned. Idempotent.
   void stop(String id);
 
+  /// Triggers an immediate liveness probe of the live resume transport for
+  /// session [id], or for every active dial session when [id] is empty (`""`).
+  /// Strictly non-blocking.
+  void probe(String id);
+
   /// Runs `tunn netcheck` for [relay] and returns its Result JSON. BLOCKING, up
   /// to ~10s; the caller must run it off the UI thread (a background isolate).
   String netcheck(String relay);
@@ -140,6 +145,8 @@ typedef _WriteNative = Int32 Function(Pointer<Utf8>, Pointer<Uint8>, Int32);
 typedef _WriteDart = int Function(Pointer<Utf8>, Pointer<Uint8>, int);
 typedef _StopNative = Void Function(Pointer<Utf8>);
 typedef _StopDart = void Function(Pointer<Utf8>);
+typedef _ProbeNative = Void Function(Pointer<Utf8>);
+typedef _ProbeDart = void Function(Pointer<Utf8>);
 typedef _NetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _NetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _RoomInfoNative =
@@ -216,10 +223,11 @@ const String _emptyDialReplyError =
 
 /// The embedded Go `tunn dial` engine, exposed to dart:ffi through its C API:
 /// `tunn_dial_start` (returns opaque session id `{"id":"d1"}`),
-/// `tunn_dial_write`, `tunn_dial_stop`, `tunn_netcheck` (the local NAT/edge
-/// check), `tunn_ping` (the four-route RTT diagnostic over the in-process relay
-/// client), `tunn_room_info`, `tunn_room_watch_start`, `tunn_room_watch_stop`,
-/// `tunn_relay_exec`, `tunn_relay_reset`, and `tunn_dial_free`.
+/// `tunn_dial_write`, `tunn_dial_stop`, `tunn_dial_probe`, `tunn_netcheck`
+/// (the local NAT/edge check), `tunn_ping` (the four-route RTT diagnostic over
+/// the in-process relay client), `tunn_room_info`, `tunn_room_watch_start`,
+/// `tunn_room_watch_stop`, `tunn_relay_exec`, `tunn_relay_reset`, and
+/// `tunn_dial_free`.
 ///
 /// On macOS the engine ships as the `libtunn.dylib` built by `make dial-lib`
 /// and linked into the app bundle; it is loaded there with [DynamicLibrary.open].
@@ -233,6 +241,7 @@ class TunnDialLibrary implements TunnDialBackend {
     this._start,
     this._write,
     this._stop,
+    this._probe,
     this._netcheck,
     this._ping,
     this._free,
@@ -246,6 +255,7 @@ class TunnDialLibrary implements TunnDialBackend {
   final _StartDart _start;
   final _WriteDart _write;
   final _StopDart _stop;
+  final _ProbeDart _probe;
   final _NetcheckDart _netcheck;
   final _PingDart _ping;
   final TunnFreeDart _free;
@@ -269,6 +279,7 @@ class TunnDialLibrary implements TunnDialBackend {
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
         lib.lookupFunction<_WriteNative, _WriteDart>('tunn_dial_write'),
         lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
+        lib.lookupFunction<_ProbeNative, _ProbeDart>('tunn_dial_probe'),
         lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
         lib.lookupFunction<_PingNative, _PingDart>('tunn_ping'),
         free,
@@ -373,6 +384,16 @@ class TunnDialLibrary implements TunnDialBackend {
     final idC = id.toNativeUtf8();
     try {
       _stop(idC);
+    } finally {
+      malloc.free(idC);
+    }
+  }
+
+  @override
+  void probe(String id) {
+    final idC = id.toNativeUtf8();
+    try {
+      _probe(idC);
     } finally {
       malloc.free(idC);
     }

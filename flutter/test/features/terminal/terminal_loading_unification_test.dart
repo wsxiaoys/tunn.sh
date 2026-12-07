@@ -291,7 +291,7 @@ void main() {
           ),
         );
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 1600));
 
         // Before switching, only the reconnecting banner is shown and route
         // chip shows Reconnecting (not stale Relay · 368ms).
@@ -433,7 +433,7 @@ void main() {
           ),
         );
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 1600));
 
         expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
 
@@ -787,7 +787,7 @@ void main() {
             ),
           ),
         );
-        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1600));
 
         expect(find.byType(TunnSurfaceOverlay), findsOneWidget);
         expect(find.byType(CircularProgressIndicator), findsOneWidget);

@@ -12,6 +12,7 @@ import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
@@ -65,12 +66,14 @@ class DartSshTerminalRepository implements SshTerminalRepository {
       }
 
       // A session opened over the embedded dial bridge exposes its live route
-      // through the socket; any other transport has none.
+      // and non-blocking liveness probe through the socket; any other
+      // transport has none.
       final socket = client.socket;
       return DartSshTerminalSession(
         client: client,
         shell: shell,
         tunnelRoute: socket is TunnDialSocket ? socket.route : null,
+        onRehome: socket is TunnDialSocket ? socket.probe : null,
         eventSink: eventSink,
         initialTabAccepted: initialTabAccepted,
       );
@@ -85,11 +88,16 @@ class DartSshTerminalRepository implements SshTerminalRepository {
 }
 
 class DartSshTerminalSession
-    implements SshTerminalSession, SshSessionAux, InitialTabAwareSession {
+    implements
+        SshTerminalSession,
+        SshSessionAux,
+        InitialTabAwareSession,
+        RoamingTerminalSession {
   DartSshTerminalSession({
     required this.client,
     required this.shell,
     this.tunnelRoute,
+    this._onRehome,
     this.eventSink,
     this.initialTabAccepted = false,
   }) {
@@ -105,6 +113,7 @@ class DartSshTerminalSession
   @override
   final ValueListenable<TunnelRoute?>? tunnelRoute;
 
+  final VoidCallback? _onRehome;
   final TerminalEventSink? eventSink;
 
   @override
@@ -240,6 +249,14 @@ class DartSshTerminalSession
     // Shared with the terminal: closing it must not tear down the terminal's
     // own SSH connection.
     return DartSshSftpSession(client: client, sftp: sftp, closeClient: false);
+  }
+
+  @override
+  Future<void> rehome() async {
+    if (_closed) {
+      return;
+    }
+    _onRehome?.call();
   }
 
   @override

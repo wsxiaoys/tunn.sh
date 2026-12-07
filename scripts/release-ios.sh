@@ -698,7 +698,7 @@ fi
 # is unavailable" and the Terminal silently falls back to the relay bastion.
 # Refuse to upload such a binary.
 engine_bin=$flutter_dir/build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app/Runner
-exported_symbols="tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+exported_symbols="tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_probe tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
 dyld_info_cmd="$xcrun dyld_info -exports $engine_bin"
 
 if [ "$dry_run" = 1 ]; then

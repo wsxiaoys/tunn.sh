@@ -102,11 +102,46 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// DeadTimeout.
 	go r.probeOnNetworkChange(rctx, cl)
 
-	// Report the link state to the caller for the life of the session. It is
-	// started only now, after Ready(): before that the session is still being
+	// Report the link state to the caller for the life of the session via
+	// event-driven callbacks (replacing the old 500ms ticker). It is registered
+	// only now, after Ready(): before that the session is still being
 	// established and the caller shows its own "connecting" state, so a
 	// not-yet-up transport must not be reported as a drop.
-	go r.watchLink(rctx, cl)
+	if onLink := r.cfg.OnLink; onLink != nil {
+		var (
+			linkMu      sync.Mutex
+			hasReported bool
+			lastUp      bool
+		)
+		emitLink := func(up bool) {
+			linkMu.Lock()
+			defer linkMu.Unlock()
+			if rctx.Err() != nil {
+				return
+			}
+			if hasReported && lastUp == up {
+				return
+			}
+			hasReported = true
+			lastUp = up
+			onLink(up)
+		}
+		cl.OnTransport(emitLink)
+		defer cl.OnTransport(nil)
+		// If the transport detached in the brief instant between <-cl.Ready()
+		// and cl.OnTransport(...), setConnCallback did not invoke emitLink;
+		// report initial up (and down if already detached) so callers never
+		// miss an early drop.
+		linkMu.Lock()
+		reported := hasReported
+		linkMu.Unlock()
+		if !reported {
+			emitLink(true)
+			if !cl.Connected() {
+				emitLink(false)
+			}
+		}
+	}
 
 	// Always run the background path upgrade: a session that lands on direct
 	// stays idle, one on peer-relay upgrades to direct when it appears, and a
@@ -130,6 +165,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// transport), so the goroutine simply stops copying.
 	go func() { _, _ = io.Copy(cl.Conn(), r.cfg.Stdin) }()
 	_, cerr := io.Copy(r.cfg.Stdout, cl.Conn())
+	cl.OnTransport(nil)
 	_ = cl.Close()
 	return cerr
 }
