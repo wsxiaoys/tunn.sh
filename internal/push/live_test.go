@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,4 +331,202 @@ func TestLiveCoordinatorNilAndCloseSafety(t *testing.T) {
 	coord.Schedule(roomID)
 	coord.Sync(roomID)
 	expectNoLivePush(t, iosProv.ch, 80*time.Millisecond)
+}
+
+func TestLiveEndClearsIOSUpdateTokenAndFreshEdgeStartsNewActivity(t *testing.T) {
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-end")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev01",
+		LiveEnabled:     true,
+		LiveStartToken:  "start01",
+		LiveUpdateToken: "upd01",
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	provA := newFakeLiveProvider()
+	senderA := NewSender(provA, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	t.Cleanup(senderA.Close)
+
+	var (
+		mu       sync.Mutex
+		cur      LiveSummary
+		reported bool
+	)
+	setCounts := func(c LiveSummary, rep bool) {
+		mu.Lock()
+		cur, reported = c, rep
+		mu.Unlock()
+	}
+	getCounts := func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, reported
+	}
+
+	coordA := NewLiveCoordinator(st, senderA, getCounts, LiveOptions{Debounce: 20 * time.Millisecond})
+	t.Cleanup(coordA.Close)
+
+	// 1. Active snapshot updates the existing activity on upd01.
+	setCounts(LiveSummary{Working: 1}, true)
+	coordA.Sync(roomID)
+	rec := recvLivePush(t, provA.ch)
+	if rec.ep.Token != "upd01" || rec.ep.TokenKind != TokenKindLiveUpdate ||
+		rec.summary.Event != LiveEventUpdate || rec.summary.Working != 1 {
+		t.Fatalf("unexpected initial update on edgeA: %+v", rec)
+	}
+
+	// 2. Active drops to 0: coordA sends LiveEventEnd to upd01 and clears
+	// LiveUpdateToken in the shared registry while preserving LiveStartToken
+	// and LiveEnabled.
+	setCounts(LiveSummary{Done: 1}, true)
+	coordA.Sync(roomID)
+	rec = recvLivePush(t, provA.ch)
+	if rec.ep.Token != "upd01" || rec.ep.TokenKind != TokenKindLiveUpdate ||
+		rec.summary.Event != LiveEventEnd || rec.summary.Done != 1 {
+		t.Fatalf("unexpected end on edgeA: %+v", rec)
+	}
+
+	ep, found, err := st.GetPushEndpoint(fp)
+	if err != nil || !found {
+		t.Fatalf("GetPushEndpoint after end = (%+v, %v, %v), want found", ep, found, err)
+	}
+	if ep.LiveUpdateToken != "" {
+		t.Fatalf("LiveUpdateToken after end = %q, want empty", ep.LiveUpdateToken)
+	}
+	if ep.LiveStartToken != "start01" || !ep.LiveEnabled {
+		t.Fatalf("endpoint after end = %+v, want LiveStartToken=start01 LiveEnabled=true", ep)
+	}
+
+	// 3. Fresh edgeB (new LiveCoordinator with empty state) sees a new blocked
+	// agent and must send LiveEventStart to start01, NOT LiveEventUpdate to the
+	// dead upd01.
+	provB := newFakeLiveProvider()
+	senderB := NewSender(provB, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	t.Cleanup(senderB.Close)
+	coordB := NewLiveCoordinator(st, senderB, getCounts, LiveOptions{Debounce: 20 * time.Millisecond})
+	t.Cleanup(coordB.Close)
+
+	setCounts(LiveSummary{Blocked: 1}, true)
+	coordB.Sync(roomID)
+	rec = recvLivePush(t, provB.ch)
+	if rec.ep.Token != "start01" || rec.ep.TokenKind != TokenKindLiveStart ||
+		rec.summary.Event != LiveEventStart || rec.summary.Blocked != 1 || !rec.summary.HighPriority {
+		t.Fatalf("unexpected push on fresh edgeB = %+v, want LiveEventStart to start01", rec)
+	}
+	expectNoLivePush(t, provB.ch, 60*time.Millisecond)
+}
+
+type casInterceptStore struct {
+	store.Store
+	store.PushRegistry
+	onGet func(fp string)
+}
+
+func (s *casInterceptStore) GetPushEndpoint(fp string) (store.PushEndpoint, bool, error) {
+	if s.onGet != nil {
+		s.onGet(fp)
+	}
+	return s.PushRegistry.GetPushEndpoint(fp)
+}
+
+func TestLiveEndClearDoesNotClobberConcurrentUpdateToken(t *testing.T) {
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-cas")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	initialEP := store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev-cas",
+		LiveEnabled:     true,
+		LiveStartToken:  "start-cas",
+		LiveUpdateToken: "upd-old",
+		UpdatedAt:       time.Now().UTC(),
+	}
+	if err := st.PutPushEndpoint(initialEP); err != nil {
+		t.Fatal(err)
+	}
+
+	var armed atomic.Bool
+	var getCalls atomic.Int32
+	wrapped := &casInterceptStore{
+		Store:        st,
+		PushRegistry: st,
+		onGet: func(gotFP string) {
+			if !armed.Load() || gotFP != fp {
+				return
+			}
+			// Call 1 is the initial read in flush; call 2 is the CAS re-read
+			// right after EnqueueLive(LiveEventEnd).
+			if getCalls.Add(1) == 2 {
+				updated := initialEP
+				updated.LiveUpdateToken = "upd-new"
+				updated.UpdatedAt = time.Now().UTC()
+				if err := st.PutPushEndpoint(updated); err != nil {
+					t.Errorf("concurrent PutPushEndpoint: %v", err)
+				}
+			}
+		},
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	coord := NewLiveCoordinator(wrapped, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{Debounce: 20 * time.Millisecond})
+	t.Cleanup(coord.Close)
+
+	mu.Lock()
+	cur = LiveSummary{Working: 1}
+	mu.Unlock()
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventUpdate || rec.ep.Token != "upd-old" {
+		t.Fatalf("unexpected initial update: %+v", rec)
+	}
+
+	armed.Store(true)
+	mu.Lock()
+	cur = LiveSummary{Done: 1}
+	mu.Unlock()
+	coord.Sync(roomID)
+
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventEnd || rec.ep.Token != "upd-old" {
+		t.Fatalf("unexpected end push: %+v", rec)
+	}
+	if got := getCalls.Load(); got < 2 {
+		t.Fatalf("expected CAS re-read (getCalls >= 2), got %d", got)
+	}
+
+	ep, found, err := st.GetPushEndpoint(fp)
+	if err != nil || !found {
+		t.Fatalf("GetPushEndpoint after CAS = (%+v, %v, %v), want found", ep, found, err)
+	}
+	if ep.LiveUpdateToken != "upd-new" {
+		t.Fatalf("LiveUpdateToken = %q, want upd-new (must not clobber concurrent re-registration)", ep.LiveUpdateToken)
+	}
 }

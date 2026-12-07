@@ -506,6 +506,173 @@ void main() {
           '--start-token aa11bb22 --clear-update-token');
     });
 
+    test('handleForegroundResume sends clearUpdateToken on iOS only when updateToken is null', () async {
+      await roomController.init();
+      await controller.load();
+      await controller.setEnabled(true);
+
+      // Seed a start token, with no active update token on iOS.
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      relayCmds.clear();
+
+      // 1. iOS with _updateToken == null -> sends --clear-update-token.
+      await controller.handleForegroundResume();
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --clear-update-token',
+      ]);
+
+      // 2. iOS with _updateToken != null -> sends --update-token (no --clear-update-token).
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.update,
+          token: 'cc33dd44',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      relayCmds.clear();
+
+      await controller.handleForegroundResume();
+      expect(relayCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --update-token cc33dd44',
+      ]);
+
+      // 3. Android -> never sends --clear-update-token even with no update token.
+      final androidPush = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'android',
+          env: 'prod',
+        ),
+        liveActivitySupported: true,
+      );
+      final androidController = LiveActivityController(
+        pushService: androidPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        kvStore: MemoryKvStore(),
+      );
+      addTearDown(() {
+        androidController.dispose();
+        androidPush.dispose();
+      });
+
+      await androidController.load();
+      await androidController.setEnabled(true);
+      relayCmds.clear();
+
+      await androidController.handleForegroundResume();
+      expect(relayCmds, [
+        'push live --enabled=true --platform android --env prod',
+      ]);
+    });
+
+    test('serializes concurrent relay sync when update token arrives during foreground clearUpdateToken', () async {
+      final startedCmds = <String>[];
+      final completedCmds = <String>[];
+      var inFlightCount = 0;
+      var maxConcurrent = 0;
+      Completer<void>? clearGate;
+
+      final gatedRelayClient = NativePushRelayClient(
+        invoke:
+            ({
+              required String relay,
+              required String user,
+              required String keyPem,
+              required String relayHostKey,
+              required String cmd,
+            }) async {
+              inFlightCount += 1;
+              if (inFlightCount > maxConcurrent) {
+                maxConcurrent = inFlightCount;
+              }
+              startedCmds.add(cmd);
+              try {
+                final gate = clearGate;
+                if (gate != null && cmd.contains('--clear-update-token')) {
+                  clearGate = null;
+                  await gate.future;
+                }
+                completedCmds.add(cmd);
+                return '{"ok":true,"stdout":""}';
+              } finally {
+                inFlightCount -= 1;
+              }
+            },
+      );
+
+      final serialController = LiveActivityController(
+        pushService: pushService,
+        relayClient: gatedRelayClient,
+        roomController: roomController,
+        kvStore: MemoryKvStore(),
+      );
+      addTearDown(serialController.dispose);
+
+      await roomController.init();
+      await serialController.load();
+      await serialController.setEnabled(true);
+
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.start,
+          token: 'aa11bb22',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      startedCmds.clear();
+      completedCmds.clear();
+      maxConcurrent = 0;
+
+      // Hold the foreground-resume clearUpdateToken RPC in flight.
+      final gate = Completer<void>();
+      clearGate = gate;
+      final resumeFuture = serialController.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(startedCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --clear-update-token',
+      ]);
+
+      // While clearUpdateToken is in flight, an update token arrives.
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.update,
+          token: 'ee55ff66',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      // Must NOT start the update RPC concurrently with clearUpdateToken.
+      expect(startedCmds, hasLength(1));
+      expect(maxConcurrent, 1);
+
+      // Release clearUpdateToken; the queued update RPC runs next in strict order.
+      gate.complete();
+      await resumeFuture;
+
+      expect(maxConcurrent, 1);
+      expect(completedCmds, [
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --clear-update-token',
+        'push live --enabled=true --platform ios --env sandbox '
+            '--start-token aa11bb22 --update-token ee55ff66',
+      ]);
+    });
+
     test('handleClearIdentity resets pref, ends activity, and disables on relay', () async {
       await roomController.init();
       await controller.load();

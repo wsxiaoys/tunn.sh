@@ -397,6 +397,11 @@ func (c *LiveCoordinator) flush(roomID string) {
 						Done:         1,
 						HighPriority: true,
 					}) {
+						if cur, found, err := c.reg.GetPushEndpoint(fp); err == nil && found && cur.LiveUpdateToken == ep.LiveUpdateToken {
+							cur.LiveUpdateToken = ""
+							cur.UpdatedAt = time.Now().UTC()
+							_ = c.reg.PutPushEndpoint(cur)
+						}
 						c.setState(roomID, fp, liveDispatchState{
 							active:      false,
 							updateToken: ep.LiveUpdateToken,
