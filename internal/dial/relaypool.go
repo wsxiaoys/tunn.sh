@@ -747,6 +747,17 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
 		defer stop()
 
+		// Claim StdinPipe so x/crypto/ssh does not immediately send
+		// SSH_MSG_CHANNEL_EOF when Start runs with a nil Stdin. A server that
+		// holds the watch stream open until client EOF would otherwise close
+		// the channel prematurely before ctx is cancelled.
+		if _, err := sess.StdinPipe(); err != nil {
+			if ctx.Err() != nil {
+				return rc, false, ctx.Err()
+			}
+			return rc, false, err
+		}
+
 		stdout, err := sess.StdoutPipe()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -776,9 +787,12 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 			}
 		}
 		scanErr := sc.Err()
+		if err := ctx.Err(); err != nil {
+			return rc, gotLine, err
+		}
 		waitErr := sess.Wait()
-		if ctx.Err() != nil {
-			return rc, gotLine, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return rc, gotLine, err
 		}
 		if scanErr != nil {
 			return rc, gotLine, scanErr
