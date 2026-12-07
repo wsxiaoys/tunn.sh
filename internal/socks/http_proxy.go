@@ -29,6 +29,23 @@ func (b *bufConn) CloseWrite() error {
 	return b.Conn.Close()
 }
 
+// bufRWC pairs an io.ReadWriteCloser with a bufio.Reader that has already
+// buffered bytes from it, while preserving CloseWrite so splice() still
+// half-closes streams (TCP connections and SSH channels) cleanly.
+type bufRWC struct {
+	io.ReadWriteCloser
+	r *bufio.Reader
+}
+
+func (b *bufRWC) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+func (b *bufRWC) CloseWrite() error {
+	if hc, ok := b.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return hc.CloseWrite()
+	}
+	return b.ReadWriteCloser.Close()
+}
+
 // handleHTTP serves an HTTP proxy connection (both CONNECT tunnels for
 // HTTPS/WSS and plain HTTP forwarding for http:// and ws://) on the same
 // loopback listener as SOCKS5. Every request must carry valid Basic
@@ -40,6 +57,7 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		s.logf("http proxy read from %s: %v", c.RemoteAddr(), err)
 		return
 	}
+	defer func() { _ = req.Body.Close() }()
 	if !s.checkHTTPProxyAuth(req.Header.Get("Proxy-Authorization")) {
 		_, _ = io.WriteString(c,
 			"HTTP/1.1 407 Proxy Authentication Required\r\n"+
@@ -51,7 +69,12 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 	_ = c.SetDeadline(time.Time{})
 
 	if req.Method == http.MethodConnect {
-		host, port := splitHostPortDefault(req.Host, "443")
+		// RFC 9110 §9.3.6: CONNECT uses authority-form request-target.
+		hostPort := req.URL.Host
+		if hostPort == "" {
+			hostPort = req.Host
+		}
+		host, port := splitHostPortDefault(hostPort, "443")
 		if host == "" {
 			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			return
@@ -89,20 +112,65 @@ func (s *Server) handleHTTP(c net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	// Rewrite proxy-form request into origin-form and strip proxy headers.
+	upgrade := isUpgradeRequest(req.Header)
+
+	// Rewrite proxy-form request into origin-form and strip hop-by-hop proxy headers.
+	if req.Host == "" {
+		req.Host = hostPort
+	}
 	req.RequestURI = ""
 	req.URL.Scheme = ""
 	req.URL.Host = ""
 	req.Header.Del("Proxy-Authorization")
 	req.Header.Del("Proxy-Connection")
-	if !strings.EqualFold(req.Header.Get("Connection"), "upgrade") {
+	if !upgrade {
 		req.Header.Set("Connection", "close")
+		req.Close = true
 	}
+
 	if err := req.Write(remote); err != nil {
 		_ = remote.Close()
 		return
 	}
-	splice(&bufConn{Conn: c, r: br}, remote)
+
+	rbr := bufio.NewReader(remote)
+	resp, err := http.ReadResponse(rbr, req)
+	if err != nil {
+		_ = remote.Close()
+		return
+	}
+
+	if upgrade && resp.StatusCode == http.StatusSwitchingProtocols {
+		writeErr := resp.Write(c)
+		_ = resp.Body.Close()
+		if writeErr != nil {
+			_ = remote.Close()
+			return
+		}
+		splice(&bufConn{Conn: c, r: br}, &bufRWC{ReadWriteCloser: remote, r: rbr})
+		return
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+	resp.Close = true
+	resp.Header.Set("Connection", "close")
+	_ = resp.Write(c)
+	_ = remote.Close()
+	_ = c.Close()
+}
+
+func isUpgradeRequest(h http.Header) bool {
+	if strings.TrimSpace(h.Get("Upgrade")) == "" {
+		return false
+	}
+	for _, v := range h.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) checkHTTPProxyAuth(header string) bool {

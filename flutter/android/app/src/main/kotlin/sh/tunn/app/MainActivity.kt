@@ -80,13 +80,20 @@ class MainActivity : FlutterFragmentActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        hidePrivacyOverlay()
+        super.onDestroy()
+    }
+
     /**
      * Mirrors iOS `SceneDelegate.sceneWillResignActive`: covers the Activity
      * with a `#161616` canvas and `#E4E4E4` 34sp bold `"tunn.sh"` wordmark
      * while paused so pre-API 33 app-switcher snapshots never expose terminal
-     * output.
+     * output. On API 33+, `setRecentsScreenshotEnabled(false)` already protects
+     * the recents switcher without flashing an overlay over system dialogs.
      */
     private fun showPrivacyOverlay() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
         if (privacyOverlay != null) return
         val decor = window?.decorView as? ViewGroup ?: return
         val overlay = FrameLayout(this).apply {
@@ -119,6 +126,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun hidePrivacyOverlay() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
         val overlay = privacyOverlay ?: return
         (overlay.parent as? ViewGroup)?.removeView(overlay)
         privacyOverlay = null

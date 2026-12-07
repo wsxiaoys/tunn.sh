@@ -67,8 +67,24 @@ build_abi() {
     exit 1
   fi
 
-  # Check 16KB ELF LOAD segment alignment (0x4000 or greater).
-  bad_align="$("$toolchain/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { a = strtonum($NF); if (a < 16384) print $0 }')"
+  # Check 16KB ELF LOAD segment alignment (0x4000 or greater) using POSIX awk
+  # hex parsing (GNU awk's strtonum() is not available in macOS BSD awk).
+  phdrs="$("$toolchain/llvm-readelf" -lW "$so")"
+  bad_align="$(printf '%s\n' "$phdrs" | awk '
+    function parse_num(s,    i, c, v) {
+      if (s ~ /^0[xX][0-9a-fA-F]+$/) {
+        v = 0
+        for (i = 3; i <= length(s); i++) {
+          c = index("0123456789abcdef", tolower(substr(s, i, 1))) - 1
+          v = v * 16 + c
+        }
+        return v
+      }
+      return s + 0
+    }
+    $1 == "LOAD" { loads++; if (parse_num($NF) < 16384) print }
+    END { if (loads == 0) print "no LOAD segments found" }
+  ')"
   if [ -n "$bad_align" ]; then
     echo "build_tunn_dial_android: $so has LOAD segment with <16KB alignment:" >&2
     echo "$bad_align" >&2

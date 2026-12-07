@@ -212,7 +212,7 @@ type fcmMessage struct {
 
 type fcmAndroidConfig struct {
 	Priority    string `json:"priority"`
-	CollapseKey string `json:"collapse_key"`
+	CollapseKey string `json:"collapse_key,omitempty"`
 }
 
 type fcmData struct {
@@ -273,8 +273,7 @@ func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) e
 		Message: fcmMessage{
 			Token: ep.Token,
 			Android: fcmAndroidConfig{
-				Priority:    "HIGH",
-				CollapseKey: env.ID,
+				Priority: "HIGH",
 			},
 			Data: fcmData{
 				V:           "1",
@@ -304,17 +303,11 @@ func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) e
 		return errors.New("push: endpoint missing fingerprint or token")
 	}
 
-	collapseKey := "dismiss:" + d.ID
-	if len(collapseKey) > 64 {
-		collapseKey = d.ID
-	}
-
 	body, err := json.Marshal(fcmRequest{
 		Message: fcmMessage{
 			Token: ep.Token,
 			Android: fcmAndroidConfig{
-				Priority:    "HIGH",
-				CollapseKey: collapseKey,
+				Priority: "HIGH",
 			},
 			Data: fcmDismissData{
 				V:      "1",
@@ -333,28 +326,41 @@ func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) e
 }
 
 func (f *FCM) sendMessage(ctx context.Context, body []byte) error {
-	tok, err := f.bearerToken(ctx)
-	if err != nil {
-		return err
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := f.bearerToken(ctx)
+		if err != nil {
+			return err
+		}
+		unauthorized, err := f.sendMessageOnce(ctx, tok, body)
+		if !unauthorized {
+			return err
+		}
+		f.invalidateToken(tok)
+		if attempt == 1 {
+			return err
+		}
 	}
+	return nil
+}
 
+func (f *FCM) sendMessageOnce(ctx context.Context, tok string, body []byte) (unauthorized bool, err error) {
 	endpoint := f.baseURL + "/v1/projects/" + url.PathEscape(f.projectID) + "/messages:send"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("push: build FCM request: %w", err)
+		return false, fmt.Errorf("push: build FCM request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := f.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("push: fcm request: %w", err)
+		return false, fmt.Errorf("push: fcm request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil
+		return false, nil
 	}
 
 	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -370,19 +376,18 @@ func (f *FCM) sendMessage(ctx context.Context, body []byte) error {
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		f.invalidateToken(tok)
-		return formatFCMError(resp.StatusCode, fcmCode, errBody.Error.Status, errBody.Error.Message)
+		return true, formatFCMError(resp.StatusCode, fcmCode, errBody.Error.Status, errBody.Error.Message)
 	}
 
-	if resp.StatusCode == http.StatusNotFound && (fcmCode == "UNREGISTERED" || errBody.Error.Status == "NOT_FOUND") {
-		return fmt.Errorf("%w (status %d, code %q, status %q)", ErrBadToken, resp.StatusCode, fcmCode, errBody.Error.Status)
+	if resp.StatusCode == http.StatusNotFound && fcmCode == "UNREGISTERED" {
+		return false, fmt.Errorf("%w (status %d, code %q, status %q)", ErrBadToken, resp.StatusCode, fcmCode, errBody.Error.Status)
 	}
 
-	if resp.StatusCode == http.StatusBadRequest && (fcmCode == "INVALID_ARGUMENT" || isInvalidRegistrationTokenMsg(errBody.Error.Message)) {
-		return fmt.Errorf("%w (status %d, code %q, message %q)", ErrBadToken, resp.StatusCode, fcmCode, errBody.Error.Message)
+	if resp.StatusCode == http.StatusBadRequest && isInvalidRegistrationTokenMsg(errBody.Error.Message) {
+		return false, fmt.Errorf("%w (status %d, code %q, message %q)", ErrBadToken, resp.StatusCode, fcmCode, errBody.Error.Message)
 	}
 
-	return formatFCMError(resp.StatusCode, fcmCode, errBody.Error.Status, errBody.Error.Message)
+	return false, formatFCMError(resp.StatusCode, fcmCode, errBody.Error.Status, errBody.Error.Message)
 }
 
 func isInvalidRegistrationTokenMsg(msg string) bool {

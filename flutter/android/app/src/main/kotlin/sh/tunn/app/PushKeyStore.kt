@@ -3,10 +3,13 @@ package sh.tunn.app
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Log
 import org.bouncycastle.util.encoders.Base64
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -69,13 +72,26 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (alert.id.isEmpty()) return false
         synchronized(lock) {
-            val plain = alert.toJson().toByteArray(Charsets.UTF_8)
-            val encoded = encrypt(plain) ?: return false
-            val ok = prefs.edit().putString(INBOX_PREFIX + alert.id, encoded).commit()
-            if (ok && maxItems > 0) {
-                pruneExcessLocked(maxItems)
+            return enqueueAlertLocked(alert, maxItems)
+        }
+    }
+
+    /**
+     * Atomically checks for a matching dismissed tombstone and enqueues [alert]
+     * under a single lock acquisition so a concurrent dismiss cannot race
+     * between the check and the write. Returns `false` if already dismissed or
+     * if persisting the alert failed.
+     */
+    fun enqueueAlertIfNotDismissed(
+        alert: DeliveredPushAlert,
+        maxItems: Int = DEFAULT_MAX_ITEMS,
+    ): Boolean {
+        if (alert.id.isEmpty()) return false
+        synchronized(lock) {
+            if (containsDismissedLocked(id = alert.id, node = alert.node, room = alert.room)) {
+                return false
             }
-            return ok
+            return enqueueAlertLocked(alert, maxItems)
         }
     }
 
@@ -120,16 +136,7 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (id.isEmpty()) return false
         synchronized(lock) {
-            val prefKey = INBOX_PREFIX + id
-            val raw = prefs.getString(prefKey, null) ?: return true
-            if (node != null || room != null) {
-                val plain = decrypt(raw) ?: return true
-                val decoded = DeliveredPushAlert.fromJson(String(plain, Charsets.UTF_8))
-                    ?: return true
-                if (node != null && decoded.node != node) return true
-                if (room != null && decoded.room != room) return true
-            }
-            return prefs.edit().remove(prefKey).commit()
+            return removeAlertLocked(id = id, node = node, room = room)
         }
     }
 
@@ -151,13 +158,24 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (record.id.isEmpty()) return false
         synchronized(lock) {
-            val plain = record.toJson().toByteArray(Charsets.UTF_8)
-            val encoded = encrypt(plain) ?: return false
-            val ok = prefs.edit().putString(DISMISSED_PREFIX + record.id, encoded).commit()
-            if (ok && maxItems > 0) {
-                pruneExcessDismissedLocked(maxItems)
-            }
-            return ok
+            return enqueueDismissedLocked(record, maxItems)
+        }
+    }
+
+    /**
+     * Atomically records a dismissed tombstone and removes any matching inbox
+     * entry under a single lock acquisition so a concurrent alert delivery
+     * cannot interleave between steps.
+     */
+    fun recordDismissAndRemoveAlert(
+        record: DismissedPushAlert,
+        maxItems: Int = DEFAULT_MAX_ITEMS,
+    ): Boolean {
+        if (record.id.isEmpty()) return false
+        synchronized(lock) {
+            val recorded = enqueueDismissedLocked(record, maxItems)
+            removeAlertLocked(id = record.id, node = record.node, room = record.room)
+            return recorded
         }
     }
 
@@ -168,14 +186,7 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (id.isEmpty()) return false
         synchronized(lock) {
-            val raw = prefs.getString(DISMISSED_PREFIX + id, null) ?: return false
-            if (node == null && room == null) return true
-            val plain = decrypt(raw) ?: return false
-            val decoded = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8))
-                ?: return false
-            if (node != null && decoded.node != node) return false
-            if (room != null && decoded.room != room) return false
-            return true
+            return containsDismissedLocked(id = id, node = node, room = room)
         }
     }
 
@@ -186,16 +197,7 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (id.isEmpty()) return false
         synchronized(lock) {
-            val prefKey = DISMISSED_PREFIX + id
-            val raw = prefs.getString(prefKey, null) ?: return true
-            if (node != null || room != null) {
-                val plain = decrypt(raw) ?: return true
-                val decoded = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8))
-                    ?: return true
-                if (node != null && decoded.node != node) return true
-                if (room != null && decoded.room != room) return true
-            }
-            return prefs.edit().remove(prefKey).commit()
+            return removeDismissedLocked(id = id, node = node, room = room)
         }
     }
 
@@ -255,6 +257,87 @@ class PushKeyStore(context: Context) {
             }
             return editor.commit()
         }
+    }
+
+    private fun enqueueAlertLocked(
+        alert: DeliveredPushAlert,
+        maxItems: Int,
+    ): Boolean {
+        val plain = alert.toJson().toByteArray(Charsets.UTF_8)
+        val encoded = encrypt(plain) ?: return false
+        val ok = prefs.edit().putString(INBOX_PREFIX + alert.id, encoded).commit()
+        if (ok && maxItems > 0) {
+            pruneExcessLocked(maxItems)
+        }
+        return ok
+    }
+
+    private fun removeAlertLocked(
+        id: String,
+        node: String? = null,
+        room: String? = null,
+    ): Boolean {
+        val prefKey = INBOX_PREFIX + id
+        val raw = prefs.getString(prefKey, null) ?: return true
+        if (node != null || room != null) {
+            val plain = decrypt(raw)
+            val decoded = plain?.let { DeliveredPushAlert.fromJson(String(it, Charsets.UTF_8)) }
+            if (decoded != null) {
+                if (node != null && decoded.node != node) return true
+                if (room != null && decoded.room != room) return true
+            }
+            // If the stored entry cannot be decrypted or decoded, fall through
+            // and delete the corrupted entry rather than leaving garbage behind.
+        }
+        return prefs.edit().remove(prefKey).commit()
+    }
+
+    private fun enqueueDismissedLocked(
+        record: DismissedPushAlert,
+        maxItems: Int,
+    ): Boolean {
+        val plain = record.toJson().toByteArray(Charsets.UTF_8)
+        val encoded = encrypt(plain) ?: return false
+        val ok = prefs.edit().putString(DISMISSED_PREFIX + record.id, encoded).commit()
+        if (ok && maxItems > 0) {
+            pruneExcessDismissedLocked(maxItems)
+        }
+        return ok
+    }
+
+    private fun containsDismissedLocked(
+        id: String,
+        node: String? = null,
+        room: String? = null,
+    ): Boolean {
+        val raw = prefs.getString(DISMISSED_PREFIX + id, null) ?: return false
+        if (node == null && room == null) return true
+        val plain = decrypt(raw) ?: return false
+        val decoded = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8))
+            ?: return false
+        if (node != null && decoded.node != node) return false
+        if (room != null && decoded.room != room) return false
+        return true
+    }
+
+    private fun removeDismissedLocked(
+        id: String,
+        node: String? = null,
+        room: String? = null,
+    ): Boolean {
+        val prefKey = DISMISSED_PREFIX + id
+        val raw = prefs.getString(prefKey, null) ?: return true
+        if (node != null || room != null) {
+            val plain = decrypt(raw)
+            val decoded = plain?.let { DismissedPushAlert.fromJson(String(it, Charsets.UTF_8)) }
+            if (decoded != null) {
+                if (node != null && decoded.node != node) return true
+                if (room != null && decoded.room != room) return true
+            }
+            // If the stored entry cannot be decrypted or decoded, fall through
+            // and delete the corrupted entry rather than leaving garbage behind.
+        }
+        return prefs.edit().remove(prefKey).commit()
     }
 
     private fun pruneExcessLocked(maxItems: Int) {
@@ -331,7 +414,11 @@ class PushKeyStore(context: Context) {
         return try {
             encryptWithKey(getOrCreateSecretKey(), plaintext)
         } catch (firstError: Throwable) {
-            Log.w(TAG, "Android Keystore encrypt failed; attempting key regeneration", firstError)
+            if (!isPermanentKeyInvalidation(firstError)) {
+                Log.w(TAG, "Android Keystore encrypt failed transiently; preserving existing key", firstError)
+                return null
+            }
+            Log.w(TAG, "Android Keystore key permanently invalidated; regenerating key", firstError)
             try {
                 deleteSecretKey()
                 encryptWithKey(getOrCreateSecretKey(), plaintext)
@@ -340,6 +427,20 @@ class PushKeyStore(context: Context) {
                 null
             }
         }
+    }
+
+    private fun isPermanentKeyInvalidation(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is KeyPermanentlyInvalidatedException ||
+                cur is UnrecoverableKeyException ||
+                cur is InvalidKeyException
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
     }
 
     private fun encryptWithKey(key: SecretKey, plaintext: ByteArray): String {
