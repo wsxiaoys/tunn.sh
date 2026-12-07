@@ -332,7 +332,7 @@ final class AlertEnvelopeTests: XCTestCase {
         "id": vec.id,
         "room": vec.roomID,
         "node": vec.nodeName,
-        "host_ed25519": vectors.identities.host.ed25519Pub,
+        "host_ed25519": vectors.identities.host.sshPub,
         "ct": vec.ct,
         "sig": vec.sig,
         "key": recipientKey,
@@ -364,6 +364,14 @@ final class AlertEnvelopeTests: XCTestCase {
         PushAlertEnvelope.from(userInfo: ["tunn": jsonStr]),
         expected,
         "APNs string decode failed for \(vec.name)"
+      )
+
+      // Codable encode/decode round-trip on the singular-key envelope.
+      let encoded = try JSONEncoder().encode(expected)
+      XCTAssertEqual(
+        PushAlertEnvelope.from(userInfo: ["tunn": encoded]),
+        expected,
+        "Codable round-trip failed for \(vec.name)"
       )
 
       guard let envelope = fromDict else { continue }
@@ -409,7 +417,7 @@ final class AlertEnvelopeTests: XCTestCase {
     ]))
 
     // Empty "key" decodes with empty keys and is rejected by openAlert.
-    let emptyKeyEnv = PushAlertEnvelope.from(userInfo: [
+    let emptyKeyEnv = try XCTUnwrap(PushAlertEnvelope.from(userInfo: [
       "tunn": [
         "v": 1,
         "id": first.id,
@@ -419,58 +427,59 @@ final class AlertEnvelopeTests: XCTestCase {
         "sig": first.sig,
         "key": "",
       ] as [String: Any],
-    ])
-    XCTAssertNotNil(emptyKeyEnv)
-    XCTAssertTrue(emptyKeyEnv?.keys.isEmpty == true)
-    if let emptyKeyEnv = emptyKeyEnv {
-      XCTAssertNil(openAlert(envelope: emptyKeyEnv, keychain: keychain))
-    }
-
-    // Unsupported version (v != 1) is rejected by openAlert.
-    let v2Env = PushAlertEnvelope.from(userInfo: [
-      "tunn": [
-        "v": 2,
-        "id": first.id,
-        "room": first.roomID,
-        "node": first.nodeName,
-        "ct": first.ct,
-        "sig": first.sig,
-        "key": validKey,
-      ] as [String: Any],
-    ])
-    XCTAssertEqual(v2Env?.v, 2)
-    if let v2Env = v2Env {
-      XCTAssertNil(openAlert(envelope: v2Env, keychain: keychain))
-    }
-
-    // Non-integer "v" fails decoding.
-    XCTAssertNil(PushAlertEnvelope.from(userInfo: [
-      "tunn": [
-        "v": "1",
-        "id": first.id,
-        "room": first.roomID,
-        "node": first.nodeName,
-        "ct": first.ct,
-        "sig": first.sig,
-        "key": validKey,
-      ] as [String: Any],
     ]))
+    XCTAssertTrue(emptyKeyEnv.keys.isEmpty)
+    XCTAssertNil(openAlert(envelope: emptyKeyEnv, keychain: keychain))
 
-    // Another recipient's singular "key" cannot unwrap the DEK.
-    if let otherKey = first.keys[otherFP] {
-      let wrongRecipEnv = try XCTUnwrap(PushAlertEnvelope.from(userInfo: [
+    // Unsupported integer versions (v == 0, v == 2) are rejected by openAlert.
+    for badV in [0, 2] {
+      let badVEnv = try XCTUnwrap(PushAlertEnvelope.from(userInfo: [
         "tunn": [
-          "v": 1,
+          "v": badV,
           "id": first.id,
           "room": first.roomID,
           "node": first.nodeName,
           "ct": first.ct,
           "sig": first.sig,
-          "key": otherKey,
+          "key": validKey,
         ] as [String: Any],
       ]))
-      XCTAssertNil(openAlert(envelope: wrongRecipEnv, keychain: keychain))
+      XCTAssertEqual(badVEnv.v, badV)
+      XCTAssertNil(openAlert(envelope: badVEnv, keychain: keychain))
     }
+
+    // Non-integer "v" values (string, bool, fractional float) fail decoding.
+    for invalidV in ["1", true, 1.5] as [Any] {
+      XCTAssertNil(PushAlertEnvelope.from(userInfo: [
+        "tunn": [
+          "v": invalidV,
+          "id": first.id,
+          "room": first.roomID,
+          "node": first.nodeName,
+          "ct": first.ct,
+          "sig": first.sig,
+          "key": validKey,
+        ] as [String: Any],
+      ]))
+    }
+
+    // Another recipient's singular "key" cannot unwrap the DEK.
+    let wrongRecipVec = try XCTUnwrap(
+      vectors.alertEnvelope.invalid.first(where: { $0.name == "wrong_recipient" })
+    )
+    let otherKey = try XCTUnwrap(wrongRecipVec.keys[otherFP])
+    let wrongRecipEnv = try XCTUnwrap(PushAlertEnvelope.from(userInfo: [
+      "tunn": [
+        "v": 1,
+        "id": wrongRecipVec.id,
+        "room": wrongRecipVec.roomID,
+        "node": wrongRecipVec.nodeName,
+        "ct": wrongRecipVec.ct,
+        "sig": wrongRecipVec.sig,
+        "key": otherKey,
+      ] as [String: Any],
+    ]))
+    XCTAssertNil(openAlert(envelope: wrongRecipEnv, keychain: keychain))
 
     // Explicit null "keys" falls through to singular "key".
     let nullKeysEnv = try XCTUnwrap(PushAlertEnvelope.from(userInfo: [
