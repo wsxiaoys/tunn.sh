@@ -220,7 +220,6 @@ func newTestServer(t *testing.T, opts fakeOpts, idle time.Duration) (*Server, *f
 	fs := &fakeSpawner{opts: opts}
 	s, err := Start(Config{
 		Addr:        "127.0.0.1:0",
-		Relay:       "tunn.sh",
 		IdleTimeout: idle,
 		spawn:       fs.spawn,
 	})
@@ -655,6 +654,10 @@ func TestParseTarget(t *testing.T) {
 		{"example.com:80", 80, false, "", 0},
 		{".tunn:80", 80, false, "", 0},
 		{"a.b.tunn:80", 80, false, "", 0},
+		{"-f.tunn:80", 80, false, "", 0},
+		{"-oProxyCommand=id.tunn:443", 443, false, "", 0},
+		{"foo@bar.tunn:80", 80, false, "", 0},
+		{"node+gpu.tunn:80", 80, false, "", 0},
 		{"laptop.tunn:0", 80, false, "", 0},
 		{"laptop.tunn:99999", 80, false, "", 0},
 	}
@@ -1000,7 +1003,6 @@ func TestDialEvictsDeadBackendAndRetriesOnce(t *testing.T) {
 	sp := &deadFirstSpawner{}
 	s, err := Start(Config{
 		Addr:        "127.0.0.1:0",
-		Relay:       "tunn.sh",
 		IdleTimeout: time.Minute,
 		spawn:       sp.spawn,
 	})

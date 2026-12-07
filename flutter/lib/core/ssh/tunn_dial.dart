@@ -162,8 +162,12 @@ abstract interface class TunnDial {
 
 const String _tunnSuffix = '.tunn';
 
+// Matches internal/store.ValidName: a single lowercase DNS label (1..32 chars,
+// alphanumeric with interior hyphens).
+final RegExp _validNodeName = RegExp(r'^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$');
+
 /// Recognizes a tunn node from the `host` string the room UI gives it
-/// (`<node>.tunn`): a single-label node name followed by `.tunn`
+/// (`<node>.tunn`): a valid single-label node name followed by `.tunn`
 /// (case-insensitive). Returns null for any ordinary `host:port` target or
 /// malformed name, so the caller keeps the existing transport.
 TunnDialTarget? tunnTargetForHost(
@@ -179,10 +183,7 @@ TunnDialTarget? tunnTargetForHost(
     return null;
   }
   final node = lower.substring(0, lower.length - _tunnSuffix.length);
-  if (node.isEmpty ||
-      node.contains('.') ||
-      node.contains('+') ||
-      node.contains(RegExp(r'\s'))) {
+  if (!_validNodeName.hasMatch(node)) {
     return null;
   }
   final effectiveRelay =

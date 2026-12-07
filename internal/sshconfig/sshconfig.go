@@ -84,7 +84,7 @@ func block(relay, port, identity, hostLine string) string {
 // ProxyCommand inherits no relay context (unlike ProxyJump).
 func proxyCommand(relay string) string {
 	body := `b="${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}/tunn"; ` +
-		`if [ -x "$b" ]; then exec "$b" dial --relay ` + relay + ` "$1" "$2"; ` +
+		`if [ -x "$b" ]; then exec "$b" dial --relay ` + relay + ` -- "$1" "$2"; ` +
 		`else exec ssh -W "$1:$2" ` + relay + `; fi`
 	return "sh -c '" + body + "' sh %h %p"
 }

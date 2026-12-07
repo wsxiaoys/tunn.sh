@@ -127,7 +127,7 @@ func TestDialBlock(t *testing.T) {
 		BlockStart,
 		"Host *.tunn\n",
 		"  ProxyCommand sh -c ",
-		`dial --relay tunn.sh "$1" "$2"`,
+		`dial --relay tunn.sh -- "$1" "$2"`,
 		`ssh -W "$1:$2" tunn.sh`,
 		"  ServerAliveInterval 0\n",
 		"  IdentityFile ~/.ssh/id\n",
@@ -229,6 +229,52 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 	}
 	if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+	}
+}
+
+// Refresh upgrades a pre-migration managed block (`Host tunn.sh+*`) in place
+// to `Host *.tunn` while preserving its pinned Port and IdentityFile.
+func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config")
+	legacy := strings.Join([]string{
+		"Host mybox",
+		"  HostName example.com",
+		"",
+		BlockStart,
+		"Host tunn.sh",
+		"  Port 2222",
+		"  IdentityFile ~/.ssh/id_tunn",
+		"Host tunn.sh+*",
+		"  ProxyCommand sh -c 'exec tunn dial --relay tunn.sh \"$1\" \"$2\"' sh %h %p",
+		"  ServerAliveInterval 0",
+		"  IdentityFile ~/.ssh/id_tunn",
+		BlockEnd,
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfg, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := Refresh(cfg, "tunn.sh")
+	if err != nil || !changed {
+		t.Fatalf("refresh legacy: changed=%v err=%v, want true nil", changed, err)
+	}
+	b, _ := os.ReadFile(cfg)
+	got := string(b)
+	for _, want := range []string{
+		"Host mybox\n  HostName example.com\n",
+		"Host tunn.sh\n",
+		"  Port 2222\n",
+		"  IdentityFile ~/.ssh/id_tunn\n",
+		"Host *.tunn\n",
+		`dial --relay tunn.sh -- "$1" "$2"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("upgraded config missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "Host tunn.sh+*") {
+		t.Errorf("upgraded config still contains legacy Host tunn.sh+*:\n%s", got)
 	}
 }
 

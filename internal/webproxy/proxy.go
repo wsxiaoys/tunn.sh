@@ -24,13 +24,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/store"
 )
 
 // DefaultPort is the loopback port the proxy listens on by default.
 const DefaultPort = 22879
-
-// defaultRelay is the ssh relay host the node name is resolved against.
-const defaultRelay = "tunn.sh"
 
 // tunnSuffix marks a host that names a room node.
 const tunnSuffix = ".tunn"
@@ -40,8 +39,6 @@ type Config struct {
 	// Addr is the loopback listen address. Default "127.0.0.1:22879"; it must
 	// be a loopback host.
 	Addr string
-	// Relay is the ssh relay host that owns the room. Default "tunn.sh".
-	Relay string
 	// SSH is the ssh command prefix (the first element is the binary). Default
 	// $TUNN_SSH, or ["ssh"].
 	SSH []string
@@ -79,9 +76,6 @@ func Start(cfg Config) (*Server, error) {
 	}
 	if !isLoopbackHost(host) {
 		return nil, fmt.Errorf("webproxy: Addr %q must be loopback", cfg.Addr)
-	}
-	if cfg.Relay == "" {
-		cfg.Relay = defaultRelay
 	}
 	if len(cfg.SSH) == 0 {
 		if env := strings.Fields(os.Getenv("TUNN_SSH")); len(env) > 0 {
@@ -359,14 +353,15 @@ func normalizeHost(host string) string {
 }
 
 // tunnNode reports whether host addresses a room node and returns its name.
-// Only the one-label "<node>.tunn" form routes: a bare ".tunn" and a
-// multi-label "a.b.tunn" are not a node. This mirrors internal/socks.
+// Only a valid single-label "<node>.tunn" form routes: bare ".tunn",
+// multi-label "a.b.tunn", and invalid labels (leading "-", "@", "+", etc.)
+// are rejected. This mirrors internal/socks and mesh.ParseTarget.
 func tunnNode(host string) (string, bool) {
 	if !strings.HasSuffix(host, tunnSuffix) {
 		return "", false
 	}
 	name := strings.TrimSuffix(host, tunnSuffix)
-	if name == "" || strings.Contains(name, ".") {
+	if !store.ValidName(name) {
 		return "", false
 	}
 	return name, true

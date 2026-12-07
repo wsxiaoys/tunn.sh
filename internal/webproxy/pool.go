@@ -492,7 +492,7 @@ func (p *execProcess) Kill() error {
 func (p *execProcess) Stderr() string { return p.stderr.String() }
 
 // spawnSSH launches `ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes
-// -o ServerAliveInterval=30 -D 127.0.0.1:<socksPort> <node>.tunn`.
+// -o ServerAliveInterval=30 -D 127.0.0.1:<socksPort> -- <node>.tunn`.
 func (s *Server) spawnSSH(node string, socksPort int) (process, error) {
 	args := append([]string(nil), s.cfg.SSH[1:]...)
 	args = append(args,
@@ -501,6 +501,7 @@ func (s *Server) spawnSSH(node string, socksPort int) (process, error) {
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "ServerAliveInterval=30",
 		"-D", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)),
+		"--",
 		node+tunnSuffix,
 	)
 	cmd := exec.Command(s.cfg.SSH[0], args...)

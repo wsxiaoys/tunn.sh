@@ -37,6 +37,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/store"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
@@ -700,14 +701,14 @@ func (ns *nodeState) close() {
 }
 
 // tunnNode reports whether host addresses a room node, and returns its name.
-// Only the one-label "laptop.tunn" form routes: a bare ".tunn" and a
-// multi-label "a.b.tunn" are not a node.
+// Only a valid single-label "laptop.tunn" form routes: bare ".tunn",
+// multi-label "a.b.tunn", and invalid labels are rejected.
 func tunnNode(host string) (string, bool) {
 	if !strings.HasSuffix(host, tunnSuffix) {
 		return "", false
 	}
 	name := strings.TrimSuffix(host, tunnSuffix)
-	if name == "" || strings.Contains(name, ".") {
+	if !store.ValidName(name) {
 		return "", false
 	}
 	return name, true
