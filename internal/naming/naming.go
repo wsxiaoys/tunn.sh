@@ -18,6 +18,11 @@ import (
 // MaxName is the longest member name.
 const MaxName = 32
 
+// TargetSuffix is the canonical one-token target suffix for room nodes
+// (`<name>.tunn`), shared across SSH config, ProxyJump/ProxyCommand resolution,
+// and the SOCKS/web proxies.
+const TargetSuffix = ".tunn"
+
 // Names are a single DNS label so <name>.tunn.sh stays under one
 // wildcard certificate.
 var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)

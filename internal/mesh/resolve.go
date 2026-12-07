@@ -42,7 +42,7 @@ func Reachable(r store.Room, caller store.Member) []store.Member {
 // `ProxyCommand` / `ProxyJump tunn.sh`) that `connect` installs, or
 // `ssh tunn.sh ssh-config | sh` on any other machine. The agent skill is
 // served the same way, with `ssh tunn.sh skill | sh`.
-const TargetSuffix = ".tunn"
+const TargetSuffix = naming.TargetSuffix
 
 // TargetHost returns the canonical one-token target host for node name
 // ("<name>.tunn").

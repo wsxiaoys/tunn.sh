@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/naming"
 )
 
 // The markers delimit the managed block so it can be found, refreshed, and
@@ -87,7 +88,7 @@ func block(relay, port, identity, hostLine string) string {
 			fmt.Fprintf(&b, "  IdentityFile %s\n", identity)
 		}
 	}
-	b.WriteString("Host *.tunn\n")
+	b.WriteString("Host *" + naming.TargetSuffix + "\n")
 	b.WriteString(hostLine)
 	if identity != "" {
 		fmt.Fprintf(&b, "  IdentityFile %s\n", identity)

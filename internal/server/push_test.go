@@ -536,8 +536,12 @@ func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
 		}, 8),
 	}
 	reg := s.Mesh.Store.(store.PushRegistry)
-	s.Mesh.LiveDebounce = 20 * time.Millisecond
-	s.Mesh.Push = push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	sender := push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	s.Mesh.Push = sender
+	s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{
+		Debounce: 20 * time.Millisecond,
+	})
+	s.Mesh.SetLiveObserver(s.LivePush)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
