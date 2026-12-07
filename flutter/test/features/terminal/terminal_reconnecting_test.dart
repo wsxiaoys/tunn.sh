@@ -362,4 +362,76 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     },
   );
+
+  testWidgets(
+    'R5: linkReconnectNoticeDelay == Duration.zero flips linkReconnecting immediately at 0ms',
+    (tester) async {
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.up),
+      );
+      addTearDown(route.dispose);
+      final controller = TerminalSessionController(
+        host: buildHost('zero-delay'),
+        repository: CountingTerminalRepository(
+          (_) => TrackableTerminalSession(tunnelRoute: route),
+        ),
+        linkReconnectNoticeDelay: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+      await tester.runAsync(controller.connect);
+
+      expect(controller.linkReconnecting, isFalse);
+
+      route.value = const TunnelRoute(
+        kind: routeKind,
+        rtt: rtt,
+        link: TunnelLink.down,
+      );
+      expect(controller.linkReconnecting, isTrue);
+
+      route.value = const TunnelRoute(
+        kind: routeKind,
+        rtt: rtt,
+        link: TunnelLink.up,
+      );
+      expect(controller.linkReconnecting, isFalse);
+    },
+  );
+
+  testWidgets(
+    'R5: connecting when tunnelRoute is already linkDown respects 1.5s grace delay and clears on linkUp',
+    (tester) async {
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(kind: routeKind, rtt: rtt, link: TunnelLink.down),
+      );
+      addTearDown(route.dispose);
+      final controller = TerminalSessionController(
+        host: buildHost('connect-down'),
+        repository: CountingTerminalRepository(
+          (_) => TrackableTerminalSession(tunnelRoute: route),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      // Connect inside FakeAsync so the 1.5s grace timer armed on connect is
+      // controlled by tester.pump().
+      unawaited(controller.connect());
+      await tester.pump();
+      expect(controller.status, TerminalConnectionStatus.connected);
+      expect(controller.linkReconnecting, isFalse);
+
+      await tester.pump(const Duration(milliseconds: 1400));
+      expect(controller.linkReconnecting, isFalse);
+
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(controller.linkReconnecting, isTrue);
+
+      route.value = const TunnelRoute(
+        kind: routeKind,
+        rtt: rtt,
+        link: TunnelLink.up,
+      );
+      expect(controller.linkReconnecting, isFalse);
+    },
+  );
 }

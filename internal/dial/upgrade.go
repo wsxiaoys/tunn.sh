@@ -407,6 +407,12 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner, error) {
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
+	if r.currentTier() == pathRelay && r.rebindNeeded.Swap(false) {
+		// Safe only while on the central relay (never on pathPeerRelay, which
+		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
+		// failure during an earlier redial.
+		r.rebindUDP(ctx)
+	}
 	r.token = newToken()
 	r.resetRace()
 	p, err := r.learn(ctx)

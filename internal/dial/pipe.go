@@ -106,7 +106,10 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// event-driven callbacks (replacing the old 500ms ticker). It is registered
 	// only now, after Ready(): before that the session is still being
 	// established and the caller shows its own "connecting" state, so a
-	// not-yet-up transport must not be reported as a drop.
+	// not-yet-up transport must not be reported as a drop. Client.OnTransport
+	// synchronously delivers the authoritative current state (true or false)
+	// serialized under onConnMu, and OnTransport(nil) fences any in-flight
+	// callback before returning.
 	if onLink := r.cfg.OnLink; onLink != nil {
 		var (
 			linkMu      sync.Mutex
@@ -119,28 +122,27 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 			if rctx.Err() != nil {
 				return
 			}
-			if hasReported && lastUp == up {
+			if !hasReported {
+				hasReported = true
+				if !up {
+					// Detached in the brief instant between <-cl.Ready() and
+					// cl.OnTransport(...): report the initial "up" before "down"
+					// so callers observe the full transition without missing an
+					// early drop.
+					onLink(true)
+				}
+				lastUp = up
+				onLink(up)
 				return
 			}
-			hasReported = true
+			if lastUp == up {
+				return
+			}
 			lastUp = up
 			onLink(up)
 		}
 		cl.OnTransport(emitLink)
 		defer cl.OnTransport(nil)
-		// If the transport detached in the brief instant between <-cl.Ready()
-		// and cl.OnTransport(...), setConnCallback did not invoke emitLink;
-		// report initial up (and down if already detached) so callers never
-		// miss an early drop.
-		linkMu.Lock()
-		reported := hasReported
-		linkMu.Unlock()
-		if !reported {
-			emitLink(true)
-			if !cl.Connected() {
-				emitLink(false)
-			}
-		}
 	}
 
 	// Always run the background path upgrade: a session that lands on direct
@@ -165,7 +167,9 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// transport), so the goroutine simply stops copying.
 	go func() { _, _ = io.Copy(cl.Conn(), r.cfg.Stdin) }()
 	_, cerr := io.Copy(r.cfg.Stdout, cl.Conn())
-	cl.OnTransport(nil)
+	if r.cfg.OnLink != nil {
+		cl.OnTransport(nil)
+	}
 	_ = cl.Close()
 	return cerr
 }

@@ -531,7 +531,7 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 	}
 
 	linkCh := make(chan bool, 16)
-	probeCh := make(chan struct{}, 1)
+	probeCh := make(chan struct{})
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -640,7 +640,7 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 		ch <- &winner{kind: "relay", rw: pipeDuplexResume{c1}}
 	}
 
-	probeCh := make(chan struct{}, 1)
+	probeCh := make(chan struct{})
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -666,9 +666,16 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 		t.Fatalf("no initial echo; got %q", out.String())
 	}
 
-	// Arm rebindNeeded via Probe, then drop the direct QUIC transport.
-	probeCh <- struct{}{}
-	time.Sleep(50 * time.Millisecond)
+	// Arm rebindNeeded via Probe. Sending twice on the unbuffered channel
+	// deterministically proves probeOnNetworkChange finished handling the first
+	// signal (setting rebindNeeded) and looped back to select.
+	for i := 0; i < 2; i++ {
+		select {
+		case probeCh <- struct{}{}:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out sending probe signal %d", i+1)
+		}
+	}
 	mu.Lock()
 	var first net.Conn
 	if len(conns) > 0 {

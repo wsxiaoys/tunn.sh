@@ -1231,6 +1231,198 @@ func TestVirtualConnOnTransport(t *testing.T) {
 	}
 }
 
+// TestOnTransportSerializedOrderingAndUnregisterFence proves onConnMu
+// serializes all onConn deliveries and re-reads authoritative state:
+//  1. Concurrent detach + immediate setReattach never leaves the observer stuck
+//     at false when the session is connected.
+//  2. Registering via setConnCallbackWithState on a detached session delivers
+//     false synchronously, and concurrent registration + detach always leaves
+//     the observer matching isConnected().
+//  3. Passing nil to setConnCallback / setConnCallbackWithState fences any
+//     in-flight callback before returning and prevents any later invocation.
+func TestOnTransportSerializedOrderingAndUnregisterFence(t *testing.T) {
+	id, err := newSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := newSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. detach + immediate setReattach: callback's final observed value must
+	// match s.isConnected() (true), never inverted to false.
+	s := newSession(id, secret, ClientDefaults(), roleClient)
+	c1, p1 := net.Pipe()
+	defer p1.Close()
+	gen1 := s.setOpen(c1)
+
+	var (
+		mu       sync.Mutex
+		lastSeen bool
+		seenCnt  int
+		pause1st atomic.Bool
+		inCB     = make(chan struct{}, 1)
+		release  = make(chan struct{})
+	)
+	s.setConnCallbackWithState(func(up bool) {
+		mu.Lock()
+		lastSeen = up
+		seenCnt++
+		mu.Unlock()
+		if pause1st.CompareAndSwap(true, false) {
+			inCB <- struct{}{}
+			<-release
+		}
+	})
+	mu.Lock()
+	if !lastSeen || seenCnt != 1 {
+		t.Fatalf("initial registration saw (%v, cnt=%d), want (true, 1)", lastSeen, seenCnt)
+	}
+	mu.Unlock()
+
+	// Pause inside the detach notification while setReattach immediately runs
+	// concurrently.
+	pause1st.Store(true)
+	detachDone := make(chan struct{})
+	go func() {
+		s.detach(gen1)
+		close(detachDone)
+	}()
+	select {
+	case <-inCB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for detach callback to enter")
+	}
+
+	c2, p2 := net.Pipe()
+	defer p2.Close()
+	reattachDone := make(chan struct{})
+	go func() {
+		if _, ok := s.setReattach(c2, 0); !ok {
+			t.Errorf("setReattach failed")
+		}
+		close(reattachDone)
+	}()
+	// Give setReattach time to mutate s.connected=true and contend on onConnMu.
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+
+	<-detachDone
+	<-reattachDone
+
+	mu.Lock()
+	finalAfterReattach := lastSeen
+	mu.Unlock()
+	if finalAfterReattach != s.isConnected() || !finalAfterReattach {
+		t.Fatalf("final observed state = %v, isConnected() = %v; want both true", finalAfterReattach, s.isConnected())
+	}
+
+	// 2. Registering setConnCallbackWithState on an already-detached session
+	// reports false synchronously; concurrent registration + detach keeps final
+	// state == isConnected().
+	s.setConnCallbackWithState(nil)
+	s.detach(s.genOf())
+	var detachedReport []bool
+	s.setConnCallbackWithState(func(up bool) {
+		detachedReport = append(detachedReport, up)
+	})
+	if len(detachedReport) != 1 || detachedReport[0] {
+		t.Fatalf("registration on detached session reported %v, want [false]", detachedReport)
+	}
+
+	// Reattach, then race setConnCallbackWithState against detach repeatedly.
+	for i := 0; i < 32; i++ {
+		ca, pa := net.Pipe()
+		gen, ok := s.setReattach(ca, 0)
+		if !ok {
+			pa.Close()
+			t.Fatalf("iter %d: setReattach failed", i)
+		}
+		var (
+			rmu  sync.Mutex
+			last bool
+		)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			s.setConnCallbackWithState(func(up bool) {
+				rmu.Lock()
+				last = up
+				rmu.Unlock()
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			s.detach(gen)
+		}()
+		wg.Wait()
+		pa.Close()
+		rmu.Lock()
+		got := last
+		rmu.Unlock()
+		if want := s.isConnected(); got != want {
+			t.Fatalf("iter %d: final observed state = %v, want isConnected() = %v", i, got, want)
+		}
+	}
+
+	// 3. OnTransport(nil) fences any in-flight callback before returning and
+	// guarantees no further callback runs afterwards.
+	c3, p3 := net.Pipe()
+	defer p3.Close()
+	gen3, ok := s.setReattach(c3, 0)
+	if !ok {
+		t.Fatal("setReattach(c3) failed")
+	}
+	inFlight := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	var unregistered atomic.Bool
+	var calledAfterUnregister atomic.Bool
+	var armed atomic.Bool
+	s.setConnCallbackWithState(func(up bool) {
+		if unregistered.Load() {
+			calledAfterUnregister.Store(true)
+		}
+		if armed.CompareAndSwap(true, false) {
+			inFlight <- struct{}{}
+			<-unblock
+		}
+	})
+	armed.Store(true)
+	go s.detach(gen3)
+	select {
+	case <-inFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight callback")
+	}
+
+	unregDone := make(chan struct{})
+	go func() {
+		s.setConnCallbackWithState(nil)
+		unregistered.Store(true)
+		close(unregDone)
+	}()
+
+	select {
+	case <-unregDone:
+		t.Fatal("setConnCallbackWithState(nil) returned while a callback was still in flight")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(unblock)
+	select {
+	case <-unregDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("setConnCallbackWithState(nil) did not return after in-flight callback exited")
+	}
+
+	// Further transitions must not invoke the cleared callback.
+	s.terminate(ErrClosed)
+	if calledAfterUnregister.Load() {
+		t.Fatal("onConn callback ran after unregister returned")
+	}
+}
+
 // nextTransportEvent returns the next transport up/down event, or fails if none
 // arrives.
 func nextTransportEvent(t *testing.T, events <-chan bool) bool {

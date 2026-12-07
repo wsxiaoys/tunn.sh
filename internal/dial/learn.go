@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -23,11 +24,7 @@ func (r *runner) run(ctx context.Context) error {
 		_, rerr := r.race(ctx, peer{})
 		return rerr
 	}
-	defer func() {
-		r.raceMu.Lock()
-		r.closeUDP()
-		r.raceMu.Unlock()
-	}()
+	defer r.shutdownUDP()
 
 	r.token = newToken()
 
@@ -133,10 +130,19 @@ func (r *runner) bind() (net.PacketConn, error) {
 	return pc, nil
 }
 
+var errUDPShutdown = errors.New("dial: UDP transport shut down")
+
 // initUDP binds a local UDP socket, installs quic.Transport + STUN channel
 // views, and starts readNonQUIC on a child context so rebindUDP can replace the
-// socket cleanly without racing older readers.
+// socket cleanly without racing older readers. Returns errUDPShutdown if
+// shutdownUDP has already run, ensuring no socket leaks after runner.run exits.
 func (r *runner) initUDP(ctx context.Context) error {
+	r.udpMu.RLock()
+	shut := r.udpShutdown
+	r.udpMu.RUnlock()
+	if shut {
+		return errUDPShutdown
+	}
 	pc, err := r.bind()
 	if err != nil {
 		return err
@@ -152,6 +158,14 @@ func (r *runner) initUDP(ctx context.Context) error {
 	udpCtx, udpCancel := context.WithCancel(ctx)
 
 	r.udpMu.Lock()
+	if r.udpShutdown {
+		r.udpMu.Unlock()
+		udpCancel()
+		close(closed)
+		_ = tr.Close()
+		_ = pc.Close()
+		return errUDPShutdown
+	}
 	r.pc = pc
 	r.tr = tr
 	r.stunCh = stunCh
@@ -168,7 +182,20 @@ func (r *runner) initUDP(ctx context.Context) error {
 // closeUDP tears down the runner's current UDP transport and socket (if any).
 // Safe to call repeatedly or when no socket is bound.
 func (r *runner) closeUDP() {
+	r.teardownUDP(false)
+}
+
+// shutdownUDP permanently marks the runner's UDP transport shut down and tears
+// down any active socket immediately without waiting on r.raceMu.
+func (r *runner) shutdownUDP() {
+	r.teardownUDP(true)
+}
+
+func (r *runner) teardownUDP(markShutdown bool) {
 	r.udpMu.Lock()
+	if markShutdown {
+		r.udpShutdown = true
+	}
 	closed := r.udpClosed
 	cancel := r.udpCancel
 	tr := r.tr
@@ -199,13 +226,16 @@ func (r *runner) closeUDP() {
 // rebindUDP replaces the runner's UDP socket and QUIC transport so a defunct
 // socket (after mobile suspend, Wi-Fi↔5G handoff, or ENOTCONN) does not wedge
 // resume redials. Caller holds r.raceMu (only called from redial while
-// detached). If bind fails, UDP fields stay nil and rebindNeeded remains set so
-// redial safely falls back to the relay and retries binding next time.
+// detached, or from probeUpgrade while on pathRelay). If bind fails, UDP fields
+// stay nil and rebindNeeded remains set so redial safely falls back to the
+// relay and retries binding next time.
 func (r *runner) rebindUDP(ctx context.Context) {
 	r.closeUDP()
 	if err := r.initUDP(ctx); err != nil {
-		r.dbg("resume: UDP rebind failed (%v); falling back to relay", err)
-		r.rebindNeeded.Store(true)
+		if !errors.Is(err, errUDPShutdown) {
+			r.dbg("resume: UDP rebind failed (%v); falling back to relay", err)
+			r.rebindNeeded.Store(true)
+		}
 	}
 }
 

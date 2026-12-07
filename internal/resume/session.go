@@ -241,6 +241,12 @@ type session struct {
 	done chan struct{}
 
 	onClose func(*session)
+	// onConnMu serializes onConn registration, unregistration, and delivery so
+	// concurrent detach/reattach/terminate/OnTransport calls can never deliver
+	// an out-of-order state or invoke a callback after OnTransport(nil) returns.
+	// Lock hierarchy is strictly onConnMu -> mu (never acquire onConnMu while
+	// holding mu; release mu before invoking onConn).
+	onConnMu sync.Mutex
 	// onConn, when non-nil, observes transport up/down transitions: it is
 	// called with true whenever a transport is installed (OPEN or REATTACH)
 	// and false when the session detaches or terminates. It runs without mu
@@ -306,16 +312,13 @@ func (s *session) terminate(err error) {
 	tr := s.tr
 	s.tr = nil
 	s.broadcastLocked()
-	cb := s.onConn
 	s.mu.Unlock()
 
 	close(s.done)
 	if tr != nil {
 		tr.Close()
 	}
-	if cb != nil {
-		cb(false)
-	}
+	s.notifyConn()
 	if s.onClose != nil {
 		s.onClose(s)
 	}
@@ -356,14 +359,11 @@ func (s *session) detach(gen uint64) {
 	tr := s.tr
 	s.tr = nil
 	s.broadcastLocked()
-	cb := s.onConn
 	s.mu.Unlock()
 	if tr != nil {
 		tr.Close()
 	}
-	if cb != nil {
-		cb(false)
-	}
+	s.notifyConn()
 	if closing {
 		s.terminate(net.ErrClosed)
 	}
@@ -409,14 +409,11 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.lastPingSent = time.Time{}
 	s.detachedAt = time.Time{}
 	s.broadcastLocked()
-	cb := s.onConn
 	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
 	}
-	if cb != nil {
-		cb(true)
-	}
+	s.notifyConn()
 	return gen, true
 }
 
@@ -433,11 +430,8 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	s.lastData = now
 	s.lastPingSent = time.Time{}
 	s.broadcastLocked()
-	cb := s.onConn
 	s.mu.Unlock()
-	if cb != nil {
-		cb(true)
-	}
+	s.notifyConn()
 	return gen
 }
 
@@ -559,17 +553,47 @@ func (s *session) setOwner(owner string) {
 	s.mu.Unlock()
 }
 
+// notifyConn delivers the session's current authoritative transport state to
+// onConn under onConnMu (re-reading s.connected && !s.closed under s.mu) so
+// concurrent transitions can never be observed out of order.
+func (s *session) notifyConn() {
+	s.onConnMu.Lock()
+	defer s.onConnMu.Unlock()
+	s.mu.Lock()
+	cb := s.onConn
+	up := s.connected && !s.closed
+	s.mu.Unlock()
+	if cb != nil {
+		cb(up)
+	}
+}
+
 // setConnCallback registers f to observe transport up/down transitions. When
 // the session already has a live transport at registration f is called with
 // true at once, so a consumer that registers after OPEN does not miss the
-// initial "up". f runs without s.mu held.
+// initial "up". Passing nil clears the registration and fences any in-flight
+// callback before returning. f runs without s.mu held.
 func (s *session) setConnCallback(f func(up bool)) {
+	s.setConnCallbackMode(f, false)
+}
+
+// setConnCallbackWithState registers f like setConnCallback, except that
+// whenever f is non-nil it always invokes f synchronously under onConnMu with
+// the session's current authoritative transport state (both true and false).
+// Passing nil clears the registration and fences any in-flight callback.
+func (s *session) setConnCallbackWithState(f func(up bool)) {
+	s.setConnCallbackMode(f, true)
+}
+
+func (s *session) setConnCallbackMode(f func(up bool), alwaysNotify bool) {
+	s.onConnMu.Lock()
+	defer s.onConnMu.Unlock()
 	s.mu.Lock()
 	s.onConn = f
-	up := f != nil && s.connected && !s.closed
+	up := s.connected && !s.closed
 	s.mu.Unlock()
-	if up {
-		f(true)
+	if f != nil && (alwaysNotify || up) {
+		f(up)
 	}
 }
 

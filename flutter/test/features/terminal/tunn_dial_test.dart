@@ -9,6 +9,9 @@ import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/core/ssh/native_tunn_dial.dart';
 import 'package:conduit/core/ssh/ssh_client_factory.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
+import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/network_connectivity.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -987,4 +990,124 @@ void main() {
       expect(backend.probes, ['d-probe-1']);
     });
   });
+
+  group('DartSshTerminalSession.rehome', () {
+    test(
+      'rehome forwards to TunnDialSocket.probe via onRehome and becomes a no-op after close',
+      () async {
+        final backend = FakeTunnDialBackend('{"id":"d-roam-1"}');
+        final dial = NativeTunnDial(backend, dartApi: nullptr);
+        final socket =
+            await dial.connect(
+                  const TunnDialTarget(
+                    relay: 'tunn.sh',
+                    relayPort: 22,
+                    target: 'gpu.tunn',
+                  ),
+                  keyPem: 'KEY',
+                  timeout: const Duration(seconds: 5),
+                )
+                as TunnDialSocket;
+        addTearDown(socket.close);
+
+        final session = DartSshTerminalSession(
+          client: _StubSshClient(),
+          shell: _StubSshSession(),
+          tunnelRoute: socket.route,
+          onRehome: socket.probe,
+        );
+
+        final connectivity = _ManualConnectivity();
+        addTearDown(connectivity.dispose);
+        final controller = TerminalSessionController(
+          host: buildHost('roam-node'),
+          repository: ImmediateTerminalRepository(session),
+          connectivity: connectivity,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        connectivity.emitChange();
+        await Future<void>.delayed(Duration.zero);
+        expect(backend.probes, ['d-roam-1']);
+
+        await session.rehome();
+        expect(backend.probes, ['d-roam-1', 'd-roam-1']);
+
+        await session.close();
+        await session.rehome();
+        expect(backend.probes, ['d-roam-1', 'd-roam-1']);
+      },
+    );
+
+    test('rehome is a safe no-op for non-TunnDialSocket sessions (null onRehome)',
+        () async {
+      final session = DartSshTerminalSession(
+        client: _StubSshClient(),
+        shell: _StubSshSession(),
+      );
+      addTearDown(session.close);
+
+      await expectLater(session.rehome(), completes);
+    });
+  });
+}
+
+class _ManualConnectivity implements NetworkConnectivity {
+  final StreamController<void> _controller = StreamController<void>.broadcast();
+
+  @override
+  Stream<void> get onNetworkChanged => _controller.stream;
+
+  void emitChange() => _controller.add(null);
+
+  Future<void> dispose() => _controller.close();
+}
+
+class _StubSshClient implements SSHClient {
+  final Completer<void> _done = Completer<void>();
+  bool _closed = false;
+
+  @override
+  bool get isClosed => _closed;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  void close() {
+    _closed = true;
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _StubSshSession implements SSHSession {
+  final Completer<void> _done = Completer<void>();
+
+  @override
+  Stream<Uint8List> get stdout => const Stream.empty();
+
+  @override
+  Stream<Uint8List> get stderr => const Stream.empty();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  void resizeTerminal(int width, int height, [int pixelWidth = 0, int pixelHeight = 0]) {}
+
+  @override
+  void close() {
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
