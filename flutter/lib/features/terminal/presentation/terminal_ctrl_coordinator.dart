@@ -76,6 +76,7 @@ class TerminalCtrlCoordinator {
   // Re-run the state poll once the in-flight one settles: a refused tab action
   // asked for a reconcile while a (stale) poll was already on the wire.
   bool _repollQueued = false;
+  bool _resetBackoffOnRepoll = false;
 
   // ── Optimistic tab mutations ──
   // Bumped on every optimistic tab mutation (select / close / new), so a state
@@ -610,6 +611,7 @@ class TerminalCtrlCoordinator {
     if (_ctrlDegraded || !_hasLiveState) {
       if (_pollingState) {
         _repollQueued = true;
+        _resetBackoffOnRepoll = true;
       } else {
         unawaited(_pollState());
       }
@@ -622,6 +624,7 @@ class TerminalCtrlCoordinator {
     _getAux()?.resetCtrlBackoff();
     if (_pollingState) {
       _repollQueued = true;
+      _resetBackoffOnRepoll = true;
     } else if (_ctrlDegraded || !_hasLiveState) {
       unawaited(_pollState());
     }
@@ -651,6 +654,7 @@ class TerminalCtrlCoordinator {
     _statusEpoch += 1;
     _resetTabMutations();
     _repollQueued = false;
+    _resetBackoffOnRepoll = false;
     _stateTimer?.cancel();
     _cpuWarmupTimer?.cancel();
     _stateTimer = null;
@@ -785,6 +789,10 @@ class TerminalCtrlCoordinator {
       // on the wire: read the node's tab list again now.
       if (_repollQueued && epoch == _statusEpoch) {
         _repollQueued = false;
+        if (_resetBackoffOnRepoll) {
+          _resetBackoffOnRepoll = false;
+          _getAux()?.resetCtrlBackoff();
+        }
         unawaited(_pollState());
       }
     }

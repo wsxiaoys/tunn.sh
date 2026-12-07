@@ -1145,8 +1145,7 @@ class TerminalSessionController extends ChangeNotifier {
       _emitLink(next);
     }
     _syncLinkReconnectNotice();
-    final nowLinkDown = next?.linkDown ?? false;
-    if (wasLinkDown && !nowLinkDown && isConnected) {
+    if (next != null && wasLinkDown && !next.linkDown && isConnected) {
       _ctrl.onLinkRestored();
     }
     notifyListeners();
