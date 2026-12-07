@@ -433,6 +433,29 @@ final class AlertEnvelopeTests: XCTestCase {
     XCTAssertNil(PushAlertDismiss.from(userInfo: ["tunn": ["action": "alert", "room": "r", "node": "n", "id": "i", "sig": "s"]]))
     XCTAssertNil(PushAlertDismiss.from(userInfo: [:]))
 
+    // Unsupported version (v != 1) is rejected while v == 1 and v == nil are accepted.
+    if let first = vectors.alertDismiss.valid.first {
+      let vNil = PushAlertDismiss(
+        v: nil,
+        action: "dismiss",
+        room: first.roomID,
+        node: first.nodeName,
+        id: first.id,
+        sig: first.sig
+      )
+      XCTAssertTrue(verifyAlertDismiss(dismiss: vNil, keychain: keychain))
+
+      let v2 = PushAlertDismiss(
+        v: 2,
+        action: "dismiss",
+        room: first.roomID,
+        node: first.nodeName,
+        id: first.id,
+        sig: first.sig
+      )
+      XCTAssertFalse(verifyAlertDismiss(dismiss: v2, keychain: keychain))
+    }
+
     for vec in vectors.alertDismiss.invalid {
       let dismiss = PushAlertDismiss(
         action: "dismiss",

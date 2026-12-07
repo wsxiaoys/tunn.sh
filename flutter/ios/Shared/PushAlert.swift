@@ -67,11 +67,28 @@ struct PushAlertEnvelope: Codable, Equatable {
 
 /// Host-signed silent dismissal carried inside APNs background `userInfo["tunn"]`.
 struct PushAlertDismiss: Codable, Equatable {
+  let v: Int?
   let action: String
   let room: String
   let node: String
   let id: String
   let sig: String
+
+  init(
+    v: Int? = 1,
+    action: String,
+    room: String,
+    node: String,
+    id: String,
+    sig: String
+  ) {
+    self.v = v
+    self.action = action
+    self.room = room
+    self.node = node
+    self.id = id
+    self.sig = sig
+  }
 
   static func from(userInfo: [AnyHashable: Any]) -> PushAlertDismiss? {
     guard let raw = userInfo["tunn"] else { return nil }
@@ -344,7 +361,8 @@ func verifyAlertDismiss(
   dismiss: PushAlertDismiss,
   keychain: SharedPushKeychain
 ) -> Bool {
-  guard dismiss.action == "dismiss",
+  guard (dismiss.v == nil || dismiss.v == 1),
+        dismiss.action == "dismiss",
         !dismiss.room.isEmpty,
         !dismiss.node.isEmpty,
         !dismiss.id.isEmpty,

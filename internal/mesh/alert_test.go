@@ -265,7 +265,12 @@ func TestAlertDismissFanOut(t *testing.T) {
 	t.Cleanup(m.Push.Close)
 
 	nodeKey := newKey(t)
-	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+	nodeMem, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerNodeMem, err := m.AddMember(f.room, newKey(t), "cpu", store.Access{Node: true})
+	if err != nil {
 		t.Fatal(err)
 	}
 	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1")
@@ -304,6 +309,8 @@ func TestAlertDismissFanOut(t *testing.T) {
 		{app2, f.room, "bbbb2222", "sandbox"},
 		{otherRoomApp, otherRoom.ID, "cccc3333", "prod"},
 		{sshDev, f.room, "dddd4444", "prod"},
+		{nodeMem, f.room, "eeee5555", "prod"},
+		{peerNodeMem, f.room, "ffff6666", "prod"},
 	} {
 		if err := reg.PutPushEndpoint(store.PushEndpoint{
 			FP:        item.mem.Fingerprint(),

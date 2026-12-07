@@ -137,17 +137,14 @@ class PushController extends ChangeNotifier {
   }
 
   /// Called on foreground resume (via `AppResumeCoordinator`) to clear any
-  /// stale badge, reconcile delivered system notifications, and refresh
+  /// stale badge, reset notification-reconciliation dedup so the next fresh
+  /// room snapshot reconciles delivered system notifications, and refresh
   /// authorization status / token registration.
   Future<void> handleForegroundResume() async {
     if (_disposed) return;
     unawaited(_pushService.clearBadge());
     _lastReconciledNotificationsDigest = null;
     if (!_isPaired) return;
-    final room = _roomController.room;
-    if (room != null) {
-      unawaited(_reconcileDeliveredNotifications(room));
-    }
     await _refreshStatusAndRegister(forceRegister: true);
   }
 
@@ -394,12 +391,19 @@ class PushController extends ChangeNotifier {
     if (_disposed || room.room.isEmpty) return;
     final onlineNodes = <String>{
       for (final node in room.nodes)
-        if (node.online && node.name.isNotEmpty) node.name,
+        if (node.online &&
+            node.name.isNotEmpty &&
+            node.hasVerifiedAgentsSnapshot)
+          node.name,
     };
     if (onlineNodes.isEmpty) return;
     final activeAlertIds = <String>{};
     for (final node in room.nodes) {
-      if (!node.online || node.name.isEmpty) continue;
+      if (!node.online ||
+          node.name.isEmpty ||
+          !node.hasVerifiedAgentsSnapshot) {
+        continue;
+      }
       for (final agent in node.agents) {
         if (agent.state != AgentState.blocked &&
             agent.state != AgentState.error) {

@@ -1868,5 +1868,108 @@ void main() {
       await coordinator.drainDeliveredAlerts();
       expect(coordinator.entries.single.status, InboxItemStatus.unread);
     });
+
+    test('enforces per-node isolation on live dismiss and drain suppression', () async {
+      const since = '2026-12-06T11:50:00Z';
+      final sharedId = computeAlertEnvelopeId(
+        roomId: 'room-1',
+        nodeName: 'workstation-a',
+        tab: 'tab-1',
+        state: 'blocked',
+        since: since,
+      );
+
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(name: 'workstation-a', online: true),
+          RoomNode(name: 'workstation-b', online: true),
+        ],
+      );
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      // Drain has a delivered alert for workstation-a and a dismiss claiming workstation-b.
+      final pushService = FakePushService(
+        deliveredAlerts: [
+          DeliveredPushAlert(
+            id: sharedId,
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-1',
+            state: 'blocked',
+            kind: 'permission',
+            since: since,
+            receivedAt: baseNow,
+          ),
+        ],
+        dismissedAlerts: [
+          PushAlertDismissEvent(
+            id: sharedId,
+            room: 'room-1',
+            node: 'workstation-b',
+            dismissedAt: baseNow,
+          ),
+        ],
+      );
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      // workstation-b's dismiss must NOT suppress or mark read workstation-a's alert.
+      expect(coordinator.entries, hasLength(1));
+      expect(coordinator.entries.single.nodeName, 'workstation-a');
+      expect(coordinator.entries.single.status, InboxItemStatus.unread);
+
+      // Live dismiss from workstation-b also must NOT dismiss workstation-a's entry.
+      pushService.dismissController.add(
+        PushAlertDismissEvent(
+          id: sharedId,
+          room: 'room-1',
+          node: 'workstation-b',
+          dismissedAt: baseNow,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.entries.single.status, InboxItemStatus.unread);
+
+      // Live dismiss from workstation-a DOES mark it read + resolved.
+      pushService.dismissController.add(
+        PushAlertDismissEvent(
+          id: sharedId,
+          room: 'room-1',
+          node: 'workstation-a',
+          dismissedAt: baseNow,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.entries.single.status, InboxItemStatus.read);
+    });
   });
 }

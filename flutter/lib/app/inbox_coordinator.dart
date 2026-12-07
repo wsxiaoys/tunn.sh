@@ -40,8 +40,9 @@ class InboxCoordinator extends ChangeNotifier {
   String? _loadingForRoom;
   String? _pendingTabReadsRoom;
   final Map<String, DateTime> _pendingTabReads = <String, DateTime>{};
-  String? _pendingDismissedAlertIdsRoom;
-  final Set<String> _pendingDismissedAlertIds = <String>{};
+  String? _pendingDismissedAlertsRoom;
+  final Set<DismissedAlertTarget> _pendingDismissedAlerts =
+      <DismissedAlertTarget>{};
   Future<void> _saveQueue = Future<void>.value();
   bool _drainingDeliveredAlerts = false;
   bool _drainAgain = false;
@@ -114,8 +115,8 @@ class InboxCoordinator extends ChangeNotifier {
     if (_pendingTabReadsRoom != null && _pendingTabReadsRoom != roomId) {
       _clearPendingTabReads();
     }
-    if (_pendingDismissedAlertIdsRoom != null &&
-        _pendingDismissedAlertIdsRoom != roomId) {
+    if (_pendingDismissedAlertsRoom != null &&
+        _pendingDismissedAlertsRoom != roomId) {
       _clearPendingDismissedAlertIds();
     }
     if (_loadedForRoom != roomId) {
@@ -162,7 +163,7 @@ class InboxCoordinator extends ChangeNotifier {
           _clearPendingTabReads();
         }
         if (_pushController == null &&
-            _pendingDismissedAlertIdsRoom == roomId) {
+            _pendingDismissedAlertsRoom == roomId) {
           _clearPendingDismissedAlertIds();
         }
         next = _autoReadViewedTabEntries(next, room: room, now: now);
@@ -232,7 +233,7 @@ class InboxCoordinator extends ChangeNotifier {
     if (_pushController == null && _pendingTabReadsRoom == roomId) {
       _clearPendingTabReads();
     }
-    if (_pushController == null && _pendingDismissedAlertIdsRoom == roomId) {
+    if (_pushController == null && _pendingDismissedAlertsRoom == roomId) {
       _clearPendingDismissedAlertIds();
     }
     next = _autoReadViewedTabEntries(next, room: currentRoom, now: now);
@@ -294,20 +295,27 @@ class InboxCoordinator extends ChangeNotifier {
         final pendingSnapshot = _pendingTabReadsRoom == roomId
             ? Map<String, DateTime>.of(_pendingTabReads)
             : const <String, DateTime>{};
-        final pendingDismissSnapshot = _pendingDismissedAlertIdsRoom == roomId
-            ? Set<String>.of(_pendingDismissedAlertIds)
-            : const <String>{};
-        final dismissedIds = <String>{
+        final pendingDismissSnapshot = _pendingDismissedAlertsRoom == roomId
+            ? Set<DismissedAlertTarget>.of(_pendingDismissedAlerts)
+            : const <DismissedAlertTarget>{};
+        final dismissedTargets = <DismissedAlertTarget>{
           ...pendingDismissSnapshot,
           for (final event in dismissed)
-            if (event.room == roomId && event.id.isNotEmpty) event.id,
+            if (event.room == roomId && event.id.isNotEmpty)
+              (id: event.id, node: event.node),
         };
-        final filteredAlerts = dismissedIds.isEmpty
+        final filteredAlerts = dismissedTargets.isEmpty
             ? alerts
             : alerts
-                  .where((alert) => !dismissedIds.contains(alert.id))
+                  .where(
+                    (alert) => !dismissedTargets.any(
+                      (target) =>
+                          target.id == alert.id &&
+                          (target.node.isEmpty || target.node == alert.node),
+                    ),
+                  )
                   .toList(growable: false);
-        if (filteredAlerts.isEmpty && dismissedIds.isEmpty) {
+        if (filteredAlerts.isEmpty && dismissedTargets.isEmpty) {
           if (!_drainAgain) {
             _consumePendingTabReads(roomId, pendingSnapshot);
             _consumePendingDismissedAlertIds(roomId, pendingDismissSnapshot);
@@ -357,11 +365,11 @@ class InboxCoordinator extends ChangeNotifier {
             idsWithoutLocalReceivedAt: idsWithoutLocalReceivedAt,
           );
         }
-        if (dismissedIds.isNotEmpty) {
+        if (dismissedTargets.isNotEmpty) {
           next = dismissInboxAlerts(
             next,
             roomId: roomId,
-            dismissedIds: dismissedIds,
+            dismissed: dismissedTargets,
             now: now,
           );
         }
@@ -446,17 +454,17 @@ class InboxCoordinator extends ChangeNotifier {
         _pendingTabReadsRoom = null;
       }
     }
-    if (_pendingDismissedAlertIdsRoom == room.room &&
-        _pendingDismissedAlertIds.isNotEmpty) {
-      _pendingDismissedAlertIds.removeWhere(
-        (id) => inboxEntryMatchesAlertId(
+    if (_pendingDismissedAlertsRoom == room.room) {
+      _pendingDismissedAlerts.removeWhere(
+        (target) => inboxEntryMatchesAlertId(
           item.entry,
           roomId: room.room,
-          alertId: id,
+          alertId: target.id,
+          nodeName: target.node,
         ),
       );
-      if (_pendingDismissedAlertIds.isEmpty) {
-        _pendingDismissedAlertIdsRoom = null;
+      if (_pendingDismissedAlerts.isEmpty) {
+        _pendingDismissedAlertsRoom = null;
       }
     }
     final next = markInboxEntryUnread(_entries, item.entry.id);
@@ -603,16 +611,17 @@ class InboxCoordinator extends ChangeNotifier {
         currentRoomId != event.room) {
       return;
     }
-    if (_pendingDismissedAlertIdsRoom != event.room) {
-      _pendingDismissedAlertIds.clear();
-      _pendingDismissedAlertIdsRoom = event.room;
+    final target = (id: event.id, node: event.node);
+    if (_pendingDismissedAlertsRoom != event.room) {
+      _pendingDismissedAlerts.clear();
+      _pendingDismissedAlertsRoom = event.room;
     }
-    _pendingDismissedAlertIds.add(event.id);
+    _pendingDismissedAlerts.add(target);
     if (_loadedForRoom == event.room) {
       final next = dismissInboxAlerts(
         _entries,
         roomId: event.room,
-        dismissedIds: <String>{event.id},
+        dismissed: <DismissedAlertTarget>[target],
         now: _clock(),
       );
       if (!_sameEntries(next, _entries)) {
@@ -626,29 +635,32 @@ class InboxCoordinator extends ChangeNotifier {
     required String roomId,
     required DateTime now,
   }) {
-    if (_pendingDismissedAlertIdsRoom != roomId ||
-        _pendingDismissedAlertIds.isEmpty) {
+    if (_pendingDismissedAlertsRoom != roomId ||
+        _pendingDismissedAlerts.isEmpty) {
       return entries;
     }
     return dismissInboxAlerts(
       entries,
       roomId: roomId,
-      dismissedIds: _pendingDismissedAlertIds,
+      dismissed: _pendingDismissedAlerts,
       now: now,
     );
   }
 
-  void _consumePendingDismissedAlertIds(String roomId, Set<String> applied) {
-    if (applied.isEmpty || _pendingDismissedAlertIdsRoom != roomId) return;
-    _pendingDismissedAlertIds.removeAll(applied);
-    if (_pendingDismissedAlertIds.isEmpty) {
-      _pendingDismissedAlertIdsRoom = null;
+  void _consumePendingDismissedAlertIds(
+    String roomId,
+    Set<DismissedAlertTarget> applied,
+  ) {
+    if (applied.isEmpty || _pendingDismissedAlertsRoom != roomId) return;
+    _pendingDismissedAlerts.removeAll(applied);
+    if (_pendingDismissedAlerts.isEmpty) {
+      _pendingDismissedAlertsRoom = null;
     }
   }
 
   void _clearPendingDismissedAlertIds() {
-    _pendingDismissedAlertIdsRoom = null;
-    _pendingDismissedAlertIds.clear();
+    _pendingDismissedAlertsRoom = null;
+    _pendingDismissedAlerts.clear();
   }
 
   void _apply(String roomId, List<InboxEntry> next) {

@@ -21,6 +21,8 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pinenacl/ed25519.dart' as ed;
+import 'package:pinenacl/x25519.dart' as x25519;
 
 import '../../support/test_doubles.dart';
 
@@ -698,7 +700,7 @@ void main() {
     );
 
     test(
-      'reconciles delivered notifications for online nodes, deduplicates digest, and re-reconciles on foreground resume',
+      'reconciles delivered notifications for verified online nodes, deduplicates digest, and defers foreground resume reconciliation until fresh room arrives',
       () async {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
@@ -716,6 +718,7 @@ void main() {
               RoomNode(
                 name: 'node-online',
                 online: true,
+                hasVerifiedAgentsSnapshot: true,
                 hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x11)),
                 agents: const [
                   RoomAgent(
@@ -756,6 +759,7 @@ void main() {
               RoomNode(
                 name: 'node-offline',
                 online: false,
+                hasVerifiedAgentsSnapshot: true,
                 hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x22)),
                 agents: const [
                   RoomAgent(
@@ -834,8 +838,14 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(pushService.reconciledDeliveries, hasLength(1));
 
-        // Foreground resume resets digest and re-reconciles.
+        // Foreground resume resets the digest WITHOUT eagerly reconciling the
+        // stale pre-background RoomInfo snapshot.
         await pushController.handleForegroundResume();
+        await Future<void>.delayed(Duration.zero);
+        expect(pushService.reconciledDeliveries, hasLength(1));
+
+        // Once the fresh room arrives via refreshSilently()/refresh(), reconciliation runs.
+        await roomController.refreshSilently();
         await Future<void>.delayed(Duration.zero);
         expect(pushService.reconciledDeliveries, hasLength(2));
 
@@ -854,6 +864,142 @@ void main() {
 
         pushService.drainDismissedShouldThrow = true;
         expect(await pushController.drainDismissedAlerts(), isEmpty);
+      },
+    );
+
+    test(
+      'excludes online nodes with absent or unverified agentsBlob from reconcileDeliveredNotifications',
+      () async {
+        final identity = _realEd25519Identity();
+        final recipSeed = identitySeed32(identity)!;
+        final recipPriv = x25519.PrivateKey.fromSeed(recipSeed);
+
+        final hostSeedVerified = Uint8List.fromList(
+          List<int>.generate(32, (i) => i + 1),
+        );
+        final hostSigningVerified = ed.SigningKey.fromSeed(hostSeedVerified);
+        final hostPubVerified = Uint8List.fromList(
+          hostSigningVerified.verifyKey.asTypedList,
+        );
+        final hostKeyVerified = _sampleEd25519HostKey(hostPubVerified);
+
+        // Seal a genuinely valid empty-agents blob for node-verified.
+        final dek = Uint8List.fromList(List<int>.generate(32, (i) => i + 40));
+        final sealedDek = x25519.SealedBox(recipPriv.publicKey).encrypt(dek);
+        final encrypted = x25519.SecretBox(dek).encrypt(
+          Uint8List.fromList(utf8.encode('{"agents":[]}')),
+        );
+        final ct = base64Encode(encrypted.asTypedList);
+        final sig = base64Encode(
+          hostSigningVerified
+              .sign(Uint8List.fromList(utf8.encode('room-verify:$ct')))
+              .signature
+              .asTypedList,
+        );
+        final validBlob = RoomAgentsBlob(
+          ct: ct,
+          sig: sig,
+          keys: {identity.fingerprintSha256: base64Encode(sealedDek)},
+        );
+        final tamperedBlob = RoomAgentsBlob(
+          ct: ct,
+          sig: base64Encode(Uint8List(64)),
+          keys: {identity.fingerprintSha256: base64Encode(sealedDek)},
+        );
+
+        final rawRoom = RoomInfo(
+          room: 'room-verify',
+          self: 'ios',
+          nodes: [
+            RoomNode(
+              name: 'node-no-blob',
+              online: true,
+              hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x33)),
+            ),
+            RoomNode(
+              name: 'node-tampered-blob',
+              online: true,
+              hostKey: hostKeyVerified,
+              agentsBlob: tamperedBlob,
+            ),
+            RoomNode(
+              name: 'node-verified-empty',
+              online: true,
+              hostKey: hostKeyVerified,
+              agentsBlob: validBlob,
+            ),
+          ],
+        );
+        final decodedRoom = rawRoom.withDecodedAgents(identity);
+        expect(
+          decodedRoom.nodes
+              .firstWhere((n) => n.name == 'node-no-blob')
+              .hasVerifiedAgentsSnapshot,
+          isFalse,
+        );
+        expect(
+          decodedRoom.nodes
+              .firstWhere((n) => n.name == 'node-tampered-blob')
+              .hasVerifiedAgentsSnapshot,
+          isFalse,
+        );
+        expect(
+          decodedRoom.nodes
+              .firstWhere((n) => n.name == 'node-verified-empty')
+              .hasVerifiedAgentsSnapshot,
+          isTrue,
+        );
+
+        final repo = InMemoryRoomRepository(
+          identity: identity,
+          relay: const RelayConfig(host: 'tunn.sh', port: 22),
+          paired: true,
+        );
+        final roomController = RoomController(
+          repo,
+          _StaticRoomClient(rawRoom),
+        );
+        final pushService = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            env: 'sandbox',
+            token: 'aabbccdd',
+          ),
+        );
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String user,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async => '{"ok":true,"stdout":""}',
+        );
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(pushService.reconciledDeliveries, hasLength(1));
+        expect(
+          pushService.reconciledDeliveries.single['online_nodes'],
+          {'node-verified-empty'},
+        );
+        expect(
+          pushService.reconciledDeliveries.single['active_alert_ids'],
+          isEmpty,
+        );
       },
     );
 

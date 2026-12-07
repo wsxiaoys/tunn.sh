@@ -75,7 +75,20 @@ final class PushKeychainStoreTests: XCTestCase {
     XCTAssertEqual(PushInboxQueueStore.enqueue(makeAlert(id: "env-1", receivedAt: t1)), errSecSuccess)
     XCTAssertEqual(PushInboxQueueStore.enqueue(makeAlert(id: "env-2", receivedAt: t2)), errSecSuccess)
 
-    XCTAssertEqual(PushInboxQueueStore.remove(id: "env-1"), errSecSuccess)
+    // Cross-node or cross-room scoped remove must leave the item untouched.
+    XCTAssertEqual(
+      PushInboxQueueStore.remove(id: "env-1", node: "workstation-b", room: "room-1"),
+      errSecSuccess
+    )
+    XCTAssertEqual(
+      PushInboxQueueStore.remove(id: "env-1", node: "workstation-a", room: "room-other"),
+      errSecSuccess
+    )
+    // Matching node+room scoped remove deletes env-1.
+    XCTAssertEqual(
+      PushInboxQueueStore.remove(id: "env-1", node: "workstation-a", room: "room-1"),
+      errSecSuccess
+    )
     XCTAssertEqual(PushInboxQueueStore.remove(id: "env-missing"), errSecSuccess)
 
     let drained = PushInboxQueueStore.drainAll()
@@ -126,6 +139,12 @@ final class PushKeychainStoreTests: XCTestCase {
 
     XCTAssertEqual(PushDismissedQueueStore.enqueue(d1, maxItems: 2), errSecSuccess)
     XCTAssertTrue(PushDismissedQueueStore.contains(id: "env-1"))
+    XCTAssertTrue(PushDismissedQueueStore.contains(id: "env-1", node: "workstation-a", room: "room-1"))
+    XCTAssertFalse(PushDismissedQueueStore.contains(id: "env-1", node: "workstation-b", room: "room-1"))
+    XCTAssertFalse(PushDismissedQueueStore.contains(id: "env-1", node: "workstation-a", room: "room-other"))
+    // Cross-node remove leaves d1 intact.
+    XCTAssertEqual(PushDismissedQueueStore.remove(id: "env-1", node: "workstation-b", room: "room-1"), errSecSuccess)
+    XCTAssertTrue(PushDismissedQueueStore.contains(id: "env-1", node: "workstation-a", room: "room-1"))
     XCTAssertEqual(PushDismissedQueueStore.enqueue(d2, maxItems: 2), errSecSuccess)
     XCTAssertEqual(PushDismissedQueueStore.enqueue(d3, maxItems: 2), errSecSuccess)
 

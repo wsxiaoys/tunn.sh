@@ -279,7 +279,11 @@ enum PushInboxQueueStore {
   }
 
   @discardableResult
-  static func remove(id: String) -> OSStatus {
+  static func remove(
+    id: String,
+    node: String? = nil,
+    room: String? = nil
+  ) -> OSStatus {
     guard let group = PushKeychainStore.sharedAccessGroup() else {
       return errSecMissingEntitlement
     }
@@ -292,6 +296,30 @@ enum PushInboxQueueStore {
       kSecAttrAccount as String: id,
       kSecAttrAccessGroup as String: group,
     ]
+    if node != nil || room != nil {
+      var readQuery = query
+      readQuery[kSecReturnData as String] = true
+      readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+      var result: AnyObject?
+      let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &result)
+      if readStatus == errSecItemNotFound {
+        return errSecSuccess
+      }
+      guard readStatus == errSecSuccess else {
+        return readStatus
+      }
+      guard let data = result as? Data,
+            let decoded = try? JSONDecoder().decode(DeliveredPushAlert.self, from: data)
+      else {
+        return errSecSuccess
+      }
+      if let node = node, decoded.node != node {
+        return errSecSuccess
+      }
+      if let room = room, decoded.room != room {
+        return errSecSuccess
+      }
+    }
     let status = SecItemDelete(query as CFDictionary)
     return status == errSecItemNotFound ? errSecSuccess : status
   }
@@ -421,22 +449,48 @@ enum PushDismissedQueueStore {
     return status
   }
 
-  static func contains(id: String) -> Bool {
+  static func contains(
+    id: String,
+    node: String? = nil,
+    room: String? = nil
+  ) -> Bool {
     guard !id.isEmpty, let group = PushKeychainStore.sharedAccessGroup() else {
       return false
     }
-    let query: [String: Any] = [
+    var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
       kSecAttrAccount as String: id,
       kSecAttrAccessGroup as String: group,
       kSecMatchLimit as String: kSecMatchLimitOne,
     ]
-    return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    if node == nil && room == nil {
+      return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
+    query[kSecReturnData as String] = true
+    var result: AnyObject?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status == errSecSuccess,
+          let data = result as? Data,
+          let decoded = try? JSONDecoder().decode(DismissedPushAlert.self, from: data)
+    else {
+      return false
+    }
+    if let node = node, decoded.node != node {
+      return false
+    }
+    if let room = room, decoded.room != room {
+      return false
+    }
+    return true
   }
 
   @discardableResult
-  static func remove(id: String) -> OSStatus {
+  static func remove(
+    id: String,
+    node: String? = nil,
+    room: String? = nil
+  ) -> OSStatus {
     guard let group = PushKeychainStore.sharedAccessGroup() else {
       return errSecMissingEntitlement
     }
@@ -449,6 +503,30 @@ enum PushDismissedQueueStore {
       kSecAttrAccount as String: id,
       kSecAttrAccessGroup as String: group,
     ]
+    if node != nil || room != nil {
+      var readQuery = query
+      readQuery[kSecReturnData as String] = true
+      readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+      var result: AnyObject?
+      let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &result)
+      if readStatus == errSecItemNotFound {
+        return errSecSuccess
+      }
+      guard readStatus == errSecSuccess else {
+        return readStatus
+      }
+      guard let data = result as? Data,
+            let decoded = try? JSONDecoder().decode(DismissedPushAlert.self, from: data)
+      else {
+        return errSecSuccess
+      }
+      if let node = node, decoded.node != node {
+        return errSecSuccess
+      }
+      if let room = room, decoded.room != room {
+        return errSecSuccess
+      }
+    }
     let status = SecItemDelete(query as CFDictionary)
     return status == errSecItemNotFound ? errSecSuccess : status
   }

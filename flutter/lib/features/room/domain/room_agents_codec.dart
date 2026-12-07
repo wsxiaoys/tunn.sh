@@ -72,11 +72,12 @@ Uint8List? parseEd25519HostKey(String hostKey) {
 
 /// Verifies, unseals, decrypts, and validates a node's sealed [RoomAgentsBlob].
 ///
-/// Fails closed: any signature, key-unseal, decryption, or outer JSON failure
-/// returns `const []`. Once the frame is authenticated and decrypted, entries
-/// are validated individually (at most 32 entries; invalid entries are dropped
-/// while valid ones are kept).
-List<RoomAgent> openRoomAgentsBlob({
+/// Returns `null` on any signature, key-unseal, decryption, or outer JSON
+/// failure so callers can distinguish a verified empty agent list (`[]`) from
+/// an unverified/failed blob (`null`). Once the frame is authenticated and
+/// decrypted, entries are validated individually (at most 32 entries; invalid
+/// entries are dropped while valid ones are kept).
+List<RoomAgent>? tryOpenRoomAgentsBlob({
   required RoomAgentsBlob blob,
   required String roomId,
   required String hostKey,
@@ -87,29 +88,29 @@ List<RoomAgent> openRoomAgentsBlob({
       blob.ct.isEmpty ||
       blob.sig.isEmpty ||
       blob.keys.length != 1) {
-    return const <RoomAgent>[];
+    return null;
   }
 
   final hostPub = parseEd25519HostKey(hostKey);
   if (hostPub == null) {
-    return const <RoomAgent>[];
+    return null;
   }
 
   // 1. Verify the node's Ed25519 signature over "$roomId:${blob.ct}" FIRST.
   try {
     final sigBytes = base64Decode(blob.sig);
     if (sigBytes.length != 64) {
-      return const <RoomAgent>[];
+      return null;
     }
     final signedMessage = Uint8List.fromList(utf8.encode('$roomId:${blob.ct}'));
     final ok = ed.VerifyKey(
       hostPub,
     ).verify(signature: ed.Signature(sigBytes), message: signedMessage);
     if (!ok) {
-      return const <RoomAgent>[];
+      return null;
     }
   } catch (_) {
-    return const <RoomAgent>[];
+    return null;
   }
 
   // 2. Unseal the 32-byte DEK with our X25519 key derived from the Ed25519 seed.
@@ -119,10 +120,10 @@ List<RoomAgent> openRoomAgentsBlob({
     final recipientKey = PrivateKey.fromSeed(recipientSeed);
     dek = SealedBox(recipientKey).decrypt(sealedDek);
     if (dek.length != 32) {
-      return const <RoomAgent>[];
+      return null;
     }
   } catch (_) {
-    return const <RoomAgent>[];
+    return null;
   }
 
   // 3. Decrypt ct = nonce(24) || XSalsa20-Poly1305(payload, DEK).
@@ -134,26 +135,46 @@ List<RoomAgent> openRoomAgentsBlob({
     ).decrypt(EncryptedMessage.fromList(ctBytes));
     plaintext = utf8.decode(plainBytes);
   } catch (_) {
-    return const <RoomAgent>[];
+    return null;
   }
 
   // 4. Parse and validate payload entries.
-  return _parseAndValidatePayload(plaintext);
+  return _tryParseAndValidatePayload(plaintext);
 }
 
-List<RoomAgent> _parseAndValidatePayload(String plaintext) {
+/// Verifies, unseals, decrypts, and validates a node's sealed [RoomAgentsBlob].
+///
+/// Fails closed: any signature, key-unseal, decryption, or outer JSON failure
+/// returns `const []`. Once the frame is authenticated and decrypted, entries
+/// are validated individually (at most 32 entries; invalid entries are dropped
+/// while valid ones are kept).
+List<RoomAgent> openRoomAgentsBlob({
+  required RoomAgentsBlob blob,
+  required String roomId,
+  required String hostKey,
+  required Uint8List recipientSeed,
+}) =>
+    tryOpenRoomAgentsBlob(
+      blob: blob,
+      roomId: roomId,
+      hostKey: hostKey,
+      recipientSeed: recipientSeed,
+    ) ??
+    const <RoomAgent>[];
+
+List<RoomAgent>? _tryParseAndValidatePayload(String plaintext) {
   final Object? decoded;
   try {
     decoded = jsonDecode(plaintext);
   } catch (_) {
-    return const <RoomAgent>[];
+    return null;
   }
   if (decoded is! Map) {
-    return const <RoomAgent>[];
+    return null;
   }
   final rawList = decoded[_payloadAgentsKey];
   if (rawList is! List) {
-    return const <RoomAgent>[];
+    return null;
   }
 
   final agents = <RoomAgent>[];
