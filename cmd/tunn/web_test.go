@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -367,6 +368,9 @@ func TestWebStatusReportNotInstalled(t *testing.T) {
 // `tunn status --json` carries a web object AND keeps every node field at the
 // top level, so existing consumers keep working.
 func TestStatusJSONIncludesWeb(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("status is Unix-only (caller-only Windows build)")
+	}
 	statusEnv(t)
 	saveWebSeams(t)
 	webProbe = func(string) bool { return false }
@@ -399,6 +403,9 @@ func TestStatusJSONIncludesWeb(t *testing.T) {
 
 // The human `tunn status` prints the web line alongside the node summary.
 func TestStatusHumanIncludesWeb(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("status is Unix-only (caller-only Windows build)")
+	}
 	statusEnv(t)
 	saveWebSeams(t)
 	webProbe = func(string) bool { return false }
@@ -413,6 +420,9 @@ func TestStatusHumanIncludesWeb(t *testing.T) {
 // time, and tears both down cleanly when its context is cancelled (the SIGTERM
 // path).
 func TestWebDaemonServesPACAndSignal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tunn web is Unix-only")
+	}
 	statusEnv(t)
 
 	dir, err := os.MkdirTemp("", "webrt")

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -91,8 +92,10 @@ func TestSnippetIdempotent(t *testing.T) {
 			t.Errorf("snippet output missing %q:\n%s", want, b)
 		}
 	}
-	if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+		}
 	}
 }
 
@@ -187,7 +190,11 @@ func TestRefresh(t *testing.T) {
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	for _, want := range []string{user, BlockStart, "  ProxyCommand sh -c ", `dial --relay tunn.sh`, "  ProxyJump"} {
+	wantPC := "  ProxyCommand sh -c "
+	if runtime.GOOS == "windows" {
+		wantPC = `tunn.exe" dial --relay tunn.sh -- %h %p`
+	}
+	for _, want := range []string{user, BlockStart, wantPC, `dial --relay tunn.sh`, "  ProxyJump"} {
 		if want == "  ProxyJump" {
 			if strings.Contains(got, want) {
 				t.Errorf("refresh left the ProxyJump block in place:\n%s", got)
@@ -222,13 +229,19 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	for _, want := range []string{"  Port 2222\n", "  IdentityFile ~/.ssh/id\n", "  ProxyCommand sh -c "} {
+	wantPC := "  ProxyCommand sh -c "
+	if runtime.GOOS == "windows" {
+		wantPC = `tunn.exe" dial --relay tunn.sh -- %h %p`
+	}
+	for _, want := range []string{"  Port 2222\n", "  IdentityFile ~/.ssh/id\n", wantPC} {
 		if !strings.Contains(got, want) {
 			t.Errorf("refreshed config missing %q:\n%s", want, got)
 		}
 	}
-	if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+		}
 	}
 }
 
@@ -261,13 +274,17 @@ func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
+	wantDialArgs := `dial --relay tunn.sh -- "$1" "$2"`
+	if runtime.GOOS == "windows" {
+		wantDialArgs = `dial --relay tunn.sh -- %h %p`
+	}
 	for _, want := range []string{
 		"Host mybox\n  HostName example.com\n",
 		"Host tunn.sh\n",
 		"  Port 2222\n",
 		"  IdentityFile ~/.ssh/id_tunn\n",
 		"Host *.tunn\n",
-		`dial --relay tunn.sh -- "$1" "$2"`,
+		wantDialArgs,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("upgraded config missing %q:\n%s", want, got)

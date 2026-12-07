@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -43,6 +44,9 @@ func TestMarkdown(t *testing.T) {
 // present, leaving an absent agent's home alone — the sh half of the node's
 // Go writer (internal/node).
 func TestSnippet(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh installer test; PowerShell installer tested separately")
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
@@ -122,6 +126,7 @@ func tunnEntries(t *testing.T, home string) []string {
 func TestInstall(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -136,10 +141,16 @@ func TestInstall(t *testing.T) {
 	if !strings.Contains(string(b), "(hazy-gecko-59)") {
 		t.Errorf("room not substituted into the skill")
 	}
-	// Only the present agent is linked; the absent one keeps no directory.
+	// Only the present agent is linked (or copied when symlinks are unavailable
+	// on Windows); the absent one keeps no directory.
 	link := filepath.Join(home, ".claude", "skills", "tunn")
 	if target, err := os.Readlink(link); err != nil {
-		t.Fatalf("%s is not a symlink: %v", link, err)
+		if runtime.GOOS != "windows" {
+			t.Fatalf("%s is not a symlink: %v", link, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(link, "SKILL.md")); statErr != nil {
+			t.Fatalf("%s missing fallback copy: %v", link, statErr)
+		}
 	} else if !strings.HasPrefix(target, "..") {
 		t.Errorf("%s target %q is not relative", link, target)
 	}
@@ -161,7 +172,11 @@ func TestInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Readlink(link); err != nil {
-		t.Errorf("link dropped after a second install: %v", err)
+		if runtime.GOOS != "windows" {
+			t.Errorf("link dropped after a second install: %v", err)
+		} else if _, statErr := os.Stat(filepath.Join(link, "SKILL.md")); statErr != nil {
+			t.Errorf("skill copy missing after a second install: %v", statErr)
+		}
 	}
 }
 

@@ -174,6 +174,7 @@ func TestProxyCommandForOS(t *testing.T) {
 func TestExpandHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 
 	if got, want := expandHome("~"), home; got != want {
 		t.Errorf("expandHome(~) = %q, want %q", got, want)
