@@ -119,20 +119,25 @@ void main() {
     tester,
   ) async {
     final session = await pumpInputLineTerminal(tester);
+    final sendButton = find.widgetWithIcon(IconButton, Icons.send_rounded);
 
-    // When empty, the right button is Enter rather than Send.
-    expect(find.byTooltip('Enter'), findsOneWidget);
-    expect(find.byTooltip('Send'), findsNothing);
+    // When empty, the right button stays Send (disabled) rather than Enter.
+    expect(find.byTooltip('Send'), findsOneWidget);
+    expect(find.byTooltip('Enter'), findsNothing);
+    expect(tester.widget<IconButton>(sendButton).onPressed, isNull);
 
     await tester.enterText(find.byType(TextField), 'git status');
     await tester.pump();
     expect(find.byTooltip('Send'), findsOneWidget);
     expect(find.byTooltip('Enter'), findsNothing);
+    expect(tester.widget<IconButton>(sendButton).onPressed, isNotNull);
 
     await tester.tap(find.byTooltip('Insert without Enter'));
     await tester.pump();
     expect(session.sent.map(String.fromCharCodes), ['git status']);
-    expect(find.byTooltip('Enter'), findsOneWidget);
+    expect(find.byTooltip('Send'), findsOneWidget);
+    expect(find.byTooltip('Enter'), findsNothing);
+    expect(tester.widget<IconButton>(sendButton).onPressed, isNull);
 
     await tester.enterText(find.byType(TextField), 'ls -la');
     await tester.pump();
@@ -145,24 +150,36 @@ void main() {
       'ls -la',
       '\r',
     ]);
-    expect(find.byTooltip('Enter'), findsOneWidget);
+    expect(find.byTooltip('Send'), findsOneWidget);
+    expect(find.byTooltip('Enter'), findsNothing);
+    expect(tester.widget<IconButton>(sendButton).onPressed, isNull);
   });
 
-  testWidgets('empty compose Enter button sends CR without popping keyboard', (
+  testWidgets('empty compose Send button is disabled and does not pop keyboard', (
     tester,
   ) async {
     final session = await pumpInputLineTerminal(tester);
     final field = tester.widget<TextField>(find.byType(TextField));
     expect(field.focusNode?.hasFocus ?? false, isFalse);
 
-    await tester.tap(find.byTooltip('Enter'));
+    expect(find.byTooltip('Enter'), findsNothing);
+    expect(
+      tester
+          .widget<IconButton>(
+            find.widgetWithIcon(IconButton, Icons.send_rounded),
+          )
+          .onPressed,
+      isNull,
+    );
+
+    await tester.tap(find.byTooltip('Send'));
     await tester.pump();
 
-    expect(session.sent.map(String.fromCharCodes), ['\r']);
+    expect(session.sent, isEmpty);
     expect(field.focusNode?.hasFocus ?? false, isFalse);
   });
 
-  testWidgets('submitting an empty compose field from the keyboard sends CR', (
+  testWidgets('submitting an empty compose field from the keyboard is a no-op', (
     tester,
   ) async {
     final session = await pumpInputLineTerminal(tester);
@@ -172,7 +189,7 @@ void main() {
     await tester.testTextInput.receiveAction(TextInputAction.send);
     await tester.pump();
 
-    expect(session.sent.map(String.fromCharCodes), ['\r']);
+    expect(session.sent, isEmpty);
   });
 
   testWidgets(
