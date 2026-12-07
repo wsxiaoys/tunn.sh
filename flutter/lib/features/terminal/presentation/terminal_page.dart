@@ -101,6 +101,7 @@ class _TerminalPageState extends State<TerminalPage> {
   final _focusNode = FocusNode();
   final _composeController = TextEditingController();
   final ScrollController _terminalScrollController = ScrollController();
+  final ValueNotifier<int> _scrollToBottomSignal = ValueNotifier<int>(0);
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
   TerminalSessionController? _lastSnapSession;
@@ -148,6 +149,7 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusNode.removeListener(_handleFocusNodeChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
     _focusedSession?.notifyBlur();
+    _scrollToBottomSignal.dispose();
     _terminalScrollController.dispose();
     _composeController.dispose();
     _focusNode.dispose();
@@ -175,10 +177,8 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   void _snapTerminalToBottom() {
-    if (!mounted || !_terminalScrollController.hasClients) return;
-    _terminalScrollController.jumpTo(
-      _terminalScrollController.position.maxScrollExtent,
-    );
+    if (!mounted) return;
+    _scrollToBottomSignal.value += 1;
   }
 
   bool _effectiveInputLineMode(TerminalSessionController? session) {
@@ -683,6 +683,7 @@ class _TerminalPageState extends State<TerminalPage> {
                     widget.themeController.terminalMouseInput,
                 focusNode: _focusNode,
                 scrollController: _terminalScrollController,
+                scrollToBottomSignal: _scrollToBottomSignal,
                 readOnly: inputLineActive,
                 onTapTerminal: () {
                   _tapResolutionGeneration += 1;

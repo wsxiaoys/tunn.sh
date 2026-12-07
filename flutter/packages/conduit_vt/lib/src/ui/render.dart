@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
+import 'package:conduit_vt/src/core/buffer/buffer.dart';
 import 'package:conduit_vt/src/core/buffer/cell_offset.dart';
 import 'package:conduit_vt/src/core/buffer/range.dart';
 import 'package:conduit_vt/src/core/buffer/range_line.dart';
@@ -59,6 +60,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     if (_terminal == terminal) return;
     if (attached) _terminal.removeListener(_onTerminalChange);
     _terminal = terminal;
+    _lastBuffer = _terminal.buffer;
+    _lastScrollbackResetRevision = _terminal.buffer.scrollbackResetRevision;
     _stickToBottom = true;
     if (attached) _terminal.addListener(_onTerminalChange);
     _resizeTerminalIfNeeded();
@@ -159,9 +162,16 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     markNeedsPaint();
   }
 
+  static const _bottomEpsilon = 0.5;
+
   TerminalSize? _viewportSize;
 
   final TerminalPainter _painter;
+
+  late Buffer _lastBuffer = _terminal.buffer;
+
+  late int _lastScrollbackResetRevision =
+      _terminal.buffer.scrollbackResetRevision;
 
   var _stickToBottom = true;
 
@@ -241,6 +251,19 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
     _updateViewportSize();
 
+    // Switching active buffers (main <-> alt) or resetting/clearing scrollback
+    // invalidates any prior scrollback reading position. Re-arm follow-bottom
+    // so subsequent redraw output stays anchored to the live bottom instead of
+    // leaving `_offset.pixels` stranded at 0.0.
+    final currentBuffer = _terminal.buffer;
+    final resetRevision = currentBuffer.scrollbackResetRevision;
+    if (!identical(currentBuffer, _lastBuffer) ||
+        resetRevision != _lastScrollbackResetRevision) {
+      _lastBuffer = currentBuffer;
+      _lastScrollbackResetRevision = resetRevision;
+      _stickToBottom = true;
+    }
+
     // Apply stick-to-bottom BEFORE `applyContentDimensions`, matching Flutter's
     // `ScrollPosition` contract. Updating `pixels` after `applyContentDimensions`
     // leaves `_lastMetrics.pixels` stale, which causes
@@ -255,7 +278,18 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       }
     }
 
-    _updateScrollOffset();
+    final clampedByDimensions = _updateScrollOffset();
+
+    // If shrinking content or a growing viewport collapses `_maxScrollExtent`
+    // to 0 or clamps the scroll position onto the bottom edge (silently via
+    // `correctPixels` with no ScrollNotification), re-arm follow-bottom so the
+    // viewport doesn't stay unpinned at the bottom (or stranded at 0.0).
+    if (!_stickToBottom &&
+        _offset.hasPixels &&
+        _scrollOffset >= _maxScrollExtent - _bottomEpsilon &&
+        (_maxScrollExtent <= _bottomEpsilon || clampedByDimensions)) {
+      _stickToBottom = true;
+    }
 
     // Fallback when a custom ViewportOffset had no pixels until
     // `applyContentDimensions` initialized them.
@@ -422,10 +456,19 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   /// Update the scroll offset based on the current terminal state. This should
   /// be called in [performLayout] after the viewport size has been updated.
-  void _updateScrollOffset() {
+  ///
+  /// Returns `true` when [ViewportOffset.applyContentDimensions] returned
+  /// `false` (indicating it corrected out-of-range pixels and deferred
+  /// `applyNewDimensions()` / `_lastMetrics` updates), after re-invoking it
+  /// once to settle metrics.
+  bool _updateScrollOffset() {
     final maxExtent = _maxScrollExtent;
     _offset.applyViewportDimension(_viewportHeight);
-    _offset.applyContentDimensions(0, maxExtent);
+    if (!_offset.applyContentDimensions(0, maxExtent)) {
+      _offset.applyContentDimensions(0, maxExtent);
+      return true;
+    }
+    return false;
   }
 
   bool get _isComposingText {

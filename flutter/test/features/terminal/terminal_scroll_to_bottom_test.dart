@@ -4,8 +4,17 @@ import 'package:conduit/features/terminal/presentation/terminal_workspace_contro
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
+
+class _NoopWakelock extends WakelockPlusPlatformInterface {
+  @override
+  Future<void> toggle({required bool enable}) async {}
+
+  @override
+  Future<bool> get enabled async => false;
+}
 
 void main() {
   Widget wrapIos(Widget child, {double height = 500}) {
@@ -448,6 +457,360 @@ void main() {
 
       writeLines(terminal, 40, prefix: 'ballistic-tail');
       await tester.pump();
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+    },
+  );
+
+  testWidgets(
+    'iOS: compose open + keyboard resize + CSI 2J/3J/H redraw across frames while scrolled slightly up lands at bottom',
+    (tester) async {
+      final prevWakelock = WakelockPlusPlatformInterface.instance;
+      WakelockPlusPlatformInterface.instance = _NoopWakelock();
+      addTearDown(() => WakelockPlusPlatformInterface.instance = prevWakelock);
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+      final wireSession = TrackableTerminalSession();
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(wireSession),
+      );
+      addTearDown(workspace.dispose);
+      final session = workspace.open(buildHost('agent-node'));
+
+      final viewInsetsBottom = ValueNotifier<double>(0);
+      addTearDown(viewInsetsBottom.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.iOS),
+          home: SizedBox(
+            width: 390,
+            height: 600,
+            child: ValueListenableBuilder<double>(
+              valueListenable: viewInsetsBottom,
+              builder: (context, bottomInset, _) {
+                return MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    viewInsets: EdgeInsets.only(bottom: bottomInset),
+                  ),
+                  child: TerminalPage(
+                    workspace: workspace,
+                    themeController: themeController,
+                    sftpRepository: NoNetworkSftpRepository(),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      writeLines(session.terminal, 120);
+      await tester.pump();
+
+      final scrollController = tester
+          .widget<TerminalView>(find.byType(TerminalView))
+          .scrollController!;
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+
+      // Case A: scrolled slightly up, tap compose & open keyboard, TUI emits
+      // empty chunk 1 (`CSI 2 J` + `CSI 3 J` + `CSI H`), then chunk 2 redraw.
+      await tester.drag(find.byType(TerminalView), const Offset(0, 60));
+      await tester.pumpAndSettle();
+      expect(
+        scrollController.offset,
+        lessThan(scrollController.position.maxScrollExtent - 10),
+      );
+
+      final composeField = find.byType(TextField);
+      await tester.tap(composeField);
+      await tester.pump();
+      await tester.enterText(composeField, 'hello');
+      viewInsetsBottom.value = 260;
+      await tester.pump();
+
+      session.terminal.write('\x1b[2J\x1b[3J\x1b[H');
+      await tester.pump();
+
+      writeLines(session.terminal, 120, prefix: 'redrawA');
+      session.terminal.write('prompt > ');
+      await tester.pump();
+
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+
+      // Case B: scrolled slightly up, TUI emits `CSI 2 J` + `CSI 3 J` + `CSI H`
+      // WITH partial lines in chunk 1 (so maxScrollExtent never hits 0),
+      // followed by chunk 2 completing the redraw.
+      await tester.drag(find.byType(TerminalView), const Offset(0, 60));
+      await tester.pumpAndSettle();
+      expect(
+        scrollController.offset,
+        lessThan(scrollController.position.maxScrollExtent - 10),
+      );
+
+      session.terminal.write('\x1b[2J\x1b[3J\x1b[H');
+      writeLines(session.terminal, 40, prefix: 'partial');
+      await tester.pump();
+
+      writeLines(session.terminal, 80, prefix: 'redrawB');
+      session.terminal.write('prompt > ');
+      await tester.pump();
+
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+    },
+  );
+
+  testWidgets(
+    'iOS: scrolled up + terminal.fullReset() + replay lands at bottom',
+    (tester) async {
+      final terminal = Terminal(maxLines: 10000);
+      writeLines(terminal, 120, prefix: 'old');
+      final scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+
+      await tester.pumpWidget(
+        wrapIos(
+          TerminalView(
+            terminal,
+            scrollController: scrollController,
+            readOnly: true,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.pumpAndSettle();
+      expect(
+        scrollController.offset,
+        lessThan(scrollController.position.maxScrollExtent - 50),
+      );
+
+      terminal.fullReset();
+      await tester.pump();
+
+      writeLines(terminal, 120, prefix: 'replay');
+      await tester.pump();
+
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+    },
+  );
+
+  testWidgets(
+    'iOS: scrolled up + alt-screen enter and exit lands at bottom of main buffer',
+    (tester) async {
+      final terminal = Terminal(maxLines: 10000);
+      writeLines(terminal, 120, prefix: 'main');
+      final scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+
+      await tester.pumpWidget(
+        wrapIos(
+          TerminalView(
+            terminal,
+            scrollController: scrollController,
+            readOnly: true,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.pumpAndSettle();
+      expect(
+        scrollController.offset,
+        lessThan(scrollController.position.maxScrollExtent - 50),
+      );
+
+      // Enter alternate screen buffer (CSI ? 1049 h).
+      terminal.write('\x1b[?1049h');
+      terminal.write('alt screen content\r\n');
+      await tester.pump();
+
+      expect(scrollController.position.maxScrollExtent, 0.0);
+      expect(scrollController.offset, 0.0);
+
+      // Exit alternate screen buffer back to main buffer (CSI ? 1049 l).
+      terminal.write('\x1b[?1049l');
+      await tester.pump();
+
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+
+      // Subsequent main-buffer output continues tracking the bottom.
+      writeLines(terminal, 20, prefix: 'after-alt');
+      await tester.pump();
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+    },
+  );
+
+  testWidgets(
+    'iOS: viewport growth clamping to bottom re-arms follow; far-up scroll without clamping stays scrolled up',
+    (tester) async {
+      final terminal = Terminal(maxLines: 10000);
+      writeLines(terminal, 120);
+      final scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+
+      final heightNotifier = ValueNotifier<double>(400);
+      addTearDown(heightNotifier.dispose);
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<double>(
+          valueListenable: heightNotifier,
+          builder: (_, height, _) => wrapIos(
+            TerminalView(
+              terminal,
+              scrollController: scrollController,
+              readOnly: true,
+            ),
+            height: height,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final viewState = tester.state<TerminalViewState>(
+        find.byType(TerminalView),
+      );
+
+      // Scrolled far up: small viewport growth does NOT clamp pixels, so the
+      // user's scrollback reading position must be preserved.
+      await tester.drag(find.byType(TerminalView), const Offset(0, 300));
+      await tester.pumpAndSettle();
+      final farUpOffset = scrollController.offset;
+      expect(farUpOffset, lessThan(scrollController.position.maxScrollExtent - 150));
+      expect(viewState.renderTerminal.stickToBottom, isFalse);
+
+      heightNotifier.value = 460;
+      await tester.pump();
+      expect(viewState.renderTerminal.stickToBottom, isFalse);
+      expect(scrollController.offset, closeTo(farUpOffset, 0.5));
+
+      writeLines(terminal, 15, prefix: 'while-far-up');
+      await tester.pump();
+      expect(scrollController.offset, closeTo(farUpOffset, 0.5));
+
+      // Jump back to bottom, then scroll up only slightly (~40px). Growing the
+      // viewport by 140px shrinks maxScrollExtent past pixels and clamps it to
+      // the bottom edge, which must re-arm follow-bottom.
+      heightNotifier.value = 400;
+      await tester.pump();
+      viewState.scrollToBottom();
+      await tester.pump();
+
+      await tester.drag(find.byType(TerminalView), const Offset(0, 80));
+      await tester.pumpAndSettle();
+      expect(
+        scrollController.offset,
+        lessThan(scrollController.position.maxScrollExtent - 20),
+      );
+      expect(viewState.renderTerminal.stickToBottom, isFalse);
+
+      heightNotifier.value = 540;
+      await tester.pump();
+      expect(viewState.renderTerminal.stickToBottom, isTrue);
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+
+      writeLines(terminal, 20, prefix: 'after-clamp');
+      await tester.pump();
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+    },
+  );
+
+  testWidgets(
+    'iOS: TerminalPage requestSnapToBottom when pixels == maxScrollExtent == 0 re-arms follow for subsequent replay',
+    (tester) async {
+      final prevWakelock = WakelockPlusPlatformInterface.instance;
+      WakelockPlusPlatformInterface.instance = _NoopWakelock();
+      addTearDown(() => WakelockPlusPlatformInterface.instance = prevWakelock);
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+      final wireSession = TrackableTerminalSession();
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(wireSession),
+      );
+      addTearDown(workspace.dispose);
+      final session = workspace.open(buildHost('agent-node'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.iOS),
+          home: SizedBox(
+            width: 390,
+            height: 600,
+            child: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final scrollController = tester
+          .widget<TerminalView>(find.byType(TerminalView))
+          .scrollController!;
+      final viewState = tester.state<TerminalViewState>(
+        find.byType(TerminalView),
+      );
+
+      // Buffer is empty right after reset / before replay: pixels == max == 0.
+      expect(scrollController.offset, 0.0);
+      expect(scrollController.position.maxScrollExtent, 0.0);
+
+      // Simulate follow-bottom being disarmed while pixels == maxScrollExtent == 0
+      // (a bare jumpTo(0) would be a no-op and fail to emit ScrollNotification).
+      viewState.renderTerminal.stickToBottom = false;
+      expect(viewState.renderTerminal.stickToBottom, isFalse);
+
+      session.requestSnapToBottom();
+      await tester.pump();
+      await tester.pump();
+
+      expect(viewState.renderTerminal.stickToBottom, isTrue);
+
+      // Replay arrives — must track to the bottom instead of stranding at 0.0.
+      writeLines(session.terminal, 120, prefix: 'replay');
+      await tester.pump();
+
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
       expect(
         scrollController.offset,
         closeTo(scrollController.position.maxScrollExtent, 0.5),

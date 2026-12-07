@@ -339,12 +339,12 @@ class TerminalViewState extends State<TerminalView> {
         deleteDetection: widget.deleteDetection,
         onInsert: _onInsert,
         onDelete: () {
-          _scrollToBottom();
+          scrollToBottom();
           widget.terminal.keyInput(TerminalKey.backspace);
         },
         onComposing: _onComposing,
         onAction: (action) {
-          _scrollToBottom();
+          scrollToBottom();
           // Android sends TextInputAction.newline when the user presses the virtual keyboard's enter key.
           if (action == TextInputAction.done ||
               action == TextInputAction.newline) {
@@ -934,7 +934,7 @@ class TerminalViewState extends State<TerminalView> {
       widget.terminal.textInput(text);
     }
 
-    _scrollToBottom();
+    scrollToBottom();
   }
 
   void _onComposing(String? text) {
@@ -975,7 +975,7 @@ class TerminalViewState extends State<TerminalView> {
     );
 
     if (handled) {
-      _scrollToBottom();
+      scrollToBottom();
     }
 
     return handled ? KeyEventResult.handled : KeyEventResult.ignored;
@@ -984,7 +984,7 @@ class TerminalViewState extends State<TerminalView> {
   void _onKeyboardShow() {
     if (_focusNode.hasFocus) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _scrollToBottom();
+        scrollToBottom();
       });
     }
   }
@@ -1035,13 +1035,19 @@ class TerminalViewState extends State<TerminalView> {
     return false;
   }
 
-  void _scrollToBottom() {
+  /// Jumps to the bottom of the scrollback buffer and arms follow-bottom so
+  /// subsequent output continues tracking the bottom even when already at
+  /// `maxScrollExtent` (e.g. `0 == 0` after a buffer reset).
+  void scrollToBottom() {
     if (_viewportKey.currentContext != null) {
       renderTerminal.stickToBottom = true;
     }
     final position = _scrollableKey.currentState?.position;
     if (position != null) {
       position.jumpTo(position.maxScrollExtent);
+    }
+    if (_viewportKey.currentContext != null) {
+      renderTerminal.stickToBottom = true;
     }
   }
 }
