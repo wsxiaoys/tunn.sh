@@ -68,18 +68,13 @@ func dialStart(
 	dialMu.Unlock()
 
 	var (
-		statusMu sync.Mutex
-		curRoute dial.Route
-		hasRoute bool
-		curLink  bool
-		hasLink  bool
+		statusMu     sync.Mutex
+		statusClosed bool
+		curRoute     dial.Route
+		hasRoute     bool
+		curLink      bool
+		hasLink      bool
 	)
-
-	emitStatus := func(msg string) {
-		if postString != nil && !entry.stopped.Load() {
-			postString(msg)
-		}
-	}
 
 	sess, err := dialStartSession(dialbridge.Config{
 		Relay:      cfg.Relay,
@@ -90,6 +85,9 @@ func dialStart(
 		HostKey:    cfg.HostKey,
 		HostKeyPin: cfg.HostKeyPin,
 		OnData: func(chunk []byte) bool {
+			if entry.stopped.Load() {
+				return false
+			}
 			if postBytes == nil {
 				return true
 			}
@@ -97,19 +95,27 @@ func dialStart(
 		},
 		OnRoute: func(rt dial.Route) {
 			statusMu.Lock()
+			defer statusMu.Unlock()
+			if statusClosed || entry.stopped.Load() {
+				return
+			}
 			curRoute = rt
 			hasRoute = true
-			msg := dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink)
-			statusMu.Unlock()
-			emitStatus(msg)
+			if postString != nil {
+				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink))
+			}
 		},
 		OnLink: func(up bool) {
 			statusMu.Lock()
+			defer statusMu.Unlock()
+			if statusClosed || entry.stopped.Load() {
+				return
+			}
 			curLink = up
 			hasLink = true
-			msg := dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink)
-			statusMu.Unlock()
-			emitStatus(msg)
+			if postString != nil {
+				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink))
+			}
 		},
 		OnClose: func(cerr error) {
 			dialMu.Lock()
@@ -118,9 +124,13 @@ func dialStart(
 				delete(dialSessions, id)
 			}
 			dialMu.Unlock()
+
+			statusMu.Lock()
+			statusClosed = true
 			if postString != nil && !entry.stopped.Load() {
 				postString(dialClosedEventJSON(cerr))
 			}
+			statusMu.Unlock()
 		},
 	})
 	if err != nil {
@@ -162,7 +172,8 @@ func dialWrite(id string, data []byte) int32 {
 	return -1
 }
 
-// dialStop closes the session identified by id and drops it from the registry.
+// dialStop unregisters the session identified by id and closes it
+// asynchronously so tunn_dial_stop never blocks the Flutter UI isolate.
 // It is idempotent.
 func dialStop(id string) {
 	dialMu.Lock()
@@ -173,7 +184,7 @@ func dialStop(id string) {
 	}
 	dialMu.Unlock()
 	if entry != nil && entry.sess != nil {
-		_ = entry.sess.Close()
+		go func() { _ = entry.sess.Close() }()
 	}
 }
 

@@ -2,8 +2,10 @@ import 'dart:ffi';
 import 'dart:typed_data';
 
 import 'package:conduit/core/native/tunn_native_library.dart';
+import 'package:conduit/core/ssh/native_tunn_dial.dart';
 import 'package:conduit/core/ssh/ssh_client_factory.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
+import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -176,6 +178,44 @@ void main() {
       );
       expect(native.socks!.reset('127.0.0.1:0'), contains('"error"'));
     });
+
+    test(
+      'NativeTunnDial pushes closed event over real Dart_PostCObject when dialing an unreachable loopback relay',
+      () async {
+        final existingDylib = findBuiltLibtunnDylib();
+        if (existingDylib == null) {
+          markTestSkipped('libtunn.dylib is not built in this environment');
+          return;
+        }
+
+        final native = TunnNativeLibrary.tryLoad(
+          isIOS: false,
+          overridePath: existingDylib,
+          environment: const {},
+        );
+        expect(native, isNotNull);
+        expect(native!.dial, isNotNull);
+
+        final keyPem = const Dartssh2SshKeyService().generateEd25519().privateKeyPem;
+        final dial = NativeTunnDial(native.dial!);
+        final socket =
+            await dial.connect(
+                  const TunnDialTarget(
+                    relay: '127.0.0.1',
+                    relayPort: 1,
+                    target: 'gpu.tunn',
+                  ),
+                  keyPem: keyPem,
+                  timeout: const Duration(seconds: 5),
+                )
+                as TunnDialSocket;
+        addTearDown(socket.close);
+
+        await socket.done.timeout(const Duration(seconds: 10));
+        expect(socket.closeError, isNotNull);
+        expect(socket.closeError, isNotEmpty);
+      },
+    );
   });
 
   group('openTunnDylib', () {

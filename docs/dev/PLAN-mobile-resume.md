@@ -24,7 +24,7 @@ Mobile terminals already ride `internal/resume` (Eternal Terminal-style session 
 
 1. **Go `internal/dialbridge` (`Session` replaces loopback `Proxy`):**
    - `Start(cfg Config) (*Session, error)` launches `dial.Run` directly against in-process memory buffers — no `net.Listen("tcp", "127.0.0.1:0")` socket exists.
-   - **Dart → Go (`Session.Write`):** goroutine-safe bounded in-memory byte queue (`4 MiB` cap) feeding `dial.Config.Stdin`. `Write` copies bytes and returns immediately without blocking the Flutter UI isolate (`ErrWriteBufferFull` on overflow, `net.ErrClosed` once closed).
+   - **Dart → Go (`Session.Write`):** goroutine-safe bounded in-memory byte queue (`4 MiB` cap) feeding `dial.Config.Stdin`. `Write` copies bytes and returns immediately without blocking the Flutter UI isolate (`ErrWriteBufferFull` on overflow, `io.ErrClosedPipe` once closed).
    - **Go → Dart (`Config.OnData` / `Config.OnClose`):** `dial.Config.Stdout` writes invoke `OnData(chunk)` directly; returning `false` (closed `Dart_Port`) stops the session cleanly. `OnClose(err)` fires once after `dial.Run` exits, strictly after the final `OnData`.
    - **Cached combined status:** `Session` caches the latest `Route` and `Link` state under its mutex so every `OnRoute` or `OnLink` transition emits the complete status snapshot (`state`, `route`, `rtt_ms`, `link`).
 

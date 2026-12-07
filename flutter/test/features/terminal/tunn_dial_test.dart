@@ -318,7 +318,7 @@ void main() {
     });
   });
 
-  group('parseTunnDialEvent & parseTunnDialStatus', () {
+  group('parseTunnDialEvent', () {
     test('parses pushed status events with route, RTT, and link', () {
       final evt = parseTunnDialEvent(
         '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up"}',
@@ -331,11 +331,51 @@ void main() {
       expect(route.link, TunnelLink.up);
       expect(route.linkDown, isFalse);
 
+      final down =
+          (parseTunnDialEvent(
+                    '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"down"}',
+                  )!
+                  as TunnDialStatusEvent)
+              .route!;
+      expect(down.link, TunnelLink.down);
+      expect(down.linkDown, isTrue);
+      expect(down.kind, route.kind);
+      expect(down.rtt, route.rtt);
+
       final pending = parseTunnDialEvent(
         '{"event":"status","state":"pending","link":"up"}',
       );
       expect(pending, isA<TunnDialStatusEvent>());
       expect((pending! as TunnDialStatusEvent).route, isNull);
+    });
+
+    test('parses missing or unrecognized link as TunnelLink.unknown', () {
+      final missing =
+          (parseTunnDialEvent(
+                    '{"event":"status","state":"ready","route":"direct","rtt_ms":12}',
+                  )!
+                  as TunnDialStatusEvent)
+              .route!;
+      final garbage =
+          (parseTunnDialEvent(
+                    '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"sideways"}',
+                  )!
+                  as TunnDialStatusEvent)
+              .route!;
+      final wrongType =
+          (parseTunnDialEvent(
+                    '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":7}',
+                  )!
+                  as TunnDialStatusEvent)
+              .route!;
+      final missingRoute =
+          (parseTunnDialEvent('{"event":"status","state":"ready"}')!
+                  as TunnDialStatusEvent)
+              .route;
+      expect(missing.link, TunnelLink.unknown);
+      expect(garbage.link, TunnelLink.unknown);
+      expect(wrongType.link, TunnelLink.unknown);
+      expect(missingRoute, isNull);
     });
 
     test('parses pushed closed events with optional error', () {
@@ -355,43 +395,6 @@ void main() {
       expect(parseTunnDialEvent('[]'), isNull);
       expect(parseTunnDialEvent('{"event":"unknown"}'), isNull);
       expect(parseTunnDialEvent('{"state":"ready"}'), isNull);
-    });
-
-    test('parseTunnDialStatus handles status payloads with or without event', () {
-      final route = parseTunnDialStatus(
-        '{"event":"status","state":"ready","route":"direct","rtt_ms":12}',
-      );
-      expect(route, isNotNull);
-      expect(route!.kind, TunnelRouteKind.direct);
-      expect(route.rtt, const Duration(milliseconds: 12));
-      expect(route.link, TunnelLink.unknown);
-
-      final up = parseTunnDialStatus(
-        '{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}',
-      );
-      final down = parseTunnDialStatus(
-        '{"state":"ready","route":"direct","rtt_ms":12,"link":"down"}',
-      );
-      expect(up!.link, TunnelLink.up);
-      expect(down!.link, TunnelLink.down);
-      expect(down.linkDown, isTrue);
-      expect(down.kind, up.kind);
-      expect(down.rtt, up.rtt);
-
-      expect(parseTunnDialStatus('{"state":"pending"}'), isNull);
-      expect(parseTunnDialStatus('{"state":"pending","link":"down"}'), isNull);
-      expect(parseTunnDialStatus('{"event":"closed"}'), isNull);
-      expect(parseTunnDialStatus('not json'), isNull);
-      expect(parseTunnDialStatus('{"state":"ready"}'), isNull);
-
-      final garbage = parseTunnDialStatus(
-        '{"state":"ready","route":"direct","rtt_ms":12,"link":"sideways"}',
-      );
-      final wrongType = parseTunnDialStatus(
-        '{"state":"ready","route":"direct","rtt_ms":12,"link":7}',
-      );
-      expect(garbage!.link, TunnelLink.unknown);
-      expect(wrongType!.link, TunnelLink.unknown);
     });
 
     test('a link-only change is a different value', () {
@@ -611,20 +614,49 @@ void main() {
     );
 
     test(
-      'sink.add terminates cleanly on write closed (-1) without throwing',
+      'sink.add on write closed (-1) closes only the write sink so queued tail bytes drain before remote closed completes done',
       () async {
         final port = ReceivePort();
         final route = ValueNotifier<TunnelRoute?>(null);
+        var writeCalls = 0;
         var stops = 0;
         final socket = TunnDialSocket(
           receivePort: port,
-          write: (_) => -1,
+          write: (_) {
+            writeCalls += 1;
+            return -1;
+          },
           stop: () => stops += 1,
           route: route,
         );
 
+        final received = <int>[];
+        var streamDone = false;
+        var socketDone = false;
+        unawaited(socket.done.then((_) => socketDone = true));
+        socket.stream.listen(received.addAll, onDone: () => streamDone = true);
+
+        // Queue tail bytes on the ReceivePort before write returns -1.
+        port.sendPort.send(Uint8List.fromList(utf8.encode('tail-bytes')));
         socket.sink.add([4, 5]);
+        // Subsequent writes after sink closed are dropped without calling write.
+        socket.sink.add([6, 7]);
+        await socket.sink.done.timeout(const Duration(seconds: 1));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(writeCalls, 1);
+        expect(utf8.decode(received), 'tail-bytes');
+        expect(streamDone, isFalse);
+        expect(socketDone, isFalse);
+        expect(stops, 0);
+
+        // Go's {"event":"closed"} arrives next and completes socket.done cleanly.
+        port.sendPort.send('{"event":"closed","error":"peer closed"}');
         await socket.done.timeout(const Duration(seconds: 1));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        expect(streamDone, isTrue);
+        expect(socket.closeError, 'peer closed');
 
         await socket.close();
         expect(stops, 1);

@@ -602,3 +602,69 @@ func TestSessionRouteReportsRelay(t *testing.T) {
 		t.Fatalf("Route() = (%+v, %v), want relay", rt, ok)
 	}
 }
+
+// blackholeDuplex simulates a stalled non-resume connection whose Read ignores
+// CloseWrite and only unblocks when Close is called.
+type blackholeDuplex struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (b *blackholeDuplex) Read([]byte) (int, error) {
+	<-b.closed
+	return 0, io.EOF
+}
+func (b *blackholeDuplex) Write(p []byte) (int, error) { return len(p), nil }
+func (b *blackholeDuplex) CloseWrite() error           { return nil }
+func (b *blackholeDuplex) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+type blackholeRelayTransport struct{}
+
+func (blackholeRelayTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+	return fakePunch{}, nil
+}
+func (blackholeRelayTransport) DialRelay(context.Context) (dial.Duplex, error) {
+	return &blackholeDuplex{closed: make(chan struct{})}, nil
+}
+func (blackholeRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay available"}, nil
+}
+
+// TestSessionCloseUnblocksBlackholedNonResumePipe verifies that Session.Close
+// cancels a non-resume dial.Run even when the remote connection ignores
+// CloseWrite and only unblocks Read on Close.
+func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
+	old := newTransport
+	newTransport = func(Config) dial.RelayTransport { return blackholeRelayTransport{} }
+	defer func() { newTransport = old }()
+
+	routeCh := make(chan dial.Route, 1)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
+		OnRoute: func(rt dial.Route) { routeCh <- rt },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	select {
+	case <-routeCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for non-resume relay route to settle")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- s.Close() }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Session.Close hung on blackholed non-resume pipe")
+	}
+}

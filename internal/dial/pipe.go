@@ -15,10 +15,19 @@ import (
 )
 
 // pipe copies the caller's stdin/stdout to the winning path until the remote
-// side closes. It does not wait for the stdin copy goroutine after remote EOF:
-// on an abrupt disconnect (e.g. revocation), OpenSSH will not close stdin until
-// the ProxyCommand exits and closes stdout.
-func (r *runner) pipe(w *winner) error {
+// side closes or ctx is canceled. It does not wait for the stdin copy
+// goroutine after remote EOF: on an abrupt disconnect (e.g. revocation),
+// OpenSSH will not close stdin until the ProxyCommand exits and closes stdout.
+func (r *runner) pipe(ctx context.Context, w *winner) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = w.rw.Close()
+		case <-done:
+		}
+	}()
 	go func() {
 		_, _ = io.Copy(w.rw, r.cfg.Stdin)
 		_ = w.rw.CloseWrite()
@@ -31,6 +40,9 @@ func (r *runner) pipe(w *winner) error {
 		err = nil
 	}
 	_ = w.rw.Close()
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return err
 }
 

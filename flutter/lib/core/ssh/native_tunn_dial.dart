@@ -20,10 +20,9 @@ class NativeTunnDial implements TunnDial {
     this._backend, {
     this.user = 'tunn.sh',
     Pointer<Void>? dartApi,
-    @visibleForTesting ValueNotifier<TunnelRoute?> Function()? createRoute,
+    @visibleForTesting this._createRoute,
     @visibleForTesting ReceivePort Function()? createReceivePort,
   }) : _dartApi = dartApi ?? NativeApi.initializeApiDLData,
-       _createRoute = createRoute,
        _createReceivePort = createReceivePort ?? ReceivePort.new;
 
   final TunnDialBackend _backend;
@@ -82,24 +81,22 @@ class NativeTunnDial implements TunnDial {
 
 /// An in-process FFI [SSHSocket] backed by a Go `dialbridge.Session`:
 ///
-/// - Go → Dart bytes arrive as `Uint8List` on [receivePort] and feed a
+/// - Go → Dart bytes arrive as `Uint8List` on `receivePort` and feed a
 ///   single-subscription [StreamController] (buffering early SSH banner bytes
 ///   pushed before `dartssh2` attaches its listener).
 /// - Go → Dart control messages arrive as `String` JSON events on the same
 ///   port (`{"event":"status",...}` updates [route] immediately;
 ///   `{"event":"closed",...}` closes the stream and completes [done]).
-/// - Dart → Go bytes flow synchronously without blocking through [write]
+/// - Dart → Go bytes flow synchronously without blocking through `write`
 ///   (`tunn_dial_write`).
 class TunnDialSocket implements SSHSocket {
   TunnDialSocket({
-    required ReceivePort receivePort,
-    required int Function(Uint8List data) write,
+    required this._receivePort,
+    required this._write,
     required this.stop,
-    required ValueNotifier<TunnelRoute?> route,
+    required this._route,
     this.onClose,
-  }) : _receivePort = receivePort,
-       _write = write,
-       _route = route {
+  }) {
     _sink = _TunnDialSink(this);
     _portSubscription = _receivePort.listen(_handlePortMessage);
   }
@@ -129,7 +126,8 @@ class TunnDialSocket implements SSHSocket {
   ValueListenable<TunnelRoute?> get route => _route;
 
   /// Optional diagnostic error reported by the Go bridge's `{"event":"closed"}`
-  /// event when the session terminated remotely with a failure.
+  /// event (or write-buffer overflow) when the session terminated with a
+  /// failure.
   String? get closeError => _closeError;
 
   void _handlePortMessage(dynamic message) {
@@ -166,22 +164,22 @@ class TunnDialSocket implements SSHSocket {
     _closeTransport();
   }
 
+  void _handleWriteOverflow() {
+    if (_closed || _remoteClosed) {
+      return;
+    }
+    _closeError ??= 'dialbridge: write buffer full';
+    _remoteClosed = true;
+    _closeTransport();
+    _stopOnce();
+  }
+
   void _stopOnce() {
     if (_stopped) {
       return;
     }
     _stopped = true;
     stop();
-  }
-
-  void _handleWriteOverflow() {
-    if (_remoteClosed || _closed) {
-      return;
-    }
-    _closeError = 'dialbridge: write buffer full';
-    _remoteClosed = true;
-    _closeTransport();
-    _stopOnce();
   }
 
   void _closeTransport() {
@@ -267,15 +265,15 @@ class _TunnDialSink implements StreamSink<List<int>> {
     }
     final bytes = event is Uint8List ? event : Uint8List.fromList(event);
     final rc = _socket._write(bytes);
-    if (rc == -2) {
-      // Never silently drop outbound SSH bytes — losing even one encrypted
-      // packet permanently desynchronizes the SSH cipher/MAC state. Tear down
-      // cleanly instead so the reconnect layer recovers.
+    if (rc == -1) {
+      // Session already closed on the Go side: stop further writes without
+      // closing _receivePort so any unread tail chunks and {"event":"closed"}
+      // already queued on the port still drain cleanly.
+      _forceClose();
+    } else if (rc == -2) {
+      // Write buffer full means an encrypted SSH packet could not be enqueued;
+      // tear down cleanly so dartssh2 does not wedge on a corrupted stream.
       _socket._handleWriteOverflow();
-    } else if (rc < 0) {
-      // Session already closed on Go side; complete transport locally without
-      // throwing an unhandled synchronous error into the caller's zone.
-      _socket._handleRemoteClosed();
     }
   }
 

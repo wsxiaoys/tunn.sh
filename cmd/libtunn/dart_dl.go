@@ -68,6 +68,9 @@ static int tunn_dart_init_api_dl(void* data) {
 	const tunn_dart_api_entry_t* entry = api->functions;
 	while (entry->name != NULL) {
 		if (strcmp(entry->name, "Dart_PostCObject") == 0) {
+			if (entry->function == NULL) {
+				return -3;
+			}
 			tunn_dart_post_cobject = (tunn_dart_post_cobject_fn)entry->function;
 			return 0;
 		}
