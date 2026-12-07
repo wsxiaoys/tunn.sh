@@ -40,7 +40,6 @@ void main() {
     RoomController controller, {
     OpenTerminalCallback? onTerminal,
     VoidCallback? onAppearance,
-    VoidCallback? onOpenLiveActivity,
     VoidCallback? onRoomInfo,
     VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
@@ -71,7 +70,6 @@ void main() {
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
         onOpenAppearance: onAppearance ?? () {},
-        onOpenLiveActivity: onOpenLiveActivity,
         onOpenRoomInfo: onRoomInfo ?? () {},
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
@@ -296,40 +294,27 @@ void main() {
         RoomNode(name: 'laptop', online: true),
       ]);
 
-      Future<void> verifyPopupGeometry({
-        required VoidCallback? onOpenLiveActivity,
-      }) async {
-        await tester.pumpWidget(
-          wrap(controller, onOpenLiveActivity: onOpenLiveActivity),
-        );
-        await tester.pumpAndSettle();
+      await tester.pumpWidget(wrap(controller));
+      await tester.pumpAndSettle();
 
-        final buttonFinder = find.byWidgetPredicate(
-          (widget) => widget is PopupMenuButton,
-        );
-        final buttonRect = tester.getRect(buttonFinder);
+      final buttonFinder = find.byWidgetPredicate(
+        (widget) => widget is PopupMenuButton,
+      );
+      final buttonRect = tester.getRect(buttonFinder);
 
-        await tester.tap(buttonFinder);
-        await tester.pumpAndSettle();
+      await tester.tap(buttonFinder);
+      await tester.pumpAndSettle();
 
-        final menuFinder = find
-            .ancestor(
-              of: find.text('Appearance'),
-              matching: find.byType(Material),
-            )
-            .first;
-        final menuRect = tester.getRect(menuFinder);
+      final menuFinder = find
+          .ancestor(
+            of: find.text('Appearance'),
+            matching: find.byType(Material),
+          )
+          .first;
+      final menuRect = tester.getRect(menuFinder);
 
-        expect(menuRect.top, greaterThanOrEqualTo(buttonRect.bottom));
-        expect(menuRect.width, greaterThanOrEqualTo(216));
-
-        // Dismiss before the next pass.
-        await tester.tapAt(const Offset(10, 400));
-        await tester.pumpAndSettle();
-      }
-
-      await verifyPopupGeometry(onOpenLiveActivity: null);
-      await verifyPopupGeometry(onOpenLiveActivity: () {});
+      expect(menuRect.top, greaterThanOrEqualTo(buttonRect.bottom));
+      expect(menuRect.width, greaterThanOrEqualTo(216));
     },
   );
 
@@ -1282,4 +1267,32 @@ void main() {
       },
     );
   });
+
+  testWidgets(
+    'overflow menu omits separate Live Activity item and opens Appearance',
+    (tester) async {
+      var openedAppearance = 0;
+      final controller = await readyController(const [
+        RoomNode(name: 'laptop', online: true),
+      ]);
+
+      await tester.pumpWidget(
+        wrap(controller, onAppearance: () => openedAppearance++),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byIcon(Icons.more_vert));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Appearance'), findsOneWidget);
+      expect(find.text('Lock'), findsOneWidget);
+      expect(find.text('Disconnect'), findsOneWidget);
+      expect(find.text('Live Activity'), findsNothing);
+      expect(find.text('Live Status'), findsNothing);
+
+      await tester.tap(find.text('Appearance'));
+      await tester.pumpAndSettle();
+      expect(openedAppearance, 1);
+    },
+  );
 }

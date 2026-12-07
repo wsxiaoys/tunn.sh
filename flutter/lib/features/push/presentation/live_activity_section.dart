@@ -39,7 +39,7 @@ class LiveActivitySection extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const TunnSectionLabel('Live Activity'),
+            TunnSectionLabel(isAndroid ? 'Live Status' : 'Live Activity'),
             const SizedBox(height: 10),
             const LiveActivityOptionAPreviewCard(),
             const SizedBox(height: 12),
@@ -195,7 +195,7 @@ class LiveActivityOptionAPreviewCard extends StatelessWidget {
       ),
       child: Row(
         children: [
-          const TunnGlyph(size: 34, color: _darkBlocked),
+          TunnGlyph(size: 34, color: blockedColor),
           const SizedBox(width: 12),
           Expanded(
             child: Column(

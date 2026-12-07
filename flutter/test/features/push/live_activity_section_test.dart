@@ -1,4 +1,5 @@
 import 'package:conduit/core/presentation/theme_sheet.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
@@ -289,8 +290,14 @@ void main() {
         ),
       );
 
+      expect(find.text('LIVE STATUS'), findsOneWidget);
+      expect(find.text('LIVE ACTIVITY'), findsNothing);
       expect(find.text('Live Status Notification'), findsOneWidget);
       expect(find.textContaining('relay and FCM'), findsOneWidget);
+      expect(
+        tester.widget<TunnGlyph>(find.byType(TunnGlyph)).color,
+        const Color(0xFFAD4B25),
+      );
       expect(
         find.byKey(const ValueKey('live-activity-permission-denied')),
         findsOneWidget,
