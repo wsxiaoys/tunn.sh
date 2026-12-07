@@ -97,13 +97,15 @@ type FakeRexServer struct {
 	ln       net.Listener
 	srv      *http.Server
 
-	mu          sync.Mutex
-	nextClient  int
-	nextSession int
-	nextBlock   int
-	sessions    []*FakeRexSession
-	clients     map[string]*fakeRexClient
-	calls       []FakeRexCall
+	mu           sync.Mutex
+	nextClient   int
+	nextSession  int
+	nextBlock    int
+	nextTicket   uint64
+	sessions     []*FakeRexSession
+	clients      map[string]*fakeRexClient
+	ticketBlocks map[[16]byte]string
+	calls        []FakeRexCall
 	rpcHook     func(clientID, method string, payload map[string]any) (handled bool, res any, rpcErr any)
 	dataHandler func(conn *websocket.Conn)
 	newBlockIDs []string
@@ -134,9 +136,10 @@ func NewFakeRexServerAt(t *testing.T, sockPath string) *FakeRexServer {
 	}
 
 	fs := &FakeRexServer{
-		SockPath: sockPath,
-		ln:       ln,
-		clients:  map[string]*fakeRexClient{},
+		SockPath:     sockPath,
+		ln:           ln,
+		clients:      map[string]*fakeRexClient{},
+		ticketBlocks: map[[16]byte]string{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(rexControlRoute, fs.handleControl)
@@ -331,7 +334,25 @@ func (fs *FakeRexServer) handleData(w http.ResponseWriter, r *http.Request) {
 	copy(snap[:8], rexSnapshotMagic)
 	binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
 	binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
-	apc := fmt.Sprintf("\x1b_rex1;%d;{\"type\":\"resize\",\"cols\":80,\"rows\":24,\"owner\":null}\x1b\\", defaultNonce)
+	var owner any
+	if frame[0] == 0x01 && len(frame) == 17 {
+		var tok [16]byte
+		copy(tok[:], frame[1:17])
+		fs.mu.Lock()
+		if bid, ok := fs.ticketBlocks[tok]; ok {
+			if _, b := fs.findBlockLocked(bid); b != nil && b.Owner != "" {
+				owner = b.Owner
+			}
+		}
+		fs.mu.Unlock()
+	}
+	resizePayload, _ := json.Marshal(map[string]any{
+		"type":  "resize",
+		"cols":  80,
+		"rows":  24,
+		"owner": owner,
+	})
+	apc := fmt.Sprintf("\x1b_rex1;%d;%s\x1b\\", defaultNonce, resizePayload)
 	_ = c.Write(ctx, websocket.MessageBinary, append(snap, apc...))
 	for {
 		if _, _, err := c.Read(ctx); err != nil {
@@ -581,9 +602,14 @@ func (fs *FakeRexServer) dispatch(clientID, method string, payload map[string]an
 		return map[string]any{"blocks": out}, nil
 
 	case "data.connect":
-		rawTicket := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		fs.nextTicket++
+		var tok [16]byte
+		binary.LittleEndian.PutUint64(tok[:8], fs.nextTicket)
+		if bid := str("block_id"); bid != "" {
+			fs.ticketBlocks[tok] = bid
+		}
 		return map[string]any{
-			"ticket":        base64.RawURLEncoding.EncodeToString(rawTicket),
+			"ticket":        base64.RawURLEncoding.EncodeToString(tok[:]),
 			"expires_in_ms": 5000,
 		}, nil
 

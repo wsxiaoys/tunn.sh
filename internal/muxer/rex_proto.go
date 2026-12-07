@@ -912,8 +912,9 @@ type rexStream struct {
 	lastCellW uint16
 	lastCellH uint16
 
-	initOnce sync.Once
-	initDone chan struct{}
+	initOnce      sync.Once
+	initDone      chan struct{}
+	sawInitResize bool
 
 	bufMu    sync.Mutex
 	bufCond  *sync.Cond
@@ -1231,7 +1232,7 @@ func (s *rexStream) handleAPC(payload []byte) {
 			s.setOwning(msg.Owner != "" && msg.Owner == s.clientID)
 		}
 		if s.skipper.Done() {
-			s.markInitDone()
+			s.sawInitResize = true
 		}
 	}
 }
@@ -1301,19 +1302,20 @@ func (s *rexStream) dataReadLoop() {
 		}
 
 		filtered := s.apc.Feed(live)
-		if len(filtered) == 0 {
-			continue
+		if len(filtered) > 0 {
+			s.bufMu.Lock()
+			s.liveBuf = append(s.liveBuf, filtered...)
+			if len(s.liveBuf) > rexLiveBufMaxBytes {
+				drop := len(s.liveBuf) - rexLiveBufMaxBytes
+				copy(s.liveBuf, s.liveBuf[drop:])
+				s.liveBuf = s.liveBuf[:rexLiveBufMaxBytes]
+			}
+			s.bufCond.Broadcast()
+			s.bufMu.Unlock()
 		}
-
-		s.bufMu.Lock()
-		s.liveBuf = append(s.liveBuf, filtered...)
-		if len(s.liveBuf) > rexLiveBufMaxBytes {
-			drop := len(s.liveBuf) - rexLiveBufMaxBytes
-			copy(s.liveBuf, s.liveBuf[drop:])
-			s.liveBuf = s.liveBuf[:rexLiveBufMaxBytes]
+		if s.sawInitResize {
+			s.markInitDone()
 		}
-		s.bufCond.Broadcast()
-		s.bufMu.Unlock()
 	}
 }
 
