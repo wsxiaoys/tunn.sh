@@ -32,8 +32,8 @@ func TestRootByHost(t *testing.T) {
 		}
 	}
 
-	w := get("relay.tunn.sh")
-	if w.Code != http.StatusOK || w.Body.String() != "relay.tunn.sh — open https://tunn.sh\n" || w.Header().Get("Content-Security-Policy") != "" {
+	w := get("tunn-sh.fly.dev")
+	if w.Code != http.StatusOK || w.Body.String() != "tunn.sh relay — open https://tunn.sh\n" || w.Header().Get("Content-Security-Policy") != "" {
 		t.Fatalf("relay: %d %q", w.Code, w.Body.String())
 	}
 }
