@@ -2,7 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/domain/alert_id.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/push/data/method_channel_push_service.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
 import 'package:conduit/features/push/domain/push_keychain_material.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
@@ -16,6 +19,7 @@ import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -32,20 +36,28 @@ class FakePushService implements PushService {
     ),
     this.initialNotification,
     List<DeliveredPushAlert>? deliveredAlerts,
+    List<PushAlertDismissEvent>? dismissedAlerts,
   }) : queuedDeliveredAlerts = List<DeliveredPushAlert>.from(
          deliveredAlerts ?? const <DeliveredPushAlert>[],
+       ),
+       queuedDismissedAlerts = List<PushAlertDismissEvent>.from(
+         dismissedAlerts ?? const <PushAlertDismissEvent>[],
        );
 
   PushStatus status;
   PushPermissionResult permissionResult;
   PushTapPayload? initialNotification;
   List<DeliveredPushAlert> queuedDeliveredAlerts;
+  List<PushAlertDismissEvent> queuedDismissedAlerts;
   bool syncShouldSucceed = true;
+  bool drainDismissedShouldThrow = false;
 
   final StreamController<PushTokenEvent> tokenController =
       StreamController<PushTokenEvent>.broadcast();
   final StreamController<PushTapPayload> tapController =
       StreamController<PushTapPayload>.broadcast();
+  final StreamController<PushAlertDismissEvent> dismissController =
+      StreamController<PushAlertDismissEvent>.broadcast();
 
   int requestPermissionCalls = 0;
   int getStatusCalls = 0;
@@ -54,14 +66,19 @@ class FakePushService implements PushService {
   int clearBadgeCalls = 0;
   int openSettingsCalls = 0;
   int drainDeliveredAlertsCalls = 0;
+  int drainDismissedAlertsCalls = 0;
   final List<Map<String, Object?>> keychainSyncs = [];
   final List<Map<String, String?>> clearedDeliveries = [];
+  final List<Map<String, Object?>> reconciledDeliveries = [];
 
   @override
   Stream<PushTokenEvent> get onToken => tokenController.stream;
 
   @override
   Stream<PushTapPayload> get onNotificationTap => tapController.stream;
+
+  @override
+  Stream<PushAlertDismissEvent> get onAlertDismiss => dismissController.stream;
 
   @override
   Future<PushPermissionResult> requestPermission() async {
@@ -133,9 +150,34 @@ class FakePushService implements PushService {
   }
 
   @override
+  Future<List<PushAlertDismissEvent>> drainDismissedAlerts() async {
+    drainDismissedAlertsCalls += 1;
+    if (drainDismissedShouldThrow) {
+      throw StateError('drainDismissed failed');
+    }
+    final out = List<PushAlertDismissEvent>.from(queuedDismissedAlerts);
+    queuedDismissedAlerts.clear();
+    return out;
+  }
+
+  @override
+  Future<void> reconcileDeliveredNotifications({
+    required String roomId,
+    required Set<String> onlineNodes,
+    required Set<String> activeAlertIds,
+  }) async {
+    reconciledDeliveries.add({
+      'room': roomId,
+      'online_nodes': Set<String>.from(onlineNodes),
+      'active_alert_ids': Set<String>.from(activeAlertIds),
+    });
+  }
+
+  @override
   void dispose() {
     unawaited(tokenController.close());
     unawaited(tapController.close());
+    unawaited(dismissController.close());
   }
 }
 
@@ -654,5 +696,274 @@ void main() {
         ]);
       },
     );
+
+    test(
+      'reconciles delivered notifications for online nodes, deduplicates digest, and re-reconciles on foreground resume',
+      () async {
+        final identity = _realEd25519Identity();
+        final repo = InMemoryRoomRepository(
+          identity: identity,
+          relay: const RelayConfig(host: 'tunn.sh', port: 22),
+          paired: true,
+        );
+        const sinceBlk = '2026-12-06T12:00:00Z';
+        const sinceErr = '2026-12-06T12:01:00Z';
+        final roomClient = _StaticRoomClient(
+          RoomInfo(
+            room: 'room-reconcile',
+            self: 'ios',
+            nodes: [
+              RoomNode(
+                name: 'node-online',
+                online: true,
+                hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x11)),
+                agents: const [
+                  RoomAgent(
+                    tab: 'tab-blk',
+                    status: AgentStatus(
+                      state: AgentState.blocked,
+                      kind: AgentBlockedKind.permission,
+                      since: sinceBlk,
+                    ),
+                  ),
+                  RoomAgent(
+                    tab: 'tab-err',
+                    status: AgentStatus(
+                      state: AgentState.error,
+                      since: sinceErr,
+                    ),
+                  ),
+                  RoomAgent(
+                    tab: 'tab-work',
+                    status: AgentStatus(
+                      state: AgentState.working,
+                      since: '2026-12-06T12:02:00Z',
+                    ),
+                  ),
+                  RoomAgent(
+                    tab: 'tab-done',
+                    status: AgentStatus(
+                      state: AgentState.done,
+                      since: '2026-12-06T12:03:00Z',
+                    ),
+                  ),
+                  RoomAgent(
+                    tab: 'tab-nosince',
+                    status: AgentStatus(state: AgentState.blocked),
+                  ),
+                ],
+              ),
+              RoomNode(
+                name: 'node-offline',
+                online: false,
+                hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0x22)),
+                agents: const [
+                  RoomAgent(
+                    tab: 'tab-off',
+                    status: AgentStatus(
+                      state: AgentState.blocked,
+                      since: '2026-12-06T12:00:00Z',
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final roomController = RoomController(repo, roomClient);
+        final pushService = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            env: 'sandbox',
+            token: 'aabbccdd',
+          ),
+        );
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String user,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async => '{"ok":true,"stdout":""}',
+        );
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        final wantBlkId = computeAlertEnvelopeId(
+          roomId: 'room-reconcile',
+          nodeName: 'node-online',
+          tab: 'tab-blk',
+          state: 'blocked',
+          since: sinceBlk,
+        );
+        final wantErrId = computeAlertEnvelopeId(
+          roomId: 'room-reconcile',
+          nodeName: 'node-online',
+          tab: 'tab-err',
+          state: 'error',
+          since: sinceErr,
+        );
+
+        expect(pushService.reconciledDeliveries, hasLength(1));
+        expect(pushService.reconciledDeliveries.single['room'], 'room-reconcile');
+        expect(
+          pushService.reconciledDeliveries.single['online_nodes'],
+          {'node-online'},
+        );
+        expect(
+          pushService.reconciledDeliveries.single['active_alert_ids'],
+          {wantBlkId, wantErrId},
+        );
+
+        // Identical refresh does not re-invoke reconcileDeliveredNotifications.
+        await roomController.refresh();
+        await Future<void>.delayed(Duration.zero);
+        expect(pushService.reconciledDeliveries, hasLength(1));
+
+        // Foreground resume resets digest and re-reconciles.
+        await pushController.handleForegroundResume();
+        await Future<void>.delayed(Duration.zero);
+        expect(pushService.reconciledDeliveries, hasLength(2));
+
+        // Forwarding onAlertDismiss & drainDismissedAlerts error resilience.
+        final received = <PushAlertDismissEvent>[];
+        final sub = pushController.onAlertDismiss.listen(received.add);
+        addTearDown(sub.cancel);
+        final ev = PushAlertDismissEvent(
+          id: wantBlkId,
+          room: 'room-reconcile',
+          node: 'node-online',
+        );
+        pushService.dismissController.add(ev);
+        await Future<void>.delayed(Duration.zero);
+        expect(received, [ev]);
+
+        pushService.drainDismissedShouldThrow = true;
+        expect(await pushController.drainDismissedAlerts(), isEmpty);
+      },
+    );
+
+    test('MethodChannelPushService wire contract for dismiss and reconcile', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('sh.tunn/push_test_dismiss');
+      final recordedCalls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            recordedCalls.add(call);
+            if (call.method == 'drainDismissedAlerts') {
+              return <Object?>[
+                <String, Object?>{
+                  'id': 'id-1',
+                  'room': 'room-1',
+                  'node': 'workstation-a',
+                  'dismissed_at': '2026-12-06T12:00:00Z',
+                },
+                <String, Object?>{'id': ''}, // malformed entry ignored
+              ];
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final service = MethodChannelPushService(channel: channel);
+      addTearDown(service.dispose);
+
+      // 1a. onAlertDismiss returns false when no Dart listener is attached
+      //     (so native keeps the record in PushDismissedQueueStore).
+      final encoded = const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('onAlertDismiss', <String, Object?>{
+          'id': 'id-live',
+          'room': 'room-1',
+          'node': 'workstation-a',
+          'dismissed_at': '2026-12-06T12:05:00Z',
+        }),
+      );
+      ByteData? unsubscribedReply;
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(channel.name, encoded, (reply) {
+            unsubscribedReply = reply;
+          });
+      expect(
+        const StandardMethodCodec().decodeEnvelope(unsubscribedReply!),
+        isFalse,
+      );
+
+      // 1b. Native -> Dart onAlertDismiss event returns true when listened.
+      final liveEvents = <PushAlertDismissEvent>[];
+      final sub = service.onAlertDismiss.listen(liveEvents.add);
+      addTearDown(sub.cancel);
+      ByteData? subscribedReply;
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(channel.name, encoded, (reply) {
+            subscribedReply = reply;
+          });
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        const StandardMethodCodec().decodeEnvelope(subscribedReply!),
+        isTrue,
+      );
+      expect(liveEvents, [
+        PushAlertDismissEvent(
+          id: 'id-live',
+          room: 'room-1',
+          node: 'workstation-a',
+          dismissedAt: DateTime.utc(2026, 12, 6, 12, 5),
+        ),
+      ]);
+
+      // 2. drainDismissedAlerts parses valid records and drops malformed ones.
+      final drained = await service.drainDismissedAlerts();
+      expect(drained, [
+        PushAlertDismissEvent(
+          id: 'id-1',
+          room: 'room-1',
+          node: 'workstation-a',
+          dismissedAt: DateTime.utc(2026, 12, 6, 12),
+        ),
+      ]);
+
+      // 3. reconcileDeliveredNotifications skips empty room/nodes and sorts valid args.
+      await service.reconcileDeliveredNotifications(
+        roomId: '',
+        onlineNodes: const {'n1'},
+        activeAlertIds: const {},
+      );
+      await service.reconcileDeliveredNotifications(
+        roomId: 'room-1',
+        onlineNodes: const {},
+        activeAlertIds: const {},
+      );
+      await service.reconcileDeliveredNotifications(
+        roomId: 'room-1',
+        onlineNodes: const {'node-b', 'node-a'},
+        activeAlertIds: const {'id-z', 'id-a'},
+      );
+      final reconcileCalls = recordedCalls
+          .where((c) => c.method == 'reconcileDeliveredNotifications')
+          .toList();
+      expect(reconcileCalls, hasLength(1));
+      expect(reconcileCalls.single.arguments, {
+        'room': 'room-1',
+        'online_nodes': ['node-a', 'node-b'],
+        'active_alert_ids': ['id-a', 'id-z'],
+      });
+    });
   });
 }

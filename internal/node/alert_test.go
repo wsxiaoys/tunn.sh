@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -1031,4 +1032,526 @@ func TestSendAlertsOversizedEnvelopeRetriesWithoutSnippet(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for fallback alert without snippet")
 	}
+}
+
+func verifyTestDismiss(t *testing.T, d *proto.AlertDismiss, hostPub ed25519.PublicKey, roomID, wantID string) {
+	t.Helper()
+	if d == nil {
+		t.Fatal("dismiss is nil")
+	}
+	if !proto.AlertDismissWithinCap(d) {
+		t.Fatalf("AlertDismissWithinCap returned false for %+v", d)
+	}
+	if d.ID != wantID {
+		t.Fatalf("dismiss.ID = %q, want %q", d.ID, wantID)
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(d.Sig)
+	if err != nil {
+		t.Fatalf("decode dismiss sig: %v", err)
+	}
+	if !ed25519.Verify(hostPub, []byte("tunn-alert-dismiss-v1:"+roomID+":"+d.ID), sigBytes) {
+		t.Fatal("dismiss signature verification failed")
+	}
+}
+
+func TestSealAlertDismissRoundTripGoldenAndInvalid(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	const roomID = "dismiss-room-1"
+	id := proto.AlertID(roomID, "workstation-a", "pane-1", "blocked", "2026-12-04T12:00:00Z")
+
+	d, ok := sealAlertDismiss(id, hostPriv, roomID)
+	if !ok || d == nil {
+		t.Fatalf("sealAlertDismiss = (%+v, %v), want non-nil, true", d, ok)
+	}
+	verifyTestDismiss(t, d, hostPub, roomID, id)
+
+	// Invalid inputs fail closed.
+	if got, ok := sealAlertDismiss("", hostPriv, roomID); ok || got != nil {
+		t.Fatalf("empty id: got (%+v, %v), want (nil, false)", got, ok)
+	}
+	if got, ok := sealAlertDismiss(strings.Repeat("a", proto.MaxAlertIDBytes+1), hostPriv, roomID); ok || got != nil {
+		t.Fatalf("oversized id: got (%+v, %v), want (nil, false)", got, ok)
+	}
+	if got, ok := sealAlertDismiss(id, nil, roomID); ok || got != nil {
+		t.Fatalf("nil hostPriv: got (%+v, %v), want (nil, false)", got, ok)
+	}
+	if got, ok := sealAlertDismiss(id, ed25519.PrivateKey{1, 2, 3}, roomID); ok || got != nil {
+		t.Fatalf("short hostPriv: got (%+v, %v), want (nil, false)", got, ok)
+	}
+
+	// Golden vector verification.
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
+	if err != nil {
+		t.Fatalf("read golden vectors: %v", err)
+	}
+	var doc struct {
+		Identities struct {
+			Host struct {
+				Seed string `json:"seed"`
+			} `json:"host"`
+		} `json:"identities"`
+		AlertDismiss struct {
+			Valid []struct {
+				Name   string `json:"name"`
+				RoomID string `json:"room_id"`
+				ID     string `json:"id"`
+				Sig    string `json:"sig"`
+			} `json:"valid"`
+		} `json:"alert_dismiss"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal golden vectors: %v", err)
+	}
+	seed, err := hex.DecodeString(doc.Identities.Host.Seed)
+	if err != nil {
+		t.Fatalf("decode host seed: %v", err)
+	}
+	goldenPriv := ed25519.NewKeyFromSeed(seed)
+	if len(doc.AlertDismiss.Valid) == 0 {
+		t.Fatal("no alert_dismiss.valid vectors found")
+	}
+	for _, vec := range doc.AlertDismiss.Valid {
+		got, ok := sealAlertDismiss(vec.ID, goldenPriv, vec.RoomID)
+		if !ok || got == nil {
+			t.Fatalf("sealAlertDismiss(%s) failed", vec.Name)
+		}
+		if got.ID != vec.ID || got.Sig != vec.Sig {
+			t.Fatalf("%s mismatch: got (%q, %q), want (%q, %q)", vec.Name, got.ID, got.Sig, vec.ID, vec.Sig)
+		}
+	}
+}
+
+func TestAlertDismissStartupSeededDoesNotEmitDismiss(t *testing.T) {
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, _, recipFP, _ := testEd25519Pair(t)
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.captureSnippet = nil
+	obs.setRoom("room-seed", "workstation-a")
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+
+	// Seed already-blocked and already-error tabs on startup.
+	if got := obs.collectAlerts([]proto.Agent{
+		{Tab: "p-blk", State: "blocked", Kind: "permission", Since: "2026-12-04T11:50:00Z"},
+		{Tab: "p-err", State: "error", Since: "2026-12-04T11:51:00Z"},
+	}); got != nil {
+		t.Fatalf("cold-start collectAlerts = %+v, want nil", got)
+	}
+	if len(obs.emittedAlerts) != 0 || len(obs.pendingDismisses) != 0 {
+		t.Fatalf("cold-start populated emitted/pending: %+v / %+v", obs.emittedAlerts, obs.pendingDismisses)
+	}
+
+	// Both tabs resolve/close -> must NOT queue any dismiss.
+	if got := obs.collectAlerts([]proto.Agent{
+		{Tab: "p-blk", State: "working", Since: "2026-12-04T12:00:00Z"},
+	}); got != nil {
+		t.Fatalf("resolution collectAlerts = %+v, want nil", got)
+	}
+	if len(obs.pendingDismisses) != 0 {
+		t.Fatalf("startup-seeded resolution queued dismisses: %+v", obs.pendingDismisses)
+	}
+}
+
+func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, _, recipFP, _ := testEd25519Pair(t)
+	const (
+		roomID   = "room-transitions"
+		nodeName = "workstation-a"
+	)
+
+	newWiredObs := func(t *testing.T) (*agentObserver, chan proto.Msg) {
+		t.Helper()
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.captureSnippet = nil
+		obs.setRoom(roomID, nodeName)
+		obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() {
+			_ = c1.Close()
+			_ = c2.Close()
+		})
+		obs.setControl(proto.NewConn(c1))
+		msgs := make(chan proto.Msg, 16)
+		go func() {
+			srv := proto.NewConn(c2)
+			for {
+				m, err := srv.Recv()
+				if err != nil {
+					return
+				}
+				msgs <- m
+			}
+		}()
+		obs.collectAlerts(nil) // seed empty baseline
+		return obs, msgs
+	}
+
+	readMsg := func(t *testing.T, ch chan proto.Msg) proto.Msg {
+		t.Helper()
+		select {
+		case m := <-ch:
+			return m
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for control message")
+			return proto.Msg{}
+		}
+	}
+
+	// 1. blocked -> working / idle / done / closed; error -> working / idle / closed.
+	for _, tc := range []struct {
+		name      string
+		initAgent proto.Agent
+		nextSnap  []proto.Agent
+	}{
+		{
+			name:      "blocked_to_working",
+			initAgent: proto.Agent{Tab: "p1", State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"},
+			nextSnap:  []proto.Agent{{Tab: "p1", State: "working", Since: "2026-12-04T12:01:00Z"}},
+		},
+		{
+			name:      "blocked_to_idle",
+			initAgent: proto.Agent{Tab: "p1", State: "blocked", Kind: "question", Since: "2026-12-04T12:00:00Z"},
+			nextSnap:  []proto.Agent{{Tab: "p1", State: "idle", Since: "2026-12-04T12:01:00Z"}},
+		},
+		{
+			name:      "blocked_to_done",
+			initAgent: proto.Agent{Tab: "p1", State: "blocked", Kind: "auth", Since: "2026-12-04T12:00:00Z"},
+			nextSnap:  []proto.Agent{{Tab: "p1", State: "done", Since: "2026-12-04T12:01:00Z"}},
+		},
+		{
+			name:      "blocked_to_closed",
+			initAgent: proto.Agent{Tab: "p1", State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"},
+			nextSnap:  nil,
+		},
+		{
+			name:      "error_to_working",
+			initAgent: proto.Agent{Tab: "p2", State: "error", Since: "2026-12-04T12:00:00Z"},
+			nextSnap:  []proto.Agent{{Tab: "p2", State: "working", Since: "2026-12-04T12:01:00Z"}},
+		},
+		{
+			name:      "error_to_idle",
+			initAgent: proto.Agent{Tab: "p2", State: "error", Since: "2026-12-04T12:00:00Z"},
+			nextSnap:  []proto.Agent{{Tab: "p2", State: "idle", Since: "2026-12-04T12:01:00Z"}},
+		},
+		{
+			name:      "error_to_closed",
+			initAgent: proto.Agent{Tab: "p2", State: "error", Since: "2026-12-04T12:00:00Z"},
+			nextSnap:  nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obs, msgs := newWiredObs(t)
+
+			alerts := obs.collectAlerts([]proto.Agent{tc.initAgent})
+			obs.sendDismisses()
+			obs.sendAlerts(t.Context(), alerts)
+
+			m1 := readMsg(t, msgs)
+			if m1.Type != proto.TypeAlert || m1.Alert == nil {
+				t.Fatalf("first msg = %+v, want TypeAlert", m1)
+			}
+			alertID := m1.Alert.ID
+
+			alerts = obs.collectAlerts(tc.nextSnap)
+			obs.sendDismisses()
+			obs.sendAlerts(t.Context(), alerts)
+
+			m2 := readMsg(t, msgs)
+			if m2.Type != proto.TypeAlertDismiss {
+				t.Fatalf("second msg = %+v, want TypeAlertDismiss", m2)
+			}
+			verifyTestDismiss(t, m2.Dismiss, hostPub, roomID, alertID)
+
+			// Repeating nextSnap must NOT emit a duplicate dismiss.
+			alerts = obs.collectAlerts(tc.nextSnap)
+			obs.sendDismisses()
+			obs.sendAlerts(t.Context(), alerts)
+			select {
+			case extra := <-msgs:
+				t.Fatalf("unexpected duplicate msg: %+v", extra)
+			case <-time.After(30 * time.Millisecond):
+			}
+		})
+	}
+
+	// 2. Same tab blocked(T1) -> blocked(T2) -> error(T3): dismiss old ID before sending new ID.
+	t.Run("same_tab_replacement", func(t *testing.T) {
+		obs, msgs := newWiredObs(t)
+
+		a1 := proto.Agent{Tab: "p1", State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"}
+		alerts := obs.collectAlerts([]proto.Agent{a1})
+		obs.sendDismisses()
+		obs.sendAlerts(t.Context(), alerts)
+		m1 := readMsg(t, msgs)
+		if m1.Type != proto.TypeAlert {
+			t.Fatalf("msg1 = %+v, want TypeAlert", m1)
+		}
+		id1 := m1.Alert.ID
+
+		a2 := proto.Agent{Tab: "p1", State: "blocked", Kind: "question", Since: "2026-12-04T12:05:00Z"}
+		alerts = obs.collectAlerts([]proto.Agent{a2})
+		obs.sendDismisses()
+		obs.sendAlerts(t.Context(), alerts)
+		d1 := readMsg(t, msgs)
+		m2 := readMsg(t, msgs)
+		if d1.Type != proto.TypeAlertDismiss {
+			t.Fatalf("expected dismiss before new alert, got %+v", d1)
+		}
+		verifyTestDismiss(t, d1.Dismiss, hostPub, roomID, id1)
+		if m2.Type != proto.TypeAlert || m2.Alert.ID == id1 {
+			t.Fatalf("expected distinct new alert, got %+v (id1=%s)", m2, id1)
+		}
+		id2 := m2.Alert.ID
+
+		a3 := proto.Agent{Tab: "p1", State: "error", Since: "2026-12-04T12:10:00Z"}
+		alerts = obs.collectAlerts([]proto.Agent{a3})
+		obs.sendDismisses()
+		obs.sendAlerts(t.Context(), alerts)
+		d2 := readMsg(t, msgs)
+		m3 := readMsg(t, msgs)
+		if d2.Type != proto.TypeAlertDismiss {
+			t.Fatalf("expected dismiss for id2 before error alert, got %+v", d2)
+		}
+		verifyTestDismiss(t, d2.Dismiss, hostPub, roomID, id2)
+		if m3.Type != proto.TypeAlert || m3.Alert.ID == id2 {
+			t.Fatalf("expected distinct error alert, got %+v", m3)
+		}
+	})
+}
+
+func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, _, recipFP, _ := testEd25519Pair(t)
+	const (
+		roomID   = "room-retry"
+		nodeName = "workstation-a"
+	)
+
+	// 1. Failed TypeAlert send does NOT record emittedAlerts -> no bogus dismiss on recovery.
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.captureSnippet = nil
+	obs.setRoom(roomID, nodeName)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.collectAlerts(nil)
+
+	deadA, deadB := net.Pipe()
+	_ = deadB.Close()
+	defer deadA.Close()
+	obs.setControl(proto.NewConn(deadA))
+
+	alerts := obs.collectAlerts([]proto.Agent{
+		{Tab: "p1", State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"},
+	})
+	obs.sendAlerts(t.Context(), alerts)
+	if len(obs.emittedAlerts) != 0 {
+		t.Fatalf("failed TypeAlert recorded emittedAlerts: %+v", obs.emittedAlerts)
+	}
+	// Tab recovers -> no dismiss queued.
+	obs.collectAlerts([]proto.Agent{
+		{Tab: "p1", State: "working", Since: "2026-12-04T12:01:00Z"},
+	})
+	if len(obs.pendingDismisses) != 0 {
+		t.Fatalf("recovery after failed TypeAlert queued dismiss: %+v", obs.pendingDismisses)
+	}
+
+	// 2. Failed TypeAlertDismiss retains pendingDismisses and delivers on reconnect.
+	c1, c2 := net.Pipe()
+	obs.setControl(proto.NewConn(c1))
+	got1 := make(chan proto.Msg, 4)
+	go func() {
+		srv := proto.NewConn(c2)
+		for {
+			m, err := srv.Recv()
+			if err != nil {
+				return
+			}
+			got1 <- m
+		}
+	}()
+	alerts = obs.collectAlerts([]proto.Agent{
+		{Tab: "p1", State: "blocked", Kind: "permission", Since: "2026-12-04T12:02:00Z"},
+	})
+	obs.sendAlerts(t.Context(), alerts)
+	mAlert := <-got1
+	alertID := mAlert.Alert.ID
+	_ = c1.Close()
+	_ = c2.Close()
+
+	// Resolve while pipe is broken -> sendDismisses fails and retains entry.
+	obs.collectAlerts([]proto.Agent{
+		{Tab: "p1", State: "working", Since: "2026-12-04T12:03:00Z"},
+	})
+	obs.sendDismisses()
+	if len(obs.pendingDismisses) != 1 || obs.pendingDismisses[0].id != alertID {
+		t.Fatalf("pendingDismisses after failed send = %+v, want [%s]", obs.pendingDismisses, alertID)
+	}
+
+	// Reconnect on healthy pipe -> dismiss is delivered.
+	ok1, ok2 := net.Pipe()
+	defer ok1.Close()
+	defer ok2.Close()
+	obs.setControl(proto.NewConn(ok1))
+	got2 := make(chan proto.Msg, 16)
+	go func() {
+		srv := proto.NewConn(ok2)
+		for {
+			m, err := srv.Recv()
+			if err != nil {
+				return
+			}
+			got2 <- m
+		}
+	}()
+	obs.sendDismisses()
+	select {
+	case m := <-got2:
+		if m.Type != proto.TypeAlertDismiss {
+			t.Fatalf("reconnect msg = %+v, want TypeAlertDismiss", m)
+		}
+		verifyTestDismiss(t, m.Dismiss, hostPub, roomID, alertID)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for retried TypeAlertDismiss")
+	}
+	if len(obs.pendingDismisses) != 0 {
+		t.Fatalf("pendingDismisses not cleared after delivery: %+v", obs.pendingDismisses)
+	}
+
+	// 3. Cap at maxPendingDismisses drops oldest, and sendDismisses rate-limits to maxDismissesPerTick.
+	total := maxPendingDismisses + 4
+	for i := range total {
+		obs.queueDismiss(fmt.Sprintf("id-%02d", i), roomID)
+	}
+	// Duplicate queueDismiss is ignored.
+	obs.queueDismiss(fmt.Sprintf("id-%02d", total-1), roomID)
+	if len(obs.pendingDismisses) != maxPendingDismisses {
+		t.Fatalf("len(pendingDismisses) = %d, want %d", len(obs.pendingDismisses), maxPendingDismisses)
+	}
+	if obs.pendingDismisses[0].id != "id-04" {
+		t.Fatalf("oldest retained dismiss = %q, want id-04", obs.pendingDismisses[0].id)
+	}
+
+	// Drain in ticks of maxDismissesPerTick.
+	var delivered []string
+	for len(obs.pendingDismisses) > 0 {
+		before := len(obs.pendingDismisses)
+		obs.sendDismisses()
+		sentThisTick := before - len(obs.pendingDismisses)
+		if sentThisTick > maxDismissesPerTick || sentThisTick <= 0 {
+			t.Fatalf("sentThisTick = %d, want 1..%d", sentThisTick, maxDismissesPerTick)
+		}
+		for range sentThisTick {
+			m := <-got2
+			if m.Type != proto.TypeAlertDismiss {
+				t.Fatalf("got %q, want TypeAlertDismiss", m.Type)
+			}
+			delivered = append(delivered, m.Dismiss.ID)
+		}
+	}
+	if len(delivered) != maxPendingDismisses || delivered[0] != "id-04" || delivered[len(delivered)-1] != fmt.Sprintf("id-%02d", total-1) {
+		t.Fatalf("delivered order mismatch: len=%d first=%q last=%q", len(delivered), delivered[0], delivered[len(delivered)-1])
+	}
+}
+
+func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		current = []Tab{
+			{ID: "p1", Title: "claude-tab", App: "claude", Status: &AgentStatus{State: "working", Since: "2026-12-04T12:00:00Z"}},
+		}
+	)
+
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const (
+		roomID   = "pipe-dismiss-room"
+		nodeName = "workstation-a"
+	)
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.captureSnippet = nil
+	obs.setRoom(roomID, nodeName)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.interval = 20 * time.Millisecond
+	obs.debounce = 40 * time.Millisecond
+	obs.sample = func(context.Context) ([]Tab, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := make([]Tab, len(current))
+		copy(cp, current)
+		return cp, nil
+	}
+	go obs.serve(ctx)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	obs.setControl(proto.NewConn(c1))
+
+	received := make(chan proto.Msg, 16)
+	go func() {
+		srv := proto.NewConn(c2)
+		for {
+			m, err := srv.Recv()
+			if err != nil {
+				return
+			}
+			received <- m
+		}
+	}()
+
+	// Wait for initial TypeAgents.
+	select {
+	case m := <-received:
+		if m.Type != proto.TypeAgents {
+			t.Fatalf("initial msg = %+v, want TypeAgents", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeAgents")
+	}
+
+	// Transition p1 to blocked -> TypeAlert arrives.
+	mu.Lock()
+	current = []Tab{
+		{ID: "p1", Title: "claude-tab", App: "claude", Status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "Approve?", Since: "2026-12-04T12:01:00Z"}},
+	}
+	mu.Unlock()
+
+	var alertID string
+	deadline := time.After(time.Second)
+	for alertID == "" {
+		select {
+		case m := <-received:
+			if m.Type == proto.TypeAlert {
+				_ = openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+				alertID = m.Alert.ID
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for TypeAlert")
+		}
+	}
+
+	// Resolve p1 on desktop -> TypeAlertDismiss arrives with matching ID & valid host signature.
+	mu.Lock()
+	current = []Tab{
+		{ID: "p1", Title: "claude-tab", App: "claude", Status: &AgentStatus{State: "working", Since: "2026-12-04T12:02:00Z"}},
+	}
+	mu.Unlock()
+
+	var gotDismiss *proto.AlertDismiss
+	deadline = time.After(time.Second)
+	for gotDismiss == nil {
+		select {
+		case m := <-received:
+			if m.Type == proto.TypeAlertDismiss {
+				gotDismiss = m.Dismiss
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for TypeAlertDismiss")
+		}
+	}
+	verifyTestDismiss(t, gotDismiss, hostPub, roomID, alertID)
 }

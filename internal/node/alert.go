@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -23,15 +24,35 @@ const (
 	// alertDomainPrefix prefixes both the payload AEAD AAD and the host
 	// Ed25519 signature input for v1 sealed alert envelopes.
 	alertDomainPrefix = "tunn-alert-v1:"
+	// alertDismissDomainPrefix prefixes the host Ed25519 signature input for
+	// v1 alert dismissals.
+	alertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
 	// alertDEKInfo is the HKDF-SHA256 info string for per-recipient DEK wraps.
 	alertDEKInfo = "tunn-alert-dek-v1"
 	// maxAlertsPerTick bounds how many alerts one sample tick can emit so a
 	// burst of simultaneous transitions stays coalesced.
 	maxAlertsPerTick = 3
+	// maxDismissesPerTick bounds how many alert dismissals one sample tick can
+	// emit.
+	maxDismissesPerTick = 5
+	// maxPendingDismisses caps queued dismissals while disconnected or
+	// rate-limited.
+	maxPendingDismisses = 32
 	// alertCaptureTimeout bounds read-only screen capture per emitted alert so
 	// a slow or stuck muxer never delays or drops a push notification.
 	alertCaptureTimeout = 800 * time.Millisecond
 )
+
+type emittedAlert struct {
+	tuple  string
+	id     string
+	roomID string
+}
+
+type pendingDismiss struct {
+	id     string
+	roomID string
+}
 
 // isAlertableState reports whether an agent state triggers a one-shot alert.
 // Matches InAppAlertController.isAlertableState (blocked and error only).
@@ -170,6 +191,23 @@ func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed255
 	return env, true, nil
 }
 
+// sealAlertDismiss signs "tunn-alert-dismiss-v1:"+roomID+":"+id with hostPriv
+// and returns a bounded proto.AlertDismiss.
+func sealAlertDismiss(id string, hostPriv ed25519.PrivateKey, roomID string) (*proto.AlertDismiss, bool) {
+	if id == "" || len(id) > proto.MaxAlertIDBytes || len(hostPriv) != ed25519.PrivateKeySize {
+		return nil, false
+	}
+	sigRaw := ed25519.Sign(hostPriv, []byte(alertDismissDomainPrefix+roomID+":"+id))
+	d := &proto.AlertDismiss{
+		ID:  id,
+		Sig: base64.StdEncoding.EncodeToString(sigRaw),
+	}
+	if !proto.AlertDismissWithinCap(d) {
+		return nil, false
+	}
+	return d, true
+}
+
 // collectAlerts updates the observer's per-tab alert deduplication state from
 // snap and returns up to maxAlertsPerTick newly alertable agents, ordered
 // blocked (oldest first) before error.
@@ -221,6 +259,22 @@ func (o *agentObserver) collectAlerts(snap []proto.Agent) []proto.Agent {
 			delete(o.seenAlerts, tab)
 		}
 	}
+	// Queue dismissals for any previously emitted alert whose tab disappeared,
+	// left an alertable state, or moved to a different (state, since) tuple.
+	if len(o.emittedAlerts) > 0 {
+		tabs := make([]string, 0, len(o.emittedAlerts))
+		for tab := range o.emittedAlerts {
+			tabs = append(tabs, tab)
+		}
+		slices.Sort(tabs)
+		for _, tab := range tabs {
+			em := o.emittedAlerts[tab]
+			if curTuple, ok := live[tab]; !ok || curTuple != em.tuple {
+				o.queueDismiss(em.id, em.roomID)
+				delete(o.emittedAlerts, tab)
+			}
+		}
+	}
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -246,6 +300,89 @@ func (o *agentObserver) forgetAlerts(alerts []proto.Agent) {
 		if o.seenAlerts[a.Tab] == alertTuple(a.State, a.Since) {
 			delete(o.seenAlerts, a.Tab)
 		}
+	}
+}
+
+func (o *agentObserver) queueDismiss(id, roomID string) {
+	if id == "" {
+		return
+	}
+	for _, existing := range o.pendingDismisses {
+		if existing.id == id {
+			return
+		}
+	}
+	if len(o.pendingDismisses) >= maxPendingDismisses {
+		o.pendingDismisses = o.pendingDismisses[len(o.pendingDismisses)-maxPendingDismisses+1:]
+	}
+	o.pendingDismisses = append(o.pendingDismisses, pendingDismiss{
+		id:     id,
+		roomID: roomID,
+	})
+}
+
+func (o *agentObserver) unqueueDismiss(id string) {
+	if id == "" || len(o.pendingDismisses) == 0 {
+		return
+	}
+	n := 0
+	for _, d := range o.pendingDismisses {
+		if d.id == id {
+			continue
+		}
+		o.pendingDismisses[n] = d
+		n++
+	}
+	o.pendingDismisses = o.pendingDismisses[:n]
+}
+
+// sendDismisses flushes up to maxDismissesPerTick queued alert dismissals as
+// TypeAlertDismiss frames on the active control stream. Unsent entries stay
+// queued across transient disconnects and reconnects.
+func (o *agentObserver) sendDismisses() {
+	if len(o.pendingDismisses) == 0 {
+		return
+	}
+	ctrl, roomID, _, recipients := o.snapshotMeta()
+	if ctrl == nil || len(o.hostPriv) != ed25519.PrivateKeySize {
+		return
+	}
+	if len(recipients) == 0 {
+		o.pendingDismisses = nil
+		return
+	}
+	sent := 0
+	processed := 0
+	for i, d := range o.pendingDismisses {
+		if d.roomID != "" && roomID != "" && d.roomID != roomID {
+			processed = i + 1
+			continue
+		}
+		dismiss, ok := sealAlertDismiss(d.id, o.hostPriv, roomID)
+		if !ok {
+			processed = i + 1
+			continue
+		}
+		if err := ctrl.Send(proto.Msg{
+			Type:    proto.TypeAlertDismiss,
+			Dismiss: dismiss,
+		}); err != nil {
+			o.pendingDismisses = append([]pendingDismiss(nil), o.pendingDismisses[i:]...)
+			if o.log != nil {
+				fmt.Fprintf(o.log, "tunn.sh: alert dismiss publish: %v\n", err)
+			}
+			return
+		}
+		processed = i + 1
+		sent++
+		if sent >= maxDismissesPerTick {
+			break
+		}
+	}
+	if processed >= len(o.pendingDismisses) {
+		o.pendingDismisses = nil
+	} else {
+		o.pendingDismisses = append([]pendingDismiss(nil), o.pendingDismisses[processed:]...)
 	}
 }
 
@@ -298,6 +435,17 @@ func (o *agentObserver) sendAlerts(ctx context.Context, alerts []proto.Agent) {
 				fmt.Fprintf(o.log, "tunn.sh: alert publish: %v\n", err)
 			}
 			return
+		}
+		if len(env.Keys) > 0 {
+			o.unqueueDismiss(env.ID)
+			if o.emittedAlerts == nil {
+				o.emittedAlerts = map[string]emittedAlert{}
+			}
+			o.emittedAlerts[agent.Tab] = emittedAlert{
+				tuple:  alertTuple(agent.State, agent.Since),
+				id:     env.ID,
+				roomID: roomID,
+			}
 		}
 	}
 }

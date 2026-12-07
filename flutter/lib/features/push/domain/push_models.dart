@@ -182,3 +182,56 @@ class PushTapPayload {
   @override
   int get hashCode => Object.hash(node, tab, state, since, snippet, room, id);
 }
+
+/// Verified alert dismissal delivered by `sh.tunn/push` `onAlertDismiss` or
+/// `drainDismissedAlerts()`.
+@immutable
+class PushAlertDismissEvent {
+  const PushAlertDismissEvent({
+    required this.id,
+    required this.room,
+    required this.node,
+    this.dismissedAt,
+  });
+
+  final String id;
+  final String room;
+  final String node;
+  final DateTime? dismissedAt;
+
+  static PushAlertDismissEvent? fromWire(Object? raw) {
+    if (raw is! Map) return null;
+    String str(String key) {
+      final v = raw[key];
+      return v is String ? v.trim() : '';
+    }
+
+    final id = str('id');
+    final room = str('room');
+    final node = str('node');
+    if (id.isEmpty || room.isEmpty || node.isEmpty) {
+      return null;
+    }
+    final rawDismissedAt = str('dismissed_at');
+    final dismissedAt = rawDismissedAt.isEmpty
+        ? null
+        : DateTime.tryParse(rawDismissedAt)?.toUtc();
+    return PushAlertDismissEvent(
+      id: id,
+      room: room,
+      node: node,
+      dismissedAt: dismissedAt,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is PushAlertDismissEvent &&
+      other.id == id &&
+      other.room == room &&
+      other.node == node &&
+      other.dismissedAt == dismissedAt;
+
+  @override
+  int get hashCode => Object.hash(id, room, node, dismissedAt);
+}

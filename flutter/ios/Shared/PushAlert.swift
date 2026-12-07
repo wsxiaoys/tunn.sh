@@ -65,6 +65,60 @@ struct PushAlertEnvelope: Codable, Equatable {
   }
 }
 
+/// Host-signed silent dismissal carried inside APNs background `userInfo["tunn"]`.
+struct PushAlertDismiss: Codable, Equatable {
+  let action: String
+  let room: String
+  let node: String
+  let id: String
+  let sig: String
+
+  static func from(userInfo: [AnyHashable: Any]) -> PushAlertDismiss? {
+    guard let raw = userInfo["tunn"] else { return nil }
+    let decoded: PushAlertDismiss?
+    if let data = raw as? Data {
+      decoded = try? JSONDecoder().decode(PushAlertDismiss.self, from: data)
+    } else if let str = raw as? String, let data = str.data(using: .utf8) {
+      decoded = try? JSONDecoder().decode(PushAlertDismiss.self, from: data)
+    } else if JSONSerialization.isValidJSONObject(raw),
+              let data = try? JSONSerialization.data(withJSONObject: raw) {
+      decoded = try? JSONDecoder().decode(PushAlertDismiss.self, from: data)
+    } else {
+      decoded = nil
+    }
+    guard let dismiss = decoded, dismiss.action == "dismiss" else {
+      return nil
+    }
+    return dismiss
+  }
+}
+
+/// Verified alert dismissal persisted in the shared Keychain dismissed queue
+/// (`sh.tunn.push.dismissed`) so the main app can sync its Inbox and the
+/// NotificationService extension can suppress out-of-order alerts.
+struct DismissedPushAlert: Codable, Equatable {
+  let id: String
+  let room: String
+  let node: String
+  let dismissedAt: String
+
+  enum CodingKeys: String, CodingKey {
+    case id
+    case room
+    case node
+    case dismissedAt = "dismissed_at"
+  }
+
+  func toWireDictionary() -> [String: Any] {
+    [
+      "id": id,
+      "room": room,
+      "node": node,
+      "dismissed_at": dismissedAt,
+    ]
+  }
+}
+
 /// Decrypted v1 alert payload (`{"v":1,"agent":{...},"snippet":"..."}`).
 struct PushAlertPayload: Codable, Equatable {
   let v: Int
@@ -279,8 +333,144 @@ struct DeliveredPushAlert: Codable, Equatable {
 }
 
 private let alertDomainPrefix = "tunn-alert-v1:"
+private let alertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
+private let maxAlertIDBytes = 64
 private let alertDEKInfo = Data("tunn-alert-dek-v1".utf8)
 private let wrappedDEKByteLength = 32 + 12 + 32 + 16 // ephPub(32) || nonce(12) || dek(32) || tag(16)
+
+/// Verifies a host-signed silent alert dismissal against the paired room and
+/// pinned node Ed25519 public key stored in `keychain`.
+func verifyAlertDismiss(
+  dismiss: PushAlertDismiss,
+  keychain: SharedPushKeychain
+) -> Bool {
+  guard dismiss.action == "dismiss",
+        !dismiss.room.isEmpty,
+        !dismiss.node.isEmpty,
+        !dismiss.id.isEmpty,
+        dismiss.id.utf8.count <= maxAlertIDBytes,
+        !dismiss.sig.isEmpty
+  else {
+    return false
+  }
+  guard dismiss.room == keychain.roomID,
+        let hostPubHex = keychain.nodes[dismiss.node],
+        let hostPubBytes = hexDecode(hostPubHex, expectedBytes: 32),
+        let hostPubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: hostPubBytes),
+        let sigBytes = Data(base64Encoded: dismiss.sig)
+  else {
+    return false
+  }
+  let sigMsg = Data("\(alertDismissDomainPrefix)\(dismiss.room):\(dismiss.id)".utf8)
+  return hostPubKey.isValidSignature(sigBytes, for: sigMsg)
+}
+
+private func tunnDictionary(from userInfo: [AnyHashable: Any]) -> [String: Any]? {
+  guard let raw = userInfo["tunn"] else { return nil }
+  if let dict = raw as? [String: Any] {
+    return dict
+  }
+  if let data = raw as? Data,
+     let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+    return obj
+  }
+  if let str = raw as? String,
+     let data = str.data(using: .utf8),
+     let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+    return obj
+  }
+  return nil
+}
+
+func extractAlertID(from userInfo: [AnyHashable: Any]) -> String? {
+  if let tunn = tunnDictionary(from: userInfo),
+     let id = nonEmpty(tunn["id"] as? String) {
+    return id
+  }
+  if let target = userInfo["tunn_target"] as? [String: Any],
+     let id = nonEmpty(target["id"] as? String) {
+    return id
+  }
+  return nil
+}
+
+func extractAlertRoom(from userInfo: [AnyHashable: Any]) -> String? {
+  if let tunn = tunnDictionary(from: userInfo),
+     let room = nonEmpty(tunn["room"] as? String) {
+    return room
+  }
+  if let target = userInfo["tunn_target"] as? [String: Any],
+     let room = nonEmpty(target["room"] as? String) {
+    return room
+  }
+  return nil
+}
+
+func extractAlertNode(from userInfo: [AnyHashable: Any]) -> String? {
+  if let tunn = tunnDictionary(from: userInfo),
+     let node = nonEmpty(tunn["node"] as? String) {
+    return node
+  }
+  if let target = userInfo["tunn_target"] as? [String: Any],
+     let node = nonEmpty(target["node"] as? String) {
+    return node
+  }
+  return nil
+}
+
+func deliveredNotificationMatchesDismiss(
+  userInfo: [AnyHashable: Any],
+  requestIdentifier: String,
+  dismiss: PushAlertDismiss
+) -> Bool {
+  let notifID = extractAlertID(from: userInfo) ?? requestIdentifier
+  guard notifID == dismiss.id else {
+    return false
+  }
+  if let notifRoom = extractAlertRoom(from: userInfo), notifRoom != dismiss.room {
+    return false
+  }
+  if let notifNode = extractAlertNode(from: userInfo), notifNode != dismiss.node {
+    return false
+  }
+  return true
+}
+
+func deliveredNotificationShouldRemoveForRoomReconcile(
+  userInfo: [AnyHashable: Any],
+  requestIdentifier: String,
+  roomID: String,
+  onlineNodes: Set<String>,
+  activeAlertIDs: Set<String>
+) -> Bool {
+  guard !roomID.isEmpty,
+        let notifRoom = extractAlertRoom(from: userInfo),
+        notifRoom == roomID,
+        let notifNode = extractAlertNode(from: userInfo),
+        onlineNodes.contains(notifNode)
+  else {
+    return false
+  }
+  let alertID = extractAlertID(from: userInfo) ?? requestIdentifier
+  guard !alertID.isEmpty else {
+    return false
+  }
+  return !activeAlertIDs.contains(alertID)
+}
+
+func desiredBadgeCountAfterRemoval(
+  currentBadge: Int,
+  removedCount: Int,
+  remainingCount: Int
+) -> Int? {
+  if remainingCount <= 0 {
+    return (removedCount > 0 || currentBadge > 0) ? 0 : nil
+  }
+  if currentBadge > remainingCount {
+    return remainingCount
+  }
+  return nil
+}
 
 /// Verifies and decrypts `envelope` using the keys in `keychain`.
 ///
@@ -429,6 +619,7 @@ func openAlert(
 
   let threadIdentifier = "\(envelope.node):\(agent.tab)"
   var target: [String: String] = [
+    "id": envelope.id,
     "node": envelope.node,
     "tab": agent.tab,
     "state": agent.state,

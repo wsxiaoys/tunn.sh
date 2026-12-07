@@ -36,6 +36,7 @@ const (
 	MaxAgentFieldBytes    = 120
 	MaxAgentsBlobBytes    = 8 * 1024
 	MaxAlertEnvelopeBytes = 8 * 1024
+	MaxAlertDismissBytes  = 512
 	MaxAlertIDBytes       = 64
 	MaxAlertSnippetBytes  = 300
 	MaxAlertSnippetLines  = 5
@@ -362,6 +363,17 @@ func AlertEnvelopeWithinCap(env *AlertEnvelope) bool {
 	}
 	raw, err := json.Marshal(env)
 	return err == nil && len(raw) <= MaxAlertEnvelopeBytes
+}
+
+// AlertDismissWithinCap reports whether d is non-nil, has a non-empty ID
+// within MaxAlertIDBytes (64 bytes), a non-empty Sig, and marshals to JSON
+// within MaxAlertDismissBytes (512 bytes).
+func AlertDismissWithinCap(d *AlertDismiss) bool {
+	if d == nil || d.ID == "" || len(d.ID) > MaxAlertIDBytes || d.Sig == "" {
+		return false
+	}
+	raw, err := json.Marshal(d)
+	return err == nil && len(raw) <= MaxAlertDismissBytes
 }
 
 // AlertID derives the opaque 32-char lowercase hex dedup/collapse ID for an

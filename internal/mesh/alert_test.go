@@ -17,14 +17,24 @@ type recordedPush struct {
 	env *proto.AlertEnvelope
 }
 
+type recordedDismiss struct {
+	ep      push.Endpoint
+	dismiss *proto.AlertDismiss
+}
+
 type fakePushProvider struct {
-	mu    sync.Mutex
-	calls []recordedPush
-	ch    chan recordedPush
+	mu           sync.Mutex
+	calls        []recordedPush
+	dismissCalls []recordedDismiss
+	ch           chan recordedPush
+	dismissCh    chan recordedDismiss
 }
 
 func newFakePushProvider() *fakePushProvider {
-	return &fakePushProvider{ch: make(chan recordedPush, 16)}
+	return &fakePushProvider{
+		ch:        make(chan recordedPush, 16),
+		dismissCh: make(chan recordedDismiss, 16),
+	}
 }
 
 func (f *fakePushProvider) Push(_ context.Context, ep push.Endpoint, env *proto.AlertEnvelope) error {
@@ -33,6 +43,15 @@ func (f *fakePushProvider) Push(_ context.Context, ep push.Endpoint, env *proto.
 	f.calls = append(f.calls, rec)
 	f.mu.Unlock()
 	f.ch <- rec
+	return nil
+}
+
+func (f *fakePushProvider) Dismiss(_ context.Context, ep push.Endpoint, d *proto.AlertDismiss) error {
+	rec := recordedDismiss{ep: ep, dismiss: d}
+	f.mu.Lock()
+	f.dismissCalls = append(f.dismissCalls, rec)
+	f.mu.Unlock()
+	f.dismissCh <- rec
 	return nil
 }
 
@@ -209,6 +228,16 @@ func TestAlertNilPushIgnored(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Sending TypeAlertDismiss with m.Push == nil must also be safely ignored.
+	if err := fn.ctrl.Send(proto.Msg{
+		Type: proto.TypeAlertDismiss,
+		Dismiss: &proto.AlertDismiss{
+			ID:  "alert-ignored",
+			Sig: "sig",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Prove control loop is still alive by following with a TypeAgents update.
 	w := m.Watch()
@@ -222,6 +251,133 @@ func TestAlertNilPushIgnored(t *testing.T) {
 	select {
 	case <-w:
 	case <-time.After(time.Second):
-		t.Fatal("control loop did not process TypeAgents after ignored TypeAlert")
+		t.Fatal("control loop did not process TypeAgents after ignored TypeAlert/TypeAlertDismiss")
+	}
+}
+
+func TestAlertDismissFanOut(t *testing.T) {
+	f := newRedisFleet(t)
+	m := f.edge(t, "edge-a")
+	reg := m.Store.(store.PushRegistry)
+
+	prov := newFakePushProvider()
+	m.Push = push.NewSender(prov, reg, push.SenderOptions{Workers: 2, QueueSize: 16})
+	t.Cleanup(m.Push.Close)
+
+	nodeKey := newKey(t)
+	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	app1, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app2, err := m.Store.AddDevice(f.room, newKey(t), "iphone-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unregistered app (KindApp without a push endpoint) must be skipped.
+	if _, err := m.Store.AddDevice(f.room, newKey(t), "iphone-unreg"); err != nil {
+		t.Fatal(err)
+	}
+	// Another room's app with a registered push endpoint must not receive this room's dismiss.
+	otherRoom, err := m.Store.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRoomApp, err := m.Store.AddDevice(otherRoom.ID, newKey(t), "iphone-other-room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshDev, err := m.AddMember(f.room, newKey(t), "laptop", store.Access{Kind: store.KindSSH})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, item := range []struct {
+		mem    store.Member
+		roomID string
+		token  string
+		env    string
+	}{
+		{app1, f.room, "aaaa1111", "prod"},
+		{app2, f.room, "bbbb2222", "sandbox"},
+		{otherRoomApp, otherRoom.ID, "cccc3333", "prod"},
+		{sshDev, f.room, "dddd4444", "prod"},
+	} {
+		if err := reg.PutPushEndpoint(store.PushEndpoint{
+			FP:        item.mem.Fingerprint(),
+			RoomID:    item.roomID,
+			Platform:  "ios",
+			Env:       item.env,
+			Token:     item.token,
+			UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const nodeHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey"
+	fn := connectHello(t, m, nodeKey, proto.Msg{
+		Type:     proto.TypeHello,
+		HostKey:  nodeHostKey,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	waitFor(t, "gpu online", func() bool { return len(m.Online(f.room)) == 1 })
+
+	// Oversized or invalid dismisses must be dropped.
+	if err := fn.ctrl.Send(proto.Msg{
+		Type:    proto.TypeAlertDismiss,
+		Dismiss: &proto.AlertDismiss{ID: "id-bad", Sig: strings.Repeat("A", proto.MaxAlertDismissBytes)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fn.ctrl.Send(proto.Msg{
+		Type:    proto.TypeAlertDismiss,
+		Dismiss: &proto.AlertDismiss{ID: "id-nosig", Sig: ""},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid dismiss must reach only authorized KindApp members (app1 and app2).
+	if err := fn.ctrl.Send(proto.Msg{
+		Type:    proto.TypeAlertDismiss,
+		Dismiss: &proto.AlertDismiss{ID: "alert-42", Sig: "c2ln"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := map[string]recordedDismiss{}
+	for range 2 {
+		select {
+		case rec := <-prov.dismissCh:
+			got[rec.ep.FP] = rec
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for 2 fan-out dismisses; got %d", len(got))
+		}
+	}
+
+	select {
+	case extra := <-prov.dismissCh:
+		t.Fatalf("unexpected extra dismiss: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	r1, ok := got[app1.Fingerprint()]
+	if !ok {
+		t.Fatalf("missing dismiss for app1 (%s)", app1.Fingerprint())
+	}
+	if r1.ep.Token != "aaaa1111" || r1.ep.Env != "prod" || r1.ep.Room != f.room || r1.ep.Node != "gpu" ||
+		r1.dismiss.ID != "alert-42" || r1.dismiss.Sig != "c2ln" {
+		t.Fatalf("app1 dismiss = %+v", r1)
+	}
+
+	r2, ok := got[app2.Fingerprint()]
+	if !ok {
+		t.Fatalf("missing dismiss for app2 (%s)", app2.Fingerprint())
+	}
+	if r2.ep.Token != "bbbb2222" || r2.ep.Env != "sandbox" || r2.dismiss.ID != "alert-42" {
+		t.Fatalf("app2 dismiss = %+v", r2)
 	}
 }

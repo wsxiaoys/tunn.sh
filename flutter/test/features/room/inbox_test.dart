@@ -1,4 +1,5 @@
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/domain/alert_id.dart';
 import 'package:conduit/core/domain/delivered_push_alert.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
@@ -1110,6 +1111,147 @@ void main() {
       // Brand new push-only alert carries its snippet.
       final p3 = byId['build-box:p3:blocked:2026-12-05T11:55:00Z']!;
       expect(p3.snippet, '1. Option A\n2. Option B');
+    });
+  });
+
+  group('dismissInboxAlerts and inboxEntryMatchesAlertId', () {
+    test('matches entries by computed envelope ID or push-id fallback', () {
+      const roomId = 'hazy-gecko-59';
+      final withSince = InboxEntry(
+        id: 'workstation-a:pane-1:blocked:2026-12-04T12:00:00Z',
+        nodeName: 'workstation-a',
+        tab: 'pane-1',
+        alertState: AgentState.blocked,
+        blockedKind: AgentBlockedKind.permission,
+        since: '2026-12-04T12:00:00Z',
+        receivedAt: baseNow,
+      );
+      final expectedId = computeAlertEnvelopeId(
+        roomId: roomId,
+        nodeName: 'workstation-a',
+        tab: 'pane-1',
+        state: 'blocked',
+        since: '2026-12-04T12:00:00Z',
+      );
+      expect(
+        inboxEntryMatchesAlertId(withSince, roomId: roomId, alertId: expectedId),
+        isTrue,
+      );
+      expect(
+        inboxEntryMatchesAlertId(
+          withSince,
+          roomId: 'other-room',
+          alertId: expectedId,
+        ),
+        isFalse,
+      );
+      expect(
+        inboxEntryMatchesAlertId(withSince, roomId: roomId, alertId: 'wrong'),
+        isFalse,
+      );
+
+      // Push-only fallback without `since`.
+      final pushOnly = InboxEntry(
+        id: 'workstation-a:pane-2:error:push:opaque-alert-id',
+        nodeName: 'workstation-a',
+        tab: 'pane-2',
+        alertState: AgentState.error,
+        receivedAt: baseNow,
+      );
+      expect(
+        inboxEntryMatchesAlertId(
+          pushOnly,
+          roomId: roomId,
+          alertId: 'opaque-alert-id',
+        ),
+        isTrue,
+      );
+      expect(
+        inboxEntryMatchesAlertId(
+          pushOnly,
+          roomId: roomId,
+          alertId: 'other-alert-id',
+        ),
+        isFalse,
+      );
+    });
+
+    test('marks matching entries read and resolved without touching unrelated or newer alerts', () {
+      const roomId = 'room-1';
+      const oldSince = '2026-12-05T11:00:00Z';
+      const newSince = '2026-12-05T11:05:00Z';
+      final oldAlertId = computeAlertEnvelopeId(
+        roomId: roomId,
+        nodeName: 'workstation-a',
+        tab: 'tab-1',
+        state: 'blocked',
+        since: oldSince,
+      );
+
+      final existingReadTime = DateTime.utc(2026, 12, 5, 11, 1);
+      final entries = [
+        InboxEntry(
+          id: 'workstation-a:tab-1:blocked:$oldSince',
+          nodeName: 'workstation-a',
+          tab: 'tab-1',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          since: oldSince,
+          receivedAt: baseNow,
+        ),
+        InboxEntry(
+          id: 'workstation-a:tab-1:blocked:$newSince',
+          nodeName: 'workstation-a',
+          tab: 'tab-1',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.question,
+          since: newSince,
+          receivedAt: baseNow,
+        ),
+        InboxEntry(
+          id: 'workstation-a:tab-2:error:push:env-push-2',
+          nodeName: 'workstation-a',
+          tab: 'tab-2',
+          alertState: AgentState.error,
+          receivedAt: baseNow,
+          status: InboxItemStatus.read,
+          readAt: existingReadTime,
+        ),
+      ];
+
+      final dismissAt = DateTime.utc(2026, 12, 5, 11, 10);
+      final next = dismissInboxAlerts(
+        entries,
+        roomId: roomId,
+        dismissedIds: {oldAlertId, 'env-push-2'},
+        now: dismissAt,
+      );
+
+      final byId = {for (final e in next) e.id: e};
+      final dismissedOld = byId['workstation-a:tab-1:blocked:$oldSince']!;
+      expect(dismissedOld.status, InboxItemStatus.read);
+      expect(dismissedOld.readAt, dismissAt);
+      expect(dismissedOld.resolvedAt, dismissAt);
+
+      // Newer alert on the same tab stays untouched.
+      final keptNew = byId['workstation-a:tab-1:blocked:$newSince']!;
+      expect(keptNew.status, InboxItemStatus.unread);
+      expect(keptNew.resolvedAt, isNull);
+
+      // Already-read unresolved entry preserves readAt and gets resolvedAt stamped.
+      final pushEntry = byId['workstation-a:tab-2:error:push:env-push-2']!;
+      expect(pushEntry.status, InboxItemStatus.read);
+      expect(pushEntry.readAt, existingReadTime);
+      expect(pushEntry.resolvedAt, dismissAt);
+
+      // Second call with same IDs is a no-op returning the same list reference.
+      final again = dismissInboxAlerts(
+        next,
+        roomId: roomId,
+        dismissedIds: {oldAlertId, 'env-push-2'},
+        now: dismissAt.add(const Duration(seconds: 5)),
+      );
+      expect(identical(again, next), isTrue);
     });
   });
 }

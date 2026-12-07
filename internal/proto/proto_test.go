@@ -974,3 +974,58 @@ func TestSanitizeAlertPayloadSnippet(t *testing.T) {
 		t.Fatalf("empty snippet was not omitted from JSON: %s", b)
 	}
 }
+
+func TestTypeAlertDismissJSONAndCap(t *testing.T) {
+	msg := Msg{
+		Type: TypeAlertDismiss,
+		Dismiss: &AlertDismiss{
+			ID:  "7db1c69df44fe30c6bfc54b6e4ad6da4",
+			Sig: "c2lnbmF0dXJl",
+		},
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(b)
+	for _, want := range []string{
+		`"type":"alert_dismiss"`,
+		`"dismiss":{`,
+		`"id":"7db1c69df44fe30c6bfc54b6e4ad6da4"`,
+		`"sig":"c2lnbmF0dXJl"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("JSON missing %s: %s", want, raw)
+		}
+	}
+	var got Msg
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != TypeAlertDismiss || got.Dismiss == nil ||
+		got.Dismiss.ID != msg.Dismiss.ID || got.Dismiss.Sig != msg.Dismiss.Sig {
+		t.Fatalf("round-trip = %+v, want %+v", got, msg)
+	}
+
+	if AlertDismissWithinCap(nil) {
+		t.Error("AlertDismissWithinCap(nil) = true, want false")
+	}
+	if AlertDismissWithinCap(&AlertDismiss{ID: "", Sig: "sig"}) {
+		t.Error("AlertDismissWithinCap(empty ID) = true, want false")
+	}
+	if AlertDismissWithinCap(&AlertDismiss{ID: strings.Repeat("a", MaxAlertIDBytes+1), Sig: "sig"}) {
+		t.Error("AlertDismissWithinCap(65-byte ID) = true, want false")
+	}
+	if !AlertDismissWithinCap(&AlertDismiss{ID: strings.Repeat("a", MaxAlertIDBytes), Sig: "sig"}) {
+		t.Error("AlertDismissWithinCap(64-byte ID) = false, want true")
+	}
+	if AlertDismissWithinCap(&AlertDismiss{ID: "id-1", Sig: ""}) {
+		t.Error("AlertDismissWithinCap(empty Sig) = true, want false")
+	}
+	if AlertDismissWithinCap(&AlertDismiss{ID: "id-1", Sig: strings.Repeat("A", MaxAlertDismissBytes)}) {
+		t.Error("AlertDismissWithinCap(oversized Sig) = true, want false")
+	}
+	if !AlertDismissWithinCap(msg.Dismiss) {
+		t.Error("AlertDismissWithinCap(valid) = false, want true")
+	}
+}

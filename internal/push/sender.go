@@ -21,9 +21,14 @@ const (
 	// DefaultWorkers bounds concurrent APNs deliveries.
 	DefaultWorkers = 4
 	// DefaultTokenBurst and DefaultTokenInterval enforce the per-device-token
-	// token bucket (burst 5, sustained ~1 per 5s).
+	// token bucket for alert pushes (burst 5, sustained ~1 per 5s).
 	DefaultTokenBurst    = 5
 	DefaultTokenInterval = 5 * time.Second
+	// DefaultDismissTokenBurst and DefaultDismissTokenInterval enforce a
+	// separate per-device-token bucket for silent dismiss pushes so alerts and
+	// dismissals cannot starve each other.
+	DefaultDismissTokenBurst    = 10
+	DefaultDismissTokenInterval = 2 * time.Second
 	// DefaultPushTimeout bounds one APNs HTTP request.
 	DefaultPushTimeout = 10 * time.Second
 
@@ -35,17 +40,20 @@ const (
 
 // SenderOptions configures a Sender. Zero values use defaults.
 type SenderOptions struct {
-	QueueSize   int
-	Workers     int
-	Rate        rate.Limit
-	Burst       int
-	PushTimeout time.Duration
-	Now         func() time.Time
+	QueueSize    int
+	Workers      int
+	Rate         rate.Limit
+	Burst        int
+	DismissRate  rate.Limit
+	DismissBurst int
+	PushTimeout  time.Duration
+	Now          func() time.Time
 }
 
 type sendJob struct {
-	ep  Endpoint
-	env *proto.AlertEnvelope
+	ep      Endpoint
+	env     *proto.AlertEnvelope
+	dismiss *proto.AlertDismiss
 }
 
 type tokenLimiter struct {
@@ -56,21 +64,24 @@ type tokenLimiter struct {
 // Sender wraps a Provider with a bounded worker pool, per-device-token rate
 // limiting, drop counting, and stale-token pruning. A nil *Sender is a no-op.
 type Sender struct {
-	provider    Provider
-	registry    store.PushRegistry
-	rateLimit   rate.Limit
-	burst       int
-	pushTimeout time.Duration
-	now         func() time.Time
+	provider         Provider
+	registry         store.PushRegistry
+	rateLimit        rate.Limit
+	burst            int
+	dismissRateLimit rate.Limit
+	dismissBurst     int
+	pushTimeout      time.Duration
+	now              func() time.Time
 
 	queue  chan sendJob
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu       sync.Mutex
-	limiters map[string]*tokenLimiter
-	logLim   *rate.Limiter
+	mu              sync.Mutex
+	limiters        map[string]*tokenLimiter
+	dismissLimiters map[string]*tokenLimiter
+	logLim          *rate.Limiter
 
 	queueDropped atomic.Int64
 	rateDropped  atomic.Int64
@@ -98,6 +109,14 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 	if burst <= 0 {
 		burst = DefaultTokenBurst
 	}
+	dLim := opts.DismissRate
+	if dLim <= 0 {
+		dLim = rate.Every(DefaultDismissTokenInterval)
+	}
+	dBurst := opts.DismissBurst
+	if dBurst <= 0 {
+		dBurst = DefaultDismissTokenBurst
+	}
 	timeout := opts.PushTimeout
 	if timeout <= 0 {
 		timeout = DefaultPushTimeout
@@ -109,17 +128,20 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Sender{
-		provider:    provider,
-		registry:    reg,
-		rateLimit:   rLim,
-		burst:       burst,
-		pushTimeout: timeout,
-		now:         nowFn,
-		queue:       make(chan sendJob, qSize),
-		ctx:         ctx,
-		cancel:      cancel,
-		limiters:    map[string]*tokenLimiter{},
-		logLim:      rate.NewLimiter(rate.Every(10*time.Second), 1),
+		provider:         provider,
+		registry:         reg,
+		rateLimit:        rLim,
+		burst:            burst,
+		dismissRateLimit: dLim,
+		dismissBurst:     dBurst,
+		pushTimeout:      timeout,
+		now:              nowFn,
+		queue:            make(chan sendJob, qSize),
+		ctx:              ctx,
+		cancel:           cancel,
+		limiters:         map[string]*tokenLimiter{},
+		dismissLimiters:  map[string]*tokenLimiter{},
+		logLim:           rate.NewLimiter(rate.Every(10*time.Second), 1),
 	}
 	for range workers {
 		s.wg.Add(1)
@@ -150,6 +172,29 @@ func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
 	}
 }
 
+// EnqueueDismiss schedules one silent background dismiss delivery without
+// blocking. It drops the dismiss (and returns false) if s is nil or closed,
+// d is invalid, the device token's dismiss rate bucket is exhausted, or the
+// bounded queue is full.
+func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.AlertDismiss) bool {
+	if s == nil || s.ctx.Err() != nil || !proto.AlertDismissWithinCap(d) {
+		return false
+	}
+	if !s.allowDismissToken(ep.Token) {
+		s.rateDropped.Add(1)
+		s.logDrops()
+		return false
+	}
+	select {
+	case s.queue <- sendJob{ep: ep, dismiss: d}:
+		return true
+	default:
+		s.queueDropped.Add(1)
+		s.logDrops()
+		return false
+	}
+}
+
 // Close stops the worker pool and waits for in-flight deliveries to return.
 func (s *Sender) Close() {
 	if s == nil {
@@ -169,21 +214,29 @@ func (s *Sender) Dropped() (queueDrops, rateDrops int64) {
 }
 
 func (s *Sender) allowToken(token string) bool {
+	return s.allowTokenWith(s.limiters, s.rateLimit, s.burst, token)
+}
+
+func (s *Sender) allowDismissToken(token string) bool {
+	return s.allowTokenWith(s.dismissLimiters, s.dismissRateLimit, s.dismissBurst, token)
+}
+
+func (s *Sender) allowTokenWith(limiters map[string]*tokenLimiter, rLim rate.Limit, burst int, token string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
-	tl, ok := s.limiters[token]
+	tl, ok := limiters[token]
 	if !ok {
-		if len(s.limiters) >= limiterSweepThreshold {
-			for k, v := range s.limiters {
+		if len(limiters) >= limiterSweepThreshold {
+			for k, v := range limiters {
 				if now.Sub(v.last) > limiterStaleAge {
-					delete(s.limiters, k)
+					delete(limiters, k)
 				}
 			}
 		}
-		tl = &tokenLimiter{lim: rate.NewLimiter(s.rateLimit, s.burst)}
-		s.limiters[token] = tl
+		tl = &tokenLimiter{lim: rate.NewLimiter(rLim, burst)}
+		limiters[token] = tl
 	}
 	tl.last = now
 	return tl.lim.AllowN(now, 1)
@@ -212,7 +265,12 @@ func (s *Sender) deliver(job sendJob) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.pushTimeout)
 	defer cancel()
 
-	err := s.provider.Push(ctx, job.ep, job.env)
+	var err error
+	if job.dismiss != nil {
+		err = s.provider.Dismiss(ctx, job.ep, job.dismiss)
+	} else {
+		err = s.provider.Push(ctx, job.ep, job.env)
+	}
 	if err == nil {
 		return
 	}

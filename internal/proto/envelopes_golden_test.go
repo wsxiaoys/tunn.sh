@@ -28,9 +28,10 @@ import (
 var updateEnvelopeVectors = flag.Bool("update", false, "rewrite testdata/envelopes/vectors.json")
 
 const (
-	envelopeVectorsPath = "../../testdata/envelopes/vectors.json"
-	alertDomainPrefix   = "tunn-alert-v1:"
-	alertDEKInfo        = "tunn-alert-dek-v1"
+	envelopeVectorsPath      = "../../testdata/envelopes/vectors.json"
+	alertDomainPrefix        = "tunn-alert-v1:"
+	alertDismissDomainPrefix = "tunn-alert-dismiss-v1:"
+	alertDEKInfo             = "tunn-alert-dek-v1"
 )
 
 type envelopeVectors struct {
@@ -38,6 +39,7 @@ type envelopeVectors struct {
 	Identities     envelopeIdentities    `json:"identities"`
 	AgentsEnvelope agentsEnvelopeVectors `json:"agents_envelope"`
 	AlertEnvelope  alertEnvelopeVectors  `json:"alert_envelope"`
+	AlertDismiss   alertDismissVectors   `json:"alert_dismiss"`
 }
 
 type envelopeIdentities struct {
@@ -129,6 +131,29 @@ type alertInvalidVector struct {
 	CT       string            `json:"ct"`
 	Sig      string            `json:"sig"`
 	Keys     map[string]string `json:"keys"`
+}
+
+type alertDismissVectors struct {
+	DomainPrefix string                      `json:"domain_prefix"`
+	Valid        []alertDismissValidVector   `json:"valid"`
+	Invalid      []alertDismissInvalidVector `json:"invalid"`
+}
+
+type alertDismissValidVector struct {
+	Name     string `json:"name"`
+	RoomID   string `json:"room_id"`
+	NodeName string `json:"node_name"`
+	ID       string `json:"id"`
+	Sig      string `json:"sig"`
+}
+
+type alertDismissInvalidVector struct {
+	Name     string `json:"name"`
+	Reason   string `json:"reason"`
+	RoomID   string `json:"room_id"`
+	NodeName string `json:"node_name"`
+	ID       string `json:"id"`
+	Sig      string `json:"sig"`
 }
 
 func seqBytes(start byte, n int) []byte {
@@ -752,6 +777,81 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 		},
 	}
 
+	alertDismissValid := make([]alertDismissValidVector, 0, len(alertValid))
+	for _, v := range alertValid {
+		sigRaw := ed25519.Sign(hostPriv, []byte(alertDismissDomainPrefix+v.RoomID+":"+v.ID))
+		alertDismissValid = append(alertDismissValid, alertDismissValidVector{
+			Name:     v.Name,
+			RoomID:   v.RoomID,
+			NodeName: v.NodeName,
+			ID:       v.ID,
+			Sig:      base64.StdEncoding.EncodeToString(sigRaw),
+		})
+	}
+	baseDismiss := alertDismissValid[0]
+	otherHostPriv := ed25519.NewKeyFromSeed(seqBytes(0xb0, ed25519.SeedSize))
+	wrongHostSig := base64.StdEncoding.EncodeToString(
+		ed25519.Sign(otherHostPriv, []byte(alertDismissDomainPrefix+baseDismiss.RoomID+":"+baseDismiss.ID)),
+	)
+	alertDismissInvalid := []alertDismissInvalidVector{
+		{
+			Name:     "wrong_room",
+			Reason:   "dismissal replayed under a different room_id",
+			RoomID:   "other-room-99",
+			NodeName: baseDismiss.NodeName,
+			ID:       baseDismiss.ID,
+			Sig:      baseDismiss.Sig,
+		},
+		{
+			Name:     "unknown_node",
+			Reason:   "node_name not pinned in recipient keychain",
+			RoomID:   baseDismiss.RoomID,
+			NodeName: "untrusted-host",
+			ID:       baseDismiss.ID,
+			Sig:      baseDismiss.Sig,
+		},
+		{
+			Name:     "tampered_id",
+			Reason:   "alert id modified after host signing",
+			RoomID:   baseDismiss.RoomID,
+			NodeName: baseDismiss.NodeName,
+			ID:       "00000000000000000000000000000000",
+			Sig:      baseDismiss.Sig,
+		},
+		{
+			Name:     "tampered_sig",
+			Reason:   "host signature modified",
+			RoomID:   baseDismiss.RoomID,
+			NodeName: baseDismiss.NodeName,
+			ID:       baseDismiss.ID,
+			Sig:      flipBase64Byte(t, baseDismiss.Sig, 0, 0x01),
+		},
+		{
+			Name:     "wrong_host_key",
+			Reason:   "signed by a different host key than pinned for node",
+			RoomID:   baseDismiss.RoomID,
+			NodeName: baseDismiss.NodeName,
+			ID:       baseDismiss.ID,
+			Sig:      wrongHostSig,
+		},
+		{
+			Name:     "empty_id",
+			Reason:   "missing alert id",
+			RoomID:   baseDismiss.RoomID,
+			NodeName: baseDismiss.NodeName,
+			ID:       "",
+			Sig:      baseDismiss.Sig,
+		},
+		{
+			Name:     "empty_sig",
+			Reason:   "missing host signature",
+			RoomID:   baseDismiss.RoomID,
+			NodeName: baseDismiss.NodeName,
+			ID:       baseDismiss.ID,
+			Sig:      "",
+		},
+	}
+
 	return envelopeVectors{
 		Version: 1,
 		Identities: envelopeIdentities{
@@ -768,6 +868,11 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 			DEKInfo:      alertDEKInfo,
 			Valid:        alertValid,
 			Invalid:      alertInvalid,
+		},
+		AlertDismiss: alertDismissVectors{
+			DomainPrefix: alertDismissDomainPrefix,
+			Valid:        alertDismissValid,
+			Invalid:      alertDismissInvalid,
 		},
 	}
 }
@@ -901,6 +1006,25 @@ func openAlertEnvelopeForTest(
 		return AlertPayload{}, "", false
 	}
 	return san, string(plain), true
+}
+
+func verifyAlertDismissForTest(
+	pinnedRoom string,
+	pinnedNodes map[string]ed25519.PublicKey,
+	roomID, nodeName, id, sig string,
+) bool {
+	if roomID != pinnedRoom || id == "" || len(id) > MaxAlertIDBytes || sig == "" {
+		return false
+	}
+	hostPub, ok := pinnedNodes[nodeName]
+	if !ok {
+		return false
+	}
+	sigRaw, err := base64.StdEncoding.DecodeString(sig)
+	if err != nil {
+		return false
+	}
+	return ed25519.Verify(hostPub, []byte(alertDismissDomainPrefix+roomID+":"+id), sigRaw)
 }
 
 func TestEnvelopeGoldenVectors(t *testing.T) {
@@ -1148,6 +1272,43 @@ func TestEnvelopeGoldenVectors(t *testing.T) {
 				recipXPrivUnclamped,
 			); ok {
 				t.Fatalf("invalid alert vector %q unexpectedly opened: %+v", tc.Name, payload)
+			}
+		})
+	}
+
+	// 6) Verify alert_dismiss.valid.
+	if vec.AlertDismiss.DomainPrefix != alertDismissDomainPrefix {
+		t.Fatalf("alert_dismiss.domain_prefix = %q, want %q", vec.AlertDismiss.DomainPrefix, alertDismissDomainPrefix)
+	}
+	if len(vec.AlertDismiss.Valid) != len(vec.AlertEnvelope.Valid) {
+		t.Fatalf("alert_dismiss.valid count = %d, want %d", len(vec.AlertDismiss.Valid), len(vec.AlertEnvelope.Valid))
+	}
+	for i, tc := range vec.AlertDismiss.Valid {
+		t.Run("alert_dismiss/valid/"+tc.Name, func(t *testing.T) {
+			if tc.ID != vec.AlertEnvelope.Valid[i].ID {
+				t.Fatalf("id mismatch with alert_envelope.valid[%d]: got %q, want %q", i, tc.ID, vec.AlertEnvelope.Valid[i].ID)
+			}
+			sigRaw := ed25519.Sign(hostPriv, []byte(alertDismissDomainPrefix+tc.RoomID+":"+tc.ID))
+			if got := base64.StdEncoding.EncodeToString(sigRaw); got != tc.Sig {
+				t.Fatalf("sig mismatch:\ngot:  %s\nwant: %s", got, tc.Sig)
+			}
+			if !AlertDismissWithinCap(&AlertDismiss{ID: tc.ID, Sig: tc.Sig}) {
+				t.Fatal("AlertDismissWithinCap returned false")
+			}
+			if !verifyAlertDismissForTest(pinnedRoom, pinnedNodes, tc.RoomID, tc.NodeName, tc.ID, tc.Sig) {
+				t.Fatal("verifyAlertDismissForTest failed on valid vector")
+			}
+		})
+	}
+
+	// 7) Verify alert_dismiss.invalid.
+	if len(vec.AlertDismiss.Invalid) != 7 {
+		t.Fatalf("alert_dismiss.invalid count = %d, want 7", len(vec.AlertDismiss.Invalid))
+	}
+	for _, tc := range vec.AlertDismiss.Invalid {
+		t.Run("alert_dismiss/invalid/"+tc.Name, func(t *testing.T) {
+			if verifyAlertDismissForTest(pinnedRoom, pinnedNodes, tc.RoomID, tc.NodeName, tc.ID, tc.Sig) {
+				t.Fatalf("invalid alert_dismiss vector %q (%s) unexpectedly verified", tc.Name, tc.Reason)
 			}
 		})
 	}
