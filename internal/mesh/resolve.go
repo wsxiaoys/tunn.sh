@@ -36,34 +36,24 @@ func Reachable(r store.Room, caller store.Member) []store.Member {
 	return out
 }
 
-// TargetPrefix is the explicit `-J` form of a target: `ssh -J tunn.sh
-// node+<name>`. It stays immune to ssh_config entries for the bare name —
-// `ssh -J` forwards to the *resolved* HostName, so a `Host gpu-1` block would
-// otherwise change the target — and remains a silent alias for callers that
-// spell it out. The bare name is the documented `-J` form (see ParseTarget).
-const TargetPrefix = "node+"
+// TargetSuffix is the documented, one-token target suffix `ssh <name>.tunn`,
+// which resolves through the managed ssh config block (`Host *.tunn` →
+// `ProxyCommand` / `ProxyJump tunn.sh`) that `connect` installs, or
+// `ssh tunn.sh ssh-config | sh` on any other machine. The agent skill is
+// served the same way, with `ssh tunn.sh skill | sh`.
+const TargetSuffix = ".tunn"
 
-// ShortPrefix is the documented, one-token target `ssh tunn.sh+<name>`, which
-// resolves through the managed ssh config block (`Host tunn.sh+*` →
-// `ProxyJump tunn.sh`) that `connect` installs, or `ssh tunn.sh ssh-config |
-// sh` on any other machine. The agent skill is served the same way, with
-// `ssh tunn.sh skill | sh`.
-const ShortPrefix = "tunn.sh+"
+// TargetHost returns the canonical one-token target host for node name
+// ("<name>.tunn").
+func TargetHost(name string) string { return name + TargetSuffix }
 
-// ParseTarget validates a ProxyJump host: "tunn.sh+<name>" (the documented
-// short form), "node+<name>" (the ssh_config-immune alias), or a bare <name>
-// (the documented `ssh -J tunn.sh <name>` form). Anything that is not a valid
-// node name is refused.
+// ParseTarget validates a ProxyJump / ProxyCommand target host: "<name>.tunn"
+// (the documented one-token form) or a bare <name> (the documented
+// `ssh -J tunn.sh <name>` form). Anything that is not a valid node name is
+// refused.
 func ParseTarget(host string) (name string, err error) {
 	host = strings.ToLower(host)
-	switch {
-	case strings.HasPrefix(host, ShortPrefix):
-		name = host[len(ShortPrefix):]
-	case strings.HasPrefix(host, TargetPrefix):
-		name = host[len(TargetPrefix):]
-	default:
-		name = host // the bare `-J` form: ssh -J tunn.sh <name>
-	}
+	name = strings.TrimSuffix(host, TargetSuffix)
 	if !store.ValidName(name) {
 		return "", fmt.Errorf("%q: %w", host, ErrBadTarget)
 	}

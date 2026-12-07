@@ -119,7 +119,7 @@ func (m Model) jumpCmd(mem store.Member) string {
 	if !mem.Node {
 		return ""
 	}
-	return mesh.JumpCmd(m.jump, mem.Name)
+	return mesh.JumpCmd(mem.Name)
 }
 
 // online reports a node's live tunnel, if any.

@@ -228,10 +228,10 @@ tunn's own reach is a separate path and can also take the direct route — see
 without peering/VPN, so the guarantee implies one provider + region per group.
 
 **Skill consistency — bounded LAN-direct.** The agent skill must stay
-one interface: `ssh tunn.sh+<name>` for every node, spawned or not. So the
+one interface: `ssh <name>.tunn` for every node, spawned or not. So the
 same-LAN advantage is not exposed by giving the skill a second mechanism (e.g.
 ssh the spawn group's private IP); it goes into the transport, transparently:
-`Host tunn.sh+*` → `ProxyCommand tunn dial`, which races the LAN candidate against
+`Host *.tunn` → `ProxyCommand tunn dial`, which races the LAN candidate against
 the warm relay and falls back. LAN-direct here means exactly three pieces — a
 node-side TCP listener, the candidate report, and the host-key pin — with **no
 mDNS, no STUN, no punch, no QUIC**, used only where spawn
@@ -242,7 +242,7 @@ agent addresses nodes.
 **Direct is caller-agnostic.** The dialer lives wherever an ssh caller lives,
 and `Allowed(caller, target)` does not care what kind of caller it is — so
 node→node and admin→node use the identical path. A node installs the same
-`tunn.sh+*` block on `tunn connect` (`sshconfig.go`), so `ssh tunn.sh+<peer>` from a
+`*.tunn` block on `tunn connect` (`sshconfig.go`), so `ssh <peer>.tunn` from a
 node goes through the same `tunn dial`. The only path that stays relayed is
 the browser/web terminal: it is Noise over the WebSocket, not ssh, so there is
 no ProxyCommand to replace (and device keys are rejected on direct-tcpip by
@@ -332,7 +332,7 @@ Related: `internal/interedge/interedge.go` (`streamWindow`).
 
 ## Single-session bulk throughput over `ssh -J` (if we ever care)
 
-Measured end to end: 3 MiB through `ssh tunn.sh+<node>` took
+Measured end to end: 3 MiB through `ssh <node>.tunn` took
 6–8 s, about 0.4–0.5 MB/s. The splice is **not** the cause: runs classified
 from the `splice to`/`splice from` log lines took the same time spliced and on
 the local fast path. The figure is RTT × the nested SSH channel window — the
@@ -557,7 +557,7 @@ records the open questions with the current leaning and the evidence behind it, 
 pass starts from the argument rather than re-deriving it.
 
 Leaning (mzh, 2026-12-04; a leaning, not a decision): tunn.sh goes **TUI-first** — it owns
-reach/resume (`tunn.sh+<node>`), the attach loop, and node-side agent metadata (`OSC 7501` +
+reach/resume (`<node>.tunn`), the attach loop, and node-side agent metadata (`OSC 7501` +
 local harness/transcript resolution), while process persistence and layout stay with the
 host's session manager. Two things stay explicitly **open**: (a) whether tunn.sh should ever
 own sessions itself (a session supervisor holding the process, vs. renting a muxer), and

@@ -80,7 +80,7 @@ func (m *directMesh) resumeCallerHome(t *testing.T, switchFile, pidFile string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	b = append(b, []byte("Host tunn.sh+*\n  ProxyCommand "+clientBin+" dial --relay tunn.sh %h %p\n")...)
+	b = append(b, []byte("Host *.tunn\n  ProxyCommand "+clientBin+" dial --relay tunn.sh %h %p\n")...)
 	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestResumeRelayDropSurvives(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
 
-	run := m.startSSH(home, "tunn.sh+gpu", "sh -c 'echo A; sleep 3; echo B'")
+	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 3; echo B'")
 	pid := waitPID(t, pidFile, 15*time.Second)
 	time.Sleep(500 * time.Millisecond) // let the session open and MARK-A arrive
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
@@ -184,7 +184,7 @@ func TestResumeCrossTransport(t *testing.T) {
 	switchFile := filepath.Join(dir, "use-real-punch")
 	home := m.resumeCallerHome(t, switchFile, pidFile)
 
-	run := m.startSSH(home, "tunn.sh+gpu", "sh -c 'echo A; sleep 3; echo B'")
+	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 3; echo B'")
 	pid := waitPID(t, pidFile, 15*time.Second)
 	time.Sleep(500 * time.Millisecond)
 	// From now on the agent's punch is real, so its reconnect sees the node's

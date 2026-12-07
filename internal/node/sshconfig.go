@@ -11,8 +11,8 @@ import (
 )
 
 // The managed block `tunn connect` writes into the user's ssh config: it
-// pins the identity this node connects with and defines `Host tunn.sh+*` so
-// `ssh tunn.sh+<name> '<cmd>'` and `scp` reach the room through tunn.sh
+// pins the identity this node connects with and defines `Host *.tunn` so
+// `ssh <name>.tunn '<cmd>'` and `scp` reach the room through tunn.sh
 // (M8). The block format and markers live in internal/sshconfig, shared
 // with the server's `ssh-config` installer. The markers let the block be
 // found, refreshed, and removed by hand.
@@ -108,7 +108,7 @@ func writeManagedBlock(path, jump, port, identity string) (bool, error) {
 }
 
 // managedBlock renders the node's managed block: the outer hop pins the
-// identity, the `tunn.sh+*` host gives the caller the short form.
+// identity, the `*.tunn` host gives the caller the short form.
 func managedBlock(jump, port, identity string) string {
 	return sshconfig.DialBlock(jump, port, identity)
 }

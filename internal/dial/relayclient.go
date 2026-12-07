@@ -37,7 +37,7 @@ const relaySetupTimeout = 5 * time.Second
 type RelayClientConfig struct {
 	Relay      string              // relay ssh host (or host:port): "tunn.sh"
 	User       string              // ssh user; the relay keys off the public key, not the name
-	Target     string              // the node as named: "tunn.sh+gpu"
+	Target     string              // the node as named: "gpu.tunn"
 	Port       string              // inner ssh port (default "22")
 	Signer     ssh.Signer          // the caller's key
 	HostKey    ssh.HostKeyCallback // relay host-key check; nil means "accept any" (the caller must pin)

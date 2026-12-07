@@ -68,7 +68,7 @@ func drain(t *testing.T, r io.Reader, d time.Duration) (string, error) {
 func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
 	payload := "hello\nworld\n"
 	ssh := exitFakeSSH(t, payload)
-	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "tunn.sh+gpu", port: "22"}
+	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu.tunn", port: "22"}
 	// A resume caller offers the stream without the banner peek, so DialRelay
 	// returns at once and every byte is drained here — the exact window the
 	// running client hits.
@@ -101,7 +101,7 @@ func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
 func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
 	payload := "diag\nbytes\n"
 	ssh := exitFakeSSH(t, payload)
-	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "tunn.sh+gpu", port: "22"}
+	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -130,7 +130,7 @@ func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
 func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
 	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
 	ssh := stderrFakeSSH(t, msg)
-	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "tunn.sh+gpu2", port: "22"}
+	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu2.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

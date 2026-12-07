@@ -1,7 +1,7 @@
 // Package node is the `tunn` client (the node side of tunn.sh): it dials out
 // to tunn.sh with stock `ssh` (subsystem `tunn.sh`), runs a yamux stream mux
 // on that channel, and serves each relayed stream with an embedded SSH
-// server, so callers' `ssh tunn.sh+<name>` sessions are end-to-end
+// server, so callers' `ssh <name>.tunn` sessions are end-to-end
 // encrypted.
 package node
 
@@ -396,7 +396,7 @@ func sshArgs(cfg Config, fallback bool) []string {
 }
 
 // RelayHost is the relay's ssh host (no port) from a "host[:port]" server
-// address, for the `ssh <relay>+<name>` target.
+// address.
 func RelayHost(server string) string {
 	host, _ := splitServer(server)
 	return host

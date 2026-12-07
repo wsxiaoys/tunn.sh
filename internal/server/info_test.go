@@ -35,7 +35,7 @@ func TestWriteInfo(t *testing.T) {
 
 mac       offline
 
-tinybox   linux/amd64      ssh tunn.sh+tinybox
+tinybox   linux/amd64      ssh tinybox.tunn
 `
 	if b.String() != want {
 		t.Errorf("admin info:\n%s\nwant:\n%s", b.String(), want)
@@ -78,7 +78,7 @@ func TestWriteInfoNotes(t *testing.T) {
 	s.writeInfo(&b, room, admin, online)
 	want := `room hazy-gecko-59 · you are admin (1/2 online)
 
-gpu-1   linux/amd64   gpu: training   ssh tunn.sh+gpu-1
+gpu-1   linux/amd64   gpu: training   ssh gpu-1.tunn
 
 mac     offline       laptop: light work
 `
@@ -101,7 +101,7 @@ func TestWriteInfoLongNoteWraps(t *testing.T) {
 	s.writeInfo(&b, room, admin, online)
 	want := `room hazy-gecko-59 · you are admin (1/1 online)
 
-tinybox   linux/amd64   ssh tunn.sh+tinybox
+tinybox   linux/amd64   ssh tinybox.tunn
   this is a remote computer california mostly used as a test box
 `
 	if b.String() != want {
@@ -155,7 +155,7 @@ func TestCmdSSHConfig(t *testing.T) {
 	got := fake.out.String()
 	for _, want := range []string{
 		sshconfig.BlockStart,
-		"Host tunn.sh+*",
+		"Host *.tunn",
 		"  ProxyCommand sh -c ",
 		"dial --relay tunn.sh",
 		"ssh-config | sh",
@@ -352,7 +352,7 @@ func TestCmdInfoFlags(t *testing.T) {
 
 	// A plain `info` still prints the table.
 	sess.out.Reset()
-	if code := s.cmdInfo(sess, nil); code != 0 || !strings.Contains(sess.out.String(), "ssh tunn.sh+gpu") {
+	if code := s.cmdInfo(sess, nil); code != 0 || !strings.Contains(sess.out.String(), "ssh gpu.tunn") {
 		t.Fatalf("plain info = %d, %q", code, sess.out.String())
 	}
 
@@ -384,9 +384,9 @@ func TestWriteInfoNetColumn(t *testing.T) {
 	s.writeInfo(&b, room, admin, online)
 	want := `room amber-fox-42 · you are admin (2/3 online)
 
-gpu-1     linux/amd64    sjc · cone · up 3d        training box   ssh tunn.sh+gpu-1
+gpu-1     linux/amd64    sjc · cone · up 3d        training box   ssh gpu-1.tunn
 
-macbook   darwin/arm64   sin · symmetric · up 4h                  ssh tunn.sh+macbook
+macbook   darwin/arm64   sin · symmetric · up 4h                  ssh macbook.tunn
 
 mini      offline                                  home server
 `
@@ -409,7 +409,7 @@ func TestWriteInfoNetColumnOmitted(t *testing.T) {
 	s.writeInfo(&b, room, admin, []mesh.NodeInfo{{Name: "box", Key: "b", Platform: "linux/amd64", NAT: "cone", Since: time.Now().Add(-72 * time.Hour)}})
 	want := `room amber-fox-42 · you are admin (1/1 online)
 
-box   linux/amd64   cone · up 3d      ssh tunn.sh+box
+box   linux/amd64   cone · up 3d      ssh box.tunn
 `
 	if b.String() != want {
 		t.Errorf("no-region info:\n%q\nwant:\n%q", b.String(), want)
@@ -420,7 +420,7 @@ box   linux/amd64   cone · up 3d      ssh tunn.sh+box
 	s.writeInfo(&b, room, admin, []mesh.NodeInfo{{Name: "box", Key: "b", Platform: "linux/amd64"}})
 	want = `room amber-fox-42 · you are admin (1/1 online)
 
-box   linux/amd64      ssh tunn.sh+box
+box   linux/amd64      ssh box.tunn
 `
 	if b.String() != want {
 		t.Errorf("no-metadata info:\n%q\nwant:\n%q", b.String(), want)
@@ -540,9 +540,9 @@ func TestWriteInfoAndJSONAgents(t *testing.T) {
 	s.writeInfo(&b, room, admin, online)
 	want := `room hazy-gecko-59 · you are admin (2/3 online)
 
-box   linux/amd64      ssh tunn.sh+box
+box   linux/amd64      ssh box.tunn
 
-gpu   linux/amd64      ssh tunn.sh+gpu
+gpu   linux/amd64      ssh gpu.tunn
 
 mac   offline
 `

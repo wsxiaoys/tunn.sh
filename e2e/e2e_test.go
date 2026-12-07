@@ -449,20 +449,20 @@ func TestMesh(t *testing.T) {
 
 	t.Run("info", func(t *testing.T) {
 		r := m.run("admin", "ssh", "", host, "info")
-		if r.code != 0 || !strings.Contains(r.stdout, "ssh tunn.sh+gpu") ||
-			!strings.Contains(r.stdout, "ssh tunn.sh+mac") || !strings.Contains(r.stdout, "node-auto") ||
+		if r.code != 0 || !strings.Contains(r.stdout, "ssh gpu.tunn") ||
+			!strings.Contains(r.stdout, "ssh mac.tunn") || !strings.Contains(r.stdout, "node-auto") ||
 			!strings.Contains(r.stdout, "gpu: training") {
 			t.Fatalf("admin info: %+v", r)
 		}
 		// A node sees every other node in the room, not itself.
 		r = m.run("mac", "ssh", "", host, "info")
-		if r.code != 0 || !strings.Contains(r.stdout, "ssh tunn.sh+gpu") ||
-			!strings.Contains(r.stdout, "node-auto") || strings.Contains(r.stdout, "ssh tunn.sh+mac") {
+		if r.code != 0 || !strings.Contains(r.stdout, "ssh gpu.tunn") ||
+			!strings.Contains(r.stdout, "node-auto") || strings.Contains(r.stdout, "ssh mac.tunn") {
 			t.Fatalf("mac info: %+v", r)
 		}
 		r = m.run("gpu", "ssh", "", host, "info")
-		if r.code != 0 || !strings.Contains(r.stdout, "ssh tunn.sh+mac") ||
-			!strings.Contains(r.stdout, "node-auto") || strings.Contains(r.stdout, "ssh tunn.sh+gpu") {
+		if r.code != 0 || !strings.Contains(r.stdout, "ssh mac.tunn") ||
+			!strings.Contains(r.stdout, "node-auto") || strings.Contains(r.stdout, "ssh gpu.tunn") {
 			t.Fatalf("gpu info: %+v", r)
 		}
 		if r := m.run("stranger", "ssh", "", host, "info"); r.code == 0 {
@@ -532,7 +532,7 @@ func TestMesh(t *testing.T) {
 
 	t.Run("exec", func(t *testing.T) {
 		for _, c := range []struct{ id, target string }{{"mac", "gpu"}, {"admin", "gpu"}, {"admin", "mac"}} {
-			r := m.run(c.id, "ssh", "", "-J", host, "node+"+c.target, "echo out; echo err >&2; exit 7")
+			r := m.run(c.id, "ssh", "", "-J", host, c.target+".tunn", "echo out; echo err >&2; exit 7")
 			if r.stdout != "out\n" || r.stderr != "err\n" || r.code != 7 {
 				t.Fatalf("%s → %s exec: %+v", c.id, c.target, r)
 			}
@@ -544,9 +544,10 @@ func TestMesh(t *testing.T) {
 		}
 	})
 
-	// A `Host gpu` block in ssh_config rewrites the forward target; both
-	// prefixed forms are immune, while the bare name follows the rewrite, so
+	// A `Host gpu` block in ssh_config rewrites the forward target; the
+	// `<name>.tunn` form is immune, while the bare name follows the rewrite, so
 	// the relay sees `4.tcp.example.invalid` and refuses it as a bad node name.
+	// Legacy plus-prefixed forms (`tunn.sh+gpu`, `node+gpu`) are also refused.
 	t.Run("ssh_config clash", func(t *testing.T) {
 		base, _ := os.ReadFile(m.cfg["mac"])
 		cfg := filepath.Join(m.dir, "clash.ssh_config")
@@ -555,7 +556,7 @@ func TestMesh(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			var out, errb bytes.Buffer
-			cmd := exec.CommandContext(ctx, "ssh", "-F", cfg, "-J", host, target, "echo via-prefix")
+			cmd := exec.CommandContext(ctx, "ssh", "-F", cfg, "-J", host, target, "echo via-dot-tunn")
 			cmd.Stdout, cmd.Stderr = &out, &errb
 			err := cmd.Run()
 			code := 0
@@ -565,33 +566,35 @@ func TestMesh(t *testing.T) {
 			return result{out.String(), errb.String(), code}
 		}
 		if r := run("gpu"); r.code == 0 || !strings.Contains(r.stderr, "4.tcp.example.invalid") ||
-			!strings.Contains(r.stderr, "tunn.sh+") {
+			!strings.Contains(r.stderr, ".tunn") {
 			t.Fatalf("bare name with a clash should explain itself: %+v", r)
 		}
-		if r := run("node+gpu"); r.code != 0 || r.stdout != "via-prefix\n" {
-			t.Fatalf("node+gpu: %+v", r)
+		if r := run("gpu.tunn"); r.code != 0 || r.stdout != "via-dot-tunn\n" {
+			t.Fatalf("gpu.tunn: %+v", r)
 		}
-		if r := run("tunn.sh+gpu"); r.code != 0 || r.stdout != "via-prefix\n" {
-			t.Fatalf("tunn.sh+gpu: %+v", r)
+		for _, legacy := range []string{"tunn.sh+gpu", "node+gpu"} {
+			if r := run(legacy); r.code == 0 {
+				t.Fatalf("legacy target %q should be rejected: %+v", legacy, r)
+			}
 		}
 	})
 
 	t.Run("stdin script", func(t *testing.T) {
-		r := m.run("mac", "ssh", "echo $((6*7))\nexit 0\n", "-J", host, "node+gpu", "sh -s")
+		r := m.run("mac", "ssh", "echo $((6*7))\nexit 0\n", "-J", host, "gpu.tunn", "sh -s")
 		if r.code != 0 || strings.TrimSpace(r.stdout) != "42" {
 			t.Fatalf("sh -s: %+v", r)
 		}
 	})
 
 	t.Run("pty", func(t *testing.T) {
-		r := m.run("mac", "ssh", "", "-tt", "-J", host, "node+gpu", "test -t 0 && echo tty-$TERM")
+		r := m.run("mac", "ssh", "", "-tt", "-J", host, "gpu.tunn", "test -t 0 && echo tty-$TERM")
 		if r.code != 0 || !strings.Contains(r.stdout, "tty-") {
 			t.Fatalf("pty exec: %+v", r)
 		}
 	})
 
 	t.Run("login shell", func(t *testing.T) {
-		r := m.run("admin", "ssh", "echo AG$((40+2))\nexit\n", "-tt", "-J", host, "node+mac")
+		r := m.run("admin", "ssh", "echo AG$((40+2))\nexit\n", "-tt", "-J", host, "mac.tunn")
 		if !strings.Contains(r.stdout, "AG42") {
 			t.Fatalf("login: %+v", r)
 		}
@@ -603,10 +606,10 @@ func TestMesh(t *testing.T) {
 		os.WriteFile(src, payload, 0o600)
 		remote := filepath.Join(m.dir, "remote.bin")
 		back := filepath.Join(m.dir, "back.bin")
-		if r := m.run("mac", "scp", "", "-J", host, src, "node+gpu:"+remote); r.code != 0 {
+		if r := m.run("mac", "scp", "", "-J", host, src, "gpu.tunn:"+remote); r.code != 0 {
 			t.Fatalf("scp in: %+v", r)
 		}
-		if r := m.run("mac", "scp", "", "-J", host, "node+gpu:"+remote, back); r.code != 0 {
+		if r := m.run("mac", "scp", "", "-J", host, "gpu.tunn:"+remote, back); r.code != 0 {
 			t.Fatalf("scp out: %+v", r)
 		}
 		if got, _ := os.ReadFile(back); !bytes.Equal(got, payload) {
@@ -616,11 +619,11 @@ func TestMesh(t *testing.T) {
 
 	t.Run("scp home and rsync", func(t *testing.T) {
 		name := fmt.Sprintf(".tunn-e2e-%d", time.Now().UnixNano())
-		defer m.run("mac", "ssh", "", "-J", host, "node+gpu", "rm -rf ~/"+name+" ~/"+name+".d")
-		if r := m.run("mac", "scp", "", "-J", host, m.cfg["mac"], "node+gpu:~/"+name); r.code != 0 {
+		defer m.run("mac", "ssh", "", "-J", host, "gpu.tunn", "rm -rf ~/"+name+" ~/"+name+".d")
+		if r := m.run("mac", "scp", "", "-J", host, m.cfg["mac"], "gpu.tunn:~/"+name); r.code != 0 {
 			t.Fatalf("scp ~/: %+v", r)
 		}
-		if r := m.run("mac", "ssh", "", "-J", host, "node+gpu", "test -f ~/"+name); r.code != 0 {
+		if r := m.run("mac", "ssh", "", "-J", host, "gpu.tunn", "test -f ~/"+name); r.code != 0 {
 			t.Fatalf("file not in home: %+v", r)
 		}
 		if _, err := exec.LookPath("rsync"); err != nil {
@@ -629,11 +632,11 @@ func TestMesh(t *testing.T) {
 		src := filepath.Join(m.dir, "tree")
 		os.MkdirAll(filepath.Join(src, "sub"), 0o700)
 		os.WriteFile(filepath.Join(src, "sub", "f"), []byte("rsync"), 0o600)
-		cmd := exec.Command("rsync", "-az", "-e", "ssh -F "+m.cfg["mac"]+" -J "+host, src+"/", "node+gpu:"+name+".d/")
+		cmd := exec.Command("rsync", "-az", "-e", "ssh -F "+m.cfg["mac"]+" -J "+host, src+"/", "gpu.tunn:"+name+".d/")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("rsync: %v\n%s", err, out)
 		}
-		if r := m.run("mac", "ssh", "", "-J", host, "node+gpu", "cat ~/"+name+".d/sub/f"); r.stdout != "rsync" {
+		if r := m.run("mac", "ssh", "", "-J", host, "gpu.tunn", "cat ~/"+name+".d/sub/f"); r.stdout != "rsync" {
 			t.Fatalf("rsync result: %+v", r)
 		}
 	})
@@ -643,30 +646,30 @@ func TestMesh(t *testing.T) {
 		batch := fmt.Sprintf("mkdir %s\nput %s %s/x\nls %s\n", dir, m.cfg["mac"], dir, dir)
 		bf := filepath.Join(m.dir, "batch")
 		os.WriteFile(bf, []byte(batch), 0o600)
-		r := m.run("admin", "sftp", "", "-J", host, "-b", bf, "node+mac")
+		r := m.run("admin", "sftp", "", "-J", host, "-b", bf, "mac.tunn")
 		if r.code != 0 || !strings.Contains(r.stdout, "/x") {
 			t.Fatalf("sftp: %+v", r)
 		}
 	})
 
 	t.Run("permissions", func(t *testing.T) {
-		// Denied targets reach Resolve through a prefix and are refused.
+		// Denied targets reach Resolve and are refused.
 		for _, c := range []struct{ id, target string }{
-			{"gpu", "node+gpu"},  // not itself
-			{"mac", "node+mac"},  // ditto
-			{"gpu", "node+nope"}, // unknown names look the same as denied ones
-			{"stranger", "node+gpu"},
-			{"admin", "node+node-auto"}, // offline
-			{"admin", "node+nope"},
+			{"gpu", "gpu.tunn"},  // not itself
+			{"mac", "mac.tunn"},  // ditto
+			{"gpu", "nope.tunn"}, // unknown names look the same as denied ones
+			{"stranger", "gpu.tunn"},
+			{"admin", "node-auto.tunn"}, // offline
+			{"admin", "nope.tunn"},
 		} {
 			r := m.run(c.id, "ssh", "", "-J", host, c.target, "echo pwned")
 			if r.code == 0 || strings.Contains(r.stdout, "pwned") {
 				t.Errorf("%s → %s should fail: %+v", c.id, c.target, r)
 			}
 		}
-		// An allowed prefix reaches Resolve and runs.
-		if r := m.run("admin", "ssh", "", "-J", host, "node+gpu", "echo pwned"); r.code != 0 || !strings.Contains(r.stdout, "pwned") {
-			t.Errorf("admin → node+gpu should run: %+v", r)
+		// An allowed .tunn target reaches Resolve and runs.
+		if r := m.run("admin", "ssh", "", "-J", host, "gpu.tunn", "echo pwned"); r.code != 0 || !strings.Contains(r.stdout, "pwned") {
+			t.Errorf("admin → gpu.tunn should run: %+v", r)
 		}
 		// A bare name is the documented `-J` form: it reaches Resolve like a
 		// prefixed one (the clash test above covers the rewritten-host case).
@@ -697,7 +700,7 @@ func TestMesh(t *testing.T) {
 	t.Run("relay is blind", func(t *testing.T) {
 		// The server must never see inner plaintext; its log must not
 		// contain anything we sent through the tunnel.
-		m.run("mac", "ssh", "", "-J", host, "node+gpu", "echo SECRET-PLAINTEXT-123")
+		m.run("mac", "ssh", "", "-J", host, "gpu.tunn", "echo SECRET-PLAINTEXT-123")
 		if strings.Contains(m.logs["server"].String(), "SECRET-PLAINTEXT") {
 			t.Fatal("plaintext leaked into server log")
 		}
@@ -758,7 +761,7 @@ func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
 		t.Fatalf("the running node was replaced:\n%s", firstLog)
 	}
 	// It still serves.
-	if r := m.run("mac", "ssh", "", "-J", host, "node+gpu", "echo still-here"); strings.TrimSpace(r.stdout) != "still-here" {
+	if r := m.run("mac", "ssh", "", "-J", host, "gpu.tunn", "echo still-here"); strings.TrimSpace(r.stdout) != "still-here" {
 		t.Fatalf("exec after a refused reconnect: %+v", r)
 	}
 	// Updated anyway: the managed block was rewritten by the refused connect,
@@ -793,20 +796,20 @@ func TestConnectShell(t *testing.T) {
 		t.Fatalf("connect line:\n%s", m.logs["gpu"])
 	}
 
-	r := m.run("admin", "ssh", "", "-tt", "-J", host, "node+gpu")
+	r := m.run("admin", "ssh", "", "-tt", "-J", host, "gpu.tunn")
 	if !strings.Contains(r.stdout, "CUSTOM-LOGIN 21") {
 		t.Fatalf("--shell login: %+v", r)
 	}
-	r = m.run("admin", "ssh", "", "-J", host, "node+gpu", "echo plain")
+	r = m.run("admin", "ssh", "", "-J", host, "gpu.tunn", "echo plain")
 	if r.code != 0 || r.stdout != "plain\n" {
 		t.Fatalf("exec must ignore --shell: %+v", r)
 	}
 	// An explicit command with a pty still gets a plain shell.
-	r = m.run("admin", "ssh", "", "-tt", "-J", host, "node+gpu", "echo explicit")
+	r = m.run("admin", "ssh", "", "-tt", "-J", host, "gpu.tunn", "echo explicit")
 	if !strings.Contains(r.stdout, "explicit") || strings.Contains(r.stdout, "CUSTOM") {
 		t.Fatalf("explicit command: %+v", r)
 	}
-	r = m.run("admin", "ssh", "", "-tt", "-J", host, "node+mac")
+	r = m.run("admin", "ssh", "", "-tt", "-J", host, "mac.tunn")
 	if !strings.Contains(r.stdout, "FLAG-WINS") {
 		t.Fatalf("flag vs TUNN_SHELL: %+v", r)
 	}
@@ -814,7 +817,7 @@ func TestConnectShell(t *testing.T) {
 	// TUNN_SHELL alone.
 	m2 := newMesh(t)
 	m2.connect("gpu", "TUNN_SHELL=echo ENV-SHELL")
-	r = m2.run("admin", "ssh", "", "-tt", "-J", host, "node+gpu")
+	r = m2.run("admin", "ssh", "", "-tt", "-J", host, "gpu.tunn")
 	if !strings.Contains(r.stdout, "ENV-SHELL") {
 		t.Fatalf("TUNN_SHELL login: %+v", r)
 	}
@@ -831,7 +834,7 @@ func TestDeviceKeyIsNode(t *testing.T) {
 	if !strings.Contains(m.logs["admin"].String(), "as admin") {
 		t.Fatalf("connect log:\n%s", m.logs["admin"])
 	}
-	r := m.run("admin", "ssh", "echo SELF$((20+1))\nexit\n", "-tt", "-J", host, "node+admin")
+	r := m.run("admin", "ssh", "echo SELF$((20+1))\nexit\n", "-tt", "-J", host, "admin.tunn")
 	if !strings.Contains(r.stdout, "SELF21") {
 		t.Fatalf("self login: %+v", r)
 	}
@@ -871,13 +874,13 @@ func TestLoopbackForward(t *testing.T) {
 		{"admin", fmt.Sprintf("10.255.255.1:%d", port), false},
 		{"admin", fmt.Sprintf("example.com:%d", port), false},
 	} {
-		r := m.run(c.id, "ssh", probe, "-J", host, "-W", c.dest, "node+gpu")
+		r := m.run(c.id, "ssh", probe, "-J", host, "-W", c.dest, "gpu.tunn")
 		if got := r.code == 0 && strings.Contains(r.stdout, "hello-loopback"); got != c.ok {
 			t.Errorf("%s -W %s: ok=%v want %v: %+v", c.id, c.dest, got, c.ok, r)
 		}
 	}
 	// gpu → gpu is denied at the outer hop already (a node cannot reach itself).
-	if r := m.run("gpu", "ssh", probe, "-J", host, "-W", fmt.Sprintf("127.0.0.1:%d", port), "node+gpu"); r.code == 0 {
+	if r := m.run("gpu", "ssh", probe, "-J", host, "-W", fmt.Sprintf("127.0.0.1:%d", port), "gpu.tunn"); r.code == 0 {
 		t.Errorf("gpu → gpu forward should fail: %+v", r)
 	}
 
@@ -886,7 +889,7 @@ func TestLoopbackForward(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ssh", "-F", m.cfg["admin"], "-N",
-		"-L", fmt.Sprintf("%d:127.0.0.1:%d", local, port), "-J", host, "node+gpu")
+		"-L", fmt.Sprintf("%d:127.0.0.1:%d", local, port), "-J", host, "gpu.tunn")
 	var errb syncBuf
 	cmd.Stderr = &errb
 	if err := cmd.Start(); err != nil {

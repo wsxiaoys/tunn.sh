@@ -53,7 +53,7 @@ func TestSessionRateFromConfig(t *testing.T) {
 		}
 	}()
 	relay := func() (caller net.Conn, ended chan struct{}) {
-		tg, err := s.Mesh.Resolve(admin, mesh.ShortPrefix+"gpu")
+		tg, err := s.Mesh.Resolve(admin, mesh.TargetHost("gpu"))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -74,7 +74,7 @@ var errUnsupported = errors.New("unsupported (old node)")
 // PingConfig configures one `tunn ping` run.
 type PingConfig struct {
 	Relay         string   // relay ssh host (or host:port): "tunn.sh"
-	Target        string   // the node as the user named it: "gpu" or "tunn.sh+gpu"
+	Target        string   // the node as the user named it: "gpu" or "gpu.tunn"
 	SSH           []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 	CacheDir      string   // ControlMaster socket directory (TUNN_CACHE)
 	StunPrimary   string   // STUN mapping server (TUNN_STUN); "" derives, "off" disables

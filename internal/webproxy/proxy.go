@@ -513,19 +513,19 @@ func (s *Server) writeBadGateway(w http.ResponseWriter, r *http.Request, t targe
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusBadGateway)
-	_, _ = io.WriteString(w, badGatewayPage(s.cfg.Relay, f))
+	_, _ = io.WriteString(w, badGatewayPage(f))
 }
 
 // badGatewayPage renders a self-contained, readable diagnostic page whose hint
 // depends on the classified failure.
-func badGatewayPage(relay string, f failure) string {
+func badGatewayPage(f failure) string {
 	node := html.EscapeString(f.node)
-	relayNode := html.EscapeString(relay) + "+" + node
+	targetHost := node + tunnSuffix
 	var title, hint string
 	switch f.kind {
 	case failHostKey:
 		title = "Host key verification failed"
-		hint = "tunn could not verify the node's host key. Run <code>ssh " + relayNode +
+		hint = "tunn could not verify the node's host key. Run <code>ssh " + targetHost +
 			"</code> in a terminal once to trust the node's host key, then retry."
 	case failOffline:
 		title = "Node unreachable"

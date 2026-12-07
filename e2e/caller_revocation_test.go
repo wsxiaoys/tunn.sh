@@ -73,7 +73,7 @@ func (h *callerHarness) seedPeer() {
 func (h *callerHarness) waitCaller(cfg, name string) {
 	h.t.Helper()
 	pollUntil(h.t, name+" to reach gpu", 20*time.Second, func() bool {
-		r := h.runAs(cfg, nil, "-J", "tunnsrv-b", "node+gpu", "echo in")
+		r := h.runAs(cfg, nil, "-J", "tunnsrv-b", "gpu.tunn", "echo in")
 		return r.code == 0 && r.stdout == "in\n"
 	})
 }
@@ -131,7 +131,7 @@ func TestSpliceCallerRevocation(t *testing.T) {
 		watcher.echoes(t, what+": unrelated member", 5*time.Second)
 		admin.echoes(t, what+": admin", 5*time.Second)
 
-		r := h.runAs(h.peerCfg, nil, "-J", c.session, "node+gpu", "echo again")
+		r := h.runAs(h.peerCfg, nil, "-J", c.session, "gpu.tunn", "echo again")
 		if r.code == 0 || !strings.Contains(r.stderr, "administratively prohibited") {
 			t.Fatalf("%s: a new connect by the revoked caller: %+v; want refused", what, r)
 		}

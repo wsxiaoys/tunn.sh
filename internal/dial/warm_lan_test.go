@@ -144,7 +144,7 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 		},
 	}
 	path := filepath.Join(t.TempDir(), "peers.json")
-	seedPeerCache(t, path, "relay", "tunn.sh+gpu", peerCacheEntry{
+	seedPeerCache(t, path, "relay", "gpu.tunn", peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
 		HostKey:    node.hostKeyLine,
 	})
@@ -231,7 +231,7 @@ func TestDialWarmLANZeroPunch(t *testing.T) {
 	peerPath := filepath.Join(dir, "peers.json")
 	warmTicketCache(t, sim, key, pub, ticketPath)
 
-	seedPeerCache(t, peerPath, "relay", "tunn.sh+gpu", peerCacheEntry{
+	seedPeerCache(t, peerPath, "relay", "gpu.tunn", peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
 		HostKey:    authKeyLine(t, key),
 	})
@@ -280,7 +280,7 @@ func TestDialWarmLANFallsBackOnRotatedTicket(t *testing.T) {
 	tk2[0] = 9
 	sim.rotate(tk2)
 
-	seedPeerCache(t, peerPath, "relay", "tunn.sh+gpu", peerCacheEntry{
+	seedPeerCache(t, peerPath, "relay", "gpu.tunn", peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
 		HostKey:    authKeyLine(t, key),
 	})
@@ -335,7 +335,7 @@ func TestDialWarmLANOffLanNoStall(t *testing.T) {
 	}
 	defer silent.Close()
 	silentPort := silent.LocalAddr().(*net.UDPAddr).Port
-	seedPeerCache(t, peerPath, "relay", "tunn.sh+gpu", peerCacheEntry{
+	seedPeerCache(t, peerPath, "relay", "gpu.tunn", peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: silentPort}},
 		HostKey:    authKeyLine(t, key),
 	})

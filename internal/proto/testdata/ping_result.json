@@ -1,5 +1,5 @@
 {
-  "target": "tunn.sh+workstation-a",
+  "target": "workstation-a.tunn",
   "caller_nat": "endpoint-independent",
   "node_nat": "symmetric",
   "region": "sjc",

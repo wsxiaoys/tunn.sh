@@ -40,7 +40,7 @@ demo: the local demo terminal. Commands:
       'Linux tunn-demo 6.12.0-demo #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux',
   'ssh tunn.sh info': '''
 room: demo
-  demo-node   online   tunn.sh+demo-node''',
+  demo-node   online   demo-node.tunn''',
 };
 
 /// One line, printed for any input the demo does not implement.

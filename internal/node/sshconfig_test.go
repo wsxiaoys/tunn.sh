@@ -27,7 +27,7 @@ func TestManagedBlockWrite(t *testing.T) {
 		sshBlockStart,
 		"Host tunn.sh\n",
 		"  IdentityFile ~/.ssh/id_ed25519\n",
-		"Host tunn.sh+*\n",
+		"Host *.tunn\n",
 		"  ProxyCommand",
 		sshBlockEnd,
 	} {
@@ -65,7 +65,7 @@ func TestManagedBlockWrite(t *testing.T) {
 	}
 }
 
-// A node with no explicit key still gets the `tunn.sh+*` dial entry, but pins
+// A node with no explicit key still gets the `*.tunn` dial entry, but pins
 // no key.
 func TestManagedBlockNoIdentity(t *testing.T) {
 	block := managedBlock("tunn.sh", "22", "")
@@ -73,10 +73,8 @@ func TestManagedBlockNoIdentity(t *testing.T) {
 		t.Errorf("empty identity should not pin a key:\n%s", block)
 	}
 	if !strings.Contains(block, "ProxyCommand") || !strings.Contains(block, "dial --relay tunn.sh") {
-		t.Errorf("tunn.sh+* should dial (with a relay fallback):\n%s", block)
+		t.Errorf("*.tunn should dial (with a relay fallback):\n%s", block)
 	}
-	// The wildcard `Host tunn.sh+*` matches `Host tunn.sh` as a prefix, so the
-	// outer entry is asserted by its whole line.
 	if strings.Contains(block, "Host tunn.sh\n") {
 		t.Errorf("no outer block when there is nothing to pin:\n%s", block)
 	}

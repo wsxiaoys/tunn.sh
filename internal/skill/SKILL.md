@@ -5,7 +5,7 @@ description: >-
   When the user asks to run or build something on a remote machine, to read
   or edit files in a directory on another host, or to offload heavy work,
   start with `ssh tunn.sh info` to list the room's nodes, then work on them:
-  commands and shells via `ssh tunn.sh+<name>`, files via scp/rsync to the
+  commands and shells via `ssh <name>.tunn`, files via scp/rsync to the
   same target, a node's loopback service via `-L`. Use also when the user
   names a machine or mentions the room ({{room}}).
 metadata:
@@ -32,22 +32,22 @@ never assume it.
 ## Work on a machine
 
 A node is another shell and another filesystem. Reach it with
-`ssh tunn.sh+<name>` in place of a `cd`:
+`ssh <name>.tunn` in place of a `cd`:
 
 ```sh
 # run a command in the node's own environment
-ssh tunn.sh+<name> '<cmd>'
+ssh <name>.tunn '<cmd>'
 
 # a login shell on the node
-ssh tunn.sh+<name>
+ssh <name>.tunn
 
 # copy files to or from the node
-scp ./file tunn.sh+<name>:~/work/
-rsync -az ./dir/ tunn.sh+<name>:~/work/dir/
+scp ./file <name>.tunn:~/work/
+rsync -az ./dir/ <name>.tunn:~/work/dir/
 ```
 
-The `tunn.sh+<name>` target resolves through the ssh config block
-(`Host tunn.sh+*` → `ProxyJump tunn.sh`): a node's `connect` installs it, and
+The `<name>.tunn` target resolves through the ssh config block
+(`Host *.tunn` → `ProxyCommand` / `ProxyJump tunn.sh`): a node's `connect` installs it, and
 on any other machine install it once with `ssh tunn.sh ssh-config | sh`. This
 skill is served by the room the same way; refresh it with
 `ssh tunn.sh skill | sh`.
@@ -58,7 +58,7 @@ To reach something the node binds on `127.0.0.1`, forward it here and test it
 locally (`curl`):
 
 ```sh
-ssh -N -L <port>:127.0.0.1:<port> tunn.sh+<name>
+ssh -N -L <port>:127.0.0.1:<port> <name>.tunn
 ```
 
 ## House rules

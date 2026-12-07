@@ -146,7 +146,7 @@ func TestRelayFirstCarryover(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart: 50 * time.Millisecond,
@@ -236,7 +236,7 @@ func TestRelayFirstDisabledSequential(t *testing.T) {
 	go func() {
 		start := time.Now()
 		_ = Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 			HeadStart: 20 * time.Millisecond, WanWindow: 300 * time.Millisecond,
@@ -478,7 +478,7 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: primary, StunSecondary: secondary,
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart: 20 * time.Millisecond, WanWindow: 3 * time.Second,
@@ -538,7 +538,7 @@ func TestRelayFirstRaceCancelAbortsDetachedRelay(t *testing.T) {
 		ctxDone: make(chan struct{}),
 	}
 	r := &runner{
-		cfg:        Config{Target: "tunn.sh+gpu", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+		cfg:        Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
 		transport:  tr,
 		count:      newCounter(),
 		resumeMode: true,

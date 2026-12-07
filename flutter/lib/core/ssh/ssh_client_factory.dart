@@ -44,7 +44,7 @@ class SshClientFactory {
 
   Future<SSHSocket> _socketFor(RoomTarget host) async {
     final referencedBastion = _referencedBastionProfile(host);
-    // A room node is named `tunn.sh+<node>` and hops through the relay. When
+    // A room node is named `<node>.tunn` and hops through the relay. When
     // the embedded Go dial bridge is available, reach it directly (LAN/WAN,
     // falling back to the relay); otherwise use the bastion two-hop.
     if (referencedBastion != null) {

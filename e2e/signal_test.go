@@ -54,7 +54,7 @@ func (m *directMesh) runClientEnv(ctx context.Context, rt, home, name string, ar
 
 // TestSignalStreamReuse proves the warm signal socket is created and reused:
 // two consecutive `tunn ping` calls (relay addressed directly) and two
-// consecutive `ssh tunn.sh+gpu` calls (the dial ProxyCommand) each keep one
+// consecutive `ssh gpu.tunn` calls (the dial ProxyCommand) each keep one
 // proxy alive, identified by the socket file's identity (dev+inode) staying the
 // same across the second call.
 func TestSignalStreamReuse(t *testing.T) {
@@ -108,7 +108,7 @@ func TestSignalStreamReuse(t *testing.T) {
 	var dialSock string
 	for i := 0; i < 2; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		res := m.runClientEnv(ctx, rtDial, home, sshBin, "tunn.sh+gpu", "echo signal-dial-ok")
+		res := m.runClientEnv(ctx, rtDial, home, sshBin, "gpu.tunn", "echo signal-dial-ok")
 		cancel()
 		if res.code != 0 || !strings.Contains(res.stdout, "signal-dial-ok") {
 			t.Fatalf("dial ssh (round %d): %+v", i, res)

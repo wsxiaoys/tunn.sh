@@ -80,7 +80,7 @@ func tunn_netcheck(cRelay *C.char) *C.char {
 // hole punch, in-room Peer Relay, and the relay) — over the embedded in-process
 // relay transport and returns the PingResult as JSON:
 //
-//	{"target":"tunn.sh+gpu","routes":[...],"verdict":"..."}   on success
+//	{"target":"gpu.tunn","routes":[...],"verdict":"..."}   on success
 //	{"error":"..."}                                           on failure
 //
 // Unlike the desktop `tunn ping`, it does not exec ssh: it drives the shared

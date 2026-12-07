@@ -177,7 +177,7 @@ func TestSpliceRelaysWithHalfClose(t *testing.T) {
 		st.Close()
 	})
 
-	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node != nil {
 		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
 	}
@@ -226,7 +226,7 @@ func TestSpliceLocalFastPathHasNoHop(t *testing.T) {
 		t.Fatal(err)
 	}
 	connectLeased(t, a.m, key)
-	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node == nil {
 		t.Fatalf("resolve on a: %+v, %v; want local", tg, err)
 	}
@@ -255,7 +255,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	staleB := nodeLease{EdgeID: "b", EdgeAddr: b.addr, Epoch: "0", Kinds: []string{proto.StreamSSH}}
 
 	// The target A resolved names b, but c holds the node now.
-	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	waitFor(t, "lease deleted", func() bool { _, ok := leaseOf(t, a.m, key); return !ok })
 	raw, _ := json.Marshal(staleB)
 	f.mr.Set(redisNodeKey(key), string(raw))
-	tg, err = a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err = a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	gone := nodeLease{EdgeID: "gone", EdgeAddr: freeLoopback(t), Epoch: "0", Kinds: []string{proto.StreamSSH}}
 	raw, _ = json.Marshal(gone)
 	f.mr.Set(redisNodeKey(key), string(raw))
-	tg, err = a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err = a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	connectLeased(t, b.m, key)
-	tg, err := a.m.Resolve(ops, "tunn.sh+gpu")
+	tg, err := a.m.Resolve(ops, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +394,7 @@ func TestSpliceTeardown(t *testing.T) {
 		nodeEOF <- struct{}{}
 	})
 	open := func() *Stream {
-		tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+		tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -508,7 +508,7 @@ func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
 		t.Fatalf("held nodes a=%d b=%d; want 0 and 1", a.m.HeldNodes(), b.m.HeldNodes())
 	}
 	live := func(relay func(*Stream, *net.TCPConn)) (caller *net.TCPConn, ended chan struct{}) {
-		tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+		tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -600,7 +600,7 @@ func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
 		st.Close()
 	})
 
-	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node != nil {
 		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
 	}
@@ -664,7 +664,7 @@ func TestOpenWithPayloadReplaysOnStaleLease(t *testing.T) {
 
 	// a's lease names b, but c holds the node: b answers offline.
 	stale := nodeLease{EdgeID: "b", EdgeAddr: b.addr, Epoch: "0", Kinds: []string{proto.StreamPunch}}
-	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
 	}

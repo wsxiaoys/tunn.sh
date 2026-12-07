@@ -118,7 +118,7 @@ TunnelRoute? parseTunnDialStatus(String json) {
 }
 
 /// Where the embedded Go `dial` engine should reach one tunn.sh node: the relay
-/// to signal through and the node as the relay names it (`tunn.sh+<name>`).
+/// to signal through and the node as the relay names it (`<name>.tunn`).
 class TunnDialTarget {
   const TunnDialTarget({
     required this.relay,
@@ -134,7 +134,7 @@ class TunnDialTarget {
   /// The relay's ssh port.
   final int relayPort;
 
-  /// The node as `ProxyCommand`/`-W` name it (e.g. `tunn.sh+gpu`).
+  /// The node as `ProxyCommand`/`-W` name it (e.g. `gpu.tunn`).
   final String target;
 
   /// The node's inner ssh port.
@@ -160,10 +160,12 @@ abstract interface class TunnDial {
   });
 }
 
+const String _tunnSuffix = '.tunn';
+
 /// Recognizes a tunn node from the `host` string the room UI gives it
-/// (`tunn.sh+gpu`): the relay is the part before `+`, the node the part after.
-/// Returns null for any ordinary `host:port` target, so the caller keeps the
-/// existing transport.
+/// (`<node>.tunn`): a single-label node name followed by `.tunn`
+/// (case-insensitive). Returns null for any ordinary `host:port` target or
+/// malformed name, so the caller keeps the existing transport.
 TunnDialTarget? tunnTargetForHost(
   String host, {
   String? relayHost,
@@ -172,22 +174,25 @@ TunnDialTarget? tunnTargetForHost(
   String relayHostKey = '',
 }) {
   final trimmed = host.trim();
-  final plus = trimmed.indexOf('+');
-  if (plus <= 0 || plus == trimmed.length - 1) {
+  final lower = trimmed.toLowerCase();
+  if (!lower.endsWith(_tunnSuffix)) {
     return null;
   }
-  final parsedRelay = trimmed.substring(0, plus).trim();
-  if (parsedRelay.isEmpty || parsedRelay.contains(RegExp(r'\s'))) {
+  final node = lower.substring(0, lower.length - _tunnSuffix.length);
+  if (node.isEmpty ||
+      node.contains('.') ||
+      node.contains('+') ||
+      node.contains(RegExp(r'\s'))) {
     return null;
   }
   final effectiveRelay =
       relayHost != null && relayHost.trim().isNotEmpty
           ? relayHost.trim()
-          : parsedRelay;
+          : 'tunn.sh';
   return TunnDialTarget(
     relay: effectiveRelay,
     relayPort: relayPort ?? 22,
-    target: trimmed,
+    target: '$node$_tunnSuffix',
     port: port,
     relayHostKey: relayHostKey.trim(),
   );

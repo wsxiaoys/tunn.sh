@@ -328,7 +328,7 @@ func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
 		Stdin: strings.NewReader("wan\n"), Stdout: &out, Log: io.Discard,
 		newSocket: func() (net.PacketConn, error) { return callerPC, nil },
@@ -362,7 +362,7 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
@@ -527,7 +527,7 @@ func (p *runnerWakePunch) Close() error { return nil }
 func dialConfigFor(t *testing.T, tr RelayTransport, stunAddr, peerCachePath string, in string, out *strings.Builder) Config {
 	t.Helper()
 	return Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		StunPrimary: stunAddr, StunSecondary: "off",
 		PeerCachePath: peerCachePath,
 		Stdin:         strings.NewReader(in), Stdout: out, Log: io.Discard,
@@ -584,7 +584,7 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 				nodeTr: node.sim.tr,
 			}
 			path := filepath.Join(t.TempDir(), "peers.json")
-			seedPeerCache(t, path, "relay", "tunn.sh+gpu", tc.entry(node, authKeyLine(t, testHostKey(t))))
+			seedPeerCache(t, path, "relay", "gpu.tunn", tc.entry(node, authKeyLine(t, testHostKey(t))))
 
 			var out strings.Builder
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -618,7 +618,7 @@ func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
 		respDelay: 400 * time.Millisecond,
 	}
 	path := filepath.Join(t.TempDir(), "peers.json")
-	seedPeerCache(t, path, "relay", "tunn.sh+gpu", peerCacheEntry{
+	seedPeerCache(t, path, "relay", "gpu.tunn", peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
 		HostKey:    node.hostKeyLine,
 	})

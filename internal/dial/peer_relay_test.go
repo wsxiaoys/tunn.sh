@@ -187,7 +187,7 @@ func TestRunPeerRelayWins(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 		StunPrimary: "off", Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 		RelayTransport: tr,
@@ -224,7 +224,7 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 		StunPrimary: "off", Stdin: strings.NewReader("two\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 		RelayTransport: tr,

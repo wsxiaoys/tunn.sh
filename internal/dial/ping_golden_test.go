@@ -19,8 +19,8 @@ func TestPingResultGolden(t *testing.T) {
 		t.Fatalf("unmarshal golden fixture: %v", err)
 	}
 
-	if got.Target != "tunn.sh+workstation-a" {
-		t.Errorf("Target = %q, want tunn.sh+workstation-a", got.Target)
+	if got.Target != "workstation-a.tunn" {
+		t.Errorf("Target = %q, want workstation-a.tunn", got.Target)
 	}
 	if got.CallerNAT != "endpoint-independent" {
 		t.Errorf("CallerNAT = %q, want endpoint-independent", got.CallerNAT)

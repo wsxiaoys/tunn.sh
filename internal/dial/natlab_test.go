@@ -71,7 +71,7 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 		CacheDir:    t.TempDir(),
 		StunPrimary: primary, StunSecondary: secondary,
 		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
@@ -143,7 +143,7 @@ func TestSymmetricNATFallsBackToRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 		CacheDir: t.TempDir(), StunPrimary: "off",
 		HeadStart: 50 * time.Millisecond,
 		Stdin:     strings.NewReader("relay\n"), Stdout: &out, Log: io.Discard,
@@ -216,7 +216,7 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart: 3 * time.Second,
@@ -336,7 +336,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:     500 * time.Millisecond,

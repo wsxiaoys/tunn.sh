@@ -118,7 +118,7 @@ func (h *spliceHarness) moveNodeTo(e int) {
 func (h *spliceHarness) reachableThroughB(since time.Time) time.Duration {
 	h.t.Helper()
 	pollUntil(h.t, "gpu reachable through B", nodeMoveBound, func() bool {
-		r := h.run(nil, "-J", "tunnsrv-b", "node+gpu", "echo moved")
+		r := h.run(nil, "-J", "tunnsrv-b", "gpu.tunn", "echo moved")
 		return r.code == 0 && r.stdout == "moved\n"
 	})
 	return time.Since(since)
@@ -198,7 +198,7 @@ func TestDrainHoldsSplicedOutSessionToBound(t *testing.T) {
 	}
 	t.Logf("edge with a spliced-out session exited %v after SIGTERM", took.Round(time.Millisecond))
 	// B, and the node on it, are untouched.
-	if r := h.run(nil, "-J", "tunnsrv-b", "node+gpu", "echo moved"); r.code != 0 || r.stdout != "moved\n" {
+	if r := h.run(nil, "-J", "tunnsrv-b", "gpu.tunn", "echo moved"); r.code != 0 || r.stdout != "moved\n" {
 		t.Fatalf("gpu through B after A exited: %+v", r)
 	}
 }

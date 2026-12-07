@@ -35,7 +35,7 @@ func TestUpgradeRelayToDirect(t *testing.T) {
 	switchFile := filepath.Join(dir, "use-real-punch")
 	home := m.resumeCallerHome(t, switchFile, pidFile)
 
-	run := m.startSSH(home, "tunn.sh+gpu", "sh -c 'echo A; sleep 4; echo B'")
+	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 4; echo B'")
 
 	// The session must open on the relay first: the punch answers with an
 	// unreachable candidate, so a `ssh -W` relay child is spawned.

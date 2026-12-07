@@ -168,7 +168,7 @@ const (
 
 // ResumeTargetPrefix marks a relayed `ssh -W` target whose node stream must be
 // opened as StreamSSHResume: the caller writes it in front of the node name in
-// the direct-tcpip DestAddr ("resume+tunn.sh+gpu"), and the relay strips it
+// the direct-tcpip DestAddr ("resume+gpu.tunn"), and the relay strips it
 // before resolving the node and opens the resume stream kind. Keep the relay a
 // blind forwarder the same way a bare target does (it names the kind; the
 // resume magic still stays end to end).

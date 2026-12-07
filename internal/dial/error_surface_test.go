@@ -68,7 +68,7 @@ func errSurfaceConfig(t *testing.T, tr RelayTransport) Config {
 	t.Helper()
 	dir := t.TempDir()
 	return Config{
-		Relay: "relay", Target: "tunn.sh+gpu2", Port: "22",
+		Relay: "relay", Target: "gpu2.tunn", Port: "22",
 		StunPrimary: "off", StunSecondary: "off",
 		NATCachePath:  filepath.Join(dir, "nat.json"),
 		PeerCachePath: filepath.Join(dir, "peers.json"),
@@ -197,7 +197,7 @@ func TestRaceGenericNoPathOnBareRelayEOF(t *testing.T) {
 	if err == nil {
 		t.Fatal("Run returned nil; want a no-path error")
 	}
-	if !strings.Contains(err.Error(), "no path to tunn.sh+gpu2") {
+	if !strings.Contains(err.Error(), "no path to gpu2.tunn") {
 		t.Fatalf("Run error = %q, want the generic no-path line", err.Error())
 	}
 }

@@ -6,9 +6,9 @@
 // harness (e2e/loadtest) runs it the same way, as a child process, so the
 // shape never changes between the two.
 //
-// A caller here is what `ssh -J tunnsrv node+gpu '<cmd>'` is: an SSH client
+// A caller here is what `ssh -J tunnsrv gpu.tunn '<cmd>'` is: an SSH client
 // that authenticates to the edge as a room member, opens a `direct-tcpip`
-// channel to the pseudo-host `node+<name>`, and runs a nested SSH session on
+// channel to the pseudo-host `<name>.tunn`, and runs a nested SSH session on
 // the relayed stream (the node's embedded SSH server is the far end). The
 // edge's own cost is the relay of those bytes, so the generator only measures
 // what it pushed and pulled; the edge's CPU, RSS and syscalls are sampled by
@@ -218,15 +218,15 @@ func dial(server, user string, signer gossh.Signer, target string, packet int, c
 		DestPort   uint32
 		OriginAddr string
 		OriginPort uint32
-	}{"node+" + target, 22, "127.0.0.1", 0}
+	}{target + ".tunn", 22, "127.0.0.1", 0}
 	ch, reqs, err := outer.OpenChannel("direct-tcpip", gossh.Marshal(&fwd))
 	if err != nil {
 		outer.Close()
-		return nil, fmt.Errorf("open node+%s: %w", target, err)
+		return nil, fmt.Errorf("open %s.tunn: %w", target, err)
 	}
 	go gossh.DiscardRequests(reqs)
 
-	innerConn, chans, ireqs, err := gossh.NewClientConn(streamConn{ch}, "node+"+target, cfg)
+	innerConn, chans, ireqs, err := gossh.NewClientConn(streamConn{ch}, target+".tunn", cfg)
 	if err != nil {
 		ch.Close()
 		outer.Close()

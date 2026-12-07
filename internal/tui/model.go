@@ -3,7 +3,7 @@
 // It never carries node traffic. Tabs:
 //
 //   - [1] nodes:  the machines that connect with `connect | sh` — with each
-//     one's end-to-end encrypted `ssh tunn.sh+<name>` command (copied via
+//     one's end-to-end encrypted `ssh <name>.tunn` command (copied via
 //     OSC 52).
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
 //     and reach every node) and paired devices (the web or mobile app,
@@ -102,7 +102,6 @@ type Model struct {
 	roomID  string
 	self    string // the user's member name (follows renames)
 	selfKey string // the user's key: identity in this TUI
-	jump    string // relay host, e.g. "tunn.sh"
 	sshCmd  string // e.g. "ssh tunn.sh"
 
 	theme Theme
@@ -156,9 +155,9 @@ type Model struct {
 
 // New builds a Model for `self` (the ssh key running the TUI) in room roomID.
 
-func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
+func New(m *mesh.Mesh, roomID, self, sshCmd string) Model {
 	md := Model{
-		mesh: m, roomID: roomID, self: self, jump: jump, sshCmd: sshCmd,
+		mesh: m, roomID: roomID, self: self, sshCmd: sshCmd,
 		keys: defaultKeys(), help: help.New(), now: time.Now(),
 	}
 	for i := range md.inputs {

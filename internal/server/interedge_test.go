@@ -141,7 +141,7 @@ func TestInterEdgeTwoServers(t *testing.T) {
 	}
 
 	// B splices to A's node: the stream is A's listener's first.
-	tg, err := b.Mesh.Resolve(admin, mesh.ShortPrefix+"gpu")
+	tg, err := b.Mesh.Resolve(admin, mesh.TargetHost("gpu"))
 	if err != nil {
 		t.Fatalf("B resolves A's node: %v", err)
 	}
