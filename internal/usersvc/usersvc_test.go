@@ -1,11 +1,14 @@
 package usersvc
 
 import (
+	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 // The goldens below are the exact bytes the pre-refactor renderers
@@ -214,14 +217,17 @@ func TestRenderLaunchdEscapesXML(t *testing.T) {
 	}
 }
 
-// The unit/plist paths are the per-platform conventions both callers and
-// `tunn status` look for.
+// The unit/plist/task XML paths are the per-platform conventions both callers
+// and `tunn status` look for.
 func TestPaths(t *testing.T) {
-	if got, want := UnitPath("/home/u", "tunn"), "/home/u/.config/systemd/user/tunn.service"; got != want {
+	if got, want := filepath.ToSlash(UnitPath("/home/u", "tunn")), "/home/u/.config/systemd/user/tunn.service"; got != want {
 		t.Errorf("UnitPath = %q, want %q", got, want)
 	}
-	if got, want := PlistPath("/Users/u", "sh.tunn.web"), "/Users/u/Library/LaunchAgents/sh.tunn.web.plist"; got != want {
+	if got, want := filepath.ToSlash(PlistPath("/Users/u", "sh.tunn.web")), "/Users/u/Library/LaunchAgents/sh.tunn.web.plist"; got != want {
 		t.Errorf("PlistPath = %q, want %q", got, want)
+	}
+	if got, want := filepath.ToSlash(TaskXMLPath("/state/tunn.sh", "tunn-web")), "/state/tunn.sh/tunn-web.task.xml"; got != want {
+		t.Errorf("TaskXMLPath = %q, want %q", got, want)
 	}
 }
 
@@ -595,6 +601,230 @@ func TestUninstallLaunchd(t *testing.T) {
 		actions, err := UninstallLaunchd(t.TempDir(), "sh.tunn.client", run.run)
 		if err != nil || actions != nil || len(run.calls) != 0 {
 			t.Errorf("UninstallLaunchd with nothing installed = %v, %v, %v", actions, err, run.calls)
+		}
+	})
+}
+
+func decodeUTF16LEBOM(t *testing.T, b []byte) string {
+	t.Helper()
+	if len(b) < 2 || b[0] != 0xFF || b[1] != 0xFE {
+		t.Fatalf("missing UTF-16 LE BOM: got prefix %x", b[:min(len(b), 4)])
+	}
+	body := b[2:]
+	if len(body)%2 != 0 {
+		t.Fatalf("odd UTF-16 LE byte length: %d", len(body))
+	}
+	u := make([]uint16, len(body)/2)
+	for i := range u {
+		u[i] = binary.LittleEndian.Uint16(body[i*2:])
+	}
+	return string(utf16.Decode(u))
+}
+
+func TestSchtasksReachable(t *testing.T) {
+	ok := &fakeRun{}
+	if !SchtasksReachable(ok.run) {
+		t.Error("SchtasksReachable = false on a working runner")
+	}
+	if want := []string{"schtasks /?"}; !reflect.DeepEqual(ok.calls, want) {
+		t.Errorf("probe ran %v, want %v", ok.calls, want)
+	}
+
+	dead := &fakeRun{fail: map[string]error{"schtasks /?": os.ErrNotExist}}
+	if SchtasksReachable(dead.run) {
+		t.Error("SchtasksReachable = true when schtasks fails")
+	}
+}
+
+func TestRenderSchtasksXML(t *testing.T) {
+	spec := Spec{
+		Description: "tunn web (caller browser proxy)",
+		UnitName:    "tunn-web",
+		Argv:        []string{`C:\Users\u\.cache\tunn.sh\tunn.exe`, "_web", "--port", "22879", "--relay", "tunn.sh", "--log", `C:\Users\u\.local\state\tunn.sh\web.log`},
+	}
+	raw := RenderSchtasksXML(spec, "S-1-5-21-100-200-300-1001")
+	xml := decodeUTF16LEBOM(t, raw)
+
+	for _, want := range []string{
+		`<?xml version="1.0" encoding="UTF-16"?>`,
+		`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">`,
+		`<Description>tunn web (caller browser proxy)</Description>`,
+		`<LogonTrigger>`,
+		`<UserId>S-1-5-21-100-200-300-1001</UserId>`,
+		`<LogonType>InteractiveToken</LogonType>`,
+		`<RunLevel>LeastPrivilege</RunLevel>`,
+		`<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`,
+		`<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>`,
+		`<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>`,
+		`<AllowHardTerminate>true</AllowHardTerminate>`,
+		`<StartWhenAvailable>false</StartWhenAvailable>`,
+		`<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>`,
+		`<AllowStartOnDemand>true</AllowStartOnDemand>`,
+		`<Enabled>true</Enabled>`,
+		`<Hidden>true</Hidden>`,
+		`<RunOnlyIfIdle>false</RunOnlyIfIdle>`,
+		`<WakeToRun>false</WakeToRun>`,
+		`<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`,
+		`<Priority>7</Priority>`,
+		`<Interval>PT1M</Interval>`,
+		`<Count>999</Count>`,
+		`<Command>C:\Users\u\.cache\tunn.sh\tunn.exe</Command>`,
+		`<Arguments>_web --port 22879 --relay tunn.sh --log C:\Users\u\.local\state\tunn.sh\web.log</Arguments>`,
+	} {
+		if !strings.Contains(xml, want) {
+			t.Errorf("schtasks XML missing %q:\n%s", want, xml)
+		}
+	}
+	if n := strings.Count(xml, "<UserId>S-1-5-21-100-200-300-1001</UserId>"); n != 2 {
+		t.Errorf("expected UserId in both LogonTrigger and Principal, found %d", n)
+	}
+}
+
+func TestRenderSchtasksXMLQuotesAndEscapes(t *testing.T) {
+	spec := Spec{
+		Description: `a&b<c>d"e'f`,
+		UnitName:    "tunn-web",
+		Argv: []string{
+			`C:\Program Files\tunn.sh\tunn.exe`,
+			"_web",
+			"--log", `C:\Users\Jane Doe\state\web&log.txt`,
+			"--note", `say "hi" \`,
+		},
+	}
+	raw := RenderSchtasksXML(spec, `DOM\u&1`)
+	xml := decodeUTF16LEBOM(t, raw)
+
+	for _, want := range []string{
+		`<Description>a&amp;b&lt;c&gt;d&#34;e&#39;f</Description>`,
+		`<UserId>DOM\u&amp;1</UserId>`,
+		`<Command>&#34;C:\Program Files\tunn.sh\tunn.exe&#34;</Command>`,
+		`<Arguments>_web --log &#34;C:\Users\Jane Doe\state\web&amp;log.txt&#34; --note &#34;say \&#34;hi\&#34; \\&#34;</Arguments>`,
+	} {
+		if !strings.Contains(xml, want) {
+			t.Errorf("schtasks XML missing %q:\n%s", want, xml)
+		}
+	}
+}
+
+func TestInstallSchtasks(t *testing.T) {
+	t.Run("first install", func(t *testing.T) {
+		stateDir := t.TempDir()
+		run := &fakeRun{}
+		var log strings.Builder
+		path, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), Options{Run: run.run, Log: &log})
+		if err != nil {
+			t.Fatalf("InstallSchtasks: %v", err)
+		}
+		if want := TaskXMLPath(stateDir, "tunn-web"); path != want {
+			t.Errorf("path = %q, want %q", path, want)
+		}
+		wantCalls := []string{
+			"schtasks /End /TN tunn-web",
+			"schtasks /Create /TN tunn-web /XML " + path + " /F",
+			"schtasks /Run /TN tunn-web",
+		}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Errorf("calls = %v, want %v", run.calls, wantCalls)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, RenderSchtasksXML(webSpec(), "S-1-5-21-1")) {
+			t.Error("XML on disk does not match RenderSchtasksXML")
+		}
+	})
+
+	t.Run("KeepUnchanged skips identical XML", func(t *testing.T) {
+		stateDir := t.TempDir()
+		run := &fakeRun{}
+		var log strings.Builder
+		opt := Options{Run: run.run, Log: &log, KeepUnchanged: true}
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), opt); err != nil {
+			t.Fatal(err)
+		}
+		run.calls = nil
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), opt); err != nil {
+			t.Fatal(err)
+		}
+		if len(run.calls) != 0 {
+			t.Errorf("unchanged task ran %v", run.calls)
+		}
+		if !strings.Contains(log.String(), "unit unchanged; not restarting") {
+			t.Errorf("missing unchanged note: %q", log.String())
+		}
+	})
+
+	t.Run("rewrites when KeepUnchanged is false", func(t *testing.T) {
+		stateDir := t.TempDir()
+		run := &fakeRun{}
+		opt := Options{Run: run.run}
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), opt); err != nil {
+			t.Fatal(err)
+		}
+		run.calls = nil
+		if _, err := InstallSchtasks(stateDir, "S-1-5-21-1", webSpec(), opt); err != nil {
+			t.Fatal(err)
+		}
+		if len(run.calls) != 3 {
+			t.Errorf("re-install ran %v, want 3 calls", run.calls)
+		}
+	})
+}
+
+func TestUninstallSchtasks(t *testing.T) {
+	t.Run("reachable", func(t *testing.T) {
+		stateDir := t.TempDir()
+		path := TaskXMLPath(stateDir, "tunn-web")
+		if err := os.WriteFile(path, []byte("xml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := &fakeRun{}
+		actions, err := UninstallSchtasks(stateDir, "tunn-web", run.run)
+		if err != nil {
+			t.Fatalf("UninstallSchtasks: %v", err)
+		}
+		wantCalls := []string{
+			"schtasks /?",
+			"schtasks /End /TN tunn-web",
+			"schtasks /Delete /TN tunn-web /F",
+		}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Errorf("calls = %v, want %v", run.calls, wantCalls)
+		}
+		wantActions := []string{"deleted scheduled task tunn-web", "removed " + path}
+		if !reflect.DeepEqual(actions, wantActions) {
+			t.Errorf("actions = %v, want %v", actions, wantActions)
+		}
+		if FileExists(path) {
+			t.Error("XML file still present")
+		}
+	})
+
+	t.Run("unreachable", func(t *testing.T) {
+		stateDir := t.TempDir()
+		path := TaskXMLPath(stateDir, "tunn-web")
+		if err := os.WriteFile(path, []byte("xml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := &fakeRun{fail: map[string]error{"schtasks /?": os.ErrNotExist}}
+		actions, err := UninstallSchtasks(stateDir, "tunn-web", run.run)
+		if err != nil {
+			t.Fatalf("UninstallSchtasks: %v", err)
+		}
+		if want := []string{"removed " + path}; !reflect.DeepEqual(actions, want) {
+			t.Errorf("actions = %v, want %v", actions, want)
+		}
+		if FileExists(path) {
+			t.Error("XML file still present")
+		}
+	})
+
+	t.Run("absent", func(t *testing.T) {
+		run := &fakeRun{}
+		actions, err := UninstallSchtasks(t.TempDir(), "tunn-web", run.run)
+		if err != nil || actions != nil || len(run.calls) != 0 {
+			t.Errorf("UninstallSchtasks with nothing installed = %v, %v, %v", actions, err, run.calls)
 		}
 	})
 }

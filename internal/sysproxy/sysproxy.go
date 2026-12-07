@@ -101,6 +101,8 @@ func applyPAC(r Runner, pacURL, statePath string, getenv func(string) string, lo
 		return applyPacDarwin(r, pacURL, statePath)
 	case "linux":
 		return applyPacLinux(r, pacURL, statePath, getenv, lookPath)
+	case "windows":
+		return applyPacWindows(r, pacURL, statePath)
 	default:
 		return applyPacOther(runtime.GOOS)
 	}
@@ -120,6 +122,8 @@ func restorePAC(r Runner, statePath string, getenv func(string) string, lookPath
 		return restorePacGNOME(r, st, statePath)
 	case "kde5", "kde6":
 		return restorePacKDE(r, st, statePath, getenv, lookPath)
+	case "windows":
+		return restorePacWindows(r, st, statePath)
 	default:
 		// An unknown backend owns nothing we know how to reset; drop the stale
 		// state so it does not linger.

@@ -1,0 +1,210 @@
+package usersvc
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"html"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf16"
+)
+
+// TaskXMLPath is the Task Scheduler XML file persisted in stateDir for
+// taskName. Its presence is also how `tunn status` detects an installed
+// Windows scheduled task without shelling out to schtasks.
+func TaskXMLPath(stateDir, taskName string) string {
+	return filepath.Join(stateDir, taskName+".task.xml")
+}
+
+// SchtasksReachable probes whether the Windows Task Scheduler CLI (schtasks)
+// is available. `schtasks /?` is fast, locale-independent, and requires no
+// administrative privileges.
+func SchtasksReachable(run Runner) bool {
+	_, err := run("schtasks", "/?")
+	return err == nil
+}
+
+// RenderSchtasksXML renders a Task Scheduler 1.2 XML document for spec,
+// encoded as UTF-16 LE with BOM (0xFF, 0xFE) as required by
+// `schtasks /Create /XML`.
+//
+// userID should be the current user's SID (e.g. "S-1-5-21-...") or username.
+// Using InteractiveToken + LeastPrivilege allows a standard non-admin user to
+// register an ONLOGON task without elevation.
+func RenderSchtasksXML(spec Spec, userID string) []byte {
+	x := html.EscapeString
+	var cmd, args string
+	if len(spec.Argv) > 0 {
+		cmd = quoteWinCommand(spec.Argv[0])
+	}
+	if len(spec.Argv) > 1 {
+		quoted := make([]string, len(spec.Argv)-1)
+		for i, a := range spec.Argv[1:] {
+			quoted[i] = quoteWinArg(a)
+		}
+		args = strings.Join(quoted, " ")
+	}
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-16"?>` + "\r\n")
+	b.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\r\n")
+	b.WriteString("  <RegistrationInfo>\r\n")
+	b.WriteString("    <Description>" + x(spec.Description) + "</Description>\r\n")
+	b.WriteString("  </RegistrationInfo>\r\n")
+	b.WriteString("  <Triggers>\r\n")
+	b.WriteString("    <LogonTrigger>\r\n")
+	b.WriteString("      <Enabled>true</Enabled>\r\n")
+	b.WriteString("      <UserId>" + x(userID) + "</UserId>\r\n")
+	b.WriteString("    </LogonTrigger>\r\n")
+	b.WriteString("  </Triggers>\r\n")
+	b.WriteString("  <Principals>\r\n")
+	b.WriteString("    <Principal id=\"Author\">\r\n")
+	b.WriteString("      <UserId>" + x(userID) + "</UserId>\r\n")
+	b.WriteString("      <LogonType>InteractiveToken</LogonType>\r\n")
+	b.WriteString("      <RunLevel>LeastPrivilege</RunLevel>\r\n")
+	b.WriteString("    </Principal>\r\n")
+	b.WriteString("  </Principals>\r\n")
+	b.WriteString("  <Settings>\r\n")
+	b.WriteString("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+	b.WriteString("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
+	b.WriteString("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
+	b.WriteString("    <AllowHardTerminate>true</AllowHardTerminate>\r\n")
+	b.WriteString("    <StartWhenAvailable>false</StartWhenAvailable>\r\n")
+	b.WriteString("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n")
+	b.WriteString("    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n")
+	b.WriteString("    <Enabled>true</Enabled>\r\n")
+	b.WriteString("    <Hidden>true</Hidden>\r\n")
+	b.WriteString("    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n")
+	b.WriteString("    <WakeToRun>false</WakeToRun>\r\n")
+	b.WriteString("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n")
+	b.WriteString("    <Priority>7</Priority>\r\n")
+	b.WriteString("    <RestartOnFailure>\r\n")
+	b.WriteString("      <Interval>PT1M</Interval>\r\n")
+	b.WriteString("      <Count>999</Count>\r\n")
+	b.WriteString("    </RestartOnFailure>\r\n")
+	b.WriteString("  </Settings>\r\n")
+	b.WriteString("  <Actions Context=\"Author\">\r\n")
+	b.WriteString("    <Exec>\r\n")
+	b.WriteString("      <Command>" + x(cmd) + "</Command>\r\n")
+	if args != "" {
+		b.WriteString("      <Arguments>" + x(args) + "</Arguments>\r\n")
+	}
+	b.WriteString("    </Exec>\r\n")
+	b.WriteString("  </Actions>\r\n")
+	b.WriteString("</Task>\r\n")
+
+	return encodeUTF16LEBOM(b.String())
+}
+
+// InstallSchtasks writes spec's Task Scheduler XML to
+// TaskXMLPath(stateDir, spec.UnitName), registers or replaces the task via
+// schtasks, and starts it immediately.
+func InstallSchtasks(stateDir, userID string, spec Spec, opt Options) (string, error) {
+	path := TaskXMLPath(stateDir, spec.UnitName)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	want := RenderSchtasksXML(spec, userID)
+	prev, rerr := os.ReadFile(path)
+	existed := rerr == nil
+	changed := !existed || !bytes.Equal(prev, want)
+	if opt.KeepUnchanged && !changed {
+		fmt.Fprintln(opt.log(), "tunn.sh: unit unchanged; not restarting")
+		return path, nil
+	}
+	if err := os.WriteFile(path, want, 0o644); err != nil {
+		return "", err
+	}
+	// Best-effort stop any running instance before replacing and starting.
+	_, _ = opt.Run("schtasks", "/End", "/TN", spec.UnitName)
+	if err := verb(opt.Run, "schtasks", "/Create", "/TN", spec.UnitName, "/XML", path, "/F"); err != nil {
+		return path, err
+	}
+	if err := verb(opt.Run, "schtasks", "/Run", "/TN", spec.UnitName); err != nil {
+		return path, err
+	}
+	return path, nil
+}
+
+// UninstallSchtasks stops, deletes, and removes taskName's scheduled task and
+// XML file, returning the actions it took for the caller to report. It is
+// idempotent: with no XML file on disk it returns no actions and a nil error.
+func UninstallSchtasks(stateDir, taskName string, run Runner) ([]string, error) {
+	path := TaskXMLPath(stateDir, taskName)
+	if !FileExists(path) {
+		return nil, nil
+	}
+	var actions []string
+	if SchtasksReachable(run) {
+		_, _ = run("schtasks", "/End", "/TN", taskName)
+		if err := verb(run, "schtasks", "/Delete", "/TN", taskName, "/F"); err != nil {
+			return actions, err
+		}
+		actions = append(actions, "deleted scheduled task "+taskName)
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return actions, err
+	}
+	actions = append(actions, "removed "+path)
+	return actions, nil
+}
+
+// quoteWinCommand wraps a Task Scheduler <Command> executable path in double
+// quotes if it contains whitespace.
+func quoteWinCommand(s string) string {
+	if s == "" || !strings.ContainsAny(s, " \t") {
+		return s
+	}
+	return `"` + s + `"`
+}
+
+// quoteWinArg quotes a single argument for Windows CommandLineToArgvW parsing
+// (matching Go's syscall.EscapeArg).
+func quoteWinArg(s string) string {
+	if s == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(s, " \t\n\v\"") {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	slashes := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			slashes++
+		case '"':
+			for j := 0; j < slashes*2+1; j++ {
+				b.WriteByte('\\')
+			}
+			b.WriteByte('"')
+			slashes = 0
+		default:
+			for j := 0; j < slashes; j++ {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte(s[i])
+		}
+	}
+	for j := 0; j < slashes*2; j++ {
+		b.WriteByte('\\')
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// encodeUTF16LEBOM encodes s as UTF-16 LE with a leading BOM (0xFF, 0xFE).
+func encodeUTF16LEBOM(s string) []byte {
+	u := utf16.Encode([]rune(s))
+	out := make([]byte, 2+len(u)*2)
+	out[0] = 0xFF
+	out[1] = 0xFE
+	for i, v := range u {
+		binary.LittleEndian.PutUint16(out[2+i*2:], v)
+	}
+	return out
+}

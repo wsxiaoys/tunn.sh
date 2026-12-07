@@ -1,10 +1,20 @@
-//go:build !unix
+//go:build windows
 
 package webproxy
 
-import "os/exec"
+import (
+	"os/exec"
+	"syscall"
 
-func setProcGroup(cmd *exec.Cmd) {}
+	"golang.org/x/sys/windows"
+)
+
+func setProcGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW,
+		HideWindow:    true,
+	}
+}
 
 func killProcessGroup(cmd *exec.Cmd) error {
 	if cmd.Process == nil {

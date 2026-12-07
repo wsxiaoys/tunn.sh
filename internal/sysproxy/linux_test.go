@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-const kdeCfg = "/home/u/.config/kioslaverc"
+var kdeCfg = filepath.Join("/home/u", ".config", "kioslaverc")
 
 func kdeEnv(extra map[string]string) func(string) string {
 	m := map[string]string{"XDG_CURRENT_DESKTOP": "KDE", "HOME": "/home/u"}

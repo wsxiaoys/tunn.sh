@@ -126,8 +126,9 @@ tunn web on
 ```
 
 `tunn web on` installs a persistent user service on `127.0.0.1:22879`
-(`launchd` on macOS, `systemd --user` on Linux) and automatically configures
-the system PAC on macOS and Linux (GNOME/KDE).
+(`launchd` on macOS, `systemd --user` on Linux, Task Scheduler on Windows) and
+automatically configures the system PAC on macOS, Linux (GNOME/KDE), and
+Windows.
 
 Once enabled, open any loopback service on a node at
 `http://<node>.tunn:<port>` (or `https://<node>.tunn:<port>`):

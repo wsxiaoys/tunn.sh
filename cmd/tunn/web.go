@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -75,8 +76,11 @@ var (
 	// user service manager is reachable at all (internal/usersvc runs the
 	// query). Unlike the node, `tunn web` has no detached fallback: with no user
 	// service manager it cannot keep the proxy alive, and says so.
-	webSystemdReachable = func() bool { return usersvc.SystemdReachable(webRunService) }
-	webLaunchdReachable = func() bool { return usersvc.LaunchdReachable(webRunService) }
+	webSystemdReachable  = func() bool { return usersvc.SystemdReachable(webRunService) }
+	webLaunchdReachable  = func() bool { return usersvc.LaunchdReachable(webRunService) }
+	webSchtasksReachable = func() bool { return usersvc.SchtasksReachable(webRunService) }
+	webCurrentUserID     = currentUserID
+	webDetachConsole     = detachWebConsole
 
 	// webApplyPAC / webRestorePAC / webLoadState wrap internal/sysproxy so a
 	// test never touches the host's network configuration.
@@ -258,6 +262,7 @@ func runWebDaemon(args []string, stderr io.Writer) int {
 	fs := newFlagSet("_web", usageWebInternal, stderr)
 	port := fs.Int("port", webDefaultPort, "loopback port for the browser proxy")
 	relay := fs.String("relay", webDefaultRelay, "tunn.sh relay address (host or host:port)")
+	logPath := fs.String("log", "", "append daemon logs to this file instead of stderr")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -269,14 +274,29 @@ func runWebDaemon(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "tunn.sh: _web: invalid --port %d\n", *port)
 		return exitUsage
 	}
+	logWriter := stderr
+	if *logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*logPath), 0o755); err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: _web: cannot create log directory: %v\n", err)
+			return exitErr
+		}
+		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: _web: cannot open log file: %v\n", err)
+			return exitErr
+		}
+		defer f.Close()
+		logWriter = f
+		webDetachConsole()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfg := webDaemonConfig{
 		Addr:  net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)),
 		Relay: *relay,
-		Log:   stderr,
+		Log:   logWriter,
 	}
-	return serveWeb(ctx, cfg, stderr)
+	return serveWeb(ctx, cfg, logWriter)
 }
 
 // serveWeb runs the `tunn _web` daemon body: it starts the loopback proxy and
@@ -360,9 +380,33 @@ func installWebService(exe string, port int, relay string, log io.Writer) (path,
 		}
 		p, err := usersvc.InstallLaunchd(home, spec, opt)
 		return p, "launchd", err
+	case "windows":
+		if !webSchtasksReachable() {
+			return "", "", errors.New("Windows Task Scheduler (schtasks) is not reachable here; tunn web needs a user service manager")
+		}
+		userID, err := webCurrentUserID()
+		if err != nil || userID == "" {
+			return "", "", fmt.Errorf("cannot resolve the current user ID: %v", err)
+		}
+		spec.Argv = append(spec.Argv, "--log", spec.LogPath)
+		p, err := usersvc.InstallSchtasks(env.StateDir(), userID, spec, opt)
+		return p, "schtasks", err
 	default:
 		return "", "", fmt.Errorf("tunn web is not supported on %s", webGOOS)
 	}
+}
+
+// currentUserID returns the current OS user's SID (on Windows) or UID, falling
+// back to Username when Uid is empty.
+func currentUserID() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	if u.Uid != "" {
+		return u.Uid, nil
+	}
+	return u.Username, nil
 }
 
 // uninstallWebService stops and removes the user service for the current
@@ -378,6 +422,8 @@ func uninstallWebService() ([]string, error) {
 		return usersvc.UninstallSystemd(home, webUnitName, webRunService)
 	case "darwin":
 		return usersvc.UninstallLaunchd(home, webLaunchLabel, webRunService)
+	case "windows":
+		return usersvc.UninstallSchtasks(env.StateDir(), webUnitName, webRunService)
 	}
 	return nil, nil
 }
@@ -464,6 +510,11 @@ func webStatusReport() webStatus {
 			ws.Installed, ws.Mode, ws.UnitPath = true, "systemd", usersvc.UnitPath(home, webUnitName)
 		case usersvc.FileExists(usersvc.PlistPath(home, webLaunchLabel)):
 			ws.Installed, ws.Mode, ws.UnitPath = true, "launchd", usersvc.PlistPath(home, webLaunchLabel)
+		}
+	}
+	if !ws.Installed {
+		if taskXML := usersvc.TaskXMLPath(env.StateDir(), webUnitName); usersvc.FileExists(taskXML) {
+			ws.Installed, ws.Mode, ws.UnitPath = true, "schtasks", taskXML
 		}
 	}
 	if st, ok, err := webLoadState(webPACStatePath()); err == nil && ok {

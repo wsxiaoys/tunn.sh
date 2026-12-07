@@ -129,7 +129,7 @@ const (
 	usageInstallSSHConfig = "tunn _install-ssh-config [--relay <host>] [--port <port>] [--dial=true|false]"
 	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
-	usageWebInternal      = "tunn _web [--port 22879] [--relay <host[:port]>]"
+	usageWebInternal      = "tunn _web [--port 22879] [--relay <host[:port]>] [--log <path>]"
 )
 
 // usageTo writes the usage block, so a test can assert it without exiting.
