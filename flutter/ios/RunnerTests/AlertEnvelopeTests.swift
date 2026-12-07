@@ -312,6 +312,182 @@ final class AlertEnvelopeTests: XCTestCase {
     }
   }
 
+  /// Verifies the exact APNs wire payload emitted by `internal/push/apns.go`:
+  /// `tunn` carries `v: 1`, `host_ed25519`, and a single wrapped DEK under
+  /// singular `"key"` (never `"keys"`).
+  func testAPNsSingleKeyWireFormatOpensAllValidVectors() throws {
+    let vectors = try loadVectors()
+    let keychain = makeKeychain(from: vectors)
+    let recipientFP = vectors.identities.recipient.fingerprint
+    let otherFP = vectors.identities.otherRecipient.fingerprint
+
+    for vec in vectors.alertEnvelope.valid {
+      guard let recipientKey = vec.keys[recipientFP] else {
+        XCTFail("vector \(vec.name) missing recipient key \(recipientFP)")
+        continue
+      }
+
+      let apnsTunnDict: [String: Any] = [
+        "v": 1,
+        "id": vec.id,
+        "room": vec.roomID,
+        "node": vec.nodeName,
+        "host_ed25519": vectors.identities.host.ed25519Pub,
+        "ct": vec.ct,
+        "sig": vec.sig,
+        "key": recipientKey,
+      ]
+
+      let expected = PushAlertEnvelope(
+        v: 1,
+        room: vec.roomID,
+        node: vec.nodeName,
+        id: vec.id,
+        ct: vec.ct,
+        sig: vec.sig,
+        key: recipientKey
+      )
+
+      // Dictionary form (exact shape APNs hands to NotificationService userInfo).
+      let fromDict = PushAlertEnvelope.from(userInfo: ["tunn": apnsTunnDict])
+      XCTAssertEqual(fromDict, expected, "APNs dict decode failed for \(vec.name)")
+
+      // JSON Data and String forms.
+      let rawJSON = try JSONSerialization.data(withJSONObject: apnsTunnDict)
+      XCTAssertEqual(
+        PushAlertEnvelope.from(userInfo: ["tunn": rawJSON]),
+        expected,
+        "APNs data decode failed for \(vec.name)"
+      )
+      let jsonStr = String(decoding: rawJSON, as: UTF8.self)
+      XCTAssertEqual(
+        PushAlertEnvelope.from(userInfo: ["tunn": jsonStr]),
+        expected,
+        "APNs string decode failed for \(vec.name)"
+      )
+
+      guard let envelope = fromDict else { continue }
+      let presentation = openAlert(envelope: envelope, keychain: keychain)
+      XCTAssertNotNil(presentation, "openAlert returned nil for APNs single-key vector \(vec.name)")
+      guard let presentation = presentation else { continue }
+
+      XCTAssertEqual(presentation.title, vec.expectedPresentation.title, vec.name)
+      XCTAssertEqual(presentation.subtitle, vec.expectedPresentation.subtitle, vec.name)
+      XCTAssertEqual(presentation.body, vec.expectedPresentation.body, vec.name)
+      XCTAssertEqual(presentation.threadIdentifier, vec.expectedPresentation.threadID, vec.name)
+      XCTAssertEqual(presentation.snippet, vec.expectedSnippet, vec.name)
+      XCTAssertEqual(presentation.target["snippet"], vec.expectedSnippet, vec.name)
+    }
+
+    // Edge cases on singular "key" and version field.
+    let first = vectors.alertEnvelope.valid[0]
+    let validKey = try XCTUnwrap(first.keys[recipientFP])
+
+    // Missing both "key" and "keys" fails decoding.
+    XCTAssertNil(PushAlertEnvelope.from(userInfo: [
+      "tunn": [
+        "v": 1,
+        "id": first.id,
+        "room": first.roomID,
+        "node": first.nodeName,
+        "ct": first.ct,
+        "sig": first.sig,
+      ] as [String: Any],
+    ]))
+
+    // Non-string "key" fails decoding.
+    XCTAssertNil(PushAlertEnvelope.from(userInfo: [
+      "tunn": [
+        "v": 1,
+        "id": first.id,
+        "room": first.roomID,
+        "node": first.nodeName,
+        "ct": first.ct,
+        "sig": first.sig,
+        "key": 123,
+      ] as [String: Any],
+    ]))
+
+    // Empty "key" decodes with empty keys and is rejected by openAlert.
+    let emptyKeyEnv = PushAlertEnvelope.from(userInfo: [
+      "tunn": [
+        "v": 1,
+        "id": first.id,
+        "room": first.roomID,
+        "node": first.nodeName,
+        "ct": first.ct,
+        "sig": first.sig,
+        "key": "",
+      ] as [String: Any],
+    ])
+    XCTAssertNotNil(emptyKeyEnv)
+    XCTAssertTrue(emptyKeyEnv?.keys.isEmpty == true)
+    if let emptyKeyEnv = emptyKeyEnv {
+      XCTAssertNil(openAlert(envelope: emptyKeyEnv, keychain: keychain))
+    }
+
+    // Unsupported version (v != 1) is rejected by openAlert.
+    let v2Env = PushAlertEnvelope.from(userInfo: [
+      "tunn": [
+        "v": 2,
+        "id": first.id,
+        "room": first.roomID,
+        "node": first.nodeName,
+        "ct": first.ct,
+        "sig": first.sig,
+        "key": validKey,
+      ] as [String: Any],
+    ])
+    XCTAssertEqual(v2Env?.v, 2)
+    if let v2Env = v2Env {
+      XCTAssertNil(openAlert(envelope: v2Env, keychain: keychain))
+    }
+
+    // Non-integer "v" fails decoding.
+    XCTAssertNil(PushAlertEnvelope.from(userInfo: [
+      "tunn": [
+        "v": "1",
+        "id": first.id,
+        "room": first.roomID,
+        "node": first.nodeName,
+        "ct": first.ct,
+        "sig": first.sig,
+        "key": validKey,
+      ] as [String: Any],
+    ]))
+
+    // Another recipient's singular "key" cannot unwrap the DEK.
+    if let otherKey = first.keys[otherFP] {
+      let wrongRecipEnv = try XCTUnwrap(PushAlertEnvelope.from(userInfo: [
+        "tunn": [
+          "v": 1,
+          "id": first.id,
+          "room": first.roomID,
+          "node": first.nodeName,
+          "ct": first.ct,
+          "sig": first.sig,
+          "key": otherKey,
+        ] as [String: Any],
+      ]))
+      XCTAssertNil(openAlert(envelope: wrongRecipEnv, keychain: keychain))
+    }
+
+    // Explicit null "keys" falls through to singular "key".
+    let nullKeysEnv = try XCTUnwrap(PushAlertEnvelope.from(userInfo: [
+      "tunn": [
+        "v": 1,
+        "id": first.id,
+        "room": first.roomID,
+        "node": first.nodeName,
+        "ct": first.ct,
+        "sig": first.sig,
+        "keys": NSNull(),
+        "key": validKey,
+      ] as [String: Any],
+    ]))
+    XCTAssertNotNil(openAlert(envelope: nullKeysEnv, keychain: keychain))
+  }
+
   func testOpenAlertDeduplicatesMsgAlreadyInSnippet() throws {
     let vectors = try loadVectors()
     let keychain = makeKeychain(from: vectors)

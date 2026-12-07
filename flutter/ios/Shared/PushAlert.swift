@@ -41,13 +41,101 @@ struct SharedPushKeychain: Codable, Equatable {
 }
 
 /// Sealed alert envelope carried inside APNs `userInfo["tunn"]`.
+///
+/// Production APNs pushes (`internal/push/apns.go`) trim the envelope to a
+/// single recipient and carry `"key": "<base64>"` alongside `"v": 1`.
+/// Multi-recipient envelopes (e.g. `testdata/envelopes/vectors.json`) carry
+/// `"keys": {<fp>: "<base64>"}`. Both forms decode into `keys`.
 struct PushAlertEnvelope: Codable, Equatable {
+  let v: Int?
   let room: String
   let node: String
   let id: String
   let ct: String
   let sig: String
   let keys: [String: String]
+
+  enum CodingKeys: String, CodingKey {
+    case v
+    case room
+    case node
+    case id
+    case ct
+    case sig
+    case keys
+    case key
+  }
+
+  init(
+    v: Int? = nil,
+    room: String,
+    node: String,
+    id: String,
+    ct: String,
+    sig: String,
+    keys: [String: String]
+  ) {
+    self.v = v
+    self.room = room
+    self.node = node
+    self.id = id
+    self.ct = ct
+    self.sig = sig
+    self.keys = keys
+  }
+
+  init(
+    v: Int? = 1,
+    room: String,
+    node: String,
+    id: String,
+    ct: String,
+    sig: String,
+    key: String
+  ) {
+    self.v = v
+    self.room = room
+    self.node = node
+    self.id = id
+    self.ct = ct
+    self.sig = sig
+    self.keys = key.isEmpty ? [:] : ["": key]
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    v = try container.decodeIfPresent(Int.self, forKey: .v)
+    room = try container.decode(String.self, forKey: .room)
+    node = try container.decode(String.self, forKey: .node)
+    id = try container.decode(String.self, forKey: .id)
+    ct = try container.decode(String.self, forKey: .ct)
+    sig = try container.decode(String.self, forKey: .sig)
+    if container.contains(.keys), try !container.decodeNil(forKey: .keys) {
+      keys = try container.decode([String: String].self, forKey: .keys)
+    } else if container.contains(.key), try !container.decodeNil(forKey: .key) {
+      let single = try container.decode(String.self, forKey: .key)
+      keys = single.isEmpty ? [:] : ["": single]
+    } else {
+      throw DecodingError.keyNotFound(
+        CodingKeys.key,
+        DecodingError.Context(
+          codingPath: container.codingPath,
+          debugDescription: "Missing wrapped DEK (`key` or `keys`)"
+        )
+      )
+    }
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encodeIfPresent(v, forKey: .v)
+    try container.encode(room, forKey: .room)
+    try container.encode(node, forKey: .node)
+    try container.encode(id, forKey: .id)
+    try container.encode(ct, forKey: .ct)
+    try container.encode(sig, forKey: .sig)
+    try container.encode(keys, forKey: .keys)
+  }
 
   static func from(userInfo: [AnyHashable: Any]) -> PushAlertEnvelope? {
     guard let raw = userInfo["tunn"] else { return nil }
@@ -499,7 +587,8 @@ func openAlert(
   envelope: PushAlertEnvelope,
   keychain: SharedPushKeychain
 ) -> PushAlertPresentation? {
-  guard !envelope.room.isEmpty,
+  guard (envelope.v == nil || envelope.v == 1),
+        !envelope.room.isEmpty,
         !envelope.node.isEmpty,
         !envelope.id.isEmpty,
         !envelope.ct.isEmpty,
