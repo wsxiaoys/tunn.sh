@@ -954,4 +954,103 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'controlled filter delegates changes to onFilterChanged and preserves value if switching to uncontrolled',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-done',
+              title: 'build-green',
+              status: AgentStatus(state: AgentState.done),
+              since: '2026-12-05T11:55:00Z',
+            ),
+          ],
+        ),
+      ]);
+      addTearDown(controller.dispose);
+
+      final entries = [
+        InboxEntry(
+          id: 'workstation-a:p-done:done:2026-12-05T11:55:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-done',
+          alertState: AgentState.done,
+          title: 'build-green',
+          since: '2026-12-05T11:55:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 55),
+          status: InboxItemStatus.read,
+        ),
+      ];
+
+      final requested = <InboxFilter>[];
+      Widget buildControlled({
+        required InboxFilter? filter,
+        required ValueChanged<InboxFilter>? onFilterChanged,
+      }) {
+        return MaterialApp(
+          home: InboxPage(
+            controller: controller,
+            hasOpenWork: () => false,
+            palette: AppPalette.catppuccin,
+            entries: entries,
+            onMarkRead: (_) {},
+            onMarkUnread: (_) {},
+            onMarkAllRead: () {},
+            onOpenItem: (_) {},
+            onOpenRoomTab: () {},
+            onOpenAppearance: () {},
+            onLock: () {},
+            onDisconnect: () {},
+            clock: () => fixedNow,
+            filter: filter,
+            onFilterChanged: onFilterChanged,
+          ),
+        );
+      }
+
+      await tester.pumpWidget(
+        buildControlled(
+          filter: InboxFilter.unread,
+          onFilterChanged: requested.add,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('All caught up'), findsOneWidget);
+
+      // Tapping All calls onFilterChanged without mutating internal state until parent updates.
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await tester.pumpAndSettle();
+      expect(requested, [InboxFilter.all]);
+      expect(find.text('All caught up'), findsOneWidget);
+
+      // Parent updates controlled filter to All -> read item is shown.
+      await tester.pumpWidget(
+        buildControlled(
+          filter: InboxFilter.all,
+          onFilterChanged: requested.add,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsOneWidget,
+      );
+
+      // Switching from controlled (All) to uncontrolled preserves All.
+      await tester.pumpWidget(
+        buildControlled(filter: null, onFilterChanged: null),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsOneWidget,
+      );
+    },
+  );
 }

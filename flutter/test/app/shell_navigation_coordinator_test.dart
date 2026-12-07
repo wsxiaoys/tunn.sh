@@ -3,6 +3,7 @@ import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
 import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
+import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -332,5 +333,197 @@ void main() {
     expect(session.isSwitchingTab, isTrue);
     await session.disconnect();
     expect(session.isSwitchingTab, isFalse);
+  });
+
+  group('transient inboxFilter', () {
+    Future<
+      ({
+        ShellNavigationCoordinator coordinator,
+        InAppAlertController alerts,
+        int Function() popToRootCalls,
+      })
+    >
+    createCoordinator({
+      List<RoomNode> nodes = const [RoomNode(name: 'mac', online: false)],
+    }) async {
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: RoomInfo(room: 'r1', self: 'me', nodes: nodes),
+        ),
+      );
+      addTearDown(roomController.dispose);
+      await roomController.init();
+
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final alerts = InAppAlertController();
+      addTearDown(alerts.dispose);
+
+      var popCalls = 0;
+      final coordinator = ShellNavigationCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        alertController: alerts,
+        isActive: () => true,
+        isUnlocked: () => true,
+        isTerminalOpen: () => false,
+        popToRoot: () => popCalls += 1,
+        popToTerminalRoute: () {},
+        openTerminal: (
+          _, {
+          String? initialTabId,
+          bool expectBlocked = false,
+          String? previewSnippet,
+          String? previewTimestamp,
+          AgentState? previewAlertState,
+        }) async {},
+        onTerminalTargetPrepared: () {},
+      );
+      addTearDown(coordinator.dispose);
+      return (
+        coordinator: coordinator,
+        alerts: alerts,
+        popToRootCalls: () => popCalls,
+      );
+    }
+
+    test('defaults to unread and notifies only on actual filter changes', () async {
+      final harness = await createCoordinator();
+      final coordinator = harness.coordinator;
+
+      var notifications = 0;
+      coordinator.addListener(() => notifications += 1);
+
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+
+      coordinator.setInboxFilter(InboxFilter.unread);
+      expect(notifications, 0);
+
+      coordinator.setInboxFilter(InboxFilter.all);
+      expect(coordinator.inboxFilter, InboxFilter.all);
+      expect(notifications, 1);
+
+      coordinator.setInboxFilter(InboxFilter.all);
+      expect(notifications, 1);
+
+      coordinator.resetInboxFilter();
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+      expect(notifications, 2);
+
+      coordinator.resetInboxFilter();
+      expect(notifications, 2);
+    });
+
+    test('selectTab resets filter on tab switch and on re-tapping Inbox', () async {
+      final harness = await createCoordinator();
+      final coordinator = harness.coordinator;
+
+      var notifications = 0;
+      coordinator.addListener(() => notifications += 1);
+
+      // Re-tapping Inbox while on All resets to Unread and notifies once.
+      coordinator.setInboxFilter(InboxFilter.all);
+      expect(notifications, 1);
+      coordinator.selectTab(0);
+      expect(coordinator.selectedTab, 0);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+      expect(notifications, 2);
+
+      // Re-tapping Inbox while already on Unread is a no-op.
+      coordinator.selectTab(0);
+      expect(notifications, 2);
+
+      // Switching from Inbox(All) to Room(1) resets to Unread.
+      coordinator.setInboxFilter(InboxFilter.all);
+      expect(notifications, 3);
+      coordinator.selectTab(1);
+      expect(coordinator.selectedTab, 1);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+      expect(notifications, 4);
+
+      // Switching from Inbox(All) to Browser(2) resets to Unread.
+      coordinator.selectTab(0);
+      coordinator.setInboxFilter(InboxFilter.all);
+      coordinator.selectTab(2);
+      expect(coordinator.selectedTab, 2);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+
+      // Even if filter were set while on another tab, entering Inbox resets it.
+      coordinator.setInboxFilter(InboxFilter.all);
+      coordinator.selectTab(0);
+      expect(coordinator.selectedTab, 0);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+    });
+
+    test('exitBrowserToHub resets filter from All to Unread', () async {
+      final harness = await createCoordinator();
+      final coordinator = harness.coordinator;
+
+      coordinator.setInboxFilter(InboxFilter.all);
+      coordinator.exitBrowserToHub();
+      expect(coordinator.selectedTab, 2);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+      expect(harness.popToRootCalls(), 1);
+
+      // Even if already on tab 2, exitBrowserToHub still resets filter.
+      coordinator.setInboxFilter(InboxFilter.all);
+      var notifications = 0;
+      coordinator.addListener(() => notifications += 1);
+      coordinator.exitBrowserToHub();
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+      expect(notifications, 1);
+      expect(harness.popToRootCalls(), 2);
+    });
+
+    test('navigateToInboxTab resets filter from another tab, on tab 0, via alert overflow, and via push tap fallback', () async {
+      final harness = await createCoordinator();
+      final coordinator = harness.coordinator;
+
+      var notifications = 0;
+      coordinator.addListener(() => notifications += 1);
+
+      // 1. Already on tab 0 with All -> resets and notifies.
+      coordinator.setInboxFilter(InboxFilter.all);
+      notifications = 0;
+      coordinator.navigateToInboxTab();
+      expect(coordinator.selectedTab, 0);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+      expect(notifications, 1);
+
+      // Already on tab 0 with Unread -> does not spuriously notify.
+      coordinator.navigateToInboxTab();
+      expect(notifications, 1);
+
+      // 2. From another tab -> switches to 0 and resets to Unread.
+      coordinator.selectTab(1);
+      coordinator.setInboxFilter(InboxFilter.all);
+      notifications = 0;
+      coordinator.navigateToInboxTab();
+      expect(coordinator.selectedTab, 0);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+      expect(notifications, 1);
+
+      // 3. Via handleAlertOverflow() while on All.
+      coordinator.setInboxFilter(InboxFilter.all);
+      coordinator.handleAlertOverflow();
+      expect(coordinator.selectedTab, 0);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+
+      // 4. Via push tap fallback (no terminal target / offline target) while on All.
+      coordinator.setInboxFilter(InboxFilter.all);
+      coordinator.handlePushTap(const PushTapPayload());
+      expect(coordinator.selectedTab, 0);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+
+      coordinator.setInboxFilter(InboxFilter.all);
+      coordinator.handlePushTap(
+        const PushTapPayload(node: 'mac', tab: 't-1', state: 'done'),
+      );
+      expect(coordinator.selectedTab, 0);
+      expect(coordinator.inboxFilter, InboxFilter.unread);
+    });
   });
 }

@@ -35,8 +35,13 @@ class InboxPage extends StatefulWidget {
     this.onDismissPushDeniedHint,
     this.clock = DateTime.now,
     this.initialFilter = InboxFilter.unread,
+    this.filter,
+    this.onFilterChanged,
     super.key,
-  });
+  }) : assert(
+         (filter == null) == (onFilterChanged == null),
+         'filter and onFilterChanged must be provided together',
+       );
 
   final RoomController controller;
   final bool Function() hasOpenWork;
@@ -64,8 +69,14 @@ class InboxPage extends StatefulWidget {
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
 
-  /// Initial filter tab (defaults to [InboxFilter.unread]).
+  /// Initial filter tab (defaults to [InboxFilter.unread]) when uncontrolled.
   final InboxFilter initialFilter;
+
+  /// Optional controlled filter tab paired with [onFilterChanged].
+  final InboxFilter? filter;
+
+  /// Called when the user switches the filter tab in controlled mode.
+  final ValueChanged<InboxFilter>? onFilterChanged;
 
   @override
   State<InboxPage> createState() => _InboxPageState();
@@ -74,10 +85,20 @@ class InboxPage extends StatefulWidget {
 class _InboxPageState extends State<InboxPage> {
   late InboxFilter _filter;
 
+  InboxFilter get _effectiveFilter => widget.filter ?? _filter;
+
   @override
   void initState() {
     super.initState();
-    _filter = widget.initialFilter;
+    _filter = widget.filter ?? widget.initialFilter;
+  }
+
+  @override
+  void didUpdateWidget(covariant InboxPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.filter == null && oldWidget.filter != null) {
+      _filter = oldWidget.filter!;
+    }
   }
 
   @override
@@ -150,7 +171,7 @@ class _InboxPageState extends State<InboxPage> {
     }
 
     final colorScheme = Theme.of(context).colorScheme;
-    final visibleItems = projection.itemsFor(_filter);
+    final visibleItems = projection.itemsFor(_effectiveFilter);
     final now = widget.clock();
     final deniedHint = widget.showPushDeniedHint
         ? _PushDeniedHintBanner(
@@ -164,11 +185,15 @@ class _InboxPageState extends State<InboxPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _InboxFilterBar(
-          selected: _filter,
+          selected: _effectiveFilter,
           unreadCount: projection.unreadCount,
           onSelected: (next) {
-            if (_filter != next) {
-              setState(() => _filter = next);
+            if (_effectiveFilter != next) {
+              if (widget.onFilterChanged != null) {
+                widget.onFilterChanged!(next);
+              } else {
+                setState(() => _filter = next);
+              }
             }
           },
         ),
@@ -201,7 +226,7 @@ class _InboxPageState extends State<InboxPage> {
                     child: header,
                   ),
                   _InboxEmptyState(
-                    filter: _filter,
+                    filter: _effectiveFilter,
                     workingCount: projection.workingCount,
                     idleCount: projection.idleCount,
                     onOpenRoomTab: widget.onOpenRoomTab,
@@ -263,7 +288,7 @@ class _InboxPageState extends State<InboxPage> {
           for (final item in visibleItems) ...[
             _InboxEntryRow(
               item: item,
-              filter: _filter,
+              filter: _effectiveFilter,
               palette: widget.palette,
               now: now,
               onTap: () => widget.onOpenItem(item),
