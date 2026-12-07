@@ -59,7 +59,6 @@ class TerminalSessionController extends ChangeNotifier {
       isConnected: () => isConnected,
       getAux: () => _aux,
       onNotifyStatus: _notifyStatus,
-      writeTerminal: terminal.write,
       onCwdChanged: _schedulePrefetch,
       emitEvent: _emit,
       snapshotAgents: snapshotAgents,
@@ -217,6 +216,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// unavailable on the active connection.
   bool get isCtrlDegraded =>
       _ctrl.ctrlDegraded || (isConnected && _aux == null && muxer.isEmpty);
+
+  /// Whether a degraded control channel should be surfaced as a transient
+  /// non-destructive banner over the terminal.
+  bool get showCtrlDegradedNotice => _ctrl.showCtrlDegradedNotice;
 
   /// The latest user-facing tab action failure message, or null when the last
   /// tab action succeeded (or was cleared).

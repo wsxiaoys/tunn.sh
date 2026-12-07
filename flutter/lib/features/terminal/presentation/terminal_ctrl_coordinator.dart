@@ -20,7 +20,6 @@ class TerminalCtrlCoordinator {
     required this._isConnected,
     required this._getAux,
     required this._onNotifyStatus,
-    required this._writeTerminal,
     required this._onCwdChanged,
     required this._emitEvent,
     List<RoomAgent> snapshotAgents = const [],
@@ -36,7 +35,6 @@ class TerminalCtrlCoordinator {
   final bool Function() _isConnected;
   final SshSessionAux? Function() _getAux;
   final VoidCallback _onNotifyStatus;
-  final void Function(String) _writeTerminal;
   final void Function(String cwd) _onCwdChanged;
   final void Function(String kind, Map<String, Object?> fields) _emitEvent;
 
@@ -63,7 +61,6 @@ class TerminalCtrlCoordinator {
   List<TermHarness> _harnesses = const [];
   bool _hasLiveState = false;
   bool _ctrlDegraded = false;
-  bool _warnedCtrlDegraded = false;
   String? _tabActionFailure;
   List<TerminalTab>? _preOptimisticTabs;
   Timer? _stateTimer;
@@ -126,6 +123,15 @@ class TerminalCtrlCoordinator {
   bool get isCtrlDegraded =>
       _ctrlDegraded || (_isConnected() && _getAux() == null && muxer.isEmpty);
 
+  /// Whether a degraded control channel should be surfaced as a transient
+  /// terminal banner. True only while connected and once this session is
+  /// known to have control-channel features (live state, a muxer, or room
+  /// snapshot tabs), so plain SSH hosts without `tunn.ctrl:0` stay quiet.
+  bool get showCtrlDegradedNotice =>
+      _isConnected() &&
+      isCtrlDegraded &&
+      (_hasLiveState || _snapshotTabs.isNotEmpty || _muxer.isNotEmpty);
+
   String? get tabActionFailure => _tabActionFailure;
 
   List<TerminalTab> get tabs => isUsingSnapshotTabs ? _snapshotTabs : _tabs;
@@ -185,14 +191,14 @@ class TerminalCtrlCoordinator {
       return;
     }
     final wasUsing = isUsingSnapshotTabs;
+    final wasShowingNotice = showCtrlDegradedNotice;
     _snapshotTabs = next;
-    if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
-      _maybeWarnCtrlDegraded();
-    }
     if (isUsingSnapshotTabs) {
       _emitStateApplied();
     }
-    if (wasUsing || isUsingSnapshotTabs) {
+    if (wasUsing ||
+        isUsingSnapshotTabs ||
+        wasShowingNotice != showCtrlDegradedNotice) {
       _onNotifyStatus();
     }
   }
@@ -480,13 +486,9 @@ class TerminalCtrlCoordinator {
   void prepareForConnected() {
     _hasLiveState = false;
     _ctrlDegraded = _getAux() == null;
-    _warnedCtrlDegraded = false;
     _tabActionFailure = null;
-    if (_ctrlDegraded && _snapshotTabs.isNotEmpty) {
-      _maybeWarnCtrlDegraded();
-      if (isUsingSnapshotTabs) {
-        _emitStateApplied();
-      }
+    if (_ctrlDegraded && _snapshotTabs.isNotEmpty && isUsingSnapshotTabs) {
+      _emitStateApplied();
     }
   }
 
@@ -575,32 +577,19 @@ class TerminalCtrlCoordinator {
     _harnesses = const [];
     _hasLiveState = false;
     _ctrlDegraded = false;
-    _warnedCtrlDegraded = false;
     _tabActionFailure = null;
   }
 
   void _markCtrlDegraded() {
     final wasDegraded = _ctrlDegraded;
     final wasUsingSnapshot = isUsingSnapshotTabs;
+    final wasShowingNotice = showCtrlDegradedNotice;
     _ctrlDegraded = true;
-    _maybeWarnCtrlDegraded();
     if (!wasUsingSnapshot && isUsingSnapshotTabs) {
       _emitStateApplied();
     }
-    if (!wasDegraded) {
+    if (!wasDegraded || wasShowingNotice != showCtrlDegradedNotice) {
       _onNotifyStatus();
-    }
-  }
-
-  void _maybeWarnCtrlDegraded() {
-    if (_warnedCtrlDegraded || _disposed) {
-      return;
-    }
-    if (_hasLiveState || _snapshotTabs.isNotEmpty || _muxer.isNotEmpty) {
-      _warnedCtrlDegraded = true;
-      _writeTerminal(
-        '\r\n[control channel unavailable: tab controls degraded; retrying]\r\n',
-      );
     }
   }
 
@@ -611,18 +600,14 @@ class TerminalCtrlCoordinator {
     if (_disposed) {
       return;
     }
-    final (phrase, verb) = switch (action) {
-      TerminalTabAction.select => ('Could not switch tab', 'tab switch'),
-      TerminalTabAction.newTab => ('Could not create tab', 'new tab'),
-      TerminalTabAction.close => ('Could not close tab', 'close tab'),
+    final phrase = switch (action) {
+      TerminalTabAction.select => 'Could not switch tab',
+      TerminalTabAction.newTab => 'Could not create tab',
+      TerminalTabAction.close => 'Could not close tab',
     };
     _tabActionFailure = ctrlUnavailable
         ? '$phrase: control channel unavailable'
         : '$phrase.';
-    final line = ctrlUnavailable
-        ? '\r\n[$verb failed: control channel unavailable]\r\n'
-        : '\r\n[$verb failed]\r\n';
-    _writeTerminal(line);
     _onNotifyStatus();
   }
 
@@ -721,7 +706,6 @@ class TerminalCtrlCoordinator {
     }
     if (_ctrlDegraded) {
       _ctrlDegraded = false;
-      _warnedCtrlDegraded = false;
       changed = true;
     }
     if (_tabActionFailure != null) {

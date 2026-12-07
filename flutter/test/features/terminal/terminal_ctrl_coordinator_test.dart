@@ -56,7 +56,6 @@ void main() {
     final aux = _FakeCtrlAux();
     var notifications = 0;
     final events = <String>[];
-    final writes = <String>[];
     final branchResolver = RemoteGitBranchResolver(
       onBranchChanged: () => notifications += 1,
     );
@@ -68,7 +67,6 @@ void main() {
       isConnected: () => true,
       getAux: () => aux,
       onNotifyStatus: () => notifications += 1,
-      writeTerminal: writes.add,
       onCwdChanged: (_) {},
       emitEvent: (kind, _) => events.add(kind),
       snapshotAgents: const [
@@ -82,6 +80,7 @@ void main() {
     );
 
     expect(coordinator.isUsingSnapshotTabs, isTrue);
+    expect(coordinator.showCtrlDegradedNotice, isFalse);
     expect(coordinator.tabs.map((t) => t.id), ['t1']);
 
     // Poll returns null -> degraded, still using snapshot tabs.
@@ -92,7 +91,7 @@ void main() {
 
     expect(coordinator.isCtrlDegraded, isTrue);
     expect(coordinator.isUsingSnapshotTabs, isTrue);
-    expect(writes.any((w) => w.contains('control channel unavailable')), isTrue);
+    expect(coordinator.showCtrlDegradedNotice, isTrue);
 
     // Live state arrives -> exits degraded and snapshot fallback.
     aux.nextState = const TermState(
@@ -107,10 +106,99 @@ void main() {
 
     expect(coordinator.isCtrlDegraded, isFalse);
     expect(coordinator.isUsingSnapshotTabs, isFalse);
+    expect(coordinator.showCtrlDegradedNotice, isFalse);
     expect(coordinator.muxer, 'herdr');
     expect(coordinator.tabs.map((t) => t.id), ['live-1']);
     expect(coordinator.cwd, '/work');
     expect(events, contains('state_applied'));
+
+    coordinator.dispose();
+  });
+
+  test('showCtrlDegradedNotice stays false for plain hosts without live state, muxer, or snapshot tabs', () async {
+    final aux = _FakeCtrlAux()..nextState = null;
+    var connected = true;
+    var notifications = 0;
+    final coordinator = TerminalCtrlCoordinator(
+      statePollInterval: const Duration(minutes: 5),
+      cpuWarmupDelay: const Duration(minutes: 5),
+      switchRedrawGrace: const Duration(milliseconds: 50),
+      branchResolver: RemoteGitBranchResolver(onBranchChanged: () {}),
+      isConnected: () => connected,
+      getAux: () => aux,
+      onNotifyStatus: () => notifications += 1,
+      onCwdChanged: (_) {},
+      emitEvent: (_, _) {},
+    );
+
+    coordinator.prepareForConnected();
+    coordinator.startPolling();
+    await Future<void>.delayed(Duration.zero);
+
+    expect(coordinator.isCtrlDegraded, isTrue);
+    expect(coordinator.showCtrlDegradedNotice, isFalse);
+
+    // Once room snapshot tabs arrive while degraded, the notice activates and notifies.
+    final notificationsBefore = notifications;
+    coordinator.updateSnapshotAgents(const [
+      RoomAgent(
+        tab: 't1',
+        title: 'agent-1',
+        app: 'claude',
+        status: AgentStatus(state: AgentState.working),
+      ),
+    ]);
+    expect(coordinator.showCtrlDegradedNotice, isTrue);
+    expect(notifications, greaterThan(notificationsBefore));
+
+    // Disconnecting hides the notice.
+    connected = false;
+    expect(coordinator.showCtrlDegradedNotice, isFalse);
+
+    coordinator.dispose();
+  });
+
+  test('showCtrlDegradedNotice transitions false -> true -> false around live ctrl outage and recovery', () async {
+    final aux = _FakeCtrlAux()
+      ..nextState = const TermState(
+        cwd: '/work',
+        muxer: 'herdr',
+        tabs: [TerminalTab(id: '1', title: 'claude', active: true)],
+      );
+    final coordinator = TerminalCtrlCoordinator(
+      statePollInterval: const Duration(minutes: 5),
+      cpuWarmupDelay: const Duration(minutes: 5),
+      switchRedrawGrace: const Duration(milliseconds: 50),
+      branchResolver: RemoteGitBranchResolver(onBranchChanged: () {}),
+      isConnected: () => true,
+      getAux: () => aux,
+      onNotifyStatus: () {},
+      onCwdChanged: (_) {},
+      emitEvent: (_, _) {},
+    );
+
+    coordinator.prepareForConnected();
+    coordinator.startPolling();
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinator.showCtrlDegradedNotice, isFalse);
+
+    // Control channel poll fails after live state was established -> notice shows.
+    aux.nextState = null;
+    coordinator.refreshState();
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinator.isCtrlDegraded, isTrue);
+    expect(coordinator.showCtrlDegradedNotice, isTrue);
+
+    // Control channel recovers -> notice clears automatically.
+    aux.nextState = const TermState(
+      cwd: '/work',
+      muxer: 'herdr',
+      tabs: [TerminalTab(id: '1', title: 'claude', active: true)],
+    );
+    coordinator.refreshState();
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinator.isCtrlDegraded, isFalse);
+    expect(coordinator.showCtrlDegradedNotice, isFalse);
 
     coordinator.dispose();
   });
@@ -137,7 +225,6 @@ void main() {
       isConnected: () => true,
       getAux: () => aux,
       onNotifyStatus: () {},
-      writeTerminal: (_) {},
       onCwdChanged: (_) {},
       emitEvent: (_, _) {},
     );
@@ -173,7 +260,6 @@ void main() {
       isConnected: () => true,
       getAux: () => aux,
       onNotifyStatus: () {},
-      writeTerminal: (_) {},
       onCwdChanged: (_) {},
       emitEvent: (_, _) {},
     );
@@ -207,7 +293,6 @@ void main() {
       isConnected: () => true,
       getAux: () => aux,
       onNotifyStatus: () {},
-      writeTerminal: (_) {},
       onCwdChanged: (_) {},
       emitEvent: (_, _) {},
     );
@@ -252,7 +337,6 @@ void main() {
       isConnected: () => true,
       getAux: () => aux,
       onNotifyStatus: () {},
-      writeTerminal: (_) {},
       onCwdChanged: notifiedCwds.add,
       emitEvent: (_, _) {},
     );

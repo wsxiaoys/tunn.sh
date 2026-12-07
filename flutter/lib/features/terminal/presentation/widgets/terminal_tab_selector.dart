@@ -192,6 +192,15 @@ class TerminalTabSwipeDetector extends StatelessWidget {
   /// The fling speed (logical px/s) a swipe needs to switch tabs.
   static const double minVelocity = 250;
 
+  Future<void> _handleSwipe(BuildContext context, int offset) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    session.clearTabActionFailure();
+    final ok = await session.selectAdjacentTab(offset);
+    if (!ok && session.tabActionFailure != null) {
+      showTunnToastForMessenger(messenger, session.tabActionFailure!);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (session.tabs.length < 2 || !session.hasTabs) {
@@ -205,7 +214,7 @@ class TerminalTabSwipeDetector extends StatelessWidget {
           return;
         }
         unawaited(HapticFeedback.selectionClick());
-        unawaited(session.selectAdjacentTab(velocity < 0 ? 1 : -1));
+        unawaited(_handleSwipe(context, velocity < 0 ? 1 : -1));
       },
       child: child,
     );

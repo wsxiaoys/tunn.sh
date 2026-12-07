@@ -17,6 +17,7 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
@@ -563,6 +564,21 @@ class _TerminalPageState extends State<TerminalPage> {
                   ),
                 ),
               ),
+              TerminalOverlayCtrlDegradedBanner(:final usingSnapshotTabs) =>
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: TunnTransientBanner(
+                    child: IgnorePointer(
+                      child: TerminalCtrlDegradedNotice(
+                        palette: palette,
+                        brightness: brightness,
+                        usingSnapshotTabs: usingSnapshotTabs,
+                      ),
+                    ),
+                  ),
+                ),
               TerminalOverlayDisconnected(
                 :final isReconnecting,
                 :final failed,
