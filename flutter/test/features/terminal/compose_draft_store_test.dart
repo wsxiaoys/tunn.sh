@@ -339,5 +339,99 @@ void main() {
         expect(store.draftFor('host-1:tab-1'), 'typed before hydration');
       },
     );
+
+    test(
+      'pre-load migrateDraft yields to existing disk draft on load completion',
+      () async {
+        final gate = Completer<Map<String, String>>();
+        final repo = _GatedDraftRepository()..loadGate = gate;
+        final store = ComposeDraftStore(
+          repository: repo,
+          debounceDuration: const Duration(milliseconds: 50),
+        );
+        addTearDown(store.dispose);
+
+        final loadFuture = store.load();
+        store.setDraft('host-1:', 'brief');
+        final migrated = store.migrateDraft(
+          fromScopeKey: 'host-1:',
+          toScopeKey: 'host-1:tab-1',
+          liveText: 'brief',
+        );
+        expect(migrated, isTrue);
+
+        gate.complete(<String, String>{
+          'host-1:tab-1': 'saved disk draft',
+          'host-1:tab-2': 'other tab',
+        });
+        await loadFuture;
+
+        expect(store.draftFor('host-1:tab-1'), 'saved disk draft');
+        expect(store.draftFor('host-1:tab-2'), 'other tab');
+        expect(store.draftFor('host-1:'), isNull);
+      },
+    );
+
+    test(
+      'pre-load migrateDraft keeps migrated text when disk has no target draft',
+      () async {
+        final gate = Completer<Map<String, String>>();
+        final repo = _GatedDraftRepository()..loadGate = gate;
+        final store = ComposeDraftStore(repository: repo);
+        addTearDown(store.dispose);
+
+        final loadFuture = store.load();
+        store.migrateDraft(
+          fromScopeKey: 'host-1:',
+          toScopeKey: 'host-1:tab-1',
+          liveText: 'typed early',
+        );
+
+        gate.complete(<String, String>{'host-1:tab-2': 'other tab'});
+        await loadFuture;
+
+        expect(store.draftFor('host-1:tab-1'), 'typed early');
+        expect(store.draftFor('host-1:tab-2'), 'other tab');
+      },
+    );
+
+    test('clear notifies listeners synchronously and stops after removal', () async {
+      final store = ComposeDraftStore();
+      addTearDown(store.dispose);
+
+      var calls = 0;
+      void listener() => calls += 1;
+      store.addClearListener(listener);
+
+      store.setDraft('host-1:t1', 'secret');
+      await store.clear();
+      expect(calls, 1);
+
+      store.removeClearListener(listener);
+      await store.clear();
+      expect(calls, 1);
+    });
+
+    test(
+      'removeDraft before load avoids unnecessary save when key absent on disk',
+      () async {
+        final gate = Completer<Map<String, String>>();
+        final repo = _GatedDraftRepository()..loadGate = gate;
+        final store = ComposeDraftStore(
+          repository: repo,
+          debounceDuration: const Duration(milliseconds: 30),
+        );
+        addTearDown(store.dispose);
+
+        final loadFuture = store.load();
+        store.removeDraft('host-1:');
+        gate.complete(<String, String>{'host-1:tab-1': 'kept'});
+        await loadFuture;
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+
+        expect(repo.saveCalls, 0);
+        expect(store.draftFor('host-1:tab-1'), 'kept');
+      },
+    );
   });
 }

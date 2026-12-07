@@ -27,7 +27,10 @@ class ComposeDraftStore {
   final LinkedHashMap<String, String> _drafts = LinkedHashMap<String, String>();
   final LinkedHashMap<String, String> _setBeforeLoad =
       LinkedHashMap<String, String>();
+  final LinkedHashMap<String, String> _migratedBeforeLoad =
+      LinkedHashMap<String, String>();
   final Set<String> _removedBeforeLoad = <String>{};
+  final List<void Function()> _clearListeners = <void Function()>[];
   bool _clearedBeforeLoad = false;
 
   bool _loaded;
@@ -41,6 +44,16 @@ class ComposeDraftStore {
   bool get isLoaded => _loaded;
 
   Map<String, String> get drafts => Map<String, String>.unmodifiable(_drafts);
+
+  void addClearListener(void Function() listener) {
+    if (!_clearListeners.contains(listener)) {
+      _clearListeners.add(listener);
+    }
+  }
+
+  void removeClearListener(void Function() listener) {
+    _clearListeners.remove(listener);
+  }
 
   /// Truncates [text] so its UTF-8 encoding does not exceed [maxBytes] without
   /// splitting multi-byte characters or UTF-16 surrogate pairs.
@@ -91,13 +104,19 @@ class ComposeDraftStore {
     } catch (_) {
       disk = const <String, String>{};
     }
+    var removedFromDisk = false;
     if (!_clearedBeforeLoad) {
       final merged = <String, String>{};
       for (final entry in disk.entries) {
         final key = entry.key;
-        if (key.isEmpty ||
-            _removedBeforeLoad.contains(key) ||
-            _setBeforeLoad.containsKey(key)) {
+        if (key.isEmpty) {
+          continue;
+        }
+        if (_removedBeforeLoad.contains(key)) {
+          removedFromDisk = true;
+          continue;
+        }
+        if (_setBeforeLoad.containsKey(key)) {
           continue;
         }
         final clamped = truncateUtf8(entry.value, maxEntryBytes);
@@ -106,6 +125,14 @@ class ComposeDraftStore {
         }
         merged.remove(key);
         merged[key] = clamped;
+      }
+      // Pre-load migrations only fill scopes that had no saved draft on disk,
+      // so an existing persisted draft for the hydrated tab is never lost.
+      for (final entry in _migratedBeforeLoad.entries) {
+        if (!merged.containsKey(entry.key) &&
+            !_setBeforeLoad.containsKey(entry.key)) {
+          merged[entry.key] = entry.value;
+        }
       }
       for (final entry in _setBeforeLoad.entries) {
         merged.remove(entry.key);
@@ -119,7 +146,11 @@ class ComposeDraftStore {
     _loaded = true;
     _clearedBeforeLoad = false;
     _setBeforeLoad.clear();
+    _migratedBeforeLoad.clear();
     _removedBeforeLoad.clear();
+    if (removedFromDisk && !_dirty && !_disposed) {
+      _markDirtyAndScheduleFlush();
+    }
   }
 
   /// Returns the current draft for [scopeKey], or null if none is stored.
@@ -146,6 +177,7 @@ class ComposeDraftStore {
     _evictOverflow();
     if (!_loaded) {
       _removedBeforeLoad.remove(scopeKey);
+      _migratedBeforeLoad.remove(scopeKey);
       _setBeforeLoad.remove(scopeKey);
       _setBeforeLoad[scopeKey] = clamped;
     }
@@ -160,9 +192,10 @@ class ComposeDraftStore {
     final existed = _drafts.remove(scopeKey) != null;
     if (!_loaded) {
       _setBeforeLoad.remove(scopeKey);
+      _migratedBeforeLoad.remove(scopeKey);
       _removedBeforeLoad.add(scopeKey);
     }
-    if (!existed && _loaded) {
+    if (!existed) {
       return;
     }
     _markDirtyAndScheduleFlush();
@@ -196,10 +229,12 @@ class ComposeDraftStore {
     _evictOverflow();
     if (!_loaded) {
       _setBeforeLoad.remove(fromScopeKey);
+      _migratedBeforeLoad.remove(fromScopeKey);
       _removedBeforeLoad.add(fromScopeKey);
       _removedBeforeLoad.remove(toScopeKey);
       _setBeforeLoad.remove(toScopeKey);
-      _setBeforeLoad[toScopeKey] = clamped;
+      _migratedBeforeLoad.remove(toScopeKey);
+      _migratedBeforeLoad[toScopeKey] = clamped;
     }
     _markDirtyAndScheduleFlush();
     return true;
@@ -214,6 +249,7 @@ class ComposeDraftStore {
     final existed = _drafts.remove(scopeKey) != null;
     if (!_loaded) {
       _setBeforeLoad.remove(scopeKey);
+      _migratedBeforeLoad.remove(scopeKey);
       _removedBeforeLoad.add(scopeKey);
     }
     if (!existed && _loaded && !_dirty) {
@@ -262,10 +298,14 @@ class ComposeDraftStore {
     if (!_loaded) {
       _clearedBeforeLoad = true;
       _setBeforeLoad.clear();
+      _migratedBeforeLoad.clear();
       _removedBeforeLoad.clear();
     }
     _mutationVersion++;
     _dirty = false;
+    for (final listener in List<void Function()>.of(_clearListeners)) {
+      listener();
+    }
     final repo = _repository;
     if (repo == null) {
       return Future<void>.value();
@@ -277,6 +317,7 @@ class ComposeDraftStore {
     if (_disposed) {
       return;
     }
+    _clearListeners.clear();
     if (_dirty) {
       unawaited(
         flush().then<void>((_) {}, onError: (Object _, StackTrace _) {}),

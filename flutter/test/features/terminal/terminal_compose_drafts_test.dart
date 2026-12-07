@@ -42,10 +42,16 @@ class _NoopWakelock extends WakelockPlusPlatformInterface {
 
 class _TabbedAuxSession extends TrackableTerminalSession
     implements SshSessionAux {
-  _TabbedAuxSession({required this.state, this.fetchGate, this.sftp});
+  _TabbedAuxSession({
+    required this.state,
+    this.fetchGate,
+    this.newTabGate,
+    this.sftp,
+  });
 
   TermState? state;
   Completer<TermState?>? fetchGate;
+  Completer<TermState?>? newTabGate;
   final SftpSession? sftp;
 
   @override
@@ -84,6 +90,13 @@ class _TabbedAuxSession extends TrackableTerminalSession
             ),
         ],
       );
+    } else if (action == TerminalTabAction.newTab) {
+      final gate = newTabGate;
+      if (gate != null) {
+        final resolved = await gate.future;
+        state = resolved;
+        return resolved;
+      }
     }
     return state;
   }
@@ -185,9 +198,8 @@ void main() {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
 
-      final session = _TabbedAuxSession(state: _twoTabState());
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       addTearDown(workspace.dispose);
       final host = buildHost('workstation-a');
@@ -400,6 +412,315 @@ void main() {
 
       expect(composeController(tester).text, 'saved tab draft');
       expect(draftStore.draftFor('host-1:tab-1'), 'saved tab draft');
+      // Transient hostId: scope must be dropped so it cannot linger as a zombie.
+      expect(draftStore.draftFor('host-1:'), isNull);
+    },
+  );
+
+  testWidgets(
+    'pre-load hydration yields to existing disk draft once cold load finishes',
+    (tester) async {
+      final kv = MemoryKvStore();
+      final baseRepo = KvComposeDraftRepository(kv);
+      await baseRepo.save(<String, String>{
+        'host-1:tab-1': 'saved tab draft',
+      });
+      final loadGate = Completer<void>();
+      final draftStore = ComposeDraftStore(
+        repository: _DelayedLoadDraftRepository(baseRepo, loadGate),
+      );
+      addTearDown(draftStore.dispose);
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final fetchGate = Completer<TermState?>();
+      final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('host-1'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: draftStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Type while both TermState and disk load are still pending.
+      await tester.enterText(find.byType(TextField), 'brief');
+      await tester.pump();
+
+      // TermState arrives before disk load completes.
+      fetchGate.complete(_twoTabState());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(composeController(tester).text, 'brief');
+
+      // Disk load completes and restores the existing saved draft for tab-1.
+      loadGate.complete();
+      await tester.pump();
+      await tester.pump();
+
+      expect(composeController(tester).text, 'saved tab draft');
+      expect(draftStore.draftFor('host-1:tab-1'), 'saved tab draft');
+      expect(draftStore.draftFor('host-1:'), isNull);
+    },
+  );
+
+  testWidgets(
+    'optimistic newTab placeholder migrates live text when real tab ID lands',
+    (tester) async {
+      final kv = MemoryKvStore();
+      final draftStore = ComposeDraftStore(
+        repository: KvComposeDraftRepository(kv),
+      );
+      addTearDown(draftStore.dispose);
+      await draftStore.load();
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final newTabGate = Completer<TermState?>();
+      final session = _TabbedAuxSession(
+        state: _twoTabState(),
+        newTabGate: newTabGate,
+      );
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      final ctrl = workspace.open(buildHost('host-1'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: draftStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.enterText(find.byType(TextField), 'tab 1 draft');
+      await tester.pump();
+
+      // Create a new tab: optimistic placeholder tab activates immediately.
+      final newTabFuture = ctrl.newTab();
+      await tester.pump();
+      expect(ctrl.effectiveActiveTabId, startsWith('tunn-pending-tab:'));
+      expect(composeController(tester).text, '');
+
+      // Type while the remote newTab RPC is still in flight.
+      await tester.enterText(find.byType(TextField), 'npm test');
+      await tester.pump();
+
+      // Real tab ID lands -> draft migrates seamlessly and placeholder is dropped.
+      newTabGate.complete(
+        const TermState(
+          cwd: '/home/u',
+          muxer: 'rex',
+          tabs: [
+            TerminalTab(id: 'tab-1', title: 'one'),
+            TerminalTab(id: 'tab-2', title: 'two'),
+            TerminalTab(id: 'tab-3', title: 'three', active: true),
+          ],
+        ),
+      );
+      await newTabFuture;
+      await tester.pump();
+
+      expect(composeController(tester).text, 'npm test');
+      expect(draftStore.draftFor('host-1:tab-3'), 'npm test');
+      expect(draftStore.draftFor('host-1:tab-1'), 'tab 1 draft');
+      expect(
+        draftStore.drafts.keys.where((k) => k.contains('tunn-pending-tab:')),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets(
+    'disconnect and reconnect preserve compose text without wiping or losing edits',
+    (tester) async {
+      final kv = MemoryKvStore();
+      final repo = KvComposeDraftRepository(kv);
+      final draftStore = ComposeDraftStore(repository: repo);
+      addTearDown(draftStore.dispose);
+      await draftStore.load();
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final workspace = TerminalWorkspaceController(
+        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
+      );
+      addTearDown(workspace.dispose);
+      final ctrl = workspace.open(buildHost('host-1'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: draftStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.enterText(find.byType(TextField), 'git commit -m "wip"');
+      await tester.pump();
+
+      // Disconnect clears TermState tabs (effectiveActiveTabId -> null), but
+      // the compose bar must stay anchored on host-1:tab-1 without wiping.
+      await tester.runAsync(ctrl.disconnect);
+      await tester.pump();
+      expect(ctrl.effectiveActiveTabId, isNull);
+      expect(composeController(tester).text, 'git commit -m "wip"');
+
+      // Typing while disconnected updates the anchored tab-1 draft directly.
+      await tester.enterText(find.byType(TextField), 'git commit -m "wip2"');
+      await tester.pump();
+      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip2"');
+      expect(draftStore.draftFor('host-1:'), isNull);
+
+      // Reconnecting restores tab-1 without flickering or losing the edit.
+      await tester.runAsync(ctrl.reconnect);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(ctrl.effectiveActiveTabId, 'tab-1');
+      expect(composeController(tester).text, 'git commit -m "wip2"');
+      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip2"');
+    },
+  );
+
+  testWidgets(
+    'clear while TerminalPage is open immediately clears field and never resurrects draft',
+    (tester) async {
+      final kv = MemoryKvStore();
+      final repo = KvComposeDraftRepository(kv);
+      final draftStore = ComposeDraftStore(repository: repo);
+      addTearDown(draftStore.dispose);
+      await draftStore.load();
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final sessionA = _TabbedAuxSession(state: _twoTabState());
+      final sessionB = _TabbedAuxSession(state: _twoTabState());
+      final workspace = TerminalWorkspaceController(
+        _PerHostTerminalRepository({'box-a': sessionA, 'box-b': sessionB}),
+      );
+      addTearDown(workspace.dispose);
+      final ctrlA = workspace.open(buildHost('box-a'));
+      final ctrlB = workspace.open(buildHost('box-b'));
+      workspace.activate(ctrlA);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: draftStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.enterText(find.byType(TextField), 'top secret token');
+      await tester.pump();
+      await draftStore.flush();
+      expect(await repo.load(), isNotEmpty);
+
+      // Clear while TerminalPage is still mounted (e.g. room disconnect).
+      await draftStore.clear();
+      await tester.pump();
+      expect(composeController(tester).text, '');
+
+      // Switching sessions and disposing must NOT resurrect the cleared draft.
+      workspace.activate(ctrlB);
+      await tester.pump();
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+
+      expect(draftStore.drafts, isEmpty);
+      expect(await kv.read(KvComposeDraftRepository.storageKey), isNull);
+    },
+  );
+
+  testWidgets(
+    'non-muxer host persists and restores draft under hostId: scope across reopen',
+    (tester) async {
+      final kv = MemoryKvStore();
+      final repo = KvComposeDraftRepository(kv);
+      final firstStore = ComposeDraftStore(repository: repo);
+      addTearDown(firstStore.dispose);
+      await firstStore.load();
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final session = TrackableTerminalSession();
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('plain-host'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: firstStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.enterText(find.byType(TextField), 'ls -la /var/log');
+      await tester.pump();
+
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+      expect(await repo.load(), <String, String>{
+        'plain-host:': 'ls -la /var/log',
+      });
+
+      final secondStore = ComposeDraftStore(repository: repo);
+      addTearDown(secondStore.dispose);
+      await secondStore.load();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: secondStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(composeController(tester).text, 'ls -la /var/log');
     },
   );
 
@@ -415,9 +736,8 @@ void main() {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
 
-      final session = _TabbedAuxSession(state: _twoTabState());
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));
@@ -468,9 +788,8 @@ void main() {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
 
-      final session = _TabbedAuxSession(state: _twoTabState());
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));
@@ -616,9 +935,8 @@ void main() {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
 
-      final session = _TabbedAuxSession(state: _twoTabState());
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));
@@ -665,9 +983,8 @@ void main() {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
 
-      final session = _TabbedAuxSession(state: _twoTabState());
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost('host-1'));

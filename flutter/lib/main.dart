@@ -90,9 +90,9 @@ void main() {
     RelayConfig relay,
   ) async {
     try {
-      await pushController.handleClearIdentity(identity, relay);
-    } finally {
       await composeDraftStore.clear();
+    } finally {
+      await pushController.handleClearIdentity(identity, relay);
     }
   }
 

@@ -110,8 +110,9 @@ class _TerminalPageState extends State<TerminalPage>
   late bool _ownsDraftStore;
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
-  String? _lastHostId;
-  String? _lastTabId;
+  String? _draftScopeKey;
+  String? _draftHostId;
+  String? _draftTabId;
   String _lastComposeText = '';
   bool _applyingDraft = false;
   bool _hasEditedCurrentScope = false;
@@ -139,7 +140,16 @@ class _TerminalPageState extends State<TerminalPage>
     final provided = widget.draftStore;
     _ownsDraftStore = provided == null;
     _draftStore = provided ?? ComposeDraftStore();
+    _draftStore.addClearListener(_handleDraftStoreCleared);
   }
+
+  void _handleDraftStoreCleared() {
+    _hasEditedCurrentScope = false;
+    _applyDraftText('');
+  }
+
+  bool _isTransientTabId(String tabId) =>
+      tabId.isEmpty || TerminalSessionController.isPendingTabId(tabId);
 
   void _applyDraftText(String text) {
     _applyingDraft = true;
@@ -160,7 +170,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (!mounted || !identical(store, _draftStore)) {
       return;
     }
-    final scopeKey = _lastScopeKey;
+    final scopeKey = _draftScopeKey;
     if (scopeKey == null || _hasEditedCurrentScope) {
       return;
     }
@@ -180,10 +190,86 @@ class _TerminalPageState extends State<TerminalPage>
     }
     _lastComposeText = text;
     _hasEditedCurrentScope = true;
-    final scopeKey = _lastScopeKey;
+    final scopeKey = _draftScopeKey;
     if (scopeKey != null) {
       _draftStore.setDraft(scopeKey, text);
     }
+  }
+
+  void _syncDraftScope(TerminalSessionController active) {
+    final nextHostId = active.host.id;
+    final nextTabId = active.effectiveActiveTabId ?? '';
+    final nextScopeKey = _scopeKeyOf(active);
+    final prevScopeKey = _draftScopeKey;
+    final prevHostId = _draftHostId;
+    final prevTabId = _draftTabId ?? '';
+
+    if (prevScopeKey == null) {
+      _draftScopeKey = nextScopeKey;
+      _draftHostId = nextHostId;
+      _draftTabId = nextTabId;
+      _hasEditedCurrentScope = false;
+      if (_draftStore.isLoaded) {
+        _applyDraftText(_draftStore.draftFor(nextScopeKey) ?? '');
+      } else {
+        unawaited(_hydrateInitialDrafts());
+      }
+      return;
+    }
+
+    if (nextScopeKey == prevScopeKey) {
+      return;
+    }
+
+    // Transient disconnect or silent foreground-resume reconnect clears
+    // TermState tabs until the new connection re-fetches them. Stay anchored
+    // on the last confirmed tab scope so the compose box does not wipe and
+    // in-flight edits stay bound to the right tab.
+    if (prevHostId == nextHostId &&
+        !_isTransientTabId(prevTabId) &&
+        nextTabId.isEmpty &&
+        (!active.isConnected || active.isReconnecting)) {
+      return;
+    }
+
+    final isTransientHydration =
+        prevHostId == nextHostId &&
+        _isTransientTabId(prevTabId) &&
+        !_isTransientTabId(nextTabId);
+
+    _draftScopeKey = nextScopeKey;
+    _draftHostId = nextHostId;
+    _draftTabId = nextTabId;
+
+    if (isTransientHydration && _composeController.text.trim().isNotEmpty) {
+      final migrated = _draftStore.migrateDraft(
+        fromScopeKey: prevScopeKey,
+        toScopeKey: nextScopeKey,
+        liveText: _composeController.text,
+      );
+      if (migrated) {
+        // Keep the user's live text, cursor, and IME composing state untouched.
+        // If disk hasn't finished loading yet, leave `_hasEditedCurrentScope`
+        // false until a post-hydration edit occurs so an existing saved draft
+        // on disk for `nextScopeKey` can still restore on load completion.
+        _hasEditedCurrentScope = _draftStore.isLoaded;
+      } else {
+        // Target tab already has a saved draft; drop the transient placeholder
+        // scope so it never lingers as a zombie draft on next reopen.
+        _draftStore.removeDraft(prevScopeKey);
+        _hasEditedCurrentScope = false;
+        _applyDraftText(_draftStore.draftFor(nextScopeKey) ?? '');
+      }
+      return;
+    }
+
+    if (isTransientHydration) {
+      _draftStore.removeDraft(prevScopeKey);
+    } else {
+      _draftStore.setDraft(prevScopeKey, _composeController.text);
+    }
+    _hasEditedCurrentScope = false;
+    _applyDraftText(_draftStore.draftFor(nextScopeKey) ?? '');
   }
 
   @override
@@ -197,17 +283,7 @@ class _TerminalPageState extends State<TerminalPage>
     widget.workspace.addListener(_handleWorkspaceChanged);
     final initial = widget.workspace.activeSession;
     if (initial != null) {
-      _lastHostId = initial.host.id;
-      _lastTabId = initial.effectiveActiveTabId ?? '';
-      _lastScopeKey = _scopeKeyOf(initial);
-      if (_draftStore.isLoaded) {
-        final saved = _draftStore.draftFor(_lastScopeKey!);
-        if (saved != null) {
-          _applyDraftText(saved);
-        }
-      } else {
-        unawaited(_hydrateInitialDrafts());
-      }
+      _syncDraftScope(initial);
     } else if (!_draftStore.isLoaded) {
       unawaited(_draftStore.load());
     }
@@ -216,10 +292,9 @@ class _TerminalPageState extends State<TerminalPage>
       final active = widget.workspace.activeSession;
       _focusedSession = active;
       _focusedSession?.notifyFocus();
-      if (_lastScopeKey == null && active != null) {
-        _lastHostId = active.host.id;
-        _lastTabId = active.effectiveActiveTabId ?? '';
-        _lastScopeKey = _scopeKeyOf(active);
+      _lastScopeKey = active == null ? null : _scopeKeyOf(active);
+      if (_draftScopeKey == null && active != null) {
+        _syncDraftScope(active);
       }
       if (active != null && _takePendingSnapToBottom(active)) {
         _snapTerminalToBottom();
@@ -237,17 +312,19 @@ class _TerminalPageState extends State<TerminalPage>
       _handleWorkspaceChanged();
     }
     if (oldWidget.draftStore != widget.draftStore) {
+      _draftStore.removeClearListener(_handleDraftStoreCleared);
       _draftStore.flush().ignore();
       if (_ownsDraftStore) {
         _draftStore.dispose();
       }
       _initDraftStore();
       _hasEditedCurrentScope = false;
-      final scopeKey = _lastScopeKey;
+      final scopeKey = _draftScopeKey;
       if (scopeKey != null) {
         if (_draftStore.isLoaded) {
           _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
         } else {
+          _applyDraftText('');
           unawaited(_hydrateInitialDrafts());
         }
       } else if (!_draftStore.isLoaded) {
@@ -276,6 +353,7 @@ class _TerminalPageState extends State<TerminalPage>
     _composeController.removeListener(_handleComposeTextChanged);
     _focusNode.removeListener(_handleFocusNodeChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
+    _draftStore.removeClearListener(_handleDraftStoreCleared);
     _draftStore.flush().ignore();
     if (_ownsDraftStore) {
       _draftStore.dispose();
@@ -324,11 +402,11 @@ class _TerminalPageState extends State<TerminalPage>
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
     if (active == null) {
-      if (_lastScopeKey != null) {
+      if (_draftScopeKey != null) {
         _draftStore.flush().ignore();
-        _lastScopeKey = null;
-        _lastHostId = null;
-        _lastTabId = null;
+        _draftScopeKey = null;
+        _draftHostId = null;
+        _draftTabId = null;
         _hasEditedCurrentScope = false;
         _applyDraftText('');
       }
@@ -348,8 +426,6 @@ class _TerminalPageState extends State<TerminalPage>
       }
     }
     final blocked = active.isActiveTabBlocked;
-    final nextHostId = active.host.id;
-    final nextTabId = active.effectiveActiveTabId ?? '';
     final scopeKey = _scopeKeyOf(active);
     if (_allowInputLineWhileBlocked &&
         (!blocked || scopeKey != _blockedScopeKey)) {
@@ -358,49 +434,9 @@ class _TerminalPageState extends State<TerminalPage>
         _blockedScopeKey = null;
       });
     }
-    final prevScopeKey = _lastScopeKey;
-    final prevHostId = _lastHostId;
-    final prevTabId = _lastTabId ?? '';
-    final scopeChanged = prevScopeKey != null && scopeKey != prevScopeKey;
-    if (prevScopeKey == null) {
-      _lastScopeKey = scopeKey;
-      _lastHostId = nextHostId;
-      _lastTabId = nextTabId;
-      _hasEditedCurrentScope = false;
-      if (_draftStore.isLoaded) {
-        _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
-      } else {
-        unawaited(_hydrateInitialDrafts());
-      }
-    } else if (scopeChanged) {
-      final isInitialHydration =
-          prevHostId == nextHostId && prevTabId.isEmpty && nextTabId.isNotEmpty;
-      _lastScopeKey = scopeKey;
-      _lastHostId = nextHostId;
-      _lastTabId = nextTabId;
-      if (isInitialHydration && _composeController.text.trim().isNotEmpty) {
-        final migrated = _draftStore.migrateDraft(
-          fromScopeKey: prevScopeKey,
-          toScopeKey: scopeKey,
-          liveText: _composeController.text,
-        );
-        if (migrated) {
-          _hasEditedCurrentScope = true;
-        } else {
-          _draftStore.setDraft(prevScopeKey, _composeController.text);
-          _hasEditedCurrentScope = false;
-          _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
-        }
-      } else {
-        if (isInitialHydration) {
-          _draftStore.removeDraft(prevScopeKey);
-        } else {
-          _draftStore.setDraft(prevScopeKey, _composeController.text);
-        }
-        _hasEditedCurrentScope = false;
-        _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
-      }
-    }
+    _syncDraftScope(active);
+    final scopeChanged = _lastScopeKey != null && scopeKey != _lastScopeKey;
+    _lastScopeKey = scopeKey;
     if (scopeChanged || active != _focusedSession) {
       _tapResolutionGeneration += 1;
     }
@@ -962,7 +998,9 @@ class _TerminalPageState extends State<TerminalPage>
           brightness: brightness,
           controller: _composeController,
           onSend: (line) {
-            _draftStore.deleteImmediately(_scopeKeyOf(activeSession)).ignore();
+            _draftStore
+                .deleteImmediately(_draftScopeKey ?? _scopeKeyOf(activeSession))
+                .ignore();
             // Send the line, then deliver Enter as a SEPARATE write a
             // short moment later. Some remote TUIs (e.g. Claude Code
             // and other Ink/readline apps) classify a single terminal
@@ -979,7 +1017,9 @@ class _TerminalPageState extends State<TerminalPage>
           // Insert without Enter: raw text, no trailing CR, so it can
           // be completed before submitting (Web mobile's button).
           onInsert: (text) {
-            _draftStore.deleteImmediately(_scopeKeyOf(activeSession)).ignore();
+            _draftStore
+                .deleteImmediately(_draftScopeKey ?? _scopeKeyOf(activeSession))
+                .ignore();
             activeSession.sendText(text);
           },
           modifiersArmed: () =>
