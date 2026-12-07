@@ -34,6 +34,7 @@ class _HangingTerminalRepo implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) => Completer<SshTerminalSession>().future;
 }
 

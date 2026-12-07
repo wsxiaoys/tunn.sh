@@ -553,7 +553,7 @@ void main() {
         since: '2026-12-05T09:50:00Z',
         receivedAt: DateTime.utc(2026, 12, 5, 9, 50),
         status: InboxItemStatus.read,
-        readAt: DateTime.utc(2026, 12, 5, 10, 0),
+        readAt: DateTime.utc(2026, 12, 5, 10),
         resolvedAt: DateTime.utc(2026, 12, 5, 11, 30),
       ),
       InboxEntry(
