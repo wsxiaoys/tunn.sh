@@ -36,6 +36,7 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_info_page.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
+import 'package:conduit/features/terminal/domain/compose_draft_store.dart';
 import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
@@ -60,6 +61,7 @@ class AppShell extends StatefulWidget {
     this.socksSyncCoordinator,
     this.alertController,
     this.inboxRepository,
+    this.composeDraftStore,
     this.socksProxy,
     this.dialLibrary,
     this.resetRelay,
@@ -103,6 +105,10 @@ class AppShell extends StatefulWidget {
   /// Where per-room Inbox reminders are persisted across app restarts.
   /// Keeps entries in memory when omitted (e.g. in widget tests).
   final InboxRepository? inboxRepository;
+
+  /// Persisted per-(node, tab) terminal compose drafts. Keeps entries in
+  /// memory when omitted (e.g. in standalone widget tests).
+  final ComposeDraftStore? composeDraftStore;
 
   /// Injectable clock for Inbox relative timestamps (for tests).
   final DateTime Function() clock;
@@ -172,6 +178,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late bool _ownsSocksSyncCoordinator;
   late InAppAlertController _alertController;
   late bool _ownsAlertController;
+  late ComposeDraftStore _composeDraftStore;
+  late bool _ownsComposeDraftStore;
+  late RoomStatus _lastRoomStatus;
 
   late final RoomWatchCoordinator _watchCoordinator;
   late final InboxCoordinator _inboxCoordinator;
@@ -186,6 +195,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alertController =
         providedAlert ??
         InAppAlertController(autoDismissAfter: widget.alertAutoDismissAfter);
+  }
+
+  void _initComposeDraftStore() {
+    final provided = widget.composeDraftStore;
+    _ownsComposeDraftStore = provided == null;
+    _composeDraftStore = provided ?? ComposeDraftStore();
   }
 
   void _initBrowserAndSocks() {
@@ -225,6 +240,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     _initAlertController();
+    _initComposeDraftStore();
+    _lastRoomStatus = widget.roomController.status;
     _initBrowserAndSocks();
 
     _attachResumeCoordinator();
@@ -319,6 +336,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       deferOverlayRebuild = true;
     }
 
+    if (oldWidget.composeDraftStore != widget.composeDraftStore) {
+      if (_ownsComposeDraftStore) {
+        _composeDraftStore.dispose();
+      }
+      _initComposeDraftStore();
+    }
+
     if (oldWidget.browserWorkspace != widget.browserWorkspace ||
         oldWidget.socksSyncCoordinator != widget.socksSyncCoordinator) {
       if (_ownsSocksSyncCoordinator) {
@@ -374,6 +398,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (oldWidget.roomController != widget.roomController) {
       oldWidget.roomController.removeListener(_onRoomControllerChanged);
       widget.roomController.addListener(_onRoomControllerChanged);
+      _lastRoomStatus = widget.roomController.status;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _syncBrowserNodes();
@@ -458,6 +483,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_ownsAlertController) {
       _alertController.dispose();
     }
+    if (_ownsComposeDraftStore) {
+      _composeDraftStore.dispose();
+    }
     widget.roomController.removeListener(_onRoomControllerChanged);
     widget.workspaceController.removeListener(_onWorkspaceControllerChanged);
     widget.lockController.removeListener(_onLockControllerChanged);
@@ -517,6 +545,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   void _handleAppBackground() {
+    _composeDraftStore.flush().ignore();
     _alertController.suspendForBackground(widget.roomController.room);
     _watchCoordinator.sync();
   }
@@ -558,6 +587,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   void _onRoomControllerChanged() {
+    final status = widget.roomController.status;
+    if (_lastRoomStatus != RoomStatus.loading &&
+        _lastRoomStatus != RoomStatus.needsSetup &&
+        status == RoomStatus.needsSetup) {
+      _composeDraftStore.clear().ignore();
+    }
+    _lastRoomStatus = status;
     _syncBrowserNodes();
     _syncTerminalSnapshots();
     _socksSyncCoordinator.sync();
@@ -912,6 +948,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         workspace: widget.workspaceController,
         themeController: widget.themeController,
         sftpRepository: widget.sftpRepository,
+        draftStore: _composeDraftStore,
         onOpenBrowserUrl: _openTerminalUrl,
       ),
     );
@@ -1023,6 +1060,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   /// torn down in the background so a slow SSH close never freezes the UI.
   Future<void> _disconnect() async {
     _socksSyncCoordinator.stopProxy();
+    _composeDraftStore.clear().ignore();
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs());
     await widget.roomController.disconnect();

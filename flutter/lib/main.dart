@@ -33,12 +33,15 @@ import 'package:conduit/features/room/data/secure_room_repository.dart';
 import 'package:conduit/features/room/domain/inbox_repository.dart';
 import 'package:conduit/features/room/domain/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/ping_probe.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/data/kv_compose_draft_repository.dart';
+import 'package:conduit/features/terminal/domain/compose_draft_store.dart';
 import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/terminal_event.dart';
@@ -68,6 +71,9 @@ void main() {
   // Only the Ed25519 identity stays in the Keychain; every other preference
   // goes through the JSON file store so rebuilds don't trigger a prompt per key.
   final kvStore = FileKvStore();
+  final composeDraftStore = ComposeDraftStore(
+    repository: KvComposeDraftRepository(kvStore),
+  );
   final themeController = ThemeController(ThemePreferencesRepository(kvStore));
   final lockController = AppLockController(LocalAppAuthenticator());
 
@@ -79,13 +85,23 @@ void main() {
   // node. The relay is addressed as a bastion, so the existing bastion
   // machinery drives both hops.
   late final PushController pushController;
+  Future<void> handleClearIdentity(
+    RoomIdentity? identity,
+    RelayConfig relay,
+  ) async {
+    try {
+      await pushController.handleClearIdentity(identity, relay);
+    } finally {
+      await composeDraftStore.clear();
+    }
+  }
+
   final RoomController roomController = RoomController(
     SecureRoomRepository(
       secureStorage,
       kvStore,
       const Dartssh2SshKeyService(),
-      onClearIdentity: (identity, relay) =>
-          pushController.handleClearIdentity(identity, relay),
+      onClearIdentity: handleClearIdentity,
     ),
     // Runs `info --json` over the embedded engine's pooled relay connection,
     // so a room refresh reuses the same warm relay connection a terminal open
@@ -100,7 +116,7 @@ void main() {
     roomController: roomController,
     latencyTracker: latencyTracker,
   );
-  roomController.setOnUnpair(pushController.handleClearIdentity);
+  roomController.setOnUnpair(handleClearIdentity);
 
   RoomTarget? resolveBastionHost(String id) =>
       roomController.isRelayHost(id) ? roomController.relayHost : null;
@@ -157,6 +173,7 @@ void main() {
   const PingProbe pingProbe = IsolatePingProbe();
 
   unawaited(themeController.load());
+  unawaited(composeDraftStore.load());
   // Load the TeX math font and prime the Mermaid registry off the UI thread,
   // so the first reply with math or a diagram does not render cold.
   unawaited(MarkdownBuiltInRenderers.warmUp());
@@ -174,6 +191,7 @@ void main() {
       socksSyncCoordinator: socksSyncCoordinator,
       alertController: alertController,
       inboxRepository: inboxRepository,
+      composeDraftStore: composeDraftStore,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
@@ -198,6 +216,7 @@ class TunnApp extends StatefulWidget {
     this.socksSyncCoordinator,
     this.alertController,
     this.inboxRepository,
+    this.composeDraftStore,
     this.socksProxy,
     this.dialLibrary,
     this.resetRelay,
@@ -230,6 +249,9 @@ class TunnApp extends StatefulWidget {
 
   /// Per-room persistent Inbox storage.
   final InboxRepository? inboxRepository;
+
+  /// Persisted per-(node, tab) terminal compose drafts.
+  final ComposeDraftStore? composeDraftStore;
 
   /// The room's SOCKS5 proxy for the standalone Browser, or null when the
   /// embedded engine is absent.
@@ -373,6 +395,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 socksSyncCoordinator: widget.socksSyncCoordinator,
                 alertController: widget.alertController,
                 inboxRepository: widget.inboxRepository,
+                composeDraftStore: widget.composeDraftStore,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,
                 resetRelay: widget.resetRelay,
