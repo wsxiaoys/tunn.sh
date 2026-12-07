@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	"tunn.sh/internal/store"
+	"tunn.sh/internal/naming"
 )
 
 // DefaultPort is the loopback port the proxy listens on by default.
@@ -361,7 +361,7 @@ func tunnNode(host string) (string, bool) {
 		return "", false
 	}
 	name := strings.TrimSuffix(host, tunnSuffix)
-	if !store.ValidName(name) {
+	if !naming.ValidName(name) {
 		return "", false
 	}
 	return name, true

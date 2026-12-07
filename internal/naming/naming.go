@@ -1,0 +1,54 @@
+// Package naming holds the room's member-naming rules: what a valid name is
+// and how a candidate is normalized into one.
+//
+// It is a LEAF package on purpose. The rules are needed on both sides of the
+// wire: the edge derives and validates member names (internal/store,
+// internal/mesh, internal/tui), and the CLIENT turns a `<name>.tunn` host into
+// a node name (internal/socks, internal/webproxy). Importing internal/store
+// for one regexp would drag Redis and the whole server-side store into
+// cmd/tunn and cmd/libtunn, which deps_test.go forbids — so the rules live
+// here, where either side can reach them without the other's dependencies.
+package naming
+
+import (
+	"regexp"
+	"strings"
+)
+
+// MaxName is the longest member name.
+const MaxName = 32
+
+// Names are a single DNS label so <name>.tunn.sh stays under one
+// wildcard certificate.
+var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
+
+// ValidName reports whether name is a valid member name.
+func ValidName(name string) bool { return nameRE.MatchString(name) }
+
+// NormalizeName turns a key comment or hostname into a name candidate:
+// lowercase, host part of user@host, first DNS label only, other characters
+// replaced by "-", repeats collapsed, at most 32 chars, no leading/trailing
+// "-". It returns "" when nothing usable is left.
+func NormalizeName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if i := strings.LastIndex(s, "@"); i >= 0 {
+		s = s[i+1:]
+	}
+	s, _, _ = strings.Cut(s, ".")
+	var b strings.Builder
+	dash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			dash = false
+		} else if !dash {
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > MaxName {
+		out = strings.TrimRight(out[:MaxName], "-")
+	}
+	return out
+}

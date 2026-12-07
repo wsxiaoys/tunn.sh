@@ -27,6 +27,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/relayproto"
@@ -277,7 +278,7 @@ func fingerprint(key string) string {
 
 // cleanLabel keeps a short, printable device label.
 func cleanLabel(s string) string {
-	s = store.NormalizeName(s)
+	s = naming.NormalizeName(s)
 	if s == "" {
 		return "device"
 	}

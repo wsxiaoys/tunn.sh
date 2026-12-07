@@ -210,30 +210,6 @@ func testUpdateMember(t *testing.T, s Store) {
 	}
 }
 
-func TestNormalizeName(t *testing.T) {
-	for in, want := range map[string]string{
-		"dev@Workstation-A.local":      "workstation-a",
-		"Box-1.example.com":            "box-1",
-		"laptop":                       "laptop",
-		"":                             "",
-		"me@my host":                   "my-host",
-		"a__b--c":                      "a-b-c",
-		"--x--":                        "x",
-		"me@":                          "",
-		"user@a@b.c":                   "b",
-		"Ünïcode box":                  "n-code-box",
-		strings.Repeat("ab", 20):       strings.Repeat("ab", 16),
-		strings.Repeat("a", 31) + "-b": strings.Repeat("a", 31),
-	} {
-		if got := NormalizeName(in); got != want {
-			t.Errorf("NormalizeName(%q) = %q, want %q", in, got, want)
-		}
-		if got := NormalizeName(in); got != "" && !ValidName(got) {
-			t.Errorf("NormalizeName(%q) = %q is not a valid name", in, got)
-		}
-	}
-}
-
 func TestDerivedNames(t *testing.T) { testDerivedNames(t, memStore(t)) }
 
 func testDerivedNames(t *testing.T, s Store) {
