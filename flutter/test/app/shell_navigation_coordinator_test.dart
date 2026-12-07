@@ -229,6 +229,7 @@ void main() {
     var popToTerminalCalls = 0;
     var openTerminalCalls = 0;
     var preparedCallbacks = 0;
+    final openedTargets = <(String, String)>[];
 
     final coordinator = ShellNavigationCoordinator(
       roomController: roomController,
@@ -250,6 +251,8 @@ void main() {
         openTerminalCalls += 1;
       },
       onTerminalTargetPrepared: () => preparedCallbacks += 1,
+      onAgentTargetOpened: (nodeName, tab) =>
+          openedTargets.add((nodeName, tab)),
     );
     addTearDown(coordinator.dispose);
 
@@ -259,6 +262,7 @@ void main() {
     expect(popToRootCalls, 0);
     expect(openTerminalCalls, 0);
     expect(preparedCallbacks, 1);
+    expect(openedTargets, [('mac', 't-2')]);
     expect(workspace.activeSession?.host.name, 'mac');
     expect(workspace.activeSession?.switchingTabId, 't-2');
     expect(coordinator.isPreparingTerminalSession, isFalse);

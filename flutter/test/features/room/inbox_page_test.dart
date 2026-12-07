@@ -29,13 +29,10 @@ void main() {
     required List<InboxEntry> entries,
     ValueChanged<InboxProjectionItem>? onMarkRead,
     ValueChanged<InboxProjectionItem>? onMarkUnread,
-    ValueChanged<InboxProjectionItem>? onArchive,
-    void Function(InboxProjectionItem item, {bool asUnread})? onUnarchive,
     VoidCallback? onMarkAllRead,
-    VoidCallback? onArchiveRead,
     ValueChanged<InboxProjectionItem>? onOpenItem,
     VoidCallback? onOpenRoomTab,
-    InboxFilter initialFilter = InboxFilter.inbox,
+    InboxFilter initialFilter = InboxFilter.unread,
   }) {
     return MaterialApp(
       home: InboxPage(
@@ -45,10 +42,7 @@ void main() {
         entries: entries,
         onMarkRead: onMarkRead ?? (_) {},
         onMarkUnread: onMarkUnread ?? (_) {},
-        onArchive: onArchive ?? (_) {},
-        onUnarchive: onUnarchive ?? (_, {bool asUnread = false}) {},
         onMarkAllRead: onMarkAllRead ?? () {},
-        onArchiveRead: onArchiveRead ?? () {},
         onOpenItem: onOpenItem ?? (_) {},
         onOpenRoomTab: onOpenRoomTab ?? () {},
         onOpenAppearance: () {},
@@ -61,7 +55,7 @@ void main() {
   }
 
   testWidgets(
-    'renders live unread, read, and resolved rows with status pills and unread dot',
+    'renders Unread/All tabs, live blocked + read live done/error dimmed + resolved Origin · State pills, and hides Mark all read when only live blocked remain',
     (tester) async {
       final controller = await readyController(const [
         RoomNode(
@@ -80,6 +74,18 @@ void main() {
               since: '2026-12-05T11:48:00Z',
             ),
             RoomAgent(
+              tab: 'p-done-read',
+              title: 'done-already-read',
+              status: AgentStatus(state: AgentState.done),
+              since: '2026-12-05T11:45:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-err-read',
+              title: 'error-already-read',
+              status: AgentStatus(state: AgentState.error),
+              since: '2026-12-05T11:44:00Z',
+            ),
+            RoomAgent(
               tab: 'p-resolved',
               title: 'build-pipeline',
               status: AgentStatus(state: AgentState.working),
@@ -87,6 +93,7 @@ void main() {
             ),
           ],
         ),
+        RoomNode(name: 'workstation-b', online: false),
       ]);
 
       final entries = [
@@ -103,6 +110,28 @@ void main() {
           receivedAt: fixedNow,
         ),
         InboxEntry(
+          id: 'workstation-a:p-done-read:done:2026-12-05T11:45:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-done-read',
+          alertState: AgentState.done,
+          title: 'done-already-read',
+          since: '2026-12-05T11:45:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 45),
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11, 46),
+        ),
+        InboxEntry(
+          id: 'workstation-a:p-err-read:error:2026-12-05T11:44:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-err-read',
+          alertState: AgentState.error,
+          title: 'error-already-read',
+          since: '2026-12-05T11:44:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 44),
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11, 45),
+        ),
+        InboxEntry(
           id: 'workstation-a:p-resolved:done:2026-12-05T11:30:00Z',
           nodeName: 'workstation-a',
           tab: 'p-resolved',
@@ -114,21 +143,37 @@ void main() {
           readAt: DateTime.utc(2026, 12, 5, 11, 35),
           resolvedAt: DateTime.utc(2026, 12, 5, 11, 55),
         ),
+        InboxEntry(
+          id: 'workstation-b:p-offline:error:2026-12-05T11:20:00Z',
+          nodeName: 'workstation-b',
+          tab: 'p-offline',
+          alertState: AgentState.error,
+          title: 'offline-error',
+          since: '2026-12-05T11:20:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 20),
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11, 25),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11, 25),
+        ),
+        InboxEntry(
+          id: 'workstation-a:p-closed:done:2026-12-05T11:10:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-closed',
+          alertState: AgentState.done,
+          title: 'closed-tab',
+          since: '2026-12-05T11:10:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 10),
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11, 12),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11, 12),
+        ),
       ];
 
-      var markAllReadCalls = 0;
-      var archiveReadCalls = 0;
-      await tester.pumpWidget(
-        wrap(
-          controller,
-          entries: entries,
-          onMarkAllRead: () => markAllReadCalls += 1,
-          onArchiveRead: () => archiveReadCalls += 1,
-        ),
-      );
+      await tester.pumpWidget(wrap(controller, entries: entries));
       await tester.pumpAndSettle();
 
-      // Unread live blocked row has dot + live pill.
+      // Default Unread tab shows only the live blocked row; read live done/error
+      // and resolved read rows are absent from Unread.
       final blkRow = find.byKey(
         const ValueKey('inbox-item:workstation-a:p-blk'),
       );
@@ -141,55 +186,94 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(
-        find.descendant(of: blkRow, matching: find.text('Needs permission')),
-        findsOneWidget,
+      final blkPill = tester.widget<TunnStatusPill>(
+        find.descendant(of: blkRow, matching: find.byType(TunnStatusPill)),
       );
+      expect(blkPill.label, 'Needs permission');
+      expect(blkPill.subtle, isFalse);
+      expect(blkPill.outlinedDot, isFalse);
       expect(
         find.descendant(of: blkRow, matching: find.text('12m')),
         findsOneWidget,
       );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done-read')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-err-read')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-resolved')),
+        findsNothing,
+      );
 
-      // Read resolved row has no unread dot and shows concise "Working" pill.
+      // Filter bar has 2 segments (Unread (1) and All); Mark all read is hidden
+      // because only a live blocked item remains; Archive read does not exist.
+      expect(find.byKey(const ValueKey('inbox-filter-unread')), findsOneWidget);
+      expect(find.byKey(const ValueKey('inbox-filter-all')), findsOneWidget);
+      expect(find.text('Unread (1)'), findsOneWidget);
+      expect(find.byKey(const ValueKey('inbox-mark-all-read')), findsNothing);
+      expect(find.byKey(const ValueKey('inbox-archive-read')), findsNothing);
+
+      // Switch to All tab: live read done/error render dimmed (subtle + outlinedDot)
+      // and resolved entries show `Origin · State` pills.
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await tester.pumpAndSettle();
+
+      final doneReadRow = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-done-read'),
+      );
+      expect(doneReadRow, findsOneWidget);
+      final doneReadPill = tester.widget<TunnStatusPill>(
+        find.descendant(of: doneReadRow, matching: find.byType(TunnStatusPill)),
+      );
+      expect(doneReadPill.label, 'Done');
+      expect(doneReadPill.subtle, isTrue);
+      expect(doneReadPill.outlinedDot, isTrue);
+
+      final errReadRow = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-err-read'),
+      );
+      expect(errReadRow, findsOneWidget);
+      final errReadPill = tester.widget<TunnStatusPill>(
+        find.descendant(of: errReadRow, matching: find.byType(TunnStatusPill)),
+      );
+      expect(errReadPill.label, 'Error');
+      expect(errReadPill.subtle, isTrue);
+      expect(errReadPill.outlinedDot, isTrue);
+
       final resolvedRow = find.byKey(
         const ValueKey('inbox-item:workstation-a:p-resolved'),
       );
       expect(resolvedRow, findsOneWidget);
       expect(
-        find.byKey(
-          const ValueKey(
-            'inbox-unread-dot:workstation-a:p-resolved:done:2026-12-05T11:30:00Z',
-          ),
-        ),
-        findsNothing,
-      );
-      expect(
-        find.descendant(of: resolvedRow, matching: find.text('Working')),
+        find.descendant(of: resolvedRow, matching: find.text('Done · Working')),
         findsOneWidget,
       );
 
-      // Filter bar shows Unread (1), and both compact AppBar actions are visible
-      // and wired.
-      expect(find.text('Unread (1)'), findsOneWidget);
-      final markAllBtn = find.byKey(const ValueKey('inbox-mark-all-read'));
-      final archiveReadBtn = find.byKey(const ValueKey('inbox-archive-read'));
+      final offlineRow = find.byKey(
+        const ValueKey('inbox-item:workstation-b:p-offline'),
+      );
+      expect(offlineRow, findsOneWidget);
       expect(
-        find.descendant(of: find.byType(AppBar), matching: markAllBtn),
+        find.descendant(of: offlineRow, matching: find.text('Error · Offline')),
         findsOneWidget,
       );
+
+      final closedRow = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-closed'),
+      );
+      expect(closedRow, findsOneWidget);
       expect(
-        find.descendant(of: find.byType(AppBar), matching: archiveReadBtn),
+        find.descendant(of: closedRow, matching: find.text('Done · Closed')),
         findsOneWidget,
       );
-      await tester.tap(markAllBtn);
-      await tester.tap(archiveReadBtn);
-      await tester.pump();
-      expect(markAllReadCalls, 1);
-      expect(archiveReadCalls, 1);
     },
   );
 
-  testWidgets('switches between Inbox, Unread, and Archived filter tabs', (
+  testWidgets('switches between Unread and All tabs and wires Mark all read when markable unread exists', (
     tester,
   ) async {
     final controller = await readyController(const [
@@ -215,47 +299,43 @@ void main() {
         readAt: DateTime.utc(2026, 12, 5, 11, 45),
         resolvedAt: DateTime.utc(2026, 12, 5, 11, 45),
       ),
-      InboxEntry(
-        id: 'workstation-a:p-arch:done:3',
-        nodeName: 'workstation-a',
-        tab: 'p-arch',
-        alertState: AgentState.done,
-        title: 'Archived done',
-        receivedAt: DateTime.utc(2026, 12, 5, 10, 0),
-        status: InboxItemStatus.archived,
-        archivedAt: DateTime.utc(2026, 12, 5, 11, 0),
-      ),
     ];
 
-    await tester.pumpWidget(wrap(controller, entries: entries));
+    var markAllReadCalls = 0;
+    await tester.pumpWidget(
+      wrap(
+        controller,
+        entries: entries,
+        onMarkAllRead: () => markAllReadCalls += 1,
+      ),
+    );
     await tester.pumpAndSettle();
 
-    // Inbox tab: unread + read, not archived.
+    // Unread tab (default): only unread.
+    expect(find.text('Unread error'), findsOneWidget);
+    expect(find.text('Read done'), findsNothing);
+
+    final markAllBtn = find.byKey(const ValueKey('inbox-mark-all-read'));
+    expect(
+      find.descendant(of: find.byType(AppBar), matching: markAllBtn),
+      findsOneWidget,
+    );
+    await tester.tap(markAllBtn);
+    await tester.pump();
+    expect(markAllReadCalls, 1);
+
+    // All tab: both unread and read.
+    await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+    await tester.pumpAndSettle();
     expect(find.text('Unread error'), findsOneWidget);
     expect(find.text('Read done'), findsOneWidget);
-    expect(find.text('Archived done'), findsNothing);
-
-    // Unread tab: only unread.
-    await tester.tap(find.byKey(const ValueKey('inbox-filter-unread')));
-    await tester.pumpAndSettle();
-    expect(find.text('Unread error'), findsOneWidget);
-    expect(find.text('Read done'), findsNothing);
-    expect(find.text('Archived done'), findsNothing);
-
-    // Archived tab: only archived.
-    await tester.tap(find.byKey(const ValueKey('inbox-filter-archived')));
-    await tester.pumpAndSettle();
-    expect(find.text('Unread error'), findsNothing);
-    expect(find.text('Read done'), findsNothing);
-    expect(find.text('Archived done'), findsOneWidget);
   });
 
-  testWidgets('swipe gestures: swipe right toggles read/unread, swipe left archives non-blocked only', (
+  testWidgets('swipe gestures: live blocked disabled, Unread swipe left marks read & dismisses, All swipe left toggles read/unread and snaps back', (
     tester,
   ) async {
     final markedRead = <String>[];
     final markedUnread = <String>[];
-    final archived = <String>[];
 
     final controller = await readyController(const [
       RoomNode(
@@ -296,8 +376,6 @@ void main() {
         title: 'done-agent',
         since: '2026-12-05T11:45:00Z',
         receivedAt: fixedNow,
-        status: InboxItemStatus.read,
-        readAt: fixedNow,
       ),
     ];
 
@@ -325,65 +403,67 @@ void main() {
                 entries = markInboxEntryUnread(entries, item.entry.id);
               });
             },
-            onArchive: (item) {
-              archived.add(item.entry.tab);
-              rebuild(() {
-                entries = archiveInboxEntry(
-                  entries,
-                  item.entry.id,
-                  now: fixedNow,
-                );
-              });
-            },
           );
         },
       ),
     );
     await tester.pumpAndSettle();
 
-    // Live blocked cannot be archived (swipe left is disabled).
+    // Live blocked cannot be swiped at all (DismissDirection.none).
     final blkDismiss = tester.widget<Dismissible>(
       find.ancestor(
         of: find.byKey(const ValueKey('inbox-item:workstation-a:p-blk')),
         matching: find.byType(Dismissible),
       ),
     );
-    expect(blkDismiss.direction, DismissDirection.startToEnd);
+    expect(blkDismiss.direction, DismissDirection.none);
 
-    // Swipe right on unread p-blk marks it read without removing from Inbox.
-    await tester.drag(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-blk')),
-      const Offset(500, 0),
-    );
-    await tester.pumpAndSettle();
-    expect(markedRead, ['p-blk']);
-    expect(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-blk')),
-      findsOneWidget,
-    );
-
-    // Swipe right on read p-done marks it unread.
-    await tester.drag(
-      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
-      const Offset(500, 0),
-    );
-    await tester.pumpAndSettle();
-    expect(markedUnread, ['p-done']);
-
-    // Swipe left on p-done archives it.
+    // In Unread tab: swipe left on p-done marks it read and removes from Unread.
     await tester.drag(
       find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
       const Offset(-500, 0),
     );
     await tester.pumpAndSettle();
-    expect(archived, ['p-done']);
+    expect(markedRead, ['p-done']);
     expect(
       find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
       findsNothing,
     );
+
+    // Switch to All tab: p-done is read and renders dimmed; swipe left toggles
+    // it back to unread and snaps back cleanly without removing the row.
+    await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+      findsOneWidget,
+    );
+
+    await tester.drag(
+      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+      const Offset(-500, 0),
+    );
+    await tester.pumpAndSettle();
+    expect(markedUnread, ['p-done']);
+    expect(
+      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+      findsOneWidget,
+    );
+
+    // Swipe left again in All tab toggles it back to read and keeps the row.
+    await tester.drag(
+      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+      const Offset(-500, 0),
+    );
+    await tester.pumpAndSettle();
+    expect(markedRead, ['p-done', 'p-done']);
+    expect(
+      find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+      findsOneWidget,
+    );
   });
 
-  testWidgets('tailored empty states for Inbox, Unread, and Archived filters', (
+  testWidgets('tailored empty states for Unread and All filters with Room hint', (
     tester,
   ) async {
     var openedRoom = 0;
@@ -408,7 +488,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('All clear'), findsOneWidget);
+    expect(find.text('All caught up'), findsOneWidget);
     expect(find.text('Nothing needs attention'), findsOneWidget);
     expect(find.text('2 working, 1 idle in Room →'), findsOneWidget);
 
@@ -416,18 +496,17 @@ void main() {
     await tester.pump();
     expect(openedRoom, 1);
 
-    await tester.tap(find.byKey(const ValueKey('inbox-filter-unread')));
+    await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
     await tester.pumpAndSettle();
-    expect(find.text('All caught up'), findsOneWidget);
-    expect(find.text('No unread reminders'), findsOneWidget);
-
-    await tester.tap(find.byKey(const ValueKey('inbox-filter-archived')));
-    await tester.pumpAndSettle();
-    expect(find.text('No archived reminders'), findsOneWidget);
-    expect(find.byKey(const ValueKey('inbox-zero-room-hint')), findsNothing);
+    expect(find.text('No reminders yet'), findsOneWidget);
+    expect(
+      find.text('Completed, blocked, and error alerts appear here for 7 days'),
+      findsOneWidget,
+    );
+    expect(find.text('2 working, 1 idle in Room →'), findsOneWidget);
   });
 
-  testWidgets('renders inbox rows and filter bar without overflow at 320pt', (
+  testWidgets('renders inbox rows, 2-segment bar, and Origin · State pills without overflow at 320pt', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(320, 800);
@@ -450,20 +529,57 @@ void main() {
             ),
             since: '2026-12-05T10:00:00Z',
           ),
+          RoomAgent(
+            tab: 'p-2',
+            title: 'another-long-resolved-task-title-to-verify-ellipsizing',
+            workspace: 'ws-2',
+            workspaceLabel: 'frontend-web-dashboard',
+            status: AgentStatus(state: AgentState.working),
+            since: '2026-12-05T11:30:00Z',
+          ),
         ],
       ),
+      RoomNode(name: 'workstation-b-long-hostname', online: false),
     ]);
-    final entries = reconcileInboxWithRoom(
-      const [],
-      controller.room!,
-      now: fixedNow,
-    );
+    final entries = [
+      ...reconcileInboxWithRoom(const [], controller.room!, now: fixedNow),
+      InboxEntry(
+        id: 'workstation-a-long-hostname:p-2:blocked:2026-12-05T09:50:00Z',
+        nodeName: 'workstation-a-long-hostname',
+        tab: 'p-2',
+        alertState: AgentState.blocked,
+        title: 'another-long-resolved-task-title-to-verify-ellipsizing',
+        workspaceLabel: 'frontend-web-dashboard',
+        since: '2026-12-05T09:50:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 9, 50),
+        status: InboxItemStatus.read,
+        readAt: DateTime.utc(2026, 12, 5, 10, 0),
+        resolvedAt: DateTime.utc(2026, 12, 5, 11, 30),
+      ),
+      InboxEntry(
+        id: 'workstation-b-long-hostname:p-3:error:2026-12-05T09:40:00Z',
+        nodeName: 'workstation-b-long-hostname',
+        tab: 'p-3',
+        alertState: AgentState.error,
+        title: 'offline-error-task-title',
+        workspaceLabel: 'infra-deploy',
+        since: '2026-12-05T09:40:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 9, 40),
+        status: InboxItemStatus.read,
+        readAt: DateTime.utc(2026, 12, 5, 9, 45),
+        resolvedAt: DateTime.utc(2026, 12, 5, 9, 45),
+      ),
+    ];
 
-    await tester.pumpWidget(wrap(controller, entries: entries));
+    await tester.pumpWidget(
+      wrap(controller, entries: entries, initialFilter: InboxFilter.all),
+    );
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.byType(TunnStatusPill), findsOneWidget);
+    expect(find.text('Blocked · Working'), findsOneWidget);
+    expect(find.text('Error · Offline'), findsOneWidget);
+    expect(find.byType(TunnStatusPill), findsNWidgets(3));
   });
 
   testWidgets(

@@ -5,20 +5,17 @@ import 'package:conduit/features/room/domain/room_info.dart';
 export 'package:conduit/core/domain/agent_display.dart'
     show formatCompactRelativeTime;
 
-/// How long a read + resolved Inbox reminder waits before being auto-archived.
-const Duration kInboxAutoArchiveAfter = Duration(hours: 1);
+/// How long a resolved `read` Inbox reminder is retained before being
+/// auto-purged.
+const Duration kInboxHistoryMaxAge = Duration(days: 7);
 
-/// How long an archived Inbox reminder is retained before being auto-purged.
-const Duration kInboxArchivedMaxAge = Duration(days: 7);
-
-/// Maximum number of archived Inbox reminders retained per room.
-const int kInboxArchivedMaxCount = 200;
+/// Maximum number of resolved `read` Inbox reminders retained per room.
+const int kInboxHistoryMaxCount = 200;
 
 /// Lifecycle status of a persisted Inbox reminder.
 enum InboxItemStatus {
   unread,
-  read,
-  archived;
+  read;
 
   static InboxItemStatus? fromWire(Object? value) {
     for (final status in values) {
@@ -29,7 +26,7 @@ enum InboxItemStatus {
 }
 
 /// Top-level filter tabs on the Inbox page.
-enum InboxFilter { inbox, unread, archived }
+enum InboxFilter { unread, all }
 
 /// Returns true when [state] is an actionable alert state tracked by Inbox.
 bool isInboxAlertState(AgentState state) =>
@@ -79,11 +76,9 @@ class InboxEntry {
     this.status = InboxItemStatus.unread,
     DateTime? readAt,
     DateTime? resolvedAt,
-    DateTime? archivedAt,
   }) : receivedAt = receivedAt.toUtc(),
        readAt = readAt?.toUtc(),
-       resolvedAt = resolvedAt?.toUtc(),
-       archivedAt = archivedAt?.toUtc();
+       resolvedAt = resolvedAt?.toUtc();
 
   final String id;
   final String nodeName;
@@ -103,7 +98,6 @@ class InboxEntry {
   final InboxItemStatus status;
   final DateTime? readAt;
   final DateTime? resolvedAt;
-  final DateTime? archivedAt;
 
   /// Builds a snapshot [RoomAgent] representing this entry's alert metadata
   /// for rendering.
@@ -146,8 +140,6 @@ class InboxEntry {
     bool clearReadAt = false,
     DateTime? resolvedAt,
     bool clearResolvedAt = false,
-    DateTime? archivedAt,
-    bool clearArchivedAt = false,
   }) => InboxEntry(
     id: id ?? this.id,
     nodeName: nodeName ?? this.nodeName,
@@ -167,7 +159,6 @@ class InboxEntry {
     status: status ?? this.status,
     readAt: clearReadAt ? null : (readAt ?? this.readAt),
     resolvedAt: clearResolvedAt ? null : (resolvedAt ?? this.resolvedAt),
-    archivedAt: clearArchivedAt ? null : (archivedAt ?? this.archivedAt),
   );
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -190,8 +181,6 @@ class InboxEntry {
     if (readAt != null) 'read_at': readAt!.toUtc().toIso8601String(),
     if (resolvedAt != null)
       'resolved_at': resolvedAt!.toUtc().toIso8601String(),
-    if (archivedAt != null)
-      'archived_at': archivedAt!.toUtc().toIso8601String(),
   };
 
   static InboxEntry? fromJson(Object? raw) {
@@ -244,7 +233,6 @@ class InboxEntry {
       status: status,
       readAt: parseTime('read_at'),
       resolvedAt: parseTime('resolved_at'),
-      archivedAt: parseTime('archived_at'),
     );
   }
 
@@ -268,8 +256,7 @@ class InboxEntry {
       other.receivedAt == receivedAt &&
       other.status == status &&
       other.readAt == readAt &&
-      other.resolvedAt == resolvedAt &&
-      other.archivedAt == archivedAt;
+      other.resolvedAt == resolvedAt;
 
   @override
   int get hashCode => Object.hash(
@@ -291,7 +278,6 @@ class InboxEntry {
     status,
     readAt,
     resolvedAt,
-    archivedAt,
   );
 
   @override
@@ -319,16 +305,20 @@ class InboxProjectionItem {
 
   bool get isResolved => !isLiveAlert;
 
-  /// Live `blocked` reminders cannot be archived until resolved.
-  bool get canArchive => !(isLiveAlert && entry.alertState == AgentState.blocked);
+  /// True when the agent is currently online and still `blocked` on this alert.
+  bool get isLiveBlocked =>
+      isLiveAlert && entry.alertState == AgentState.blocked;
 
-  /// Counts toward the Inbox nav badge: any `unread` item plus any non-archived
-  /// live `blocked` item (so an active blocker never hides behind "read").
-  bool get countsTowardBadge =>
-      entry.status == InboxItemStatus.unread ||
-      (entry.status != InboxItemStatus.archived &&
-          isLiveAlert &&
-          entry.alertState == AgentState.blocked);
+  /// Live `blocked` reminders cannot be manually marked read until resolved.
+  bool get canMarkRead => !isLiveBlocked;
+
+  /// True when this item still requires the user's attention: any `unread`
+  /// entry or any still-live `blocked` entry (even if previously opened).
+  bool get needsAttention =>
+      entry.status == InboxItemStatus.unread || isLiveBlocked;
+
+  /// Counts toward the Inbox nav badge.
+  bool get countsTowardBadge => needsAttention;
 
   /// Effective timestamp for relative age display.
   String get effectiveTimestamp => entry.since.isNotEmpty
@@ -353,33 +343,29 @@ class InboxProjectionItem {
 /// and live working/idle counts for empty-state hints.
 class InboxProjection {
   const InboxProjection({
-    required this.inboxItems,
     required this.unreadItems,
-    required this.archivedItems,
+    required this.allItems,
     required this.badgeCount,
     required this.workingCount,
     required this.idleCount,
   });
 
   static const InboxProjection empty = InboxProjection(
-    inboxItems: <InboxProjectionItem>[],
     unreadItems: <InboxProjectionItem>[],
-    archivedItems: <InboxProjectionItem>[],
+    allItems: <InboxProjectionItem>[],
     badgeCount: 0,
     workingCount: 0,
     idleCount: 0,
   );
 
-  /// All non-archived items (`unread` + `read`), sorted for triage.
-  final List<InboxProjectionItem> inboxItems;
-
-  /// Subset of [inboxItems] whose status is `unread`.
+  /// Items needing attention (`unread` or still-live `blocked`), sorted by
+  /// urgency.
   final List<InboxProjectionItem> unreadItems;
 
-  /// Archived items sorted newest `archivedAt ?? receivedAt` first.
-  final List<InboxProjectionItem> archivedItems;
+  /// All persisted entries sorted chronologically newest-first.
+  final List<InboxProjectionItem> allItems;
 
-  /// Nav badge count (`unread` items + non-archived live `blocked` items).
+  /// Nav badge count (equals [unreadItems.length]).
   final int badgeCount;
 
   final int workingCount;
@@ -387,15 +373,15 @@ class InboxProjection {
 
   int get unreadCount => unreadItems.length;
 
-  /// True when at least one `read` + resolved item exists in [inboxItems].
-  bool get hasArchivableReadItems => inboxItems.any(
-    (item) => item.entry.status == InboxItemStatus.read && item.isResolved,
+  /// True when at least one `unread` item in [unreadItems] can be manually
+  /// marked read (i.e. is not a live `blocked` alert).
+  bool get hasMarkableUnreadItems => unreadItems.any(
+    (item) => item.entry.status == InboxItemStatus.unread && item.canMarkRead,
   );
 
   List<InboxProjectionItem> itemsFor(InboxFilter filter) => switch (filter) {
-    InboxFilter.inbox => inboxItems,
     InboxFilter.unread => unreadItems,
-    InboxFilter.archived => archivedItems,
+    InboxFilter.all => allItems,
   };
 }
 
@@ -420,8 +406,8 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
     }
   }
 
-  final inboxItems = <InboxProjectionItem>[];
-  final archivedItems = <InboxProjectionItem>[];
+  final allItems = <InboxProjectionItem>[];
+  final unreadItems = <InboxProjectionItem>[];
 
   for (final entry in entries) {
     final liveNode = nodesByName[entry.nodeName];
@@ -439,33 +425,19 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
       liveAgent: liveAgent,
       isLiveAlert: isLiveAlert,
     );
-    if (entry.status == InboxItemStatus.archived) {
-      archivedItems.add(item);
-    } else {
-      inboxItems.add(item);
+    allItems.add(item);
+    if (item.needsAttention) {
+      unreadItems.add(item);
     }
   }
 
-  inboxItems.sort(_compareInboxProjectionItems);
-  archivedItems.sort(_compareArchivedProjectionItems);
-
-  final unreadItems = <InboxProjectionItem>[
-    for (final item in inboxItems)
-      if (item.entry.status == InboxItemStatus.unread) item,
-  ];
-
-  var badgeCount = 0;
-  for (final item in inboxItems) {
-    if (item.countsTowardBadge) {
-      badgeCount += 1;
-    }
-  }
+  unreadItems.sort(_compareUnreadProjectionItems);
+  allItems.sort(_compareAllProjectionItems);
 
   return InboxProjection(
-    inboxItems: List<InboxProjectionItem>.unmodifiable(inboxItems),
     unreadItems: List<InboxProjectionItem>.unmodifiable(unreadItems),
-    archivedItems: List<InboxProjectionItem>.unmodifiable(archivedItems),
-    badgeCount: badgeCount,
+    allItems: List<InboxProjectionItem>.unmodifiable(allItems),
+    badgeCount: unreadItems.length,
     workingCount: workingCount,
     idleCount: idleCount,
   );
@@ -569,13 +541,13 @@ List<InboxEntry> reconcileInboxWithRoom(
     }
     final tabKey = '${entry.nodeName}:${entry.tab}';
     if (!isLive &&
-        entry.status != InboxItemStatus.archived &&
+        entry.status == InboxItemStatus.unread &&
         entry.resolvedAt != null &&
         activeLiveTabs.contains(tabKey) &&
         (newlyLiveTabs.contains(tabKey) || wasUnresolved)) {
       entry = entry.copyWith(
-        status: InboxItemStatus.archived,
-        archivedAt: nowUtc,
+        status: InboxItemStatus.read,
+        readAt: nowUtc,
       );
     }
     updated.add(entry);
@@ -665,18 +637,18 @@ List<InboxEntry> ingestDeliveredPushAlerts(
     );
     byId[id] = inserted;
 
-    // Supersede older non-archived resolved entries for the same (node, tab).
+    // Supersede older unread resolved entries for the same (node, tab).
     for (final key in byId.keys.toList()) {
       if (key == id) continue;
       final existing = byId[key]!;
       if (existing.nodeName == inserted.nodeName &&
           existing.tab == inserted.tab &&
-          existing.status != InboxItemStatus.archived &&
+          existing.status == InboxItemStatus.unread &&
           existing.resolvedAt != null &&
           !existing.receivedAt.isAfter(inserted.receivedAt)) {
         byId[key] = existing.copyWith(
-          status: InboxItemStatus.archived,
-          archivedAt: nowUtc,
+          status: InboxItemStatus.read,
+          readAt: nowUtc,
         );
       }
     }
@@ -701,7 +673,7 @@ List<InboxEntry> markInboxEntryRead(
   ]);
 }
 
-/// Marks a single entry as `unread` (also unarchiving it if archived).
+/// Marks a single entry as `unread`.
 List<InboxEntry> markInboxEntryUnread(List<InboxEntry> entries, String id) {
   return List<InboxEntry>.unmodifiable([
     for (final entry in entries)
@@ -709,82 +681,23 @@ List<InboxEntry> markInboxEntryUnread(List<InboxEntry> entries, String id) {
         entry.copyWith(
           status: InboxItemStatus.unread,
           clearReadAt: true,
-          clearArchivedAt: true,
         )
       else
         entry,
   ]);
 }
 
-/// Archives a single entry.
-List<InboxEntry> archiveInboxEntry(
-  List<InboxEntry> entries,
-  String id, {
-  required DateTime now,
-}) {
-  final nowUtc = now.toUtc();
-  return List<InboxEntry>.unmodifiable([
-    for (final entry in entries)
-      if (entry.id == id)
-        entry.copyWith(status: InboxItemStatus.archived, archivedAt: nowUtc)
-      else
-        entry,
-  ]);
-}
-
-/// Restores an archived entry back to Inbox (as `read` by default, or `unread`
-/// when [asUnread] is true).
-List<InboxEntry> unarchiveInboxEntry(
-  List<InboxEntry> entries,
-  String id, {
-  bool asUnread = false,
-  DateTime? now,
-}) {
-  final nowUtc = (now ?? DateTime.now()).toUtc();
-  return List<InboxEntry>.unmodifiable([
-    for (final entry in entries)
-      if (entry.id == id)
-        asUnread
-            ? entry.copyWith(
-                status: InboxItemStatus.unread,
-                clearReadAt: true,
-                clearArchivedAt: true,
-              )
-            : entry.copyWith(
-                status: InboxItemStatus.read,
-                readAt: nowUtc,
-                clearArchivedAt: true,
-              )
-      else
-        entry,
-  ]);
-}
-
-/// Marks all `unread` entries as `read`.
+/// Marks all `unread` entries whose `id` is not in [skipIds] as `read`.
 List<InboxEntry> markAllInboxRead(
   List<InboxEntry> entries, {
   required DateTime now,
+  Set<String> skipIds = const <String>{},
 }) {
   final nowUtc = now.toUtc();
   return List<InboxEntry>.unmodifiable([
     for (final entry in entries)
-      if (entry.status == InboxItemStatus.unread)
+      if (entry.status == InboxItemStatus.unread && !skipIds.contains(entry.id))
         entry.copyWith(status: InboxItemStatus.read, readAt: nowUtc)
-      else
-        entry,
-  ]);
-}
-
-/// Archives all entries that are both `read` and resolved (`resolvedAt != null`).
-List<InboxEntry> archiveReadResolvedInboxEntries(
-  List<InboxEntry> entries, {
-  required DateTime now,
-}) {
-  final nowUtc = now.toUtc();
-  return List<InboxEntry>.unmodifiable([
-    for (final entry in entries)
-      if (entry.status == InboxItemStatus.read && entry.resolvedAt != null)
-        entry.copyWith(status: InboxItemStatus.archived, archivedAt: nowUtc)
       else
         entry,
   ]);
@@ -809,58 +722,55 @@ List<InboxEntry> markTabInboxEntriesRead(
   ]);
 }
 
-/// Applies automatic lifecycle housekeeping:
-/// 1. Auto-archives any entry with `status == read` and `resolvedAt != null`
-///    whose `max(readAt ?? resolvedAt, resolvedAt)` is at least
-///    [kInboxAutoArchiveAfter] ago.
-/// 2. Purges `archived` entries whose `archivedAt ?? receivedAt` is at least
-///    [kInboxArchivedMaxAge] ago.
-/// 3. Caps total `archived` entries to [kInboxArchivedMaxCount], keeping the
-///    newest by `archivedAt ?? receivedAt`.
+/// Applies automatic history housekeeping:
+/// 1. Never purges `unread` entries or still-live (`resolvedAt == null`) `read`
+///    entries.
+/// 2. Purges resolved `read` entries whose retention anchor
+///    `max(readAt ?? resolvedAt, resolvedAt)` is at least [kInboxHistoryMaxAge]
+///    ago.
+/// 3. Caps total resolved `read` entries to [kInboxHistoryMaxCount], keeping
+///    the newest by anchor (tie-breaking by `receivedAt` desc, then `id` asc).
 List<InboxEntry> applyInboxHousekeeping(
   List<InboxEntry> entries, {
   required DateTime now,
 }) {
   final nowUtc = now.toUtc();
-  final active = <InboxEntry>[];
-  final archived = <InboxEntry>[];
+  final retained = <InboxEntry>[];
+  final resolvedRead = <InboxEntry>[];
 
-  for (final raw in entries) {
-    var entry = raw;
+  for (final entry in entries) {
     if (entry.status == InboxItemStatus.read && entry.resolvedAt != null) {
-      final resolvedAt = entry.resolvedAt!;
-      final readAt = entry.readAt ?? resolvedAt;
-      final anchor = readAt.isAfter(resolvedAt) ? readAt : resolvedAt;
-      if (nowUtc.difference(anchor) >= kInboxAutoArchiveAfter) {
-        entry = entry.copyWith(
-          status: InboxItemStatus.archived,
-          archivedAt: nowUtc,
-        );
-      }
-    }
-
-    if (entry.status == InboxItemStatus.archived) {
-      final archivedTime = entry.archivedAt ?? entry.receivedAt;
-      if (nowUtc.difference(archivedTime) < kInboxArchivedMaxAge) {
-        archived.add(entry);
+      final anchor = _historyAnchor(entry);
+      if (nowUtc.difference(anchor) < kInboxHistoryMaxAge) {
+        resolvedRead.add(entry);
       }
     } else {
-      active.add(entry);
+      retained.add(entry);
     }
   }
 
-  if (archived.length > kInboxArchivedMaxCount) {
-    archived.sort((a, b) {
-      final aTime = a.archivedAt ?? a.receivedAt;
-      final bTime = b.archivedAt ?? b.receivedAt;
-      final byTime = bTime.compareTo(aTime);
-      if (byTime != 0) return byTime;
+  if (resolvedRead.length > kInboxHistoryMaxCount) {
+    resolvedRead.sort((a, b) {
+      final byAnchor = _historyAnchor(b).compareTo(_historyAnchor(a));
+      if (byAnchor != 0) return byAnchor;
+      final byReceived = b.receivedAt.compareTo(a.receivedAt);
+      if (byReceived != 0) return byReceived;
       return a.id.compareTo(b.id);
     });
-    archived.removeRange(kInboxArchivedMaxCount, archived.length);
+    resolvedRead.removeRange(kInboxHistoryMaxCount, resolvedRead.length);
   }
 
-  return List<InboxEntry>.unmodifiable(<InboxEntry>[...active, ...archived]);
+  return List<InboxEntry>.unmodifiable(<InboxEntry>[
+    ...retained,
+    ...resolvedRead,
+  ]);
+}
+
+DateTime _historyAnchor(InboxEntry entry) {
+  final resolvedAt = entry.resolvedAt!;
+  return (entry.readAt != null && entry.readAt!.isAfter(resolvedAt))
+      ? entry.readAt!
+      : resolvedAt;
 }
 
 int _inboxBucket(InboxProjectionItem item) {
@@ -874,7 +784,10 @@ int _inboxBucket(InboxProjectionItem item) {
   };
 }
 
-int _compareInboxProjectionItems(InboxProjectionItem a, InboxProjectionItem b) {
+int _compareUnreadProjectionItems(
+  InboxProjectionItem a,
+  InboxProjectionItem b,
+) {
   final byBucket = _inboxBucket(a).compareTo(_inboxBucket(b));
   if (byBucket != 0) return byBucket;
 
@@ -897,14 +810,21 @@ int _compareInboxProjectionItems(InboxProjectionItem a, InboxProjectionItem b) {
   return a.entry.id.compareTo(b.entry.id);
 }
 
-int _compareArchivedProjectionItems(
-  InboxProjectionItem a,
-  InboxProjectionItem b,
-) {
-  final aTime = a.entry.archivedAt ?? a.entry.receivedAt;
-  final bTime = b.entry.archivedAt ?? b.entry.receivedAt;
+DateTime _chronologicalTimestamp(InboxEntry entry) {
+  if (entry.since.isNotEmpty) {
+    final parsed = DateTime.tryParse(entry.since)?.toUtc();
+    if (parsed != null) return parsed;
+  }
+  return entry.receivedAt;
+}
+
+int _compareAllProjectionItems(InboxProjectionItem a, InboxProjectionItem b) {
+  final aTime = _chronologicalTimestamp(a.entry);
+  final bTime = _chronologicalTimestamp(b.entry);
   final byTime = bTime.compareTo(aTime);
   if (byTime != 0) return byTime;
+  final byReceived = b.entry.receivedAt.compareTo(a.entry.receivedAt);
+  if (byReceived != 0) return byReceived;
   final byNode = a.entry.nodeName.compareTo(b.entry.nodeName);
   if (byNode != 0) return byNode;
   final byTab = a.entry.tab.compareTo(b.entry.tab);

@@ -26,6 +26,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required this._popToTerminalRoute,
     required this._openTerminal,
     required this._onTerminalTargetPrepared,
+    this._onAgentTargetOpened,
     this._pushController,
     this._latencyTracker,
     this._tabJumpTimeout = const Duration(seconds: 15),
@@ -49,6 +50,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   })
   _openTerminal;
   final VoidCallback _onTerminalTargetPrepared;
+  final void Function(String nodeName, String tab)? _onAgentTargetOpened;
   PushController? _pushController;
   ResumeLatencyTracker? _latencyTracker;
   final Duration _tabJumpTimeout;
@@ -412,6 +414,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       navigateToInboxTab();
       return;
     }
+    _onAgentTargetOpened?.call(nodeName, tab);
     if (_isTerminalOpen()) {
       _popToTerminalRoute();
       _preparingTerminalSession = true;
