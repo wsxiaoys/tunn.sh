@@ -103,16 +103,59 @@ func TestSessionInitialTabEnvHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("empty_value_accepted_quietly", func(t *testing.T) {
+	t.Run("empty_value_clears_earlier_initial_tab_and_rejects_after_start", func(t *testing.T) {
+		// Verify empty TUNN_INITIAL_TAB directly clears an earlier selectedUnit
+		// before start, and is rejected once started.
+		s := &session{
+			srv:  newInnerServer(hostKey(t), ""),
+			ch:   discardSSHChannel{},
+			done: make(chan struct{}),
+		}
+		reqs := make(chan *ssh.Request, 4)
+		doneServe := make(chan struct{})
+		go func() {
+			defer close(doneServe)
+			s.serve(reqs)
+		}()
+
+		envPayload := func(name, val string) []byte {
+			return ssh.Marshal(struct{ Name, Value string }{name, val})
+		}
+
+		// Set initial tab -> accepted and stored.
+		r1 := &ssh.Request{Type: "env", WantReply: false, Payload: envPayload(initialTabEnvName, "tab-1")}
+		reqs <- r1
+		// Empty value -> clears selectedUnit.
+		r2 := &ssh.Request{Type: "env", WantReply: false, Payload: envPayload(initialTabEnvName, "   ")}
+		reqs <- r2
+		close(reqs)
+		<-doneServe
+
+		s.mu.Lock()
+		selected := s.selectedUnit
+		s.mu.Unlock()
+		if selected != "" {
+			t.Fatalf("selectedUnit after empty TUNN_INITIAL_TAB = %q, want empty", selected)
+		}
+
+		// Over SSH client: empty value accepted before start and rejected after start.
 		client := dialClient(t)
 		sess, err := client.NewSession()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer sess.Close()
-
+		if err := sess.Setenv(initialTabEnvName, "tab-first"); err != nil {
+			t.Fatalf("Setenv tab-first failed: %v", err)
+		}
 		if err := sess.Setenv(initialTabEnvName, "   "); err != nil {
 			t.Fatalf("Setenv empty %s failed: %v", initialTabEnvName, err)
+		}
+		if err := sess.Start("sleep 5"); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if err := sess.Setenv(initialTabEnvName, "   "); err == nil {
+			t.Fatal("expected empty TUNN_INITIAL_TAB after start to be rejected")
 		}
 	})
 
@@ -253,6 +296,128 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 			t.Fatal("session did not finish after hangup")
 		}
 	})
+
+	t.Run("does_not_fallback_after_explicit_switchCh_retarget_fails", func(t *testing.T) {
+		enteredInitial := make(chan struct{})
+		releaseInitial := make(chan struct{})
+		src := &retargetRaceProtoSource{
+			enteredInitial: enteredInitial,
+			releaseInitial: releaseInitial,
+			failID:         "block:bad-retarget",
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:          srv,
+			ch:           ch,
+			pty:          &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			selectedUnit: "block:init",
+			done:         make(chan struct{}),
+		}
+
+		go sess.runProto(src)
+
+		select {
+		case <-enteredInitial:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial src.Source")
+		}
+
+		// Queue an explicit retarget while initial Source is in flight, then let
+		// initial Source fail. runProto must switch to block:bad-retarget and
+		// MUST NOT fall back to "" when block:bad-retarget fails!
+		if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:bad-retarget"}); err != nil {
+			t.Fatalf("tabAction select: %v", err)
+		}
+		close(releaseInitial)
+
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after explicit retarget failed")
+		}
+
+		src.mu.Lock()
+		order := append([]string(nil), src.openedOrder...)
+		src.mu.Unlock()
+		if len(order) != 2 || order[0] != "block:init" || order[1] != "block:bad-retarget" {
+			t.Fatalf("openedOrder = %v, want [block:init block:bad-retarget] (no default fallback)", order)
+		}
+	})
+
+	t.Run("early_switchCh_before_first_stream_uses_protoAttachReset", func(t *testing.T) {
+		enteredInitial := make(chan struct{})
+		releaseInitial := make(chan struct{})
+		src := &retargetRaceProtoSource{
+			enteredInitial: enteredInitial,
+			releaseInitial: releaseInitial,
+		}
+		srv := newInnerServer(hostKey(t), "rex attach")
+		ch := newFakeSSHChannel()
+		sess := &session{
+			srv:          srv,
+			ch:           ch,
+			pty:          &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+			selectedUnit: "block:init",
+			done:         make(chan struct{}),
+		}
+
+		go sess.runProto(src)
+
+		select {
+		case <-enteredInitial:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial src.Source")
+		}
+
+		if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:good-retarget"}); err != nil {
+			t.Fatalf("tabAction select: %v", err)
+		}
+		close(releaseInitial)
+
+		waitOutput(t, ch, protoAttachReset+"REPLAY[block:good-retarget]")
+		if strings.Contains(ch.output(), "\x1b[3J") {
+			t.Fatalf("first stream write after early retarget must use protoAttachReset, not protoSwitchReset: %q", ch.output())
+		}
+
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session did not finish after hangup")
+		}
+	})
+}
+
+type retargetRaceProtoSource struct {
+	mu             sync.Mutex
+	enteredInitial chan struct{}
+	releaseInitial chan struct{}
+	failID         string
+	openedOrder    []string
+}
+
+func (s *retargetRaceProtoSource) Source(_ context.Context, _ muxer.Query, id string) (muxer.ProtoStream, error) {
+	s.mu.Lock()
+	s.openedOrder = append(s.openedOrder, id)
+	s.mu.Unlock()
+	if id == "block:init" {
+		close(s.enteredInitial)
+		<-s.releaseInitial
+		return nil, errors.New("stale initial")
+	}
+	if s.failID != "" && id == s.failID {
+		return nil, errors.New("retarget failed: " + id)
+	}
+	st := newFakeProtoStream(id)
+	return &unitProtoStream{
+		replayingProtoStream: &replayingProtoStream{
+			fakeProtoStream: st,
+			replayFunc: func(context.Context) ([]byte, error) {
+				return []byte("REPLAY[" + id + "]"), nil
+			},
+		},
+	}, nil
 }
 
 func TestShellAttachInitialTabAndFallback(t *testing.T) {
@@ -289,6 +454,127 @@ func TestShellAttachInitialTabAndFallback(t *testing.T) {
 		}
 		if len(focusedCalls) != 1 || focusedCalls[0][len(focusedCalls[0])-1] != "win-2" {
 			t.Fatalf("expected focus-window call for win-2, got %v", focusedCalls)
+		}
+		// tuios uses native focus: shellAttach must clear s.selectedUnit back to ""
+		// instead of pinning the initial tab forever.
+		s.mu.Lock()
+		selected := s.selectedUnit
+		s.mu.Unlock()
+		if selected != "" {
+			t.Fatalf("tuios selectedUnit after shellAttach = %q, want empty", selected)
+		}
+	})
+
+	t.Run("zellij_selects_initial_tab_and_leaves_selectedUnit_empty", func(t *testing.T) {
+		var cliCalls [][]string
+		withRunDir(t, func(context.Context, string, string, ...string) ([]byte, error) {
+			return nil, nil
+		})
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			cliCalls = append(cliCalls, append([]string{name}, args...))
+			return nil, nil
+		})
+
+		s := &session{
+			srv:          &innerServer{shell: "zellij attach work"},
+			ch:           discardSSHChannel{},
+			selectedUnit: "2",
+			done:         make(chan struct{}),
+		}
+		m, cmd := s.shellAttach()
+		if m == nil || m.Name() != "zellij" {
+			t.Fatalf("muxer = %v, want zellij", m)
+		}
+		if want := "zellij attach work"; cmd != want {
+			t.Fatalf("shellAttach cmd = %q, want %q", cmd, want)
+		}
+		if len(cliCalls) == 0 {
+			t.Fatal("expected zellij SelectTab CLI call")
+		}
+		s.mu.Lock()
+		selected := s.selectedUnit
+		s.mu.Unlock()
+		if selected != "" {
+			t.Fatalf("zellij selectedUnit after shellAttach = %q, want empty", selected)
+		}
+	})
+
+	t.Run("concurrent_tabAction_modifying_selectedUnit_is_not_clobbered", func(t *testing.T) {
+		enteredSelect := make(chan struct{})
+		releaseSelect := make(chan struct{})
+		withRunDir(t, func(context.Context, string, string, ...string) ([]byte, error) {
+			return nil, nil
+		})
+		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "tuios" && len(args) > 0 && args[0] == "focus-window" {
+				close(enteredSelect)
+				<-releaseSelect
+				return nil, nil
+			}
+			if name == "tuios" && len(args) > 0 && args[0] == "list-windows" {
+				return []byte(`{"windows":[{"window_id":"win-2","focused":true}]}`), nil
+			}
+			return nil, nil
+		})
+
+		s := &session{
+			srv:          &innerServer{shell: "tuios attach work"},
+			ch:           discardSSHChannel{},
+			selectedUnit: "win-2",
+			done:         make(chan struct{}),
+		}
+		doneAttach := make(chan struct{})
+		go func() {
+			defer close(doneAttach)
+			_, _ = s.shellAttach()
+		}()
+
+		select {
+		case <-enteredSelect:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SelectTab during shellAttach")
+		}
+
+		// Simulate a concurrent tabAction updating s.selectedUnit while
+		// shellAttach is inside m.SelectTab.
+		s.mu.Lock()
+		s.selectedUnit = "win-concurrent"
+		s.mu.Unlock()
+		close(releaseSelect)
+
+		select {
+		case <-doneAttach:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for shellAttach to return")
+		}
+
+		s.mu.Lock()
+		selected := s.selectedUnit
+		s.mu.Unlock()
+		if selected != "win-concurrent" {
+			t.Fatalf("shellAttach clobbered concurrent selectedUnit: got %q, want %q", selected, "win-concurrent")
+		}
+	})
+
+	t.Run("no_active_muxer_clears_selectedUnit", func(t *testing.T) {
+		s := &session{
+			srv:          &innerServer{shell: "/bin/sh"},
+			ch:           discardSSHChannel{},
+			selectedUnit: "orphan-tab",
+			done:         make(chan struct{}),
+		}
+		m, cmd := s.shellAttach()
+		if m != nil {
+			t.Fatalf("muxer = %v, want nil", m)
+		}
+		if cmd != "/bin/sh" {
+			t.Fatalf("cmd = %q, want /bin/sh", cmd)
+		}
+		s.mu.Lock()
+		selected := s.selectedUnit
+		s.mu.Unlock()
+		if selected != "" {
+			t.Fatalf("selectedUnit when m == nil = %q, want empty", selected)
 		}
 	})
 

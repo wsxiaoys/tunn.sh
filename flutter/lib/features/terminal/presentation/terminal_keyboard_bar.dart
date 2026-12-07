@@ -187,7 +187,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
             !_dismissedBlockedKeypad;
         if (showBlockedKeypad) {
           final key =
-              '${controller.host.id}:${controller.effectiveActiveTabId ?? ''}';
+              '${controller.latencyTracker?.activeTraceId ?? 0}:${controller.host.id}:${controller.effectiveActiveTabId ?? ''}';
           if (_lastReportedBlockedKey != key) {
             _lastReportedBlockedKey = key;
             controller.notifyBlockedKeypadReady(

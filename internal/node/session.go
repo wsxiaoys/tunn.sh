@@ -141,19 +141,15 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 				continue
 			}
 			if kv.Name == initialTabEnvName {
-				if s.isStarted() {
-					_ = req.Reply(false, nil)
-					continue
-				}
 				trimmed := strings.TrimSpace(kv.Value)
-				if trimmed == "" {
-					_ = req.Reply(true, nil)
-					continue
-				}
-				tab, ok := validInitialTab(trimmed)
-				if !ok {
-					_ = req.Reply(false, nil)
-					continue
+				var tab string
+				if trimmed != "" {
+					var ok bool
+					tab, ok = validInitialTab(trimmed)
+					if !ok {
+						_ = req.Reply(false, nil)
+						continue
+					}
 				}
 				s.mu.Lock()
 				if s.started {
@@ -418,35 +414,45 @@ func (s *session) shellAttach() (muxer.Muxer, string) {
 	if q.Shell == "" {
 		return nil, ""
 	}
+	initial := q.Unit
 	m := muxer.Active(ctx, q)
-	if m != nil {
-		ensureCmd := muxer.EnsureAttachUnit(ctx, m, q)
-		if q.Unit != "" {
-			next, err := m.SelectTab(ctx, q, q.Unit)
-			if err == nil {
-				if next != "" {
-					s.mu.Lock()
-					s.selectedUnit = next
-					s.mu.Unlock()
-					q.Unit = next
-				}
-				if r, ok := m.(muxer.AttachRetargeter); ok {
-					if cmd := r.RetargetCmd(ctx, q); cmd != "" {
-						return m, cmd
-					}
-				}
-			} else {
-				stale := q.Unit
-				s.mu.Lock()
-				if s.selectedUnit == stale {
-					s.selectedUnit = ""
-				}
-				s.mu.Unlock()
+	if m == nil {
+		if initial != "" {
+			s.mu.Lock()
+			if s.selectedUnit == initial {
+				s.selectedUnit = ""
 			}
+			s.mu.Unlock()
 		}
-		if ensureCmd != "" {
-			return m, ensureCmd
+		return nil, q.Shell
+	}
+	ensureCmd := muxer.EnsureAttachUnit(ctx, m, q)
+	if initial != "" {
+		selQ := q
+		selQ.Unit = ""
+		next, err := m.SelectTab(ctx, selQ, initial)
+		if err == nil {
+			s.mu.Lock()
+			if s.selectedUnit == initial {
+				s.selectedUnit = next
+			}
+			s.mu.Unlock()
+			q.Unit = next
+			if r, ok := m.(muxer.AttachRetargeter); ok {
+				if cmd := r.RetargetCmd(ctx, q); cmd != "" {
+					return m, cmd
+				}
+			}
+		} else {
+			s.mu.Lock()
+			if s.selectedUnit == initial {
+				s.selectedUnit = ""
+			}
+			s.mu.Unlock()
 		}
+	}
+	if ensureCmd != "" {
+		return m, ensureCmd
 	}
 	return m, q.Shell
 }
@@ -684,6 +690,7 @@ func (s *session) runProto(src muxer.ProtoSource) {
 	}()
 
 	switched := false
+	initialFallbackPending := unit != ""
 	for {
 		q := s.term().muxQuery(false)
 		s.mu.Lock()
@@ -693,7 +700,7 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		}
 		s.mu.Unlock()
 		stream, err := src.Source(ctx, q, unit)
-		if err != nil && !switched && unit != "" && ctx.Err() == nil {
+		if err != nil && initialFallbackPending && unit != "" && ctx.Err() == nil {
 			// A client-requested TUNN_INITIAL_TAB may be stale or closed; clear
 			// it and fall back to the default unit instead of dropping the SSH
 			// session.
@@ -717,9 +724,9 @@ func (s *session) runProto(src muxer.ProtoSource) {
 				s.finish(nil)
 				return
 			}
+			initialFallbackPending = false
 			if hasQueued {
 				unit = queued
-				switched = true
 				continue
 			}
 			unit = ""
@@ -729,6 +736,7 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		if err != nil {
 			nextUnit, retarget, hangingUp := s.awaitRetarget(ctx, switchCh)
 			if retarget {
+				initialFallbackPending = false
 				unit = nextUnit
 				continue
 			}
@@ -751,10 +759,12 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		case nextUnit := <-switchCh:
 			s.mu.Unlock()
 			_ = stream.Close()
+			initialFallbackPending = false
 			unit = nextUnit
 			continue
 		default:
 		}
+		initialFallbackPending = false
 		s.proto = stream
 		if u, ok := stream.(muxer.ProtoUnit); ok {
 			if resolved := u.UnitID(); resolved != "" {

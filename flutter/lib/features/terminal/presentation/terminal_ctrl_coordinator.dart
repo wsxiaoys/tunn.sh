@@ -603,6 +603,7 @@ class TerminalCtrlCoordinator {
       _initialTabRedraw = false;
       _switchRedrawTimer?.cancel();
       _switchRedrawTimer = null;
+      _clearPreSwitchCwd();
     } else {
       _clearTabSwitch(notify: false);
       _expectedBlockedTabId = null;
@@ -1072,6 +1073,9 @@ class TerminalCtrlCoordinator {
       if (last) {
         if (action == TerminalTabAction.select && _switchingTabId == id) {
           _clearTabSwitch(notify: false);
+        }
+        if (action == TerminalTabAction.select && _expectedBlockedTabId == id) {
+          _expectedBlockedTabId = null;
         }
         final rollback = _preOptimisticTabs;
         _preOptimisticTabs = null;
