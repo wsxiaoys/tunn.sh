@@ -106,6 +106,7 @@ class _GatedPushService extends FakePushService {
   _GatedPushService({super.deliveredAlerts});
 
   Completer<void>? drainGate;
+  final List<List<DeliveredPushAlert>> drainBatches = [];
 
   @override
   Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
@@ -113,6 +114,10 @@ class _GatedPushService extends FakePushService {
     if (gate != null) {
       drainGate = null;
       await gate.future;
+    }
+    if (drainBatches.isNotEmpty) {
+      drainDeliveredAlertsCalls += 1;
+      return drainBatches.removeAt(0);
     }
     return super.drainDeliveredAlerts();
   }
@@ -914,6 +919,286 @@ void main() {
         delayedRepo.saved.last.firstWhere((e) => e.tab == 'tab-1').status,
         InboxItemStatus.read,
       );
+    });
+
+    test('markUnread after foreground markTabRead is NOT flipped back to read by a later push drain', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-1',
+                title: 'Build done',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = _GatedPushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      // Foreground markTabRead records pending read (since pushController != null)
+      // and marks tab-1 read.
+      coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-1');
+      expect(coordinator.entries.single.status, InboxItemStatus.read);
+
+      // User manually marks tab-1 unread again.
+      final item = coordinator.project(room).allItems.single;
+      coordinator.markUnread(item);
+      expect(coordinator.entries.single.status, InboxItemStatus.unread);
+
+      // A later push drain with an unrelated alert must NOT flip tab-1 back to read.
+      pushService.queuedDeliveredAlerts = [
+        DeliveredPushAlert(
+          id: 'env-other',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'tab-2',
+          state: 'error',
+          title: 'Other error',
+          since: '2026-12-06T11:55:00Z',
+          receivedAt: baseNow.add(const Duration(seconds: 10)),
+        ),
+      ];
+      await coordinator.drainDeliveredAlerts();
+
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-1').status,
+        InboxItemStatus.unread,
+      );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-2').status,
+        InboxItemStatus.unread,
+      );
+    });
+
+    test('foreground markTabRead at T1 does NOT swallow a brand-new push alert at device-local T1+5s even when remote host since lags at T1-1s', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-skew',
+                title: 'Skew test',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = _GatedPushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final t1 = baseNow;
+      var clockNow = t1;
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        pushController: pushController,
+        clock: () => clockNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      // Foreground markTabRead at T1.
+      coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-skew');
+
+      // Brand-new push alert arrives later at device-local T1 + 5s, while the
+      // remote host clock lags so `since` is T1 - 1s.
+      clockNow = t1.add(const Duration(seconds: 6));
+      pushService.queuedDeliveredAlerts = [
+        DeliveredPushAlert(
+          id: 'env-new-skew',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'tab-skew',
+          state: 'error',
+          title: 'Skew test',
+          since: t1.subtract(const Duration(seconds: 1)).toIso8601String(),
+          receivedAt: t1.add(const Duration(seconds: 5)),
+        ),
+      ];
+      await coordinator.drainDeliveredAlerts();
+
+      expect(coordinator.entries, hasLength(1));
+      expect(coordinator.entries.single.status, InboxItemStatus.unread);
+      expect(coordinator.badgeCount, 1);
+    });
+
+    test('concurrent drainDeliveredAlerts queues follow-up drain and preserves pending tab-read for alert2', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-1',
+                title: 'Worker 1',
+                status: AgentStatus(state: AgentState.working),
+              ),
+              RoomAgent(
+                tab: 'tab-2',
+                title: 'Worker 2',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = _GatedPushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      // Initial sync + empty drain.
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      final callsBefore = pushService.drainDeliveredAlertsCalls;
+
+      // Start Drain #1 (gated), returning alert1 for tab-1.
+      final drain1Gate = Completer<void>();
+      pushService.drainGate = drain1Gate;
+      pushService.drainBatches.addAll([
+        [
+          DeliveredPushAlert(
+            id: 'env-1',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-1',
+            state: 'done',
+            title: 'Worker 1',
+            since: '2026-12-06T11:55:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 55, 2),
+          ),
+        ],
+        [
+          DeliveredPushAlert(
+            id: 'env-2',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-2',
+            state: 'error',
+            title: 'Worker 2',
+            since: '2026-12-06T11:56:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 56, 2),
+          ),
+        ],
+      ]);
+
+      final drain1Future = coordinator.drainDeliveredAlerts();
+
+      // While Drain #1 is in flight, Drain #2 is requested alongside markTabRead
+      // for tab-2 (which belongs to alert2 in Drain #2).
+      unawaited(coordinator.drainDeliveredAlerts());
+      coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-2');
+
+      // Release Drain #1 -> must run Drain #2 immediately and mark alert2 read.
+      drain1Gate.complete();
+      await drain1Future;
+
+      expect(pushService.drainDeliveredAlertsCalls - callsBefore, 2);
+      expect(coordinator.entries, hasLength(2));
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-1').status,
+        InboxItemStatus.unread,
+      );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-2').status,
+        InboxItemStatus.read,
+      );
+      expect(coordinator.badgeCount, 1);
     });
 
     test('maybeAutoReadViewedTab marks unread entries for active tab read only when terminal is actively viewed', () async {

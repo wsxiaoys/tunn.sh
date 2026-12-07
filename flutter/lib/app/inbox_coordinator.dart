@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/inbox_repository.dart';
@@ -37,6 +38,7 @@ class InboxCoordinator extends ChangeNotifier {
   final Map<String, DateTime> _pendingTabReads = <String, DateTime>{};
   Future<void> _saveQueue = Future<void>.value();
   bool _drainingDeliveredAlerts = false;
+  bool _drainAgain = false;
   bool _disposed = false;
 
   /// Current per-room Inbox entries.
@@ -71,6 +73,7 @@ class InboxCoordinator extends ChangeNotifier {
       _entries = const <InboxEntry>[];
       _loadedForRoom = null;
       _loadingForRoom = null;
+      _drainAgain = false;
       _clearPendingTabReads();
     }
   }
@@ -84,6 +87,7 @@ class InboxCoordinator extends ChangeNotifier {
       _entries = const <InboxEntry>[];
       _loadedForRoom = null;
       _loadingForRoom = null;
+      _drainAgain = false;
       _clearPendingTabReads();
       if (hadEntries) {
         notifyListeners();
@@ -107,6 +111,7 @@ class InboxCoordinator extends ChangeNotifier {
         _entries = const <InboxEntry>[];
         _loadedForRoom = null;
         _loadingForRoom = null;
+        _drainAgain = false;
         _clearPendingTabReads();
         if (hadEntries) {
           notifyListeners();
@@ -117,10 +122,20 @@ class InboxCoordinator extends ChangeNotifier {
         _loadedForRoom = roomId;
         _loadingForRoom = null;
         final now = _clock();
+        final existingIds = <String>{for (final entry in _entries) entry.id};
         var next = _roomController.status == RoomStatus.ready
             ? reconcileInboxWithRoom(_entries, room, now: now)
             : applyInboxHousekeeping(_entries, now: now);
-        next = _applyPendingTabReads(next, roomId: roomId, now: now);
+        final newlyHydratedIds = <String>{
+          for (final entry in next)
+            if (!existingIds.contains(entry.id)) entry.id,
+        };
+        next = _applyPendingTabReads(
+          next,
+          roomId: roomId,
+          now: now,
+          unconditionalIds: newlyHydratedIds,
+        );
         if (_pushController == null && _pendingTabReadsRoom == roomId) {
           _clearPendingTabReads();
         }
@@ -143,6 +158,15 @@ class InboxCoordinator extends ChangeNotifier {
   }
 
   Future<void> _load(String roomId, InboxRepository repo) async {
+    await _saveQueue.catchError((Object _) {});
+    if (_disposed) return;
+    final roomBeforeLoad = _roomController.room;
+    if (roomBeforeLoad == null || roomBeforeLoad.room != roomId) {
+      if (_loadingForRoom == roomId) {
+        _loadingForRoom = null;
+      }
+      return;
+    }
     final loaded = await repo.load(roomId);
     if (_disposed) return;
     final currentRoom = _roomController.room;
@@ -154,6 +178,7 @@ class InboxCoordinator extends ChangeNotifier {
     }
     _loadingForRoom = null;
     _loadedForRoom = roomId;
+    final loadedIds = <String>{for (final entry in loaded) entry.id};
     final mergedById = <String, InboxEntry>{
       for (final entry in loaded) entry.id: entry,
       for (final entry in _entries) entry.id: entry,
@@ -163,7 +188,16 @@ class InboxCoordinator extends ChangeNotifier {
     var next = _roomController.status == RoomStatus.ready
         ? reconcileInboxWithRoom(base, currentRoom, now: now)
         : applyInboxHousekeeping(base, now: now);
-    next = _applyPendingTabReads(next, roomId: roomId, now: now);
+    final newlyHydratedIds = <String>{
+      for (final entry in next)
+        if (!loadedIds.contains(entry.id)) entry.id,
+    };
+    next = _applyPendingTabReads(
+      next,
+      roomId: roomId,
+      now: now,
+      unconditionalIds: newlyHydratedIds,
+    );
     if (_pushController == null && _pendingTabReadsRoom == roomId) {
       _clearPendingTabReads();
     }
@@ -188,47 +222,99 @@ class InboxCoordinator extends ChangeNotifier {
   /// extension and ingests matching-room alerts into the persistent Inbox.
   Future<void> drainDeliveredAlerts() async {
     final push = _pushController;
-    if (_disposed || push == null || _drainingDeliveredAlerts) return;
-    final room = _roomController.room;
-    if (room == null || room.room.isEmpty || _loadedForRoom != room.room) {
+    if (_disposed || push == null) return;
+    final initialRoom = _roomController.room;
+    if (initialRoom == null ||
+        initialRoom.room.isEmpty ||
+        _loadedForRoom != initialRoom.room) {
+      return;
+    }
+    if (_drainingDeliveredAlerts) {
+      _drainAgain = true;
       return;
     }
     _drainingDeliveredAlerts = true;
     try {
-      final alerts = await push.drainDeliveredAlerts();
-      if (_disposed) return;
-      final currentRoom = _roomController.room;
-      if (currentRoom == null || currentRoom.room != room.room) return;
-      final pendingSnapshot = _pendingTabReadsRoom == currentRoom.room
-          ? Map<String, DateTime>.of(_pendingTabReads)
-          : const <String, DateTime>{};
-      if (alerts.isEmpty) {
-        _consumePendingTabReads(currentRoom.room, pendingSnapshot);
-        return;
-      }
-      final now = _clock();
-      var next = ingestDeliveredPushAlerts(
-        _entries,
-        alerts,
-        roomId: currentRoom.room,
-        now: now,
-      );
-      if (_roomController.status == RoomStatus.ready) {
-        next = reconcileInboxWithRoom(next, currentRoom, now: now);
-      }
-      next = _applyPendingTabReads(
-        next,
-        roomId: currentRoom.room,
-        now: now,
-        snapshot: pendingSnapshot,
-      );
-      _consumePendingTabReads(currentRoom.room, pendingSnapshot);
-      next = _autoReadViewedTabEntries(next, room: currentRoom, now: now);
-      if (!_sameEntries(next, _entries)) {
-        _apply(currentRoom.room, next);
-      }
+      do {
+        _drainAgain = false;
+        final activePush = _pushController;
+        final room = _roomController.room;
+        if (_disposed ||
+            activePush == null ||
+            room == null ||
+            room.room.isEmpty ||
+            _loadedForRoom != room.room) {
+          break;
+        }
+        final roomId = room.room;
+        final alerts = await activePush.drainDeliveredAlerts();
+        if (_disposed) break;
+        final currentRoom = _roomController.room;
+        if (currentRoom == null ||
+            currentRoom.room != roomId ||
+            _loadedForRoom != roomId) {
+          break;
+        }
+        final pendingSnapshot = _pendingTabReadsRoom == roomId
+            ? Map<String, DateTime>.of(_pendingTabReads)
+            : const <String, DateTime>{};
+        if (alerts.isEmpty) {
+          if (!_drainAgain) {
+            _consumePendingTabReads(roomId, pendingSnapshot);
+          }
+          continue;
+        }
+        final now = _clock();
+        final existingIds = <String>{for (final entry in _entries) entry.id};
+        final idsWithoutLocalReceivedAt = <String>{};
+        for (final alert in alerts) {
+          if (alert.room != roomId || alert.receivedAt != null) {
+            continue;
+          }
+          final state = AgentState.fromWire(alert.state);
+          if (state == null || !isInboxAlertState(state)) continue;
+          idsWithoutLocalReceivedAt.add(
+            inboxEntryId(
+              nodeName: alert.node,
+              tab: alert.tab,
+              state: state,
+              since: alert.since.trim(),
+              pushEnvelopeId: alert.id,
+            ),
+          );
+        }
+        var next = ingestDeliveredPushAlerts(
+          _entries,
+          alerts,
+          roomId: roomId,
+          now: now,
+        );
+        if (_roomController.status == RoomStatus.ready) {
+          next = reconcileInboxWithRoom(next, currentRoom, now: now);
+        }
+        final newlyIngestedIds = <String>{
+          for (final entry in next)
+            if (!existingIds.contains(entry.id)) entry.id,
+        };
+        next = _applyPendingTabReads(
+          next,
+          roomId: roomId,
+          now: now,
+          snapshot: pendingSnapshot,
+          eligibleIds: newlyIngestedIds,
+          idsWithoutLocalReceivedAt: idsWithoutLocalReceivedAt,
+        );
+        if (!_drainAgain) {
+          _consumePendingTabReads(roomId, pendingSnapshot);
+        }
+        next = _autoReadViewedTabEntries(next, room: currentRoom, now: now);
+        if (!_sameEntries(next, _entries)) {
+          _apply(roomId, next);
+        }
+      } while (_drainAgain && !_disposed);
     } finally {
       _drainingDeliveredAlerts = false;
+      _drainAgain = false;
     }
   }
 
@@ -292,6 +378,12 @@ class InboxCoordinator extends ChangeNotifier {
     if (_disposed) return;
     final room = _roomController.room;
     if (room == null || room.room.isEmpty) return;
+    if (_pendingTabReadsRoom == room.room) {
+      _pendingTabReads.remove('${item.entry.nodeName}:${item.entry.tab}');
+      if (_pendingTabReads.isEmpty) {
+        _pendingTabReadsRoom = null;
+      }
+    }
     final next = markInboxEntryUnread(_entries, item.entry.id);
     if (_sameEntries(next, _entries)) return;
     _apply(room.room, next);
@@ -365,6 +457,9 @@ class InboxCoordinator extends ChangeNotifier {
     required String roomId,
     required DateTime now,
     Map<String, DateTime>? snapshot,
+    Set<String>? eligibleIds,
+    Set<String> unconditionalIds = const <String>{},
+    Set<String> idsWithoutLocalReceivedAt = const <String>{},
   }) {
     final pending =
         snapshot ?? (_pendingTabReadsRoom == roomId ? _pendingTabReads : null);
@@ -373,16 +468,22 @@ class InboxCoordinator extends ChangeNotifier {
     var changed = false;
     final updated = <InboxEntry>[];
     for (final entry in entries) {
-      if (entry.status == InboxItemStatus.unread) {
+      if (entry.status == InboxItemStatus.unread &&
+          (eligibleIds == null || eligibleIds.contains(entry.id))) {
         final tappedAt = pending['${entry.nodeName}:${entry.tab}'];
         if (tappedAt != null) {
-          final sinceTime = entry.since.isNotEmpty
-              ? DateTime.tryParse(entry.since)?.toUtc()
-              : null;
-          final isAtOrBeforeTap =
-              !entry.receivedAt.isAfter(tappedAt) ||
-              (sinceTime != null && !sinceTime.isAfter(tappedAt));
-          if (isAtOrBeforeTap) {
+          final bool matches;
+          if (unconditionalIds.contains(entry.id)) {
+            matches = true;
+          } else if (idsWithoutLocalReceivedAt.contains(entry.id)) {
+            final sinceTime = entry.since.isNotEmpty
+                ? DateTime.tryParse(entry.since)?.toUtc()
+                : null;
+            matches = sinceTime == null || !sinceTime.isAfter(tappedAt);
+          } else {
+            matches = !entry.receivedAt.isAfter(tappedAt);
+          }
+          if (matches) {
             updated.add(
               entry.copyWith(status: InboxItemStatus.read, readAt: nowUtc),
             );
@@ -442,6 +543,7 @@ class InboxCoordinator extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _drainAgain = false;
     super.dispose();
   }
 }
