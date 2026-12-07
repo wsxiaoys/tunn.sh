@@ -9,13 +9,6 @@ on:
       - 'LICENSE'
       - 'scripts/rec-tmux.sh'
       - 'scripts/cast-to-gif.sh'
-  pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - 'README.md'
-      - 'LICENSE'
-      - 'scripts/rec-tmux.sh'
-      - 'scripts/cast-to-gif.sh'
   workflow_dispatch:
 
 permissions:
@@ -23,12 +16,12 @@ permissions:
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  # Lightweight path filter so Go-only PRs skip Flutter, Flutter-only PRs skip
-  # Go, and windows-latest (2x cost) runs only on Windows-touching PRs or
-  # manual workflow_dispatch.
+  # Lightweight path filter on master pushes so Go-only commits skip Flutter,
+  # Flutter-only commits skip Go, and windows-latest (2x cost) runs only on
+  # Windows-touching commits or manual workflow_dispatch.
   changes:
     name: detect changes
     runs-on: ubuntu-latest
@@ -52,16 +45,11 @@ jobs:
             exit 0
           fi
 
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="origin/${{ github.base_ref }}"
-            files=$(git diff --name-only "$base...HEAD" || true)
+          before="${{ github.event.before }}"
+          if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only "$before...HEAD" || true)
           else
-            before="${{ github.event.before }}"
-            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
-              files=$(git diff --name-only "$before...HEAD" || true)
-            else
-              files=""
-            fi
+            files=""
           fi
 
           echo "Changed files:"
@@ -85,7 +73,7 @@ jobs:
           if echo "$files" | grep -qE '^flutter/'; then
             flutter_changed=true
           fi
-          if [ "${{ github.event_name }}" = "pull_request" ] && echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then
+          if echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then
             win_changed=true
           fi
 
