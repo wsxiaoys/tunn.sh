@@ -638,7 +638,7 @@ class _InboxEntryRow extends StatelessWidget {
         : Icons.mark_email_unread_outlined;
 
     return Dismissible(
-      key: ValueKey('inbox-dismiss:${entry.id}'),
+      key: ValueKey('inbox-dismiss:${filter.name}:${entry.id}'),
       direction: direction,
       background: const SizedBox.shrink(),
       secondaryBackground: Container(

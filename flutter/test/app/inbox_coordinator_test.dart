@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:conduit/app/inbox_coordinator.dart';
-import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
@@ -79,13 +78,43 @@ class _DelayedInboxRepository implements InboxRepository {
   final Completer<List<InboxEntry>> loadCompleter =
       Completer<List<InboxEntry>>();
   final List<List<InboxEntry>> saved = [];
+  final List<Completer<void>> saveGates = [];
+  int activeSaves = 0;
+  int maxConcurrentSaves = 0;
 
   @override
   Future<List<InboxEntry>> load(String roomId) => loadCompleter.future;
 
   @override
   Future<void> save(String roomId, List<InboxEntry> entries) async {
-    saved.add(List<InboxEntry>.from(entries));
+    activeSaves += 1;
+    if (activeSaves > maxConcurrentSaves) {
+      maxConcurrentSaves = activeSaves;
+    }
+    try {
+      if (saveGates.isNotEmpty) {
+        await saveGates.removeAt(0).future;
+      }
+      saved.add(List<InboxEntry>.from(entries));
+    } finally {
+      activeSaves -= 1;
+    }
+  }
+}
+
+class _GatedPushService extends FakePushService {
+  _GatedPushService({super.deliveredAlerts});
+
+  Completer<void>? drainGate;
+
+  @override
+  Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
+    final gate = drainGate;
+    if (gate != null) {
+      drainGate = null;
+      await gate.future;
+    }
+    return super.drainDeliveredAlerts();
   }
 }
 
@@ -490,6 +519,401 @@ void main() {
         InboxItemStatus.unread,
       );
       expect(coordinator.badgeCount, 1);
+    });
+
+    test('drainDeliveredAlerts while actively viewing a tab notifies once (no transient unread flash) and saves once', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-viewed',
+                title: 'Viewed tab',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:59:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+
+      final auxSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab-viewed', title: 'Viewed tab', active: true),
+          ],
+        ),
+      );
+      final workspace = TerminalWorkspaceController(
+        _SingleSessionTerminalRepo(auxSession),
+      );
+      addTearDown(workspace.dispose);
+      final session = workspace.open(roomController.hostFor(room.nodes.single));
+      await session.connect();
+      await Future<void>.delayed(Duration.zero);
+
+      final delayedRepo = _DelayedInboxRepository();
+      final drainGate = Completer<void>();
+      final pushService = _GatedPushService(
+        deliveredAlerts: [
+          DeliveredPushAlert(
+            id: 'env-viewed',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-viewed',
+            state: 'done',
+            title: 'Viewed tab',
+            since: '2026-12-06T11:50:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2),
+          ),
+        ],
+      )..drainGate = drainGate;
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => true,
+        repository: delayedRepo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
+      await Future<void>.delayed(Duration.zero);
+
+      var notificationsDuringDrain = 0;
+      var observedBadgeDuringDrain = 0;
+      coordinator.addListener(() {
+        notificationsDuringDrain += 1;
+        if (coordinator.badgeCount > observedBadgeDuringDrain) {
+          observedBadgeDuringDrain = coordinator.badgeCount;
+        }
+      });
+      final savesBeforeDrain = delayedRepo.saved.length;
+
+      // Release drain while viewing tab-viewed.
+      drainGate.complete();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(notificationsDuringDrain, 1);
+      expect(observedBadgeDuringDrain, 0);
+      expect(delayedRepo.saved.length - savesBeforeDrain, 1);
+      expect(coordinator.entries.single.status, InboxItemStatus.read);
+    });
+
+    test('markTabRead before _load completes (cold-launch push tap) marks persisted, live, and drained alerts read without transient unread flash', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-tapped',
+                title: 'Live tapped',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T11:55:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final delayedRepo = _DelayedInboxRepository();
+      final drainGate = Completer<void>();
+      final pushService = _GatedPushService(
+        deliveredAlerts: [
+          DeliveredPushAlert(
+            id: 'env-tapped-older',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-tapped',
+            state: 'error',
+            title: 'Recovered error',
+            since: '2026-12-06T11:40:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 40, 2),
+          ),
+        ],
+      )..drainGate = drainGate;
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      var clockNow = baseNow;
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: delayedRepo,
+        pushController: pushController,
+        clock: () => clockNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      var maxObservedBadge = 0;
+      var loadNotifications = 0;
+      coordinator.addListener(() {
+        loadNotifications += 1;
+        if (coordinator.badgeCount > maxObservedBadge) {
+          maxObservedBadge = coordinator.badgeCount;
+        }
+      });
+
+      // Start load, then fire cold-launch push tap BEFORE _load completes.
+      coordinator.sync();
+      coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-tapped');
+
+      // Advance clock slightly to mirror real-world load latency.
+      clockNow = baseNow.add(const Duration(milliseconds: 50));
+      final persistedUnread = InboxEntry(
+        id: 'workstation-a:tab-tapped:error:2026-12-06T11:30:00Z',
+        nodeName: 'workstation-a',
+        tab: 'tab-tapped',
+        alertState: AgentState.error,
+        since: '2026-12-06T11:30:00Z',
+        receivedAt: DateTime.utc(2026, 12, 6, 11, 30),
+        resolvedAt: DateTime.utc(2026, 12, 6, 11, 35),
+      );
+      delayedRepo.loadCompleter.complete([persistedUnread]);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      // Load notified once, saved once, and never flashed a non-zero badge.
+      expect(loadNotifications, 1);
+      expect(delayedRepo.saved, hasLength(1));
+      expect(maxObservedBadge, 0);
+      expect(
+        coordinator.entries.every((e) => e.status == InboxItemStatus.read),
+        isTrue,
+      );
+
+      // Now push drain finishes -> drained alert for tab-tapped is also marked
+      // read atomically without flashing unread.
+      drainGate.complete();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(loadNotifications, 2);
+      expect(delayedRepo.saved, hasLength(2));
+      expect(maxObservedBadge, 0);
+      expect(coordinator.entries, hasLength(3));
+      expect(
+        coordinator.entries.every((e) => e.status == InboxItemStatus.read),
+        isTrue,
+      );
+    });
+
+    test('markTabRead while drainDeliveredAlerts is in flight (warm-resume push tap) marks drained alert read in a single notification and save', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-warm',
+                title: 'Recovered worker',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:59:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final delayedRepo = _DelayedInboxRepository();
+      final pushService = _GatedPushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: delayedRepo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      // Initial load finishes with empty inbox and empty initial drain.
+      coordinator.sync();
+      delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      // Warm resume: enqueue a new background alert, start drain (gated), and
+      // call markTabRead while drain is in flight.
+      final warmDrainGate = Completer<void>();
+      pushService.drainGate = warmDrainGate;
+      pushService.queuedDeliveredAlerts = [
+        DeliveredPushAlert(
+          id: 'env-warm',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'tab-warm',
+          state: 'error',
+          title: 'Recovered worker',
+          since: '2026-12-06T11:55:00Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 11, 55, 2),
+        ),
+      ];
+
+      var notifications = 0;
+      var maxBadge = 0;
+      coordinator.addListener(() {
+        notifications += 1;
+        if (coordinator.badgeCount > maxBadge) {
+          maxBadge = coordinator.badgeCount;
+        }
+      });
+      final savesBefore = delayedRepo.saved.length;
+
+      final drainFuture = coordinator.drainDeliveredAlerts();
+      coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-warm');
+      warmDrainGate.complete();
+      await drainFuture;
+      await Future<void>.delayed(Duration.zero);
+
+      expect(notifications, 1);
+      expect(maxBadge, 0);
+      expect(delayedRepo.saved.length - savesBefore, 1);
+      expect(coordinator.entries, hasLength(1));
+      expect(coordinator.entries.single.status, InboxItemStatus.read);
+    });
+
+    test('serializes overlapping repository save calls in order', () async {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-1',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-2',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-06T11:51:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final delayedRepo = _DelayedInboxRepository();
+      final firstSaveGate = Completer<void>();
+      final secondSaveGate = Completer<void>();
+      delayedRepo.saveGates.addAll([firstSaveGate, secondSaveGate]);
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: delayedRepo,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
+      await Future<void>.delayed(Duration.zero);
+
+      // Trigger a second write while the first save is still in flight.
+      coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-1');
+      await Future<void>.delayed(Duration.zero);
+      expect(delayedRepo.maxConcurrentSaves, 1);
+
+      firstSaveGate.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(delayedRepo.maxConcurrentSaves, 1);
+      expect(delayedRepo.saved, hasLength(1));
+
+      secondSaveGate.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(delayedRepo.maxConcurrentSaves, 1);
+      expect(delayedRepo.saved, hasLength(2));
+      expect(
+        delayedRepo.saved.last.firstWhere((e) => e.tab == 'tab-1').status,
+        InboxItemStatus.read,
+      );
     });
 
     test('maybeAutoReadViewedTab marks unread entries for active tab read only when terminal is actively viewed', () async {

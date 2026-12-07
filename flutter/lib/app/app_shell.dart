@@ -530,8 +530,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (!widget.lockController.isUnlocked) {
       _alertController.suspendForBackground(widget.roomController.room);
     } else {
-      _navigationCoordinator.flushPendingPushTap();
       unawaited(_inboxCoordinator.drainDeliveredAlerts());
+      _navigationCoordinator.flushPendingPushTap();
     }
     _watchCoordinator.sync();
   }
