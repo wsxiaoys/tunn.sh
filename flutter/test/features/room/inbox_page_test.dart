@@ -55,7 +55,7 @@ void main() {
   }
 
   testWidgets(
-    'renders Unread/All tabs, live blocked + read live done/error dimmed + resolved Origin · State pills, and hides Mark all read when only live blocked remain',
+    'renders Unread/All tabs, live blocked + read live done/error dimmed + single-state origin pills, and hides Mark all read when only live blocked remain',
     (tester) async {
       final controller = await readyController(const [
         RoomNode(
@@ -217,8 +217,8 @@ void main() {
       expect(find.byKey(const ValueKey('inbox-mark-all-read')), findsNothing);
       expect(find.byKey(const ValueKey('inbox-archive-read')), findsNothing);
 
-      // Switch to All tab: live read done/error render dimmed (subtle + outlinedDot)
-      // and resolved entries show `Origin · State` pills.
+      // Switch to All tab: live read done/error and resolved entries render
+      // dimmed (subtle + outlinedDot) with single-state origin pills only.
       await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
       await tester.pumpAndSettle();
 
@@ -248,28 +248,44 @@ void main() {
         const ValueKey('inbox-item:workstation-a:p-resolved'),
       );
       expect(resolvedRow, findsOneWidget);
-      expect(
-        find.descendant(of: resolvedRow, matching: find.text('Done · Working')),
-        findsOneWidget,
+      final resolvedPill = tester.widget<TunnStatusPill>(
+        find.descendant(of: resolvedRow, matching: find.byType(TunnStatusPill)),
       );
+      expect(resolvedPill.label, 'Done');
+      expect(resolvedPill.subtle, isTrue);
+      expect(resolvedPill.outlinedDot, isTrue);
 
       final offlineRow = find.byKey(
         const ValueKey('inbox-item:workstation-b:p-offline'),
       );
       expect(offlineRow, findsOneWidget);
-      expect(
-        find.descendant(of: offlineRow, matching: find.text('Error · Offline')),
-        findsOneWidget,
+      final offlinePill = tester.widget<TunnStatusPill>(
+        find.descendant(of: offlineRow, matching: find.byType(TunnStatusPill)),
       );
+      expect(offlinePill.label, 'Error');
+      expect(offlinePill.subtle, isTrue);
+      expect(offlinePill.outlinedDot, isTrue);
 
       final closedRow = find.byKey(
         const ValueKey('inbox-item:workstation-a:p-closed'),
       );
       expect(closedRow, findsOneWidget);
-      expect(
-        find.descendant(of: closedRow, matching: find.text('Done · Closed')),
-        findsOneWidget,
+      final closedPill = tester.widget<TunnStatusPill>(
+        find.descendant(of: closedRow, matching: find.byType(TunnStatusPill)),
       );
+      expect(closedPill.label, 'Done');
+      expect(closedPill.subtle, isTrue);
+      expect(closedPill.outlinedDot, isTrue);
+
+      for (final forbidden in [
+        'Done · Working',
+        'Error · Offline',
+        'Done · Closed',
+        'Blocked · Working',
+        'Done · Resolved',
+      ]) {
+        expect(find.text(forbidden), findsNothing);
+      }
     },
   );
 
@@ -506,7 +522,7 @@ void main() {
     expect(find.text('2 working, 1 idle in Room →'), findsOneWidget);
   });
 
-  testWidgets('renders inbox rows, 2-segment bar, and Origin · State pills without overflow at 320pt', (
+  testWidgets('renders inbox rows, 2-segment bar, and single-state origin pills without overflow at 320pt', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(320, 800);
@@ -577,8 +593,34 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('Blocked · Working'), findsOneWidget);
-    expect(find.text('Error · Offline'), findsOneWidget);
+    final resolvedBlockedRow = find.byKey(
+      const ValueKey('inbox-item:workstation-a-long-hostname:p-2'),
+    );
+    final resolvedBlockedPill = tester.widget<TunnStatusPill>(
+      find.descendant(
+        of: resolvedBlockedRow,
+        matching: find.byType(TunnStatusPill),
+      ),
+    );
+    expect(resolvedBlockedPill.label, 'Needs input');
+    expect(resolvedBlockedPill.subtle, isTrue);
+    expect(resolvedBlockedPill.outlinedDot, isTrue);
+
+    final offlineErrorRow = find.byKey(
+      const ValueKey('inbox-item:workstation-b-long-hostname:p-3'),
+    );
+    final offlineErrorPill = tester.widget<TunnStatusPill>(
+      find.descendant(
+        of: offlineErrorRow,
+        matching: find.byType(TunnStatusPill),
+      ),
+    );
+    expect(offlineErrorPill.label, 'Error');
+    expect(offlineErrorPill.subtle, isTrue);
+    expect(offlineErrorPill.outlinedDot, isTrue);
+
+    expect(find.text('Blocked · Working'), findsNothing);
+    expect(find.text('Error · Offline'), findsNothing);
     expect(find.byType(TunnStatusPill), findsNWidgets(3));
   });
 

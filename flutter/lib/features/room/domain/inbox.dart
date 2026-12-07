@@ -448,8 +448,20 @@ InboxProjection projectInbox(RoomInfo room, List<InboxEntry> entries) {
 /// - New online `blocked`/`error`/`done` agents are added as `unread`.
 /// - Matching live entries refresh metadata and clear `resolvedAt` without
 ///   changing their `status`.
-/// - Entries no longer live in [room] have `resolvedAt` stamped to [now] (when
-///   not already set).
+/// - When an alert is no longer live on an online node (agent switched to
+///   `working`/`idle`, switched to another alert, or tab was closed):
+///   - Unresolved entries (`resolvedAt == null`) have `resolvedAt` stamped to
+///     [now], and if still `unread`, automatically transition to `read`
+///     (`readAt = now`) so they leave `Unread` and settle into `All` history.
+///   - Already-resolved entries (`resolvedAt != null`) that were manually
+///     marked `unread` remain `unread` unless superseded by a brand-new live
+///     alert on the same `(node, tab)`.
+/// - When an entry's node is offline (or absent from [room]):
+///   - Unresolved `unread` entries preserve both `unread` and
+///     `resolvedAt == null` so transient disconnects do not silently clear
+///     reminders and reconnecting online can still auto-read if resolved.
+///   - Unresolved `read` entries have `resolvedAt` stamped to [now] so 7-day
+///     history housekeeping purges them cleanly.
 /// - Runs [applyInboxHousekeeping] at the end.
 List<InboxEntry> reconcileInboxWithRoom(
   List<InboxEntry> entries,
@@ -459,6 +471,10 @@ List<InboxEntry> reconcileInboxWithRoom(
   final nowUtc = now.toUtc();
   final byId = <String, InboxEntry>{
     for (final entry in entries) entry.id: entry,
+  };
+  final onlineNodes = <String>{
+    for (final node in room.nodes)
+      if (node.online) node.name,
   };
   final matchedLiveIds = <String>{};
   final activeLiveTabs = <String>{};
@@ -537,15 +553,24 @@ List<InboxEntry> reconcileInboxWithRoom(
     var entry = raw;
     final isLive = matchedLiveIds.contains(entry.id);
     final wasUnresolved = raw.resolvedAt == null;
-    if (!isLive && wasUnresolved) {
+    final nodeOnline = onlineNodes.contains(entry.nodeName);
+    if (!isLive &&
+        wasUnresolved &&
+        (nodeOnline || entry.status == InboxItemStatus.read)) {
       entry = entry.copyWith(resolvedAt: nowUtc);
+      if (nodeOnline && entry.status == InboxItemStatus.unread) {
+        entry = entry.copyWith(
+          status: InboxItemStatus.read,
+          readAt: nowUtc,
+        );
+      }
     }
     final tabKey = '${entry.nodeName}:${entry.tab}';
     if (!isLive &&
         entry.status == InboxItemStatus.unread &&
         entry.resolvedAt != null &&
         activeLiveTabs.contains(tabKey) &&
-        (newlyLiveTabs.contains(tabKey) || wasUnresolved)) {
+        newlyLiveTabs.contains(tabKey)) {
       entry = entry.copyWith(
         status: InboxItemStatus.read,
         readAt: nowUtc,

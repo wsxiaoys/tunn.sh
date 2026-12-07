@@ -383,6 +383,392 @@ void main() {
       expect(projResolved.badgeCount, 0);
       expect(projResolved.allItems, hasLength(2));
     });
+
+    test('online alert resolution auto-marks unread blocked/error/done entries read on working, idle, or closed tab', () {
+      const initialRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'Approve deploy',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-05T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 't-err',
+                title: 'Tests failed',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-05T11:52:00Z',
+              ),
+              RoomAgent(
+                tab: 't-done',
+                title: 'Build finished',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-05T11:54:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      var entries = reconcileInboxWithRoom(const [], initialRoom, now: baseNow);
+      expect(projectInbox(initialRoom, entries).unreadCount, 3);
+      expect(projectInbox(initialRoom, entries).badgeCount, 3);
+
+      // Node remains online: t-blk -> working, t-err -> idle, t-done -> closed.
+      const resolvedRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'Approve deploy',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-05T12:01:00Z',
+              ),
+              RoomAgent(
+                tab: 't-err',
+                title: 'Tests failed',
+                status: AgentStatus(state: AgentState.idle),
+                since: '2026-12-05T12:01:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final t1 = baseNow.add(const Duration(minutes: 1));
+      entries = reconcileInboxWithRoom(entries, resolvedRoom, now: t1);
+      final proj = projectInbox(resolvedRoom, entries);
+
+      expect(proj.unreadItems, isEmpty);
+      expect(proj.badgeCount, 0);
+      expect(proj.allItems, hasLength(3));
+      for (final entry in entries) {
+        expect(entry.status, InboxItemStatus.read);
+        expect(entry.readAt, t1);
+        expect(entry.resolvedAt, t1);
+      }
+    });
+
+    test('offline node preserves unread and resolvedAt == null, then reconciles on reconnect or manual read', () {
+      const liveRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'Approve deploy',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+                since: '2026-12-05T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 't-err',
+                title: 'Tests failed',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-05T11:52:00Z',
+              ),
+              RoomAgent(
+                tab: 't-done',
+                title: 'Build finished',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-05T11:54:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      var entries = reconcileInboxWithRoom(const [], liveRoom, now: baseNow);
+
+      // Node goes offline: all 3 stay unread with resolvedAt == null and
+      // remain in Unread with canMarkRead == true.
+      const offlineRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [RoomNode(name: 'workstation-a', online: false)],
+      );
+      final tOffline = baseNow.add(const Duration(minutes: 1));
+      entries = reconcileInboxWithRoom(entries, offlineRoom, now: tOffline);
+      final offlineProj = projectInbox(offlineRoom, entries);
+      expect(offlineProj.unreadCount, 3);
+      expect(offlineProj.badgeCount, 3);
+      for (final item in offlineProj.unreadItems) {
+        expect(item.entry.status, InboxItemStatus.unread);
+        expect(item.entry.resolvedAt, isNull);
+        expect(item.canMarkRead, isTrue);
+      }
+
+      // Node absent from room.nodes behaves identically to offline.
+      const absentRoom = RoomInfo(room: 'room-1', self: 'dev', nodes: []);
+      entries = reconcileInboxWithRoom(
+        entries,
+        absentRoom,
+        now: baseNow.add(const Duration(minutes: 2)),
+      );
+      expect(
+        entries.every(
+          (e) => e.status == InboxItemStatus.unread && e.resolvedAt == null,
+        ),
+        isTrue,
+      );
+
+      // User manually marks t-done read while offline -> next offline reconcile
+      // stamps resolvedAt so 7-day housekeeping purges it cleanly.
+      final tManualRead = baseNow.add(const Duration(minutes: 3));
+      final doneId = entries.firstWhere((e) => e.tab == 't-done').id;
+      final afterManualRead = markInboxEntryRead(
+        entries,
+        doneId,
+        now: tManualRead,
+      );
+      final tOfflineReconcile = baseNow.add(const Duration(minutes: 4));
+      final afterOfflineReconcile = reconcileInboxWithRoom(
+        afterManualRead,
+        offlineRoom,
+        now: tOfflineReconcile,
+      );
+      final readOfflineDone = afterOfflineReconcile.firstWhere(
+        (e) => e.id == doneId,
+      );
+      expect(readOfflineDone.status, InboxItemStatus.read);
+      expect(readOfflineDone.readAt, tManualRead);
+      expect(readOfflineDone.resolvedAt, tOfflineReconcile);
+
+      // Node reconnects: t-blk is now working (auto-marks read + stamps
+      // resolvedAt), t-err is still the same live error (stays live + unread),
+      // and t-done is closed (keeps its earlier readAt and resolvedAt).
+      const reconnectRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'Approve deploy',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-05T12:05:00Z',
+              ),
+              RoomAgent(
+                tab: 't-err',
+                title: 'Tests failed',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-05T11:52:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final tReconnect = baseNow.add(const Duration(minutes: 5));
+      final afterReconnect = reconcileInboxWithRoom(
+        afterOfflineReconcile,
+        reconnectRoom,
+        now: tReconnect,
+      );
+      final blk = afterReconnect.firstWhere((e) => e.tab == 't-blk');
+      final err = afterReconnect.firstWhere((e) => e.tab == 't-err');
+      final done = afterReconnect.firstWhere((e) => e.tab == 't-done');
+      expect(blk.status, InboxItemStatus.read);
+      expect(blk.readAt, tReconnect);
+      expect(blk.resolvedAt, tReconnect);
+      expect(err.status, InboxItemStatus.unread);
+      expect(err.resolvedAt, isNull);
+      expect(done.status, InboxItemStatus.read);
+      expect(done.readAt, tManualRead);
+      expect(done.resolvedAt, tOfflineReconcile);
+
+      final reconnectProj = projectInbox(reconnectRoom, afterReconnect);
+      expect(reconnectProj.unreadItems.map((i) => i.entry.tab), ['t-err']);
+      expect(reconnectProj.unreadItems.single.isLiveAlert, isTrue);
+      expect(reconnectProj.badgeCount, 1);
+      expect(reconnectProj.allItems, hasLength(3));
+    });
+
+    test('manually marking an already-resolved entry unread is preserved across online updates until superseded by a brand-new live alert on the same tab', () {
+      const initialRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'Deploy',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-05T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      var entries = reconcileInboxWithRoom(const [], initialRoom, now: baseNow);
+
+      // Agent moves to working -> auto-marks read + resolvedAt stamped.
+      const workingRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'Deploy',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-05T12:01:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final t1 = baseNow.add(const Duration(minutes: 1));
+      entries = reconcileInboxWithRoom(entries, workingRoom, now: t1);
+      expect(entries.single.status, InboxItemStatus.read);
+      expect(entries.single.resolvedAt, t1);
+
+      // User manually swipes the resolved entry back to Unread in All.
+      final entryId = entries.single.id;
+      entries = markInboxEntryUnread(entries, entryId);
+      expect(entries.single.status, InboxItemStatus.unread);
+      expect(entries.single.resolvedAt, t1);
+
+      // Subsequent online polls (working, then closed) must preserve manual unread.
+      final t2 = baseNow.add(const Duration(minutes: 2));
+      entries = reconcileInboxWithRoom(entries, workingRoom, now: t2);
+      expect(entries.single.status, InboxItemStatus.unread);
+      expect(entries.single.readAt, isNull);
+
+      const closedRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [RoomNode(name: 'workstation-a', online: true)],
+      );
+      final t3 = baseNow.add(const Duration(minutes: 3));
+      entries = reconcileInboxWithRoom(entries, closedRoom, now: t3);
+      expect(entries.single.status, InboxItemStatus.unread);
+      expect(entries.single.readAt, isNull);
+
+      // Brand-new live alert on the same (node, tab) supersedes it to read.
+      const newAlertRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'Deploy',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-05T12:04:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final t4 = baseNow.add(const Duration(minutes: 4));
+      entries = reconcileInboxWithRoom(entries, newAlertRoom, now: t4);
+      final oldEntry = entries.firstWhere((e) => e.id == entryId);
+      final newEntry = entries.firstWhere((e) => e.id != entryId);
+      expect(oldEntry.status, InboxItemStatus.read);
+      expect(oldEntry.readAt, t4);
+      expect(newEntry.status, InboxItemStatus.unread);
+    });
+
+    test('drained background push alert auto-marks read when online node moved on, but stays unread when node is offline', () {
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'online-box',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-1',
+                title: 'Build',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-05T12:00:00Z',
+              ),
+            ],
+          ),
+          RoomNode(name: 'offline-box', online: false),
+        ],
+      );
+
+      final alerts = [
+        DeliveredPushAlert(
+          id: 'env-online-recovered',
+          room: 'room-1',
+          node: 'online-box',
+          tab: 't-1',
+          state: 'error',
+          title: 'Build',
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 50, 2),
+        ),
+        DeliveredPushAlert(
+          id: 'env-offline',
+          room: 'room-1',
+          node: 'offline-box',
+          tab: 't-2',
+          state: 'blocked',
+          kind: 'permission',
+          title: 'Deploy',
+          since: '2026-12-05T11:55:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 55, 2),
+        ),
+      ];
+
+      var entries = ingestDeliveredPushAlerts(
+        const [],
+        alerts,
+        roomId: 'room-1',
+        now: baseNow,
+      );
+      entries = reconcileInboxWithRoom(entries, room, now: baseNow);
+      final proj = projectInbox(room, entries);
+
+      final onlineEntry = entries.firstWhere((e) => e.nodeName == 'online-box');
+      final offlineEntry = entries.firstWhere(
+        (e) => e.nodeName == 'offline-box',
+      );
+      expect(onlineEntry.status, InboxItemStatus.read);
+      expect(onlineEntry.readAt, baseNow);
+      expect(onlineEntry.resolvedAt, baseNow);
+      expect(offlineEntry.status, InboxItemStatus.unread);
+      expect(offlineEntry.resolvedAt, isNull);
+
+      expect(proj.unreadItems.map((i) => i.entry.nodeName), ['offline-box']);
+      expect(proj.badgeCount, 1);
+      expect(proj.allItems, hasLength(2));
+    });
   });
 
   group('ingestDeliveredPushAlerts', () {

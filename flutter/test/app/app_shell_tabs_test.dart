@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
@@ -307,7 +308,7 @@ void main() {
   );
 
   testWidgets(
-    'live blocked opened stays in Unread until watcher delivers working, then auto-clears and appears dimmed in All as Blocked · Working',
+    'live blocked opened stays in Unread until watcher delivers working, then auto-clears and appears dimmed in All with origin pill',
     (tester) async {
       final store = MemoryKvStore();
       final inboxRepo = KvInboxRepository(store);
@@ -400,15 +401,18 @@ void main() {
         isFalse,
       );
 
-      // Switch to All -> shows resolved pill 'Blocked · Working'.
+      // Switch to All -> shows dimmed single-state origin pill 'Needs permission'.
       await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
       await settle(tester);
       final row = find.byKey(const ValueKey('inbox-item:workstation-a:p-blk'));
       expect(row, findsOneWidget);
-      expect(
-        find.descendant(of: row, matching: find.text('Blocked · Working')),
-        findsOneWidget,
+      final pill = tester.widget<TunnStatusPill>(
+        find.descendant(of: row, matching: find.byType(TunnStatusPill)),
       );
+      expect(pill.label, 'Needs permission');
+      expect(pill.subtle, isTrue);
+      expect(pill.outlinedDot, isTrue);
+      expect(find.text('Blocked · Working'), findsNothing);
     },
   );
 
