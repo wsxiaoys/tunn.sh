@@ -1,35 +1,39 @@
 import 'dart:async';
+import 'dart:ffi';
+import 'dart:isolate';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/core/ssh/tcp_ssh_socket.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 
-/// The embedded-transport [TunnDial]: it asks the Go bridge to start a loopback
-/// dial proxy for one target and connects `dartssh2` to it, so the connection
-/// gets LAN direct / WAN hole punching / relay fallback from the Go engine with
-/// no VPN and no stock `ssh`.
+/// The embedded-transport [TunnDial]: it starts an in-process Go dial session
+/// backed directly by a `Dart_Port` (`ReceivePort`) for Go → Dart bytes and
+/// pushed status/close events, plus `tunn_dial_write` for Dart → Go bytes.
+///
+/// No `127.0.0.1` loopback TCP socket exists between Flutter and Go, so iOS
+/// suspending the app cannot sever the local hop and tear down the underlying
+/// Eternal Terminal (`internal/resume`) session.
 class NativeTunnDial implements TunnDial {
   NativeTunnDial(
     this._backend, {
     this.user = 'tunn.sh',
-    this.routePollInterval = const Duration(seconds: 1),
+    Pointer<Void>? dartApi,
     @visibleForTesting ValueNotifier<TunnelRoute?> Function()? createRoute,
-  }) : _createRoute = createRoute;
+    @visibleForTesting ReceivePort Function()? createReceivePort,
+  }) : _dartApi = dartApi ?? NativeApi.initializeApiDLData,
+       _createRoute = createRoute,
+       _createReceivePort = createReceivePort ?? ReceivePort.new;
 
   final TunnDialBackend _backend;
+  final Pointer<Void> _dartApi;
   final ValueNotifier<TunnelRoute?> Function()? _createRoute;
+  final ReceivePort Function() _createReceivePort;
 
   /// The ssh username the relay expects; tunn.sh authorizes by public key and
   /// ignores it, but the client wants a non-empty one.
   final String user;
-
-  /// How often the live route is polled while a socket is open. The poll is an
-  /// in-process map lookup on the Go side, so it is cheap; the interval is
-  /// injectable so a test does not wait a full second per sample.
-  final Duration routePollInterval;
 
   @override
   Future<SSHSocket> connect(
@@ -38,98 +42,163 @@ class NativeTunnDial implements TunnDial {
     required Duration timeout,
   }) async {
     if (keyPem.trim().isEmpty) {
-      throw const AppFailure('No tunn.sh identity key is available to dial with.');
+      throw const AppFailure(
+        'No tunn.sh identity key is available to dial with.',
+      );
     }
-    final reply = _backend.start(
-      relay: target.relayAddress,
-      target: target.target,
-      port: '${target.port}',
-      user: user,
-      keyPem: keyPem,
-      relayHostKey: target.relayHostKey,
-    );
-    final endpoint = parseTunnDialStart(reply);
-    final uri = Uri.parse('tcp://$endpoint');
-    final route = _createRoute?.call() ?? ValueNotifier<TunnelRoute?>(null);
-    Timer? poll;
-    var disposed = false;
+    final receivePort = _createReceivePort();
+    final String sessionId;
     try {
-      final inner = await TcpSshSocket.connect(
-        uri.host,
-        uri.port,
-        timeout: timeout,
+      final reply = _backend.start(
+        relay: target.relayAddress,
+        target: target.target,
+        port: '${target.port}',
+        user: user,
+        keyPem: keyPem,
+        relayHostKey: target.relayHostKey,
+        dartPort: receivePort.sendPort.nativePort,
+        dartApi: _dartApi,
       );
-      _pollRoute(endpoint, route, isDisposed: () => disposed);
-      poll = Timer.periodic(
-        routePollInterval,
-        (_) => _pollRoute(endpoint, route, isDisposed: () => disposed),
-      );
-      return TunnDialSocket(
-        inner: inner,
-        stop: () => _backend.stop(endpoint),
-        route: route,
-        onClose: () {
-          disposed = true;
-          poll?.cancel();
-        },
-      );
+      sessionId = parseTunnDialStart(reply);
     } catch (error) {
-      disposed = true;
-      poll?.cancel();
-      route.dispose();
-      _backend.stop(endpoint);
+      receivePort.close();
+      if (error is AppFailure) {
+        rethrow;
+      }
       throw AppFailure(
         'Could not open the tunn.sh direct link to ${target.target}.',
         error,
       );
     }
-  }
-
-  /// Samples the bridge's route for one proxy and publishes it when it changes.
-  /// A pending/error reply (no route yet, or the proxy is gone) leaves the last
-  /// value in place rather than clearing the badge.
-  void _pollRoute(
-    String endpoint,
-    ValueNotifier<TunnelRoute?> route, {
-    required bool Function() isDisposed,
-  }) {
-    if (isDisposed()) {
-      return;
-    }
-    final parsed = parseTunnDialStatus(_backend.status(endpoint));
-    if (isDisposed()) {
-      return;
-    }
-    if (parsed != null && parsed != route.value) {
-      route.value = parsed;
-    }
+    final route = _createRoute?.call() ?? ValueNotifier<TunnelRoute?>(null);
+    return TunnDialSocket(
+      receivePort: receivePort,
+      write: (bytes) => _backend.write(sessionId, bytes),
+      stop: () => _backend.stop(sessionId),
+      route: route,
+    );
   }
 }
 
-/// A socket the Go dial proxy backs: closing or destroying it also stops the
-/// proxy, so a loopback listener never leaks per session.
+/// An in-process FFI [SSHSocket] backed by a Go `dialbridge.Session`:
+///
+/// - Go → Dart bytes arrive as `Uint8List` on [receivePort] and feed a
+///   single-subscription [StreamController] (buffering early SSH banner bytes
+///   pushed before `dartssh2` attaches its listener).
+/// - Go → Dart control messages arrive as `String` JSON events on the same
+///   port (`{"event":"status",...}` updates [route] immediately;
+///   `{"event":"closed",...}` closes the stream and completes [done]).
+/// - Dart → Go bytes flow synchronously without blocking through [write]
+///   (`tunn_dial_write`).
 class TunnDialSocket implements SSHSocket {
   TunnDialSocket({
-    required this.inner,
+    required ReceivePort receivePort,
+    required int Function(Uint8List data) write,
     required this.stop,
     required ValueNotifier<TunnelRoute?> route,
     this.onClose,
-  }) : _route = route;
+  }) : _receivePort = receivePort,
+       _write = write,
+       _route = route {
+    _sink = _TunnDialSink(this);
+    _portSubscription = _receivePort.listen(_handlePortMessage);
+  }
 
-  final SSHSocket inner;
+  final ReceivePort _receivePort;
+  final int Function(Uint8List data) _write;
   final void Function() stop;
   final ValueNotifier<TunnelRoute?> _route;
 
-  /// The live route the Go engine settled on, sampled while the socket is open;
-  /// it changes in place when a background upgrade swaps the session onto a
-  /// faster path. Null until the race picks its first winner.
-  ValueListenable<TunnelRoute?> get route => _route;
-
-  /// Called once when the socket is torn down, so the route poll stops.
+  /// Called once when the socket is torn down locally via [close] or [destroy].
   final void Function()? onClose;
 
+  final StreamController<Uint8List> _controller = StreamController<Uint8List>();
+  final Completer<void> _done = Completer<void>();
+  late final _TunnDialSink _sink;
+  StreamSubscription<dynamic>? _portSubscription;
+
   bool _closed = false;
+  bool _remoteClosed = false;
+  bool _stopped = false;
   bool _disposed = false;
+  String? _closeError;
+
+  /// The live route and resume-link state pushed by the Go engine; updates in
+  /// place on initial winner, link drop/reattach, and background path upgrades.
+  /// Null until the race picks its first winner.
+  ValueListenable<TunnelRoute?> get route => _route;
+
+  /// Optional diagnostic error reported by the Go bridge's `{"event":"closed"}`
+  /// event when the session terminated remotely with a failure.
+  String? get closeError => _closeError;
+
+  void _handlePortMessage(dynamic message) {
+    if (_closed || _remoteClosed) {
+      return;
+    }
+    if (message is Uint8List) {
+      if (message.isNotEmpty && !_controller.isClosed) {
+        _controller.add(message);
+      }
+      return;
+    }
+    if (message is String) {
+      final event = parseTunnDialEvent(message);
+      switch (event) {
+        case TunnDialStatusEvent(:final route):
+          if (route != null && !_disposed && route != _route.value) {
+            _route.value = route;
+          }
+        case TunnDialClosedEvent(:final error):
+          _closeError = error;
+          _handleRemoteClosed();
+        case null:
+          break;
+      }
+    }
+  }
+
+  void _handleRemoteClosed() {
+    if (_remoteClosed) {
+      return;
+    }
+    _remoteClosed = true;
+    _closeTransport();
+  }
+
+  void _stopOnce() {
+    if (_stopped) {
+      return;
+    }
+    _stopped = true;
+    stop();
+  }
+
+  void _handleWriteOverflow() {
+    if (_remoteClosed || _closed) {
+      return;
+    }
+    _closeError = 'dialbridge: write buffer full';
+    _remoteClosed = true;
+    _closeTransport();
+    _stopOnce();
+  }
+
+  void _closeTransport() {
+    final sub = _portSubscription;
+    _portSubscription = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+    _receivePort.close();
+    _sink._forceClose();
+    if (!_controller.isClosed) {
+      unawaited(_controller.close());
+    }
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
 
   void _disposeRoute() {
     if (_disposed) {
@@ -140,13 +209,13 @@ class TunnDialSocket implements SSHSocket {
   }
 
   @override
-  Stream<Uint8List> get stream => inner.stream;
+  Stream<Uint8List> get stream => _controller.stream;
 
   @override
-  StreamSink<List<int>> get sink => inner.sink;
+  StreamSink<List<int>> get sink => _sink;
 
   @override
-  Future<void> get done => inner.done;
+  Future<void> get done => _done.future;
 
   @override
   Future<void> close() async {
@@ -155,9 +224,9 @@ class TunnDialSocket implements SSHSocket {
     }
     _closed = true;
     try {
-      await inner.close();
+      _closeTransport();
     } finally {
-      stop();
+      _stopOnce();
       onClose?.call();
       _disposeRoute();
     }
@@ -170,11 +239,106 @@ class TunnDialSocket implements SSHSocket {
     }
     _closed = true;
     try {
-      inner.destroy();
+      _closeTransport();
     } finally {
-      stop();
+      _stopOnce();
       onClose?.call();
       _disposeRoute();
     }
   }
+}
+
+class _TunnDialSink implements StreamSink<List<int>> {
+  _TunnDialSink(this._socket);
+
+  final TunnDialSocket _socket;
+  final Completer<void> _done = Completer<void>();
+  bool _closed = false;
+  StreamSubscription<List<int>>? _activeSub;
+  Completer<void>? _activeStreamCompleter;
+
+  @override
+  void add(List<int> event) {
+    if (_closed || _socket._closed || _socket._remoteClosed) {
+      return;
+    }
+    if (event.isEmpty) {
+      return;
+    }
+    final bytes = event is Uint8List ? event : Uint8List.fromList(event);
+    final rc = _socket._write(bytes);
+    if (rc == -2) {
+      // Never silently drop outbound SSH bytes — losing even one encrypted
+      // packet permanently desynchronizes the SSH cipher/MAC state. Tear down
+      // cleanly instead so the reconnect layer recovers.
+      _socket._handleWriteOverflow();
+    } else if (rc < 0) {
+      // Session already closed on Go side; complete transport locally without
+      // throwing an unhandled synchronous error into the caller's zone.
+      _socket._handleRemoteClosed();
+    }
+  }
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {
+    // SSHSocket's outbound sink carries raw SSH frames; swallow error injection
+    // so callers tearing down a closed sink never crash the zone.
+  }
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    if (_closed || _socket._closed || _socket._remoteClosed) {
+      return;
+    }
+    final completer = Completer<void>();
+    _activeStreamCompleter = completer;
+    final sub = stream.listen(
+      add,
+      onError: addError,
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      },
+      cancelOnError: false,
+    );
+    _activeSub = sub;
+    try {
+      await completer.future;
+    } finally {
+      if (identical(_activeSub, sub)) {
+        _activeSub = null;
+      }
+      if (identical(_activeStreamCompleter, completer)) {
+        _activeStreamCompleter = null;
+      }
+      await sub.cancel();
+    }
+  }
+
+  void _forceClose() {
+    _closed = true;
+    final sub = _activeSub;
+    _activeSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+    final active = _activeStreamCompleter;
+    _activeStreamCompleter = null;
+    if (active != null && !active.isCompleted) {
+      active.complete();
+    }
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    _forceClose();
+    return _done.future;
+  }
+
+  @override
+  Future<void> get done => _done.future;
 }

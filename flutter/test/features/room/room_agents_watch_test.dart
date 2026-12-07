@@ -224,13 +224,15 @@ class _WatchOnlyBackend implements TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    required int dartPort,
+    required Pointer<Void> dartApi,
   }) => throw UnimplementedError();
 
   @override
-  void stop(String addr) => throw UnimplementedError();
+  int write(String id, Uint8List data) => throw UnimplementedError();
 
   @override
-  String status(String addr) => throw UnimplementedError();
+  void stop(String id) => throw UnimplementedError();
 
   @override
   String netcheck(String relay) => throw UnimplementedError();

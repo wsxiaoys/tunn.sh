@@ -1,6 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
-import 'dart:io';
+import 'dart:isolate';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/domain/room_target.dart';
@@ -18,7 +19,8 @@ import '../../support/test_doubles.dart';
 class FakeTunnDialBackend implements TunnDialBackend {
   FakeTunnDialBackend(
     this.reply, {
-    this.statusReply = '{"state":"pending"}',
+    this.writeResult = 0,
+    this.onWrite,
     this.netcheckReply = '{}',
     this.pingReply = '{}',
     this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
@@ -27,15 +29,16 @@ class FakeTunnDialBackend implements TunnDialBackend {
   });
 
   final String reply;
-  String statusReply;
+  int writeResult;
+  final int Function(String id, Uint8List data)? onWrite;
   final String netcheckReply;
   String pingReply;
   String roomInfoReply;
   String relayExecReply;
   String roomWatchStartReply;
-  final starts = <Map<String, String>>[];
+  final starts = <Map<String, Object?>>[];
+  final writes = <({String id, Uint8List data})>[];
   final stops = <String>[];
-  final statuses = <String>[];
   final netchecks = <String>[];
   final roomInfos = <Map<String, String>>[];
   final relayExecs = <Map<String, String>>[];
@@ -52,6 +55,8 @@ class FakeTunnDialBackend implements TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    required int dartPort,
+    required Pointer<Void> dartApi,
   }) {
     starts.add({
       'relay': relay,
@@ -60,18 +65,23 @@ class FakeTunnDialBackend implements TunnDialBackend {
       'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
+      'dartPort': dartPort,
+      'dartApi': dartApi,
     });
     return reply;
   }
 
   @override
-  void stop(String addr) => stops.add(addr);
+  int write(String id, Uint8List data) {
+    writes.add((id: id, data: Uint8List.fromList(data)));
+    if (onWrite != null) {
+      return onWrite!(id, data);
+    }
+    return writeResult;
+  }
 
   @override
-  String status(String addr) {
-    statuses.add(addr);
-    return statusReply;
-  }
+  void stop(String id) => stops.add(id);
 
   @override
   String netcheck(String relay) {
@@ -284,8 +294,8 @@ void main() {
   });
 
   group('parseTunnDialStart', () {
-    test('reads the loopback address on success', () {
-      expect(parseTunnDialStart('{"addr":"127.0.0.1:54321"}'), '127.0.0.1:54321');
+    test('reads the opaque session id on success', () {
+      expect(parseTunnDialStart('{"id":"d1"}'), 'd1');
     });
 
     test('throws the bridge error on failure', () {
@@ -301,73 +311,87 @@ void main() {
       );
     });
 
-    test('throws on a malformed reply', () {
+    test('throws on malformed or missing-id reply', () {
       expect(() => parseTunnDialStart('{"nope":1}'), throwsA(isA<AppFailure>()));
+      expect(() => parseTunnDialStart('{"id":""}'), throwsA(isA<AppFailure>()));
+      expect(() => parseTunnDialStart('not json'), throwsA(isA<AppFailure>()));
     });
   });
 
-  group('parseTunnDialStatus', () {
-    test('reads a ready route with its RTT', () {
+  group('parseTunnDialEvent & parseTunnDialStatus', () {
+    test('parses pushed status events with route, RTT, and link', () {
+      final evt = parseTunnDialEvent(
+        '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up"}',
+      );
+      expect(evt, isA<TunnDialStatusEvent>());
+      final route = (evt! as TunnDialStatusEvent).route;
+      expect(route, isNotNull);
+      expect(route!.kind, TunnelRouteKind.direct);
+      expect(route.rtt, const Duration(milliseconds: 12));
+      expect(route.link, TunnelLink.up);
+      expect(route.linkDown, isFalse);
+
+      final pending = parseTunnDialEvent(
+        '{"event":"status","state":"pending","link":"up"}',
+      );
+      expect(pending, isA<TunnDialStatusEvent>());
+      expect((pending! as TunnDialStatusEvent).route, isNull);
+    });
+
+    test('parses pushed closed events with optional error', () {
+      final clean = parseTunnDialEvent('{"event":"closed"}');
+      expect(clean, isA<TunnDialClosedEvent>());
+      expect((clean! as TunnDialClosedEvent).error, isNull);
+
+      final withErr = parseTunnDialEvent(
+        '{"event":"closed","error":"target offline"}',
+      );
+      expect(withErr, isA<TunnDialClosedEvent>());
+      expect((withErr! as TunnDialClosedEvent).error, 'target offline');
+    });
+
+    test('returns null for unknown or malformed events', () {
+      expect(parseTunnDialEvent('not json'), isNull);
+      expect(parseTunnDialEvent('[]'), isNull);
+      expect(parseTunnDialEvent('{"event":"unknown"}'), isNull);
+      expect(parseTunnDialEvent('{"state":"ready"}'), isNull);
+    });
+
+    test('parseTunnDialStatus handles status payloads with or without event', () {
       final route = parseTunnDialStatus(
-        '{"state":"ready","route":"direct","rtt_ms":12}',
+        '{"event":"status","state":"ready","route":"direct","rtt_ms":12}',
       );
       expect(route, isNotNull);
       expect(route!.kind, TunnelRouteKind.direct);
       expect(route.rtt, const Duration(milliseconds: 12));
-    });
+      expect(route.link, TunnelLink.unknown);
 
-    test('is null while the proxy is still racing', () {
-      expect(parseTunnDialStatus('{"state":"pending"}'), isNull);
-    });
-
-    test('is null for an unknown proxy', () {
-      expect(parseTunnDialStatus('{"error":"unknown proxy"}'), isNull);
-    });
-
-    test('is null for a malformed reply', () {
-      expect(parseTunnDialStatus('not json'), isNull);
-      expect(parseTunnDialStatus('{"state":"ready"}'), isNull);
-    });
-
-    test('reads the resume link state alongside the route', () {
       final up = parseTunnDialStatus(
         '{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}',
       );
-      expect(up, isNotNull);
-      expect(up!.link, TunnelLink.up);
-      expect(up.linkDown, isFalse);
-
       final down = parseTunnDialStatus(
         '{"state":"ready","route":"direct","rtt_ms":12,"link":"down"}',
       );
-      expect(down, isNotNull);
+      expect(up!.link, TunnelLink.up);
       expect(down!.link, TunnelLink.down);
       expect(down.linkDown, isTrue);
-      // Only the transport is detached: the route the session rides is the same,
-      // so the header badge has nothing new to show.
       expect(down.kind, up.kind);
       expect(down.rtt, up.rtt);
-    });
 
-    test('a missing or unrecognized link is unknown, never an error', () {
-      final missing = parseTunnDialStatus(
-        '{"state":"ready","route":"direct","rtt_ms":12}',
-      );
+      expect(parseTunnDialStatus('{"state":"pending"}'), isNull);
+      expect(parseTunnDialStatus('{"state":"pending","link":"down"}'), isNull);
+      expect(parseTunnDialStatus('{"event":"closed"}'), isNull);
+      expect(parseTunnDialStatus('not json'), isNull);
+      expect(parseTunnDialStatus('{"state":"ready"}'), isNull);
+
       final garbage = parseTunnDialStatus(
         '{"state":"ready","route":"direct","rtt_ms":12,"link":"sideways"}',
       );
       final wrongType = parseTunnDialStatus(
         '{"state":"ready","route":"direct","rtt_ms":12,"link":7}',
       );
-      expect(missing!.link, TunnelLink.unknown);
       expect(garbage!.link, TunnelLink.unknown);
       expect(wrongType!.link, TunnelLink.unknown);
-    });
-
-    test('a pending reply is still null, link or not', () {
-      // The poll then leaves the last published route (and its link) in place.
-      expect(parseTunnDialStatus('{"state":"pending","link":"up"}'), isNull);
-      expect(parseTunnDialStatus('{"state":"pending","link":"down"}'), isNull);
     });
 
     test('a link-only change is a different value', () {
@@ -381,135 +405,259 @@ void main() {
         rtt: Duration(milliseconds: 12),
         link: TunnelLink.down,
       );
-      // Without the link in the value's identity the ValueNotifier would not
-      // fire and the reconnecting notice would never appear.
       expect(up == down, isFalse);
       expect(up.hashCode, isNot(down.hashCode));
     });
   });
 
-  group('NativeTunnDial', () {
-    test('starts the bridge, connects the loopback socket, and stops on close',
-        () async {
-      final server = await _echoServer();
-      addTearDown(server.close);
-      final backend = FakeTunnDialBackend(
-        '{"addr":"127.0.0.1:${server.port}"}',
-      );
-      final dial = NativeTunnDial(backend);
+  group('NativeTunnDial & TunnDialSocket (in-process FFI stream)', () {
+    test(
+      'R1: round-trips bytes over ReceivePort with zero TCP socket, buffers early banner before listen, and supports addStream',
+      () async {
+        late ReceivePort port;
+        final backend = FakeTunnDialBackend(
+          '{"id":"d42"}',
+          onWrite: (id, data) {
+            // Echo outbound bytes right back over the ReceivePort.
+            port.sendPort.send(Uint8List.fromList(data));
+            return 0;
+          },
+        );
+        final dial = NativeTunnDial(
+          backend,
+          dartApi: nullptr,
+          createReceivePort: () {
+            port = ReceivePort();
+            return port;
+          },
+        );
 
-      final socket = await dial.connect(
-        const TunnDialTarget(
-          relay: 'tunn.sh',
-          relayPort: 22,
-          target: 'gpu.tunn',
-        ),
-        keyPem: 'KEY',
-        timeout: const Duration(seconds: 5),
-      );
+        final socket = await dial.connect(
+          const TunnDialTarget(
+            relay: 'tunn.sh',
+            relayPort: 22,
+            target: 'gpu.tunn',
+          ),
+          keyPem: 'KEY',
+          timeout: const Duration(seconds: 5),
+        );
 
-      expect(backend.starts.single['relay'], 'tunn.sh');
-      expect(backend.starts.single['target'], 'gpu.tunn');
-      expect(backend.starts.single['keyPem'], 'KEY');
+        expect(backend.starts.single['relay'], 'tunn.sh');
+        expect(backend.starts.single['target'], 'gpu.tunn');
+        expect(backend.starts.single['keyPem'], 'KEY');
+        expect(
+          backend.starts.single['dartPort'],
+          port.sendPort.nativePort,
+        );
 
-      final received = <int>[];
-      final sub = socket.stream.listen(received.addAll);
-      socket.sink.add([104, 105, 10]); // "hi\n"
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-      await sub.cancel();
-      expect(received, containsAllInOrder([104, 105, 10]));
+        // Push early SSH banner BEFORE dartssh2 attaches a stream listener:
+        // single-subscription StreamController must buffer it cleanly.
+        port.sendPort.send(Uint8List.fromList(utf8.encode('SSH-2.0-tunn\r\n')));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
 
-      await socket.close();
-      expect(backend.stops, ['127.0.0.1:${server.port}']);
-    });
+        final received = <int>[];
+        final sub = socket.stream.listen(received.addAll);
 
-    test('exposes the live route and updates it in place while open', () async {
-      final server = await _echoServer();
-      addTearDown(server.close);
-      final backend = FakeTunnDialBackend(
-        '{"addr":"127.0.0.1:${server.port}"}',
-        statusReply: '{"state":"ready","route":"relay"}',
-      );
-      final dial = NativeTunnDial(
-        backend,
-        routePollInterval: const Duration(milliseconds: 10),
-      );
+        // Bidirectional write via sink.add (List<int> and Uint8List) and addStream.
+        socket.sink.add(utf8.encode('hi '));
+        socket.sink.add(Uint8List.fromList(utf8.encode('there')));
+        await socket.sink.addStream(
+          Stream<List<int>>.fromIterable([
+            utf8.encode('!'),
+            utf8.encode('\n'),
+          ]),
+        );
 
-      final socket = await dial.connect(
-        const TunnDialTarget(
-          relay: 'tunn.sh',
-          relayPort: 22,
-          target: 'gpu.tunn',
-        ),
-        keyPem: 'KEY',
-        timeout: const Duration(seconds: 5),
-      );
-      final dialSocket = socket as TunnDialSocket;
-      expect(dialSocket.route.value?.kind, TunnelRouteKind.relay);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(utf8.decode(received), 'SSH-2.0-tunn\r\nhi there!\n');
+        expect(backend.writes.map((w) => w.id).toSet(), {'d42'});
+        expect(
+          utf8.decode(backend.writes.expand((w) => w.data).toList()),
+          'hi there!\n',
+        );
 
-      // The engine's background upgrade moves the session off the relay; the
-      // next poll must publish the new kind and RTT.
-      backend.statusReply =
-          '{"state":"ready","route":"direct","rtt_ms":7}';
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      expect(dialSocket.route.value?.kind, TunnelRouteKind.direct);
-      expect(dialSocket.route.value?.rtt, const Duration(milliseconds: 7));
+        await sub.cancel();
+        await socket.close();
+        expect(backend.stops, ['d42']);
+      },
+    );
 
-      // Closing the socket stops the poll, so a dead proxy is never queried.
-      await socket.close();
-      final polls = backend.statuses.length;
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      expect(backend.statuses.length, polls);
-    });
+    test(
+      'R1: pushed status events update route immediately across route upgrade and link up -> down -> up',
+      () async {
+        late ReceivePort port;
+        final backend = FakeTunnDialBackend('{"id":"d7"}');
+        final dial = NativeTunnDial(
+          backend,
+          dartApi: nullptr,
+          createReceivePort: () {
+            port = ReceivePort();
+            return port;
+          },
+        );
 
-    test('notifies on a link-only change with the same route and RTT',
-        () async {
-      final server = await _echoServer();
-      addTearDown(server.close);
-      final backend = FakeTunnDialBackend(
-        '{"addr":"127.0.0.1:${server.port}"}',
-        statusReply: '{"state":"ready","route":"relay","rtt_ms":7,"link":"up"}',
-      );
-      final dial = NativeTunnDial(
-        backend,
-        routePollInterval: const Duration(milliseconds: 10),
-      );
+        final socket =
+            await dial.connect(
+                  const TunnDialTarget(
+                    relay: 'tunn.sh',
+                    relayPort: 22,
+                    target: 'gpu.tunn',
+                  ),
+                  keyPem: 'KEY',
+                  timeout: const Duration(seconds: 5),
+                )
+                as TunnDialSocket;
 
-      final socket = await dial.connect(
-        const TunnDialTarget(
-          relay: 'tunn.sh',
-          relayPort: 22,
-          target: 'gpu.tunn',
-        ),
-        keyPem: 'KEY',
-        timeout: const Duration(seconds: 5),
-      );
-      final dialSocket = socket as TunnDialSocket;
-      final before = dialSocket.route.value;
-      expect(before, isNotNull);
-      expect(before!.linkDown, isFalse);
+        final updates = <TunnelRoute?>[];
+        socket.route.addListener(() => updates.add(socket.route.value));
 
-      var notifications = 0;
-      dialSocket.route.addListener(() => notifications += 1);
+        // Pending status leaves route null.
+        port.sendPort.send('{"event":"status","state":"pending","link":"up"}');
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(socket.route.value, isNull);
+        expect(updates, isEmpty);
 
-      // The transport drops: same route, same RTT, only the link flips. The
-      // poll must still publish it, or the reconnecting notice never appears.
-      backend.statusReply =
-          '{"state":"ready","route":"relay","rtt_ms":7,"link":"down"}';
-      await Future<void>.delayed(const Duration(milliseconds: 40));
+        // Initial relay route with link up.
+        port.sendPort.send(
+          '{"event":"status","state":"ready","route":"relay","rtt_ms":0,"link":"up"}',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(socket.route.value?.kind, TunnelRouteKind.relay);
+        expect(socket.route.value?.link, TunnelLink.up);
 
-      expect(notifications, greaterThan(0));
-      final after = dialSocket.route.value;
-      expect(after!.linkDown, isTrue);
-      expect(after.kind, before.kind);
-      expect(after.rtt, before.rtt);
+        // Background upgrade to direct.
+        port.sendPort.send(
+          '{"event":"status","state":"ready","route":"direct","rtt_ms":7,"link":"up"}',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(socket.route.value?.kind, TunnelRouteKind.direct);
+        expect(socket.route.value?.rtt, const Duration(milliseconds: 7));
+        expect(socket.route.value?.link, TunnelLink.up);
 
-      await socket.close();
-    });
+        // Link drops (same route, same RTT): must notify immediately.
+        port.sendPort.send(
+          '{"event":"status","state":"ready","route":"direct","rtt_ms":7,"link":"down"}',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(socket.route.value?.linkDown, isTrue);
+        expect(socket.route.value?.kind, TunnelRouteKind.direct);
+        expect(socket.route.value?.rtt, const Duration(milliseconds: 7));
+
+        // Link reattaches: back to up without socket closing.
+        port.sendPort.send(
+          '{"event":"status","state":"ready","route":"direct","rtt_ms":7,"link":"up"}',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(socket.route.value?.link, TunnelLink.up);
+        expect(socket.route.value?.linkDown, isFalse);
+        expect(updates.length, 4);
+
+        await socket.close();
+        expect(backend.stops, ['d7']);
+      },
+    );
+
+    test(
+      'R1: remote closed event ends stream and completes done cleanly without premature route disposal',
+      () async {
+        late ReceivePort port;
+        final backend = FakeTunnDialBackend('{"id":"d9"}');
+        final dial = NativeTunnDial(
+          backend,
+          dartApi: nullptr,
+          createReceivePort: () {
+            port = ReceivePort();
+            return port;
+          },
+        );
+
+        final socket =
+            await dial.connect(
+                  const TunnDialTarget(
+                    relay: 'tunn.sh',
+                    relayPort: 22,
+                    target: 'gpu.tunn',
+                  ),
+                  keyPem: 'KEY',
+                  timeout: const Duration(seconds: 5),
+                )
+                as TunnDialSocket;
+
+        var streamDone = false;
+        final chunks = <int>[];
+        socket.stream.listen(
+          chunks.addAll,
+          onDone: () => streamDone = true,
+        );
+
+        port.sendPort.send(Uint8List.fromList(utf8.encode('bye')));
+        port.sendPort.send('{"event":"closed","error":"node offline"}');
+
+        await socket.done.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        expect(utf8.decode(chunks), 'bye');
+        expect(streamDone, isTrue);
+        expect(socket.closeError, 'node offline');
+
+        // Route notifier remains safely removable/readable until local close().
+        void noop() {}
+        socket.route.addListener(noop);
+        socket.route.removeListener(noop);
+
+        await socket.close();
+        expect(backend.stops, ['d9']);
+      },
+    );
+
+    test(
+      'sink.add terminates cleanly on write closed (-1) without throwing',
+      () async {
+        final port = ReceivePort();
+        final route = ValueNotifier<TunnelRoute?>(null);
+        var stops = 0;
+        final socket = TunnDialSocket(
+          receivePort: port,
+          write: (_) => -1,
+          stop: () => stops += 1,
+          route: route,
+        );
+
+        socket.sink.add([4, 5]);
+        await socket.done.timeout(const Duration(seconds: 1));
+
+        await socket.close();
+        expect(stops, 1);
+      },
+    );
+
+    test(
+      'sink.add closes transport on write buffer overflow (-2) instead of silently dropping SSH bytes',
+      () async {
+        final port = ReceivePort();
+        final route = ValueNotifier<TunnelRoute?>(null);
+        var stops = 0;
+        final socket = TunnDialSocket(
+          receivePort: port,
+          write: (_) => -2,
+          stop: () => stops += 1,
+          route: route,
+        );
+
+        socket.sink.add([1, 2, 3]);
+        await socket.done.timeout(const Duration(seconds: 1));
+        expect(socket.closeError, 'dialbridge: write buffer full');
+        expect(stops, 1);
+
+        // Subsequent close is idempotent and does not invoke stop() twice.
+        await socket.close();
+        expect(stops, 1);
+      },
+    );
 
     test('rejects an empty identity key before starting the bridge', () {
-      final backend = FakeTunnDialBackend('{"addr":"127.0.0.1:1"}');
-      final dial = NativeTunnDial(backend);
+      final backend = FakeTunnDialBackend('{"id":"d1"}');
+      final dial = NativeTunnDial(backend, dartApi: nullptr);
       expect(
         () => dial.connect(
           const TunnDialTarget(relay: 'tunn.sh', relayPort: 22, target: 'x.tunn'),
@@ -521,20 +669,16 @@ void main() {
       expect(backend.starts, isEmpty);
     });
 
-    test('disposes route on connect error and stops the bridge', () async {
-      // Bind and immediately close a loopback socket so we get a port that
-      // refuses connections.
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final deadPort = probe.port;
-      await probe.close();
-
-      final backend = FakeTunnDialBackend('{"addr":"127.0.0.1:$deadPort"}');
-      late ValueNotifier<TunnelRoute?> createdRoute;
+    test('closes ReceivePort and throws AppFailure when bridge start returns an error',
+        () async {
+      final backend = FakeTunnDialBackend('{"error":"bad key"}');
+      var createdPort = false;
       final dial = NativeTunnDial(
         backend,
-        createRoute: () {
-          createdRoute = ValueNotifier<TunnelRoute?>(null);
-          return createdRoute;
+        dartApi: nullptr,
+        createReceivePort: () {
+          createdPort = true;
+          return ReceivePort();
         },
       );
 
@@ -548,65 +692,63 @@ void main() {
           keyPem: 'KEY',
           timeout: const Duration(seconds: 2),
         ),
-        throwsA(isA<AppFailure>()),
-      );
-
-      expect(backend.stops, ['127.0.0.1:$deadPort']);
-      // A disposed ValueNotifier throws when a listener is added.
-      expect(
-        () => createdRoute.addListener(() {}),
         throwsA(
-          isA<Error>().having(
+          isA<AppFailure>().having(
             (e) => e.toString(),
             'message',
-            contains('was used after being disposed'),
+            contains('bad key'),
           ),
         ),
       );
+      expect(createdPort, isTrue);
+      expect(backend.stops, isEmpty);
     });
 
-    test('disposes route on close and tolerates double close/destroy',
-        () async {
-      final server = await _echoServer();
-      addTearDown(server.close);
-      final backend = FakeTunnDialBackend(
-        '{"addr":"127.0.0.1:${server.port}"}',
-        statusReply: '{"state":"ready","route":"relay"}',
-      );
-      final dial = NativeTunnDial(
-        backend,
-        routePollInterval: const Duration(milliseconds: 5),
-      );
+    test(
+      'disposes route on close (even if stream never listened) and tolerates double close/destroy',
+      () async {
+        final backend = FakeTunnDialBackend('{"id":"d11"}');
+        late ValueNotifier<TunnelRoute?> createdRoute;
+        final dial = NativeTunnDial(
+          backend,
+          dartApi: nullptr,
+          createRoute: () {
+            createdRoute = ValueNotifier<TunnelRoute?>(null);
+            return createdRoute;
+          },
+        );
 
-      final socket = await dial.connect(
-        const TunnDialTarget(
-          relay: 'tunn.sh',
-          relayPort: 22,
-          target: 'gpu.tunn',
-        ),
-        keyPem: 'KEY',
-        timeout: const Duration(seconds: 5),
-      ) as TunnDialSocket;
+        final socket =
+            await dial.connect(
+                  const TunnDialTarget(
+                    relay: 'tunn.sh',
+                    relayPort: 22,
+                    target: 'gpu.tunn',
+                  ),
+                  keyPem: 'KEY',
+                  timeout: const Duration(seconds: 5),
+                )
+                as TunnDialSocket;
 
-      await socket.close();
-      expect(
-        () => socket.route.addListener(() {}),
-        throwsA(
-          isA<Error>().having(
-            (e) => e.toString(),
-            'message',
-            contains('was used after being disposed'),
+        // Close without ever listening to socket.stream must not hang.
+        await socket.close().timeout(const Duration(seconds: 2));
+        await socket.done.timeout(const Duration(seconds: 1));
+        expect(
+          () => createdRoute.addListener(() {}),
+          throwsA(
+            isA<Error>().having(
+              (e) => e.toString(),
+              'message',
+              contains('was used after being disposed'),
+            ),
           ),
-        ),
-      );
+        );
 
-      // Repeated close and destroy calls must be no-ops, never throwing
-      // "A ValueNotifier was used after being disposed".
-      await socket.close();
-      socket.destroy();
-      await Future<void>.delayed(const Duration(milliseconds: 25));
-      expect(backend.stops, ['127.0.0.1:${server.port}']);
-    });
+        await socket.close();
+        socket.destroy();
+        expect(backend.stops, ['d11']);
+      },
+    );
 
     test('disposes route on destroy and tolerates double destroy/close',
         () async {
@@ -614,13 +756,15 @@ void main() {
       var stops = 0;
       var closes = 0;
       final socket = TunnDialSocket(
-        inner: FakeSocket(),
+        receivePort: ReceivePort(),
+        write: (_) => 0,
         stop: () => stops += 1,
         route: route,
         onClose: () => closes += 1,
       );
 
       socket.destroy();
+      await socket.done.timeout(const Duration(seconds: 1));
       expect(
         () => route.addListener(() {}),
         throwsA(
@@ -719,7 +863,7 @@ void main() {
   group('TunnDialBackend ping', () {
     test('forwards the five arguments and returns the engine reply', () {
       final backend = FakeTunnDialBackend(
-        '{"addr":"127.0.0.1:1"}',
+        '{"id":"d1"}',
         pingReply:
             '{"target":"gpu.tunn","routes":[],"verdict":"all routes ok"}',
       );
@@ -754,8 +898,6 @@ void main() {
         },
       );
       expect(consulted, isTrue);
-      // A library carrying no tunn_dial_* symbols must degrade to null (the
-      // caller then uses the relay bastion) rather than throwing.
       expect(library, isNull);
     });
 
@@ -783,12 +925,4 @@ void main() {
       expect(consulted, isFalse);
     });
   });
-}
-
-Future<ServerSocket> _echoServer() async {
-  final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-  server.listen((socket) {
-    socket.listen(socket.add, onDone: socket.close);
-  });
-  return server;
 }

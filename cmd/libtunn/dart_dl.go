@@ -4,6 +4,7 @@ package main
 
 /*
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,9 +26,14 @@ typedef struct {
 	const tunn_dart_api_entry_t* const functions;
 } tunn_dart_api_t;
 
-// Dart_CObject_kString = 5 in dart_native_api.h.
+// Enum values from dart_native_api.h / dart_api.h:
+//   Dart_CObject_kString    = 5
+//   Dart_CObject_kTypedData = 7
+//   Dart_TypedData_kUint8   = 2
 enum {
-	TUNN_DART_COBJECT_KSTRING = 5,
+	TUNN_DART_COBJECT_KSTRING    = 5,
+	TUNN_DART_COBJECT_KTYPEDDATA = 7,
+	TUNN_DART_TYPED_DATA_KUINT8  = 2,
 };
 
 typedef struct {
@@ -38,6 +44,11 @@ typedef struct {
 		int64_t as_int64;
 		double as_double;
 		const char* as_string;
+		struct {
+			int32_t type;
+			intptr_t length;
+			const uint8_t* values;
+		} as_typed_data;
 		uint64_t _pad[6];
 	} value;
 } tunn_dart_cobject_t;
@@ -65,8 +76,28 @@ static int tunn_dart_init_api_dl(void* data) {
 	return -3;
 }
 
+static size_t tunn_dart_cobject_size(void) {
+	return sizeof(tunn_dart_cobject_t);
+}
+
 static size_t tunn_dart_cobject_value_size(void) {
 	return sizeof(((tunn_dart_cobject_t*)0)->value);
+}
+
+static size_t tunn_dart_cobject_value_offset(void) {
+	return offsetof(tunn_dart_cobject_t, value);
+}
+
+static size_t tunn_dart_typed_data_type_offset(void) {
+	return offsetof(tunn_dart_cobject_t, value.as_typed_data.type);
+}
+
+static size_t tunn_dart_typed_data_length_offset(void) {
+	return offsetof(tunn_dart_cobject_t, value.as_typed_data.length);
+}
+
+static size_t tunn_dart_typed_data_values_offset(void) {
+	return offsetof(tunn_dart_cobject_t, value.as_typed_data.values);
 }
 
 static bool tunn_dart_post_string(int64_t port_id, const char* msg) {
@@ -77,6 +108,19 @@ static bool tunn_dart_post_string(int64_t port_id, const char* msg) {
 	memset(&obj, 0, sizeof(obj));
 	obj.type = TUNN_DART_COBJECT_KSTRING;
 	obj.value.as_string = msg;
+	return tunn_dart_post_cobject((tunn_dart_port_t)port_id, &obj);
+}
+
+static bool tunn_dart_post_bytes(int64_t port_id, const uint8_t* data, intptr_t length) {
+	if (tunn_dart_post_cobject == NULL || port_id == 0 || data == NULL || length <= 0) {
+		return false;
+	}
+	tunn_dart_cobject_t obj;
+	memset(&obj, 0, sizeof(obj));
+	obj.type = TUNN_DART_COBJECT_KTYPEDDATA;
+	obj.value.as_typed_data.type = TUNN_DART_TYPED_DATA_KUINT8;
+	obj.value.as_typed_data.length = length;
+	obj.value.as_typed_data.values = data;
 	return tunn_dart_post_cobject((tunn_dart_port_t)port_id, &obj);
 }
 */
@@ -108,6 +152,27 @@ func initDartAPI(data unsafe.Pointer) error {
 	return nil
 }
 
+type dartCObjectABI struct {
+	cobjectSize    int
+	valueSize      int
+	valueOffset    int
+	tdTypeOffset   int
+	tdLengthOffset int
+	tdValuesOffset int
+}
+
+// dartCObjectLayout returns sizes and field offsets of tunn_dart_cobject_t for ABI tests.
+func dartCObjectLayout() dartCObjectABI {
+	return dartCObjectABI{
+		cobjectSize:    int(C.tunn_dart_cobject_size()),
+		valueSize:      int(C.tunn_dart_cobject_value_size()),
+		valueOffset:    int(C.tunn_dart_cobject_value_offset()),
+		tdTypeOffset:   int(C.tunn_dart_typed_data_type_offset()),
+		tdLengthOffset: int(C.tunn_dart_typed_data_length_offset()),
+		tdValuesOffset: int(C.tunn_dart_typed_data_values_offset()),
+	}
+}
+
 // dartCObjectValueSize returns sizeof(tunn_dart_cobject_t.value) for tests.
 func dartCObjectValueSize() int {
 	return int(C.tunn_dart_cobject_value_size())
@@ -137,6 +202,25 @@ func roomWatchStartDart(relay, user, keyPEM, hostKeyLine string, port int64, dar
 	})
 }
 
+// dialStartDart is the testable Go implementation behind tunn_dial_start.
+func dialStartDart(relay, target, port, user, keyPEM, hostKeyLine string, dartPort int64, dartAPI unsafe.Pointer) string {
+	if dartPort == 0 {
+		return errorJSON(errors.New("dial: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return errorJSON(err)
+		}
+	} else if !dartAPIReady() {
+		return errorJSON(errors.New("dial: dart api not initialized"))
+	}
+	return dialStart(
+		relay, target, port, user, keyPEM, hostKeyLine,
+		func(chunk []byte) bool { return postDartBytes(dartPort, chunk) },
+		func(msg string) bool { return postDartString(dartPort, msg) },
+	)
+}
+
 // postDartString posts msg as a Dart_CObject string to the given Dart SendPort.
 // Dart_PostCObject copies the string synchronously before returning.
 func postDartString(port int64, msg string) bool {
@@ -149,4 +233,21 @@ func postDartString(port int64, msg string) bool {
 	cMsg := C.CString(msg)
 	defer C.free(unsafe.Pointer(cMsg))
 	return bool(C.tunn_dart_post_string(C.int64_t(port), cMsg))
+}
+
+// postDartBytes posts data as a Dart_CObject Uint8List to the given Dart
+// SendPort. Dart_PostCObject copies the buffer synchronously before returning.
+func postDartBytes(port int64, data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	dartAPIMu.Lock()
+	ready := dartAPIInit
+	dartAPIMu.Unlock()
+	if !ready || port == 0 {
+		return false
+	}
+	cData := C.CBytes(data)
+	defer C.free(cData)
+	return bool(C.tunn_dart_post_bytes(C.int64_t(port), (*C.uint8_t)(cData), C.intptr_t(len(data))))
 }

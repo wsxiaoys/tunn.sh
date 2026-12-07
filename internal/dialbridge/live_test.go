@@ -1,6 +1,7 @@
 package dialbridge
 
 import (
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,18 +12,39 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// sessionConn adapts an in-process dialbridge.Session to net.Conn so
+// ssh.NewClientConn can speak SSH directly over it without a loopback socket.
+type sessionConn struct {
+	sess *Session
+	pr   *io.PipeReader
+	pw   *io.PipeWriter
+}
+
+func (c *sessionConn) Read(b []byte) (int, error)       { return c.pr.Read(b) }
+func (c *sessionConn) Write(b []byte) (int, error)      { return len(b), c.sess.Write(b) }
+func (c *sessionConn) Close() error                     { _ = c.pr.Close(); _ = c.pw.Close(); return c.sess.Close() }
+func (c *sessionConn) LocalAddr() net.Addr              { return sessionAddr("local") }
+func (c *sessionConn) RemoteAddr() net.Addr             { return sessionAddr("remote") }
+func (c *sessionConn) SetDeadline(time.Time) error      { return nil }
+func (c *sessionConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *sessionConn) SetWriteDeadline(time.Time) error { return nil }
+
+type sessionAddr string
+
+func (a sessionAddr) Network() string { return "dialbridge" }
+func (a sessionAddr) String() string  { return string(a) }
+
 // TestLiveDial is an opt-in end-to-end check against a real tunn.sh relay: it
-// starts the proxy, connects one SSH session through it to a real room node,
-// and runs a command. Set TUNN_LIVE=1 to run it; TUNN_LIVE_KEY / TUNN_LIVE_RELAY
-// / TUNN_LIVE_NODE override the defaults (the caller's enrolled key, `tunn.sh`,
-// `tinybox`).
+// starts an in-process Session, connects one SSH session through it to a real
+// room node, and runs a command. Set TUNN_LIVE=1 to run it; TUNN_LIVE_KEY /
+// TUNN_LIVE_RELAY / TUNN_LIVE_NODE override the defaults.
 func TestLiveDial(t *testing.T) {
 	if os.Getenv("TUNN_LIVE") == "" {
 		t.Skip("set TUNN_LIVE=1 to run the live dial test")
 	}
 	keyPath := envOr("TUNN_LIVE_KEY", filepath.Join(os.Getenv("HOME"), ".ssh", "id_rsa"))
 	relay := envOr("TUNN_LIVE_RELAY", "tunn.sh")
-	node := envOr("TUNN_LIVE_NODE", "tinybox")
+	node := envOr("TUNN_LIVE_NODE", "workstation-a")
 
 	pem, err := os.ReadFile(keyPath)
 	if err != nil {
@@ -33,41 +55,43 @@ func TestLiveDial(t *testing.T) {
 		t.Fatalf("parse key: %v", err)
 	}
 
-	proxy, err := Start(Config{
+	pr, pw := io.Pipe()
+	sess, err := Start(Config{
 		Relay: relay, User: os.Getenv("USER"), Target: node + ".tunn", Port: "22",
 		Signer: signer,
+		OnData: func(chunk []byte) bool {
+			_, werr := pw.Write(chunk)
+			return werr == nil
+		},
+		OnClose: func(err error) {
+			_ = pw.CloseWithError(err)
+		},
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	defer func() { _ = proxy.Close() }()
+	conn := &sessionConn{sess: sess, pr: pr, pw: pw}
+	defer func() { _ = conn.Close() }()
 
-	conn, err := net.DialTimeout("tcp", proxy.Addr(), 20*time.Second)
-	if err != nil {
-		t.Fatalf("dial proxy: %v", err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(25 * time.Second))
-
-	// A full SSH handshake over the loopback socket proves the whole path: the
-	// Go dial engine reached the node's inner sshd (relay signaling → LAN/WAN
-	// direct or relay) and the session runs over it.
-	cconn, chans, reqs, err := ssh.NewClientConn(conn, proxy.Addr(), &ssh.ClientConfig{
+	// A full SSH handshake over the in-process Session proves the whole path:
+	// Go dial engine -> relay signaling -> LAN/WAN direct or relay -> node sshd.
+	cconn, chans, reqs, err := ssh.NewClientConn(conn, node+".tunn", &ssh.ClientConfig{
 		User:            os.Getenv("USER"),
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         25 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("inner ssh handshake through dial: %v", err)
 	}
 	cl := ssh.NewClient(cconn, chans, reqs)
 	defer cl.Close()
-	sess, err := cl.NewSession()
+	sshSess, err := cl.NewSession()
 	if err != nil {
 		t.Fatalf("session: %v", err)
 	}
-	defer sess.Close()
-	out, err := sess.Output("echo tunn-dial-ok; hostname")
+	defer sshSess.Close()
+	out, err := sshSess.Output("echo tunn-dial-ok; hostname")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}

@@ -6,14 +6,18 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/dialbridge"
 )
 
 // These tests pin the JSON contract the Swift and Dart sides bind to. They call
@@ -98,30 +102,31 @@ func TestSocksStartReplyShape(t *testing.T) {
 // host key with an {"error":"..."} reply via relayConfig.
 func TestDialStartBadInputs(t *testing.T) {
 	key, _ := testKeyPEM(t)
-	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", "not-a-key", "")); got["error"] == nil {
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", "not-a-key", "", nil, nil)); got["error"] == nil {
 		t.Fatalf("dialStart(bad key) = %v, want an error", got)
 	}
-	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", key, "not-a-host-key")); got["error"] == nil {
+	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", key, "not-a-host-key", nil, nil)); got["error"] == nil {
 		t.Fatalf("dialStart(bad host key) = %v, want an error", got)
 	}
 }
 
-// TestDialStatusJSON: the tunn_dial_status contract carries the resume link
-// state alongside the route, and adding it leaves state/route/rtt_ms untouched,
-// so a client that knows only those three keys keeps working.
-func TestDialStatusJSON(t *testing.T) {
+// TestDialStatusEventJSON: pushed status events carry event:"status" alongside
+// the route and resume link state, and closed events carry event:"closed" with
+// an optional error.
+func TestDialStatusEventJSON(t *testing.T) {
 	rt := dial.Route{Kind: "direct", RTT: 12 * time.Millisecond}
 
-	up := decodeReply(t, dialStatusJSON(rt, true, true, true))
-	down := decodeReply(t, dialStatusJSON(rt, true, false, true))
+	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true))
+	down := decodeReply(t, dialStatusEventJSON(rt, true, false, true))
+	if up["event"] != "status" || down["event"] != "status" {
+		t.Fatalf("status event missing event:\"status\": up=%v down=%v", up, down)
+	}
 	if up["link"] != "up" {
 		t.Fatalf(`link up reply = %v, want "up"`, up)
 	}
 	if down["link"] != "down" {
 		t.Fatalf(`link down reply = %v, want "down"`, down)
 	}
-	// The three pre-existing keys must be identical in both states: a client
-	// that ignores "link" (the header badge) sees no change on a link flip.
 	for _, key := range []string{"state", "route", "rtt_ms"} {
 		if up[key] != down[key] {
 			t.Fatalf("%s differs across a link flip: %v vs %v", key, up[key], down[key])
@@ -132,34 +137,203 @@ func TestDialStatusJSON(t *testing.T) {
 	}
 
 	cases := map[string]map[string]any{
-		// Proxy up, no winner yet: the link rides along with "pending".
 		"pending with a live link": {
-			"state": "pending", "link": "up",
+			"event": "status", "state": "pending", "link": "up",
 		},
-		// No session has reported: the field is omitted, never guessed as "down".
 		"route known, link unknown": {
-			"state": "ready", "route": "relay", "rtt_ms": float64(0),
+			"event": "status", "state": "ready", "route": "relay", "rtt_ms": float64(0),
 		},
 	}
-	got := decodeReply(t, dialStatusJSON(dial.Route{}, false, true, true))
+	got := decodeReply(t, dialStatusEventJSON(dial.Route{}, false, true, true))
 	if !sameReply(got, cases["pending with a live link"]) {
 		t.Fatalf("pending reply = %v, want %v", got, cases["pending with a live link"])
 	}
-	got = decodeReply(t, dialStatusJSON(dial.Route{Kind: "relay"}, true, false, false))
+	got = decodeReply(t, dialStatusEventJSON(dial.Route{Kind: "relay"}, true, false, false))
 	if !sameReply(got, cases["route known, link unknown"]) {
 		t.Fatalf("unknown-link reply = %v, want %v", got, cases["route known, link unknown"])
 	}
+
+	cleanClosed := decodeReply(t, dialClosedEventJSON(nil))
+	if !sameReply(cleanClosed, map[string]any{"event": "closed"}) {
+		t.Fatalf("clean closed event = %v, want {event:closed}", cleanClosed)
+	}
+	cancelClosed := decodeReply(t, dialClosedEventJSON(context.Canceled))
+	if !sameReply(cancelClosed, map[string]any{"event": "closed"}) {
+		t.Fatalf("canceled closed event = %v, want {event:closed}", cancelClosed)
+	}
+	errClosed := decodeReply(t, dialClosedEventJSON(errors.New("target offline")))
+	if !sameReply(errClosed, map[string]any{"event": "closed", "error": "target offline"}) {
+		t.Fatalf("error closed event = %v, want {event:closed,error:target offline}", errClosed)
+	}
 }
 
-// TestDialStatusUnknownProxy: an address no live proxy owns is reported with
-// the frozen error text and no link field.
-func TestDialStatusUnknownProxy(t *testing.T) {
-	got := decodeReply(t, dialStatus("127.0.0.1:1"))
-	if got["error"] != "unknown proxy" {
-		t.Fatalf("dialStatus(unknown) = %v, want the frozen \"unknown proxy\"", got)
+type fakeDialSess struct {
+	mu       sync.Mutex
+	written  [][]byte
+	writeErr error
+	closed   bool
+	cfg      dialbridge.Config
+}
+
+func (f *fakeDialSess) Write(p []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return io.ErrClosedPipe
 	}
-	if len(got) != 1 {
-		t.Fatalf("dialStatus(unknown) = %v, want exactly one key", got)
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	if len(p) > 0 {
+		f.written = append(f.written, append([]byte(nil), p...))
+	}
+	return nil
+}
+
+func (f *fakeDialSess) Close() error {
+	f.mu.Lock()
+	wasClosed := f.closed
+	f.closed = true
+	f.mu.Unlock()
+	if !wasClosed && f.cfg.OnClose != nil {
+		f.cfg.OnClose(context.Canceled)
+	}
+	return nil
+}
+
+// TestDialStartWriteStopAndEvents verifies the full in-process dial C-API
+// lifecycle: opaque ID assignment, non-blocking write error codes (0/-1/-2),
+// byte push, combined status push (route + link cached across callbacks),
+// remote close push, and idempotent dialStop.
+func TestDialStartWriteStopAndEvents(t *testing.T) {
+	key, _ := testKeyPEM(t)
+
+	origStart := dialStartSession
+	t.Cleanup(func() { dialStartSession = origStart })
+
+	var sess *fakeDialSess
+	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+		sess = &fakeDialSess{cfg: cfg}
+		return sess, nil
+	}
+
+	var (
+		mu     sync.Mutex
+		chunks [][]byte
+		events []string
+	)
+	reply := decodeReply(t, dialStart(
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		func(b []byte) bool {
+			mu.Lock()
+			chunks = append(chunks, append([]byte(nil), b...))
+			mu.Unlock()
+			return true
+		},
+		func(msg string) bool {
+			mu.Lock()
+			events = append(events, msg)
+			mu.Unlock()
+			return true
+		},
+	))
+	id, _ := reply["id"].(string)
+	if !strings.HasPrefix(id, "d") {
+		t.Fatalf("dialStart reply = %v, want {\"id\":\"d...\"}", reply)
+	}
+
+	// Writes: normal -> 0, empty -> 0, buffer full -> -2, unknown ID -> -1.
+	if rc := dialWrite(id, []byte("hello")); rc != 0 {
+		t.Fatalf("dialWrite(hello) = %d, want 0", rc)
+	}
+	if rc := dialWrite(id, nil); rc != 0 {
+		t.Fatalf("dialWrite(empty) = %d, want 0", rc)
+	}
+	if rc := dialWrite("d999999", []byte("x")); rc != -1 {
+		t.Fatalf("dialWrite(unknown) = %d, want -1", rc)
+	}
+	sess.mu.Lock()
+	sess.writeErr = dialbridge.ErrWriteBufferFull
+	sess.mu.Unlock()
+	if rc := dialWrite(id, []byte("overflow")); rc != -2 {
+		t.Fatalf("dialWrite(buffer full) = %d, want -2", rc)
+	}
+	sess.mu.Lock()
+	sess.writeErr = nil
+	sess.mu.Unlock()
+
+	// Incoming bytes delivered via postBytes.
+	if !sess.cfg.OnData([]byte("SSH-2.0-test\r\n")) {
+		t.Fatal("OnData returned false, want true")
+	}
+
+	// Combined status push: OnLink before route -> pending+link; OnRoute -> ready+link; OnLink(false) -> ready+cached route+down.
+	sess.cfg.OnLink(true)
+	sess.cfg.OnRoute(dial.Route{Kind: "direct", RTT: 9 * time.Millisecond})
+	sess.cfg.OnLink(false)
+	sess.cfg.OnLink(true)
+
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	gotChunks := append([][]byte(nil), chunks...)
+	mu.Unlock()
+
+	if len(gotChunks) != 1 || string(gotChunks[0]) != "SSH-2.0-test\r\n" {
+		t.Fatalf("pushed chunks = %q, want [SSH-2.0-test\\r\\n]", gotChunks)
+	}
+	wantEvents := []map[string]any{
+		{"event": "status", "state": "pending", "link": "up"},
+		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "up"},
+		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "down"},
+		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "up"},
+	}
+	if len(gotEvents) != len(wantEvents) {
+		t.Fatalf("events count = %d (%v), want %d", len(gotEvents), gotEvents, len(wantEvents))
+	}
+	for i, want := range wantEvents {
+		got := decodeReply(t, gotEvents[i])
+		if !sameReply(got, want) {
+			t.Fatalf("event[%d] = %v, want %v", i, got, want)
+		}
+	}
+
+	// Remote close unregisters the session and emits {"event":"closed","error":...}.
+	sess.cfg.OnClose(errors.New("node offline"))
+	if rc := dialWrite(id, []byte("after-close")); rc != -1 {
+		t.Fatalf("dialWrite after remote close = %d, want -1", rc)
+	}
+	mu.Lock()
+	lastEvt := decodeReply(t, events[len(events)-1])
+	mu.Unlock()
+	if !sameReply(lastEvt, map[string]any{"event": "closed", "error": "node offline"}) {
+		t.Fatalf("last event = %v, want {event:closed,error:node offline}", lastEvt)
+	}
+
+	// Explicit dialStop is idempotent and suppresses close event emission.
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+	reply2 := decodeReply(t, dialStart(
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		func([]byte) bool { return true },
+		func(msg string) bool {
+			mu.Lock()
+			events = append(events, msg)
+			mu.Unlock()
+			return true
+		},
+	))
+	id2, _ := reply2["id"].(string)
+	dialStop(id2)
+	dialStop(id2)
+	if rc := dialWrite(id2, []byte("after-stop")); rc != -1 {
+		t.Fatalf("dialWrite after dialStop = %d, want -1", rc)
+	}
+	mu.Lock()
+	stopEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(stopEvents) != 0 {
+		t.Fatalf("events emitted after explicit dialStop = %v, want none", stopEvents)
 	}
 }
 

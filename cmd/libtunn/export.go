@@ -16,11 +16,13 @@ import (
 	"tunn.sh/internal/netcheck"
 )
 
-// tunn_dial_start starts a loopback dial proxy for one tunn.sh target and
-// returns its address as a JSON object.
+// tunn_dial_start starts an in-process dial session for one tunn.sh target and
+// streams its SSH bytes (`Uint8List`) and JSON control events (`status`,
+// `closed`) to the Dart SendPort identified by cPortID (via Dart_PostCObject
+// after one-time Dart_InitializeApiDL with cDartAPI). Returns:
 //
-//	{"addr":"127.0.0.1:54321"}   on success
-//	{"error":"..."}              on failure
+//	{"id":"d1"}       on success
+//	{"error":"..."}   on failure
 //
 // The caller owns the returned string and frees it with tunn_dial_free. keyPEM
 // is the caller's OpenSSH/PEM Ed25519 private key (from the app's Keychain);
@@ -28,37 +30,42 @@ import (
 // "" to accept any (not for production).
 //
 //export tunn_dial_start
-func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey *C.char) *C.char {
-	return C.CString(dialStart(
+func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
+	return C.CString(dialStartDart(
 		C.GoString(cRelay), C.GoString(cTarget), C.GoString(cPort),
 		C.GoString(cUser), C.GoString(cKey), C.GoString(cHostKey),
+		int64(cPortID), cDartAPI,
 	))
 }
 
-// tunn_dial_stop closes the proxy whose address tunn_dial_start returned and
+// tunn_dial_write enqueues outbound bytes for the live dial session identified
+// by cID without blocking. Returns:
+//
+//	 0  on success (including cLen == 0 when the session exists)
+//	-1  if cID is unknown, the session is closed, or cLen/cData are invalid
+//	-2  if the session's bounded write buffer is full
+//
+//export tunn_dial_write
+func tunn_dial_write(cID *C.char, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
+	if cLen < 0 {
+		return -1
+	}
+	var data []byte
+	if cLen > 0 {
+		if cData == nil {
+			return -1
+		}
+		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
+	}
+	return C.int32_t(dialWrite(C.GoString(cID), data))
+}
+
+// tunn_dial_stop closes the dial session whose id tunn_dial_start returned and
 // drops it from the registry. It is idempotent.
 //
 //export tunn_dial_stop
-func tunn_dial_stop(cAddr *C.char) {
-	dialStop(C.GoString(cAddr))
-}
-
-// tunn_dial_status returns the live route and resume-link state of the proxy
-// whose loopback address tunn_dial_start returned, as a JSON object:
-//
-//	{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}   route known, link up
-//	{"state":"ready","route":"direct","rtt_ms":12,"link":"down"} route known,
-//	                                                             resume detached
-//	{"state":"pending","link":"up"}                              proxy up, no route yet
-//	{"error":"unknown proxy"}                                    the address is not registered
-//
-// `link` is omitted while the state is unknown. It never blocks: the state is
-// read from the proxy's in-process cache, so the caller can poll it on a short
-// timer. The caller owns the returned string and frees it with tunn_dial_free.
-//
-//export tunn_dial_status
-func tunn_dial_status(cAddr *C.char) *C.char {
-	return C.CString(dialStatus(C.GoString(cAddr)))
+func tunn_dial_stop(cID *C.char) {
+	dialStop(C.GoString(cID))
 }
 
 // tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and
@@ -162,10 +169,9 @@ func tunn_socks_stop(cAddr *C.char) {
 	socksStop(C.GoString(cAddr))
 }
 
-// tunn_dial_free releases a string returned by tunn_dial_start,
-// tunn_dial_status, tunn_netcheck, tunn_ping, tunn_room_info,
-// tunn_room_watch_start, tunn_relay_exec, tunn_relay_reset or any
-// tunn_socks_* call.
+// tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
+// tunn_ping, tunn_room_info, tunn_room_watch_start, tunn_relay_exec,
+// tunn_relay_reset or any tunn_socks_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {

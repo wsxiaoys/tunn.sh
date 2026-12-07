@@ -25,7 +25,7 @@ abstract final class TunnelRouteKind {
 }
 
 /// The resume transport's link state for an embedded dial session, as the Go
-/// bridge reports it (`tunn_dial_status`'s `link`).
+/// bridge pushes it in `{"event":"status",...}` events (`link`).
 ///
 /// The link is not the session: the bridge holds the session in its resume
 /// engine, so while the link is [down] the shell keeps running, the keystrokes
@@ -38,12 +38,12 @@ enum TunnelLink {
   /// The transport is detached and the engine is redialing.
   down,
 
-  /// The bridge has not reported a state (an older bridge, or no session yet),
-  /// or reported a value this client does not know.
+  /// The bridge has not reported a state (no session yet), or reported a value
+  /// this client does not know.
   unknown,
 }
 
-/// The live path one embedded-dial session is riding, as the Go bridge reports
+/// The live path one embedded-dial session is riding, as the Go bridge pushes
 /// it. [rtt] is the candidate path's measured latency; it is zero when the route
 /// carries no measurement (the central relay).
 class TunnelRoute {
@@ -76,28 +76,32 @@ class TunnelRoute {
   int get hashCode => Object.hash(kind, rtt, link);
 }
 
-/// Parses the JSON `tunn_dial_status` returns:
-///
-///   `{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}` a route is known
-///   `{"state":"pending"}`                                        proxy up, no route yet
-///   `{"error":"unknown proxy"}`                                  the address is unregistered
-///
-/// Returns the route when ready, or null while pending, on an error, or on a
-/// malformed reply (the badge simply does not show, and the last published
-/// route stays in place). A missing or unrecognized `link` is [TunnelLink.unknown],
-/// never an exception, so a reply from a bridge that does not report it parses
-/// exactly as before. It never throws, so a poll against a proxy that is
-/// starting up or gone is not an error.
-TunnelRoute? parseTunnDialStatus(String json) {
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(json);
-  } on FormatException {
-    return null;
-  }
-  if (decoded is! Map) {
-    return null;
-  }
+/// A control event pushed by the Go dial bridge over the session's `Dart_Port`
+/// alongside raw `Uint8List` SSH stream chunks.
+sealed class TunnDialEvent {
+  const TunnDialEvent();
+}
+
+/// Route and/or resume-link status pushed when either changes:
+/// `{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up"}`
+/// or `{"event":"status","state":"pending","link":"up"}`.
+final class TunnDialStatusEvent extends TunnDialEvent {
+  const TunnDialStatusEvent(this.route);
+
+  /// Non-null when `state == 'ready'` and `route` is non-empty; null while
+  /// `state == 'pending'` (the caller keeps any last-published route).
+  final TunnelRoute? route;
+}
+
+/// Terminal event pushed once after Go's `dial.Run` exits (strictly after the
+/// final data chunk): `{"event":"closed"}` or `{"event":"closed","error":"..."}`.
+final class TunnDialClosedEvent extends TunnDialEvent {
+  const TunnDialClosedEvent({this.error});
+
+  final String? error;
+}
+
+TunnelRoute? _parseTunnelRouteMap(Map<Object?, Object?> decoded) {
   if (decoded['state'] != 'ready') {
     return null;
   }
@@ -115,6 +119,51 @@ TunnelRoute? parseTunnDialStatus(String json) {
       _ => TunnelLink.unknown,
     },
   );
+}
+
+/// Parses one JSON control message pushed by the Go dial bridge over the
+/// session's `Dart_Port`. Returns null on malformed or unrecognized payloads
+/// without throwing.
+TunnDialEvent? parseTunnDialEvent(String json) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(json);
+  } on FormatException {
+    return null;
+  }
+  if (decoded is! Map) {
+    return null;
+  }
+  return switch (decoded['event']) {
+    'status' => TunnDialStatusEvent(_parseTunnelRouteMap(decoded)),
+    'closed' => TunnDialClosedEvent(
+      error: switch (decoded['error']) {
+        final String msg when msg.isNotEmpty => msg,
+        _ => null,
+      },
+    ),
+    _ => null,
+  };
+}
+
+/// Parses a dial status JSON payload (`{"event":"status","state":"ready",...}`
+/// or `{"state":"ready",...}`). Returns the route when ready, or null while
+/// pending, on error, or on malformed input.
+TunnelRoute? parseTunnDialStatus(String json) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(json);
+  } on FormatException {
+    return null;
+  }
+  if (decoded is! Map) {
+    return null;
+  }
+  final event = decoded['event'];
+  if (event != null && event != 'status') {
+    return null;
+  }
+  return _parseTunnelRouteMap(decoded);
 }
 
 /// Where the embedded Go `dial` engine should reach one tunn.sh node: the relay
@@ -150,7 +199,7 @@ class TunnDialTarget {
 }
 
 /// Opens an [SSHSocket] to a tunn.sh node through the embedded Go `dial` engine
-/// (LAN direct / WAN hole punching / relay fallback). The desktop app hands the
+/// (LAN direct / WAN hole punching / relay fallback). The app hands the
 /// returned socket to `dartssh2`, which speaks ordinary SSH over it.
 abstract interface class TunnDial {
   Future<SSHSocket> connect(
@@ -200,10 +249,15 @@ TunnDialTarget? tunnTargetForHost(
 }
 
 /// Parses the JSON object the Go bridge's `tunn_dial_start` returns:
-/// `{"addr":"127.0.0.1:54321"}` on success, `{"error":"..."}` otherwise.
-/// Returns the loopback address, or throws [AppFailure] with the bridge's error.
+/// `{"id":"d1"}` on success, `{"error":"..."}` otherwise.
+/// Returns the opaque session ID, or throws [AppFailure] with the bridge error.
 String parseTunnDialStart(String json) {
-  final decoded = jsonDecode(json);
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(json);
+  } on FormatException {
+    throw const AppFailure('The tunn dial bridge returned an invalid reply.');
+  }
   if (decoded is! Map) {
     throw const AppFailure('The tunn dial bridge returned an invalid reply.');
   }
@@ -211,9 +265,9 @@ String parseTunnDialStart(String json) {
   if (error is String && error.isNotEmpty) {
     throw AppFailure('Could not start the tunn dial link.', error);
   }
-  final addr = decoded['addr'];
-  if (addr is! String || addr.isEmpty) {
-    throw const AppFailure('The tunn dial bridge returned no address.');
+  final id = decoded['id'];
+  if (id is! String || id.isEmpty) {
+    throw const AppFailure('The tunn dial bridge returned no session id.');
   }
-  return addr;
+  return id;
 }

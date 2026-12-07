@@ -6,7 +6,7 @@
 #
 # Unlike macOS (which loads a side-loaded libtunn.dylib at runtime), iOS links
 # the engine statically into Runner.app and resolves the exported C symbols
-# (tunn_dial_start / tunn_dial_stop / tunn_dial_status / tunn_netcheck /
+# (tunn_dial_start / tunn_dial_stop / tunn_dial_write / tunn_netcheck /
 # tunn_dial_free / tunn_socks_*) at runtime through DynamicLibrary.process() —
 # see lib/core/native/tunn_native_library.dart. Runner.xcodeproj is
 # what makes that work, in two parts (the second is the one that is easy to
@@ -70,7 +70,7 @@ slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
 # see the header comment. Check the definitions here, where the archive is still
 # at hand: a weaker check than scripts/release-ios.sh's on the finished binary,
 # which is the gate that refuses an upload.
-want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
 defined=$(nm -gU "$work/device/libtunn.a")
 missing=""
 for sym in $want_symbols; do
