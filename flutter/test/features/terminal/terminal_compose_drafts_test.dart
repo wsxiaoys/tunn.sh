@@ -477,6 +477,130 @@ void main() {
   );
 
   testWidgets(
+    'switching tabs before cold load finishes preserves untouched disk drafts',
+    (tester) async {
+      final kv = MemoryKvStore();
+      final baseRepo = KvComposeDraftRepository(kv);
+      await baseRepo.save(<String, String>{
+        'host-1:tab-1': 'important draft 1',
+        'host-1:tab-2': 'important draft 2',
+      });
+      final loadGate = Completer<void>();
+      final draftStore = ComposeDraftStore(
+        repository: _DelayedLoadDraftRepository(baseRepo, loadGate),
+      );
+      addTearDown(draftStore.dispose);
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final session = _TabbedAuxSession(state: _twoTabState());
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      final ctrl = workspace.open(buildHost('host-1'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: draftStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(ctrl.effectiveActiveTabId, 'tab-1');
+      expect(composeController(tester).text, '');
+
+      // Switch to tab-2 before disk load finishes without typing on tab-1.
+      await ctrl.selectTab('tab-2');
+      await tester.pump();
+      expect(ctrl.effectiveActiveTabId, 'tab-2');
+
+      // Cold load finishes: tab-2 restores its draft and tab-1 is NOT deleted.
+      loadGate.complete();
+      await tester.pump();
+      await tester.pump();
+
+      expect(composeController(tester).text, 'important draft 2');
+      expect(draftStore.draftFor('host-1:tab-1'), 'important draft 1');
+      expect(draftStore.draftFor('host-1:tab-2'), 'important draft 2');
+
+      await ctrl.selectTab('tab-1');
+      await tester.pump();
+      expect(composeController(tester).text, 'important draft 1');
+    },
+  );
+
+  testWidgets(
+    'switching away after pre-load hydration before load finishes does not clobber disk draft',
+    (tester) async {
+      final kv = MemoryKvStore();
+      final baseRepo = KvComposeDraftRepository(kv);
+      await baseRepo.save(<String, String>{
+        'host-1:tab-1': 'saved disk draft',
+        'host-1:tab-2': 'tab 2 disk draft',
+      });
+      final loadGate = Completer<void>();
+      final draftStore = ComposeDraftStore(
+        repository: _DelayedLoadDraftRepository(baseRepo, loadGate),
+      );
+      addTearDown(draftStore.dispose);
+
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      final fetchGate = Completer<TermState?>();
+      final session = _TabbedAuxSession(state: null, fetchGate: fetchGate);
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      final ctrl = workspace.open(buildHost('host-1'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            draftStore: draftStore,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Type on host-1: before TermState and before disk load complete.
+      await tester.enterText(find.byType(TextField), 'brief');
+      await tester.pump();
+
+      // Hydrate host-1: -> host-1:tab-1 while disk load is still pending.
+      fetchGate.complete(_twoTabState());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(ctrl.effectiveActiveTabId, 'tab-1');
+      expect(composeController(tester).text, 'brief');
+
+      // Switch to tab-2 before disk load finishes without editing tab-1.
+      await ctrl.selectTab('tab-2');
+      await tester.pump();
+
+      // Disk load completes: tab-1's existing disk draft must win over 'brief'.
+      loadGate.complete();
+      await tester.pump();
+      await tester.pump();
+
+      expect(draftStore.draftFor('host-1:tab-1'), 'saved disk draft');
+      expect(composeController(tester).text, 'tab 2 disk draft');
+    },
+  );
+
+  testWidgets(
     'optimistic newTab placeholder migrates live text when real tab ID lands',
     (tester) async {
       final kv = MemoryKvStore();
@@ -563,8 +687,13 @@ void main() {
       final themeController = ThemeController(InMemoryThemePreferences());
       await themeController.load();
 
+      final reconnectFetchGate = Completer<TermState?>();
       final workspace = TerminalWorkspaceController(
-        CountingTerminalRepository((_) => _TabbedAuxSession(state: _twoTabState())),
+        CountingTerminalRepository(
+          (count) => count == 0
+              ? _TabbedAuxSession(state: _twoTabState())
+              : _TabbedAuxSession(state: null, fetchGate: reconnectFetchGate),
+        ),
       );
       addTearDown(workspace.dispose);
       final ctrl = workspace.open(buildHost('host-1'));
@@ -598,13 +727,28 @@ void main() {
       expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip2"');
       expect(draftStore.draftFor('host-1:'), isNull);
 
-      // Reconnecting restores tab-1 without flickering or losing the edit.
+      // Reconnect completes SSH handshake while fetchState() is still in flight
+      // (isConnected == true, isReconnecting == false, effectiveActiveTabId == null):
+      // compose bar must stay anchored and keep edits made during this RTT.
       await tester.runAsync(ctrl.reconnect);
+      await tester.pump();
+      expect(ctrl.isConnected, isTrue);
+      expect(ctrl.isReconnecting, isFalse);
+      expect(ctrl.effectiveActiveTabId, isNull);
+      expect(composeController(tester).text, 'git commit -m "wip2"');
+
+      await tester.enterText(find.byType(TextField), 'git commit -m "wip3"');
+      await tester.pump();
+      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip3"');
+      expect(draftStore.draftFor('host-1:'), isNull);
+
+      // Live TermState arrives: tab-1 is confirmed with the latest in-flight edit.
+      reconnectFetchGate.complete(_twoTabState());
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(ctrl.effectiveActiveTabId, 'tab-1');
-      expect(composeController(tester).text, 'git commit -m "wip2"');
-      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip2"');
+      expect(composeController(tester).text, 'git commit -m "wip3"');
+      expect(draftStore.draftFor('host-1:tab-1'), 'git commit -m "wip3"');
     },
   );
 
