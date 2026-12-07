@@ -3,6 +3,7 @@ package sysproxy
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -62,6 +63,9 @@ func TestLoadState(t *testing.T) {
 // TestExecRunnerPinsLocale proves the production runner exports LC_ALL=C, which
 // both the macOS networksetup parsing and the Linux tool output rely on.
 func TestExecRunnerPinsLocale(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sh is not available on Windows")
+	}
 	out, err := execRunner{}.Run("sh", "-c", `printf %s "$LC_ALL"`)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -74,7 +78,7 @@ func TestExecRunnerPinsLocale(t *testing.T) {
 // TestApplyPacOther documents that an unsupported platform is a result, not an
 // error, so the caller can print the fallback rules.
 func TestApplyPacOther(t *testing.T) {
-	res, err := applyPacOther("windows")
+	res, err := applyPacOther("freebsd")
 	if err != nil {
 		t.Fatalf("applyPacOther: %v", err)
 	}

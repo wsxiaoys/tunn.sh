@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/sysproxy"
 	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
@@ -21,13 +23,15 @@ import (
 func saveWebSeams(t *testing.T) {
 	t.Helper()
 	runService, goos := webRunService, webGOOS
-	systemd, launchd := webSystemdReachable, webLaunchdReachable
+	systemd, launchd, schtasks := webSystemdReachable, webLaunchdReachable, webSchtasksReachable
+	uid, detach := webCurrentUserID, webDetachConsole
 	exe, apply, restore, load := webExecutable, webApplyPAC, webRestorePAC, webLoadState
 	probe, wait := webProbe, webWaitReady
 	start, signal := webStartProxy, webRunSignal
 	t.Cleanup(func() {
 		webRunService, webGOOS = runService, goos
-		webSystemdReachable, webLaunchdReachable = systemd, launchd
+		webSystemdReachable, webLaunchdReachable, webSchtasksReachable = systemd, launchd, schtasks
+		webCurrentUserID, webDetachConsole = uid, detach
 		webExecutable, webApplyPAC, webRestorePAC, webLoadState = exe, apply, restore, load
 		webProbe, webWaitReady = probe, wait
 		webStartProxy, webRunSignal = start, signal
@@ -508,5 +512,165 @@ func TestWebDaemonServesPACAndSignal(t *testing.T) {
 	}
 	if matches, _ := filepath.Glob(sockGlob); len(matches) != 0 {
 		t.Errorf("signal socket not removed: %v", matches)
+	}
+}
+
+func stubWebWindows(t *testing.T) *[][]string {
+	t.Helper()
+	saveWebSeams(t)
+	calls := &[][]string{}
+	webGOOS = "windows"
+	webSchtasksReachable = func() bool { return true }
+	webCurrentUserID = func() (string, error) { return "S-1-5-21-100-200-300-1001", nil }
+	webExecutable = func() (string, error) { return `C:\Users\u\.cache\tunn.sh\tunn.exe`, nil }
+	webRunService = func(name string, args ...string) ([]byte, error) {
+		*calls = append(*calls, append([]string{name}, args...))
+		return nil, nil
+	}
+	webWaitReady = func(string, time.Duration) error { return nil }
+	webProbe = func(string) bool { return false }
+	return calls
+}
+
+func TestWebOnWindows(t *testing.T) {
+	_, state := statusEnv(t)
+	calls := stubWebWindows(t)
+	webApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
+		if pacURL != "http://127.0.0.1:22879/proxy.pac" {
+			t.Errorf("pacURL = %q", pacURL)
+		}
+		return sysproxy.ApplyResult{Applied: []string{"Internet Settings"}}, nil
+	}
+
+	var out, errb strings.Builder
+	if code := runWebOn([]string{"--port", "22879"}, &out, &errb); code != 0 {
+		t.Fatalf("web on exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	got := out.String()
+	for _, want := range []string{"✔ tunn web on", "schtasks", "applied to Internet Settings"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("web on output missing %q:\n%s", want, got)
+		}
+	}
+	taskXML := usersvc.TaskXMLPath(state, webUnitName)
+	if !usersvc.FileExists(taskXML) {
+		t.Fatalf("task XML %s not written", taskXML)
+	}
+	if !hasCall(*calls, "schtasks", "/Create", "/TN", webUnitName, "/XML", taskXML, "/F") {
+		t.Errorf("missing schtasks /Create call: %v", *calls)
+	}
+	if !hasCall(*calls, "schtasks", "/Run", "/TN", webUnitName) {
+		t.Errorf("missing schtasks /Run call: %v", *calls)
+	}
+}
+
+func TestWebOffWindows(t *testing.T) {
+	_, state := statusEnv(t)
+	calls := stubWebWindows(t)
+	taskXML := usersvc.TaskXMLPath(state, webUnitName)
+	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskXML, []byte("xml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	webRestorePAC = func(string) ([]string, []string, error) {
+		return []string{"Internet Settings"}, nil, nil
+	}
+
+	var errb strings.Builder
+	if code := runWebOff(nil, &errb); code != 0 {
+		t.Fatalf("web off exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	got := errb.String()
+	for _, want := range []string{"restored system PAC on Internet Settings", "deleted scheduled task " + webUnitName, "removed " + taskXML, "tunn web off"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("web off output missing %q:\n%s", want, got)
+		}
+	}
+	if usersvc.FileExists(taskXML) {
+		t.Error("task XML still present after web off")
+	}
+	if !hasCall(*calls, "schtasks", "/Delete", "/TN", webUnitName, "/F") {
+		t.Errorf("missing schtasks /Delete call: %v", *calls)
+	}
+}
+
+func TestWebStatusReportWindows(t *testing.T) {
+	_, state := statusEnv(t)
+	saveWebSeams(t)
+	taskXML := usersvc.TaskXMLPath(state, webUnitName)
+	if err := os.MkdirAll(filepath.Dir(taskXML), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskXML, []byte("xml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blob, _ := json.Marshal(sysproxy.State{PACURL: "http://127.0.0.1:22879/proxy.pac", Backend: "windows"})
+	if err := os.WriteFile(webPACStatePath(), blob, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	webProbe = func(addr string) bool { return addr == "127.0.0.1:22879" }
+
+	ws := webStatusReport()
+	if !ws.Installed || ws.Mode != "schtasks" || ws.UnitPath != taskXML || !ws.Running {
+		t.Fatalf("webStatusReport = %+v, want installed schtasks running", ws)
+	}
+	if ws.PACState != "active" || ws.Listen != "127.0.0.1:22879" {
+		t.Fatalf("webStatusReport = %+v, want active PAC on 127.0.0.1:22879", ws)
+	}
+}
+
+type fakeWebServer struct {
+	addr string
+}
+
+func (f fakeWebServer) Addr() string   { return f.addr }
+func (f fakeWebServer) PACURL() string { return "http://" + f.addr + "/proxy.pac" }
+func (f fakeWebServer) Close() error   { return nil }
+
+func TestWebDaemonLogFlag(t *testing.T) {
+	statusEnv(t)
+	saveWebSeams(t)
+
+	detached := 0
+	webDetachConsole = func() { detached++ }
+	webStartProxy = func(cfg webproxy.Config) (webServer, error) {
+		return fakeWebServer{addr: cfg.Addr}, nil
+	}
+	webRunSignal = func(ctx context.Context, cfg dial.SignalProxyConfig) error {
+		return nil // clean exit triggers immediate return from serveWeb
+	}
+
+	logPath := filepath.Join(t.TempDir(), "nested", "web.log")
+	var errb strings.Builder
+	code := runWebDaemon([]string{"--port", "22879", "--log", logPath}, &errb)
+	if code != 0 {
+		t.Fatalf("runWebDaemon exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if detached != 1 {
+		t.Errorf("webDetachConsole called %d times, want 1", detached)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	if !strings.Contains(string(data), "tunn web: proxy on http://127.0.0.1:22879") {
+		t.Errorf("log file missing startup line: %q", string(data))
+	}
+
+	// Verify that a signal error is also captured in the log file.
+	webRunSignal = func(ctx context.Context, cfg dial.SignalProxyConfig) error {
+		return errors.New("boom")
+	}
+	if code := runWebDaemon([]string{"--port", "22879", "--log", logPath}, &errb); code != exitErr {
+		t.Fatalf("runWebDaemon on signal err = %d, want %d", code, exitErr)
+	}
+	data, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "boom") {
+		t.Errorf("log file missing error line: %q", string(data))
 	}
 }

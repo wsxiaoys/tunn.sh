@@ -73,7 +73,7 @@ jobs:
           if echo "$files" | grep -qE '^flutter/'; then
             flutter_changed=true
           fi
-          if echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then
+          if echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill|usersvc|sysproxy|webproxy)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then
             win_changed=true
           fi
 
@@ -125,7 +125,7 @@ jobs:
         run: go vet ./cmd/tunn
       - name: go test (windows caller packages)
         shell: pwsh
-        run: go test -v -count=1 ./internal/netwin ./internal/ssh443 ./internal/sshconfig ./internal/skill ./internal/selfupdate ./cmd/tunn
+        run: go test -v -count=1 ./internal/netwin ./internal/ssh443 ./internal/sshconfig ./internal/skill ./internal/selfupdate ./internal/usersvc ./internal/sysproxy ./internal/webproxy ./cmd/tunn
       - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
         shell: pwsh
         run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestParseClientName|TestDialSnippetPS1|TestCmdSkill'
