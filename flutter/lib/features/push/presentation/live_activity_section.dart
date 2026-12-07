@@ -31,7 +31,22 @@ class LiveActivitySection extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            TunnSectionLabel(isAndroid ? 'Live Status' : 'Live Activity'),
+            Row(
+              children: [
+                Expanded(
+                  child: TunnSectionLabel(
+                    isAndroid ? 'Live Status' : 'Live Activity',
+                  ),
+                ),
+                const SizedBox(width: TunnSpace.sm),
+                Text(
+                  'Preview',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
             const SizedBox(height: 10),
             const LiveActivityOptionAPreviewCard(),
             const SizedBox(height: 12),
