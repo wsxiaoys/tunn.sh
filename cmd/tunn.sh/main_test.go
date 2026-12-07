@@ -20,7 +20,7 @@ func TestSplitList(t *testing.T) {
 	}{
 		{name: "empty", in: "", want: nil},
 		{name: "whitespace_and_commas", in: " ,  , \t ", want: nil},
-		{name: "single", in: "https://app.tunn.sh", want: []string{"https://app.tunn.sh"}},
+		{name: "single", in: "https://tunn.sh", want: []string{"https://tunn.sh"}},
 		{
 			name: "multiple_trimmed",
 			in:   " https://a.example , , https://b.example,https://c.example , ",

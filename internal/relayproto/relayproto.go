@@ -1,4 +1,4 @@
-// Package relayproto defines the relay's (relay.tunn.sh) pairing protocol: the
+// Package relayproto defines the relay's (tunn.sh) pairing protocol: the
 // JSON messages on its pairing WebSocket and the device sign-in message. It is
 // what a paired app speaks to pair with a room; room state is read over `info`
 // elsewhere.

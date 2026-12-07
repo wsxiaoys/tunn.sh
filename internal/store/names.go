@@ -13,7 +13,7 @@ import (
 // MaxName is the longest member name.
 const MaxName = 32
 
-// Names are a single DNS label so <name>.relay.tunn.sh stays under one
+// Names are a single DNS label so <name>.tunn.sh stays under one
 // wildcard certificate.
 var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 

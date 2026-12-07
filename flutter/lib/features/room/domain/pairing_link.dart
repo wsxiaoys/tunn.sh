@@ -1,7 +1,7 @@
 import 'package:conduit/core/app_failure.dart';
 
 /// The relay a pairing link uses when it names none (the hosted service).
-const String defaultPairingRelay = 'wss://relay.tunn.sh';
+const String defaultPairingRelay = 'wss://tunn.sh';
 
 /// The relay's pairing WebSocket path (`relayproto.PathPair`).
 const String pairPath = '/v1/pair';
@@ -33,7 +33,7 @@ class PairingLink {
         uri.host.isEmpty) {
       throw const PairingLinkException(
         'This is not a tunn.sh pairing link. It should look like '
-        'https://app.tunn.sh/pair#t=…',
+        'https://tunn.sh/pair#t=…',
       );
     }
     final path = uri.path.endsWith('/')
@@ -42,7 +42,7 @@ class PairingLink {
     if (path != '/pair') {
       throw const PairingLinkException(
         'This is not a tunn.sh pairing link. It should look like '
-        'https://app.tunn.sh/pair#t=…',
+        'https://tunn.sh/pair#t=…',
       );
     }
     final Map<String, String> fragment;

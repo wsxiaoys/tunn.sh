@@ -437,7 +437,7 @@ class _StatChip extends StatelessWidget {
 }
 
 /// A slim header action: web's 40x40 `.tb` button, sized down from Material's
-/// 48px tap target so the header row stays compact (matching `app.tunn.sh`).
+/// 48px tap target so the header row stays compact (matching `tunn.sh`).
 class _HeaderButton extends StatelessWidget {
   const _HeaderButton({
     required this.tooltip,

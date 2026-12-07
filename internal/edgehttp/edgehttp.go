@@ -1,4 +1,4 @@
-// Package edgehttp is relay.tunn.sh: the HTTP surface of the tunn.sh edge
+// Package edgehttp is tunn.sh: the HTTP surface of the tunn.sh edge
 // server. It serves the SSH-over-:443 fallback, GET /healthz, the apex landing
 // page for tunn.sh, and the pairing WebSocket (/v1/pair): an app signs in with
 // its Ed25519 key and pairs through a link; room state is read over `info`.
@@ -38,7 +38,7 @@ import (
 type Config struct {
 	Mesh    *mesh.Mesh
 	Pair    *pair.Registry
-	Origins []string // allowed page origins, e.g. "https://app.tunn.sh"; "*" allows any (dev only)
+	Origins []string // allowed page origins, e.g. "https://tunn.sh"; "*" allows any (dev only)
 	Jump    string   // `ssh -J` host sent in the pairing welcome
 	// EdgeRegion is this edge's region (--edge-region); set as the
 	// proto.RegionHeader on GET /healthz so a client can tell which edge

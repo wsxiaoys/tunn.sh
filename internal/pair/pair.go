@@ -23,7 +23,7 @@ import (
 type Kind string
 
 const (
-	KindDevice Kind = "device" // a browser over relay.tunn.sh
+	KindDevice Kind = "device" // a browser over tunn.sh
 	KindNode   Kind = "node"   // a machine running `connect --code`
 )
 

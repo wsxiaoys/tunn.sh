@@ -67,7 +67,7 @@ type mesh struct {
 	t    *testing.T
 	dir  string
 	port int
-	web  int               // relay.tunn.sh (HTTP/WebSocket) port
+	web  int               // tunn.sh (HTTP/WebSocket) port
 	cfg  map[string]string // identity → ssh config file
 	pub  map[string]string // identity → public key line
 	logs map[string]*syncBuf

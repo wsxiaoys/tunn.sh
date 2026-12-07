@@ -1,6 +1,6 @@
 // Package server is the tunn.sh SSH service: the Wish room TUI, the
 // `connect` / `info` / `download` commands, the node subsystem, and the
-// `ssh -J` (direct-tcpip) blind relay. It also builds the relay.tunn.sh HTTP
+// `ssh -J` (direct-tcpip) blind relay. It also builds the tunn.sh HTTP
 // server (internal/edgehttp) sharing the same mesh.
 //
 // Device keys may use the client surface of this SSH front door — the TUI,
@@ -58,10 +58,10 @@ type Config struct {
 	SessionRate  int    // bytes per second per session to a node, both directions together (0 = no limit)
 	SessionBurst int    // bytes a session moves before SessionRate applies (0 = mesh.DefaultSessionBurst); no flag
 
-	WebAddr     string   // relay.tunn.sh HTTP listen address ("" = off)
+	WebAddr     string   // tunn.sh HTTP listen address ("" = off)
 	WebOrigins  []string // allowed page origins (default: AppURL's origin)
-	AppURL      string   // the page, e.g. "https://app.tunn.sh" (pairing links)
-	RelayURL    string   // how the page reaches the relay, e.g. "wss://relay.tunn.sh"
+	AppURL      string   // the page, e.g. "https://tunn.sh" (pairing links)
+	RelayURL    string   // how the page reaches the relay, e.g. "wss://tunn.sh"
 	WebIPHeader string   // client IP header from a trusted proxy, e.g. "X-Real-IP"
 
 	// STUNAddr is the UDP address of the optional STUN server for the direct
@@ -76,14 +76,14 @@ type Config struct {
 // The hosted page and relay. A pairing link names the relay only when it
 // differs from DefaultRelayURL (the page's default).
 const (
-	DefaultAppURL   = "https://app.tunn.sh"
-	DefaultRelayURL = "wss://relay.tunn.sh"
+	DefaultAppURL   = "https://tunn.sh"
+	DefaultRelayURL = "wss://tunn.sh"
 )
 
 // Server bundles the SSH server with its shared state.
 type Server struct {
 	SSH  *ssh.Server
-	Web  *http.Server // relay.tunn.sh; nil when Config.WebAddr is ""
+	Web  *http.Server // tunn.sh; nil when Config.WebAddr is ""
 	Mesh *mesh.Mesh
 	Pair *pair.Registry
 	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes

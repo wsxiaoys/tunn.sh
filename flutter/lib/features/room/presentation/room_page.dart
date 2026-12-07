@@ -17,7 +17,7 @@ typedef OpenTerminalCallback =
     void Function(RoomNode node, {String? initialTabId});
 
 /// The room home: the room's name, your identity in it, and the live list of
-/// nodes you can reach — the same shape `app.tunn.sh` renders. Tapping an
+/// nodes you can reach — the same shape `tunn.sh` renders. Tapping an
 /// online node opens a two-hop terminal; tapping the room header card opens
 /// the Room info page (the NAT/edge check and per-node route ping).
 class RoomPage extends StatelessWidget {
