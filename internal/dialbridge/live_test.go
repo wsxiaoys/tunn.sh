@@ -21,7 +21,12 @@ type sessionConn struct {
 }
 
 func (c *sessionConn) Read(b []byte) (int, error)       { return c.pr.Read(b) }
-func (c *sessionConn) Write(b []byte) (int, error)      { return len(b), c.sess.Write(b) }
+func (c *sessionConn) Write(b []byte) (int, error) {
+	if err := c.sess.Write(b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
 func (c *sessionConn) Close() error                     { _ = c.pr.Close(); _ = c.pw.Close(); return c.sess.Close() }
 func (c *sessionConn) LocalAddr() net.Addr              { return sessionAddr("local") }
 func (c *sessionConn) RemoteAddr() net.Addr             { return sessionAddr("remote") }

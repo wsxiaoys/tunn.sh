@@ -337,6 +337,197 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	}
 }
 
+// TestDialStatusOrderingAndNoPostAfterClose proves OnRoute, OnLink, and OnClose
+// serialize posting under statusMu: a concurrent OnRoute formatting link=down
+// cannot be posted AFTER OnLink(true) posts link=up, and late OnRoute/OnLink
+// calls after OnClose never emit another status event.
+func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
+	key, _ := testKeyPEM(t)
+
+	origStart := dialStartSession
+	t.Cleanup(func() { dialStartSession = origStart })
+
+	var sess *fakeDialSess
+	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+		sess = &fakeDialSess{cfg: cfg}
+		return sess, nil
+	}
+
+	var (
+		mu              sync.Mutex
+		events          []string
+		pauseNextPost   bool
+		inRoutePost     = make(chan struct{}, 1)
+		releaseRoute    = make(chan struct{})
+	)
+	reply := decodeReply(t, dialStart(
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		func([]byte) bool { return true },
+		func(msg string) bool {
+			mu.Lock()
+			shouldPause := pauseNextPost
+			if shouldPause {
+				pauseNextPost = false
+			}
+			mu.Unlock()
+			if shouldPause {
+				inRoutePost <- struct{}{}
+				<-releaseRoute
+			}
+			mu.Lock()
+			events = append(events, msg)
+			mu.Unlock()
+			return true
+		},
+	))
+	id, _ := reply["id"].(string)
+	defer dialStop(id)
+
+	// Start with link=down.
+	sess.cfg.OnLink(false)
+
+	// Pause inside the next postString (from OnRoute) while a concurrent
+	// OnLink(true) arrives. Because statusMu serializes format+post, OnLink(true)
+	// must wait and post AFTER OnRoute, so the final delivered link is "up".
+	mu.Lock()
+	pauseNextPost = true
+	mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sess.cfg.OnRoute(dial.Route{Kind: "direct", RTT: 5 * time.Millisecond})
+	}()
+
+	select {
+	case <-inRoutePost:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRoute to enter postString")
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sess.cfg.OnLink(true)
+	}()
+
+	// Give OnLink(true) time to contend on statusMu before releasing OnRoute.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseRoute)
+	wg.Wait()
+
+	mu.Lock()
+	lastBeforeClose := decodeReply(t, events[len(events)-1])
+	mu.Unlock()
+	if lastBeforeClose["event"] != "status" || lastBeforeClose["link"] != "up" || lastBeforeClose["route"] != "direct" {
+		t.Fatalf("final status event = %v, want {event:status,route:direct,link:up}", lastBeforeClose)
+	}
+
+	// OnClose must seal status posting: late OnRoute / OnLink calls must not
+	// emit anything after {"event":"closed"}.
+	sess.cfg.OnClose(nil)
+	mu.Lock()
+	countAtClose := len(events)
+	closeEvt := decodeReply(t, events[countAtClose-1])
+	mu.Unlock()
+	if !sameReply(closeEvt, map[string]any{"event": "closed"}) {
+		t.Fatalf("close event = %v, want {event:closed}", closeEvt)
+	}
+
+	sess.cfg.OnRoute(dial.Route{Kind: "relay"})
+	sess.cfg.OnLink(false)
+	mu.Lock()
+	countAfterLate := len(events)
+	mu.Unlock()
+	if countAfterLate != countAtClose {
+		t.Fatalf("status event posted after OnClose: got %d events, want %d", countAfterLate, countAtClose)
+	}
+}
+
+type blockingCloseSess struct {
+	cfg          dialbridge.Config
+	closeStarted chan struct{}
+	releaseClose chan struct{}
+	closeDone    chan struct{}
+}
+
+func (b *blockingCloseSess) Write([]byte) error { return nil }
+func (b *blockingCloseSess) Close() error {
+	close(b.closeStarted)
+	<-b.releaseClose
+	close(b.closeDone)
+	return nil
+}
+
+// TestDialStopIsNonBlockingAndAbortsData verifies that dialStop returns
+// immediately even when Session.Close blocks, marks OnData to abort without
+// invoking postBytes, and runs Close asynchronously in the background.
+func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
+	key, _ := testKeyPEM(t)
+
+	origStart := dialStartSession
+	t.Cleanup(func() { dialStartSession = origStart })
+
+	var sess *blockingCloseSess
+	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+		sess = &blockingCloseSess{
+			cfg:          cfg,
+			closeStarted: make(chan struct{}),
+			releaseClose: make(chan struct{}),
+			closeDone:    make(chan struct{}),
+		}
+		return sess, nil
+	}
+
+	var dataCalls int
+	reply := decodeReply(t, dialStart(
+		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",
+		func([]byte) bool {
+			dataCalls++
+			return true
+		},
+		func(string) bool { return true },
+	))
+	id, _ := reply["id"].(string)
+
+	stopped := make(chan struct{})
+	go func() {
+		dialStop(id)
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("dialStop blocked waiting on Session.Close")
+	}
+
+	// Session is immediately unregistered and OnData aborts without calling postBytes.
+	if rc := dialWrite(id, []byte("x")); rc != -1 {
+		t.Fatalf("dialWrite after dialStop = %d, want -1", rc)
+	}
+	if sess.cfg.OnData([]byte("late")) {
+		t.Fatal("OnData after dialStop returned true, want false")
+	}
+	if dataCalls != 0 {
+		t.Fatalf("postBytes called %d times after dialStop, want 0", dataCalls)
+	}
+
+	// Close runs asynchronously in the background.
+	select {
+	case <-sess.closeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("async Session.Close never started")
+	}
+	close(sess.releaseClose)
+	select {
+	case <-sess.closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("async Session.Close did not finish after release")
+	}
+}
+
 // sameReply reports whether got and want carry the same keys and values.
 func sameReply(got, want map[string]any) bool {
 	if len(got) != len(want) {

@@ -84,7 +84,7 @@ func (r *runner) run(ctx context.Context) error {
 		if r.awaitEarly0RTT(ctx, w) {
 			r.dbg("%s link (early punch)", w.kind)
 			r.reportRoute(w)
-			return r.pipe(w)
+			return r.pipe(ctx, w)
 		}
 	}
 
@@ -110,7 +110,7 @@ func (r *runner) run(ctx context.Context) error {
 	if r.resumeMode {
 		return r.pipeResume(ctx, w, carry)
 	}
-	return r.pipe(w)
+	return r.pipe(ctx, w)
 }
 
 // learn resolves the peer for one transport acquisition, honoring the test

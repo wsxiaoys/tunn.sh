@@ -146,26 +146,6 @@ TunnDialEvent? parseTunnDialEvent(String json) {
   };
 }
 
-/// Parses a dial status JSON payload (`{"event":"status","state":"ready",...}`
-/// or `{"state":"ready",...}`). Returns the route when ready, or null while
-/// pending, on error, or on malformed input.
-TunnelRoute? parseTunnDialStatus(String json) {
-  final Object? decoded;
-  try {
-    decoded = jsonDecode(json);
-  } on FormatException {
-    return null;
-  }
-  if (decoded is! Map) {
-    return null;
-  }
-  final event = decoded['event'];
-  if (event != null && event != 'status') {
-    return null;
-  }
-  return _parseTunnelRouteMap(decoded);
-}
-
 /// Where the embedded Go `dial` engine should reach one tunn.sh node: the relay
 /// to signal through and the node as the relay names it (`<name>.tunn`).
 class TunnDialTarget {

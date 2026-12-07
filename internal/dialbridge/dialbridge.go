@@ -273,7 +273,7 @@ func (q *byteQueue) Write(p []byte) error {
 	if len(p) == 0 {
 		return nil
 	}
-	if q.size+len(p) > q.maxSize {
+	if len(p) > q.maxSize-q.size {
 		return ErrWriteBufferFull
 	}
 	cp := make([]byte, len(p))
