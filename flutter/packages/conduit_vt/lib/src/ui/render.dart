@@ -49,6 +49,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         _alwaysShowCursor = alwaysShowCursor,
         _onEditableRect = onEditableRect,
         _composingText = composingText,
+        _lastBuffer = terminal.buffer,
+        _lastScrollbackResetRevision = terminal.buffer.scrollbackResetRevision,
         _painter = TerminalPainter(
           theme: theme,
           textStyle: textStyle,
@@ -168,10 +170,9 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   final TerminalPainter _painter;
 
-  late Buffer _lastBuffer = _terminal.buffer;
+  Buffer _lastBuffer;
 
-  late int _lastScrollbackResetRevision =
-      _terminal.buffer.scrollbackResetRevision;
+  int _lastScrollbackResetRevision;
 
   var _stickToBottom = true;
 

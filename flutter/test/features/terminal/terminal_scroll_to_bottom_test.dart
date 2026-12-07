@@ -242,7 +242,7 @@ void main() {
 
       // Scroll up, then write new output BEFORE layout runs, then jump to the
       // ScrollPosition's (not-yet-updated) maxScrollExtent — the exact sequence
-      // TerminalView._scrollToBottom() and tab-switch snapping perform.
+      // TerminalViewState.scrollToBottom() and tab-switch snapping perform.
       await tester.drag(find.byType(TerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
 
@@ -551,19 +551,23 @@ void main() {
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
 
-      // Case B: scrolled slightly up, TUI emits `CSI 2 J` + `CSI 3 J` + `CSI H`
-      // WITH partial lines in chunk 1 (so maxScrollExtent never hits 0),
-      // followed by chunk 2 completing the redraw.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 60));
-      await tester.pumpAndSettle();
-      expect(
-        scrollController.offset,
-        lessThan(scrollController.position.maxScrollExtent - 10),
-      );
+      // Case B: scrolled well up into scrollback (`pixels < chunk1 maxScrollExtent`,
+      // so neither `maxScrollExtent == 0` nor dimension clamping triggers), TUI
+      // emits `CSI 2 J` + `CSI 3 J` + `CSI H` WITH partial lines in chunk 1,
+      // followed by chunk 2 completing the redraw — isolating
+      // `scrollbackResetRevision`.
+      scrollController.jumpTo(100);
+      await tester.pump();
+      expect(scrollController.offset, closeTo(100, 0.5));
 
       session.terminal.write('\x1b[2J\x1b[3J\x1b[H');
       writeLines(session.terminal, 40, prefix: 'partial');
       await tester.pump();
+      expect(scrollController.position.maxScrollExtent, greaterThan(100));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
 
       writeLines(session.terminal, 80, prefix: 'redrawB');
       session.terminal.write('prompt > ');
@@ -810,6 +814,64 @@ void main() {
       writeLines(session.terminal, 120, prefix: 'replay');
       await tester.pump();
 
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+    },
+  );
+
+  testWidgets(
+    'scrollToBottom() before content dimensions are laid out does not throw and arms follow-bottom',
+    (tester) async {
+      final terminal = Terminal(maxLines: 10000);
+      writeLines(terminal, 120, prefix: 'prelayout');
+      final scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final viewKey = GlobalKey<TerminalViewState>();
+      var invokedPreLayout = false;
+      bool? hadContentDimensions;
+
+      await tester.pumpWidget(
+        wrapIos(
+          Column(
+            children: [
+              Expanded(
+                child: TerminalView(
+                  terminal,
+                  key: viewKey,
+                  scrollController: scrollController,
+                  readOnly: true,
+                ),
+              ),
+              Builder(
+                builder: (_) {
+                  if (!invokedPreLayout) {
+                    invokedPreLayout = true;
+                    // Build phase has created ScrollableState.position and
+                    // RenderTerminal, but layout has not run yet.
+                    hadContentDimensions =
+                        scrollController.position.hasContentDimensions;
+                    viewKey.currentState!.renderTerminal.stickToBottom = false;
+                    viewKey.currentState!.scrollToBottom();
+                    expect(
+                      viewKey.currentState!.renderTerminal.stickToBottom,
+                      isTrue,
+                    );
+                  }
+                  return const SizedBox.shrink();
+                },
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(invokedPreLayout, isTrue);
+      expect(hadContentDimensions, isFalse);
+      expect(scrollController.position.hasContentDimensions, isTrue);
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
       expect(
         scrollController.offset,
