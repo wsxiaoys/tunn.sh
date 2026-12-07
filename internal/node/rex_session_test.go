@@ -1129,6 +1129,84 @@ func TestSessionRunProtoFocusLifecycle(t *testing.T) {
 	}
 }
 
+type blockingResizeFocusingStream struct {
+	*focusingProtoStream
+	resizeEntered chan struct{}
+	resizeRelease chan struct{}
+	resizeOnce    sync.Once
+}
+
+func (b *blockingResizeFocusingStream) Resize(cols, rows uint16) error {
+	b.resizeOnce.Do(func() {
+		close(b.resizeEntered)
+		<-b.resizeRelease
+	})
+	return b.focusingProtoStream.Resize(cols, rows)
+}
+
+type blockingResizeProtoSource struct {
+	stream *blockingResizeFocusingStream
+}
+
+func (s *blockingResizeProtoSource) Source(_ context.Context, _ muxer.Query, _ string) (muxer.ProtoStream, error) {
+	return s.stream, nil
+}
+
+// TestSessionRunProtoBlurDuringInitialResizePreventsFocus verifies that
+// session.blur() landing while runProto is inside initial Resize prevents
+// runProto from calling Focus() after Blur().
+func TestSessionRunProtoBlurDuringInitialResizePreventsFocus(t *testing.T) {
+	st := &blockingResizeFocusingStream{
+		focusingProtoStream: &focusingProtoStream{
+			fakeProtoStream: newFakeProtoStream("block:1"),
+		},
+		resizeEntered: make(chan struct{}),
+		resizeRelease: make(chan struct{}),
+	}
+	src := &blockingResizeProtoSource{stream: st}
+	srv := newInnerServer(hostKey(t), "rex attach")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:  srv,
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	if err := sess.focus(); err != nil {
+		t.Fatalf("pre-open focus(): %v", err)
+	}
+	go sess.runProto(src)
+
+	select {
+	case <-st.resizeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runProto to enter initial Resize")
+	}
+
+	// Blur while runProto is blocked in initial Resize, then let Resize finish.
+	if err := sess.blur(); err != nil {
+		t.Fatalf("blur() during Resize: %v", err)
+	}
+	close(st.resizeRelease)
+
+	waitOutput(t, ch, protoAttachReset+"SCREEN[block:1]")
+	events, focusCount, blurCount := st.snapshotEvents()
+	if focusCount != 0 {
+		t.Fatalf("focusCount = %d (events=%v), want 0 after blur during initial Resize", focusCount, events)
+	}
+	if blurCount != 1 {
+		t.Fatalf("blurCount = %d (events=%v), want 1", blurCount, events)
+	}
+}
+
 // TestRexControlLargeResponseConcurrentAndPing verifies that /api/control sets
 // a 4 MiB read limit (handling >32 KiB responses without ErrMessageTooBig),
 // routes concurrent out-of-order RPC responses by ID, and answers WebSocket

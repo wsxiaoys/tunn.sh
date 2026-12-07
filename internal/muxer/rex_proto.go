@@ -901,6 +901,10 @@ type rexStream struct {
 	nonce          uint64
 	bytesReceived  uint64
 
+	// ownOpMu serializes ownership and resize RPCs (own_block, disown_block,
+	// terminal.resize). Lock ordering: ownOpMu -> ownMu. handleAPC only
+	// acquires ownMu, never ownOpMu.
+	ownOpMu   sync.Mutex
 	ownMu     sync.Mutex
 	owning    bool
 	lastCols  uint16
@@ -1693,6 +1697,8 @@ func (s *rexStream) takeOwnership(ctx context.Context) error {
 	if s.ctrl == nil {
 		return nil
 	}
+	s.ownOpMu.Lock()
+	defer s.ownOpMu.Unlock()
 	raw, err := s.ctrl.Call(ctx, "session.own_block", map[string]any{
 		"session_id": s.sessionID,
 		"block_ids":  []string{s.blockID},
@@ -1712,10 +1718,10 @@ func (s *rexStream) takeOwnership(ctx context.Context) error {
 	return nil
 }
 
-// Focus implements protoFocuser by claiming block ownership (mode="take") when
-// this stream does not currently own the block.
+// Focus implements protoFocuser by claiming block ownership (mode="take") and
+// resizing the block to the client's recorded geometry.
 func (s *rexStream) Focus() error {
-	if s.ctrl == nil || s.isOwning() {
+	if s.ctrl == nil {
 		return nil
 	}
 	ctx := s.ctx
@@ -1736,6 +1742,8 @@ func (s *rexStream) Blur() error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.ownOpMu.Lock()
+	defer s.ownOpMu.Unlock()
 	_, err := s.ctrl.Call(ctx, "session.disown_block", map[string]any{
 		"session_id": s.sessionID,
 		"block_ids":  []string{s.blockID},
@@ -1890,9 +1898,17 @@ func (s *rexStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
 		s.lastCellW, s.lastCellH = cellW, cellH
 	}
 	owning := s.owning
-	cw, ch := s.lastCellW, s.lastCellH
 	s.ownMu.Unlock()
 	if !owning {
+		return nil
+	}
+	s.ownOpMu.Lock()
+	defer s.ownOpMu.Unlock()
+	s.ownMu.Lock()
+	owning = s.owning
+	cols, rows, cw, ch := s.lastCols, s.lastRows, s.lastCellW, s.lastCellH
+	s.ownMu.Unlock()
+	if !owning || cols == 0 || rows == 0 {
 		return nil
 	}
 	return s.sendResize(s.ctx, cols, rows, cw, ch)

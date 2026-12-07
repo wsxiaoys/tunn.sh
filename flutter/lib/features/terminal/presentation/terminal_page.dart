@@ -367,7 +367,7 @@ class _TerminalPageState extends State<TerminalPage>
 
   void _handleFocusNodeChanged() {
     if (_focusNode.hasFocus) {
-      widget.workspace.activeSession?.notifyFocus();
+      widget.workspace.activeSession?.notifyFocus(force: true);
     }
   }
 

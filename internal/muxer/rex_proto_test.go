@@ -1262,6 +1262,66 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 		resizeArgs["cell_width_px"] != float64(10) || resizeArgs["cell_height_px"] != float64(20) {
 		t.Fatalf("Focus() after blur resize args = %+v, want 72x24 cell 10x20", resizeArgs)
 	}
+
+	// 5. Resize(cols, rows) without pixel dims preserves previously recorded
+	// cell_width_px and cell_height_px.
+	fs.clearCalls()
+	if err := stream.Resize(84, 28); err != nil {
+		t.Fatalf("Resize after ResizePixels: %v", err)
+	}
+	var gotCellArgs map[string]any
+	for _, c := range fs.recordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			gotCellArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if gotCellArgs["columns"] != float64(84) || gotCellArgs["rows"] != float64(28) ||
+		gotCellArgs["cell_width_px"] != float64(10) || gotCellArgs["cell_height_px"] != float64(20) {
+		t.Fatalf("Resize() args = %+v, want 84x28 preserving cell 10x20", gotCellArgs)
+	}
+
+	// 6. Server auto-promotion via resize APC (desktop disowns/closes -> server
+	// emits desktop's 120x40 with owner=mobile -> s.owning becomes true):
+	// explicit Focus() must still call own_block(take) + resize to mobile's
+	// recorded geometry instead of short-circuiting on s.isOwning().
+	if err := stream.Blur(); err != nil {
+		t.Fatalf("Blur before auto-promotion: %v", err)
+	}
+	if err := stream.ResizePixels(60, 20, 8, 16); err != nil {
+		t.Fatalf("blurred ResizePixels 60x20: %v", err)
+	}
+	apcCh <- "\x1b_rex1;42424242;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"" + stream.clientID + "\"}\x1b\\"
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !stream.isOwning() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !stream.isOwning() {
+		t.Fatal("auto-promotion resize APC did not set owning=true")
+	}
+
+	fs.clearCalls()
+	if err := stream.Focus(); err != nil {
+		t.Fatalf("Focus after auto-promotion: %v", err)
+	}
+	calls = fs.recordedCalls()
+	ownIdx, resizeIdx = -1, -1
+	resizeArgs = nil
+	for i, c := range calls {
+		if c.Method == "session.own_block" && c.Payload["mode"] == "take" && ownIdx < 0 {
+			ownIdx = i
+		}
+		if c.Method == "com.superlogical.terminal.resize" && resizeIdx < 0 {
+			resizeIdx = i
+			resizeArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if ownIdx < 0 || resizeIdx < 0 || ownIdx >= resizeIdx {
+		t.Fatalf("Focus() after auto-promotion expected own_block(take) before resize; calls=%v", calls)
+	}
+	if resizeArgs["columns"] != float64(60) || resizeArgs["rows"] != float64(20) ||
+		resizeArgs["cell_width_px"] != float64(8) || resizeArgs["cell_height_px"] != float64(16) {
+		t.Fatalf("Focus() after auto-promotion resize args = %+v, want 60x20 cell 8x16", resizeArgs)
+	}
 }
 
 // TestRexStreamReplayDeduplication verifies Replay waits for GHOSTSNP FINISH +
