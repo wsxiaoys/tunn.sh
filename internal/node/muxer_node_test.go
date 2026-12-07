@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -14,6 +15,27 @@ import (
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/muxer/muxertest"
 )
+
+// tildeCollapsed mirrors the node's tilde-collapse of the home prefix
+// (internal/muxer's tildePath) for the contract's optional cwd field, which
+// TestTildePath in the muxer package pins on its own.
+func tildeCollapsed(dir string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return dir
+	}
+	home = filepath.Clean(home)
+	if home == "/" {
+		return dir
+	}
+	if dir == home {
+		return "~"
+	}
+	if strings.HasPrefix(dir, home+"/") {
+		return "~" + dir[len(home):]
+	}
+	return dir
+}
 
 func mapKeys(m map[string]json.RawMessage) []string {
 	ks := make([]string, 0, len(m))
@@ -68,13 +90,14 @@ func TestTermStateContract(t *testing.T) {
 	if err := json.Unmarshal(got["tabs"], &tabs); err != nil {
 		t.Fatal(err)
 	}
-	if len(tabs) != 1 || len(tabs[0]) != 5 {
-		t.Fatalf("tabs = %s, want one tab of id/title/workspace/workspace_label/active", got["tabs"])
+	if len(tabs) != 1 || len(tabs[0]) != 6 {
+		t.Fatalf("tabs = %s, want one tab of id/title/workspace/workspace_label/cwd/active", got["tabs"])
 	}
 	if string(tabs[0]["id"]) != `"0"` ||
 		string(tabs[0]["title"]) != `"agents"` ||
 		string(tabs[0]["workspace"]) != strconv.Quote(work) ||
 		string(tabs[0]["workspace_label"]) != strconv.Quote(filepath.Base(work)) ||
+		string(tabs[0]["cwd"]) != strconv.Quote(tildeCollapsed(work)) ||
 		string(tabs[0]["active"]) != "true" {
 		t.Errorf("tab = %s", got["tabs"])
 	}
