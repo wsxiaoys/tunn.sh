@@ -27,11 +27,10 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
             val keychain = store.readKeychain() ?: return
             if (!verifyAlertDismiss(dismiss, keychain)) return
 
-            // Write the tombstone before deleting from the inbox queue so a
-            // concurrent alert message cannot re-enqueue the alert between steps.
+            // Atomically record the tombstone and remove any queued inbox entry
+            // so a concurrent alert delivery cannot race between steps.
             val record = DismissedPushAlert.from(dismiss)
-            store.enqueueDismissed(record)
-            store.removeAlert(id = dismiss.id, node = dismiss.node, room = dismiss.room)
+            store.recordDismissAndRemoveAlert(record)
             TunnNotificationHelper.removeDeliveredNotificationsForDismiss(
                 applicationContext,
                 dismiss,
@@ -48,21 +47,14 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
         val presentation = keychain?.let { openAlert(envelope, it) }
 
         if (presentation != null) {
-            if (store.containsDismissed(
-                    id = envelope.id,
-                    node = envelope.node,
-                    room = envelope.room,
-                )
-            ) {
+            val delivered = DeliveredPushAlert.from(
+                envelope = envelope,
+                agent = presentation.agent,
+                snippet = presentation.snippet ?: "",
+            )
+            if (!store.enqueueAlertIfNotDismissed(delivered)) {
                 return
             }
-            store.enqueueAlert(
-                DeliveredPushAlert.from(
-                    envelope = envelope,
-                    agent = presentation.agent,
-                    snippet = presentation.snippet ?: "",
-                )
-            )
             if (!TunnPushBridge.isAppForeground) {
                 TunnNotificationHelper.showAlertNotification(
                     context = applicationContext,

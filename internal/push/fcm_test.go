@@ -246,8 +246,11 @@ func TestFCMPush200DataOnlyPayloadAndOAuthJWT(t *testing.T) {
 		t.Fatalf("message.token = %v, want %q", msg["token"], ep.Token)
 	}
 	androidCfg := msg["android"].(map[string]any)
-	if androidCfg["priority"] != "HIGH" || androidCfg["collapse_key"] != "alert-id-1" {
-		t.Fatalf("message.android = %+v", androidCfg)
+	if androidCfg["priority"] != "HIGH" {
+		t.Fatalf("message.android.priority = %v, want HIGH", androidCfg["priority"])
+	}
+	if _, hasCollapseKey := androidCfg["collapse_key"]; hasCollapseKey {
+		t.Fatalf("message.android must omit collapse_key, got %+v", androidCfg)
 	}
 	data := msg["data"].(map[string]any)
 	wantData := map[string]string{
@@ -284,12 +287,12 @@ func TestFCMOAuthCachingAnd401Invalidation(t *testing.T) {
 
 	var mu sync.Mutex
 	var seenAuth []string
-	var failNextWith401 atomic.Bool
+	var fail401Remaining atomic.Int32
 	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
 		mu.Unlock()
-		if failNextWith401.Swap(false) {
+		if fail401Remaining.Add(-1) >= 0 {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Invalid OAuth token","status":"UNAUTHENTICATED"}}`))
 			return
@@ -335,22 +338,26 @@ func TestFCMOAuthCachingAnd401Invalidation(t *testing.T) {
 		t.Fatalf("oauthCalls = %d, want 2 (refreshed at margin)", oauthCalls.Load())
 	}
 
-	// Simulate HTTP 401 from FCM: must return non-ErrBadToken error and invalidate cache.
-	failNextWith401.Store(true)
+	// Simulate single HTTP 401 from FCM: must invalidate tok-2, fetch tok-3, and succeed on immediate single retry.
+	fail401Remaining.Store(1)
+	if err := fcm.Push(context.Background(), ep, env); err != nil {
+		t.Fatalf("push with single 401 retry: %v", err)
+	}
+	if oauthCalls.Load() != 3 {
+		t.Fatalf("oauthCalls = %d, want 3 (refreshed on 401 retry)", oauthCalls.Load())
+	}
+
+	// Simulate persistent HTTP 401 on both initial attempt and retry: must fail cleanly after exactly 1 retry.
+	fail401Remaining.Store(2)
 	err = fcm.Push(context.Background(), ep, env)
 	if err == nil {
-		t.Fatal("expected 401 push to fail")
+		t.Fatal("expected push to fail when both attempt and retry return 401")
 	}
 	if errors.Is(err, ErrBadToken) {
 		t.Fatalf("401 error must not wrap ErrBadToken: %v", err)
 	}
-
-	// Next push immediately (without advancing clock) must fetch tok-3.
-	if err := fcm.Push(context.Background(), ep, env); err != nil {
-		t.Fatalf("push after 401: %v", err)
-	}
-	if oauthCalls.Load() != 3 {
-		t.Fatalf("oauthCalls = %d, want 3 (re-fetched after 401)", oauthCalls.Load())
+	if oauthCalls.Load() != 4 {
+		t.Fatalf("oauthCalls = %d, want 4 (single retry fetched tok-4)", oauthCalls.Load())
 	}
 
 	wantAuth := []string{
@@ -359,6 +366,8 @@ func TestFCMOAuthCachingAnd401Invalidation(t *testing.T) {
 		"Bearer tok-2",
 		"Bearer tok-2",
 		"Bearer tok-3",
+		"Bearer tok-3",
+		"Bearer tok-4",
 	}
 	if !slices.Equal(seenAuth, wantAuth) {
 		t.Fatalf("seen Authorization headers = %v, want %v", seenAuth, wantAuth)
@@ -524,21 +533,28 @@ func TestFCMErrorMappingAndSenderPruning(t *testing.T) {
 			wantRemain: false,
 		},
 		{
-			name:       "404 NOT_FOUND without details prunes matching token",
+			name:       "404 NOT_FOUND without UNREGISTERED does NOT return ErrBadToken or prune",
 			status:     http.StatusNotFound,
 			body:       `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`,
-			wantBadTok: true,
-			wantRemain: false,
+			wantBadTok: false,
+			wantRemain: true,
 		},
 		{
-			name:       "400 INVALID_ARGUMENT errorCode prunes matching token",
+			name:       "400 INVALID_ARGUMENT with non-token message does NOT return ErrBadToken or prune",
 			status:     http.StatusBadRequest,
-			body:       `{"error":{"code":400,"message":"Invalid argument","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"}]}}`,
+			body:       `{"error":{"code":400,"message":"Message is too big","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"}]}}`,
+			wantBadTok: false,
+			wantRemain: true,
+		},
+		{
+			name:       "400 INVALID_ARGUMENT with invalid registration token message prunes matching token",
+			status:     http.StatusBadRequest,
+			body:       `{"error":{"code":400,"message":"The registration token is not a valid FCM registration token","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"}]}}`,
 			wantBadTok: true,
 			wantRemain: false,
 		},
 		{
-			name:       "400 invalid registration token message prunes matching token",
+			name:       "400 invalid registration token message without details prunes matching token",
 			status:     http.StatusBadRequest,
 			body:       `{"error":{"code":400,"message":"The registration token is not a valid FCM registration token","status":"INVALID_ARGUMENT"}}`,
 			wantBadTok: true,
@@ -780,8 +796,11 @@ func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
 		t.Fatalf("message.token = %v, want %q", msg["token"], ep.Token)
 	}
 	androidCfg := msg["android"].(map[string]any)
-	if androidCfg["priority"] != "HIGH" || androidCfg["collapse_key"] != "dismiss:"+d.ID {
-		t.Fatalf("message.android = %+v, want priority=HIGH collapse_key=dismiss:%s", androidCfg, d.ID)
+	if androidCfg["priority"] != "HIGH" {
+		t.Fatalf("message.android.priority = %v, want HIGH", androidCfg["priority"])
+	}
+	if _, hasCollapseKey := androidCfg["collapse_key"]; hasCollapseKey {
+		t.Fatalf("message.android must omit collapse_key, got %+v", androidCfg)
 	}
 	data := msg["data"].(map[string]any)
 	wantData := map[string]string{
@@ -801,7 +820,7 @@ func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
 		}
 	}
 
-	// 64-byte alert ID: "dismiss:" + id exceeds 64 bytes, so collapse_key must fall back to d.ID.
+	// 64-byte alert ID also omits collapse_key so FCM queues non-collapsible messages.
 	longID := strings.Repeat("a", proto.MaxAlertIDBytes)
 	if err := fcm.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: longID, Sig: "c2ln"}); err != nil {
 		t.Fatalf("Dismiss(64B id): %v", err)
@@ -811,8 +830,8 @@ func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
 		t.Fatalf("unmarshal long body: %v", err)
 	}
 	longAndroid := decodedLong["message"].(map[string]any)["android"].(map[string]any)
-	if got := longAndroid["collapse_key"].(string); got != longID || len(got) > 64 {
-		t.Fatalf("collapse_key for 64B id = %q (len %d), want %q", got, len(got), longID)
+	if _, hasCollapseKey := longAndroid["collapse_key"]; hasCollapseKey {
+		t.Fatalf("message.android for 64B id must omit collapse_key, got %+v", longAndroid)
 	}
 }
 

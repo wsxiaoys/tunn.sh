@@ -89,11 +89,18 @@ private class TunnBrowserPlatformView(
     private var chromeCollapsed: Boolean = false
     private var isLoadingPage: Boolean = false
     private var currentProgress: Double = 0.0
+    private var mainFrameLoadFailed: Boolean = false
     private var activeFindQuery: String? = null
     private var pendingFindResult: MethodChannel.Result? = null
     private var pageZoom: Double = 1.0
     private var disposed: Boolean = false
 
+    private var proxyReady: Boolean = false
+    private var proxyGeneration: Int = 0
+    private var pendingLoadUrl: String? =
+        (params["initialUrl"] as? String)?.takeIf { it.isNotEmpty() }
+
+    private var consecutiveProxyAuthFailures: Int = 0
     private var consecutiveRenderReloads: Int = 0
     private var lastRenderReloadElapsedMs: Long = 0L
     private var activeDialog: AlertDialog? = null
@@ -121,12 +128,7 @@ private class TunnBrowserPlatformView(
 
     init {
         channel.setMethodCallHandler(this)
-        val initialUrl = params["initialUrl"] as? String
-        applyProxy {
-            if (!disposed && !initialUrl.isNullOrEmpty()) {
-                webView.loadUrl(initialUrl)
-            }
-        }
+        applyProxy()
     }
 
     private fun createWebView(): WebView {
@@ -150,16 +152,17 @@ private class TunnBrowserPlatformView(
                 ): Boolean {
                     val uri = request?.url ?: return false
                     val scheme = uri.scheme?.lowercase() ?: return false
-                    if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "data") {
+                    if (scheme in ALLOWED_IN_WEBVIEW_SCHEMES) {
                         return false
                     }
-                    // Hand mailto:, tel:, etc. to the system.
-                    try {
-                        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (scheme in ALLOWED_EXTERNAL_SCHEMES) {
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(intent)
+                        } catch (_: Exception) {
                         }
-                        context.startActivity(intent)
-                    } catch (_: Exception) {
                     }
                     return true
                 }
@@ -171,12 +174,16 @@ private class TunnBrowserPlatformView(
                     realm: String?
                 ) {
                     if (handler == null) return
-                    val isLocalProxy = host == proxyHost ||
-                        host == "127.0.0.1" ||
-                        (proxyHost.isNotEmpty() && host?.startsWith("$proxyHost:") == true) ||
-                        host?.startsWith("127.0.0.1:") == true ||
-                        realm == "tunn.sh"
-                    if (isLocalProxy && proxyUser.isNotEmpty()) {
+                    val isLocalProxyHost = proxyHost.isNotEmpty() && (
+                        host == proxyHost ||
+                            (proxyPort > 0 && host == "$proxyHost:$proxyPort")
+                        )
+                    val isLocalProxy = isLocalProxyHost && realm == "tunn.sh"
+                    if (isLocalProxy &&
+                        proxyUser.isNotEmpty() &&
+                        consecutiveProxyAuthFailures < MAX_CONSECUTIVE_PROXY_AUTH_FAILURES
+                    ) {
+                        consecutiveProxyAuthFailures += 1
                         handler.proceed(proxyUser, proxyPass)
                     } else {
                         handler.cancel()
@@ -184,8 +191,13 @@ private class TunnBrowserPlatformView(
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    mainFrameLoadFailed = false
+                    consecutiveProxyAuthFailures = 0
                     isLoadingPage = true
                     currentProgress = 0.1
+                    if (!disposed) {
+                        channel.invokeMethod("onFavicon", mapOf("iconDataUrl" to null))
+                    }
                     pushNavigationState()
                 }
 
@@ -193,7 +205,11 @@ private class TunnBrowserPlatformView(
                     isLoadingPage = false
                     currentProgress = 1.0
                     swipeRefreshLayout.isRefreshing = false
-                    pushNavigationState()
+                    consecutiveProxyAuthFailures = 0
+                    if (!mainFrameLoadFailed) {
+                        consecutiveRenderReloads = 0
+                        pushNavigationState()
+                    }
                 }
 
                 override fun onReceivedError(
@@ -202,6 +218,7 @@ private class TunnBrowserPlatformView(
                     error: WebResourceError?
                 ) {
                     if (request?.isForMainFrame != true || error == null) return
+                    mainFrameLoadFailed = true
                     isLoadingPage = false
                     swipeRefreshLayout.isRefreshing = false
                     pushNavigationState()
@@ -230,11 +247,15 @@ private class TunnBrowserPlatformView(
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     currentProgress = (newProgress.coerceIn(0, 100)) / 100.0
                     isLoadingPage = newProgress < 100
-                    pushNavigationState()
+                    if (!mainFrameLoadFailed) {
+                        pushNavigationState()
+                    }
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    pushNavigationState()
+                    if (!mainFrameLoadFailed) {
+                        pushNavigationState()
+                    }
                 }
 
                 override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
@@ -275,6 +296,10 @@ private class TunnBrowserPlatformView(
                     result: JsResult?
                 ): Boolean {
                     if (result == null) return false
+                    if (disposed) {
+                        result.confirm()
+                        return true
+                    }
                     val activity = resolveActivity() ?: run {
                         result.confirm()
                         return true
@@ -285,15 +310,17 @@ private class TunnBrowserPlatformView(
                             result.confirm()
                         }
                     }
-                    showDialog(
-                        AlertDialog.Builder(activity)
-                            .setTitle(dialogTitleForUrl(url))
-                            .setMessage(message.orEmpty())
-                            .setPositiveButton("OK") { _, _ -> resolveOnce() }
-                            .setOnCancelListener { resolveOnce() }
-                            .setOnDismissListener { resolveOnce() }
-                            .create()
-                    )
+                    val dialog = AlertDialog.Builder(activity)
+                        .setTitle(dialogTitleForUrl(url))
+                        .setMessage(message.orEmpty())
+                        .setPositiveButton("OK") { _, _ -> resolveOnce() }
+                        .setOnCancelListener { resolveOnce() }
+                        .create()
+                    dialog.setOnDismissListener {
+                        if (activeDialog === dialog) activeDialog = null
+                        resolveOnce()
+                    }
+                    showDialog(dialog)
                     return true
                 }
 
@@ -304,6 +331,10 @@ private class TunnBrowserPlatformView(
                     result: JsResult?
                 ): Boolean {
                     if (result == null) return false
+                    if (disposed) {
+                        result.cancel()
+                        return true
+                    }
                     val activity = resolveActivity() ?: run {
                         result.cancel()
                         return true
@@ -314,16 +345,18 @@ private class TunnBrowserPlatformView(
                             if (confirmed) result.confirm() else result.cancel()
                         }
                     }
-                    showDialog(
-                        AlertDialog.Builder(activity)
-                            .setTitle(dialogTitleForUrl(url))
-                            .setMessage(message.orEmpty())
-                            .setNegativeButton("Cancel") { _, _ -> resolveOnce(false) }
-                            .setPositiveButton("OK") { _, _ -> resolveOnce(true) }
-                            .setOnCancelListener { resolveOnce(false) }
-                            .setOnDismissListener { resolveOnce(false) }
-                            .create()
-                    )
+                    val dialog = AlertDialog.Builder(activity)
+                        .setTitle(dialogTitleForUrl(url))
+                        .setMessage(message.orEmpty())
+                        .setNegativeButton("Cancel") { _, _ -> resolveOnce(false) }
+                        .setPositiveButton("OK") { _, _ -> resolveOnce(true) }
+                        .setOnCancelListener { resolveOnce(false) }
+                        .create()
+                    dialog.setOnDismissListener {
+                        if (activeDialog === dialog) activeDialog = null
+                        resolveOnce(false)
+                    }
+                    showDialog(dialog)
                     return true
                 }
 
@@ -335,6 +368,10 @@ private class TunnBrowserPlatformView(
                     result: JsPromptResult?
                 ): Boolean {
                     if (result == null) return false
+                    if (disposed) {
+                        result.cancel()
+                        return true
+                    }
                     val activity = resolveActivity() ?: run {
                         result.cancel()
                         return true
@@ -360,17 +397,19 @@ private class TunnBrowserPlatformView(
                             if (value != null) result.confirm(value) else result.cancel()
                         }
                     }
-                    showDialog(
-                        AlertDialog.Builder(activity)
-                            .setTitle(dialogTitleForUrl(url))
-                            .setMessage(message.orEmpty())
-                            .setView(container)
-                            .setNegativeButton("Cancel") { _, _ -> resolveOnce(null) }
-                            .setPositiveButton("OK") { _, _ -> resolveOnce(input.text.toString()) }
-                            .setOnCancelListener { resolveOnce(null) }
-                            .setOnDismissListener { resolveOnce(null) }
-                            .create()
-                    )
+                    val dialog = AlertDialog.Builder(activity)
+                        .setTitle(dialogTitleForUrl(url))
+                        .setMessage(message.orEmpty())
+                        .setView(container)
+                        .setNegativeButton("Cancel") { _, _ -> resolveOnce(null) }
+                        .setPositiveButton("OK") { _, _ -> resolveOnce(input.text.toString()) }
+                        .setOnCancelListener { resolveOnce(null) }
+                        .create()
+                    dialog.setOnDismissListener {
+                        if (activeDialog === dialog) activeDialog = null
+                        resolveOnce(null)
+                    }
+                    showDialog(dialog)
                     return true
                 }
             }
@@ -403,15 +442,8 @@ private class TunnBrowserPlatformView(
 
             setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
                 if (!isDoneCounting) return@setFindListener
-                val pending = pendingFindResult ?: return@setFindListener
-                pendingFindResult = null
                 val active = if (numberOfMatches > 0) activeMatchOrdinal + 1 else 0
-                pending.success(
-                    mapOf(
-                        "activeMatch" to active,
-                        "totalMatches" to numberOfMatches
-                    )
-                )
+                completePendingFind(active, numberOfMatches)
             }
 
             setOnScrollChangeListener { _, _, scrollY, _, _ ->
@@ -436,6 +468,17 @@ private class TunnBrowserPlatformView(
         }
     }
 
+    private fun completePendingFind(active: Int = 0, total: Int = 0) {
+        val pending = pendingFindResult ?: return
+        pendingFindResult = null
+        pending.success(
+            mapOf(
+                "activeMatch" to active,
+                "totalMatches" to total
+            )
+        )
+    }
+
     /**
      * Rebuilds the crashed WebView inside [swipeRefreshLayout] so Android does
      * not kill the host process on WebView renderer termination (API 26+), and
@@ -449,6 +492,14 @@ private class TunnBrowserPlatformView(
         runCatching { crashed.destroy() }
         swipeRefreshLayout.isRefreshing = false
         isLoadingPage = false
+        activeDialog?.dismiss()
+        activeDialog = null
+        activeFindQuery = null
+        completePendingFind()
+        lastScrollY = 0
+        chromeCollapsed = false
+        mainFrameLoadFailed = false
+        consecutiveProxyAuthFailures = 0
 
         if (disposed) return true
 
@@ -473,11 +524,9 @@ private class TunnBrowserPlatformView(
             if (consecutiveRenderReloads < MAX_CONSECUTIVE_RENDER_RELOADS) {
                 consecutiveRenderReloads += 1
                 lastRenderReloadElapsedMs = now
-                applyProxy {
-                    if (!disposed && webView === fresh) {
-                        fresh.loadUrl(lastUrl)
-                    }
-                }
+                proxyReady = false
+                pendingLoadUrl = lastUrl
+                applyProxy()
             }
         }
         pushNavigationState()
@@ -487,21 +536,23 @@ private class TunnBrowserPlatformView(
     private fun showLinkContextMenu(url: String): Boolean {
         val activity = resolveActivity() ?: return false
         val items = arrayOf("Open in New Tab", "Copy Link")
-        showDialog(
-            AlertDialog.Builder(activity)
-                .setTitle(url)
-                .setItems(items) { _, which ->
-                    if (disposed) return@setItems
-                    when (which) {
-                        0 -> channel.invokeMethod("onOpenNewTab", mapOf("url" to url))
-                        1 -> {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("URL", url))
-                        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle(url)
+            .setItems(items) { _, which ->
+                if (disposed) return@setItems
+                when (which) {
+                    0 -> channel.invokeMethod("onOpenNewTab", mapOf("url" to url))
+                    1 -> {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("URL", url))
                     }
                 }
-                .create()
-        )
+            }
+            .create()
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        showDialog(dialog)
         return true
     }
 
@@ -533,10 +584,22 @@ private class TunnBrowserPlatformView(
     }
 
     private fun applyProxy(onDone: (() -> Unit)? = null) {
+        val generation = ++proxyGeneration
+        val complete = {
+            if (generation == proxyGeneration) {
+                proxyReady = true
+                val queuedUrl = pendingLoadUrl
+                if (!disposed && !queuedUrl.isNullOrEmpty()) {
+                    pendingLoadUrl = null
+                    webView.loadUrl(queuedUrl)
+                }
+            }
+            onDone?.invoke()
+        }
         if (proxyHost.isEmpty() || proxyPort <= 0 ||
             !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
         ) {
-            onDone?.invoke()
+            complete()
             return
         }
         val config = ProxyConfig.Builder()
@@ -546,7 +609,7 @@ private class TunnBrowserPlatformView(
         ProxyController.getInstance().setProxyOverride(
             config,
             mainExecutor,
-            Runnable { onDone?.invoke() }
+            Runnable { complete() }
         )
     }
 
@@ -570,7 +633,11 @@ private class TunnBrowserPlatformView(
             "loadUrl" -> {
                 val url = call.argument<String>("url")
                 if (!url.isNullOrEmpty()) {
-                    webView.loadUrl(url)
+                    if (!proxyReady) {
+                        pendingLoadUrl = url
+                    } else {
+                        webView.loadUrl(url)
+                    }
                 }
                 result.success(null)
             }
@@ -596,11 +663,12 @@ private class TunnBrowserPlatformView(
                 val forward = call.argument<Boolean>("forward") ?: true
                 if (query.isEmpty()) {
                     activeFindQuery = null
+                    completePendingFind()
                     webView.clearMatches()
                     result.success(mapOf("activeMatch" to 0, "totalMatches" to 0))
                     return
                 }
-                pendingFindResult?.success(mapOf("activeMatch" to 0, "totalMatches" to 0))
+                completePendingFind()
                 pendingFindResult = result
                 if (query != activeFindQuery) {
                     activeFindQuery = query
@@ -611,7 +679,7 @@ private class TunnBrowserPlatformView(
             }
             "clearFindInPage" -> {
                 activeFindQuery = null
-                pendingFindResult = null
+                completePendingFind()
                 webView.clearMatches()
                 result.success(null)
             }
@@ -632,6 +700,8 @@ private class TunnBrowserPlatformView(
                 proxyPort = call.argument<Number>("proxyPort")?.toInt() ?: 0
                 proxyUser = call.argument<String>("proxyUser").orEmpty()
                 proxyPass = call.argument<String>("proxyPass").orEmpty()
+                consecutiveProxyAuthFailures = 0
+                proxyReady = false
                 applyProxy { result.success(null) }
             }
             else -> result.notImplemented()
@@ -642,7 +712,8 @@ private class TunnBrowserPlatformView(
 
     override fun dispose() {
         disposed = true
-        pendingFindResult = null
+        pendingLoadUrl = null
+        completePendingFind()
         activeDialog?.dismiss()
         activeDialog = null
         channel.setMethodCallHandler(null)
@@ -652,7 +723,11 @@ private class TunnBrowserPlatformView(
     }
 
     companion object {
+        private const val MAX_CONSECUTIVE_PROXY_AUTH_FAILURES = 2
         private const val MAX_CONSECUTIVE_RENDER_RELOADS = 2
         private const val RENDER_RELOAD_WINDOW_MS = 30_000L
+        private val ALLOWED_IN_WEBVIEW_SCHEMES =
+            setOf("http", "https", "about", "data", "blob", "javascript")
+        private val ALLOWED_EXTERNAL_SCHEMES = setOf("mailto", "tel", "sms")
     }
 }

@@ -69,6 +69,7 @@ class TunnPushBridge(private val activity: Activity) {
     }
 
     fun detach() {
+        pendingPermissionResult = null
         channel?.setMethodCallHandler(null)
         channel = null
         if (activeBridge === this) {
