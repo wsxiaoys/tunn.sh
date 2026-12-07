@@ -6,9 +6,8 @@
 // (store.readWithRetry). What this package adds is the shape the background
 // cadence lacked: LiveKit's min/max interval with exponentially growing
 // waits, a total retry window, and full jitter — so that the several edges
-// sharing one Redis do not fail and retry on the same schedule, the
-// fleet-wide retry storm of docs/dev/BACKLOG.md ("Redis control-plane retry
-// policy").
+// sharing one Redis do not fail and retry on the same schedule (avoiding a
+// fleet-wide retry storm).
 package redisretry
 
 import (

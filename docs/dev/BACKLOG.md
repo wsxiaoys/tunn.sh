@@ -1,77 +1,18 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-06
+Last updated: 2026-12-07
 
 This is a scratchpad for directions worth exploring. Nothing here is a
-milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
-scope and phases. Shipped plans are in [`archive/`](archive/); there is no active milestone.
-
----
-
-## Node web apps from the browser
-
-The browser relay carries **terminals only** (`StreamWeb` Noise streams to a
-shell/port); it does not terminate HTTP, so a web app on a node (an ordinary
-dev server) is not reachable from the browser web app. Why that is hard,
-recorded so it is not re-derived:
-
-- An app needs a **real HTTP origin** — storage, cookies and site isolation all
-  hang off it — and that origin cannot be the browser app's. Same-origin means
-  the node's app (which may include a terminal) can read and attack the UI's
-  storage and cookies, and the two cookie jars merge. So each app needs a
-  **distinct** origin, and there are only two sources: a server-side
-  (sub)domain, or a client-side local proxy.
-- There is no third way: a browser page cannot listen; a Service Worker cannot
-  cross origins; a sandboxed iframe plus same-origin SW interception fails the
-  isolation requirement (drop `allow-same-origin` and the parent's SW no longer
-  controls its fetches).
-
-So it is a **pick two** of: *zero-install browser* / *no per-app domain* /
-*arbitrary web apps*.
-
-Given "no domain + no new app", the answer is a **local helper** — the `tunn`
-CLI, already present wherever SSH is:
-
-- **`ssh -L` (the old `tunn open`)** → the browser opens
-  `http://localhost:<port>`. No domain, end to end, still a secure context;
-  costs: ports instead of names, and every app shares the `localhost` cookie
-  jar.
-- **Local SOCKS + browser proxy config, `.tunn` fake TLD** — each
-  `<node>.tunn` is its own site (per-node isolation for free); `.tunn` is not
-  a real domain and never touches DNS; costs a little browser proxy setup.
-
-Both avoid server-side plaintext and need no new app. The mobile shell (below)
-is this same idea on mobile (`-L` + a WebView local listener).
-
-Zero-install **and** arbitrary apps means a domain gateway is unavoidable — a
-per-app subdomain on the relay that terminates the app's HTTP — and that is
-rejected: the relay would hold plaintext and stop being blind. The only
-carve-out is a first-party app, which the page could render by speaking
-HTTP/WebSocket over the existing Noise stream itself — a mini-proxy, not a
-generic mechanism.
-
-Recommendation: SSH stays the substrate; the browser relay stays terminal;
-node web apps go through a local `-L`/SOCKS helper.
-
-**Out of scope: becoming service discovery.** "Node reports app/port → list →
-client discovers → connects → names it" is the shape of etcd / Consul / K8s
-services. tunn.sh is a registry of *nodes* plus policy (`Mesh`, `Allowed`),
-not of *services*; the blind relay, per-target `Allowed` and session semantics
-are not a service mesh. This pull is a **brake signal, not a roadmap**. The
-precedent is in the repo: the first half shipped — `hello.apps` / `caps`, the
-node-side app probe listed in the TUI — and it was deliberately removed
-(`5e909fc` "remove local app detection; `ssh -L` reaches any loopback port").
-Once forwarding was generic, per-service detection stopped earning its keep.
-Service reachability stays with the user/agent: know the port, `ssh -L` it —
-no catalog, no naming layer.
+milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
+scope and phases, and is removed once shipped (git history keeps the record).
 
 ---
 
 ## Local HTTP access to any room node (connect daemon)
 
 Reaching a node's HTTP app today is a per-port `ssh -L` (`tunn open`) and then
-`http://localhost:<port>` — the most-annoying gap (above). Generalize *one `-L`
+`http://localhost:<port>`. Generalize *one `-L`
 per port* into **one loopback listener for the whole room**, owned by the
 connect daemon already on the machine.
 
@@ -117,8 +58,7 @@ listener must bind both, since Happy Eyeballs picks either.
   `daemon-local-forward` boundary. Gate with a per-node open action, or a
   one-time token in the name.
 
-Related: the section above, "Mobile access", `internal/node/daemon.go`;
-loopback resolution measured 2026-11-28.
+Related: `internal/node/daemon.go`; loopback resolution measured 2026-11-28.
 
 **Update 2026-12-03 — named access vs Tailscale; https only if forced.** Re-derived
 and widened in the `laptop.tunn`-vs-Tailscale discussion. Design of record for the
@@ -168,39 +108,6 @@ https branch: card `t_5f961d7f` (blocked; do not start).
 
 ---
 
-## Mobile access
-
-A native app shell that wraps the existing `-L` forward in a WebView; apps
-themselves stay on a generic `ssh -L`, with no per-app detection. A generic
-SSH client whose home screen is the room's nodes and their loopback ports.
-
-- **Transport:** embedded SSH client (SwiftNIO SSH on iOS, ConnectBot
-  `sshlib` on Android). The same two hops every other caller makes: SSH to
-  `tunn.sh` → `direct-tcpip` to the node → inner SSH → `direct-tcpip` to
-  `127.0.0.1:<app port>`, i.e. an `-L` forward carried in the app.
-- **Presentation:** one phone-local loopback listener per app; the WebView
-  loads `http://127.0.0.1:<port>` (secure context for free, one origin per
-  app). A random `HttpOnly` gate cookie per listener keeps other phone apps
-  out.
-- **Discovery:** node list from `info --json` — this app is the programmatic
-  consumer that justifies the read-only listing.
-- **Lifecycle:** iOS suspends sockets in the background → reconnect on
-  foreground, never resend a draft (a wake, not a resend).
-- **Identity:** device key in Keychain / Secure Enclave or Android Keystore,
-  authorized as an admin key (or a future narrower "viewer" member). Host
-  keys of tunn.sh and nodes pinned.
-- Secure-context-only features (web push, PWA, mic, clipboard) replaced
-  natively; SOCKS inside the shell possible but not needed.
-- App Store guideline 4.2: must carry real native value (key management, host
-  pinning, terminal). The submitted iOS build ships an in-app demo that makes
-  the terminal and the file browser reachable with no room, key or node; the
-  reviewer steps live in `docs/dev/app-review-notes.md`.
-- Prior art: a mobile "SSH PC" mode (phone-side SSH client +
-  `direct-tcpip` + WebView).
-- Open: first platform (iOS / Android), same repo or separate.
-
----
-
 ## Spawn a node into a room
 
 Stand up compute on demand and have it join the room as a node — a GPU box, a
@@ -243,10 +150,7 @@ agent addresses nodes.
 and `Allowed(caller, target)` does not care what kind of caller it is — so
 node→node and admin→node use the identical path. A node installs the same
 `*.tunn` block on `tunn connect` (`sshconfig.go`), so `ssh <peer>.tunn` from a
-node goes through the same `tunn dial`. The only path that stays relayed is
-the browser/web terminal: it is Noise over the WebSocket, not ssh, so there is
-no ProxyCommand to replace (and device keys are rejected on direct-tcpip by
-design).
+node goes through the same `tunn dial`.
 
 **Enrollment is the crux.** Nodes enroll by having their key added as a node
 member *before* they connect; there is no self-service join. Two shapes:
@@ -281,38 +185,6 @@ by an agent is not this idea.
 **Open questions.** Provider abstraction (other cloud VM providers); instance
 types incl. GPUs; ephemeral-only or also persistent; cost visibility; whether
 the room records the spawn as an event.
-
----
-
-## Lease TTL / refresh tuning (M-edge-network follow-up)
-
-A node's presence in the mesh is a lease, `tunn:node:<key>`, with `EX 30`
-refreshed every ~10s by the edge that holds the node. The refresh is batched
-over `tunn:edge:<id>:nodes`, so it costs O(edges) commands, not O(nodes) —
-which is why a shorter TTL is affordable. A clean disconnect deletes the lease
-immediately; the TTL only covers a crash or partition, and 30s tolerates three
-missed beats.
-
-The pair is a **constant, not a design decision**, and it is settled —
-**kept at `EX 30` / 10s.** Stopping the machine that held a node gave a
-caller-visible outage of **≈2 s** (one fast `Connection closed`, then `ok`):
-the node reconnected to the surviving edge, its newer registration replaced
-the dead edge's lease, and the load balancer sent callers to the survivor. The
-window is bounded by the node's reconnect and the load balancer, **not by the
-TTL**. The earlier plan here — "`EX 20` halves the stale window; measure the
-window on a machine stop and set the constant" — was wrong about the lever:
-shortening the TTL adds Redis writes and shortens nothing a caller can observe.
-The TTL only bounds how long a *ghost* lease lingers when a node never comes
-back, and that costs a caller nothing: a dial to the dead edge fails and is
-answered `offline`.
-
-What would change our mind: a measured caller-visible window that tracks the
-TTL, for example a node unable to reconnect while its old lease still routes
-callers to a live but wrong edge; or ghost leases surfacing as user-visible
-phantoms beyond the display-only phantom already accepted. Not a task
-until one of those is observed.
-
-Related: `docs/dev/loadtest.md`.
 
 ---
 
@@ -356,7 +228,6 @@ placement policy once there is a choice: prefer an edge that already holds the
 target, then the least loaded edge in the caller's region. Trigger: Phase 4,
 when there is more than one edge to choose between.
 
-Related: `docs/dev/archive/M-edge-network.md` §4.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
 
@@ -385,17 +256,15 @@ acts on check state. Trigger: a user-visible complaint about refused connects
 during deploys, or a deploy cadence that makes drains with live sessions
 common.
 
-Related: `docs/dev/archive/M-edge-network.md` Phase 4 (graceful drain);
-`internal/server/drain.go`.
+Related: `internal/server/drain.go`.
 
 ---
 
 ## Ports and firewall reference
 
 Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
-operator runbook, the SSH-over-443 path in
-`docs/dev/archive/M-ssh-443.md`, and the inter-edge `:7443` only in
-`docs/dev/archive/M-edge-network.md`. There is no single list, and the runbook
+operator runbook, the SSH-over-443 path in `internal/edgehttp`, and the
+inter-edge `:7443` in `internal/interedge`. There is no single list, and the runbook
 says nothing about firewall rules. LiveKit keeps a dedicated page of required
 ports and suggested firewall rules. Worth one table once the inter-edge listener
 is real.
@@ -408,36 +277,6 @@ private mesh, `:7443` is reachable.
 
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewall/>.
-
----
-
-## Redis control-plane retry policy
-
-**Done — both halves.** Every store read (`Redis.Lookup`, `Redis.Room`,
-`Cache.currentRev`) and the boot `Ping` go through `readWithRetry`: 3 attempts
-with growing per-attempt budgets (1/2/3 s) and fully jittered waits, retrying
-only a Redis that did not answer (`internal/store/redis.go`;
-`TestRedisStoreRead*`, `TestConnectRedisSilentConns`). The background cadence —
-lease refresh, event resubscribe, pair poll — backs off with the one
-`internal/redisretry` `Timeout` (10 s) and one `Policy` (a wait before each
-attempt, fully jittered below a cap doubling from `Min` to `Max` over a
-`Window`), so edges that fail in the same instant do not retry in lockstep
-(`TestTwoEdgesDoNotRetryTogether`); a failed refresh is its own observable
-state, not a silent slide to expiry (`redisDirectory.refreshState`).
-
-**Still open:**
-
-- With one bound (`redisretry.Timeout`, 10 s) the mesh's worst-case stalled
-  operation grew from 3 s to 10 s — still a fraction of the 30 s lease TTL but
-  a smaller margin than before. Revisit if a stalled mesh call is ever seen to
-  cost a lease.
-- While the store cannot be read, a revocation cannot be enforced: the
-  caller-session re-check keeps sessions through an outage (correct and
-  fail-closed). Seen mid-drain as `ssh -J: re-check:
-  the room directory is unavailable … keeping 1 session(s)`.
-
-Related: `internal/mesh/redis.go`, `internal/pair/redis.go`,
-`internal/store/redis.go`, `internal/redisretry`.
 
 ---
 
@@ -465,8 +304,7 @@ platform restart the machine already recovered it in seconds, and a wider
 window only makes the exit on a real outage slower. Trigger: boots failing
 often enough that the restart loop itself costs more than a longer wait.
 
-Related: `internal/store/redis.go` (`ConnectRedis`, `readWithRetry`); the
-retry-policy entry above.
+Related: `internal/store/redis.go` (`ConnectRedis`, `readWithRetry`), `internal/redisretry`.
 
 ---
 
@@ -489,36 +327,12 @@ server config sample <https://github.com/livekit/livekit/blob/master/config-samp
 
 ---
 
-## One round trip for a remote splice's grant and lease (Phase 4) — resolved
-
-A remote splice used to read Redis twice on the caller's edge, in sequence: the
-grant's `HGET tunn:rooms <id>` revalidation (inside `store.Cache.Lookup`), then
-`GET tunn:node:<key>` to find the holding edge. Both are gone from the warm
-path: `Lookup` serves a hit from RAM while the cache is live, and
-`redisDirectory.holder` serves the holder from the live presence view, so a
-warm cross-region splice pays no grant or lease round trip at all and the
-pipelining question is moot.
-
-What replaced the synchronous revalidation is a bounded pubsub
-eventual-consistency contract: a revocation, downgrade or close made on another
-edge is seen once its `room.changed` is applied (≈100 ms cross-region), and the
-live sessions of the affected key are torn down by the mesh's own reconcile,
-from the same event. A silently blackholed Redis is bounded by the
-subscription's PING watchdog (`pubsubPingInterval` / `pubsubPingTimeout`): the
-unanswered PING takes the cache out of service within seconds, after which
-every read goes through to Redis and fails closed.
-
-Related: `internal/store/cache.go`, `internal/mesh/redis.go`,
-`internal/mesh/redis_bus.go`, `internal/mesh/redis_lease.go`.
-
----
-
 ## Presence phantoms after an edge dies
 
 Every edge keeps a presence view of the nodes the other edges
 hold, rebuilt from the leases on every
 (re)subscribe. An edge that dies without publishing `node.offline` leaves its
-nodes "online" in `info` and the browser snapshot on the other edges until
+nodes "online" in `info` and room snapshots on the other edges until
 they reconnect, the next resync, or a splice to them is answered `offline`
 The phantom is accepted: a grant reads the view for the holder
 (`redisDirectory.holder`) while it is live, so a phantom splice is attempted
