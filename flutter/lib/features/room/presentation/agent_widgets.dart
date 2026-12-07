@@ -350,6 +350,10 @@ List<Widget> buildRoomAppBarActions({
       ),
     ),
     PopupMenuButton<RoomMenuAction>(
+      position: PopupMenuPosition.under,
+      offset: const Offset(0, 12),
+      constraints: const BoxConstraints(minWidth: 224, maxWidth: 280),
+      menuPadding: const EdgeInsets.symmetric(vertical: 6),
       onSelected: (action) {
         switch (action) {
           case RoomMenuAction.appearance:
@@ -371,16 +375,23 @@ List<Widget> buildRoomAppBarActions({
       itemBuilder: (context) => [
         const PopupMenuItem(
           value: RoomMenuAction.appearance,
+          padding: EdgeInsets.symmetric(horizontal: 18),
           child: Text('Appearance'),
         ),
         if (onOpenLiveActivity != null)
           const PopupMenuItem(
             value: RoomMenuAction.liveActivity,
+            padding: EdgeInsets.symmetric(horizontal: 18),
             child: Text('Live Activity'),
           ),
-        const PopupMenuItem(value: RoomMenuAction.lock, child: Text('Lock')),
+        const PopupMenuItem(
+          value: RoomMenuAction.lock,
+          padding: EdgeInsets.symmetric(horizontal: 18),
+          child: Text('Lock'),
+        ),
         const PopupMenuItem(
           value: RoomMenuAction.disconnect,
+          padding: EdgeInsets.symmetric(horizontal: 18),
           child: Text('Disconnect'),
         ),
       ],
