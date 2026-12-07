@@ -1043,7 +1043,7 @@ class TerminalViewState extends State<TerminalView> {
       renderTerminal.stickToBottom = true;
     }
     final position = _scrollableKey.currentState?.position;
-    if (position != null) {
+    if (position != null && position.hasContentDimensions) {
       position.jumpTo(position.maxScrollExtent);
     }
     if (_viewportKey.currentContext != null) {
