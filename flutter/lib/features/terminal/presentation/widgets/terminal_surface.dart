@@ -1,4 +1,5 @@
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
@@ -191,7 +192,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
       TerminalUrlTarget() => widget.onTapUrl != null,
       TerminalFilePathTarget(:final fromOsc8) =>
         fromOsc8 && widget.onTapFilePath != null,
-      null => false,
+      _ => false,
     };
   }
 
