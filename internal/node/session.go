@@ -54,6 +54,7 @@ type session struct {
 	proto       muxer.ProtoStream
 	protoSwitch chan string
 	protoCancel context.CancelFunc
+	focused     bool
 
 	// attachSwitch carries the attach command to re-exec when an
 	// AttachRetargeter provider's focus moved via tabAction ("select", "new",
@@ -782,6 +783,7 @@ func (s *session) runProto(src muxer.ProtoSource) {
 			cols, rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
 			cellW, cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
 		}
+		focused := s.focused
 		s.mu.Unlock()
 
 		if cols > 0 && rows > 0 {
@@ -789,6 +791,11 @@ func (s *session) runProto(src muxer.ProtoSource) {
 				_ = pr.ResizePixels(cols, rows, cellW, cellH)
 			} else {
 				_ = stream.Resize(cols, rows)
+			}
+		}
+		if focused {
+			if f, ok := stream.(muxer.ProtoFocuser); ok {
+				_ = f.Focus()
 			}
 		}
 
@@ -1198,6 +1205,7 @@ func cloneTabs(tabs []Tab) []Tab {
 
 func (s *session) focus() error {
 	s.mu.Lock()
+	s.focused = true
 	ps := s.proto
 	s.mu.Unlock()
 	if f, ok := ps.(muxer.ProtoFocuser); ok {
@@ -1208,6 +1216,7 @@ func (s *session) focus() error {
 
 func (s *session) blur() error {
 	s.mu.Lock()
+	s.focused = false
 	ps := s.proto
 	s.mu.Unlock()
 	if f, ok := ps.(muxer.ProtoFocuser); ok {

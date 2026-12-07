@@ -1095,7 +1095,173 @@ func TestRexStreamResizePixels(t *testing.T) {
 		gotArgs["cell_width_px"] != float64(9) || gotArgs["cell_height_px"] != float64(18) {
 		t.Fatalf("resize args = %+v, want 100x30 cell 9x18", gotArgs)
 	}
+}
 
+// TestRexStreamResizeOnFocusAndOwnership verifies that passive ResizePixels
+// records geometry without disturbing another owner, Focus/Write resize the
+// block upon taking ownership, and blurred viewport changes update the
+// remembered geometry for the next Focus.
+func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
+	fs := newFakeRexServer(t)
+	fs.addSession(&fakeRexSession{
+		SessionID: "session:1",
+		Blocks: []*fakeRexBlock{
+			{BlockID: "block:1", Label: "shell", Owner: "client:desktop"},
+		},
+	})
+
+	const testNonce uint64 = 42424242
+	apcCh := make(chan string, 4)
+	fs.dataHandler = func(c *websocket.Conn) {
+		ctx := context.Background()
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		welcome := make([]byte, 32)
+		welcome[0] = 0x81
+		binary.LittleEndian.PutUint64(welcome[24:32], testNonce)
+		_ = c.Write(ctx, websocket.MessageBinary, welcome)
+
+		snap := make([]byte, 20)
+		copy(snap[:8], rexSnapshotMagic)
+		binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
+		binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
+		initAPC := "\x1b_rex1;42424242;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
+		_ = c.Write(ctx, websocket.MessageBinary, append(snap, initAPC...))
+
+		for msg := range apcCh {
+			if err := c.Write(ctx, websocket.MessageBinary, []byte(msg)); err != nil {
+				return
+			}
+		}
+	}
+	defer close(apcCh)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	if err != nil {
+		t.Fatalf("openRexStream: %v", err)
+	}
+	defer stream.Close()
+
+	if stream.isOwning() {
+		t.Fatal("owning = true while client:desktop owns block:1, want false")
+	}
+
+	// 1. Passive ResizePixels while desktop owns the block must NOT send resize.
+	fs.clearCalls()
+	if err := stream.ResizePixels(60, 20, 8, 16); err != nil {
+		t.Fatalf("passive ResizePixels: %v", err)
+	}
+	for _, c := range fs.recordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			t.Fatalf("passive ResizePixels unexpectedly called resize while not owning: %+v", c)
+		}
+	}
+
+	// 2. Focus() calls own_block(take) followed by resize with recorded geometry.
+	fs.clearCalls()
+	if err := stream.Focus(); err != nil {
+		t.Fatalf("Focus: %v", err)
+	}
+	calls := fs.recordedCalls()
+	ownIdx, resizeIdx := -1, -1
+	var resizeArgs map[string]any
+	for i, c := range calls {
+		if c.Method == "session.own_block" && c.Payload["mode"] == "take" && ownIdx < 0 {
+			ownIdx = i
+		}
+		if c.Method == "com.superlogical.terminal.resize" && resizeIdx < 0 {
+			resizeIdx = i
+			resizeArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if ownIdx < 0 || resizeIdx < 0 || ownIdx >= resizeIdx {
+		t.Fatalf("Focus() expected own_block(take) before resize; calls=%v", calls)
+	}
+	if resizeArgs["columns"] != float64(60) || resizeArgs["rows"] != float64(20) ||
+		resizeArgs["cell_width_px"] != float64(8) || resizeArgs["cell_height_px"] != float64(16) {
+		t.Fatalf("Focus() resize args = %+v, want 60x20 cell 8x16", resizeArgs)
+	}
+
+	// 3. Desktop retakes ownership via resize APC -> real input Write() calls
+	// own_block(take) -> resize -> write in order.
+	apcCh <- "\x1b_rex1;42424242;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && stream.isOwning() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stream.isOwning() {
+		t.Fatal("resize APC from client:desktop did not clear owning")
+	}
+
+	fs.clearCalls()
+	if _, err := stream.Write([]byte("ls\r")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	calls = fs.recordedCalls()
+	ownIdx, resizeIdx = -1, -1
+	writeIdx := -1
+	resizeArgs = nil
+	for i, c := range calls {
+		if c.Method == "session.own_block" && c.Payload["mode"] == "take" && ownIdx < 0 {
+			ownIdx = i
+		}
+		if c.Method == "com.superlogical.terminal.resize" && resizeIdx < 0 {
+			resizeIdx = i
+			resizeArgs, _ = c.Payload["args"].(map[string]any)
+		}
+		if c.Method == "com.superlogical.terminal.write" && writeIdx < 0 {
+			writeIdx = i
+		}
+	}
+	if ownIdx < 0 || resizeIdx < 0 || writeIdx < 0 || !(ownIdx < resizeIdx && resizeIdx < writeIdx) {
+		t.Fatalf("Write() expected own_block(take) -> resize -> write; calls=%v", calls)
+	}
+	if resizeArgs["columns"] != float64(60) || resizeArgs["rows"] != float64(20) ||
+		resizeArgs["cell_width_px"] != float64(8) || resizeArgs["cell_height_px"] != float64(16) {
+		t.Fatalf("Write() resize args = %+v, want 60x20 cell 8x16", resizeArgs)
+	}
+
+	// 4. Viewport resize while blurred updates remembered dims without resizing
+	// desktop, and subsequent Focus() resizes to the updated dims.
+	if err := stream.Blur(); err != nil {
+		t.Fatalf("Blur: %v", err)
+	}
+	fs.clearCalls()
+	if err := stream.ResizePixels(72, 24, 10, 20); err != nil {
+		t.Fatalf("blurred ResizePixels: %v", err)
+	}
+	for _, c := range fs.recordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			t.Fatalf("blurred ResizePixels unexpectedly called resize: %+v", c)
+		}
+	}
+
+	fs.clearCalls()
+	if err := stream.Focus(); err != nil {
+		t.Fatalf("Focus after blurred resize: %v", err)
+	}
+	calls = fs.recordedCalls()
+	ownIdx, resizeIdx = -1, -1
+	resizeArgs = nil
+	for i, c := range calls {
+		if c.Method == "session.own_block" && c.Payload["mode"] == "take" && ownIdx < 0 {
+			ownIdx = i
+		}
+		if c.Method == "com.superlogical.terminal.resize" && resizeIdx < 0 {
+			resizeIdx = i
+			resizeArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if ownIdx < 0 || resizeIdx < 0 || ownIdx >= resizeIdx {
+		t.Fatalf("Focus() after blur expected own_block(take) before resize; calls=%v", calls)
+	}
+	if resizeArgs["columns"] != float64(72) || resizeArgs["rows"] != float64(24) ||
+		resizeArgs["cell_width_px"] != float64(10) || resizeArgs["cell_height_px"] != float64(20) {
+		t.Fatalf("Focus() after blur resize args = %+v, want 72x24 cell 10x20", resizeArgs)
+	}
 }
 
 // TestRexStreamReplayDeduplication verifies Replay waits for GHOSTSNP FINISH +

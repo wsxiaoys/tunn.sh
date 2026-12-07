@@ -901,8 +901,12 @@ type rexStream struct {
 	nonce          uint64
 	bytesReceived  uint64
 
-	ownMu  sync.Mutex
-	owning bool
+	ownMu     sync.Mutex
+	owning    bool
+	lastCols  uint16
+	lastRows  uint16
+	lastCellW uint16
+	lastCellH uint16
 
 	initOnce sync.Once
 	initDone chan struct{}
@@ -1697,7 +1701,14 @@ func (s *rexStream) takeOwnership(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.setOwning(parseRexOwnBlockOwner(raw, s.blockID, s.clientID))
+	owned := parseRexOwnBlockOwner(raw, s.blockID, s.clientID)
+	s.ownMu.Lock()
+	s.owning = owned
+	cols, rows, cw, ch := s.lastCols, s.lastRows, s.lastCellW, s.lastCellH
+	s.ownMu.Unlock()
+	if owned && cols > 0 && rows > 0 {
+		return s.sendResize(ctx, cols, rows, cw, ch)
+	}
 	return nil
 }
 
@@ -1837,17 +1848,12 @@ func splitIncompleteUTF8(buf []byte) (send, rem []byte) {
 	return buf[:start], buf[start:]
 }
 
-// Resize updates the rex block's terminal dimensions via
-// com.superlogical.terminal.resize.
-func (s *rexStream) Resize(cols, rows uint16) error {
-	return s.ResizePixels(cols, rows, 0, 0)
-}
-
-// ResizePixels implements protoPixelResizer, sending columns, rows, and
-// (when both are non-zero) cell_width_px and cell_height_px.
-func (s *rexStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
-	if cols == 0 || rows == 0 {
+func (s *rexStream) sendResize(ctx context.Context, cols, rows, cellW, cellH uint16) error {
+	if s.ctrl == nil || cols == 0 || rows == 0 {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	args := map[string]any{
 		"columns": cols,
@@ -1857,12 +1863,39 @@ func (s *rexStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
 		args["cell_width_px"] = cellW
 		args["cell_height_px"] = cellH
 	}
-	_, err := s.ctrl.Call(s.ctx, "com.superlogical.terminal.resize", map[string]any{
+	_, err := s.ctrl.Call(ctx, "com.superlogical.terminal.resize", map[string]any{
 		"session_id": s.sessionID,
 		"block_id":   s.blockID,
 		"args":       args,
 	})
 	return err
+}
+
+// Resize updates the rex block's terminal dimensions via
+// com.superlogical.terminal.resize.
+func (s *rexStream) Resize(cols, rows uint16) error {
+	return s.ResizePixels(cols, rows, 0, 0)
+}
+
+// ResizePixels implements protoPixelResizer, recording the client's desired
+// terminal geometry and sending com.superlogical.terminal.resize only while
+// this stream owns the block.
+func (s *rexStream) ResizePixels(cols, rows, cellW, cellH uint16) error {
+	if cols == 0 || rows == 0 {
+		return nil
+	}
+	s.ownMu.Lock()
+	s.lastCols, s.lastRows = cols, rows
+	if cellW > 0 && cellH > 0 {
+		s.lastCellW, s.lastCellH = cellW, cellH
+	}
+	owning := s.owning
+	cw, ch := s.lastCellW, s.lastCellH
+	s.ownMu.Unlock()
+	if !owning {
+		return nil
+	}
+	return s.sendResize(s.ctx, cols, rows, cw, ch)
 }
 
 // Close releases block ownership (ignoring bad_request if the block already

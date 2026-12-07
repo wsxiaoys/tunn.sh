@@ -902,7 +902,7 @@ class _TerminalPageState extends State<TerminalPage>
                 readOnly: inputLineActive,
                 onTapTerminal: () {
                   _tapResolutionGeneration += 1;
-                  activeSession.notifyFocus();
+                  activeSession.notifyFocus(force: true);
                   if (inputLineActive) {
                     _dismissKeyboard();
                   }

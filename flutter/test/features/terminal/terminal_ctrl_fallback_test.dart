@@ -807,12 +807,21 @@ void main() {
       await controller.connect();
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
-      // First focus sends once; repeated focus is a no-op.
+      // First focus sends once; repeated focus is a no-op; forced focus re-sends.
       controller.notifyFocus();
       controller.notifyFocus();
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(first.focusCalls, 1);
       expect(first.blurCalls, 0);
+
+      controller.notifyFocus(force: true);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(first.focusCalls, 2);
+
+      // Non-forced focus still deduplicates after a forced focus.
+      controller.notifyFocus();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(first.focusCalls, 2);
 
       // Pause/blur sends once; repeated blur is a no-op.
       controller.handleAppPaused();
@@ -824,7 +833,7 @@ void main() {
       await controller.handleAppResumed();
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(first.resetBackoffCalls, 1);
-      expect(first.focusCalls, 2);
+      expect(first.focusCalls, 3);
 
       // Simulate silent reconnect on resume after drop -> re-sends focus on new session.
       first.alive = false;
@@ -940,6 +949,13 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
+
+      // Tapping while already focused still forces aux.focus() so mobile can
+      // reclaim ownership after desktop took focus without backgrounding.
+      final focusWhileFocused = aux.focusCalls;
+      await tester.tap(find.byType(TerminalView));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(aux.focusCalls, focusWhileFocused + 1);
 
       // Blur externally, then tap the terminal surface to regain focus.
       session.notifyBlur();
