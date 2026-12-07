@@ -133,6 +133,25 @@ func hostKeyPinID(cb ssh.HostKeyCallback) string {
 	return fmt.Sprintf("%x", reflect.ValueOf(cb).Pointer())
 }
 
+// muxSetupTimeout bounds opening the multiplexed `signal` session on a pooled
+// relay connection (NewSession + Start("signal")). It defaults to
+// relaySetupTimeout and is a var (test seam) so tests can shrink it.
+var muxSetupTimeout = relaySetupTimeout
+
+// errRelayConnStalled marks a relay connection whose setup or signaling RPC
+// timed out (e.g. a half-open TCP socket after a network change). Unlike
+// errSessionAbandoned (caller cancellation), this is treated as a dead
+// connection so withRelay drops the poisoned entry and retries on a fresh dial.
+var errRelayConnStalled = errors.New("tunn.sh: relay connection stalled")
+
+// muxCall tracks one in-flight newRelaySignalMux for a relayConn so concurrent
+// callers coalesce without holding rc.mu across the network.
+type muxCall struct {
+	done chan struct{}
+	mux  *relaySignalMux
+	err  error
+}
+
 // relayConn is one pooled relay connection plus its lazily-opened signal mux.
 type relayConn struct {
 	pool    *RelayPool
@@ -142,6 +161,8 @@ type relayConn struct {
 
 	mu         sync.Mutex
 	mux        *relaySignalMux
+	muxOpening *muxCall
+	closed     bool
 	lastUsed   time.Time
 	activeRefs int
 	retired    bool
@@ -195,25 +216,101 @@ func (rc *relayConn) retire() {
 	}
 }
 
-// ensureMux returns the connection's signal mux, opening it on first use.
-func (rc *relayConn) ensureMux() (*relaySignalMux, error) {
+// signalCtxErr classifies a context termination during a signaling setup or
+// RPC. Caller cancellation (context.Canceled) is reported as
+// errSessionAbandoned so the shared pooled connection is kept alive for other
+// streams; a deadline expiry (context.DeadlineExceeded) is reported as
+// errRelayConnStalled so withRelay drops the potentially half-open connection
+// and retries once on a fresh dial.
+func signalCtxErr(ctx context.Context) error {
+	err := ctx.Err()
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%w: %w", errSessionAbandoned, err)
+	}
+	return fmt.Errorf("%w: %w", errRelayConnStalled, err)
+}
+
+// ensureMux returns the connection's signal mux, opening it on first use
+// without holding rc.mu across the network. Concurrent callers coalesce onto
+// one in-flight open, so rc.retire(), rc.close(), and RelayPool.Reset() never
+// deadlock on a stalled NewSession or Start("signal").
+func (rc *relayConn) ensureMux(ctx context.Context) (*relaySignalMux, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, signalCtxErr(ctx)
+	}
 	rc.mu.Lock()
-	defer rc.mu.Unlock()
+	if rc.closed {
+		rc.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	if rc.mux != nil {
-		return rc.mux, nil
+		m := rc.mux
+		rc.mu.Unlock()
+		return m, nil
 	}
+	call := rc.muxOpening
+	if call == nil {
+		call = &muxCall{done: make(chan struct{})}
+		rc.muxOpening = call
+		go rc.openMux(call)
+	}
+	rc.mu.Unlock()
+
+	sctx, cancel := context.WithTimeout(ctx, muxSetupTimeout)
+	defer cancel()
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		return call.mux, nil
+	case <-sctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, fmt.Errorf("%w: %w", errSessionAbandoned, ctx.Err())
+		}
+		// Setup timed out (either muxSetupTimeout or the caller's deadline):
+		// drop/close the stalled connection so openMux unblocks immediately and
+		// withRelay retries on a fresh connection.
+		if rc.pool != nil {
+			rc.pool.drop(rc)
+		} else {
+			rc.close()
+		}
+		return nil, fmt.Errorf("%w: %w", errRelayConnStalled, sctx.Err())
+	}
+}
+
+func (rc *relayConn) openMux(call *muxCall) {
 	m, err := newRelaySignalMux(rc.client)
-	if err != nil {
-		return nil, err
+	var lateMux *relaySignalMux
+	rc.mu.Lock()
+	if err == nil {
+		if rc.closed {
+			lateMux = m
+			m = nil
+			err = net.ErrClosed
+		} else {
+			rc.mux = m
+		}
 	}
-	rc.mux = m
-	return m, nil
+	if rc.muxOpening == call {
+		rc.muxOpening = nil
+	}
+	rc.mu.Unlock()
+	if lateMux != nil {
+		lateMux.close()
+	}
+	call.mux = m
+	call.err = err
+	close(call.done)
 }
 
 // close tears down the connection and its mux. It is idempotent.
 func (rc *relayConn) close() {
 	rc.closeOnce.Do(func() {
 		rc.mu.Lock()
+		rc.closed = true
 		m := rc.mux
 		rc.mux = nil
 		rc.mu.Unlock()
@@ -727,6 +824,9 @@ type signalResult struct {
 // exec (an ssh request failure) returns an error, which the caller records as
 // "this relay does not support signal".
 func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
+	if cl == nil {
+		return nil, net.ErrClosed
+	}
 	sess, err := cl.NewSession()
 	if err != nil {
 		return nil, err
@@ -759,10 +859,15 @@ func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
 }
 
 // do issues one signaling op over the mux and waits for its response. A request
-// that ends because the caller's ctx was cancelled is reported as
-// errSessionAbandoned and removes its pending entry without touching the shared
-// session.
+// that ends because the caller cancelled ctx is reported as errSessionAbandoned
+// and removes its pending entry without touching the shared session. A request
+// whose deadline expires (context.DeadlineExceeded) closes the mux and reports
+// errRelayConnStalled so withRelay drops the potentially half-open connection
+// and retries once on a fresh dial.
 func (m *relaySignalMux) do(ctx context.Context, op, target string, payload any) (proto.SignalResp, error) {
+	if err := ctx.Err(); err != nil {
+		return proto.SignalResp{}, signalCtxErr(ctx)
+	}
 	raw, err := signalPayload(payload)
 	if err != nil {
 		return proto.SignalResp{}, err
@@ -780,12 +885,36 @@ func (m *relaySignalMux) do(ctx context.Context, op, target string, payload any)
 	m.mu.Unlock()
 
 	req := proto.SignalReq{ID: id, Op: op, Target: target, Payload: raw}
-	m.writeMu.Lock()
-	err = proto.WriteSignalReq(m.stdin, req)
-	m.writeMu.Unlock()
-	if err != nil {
+	writeDone := make(chan error, 1)
+	go func() {
+		m.writeMu.Lock()
+		defer m.writeMu.Unlock()
+		if ctx.Err() != nil {
+			writeDone <- ctx.Err()
+			return
+		}
+		writeDone <- proto.WriteSignalReq(m.stdin, req)
+	}()
+	select {
+	case err = <-writeDone:
+		if err != nil {
+			m.remove(id)
+			if ctx.Err() != nil {
+				cerr := signalCtxErr(ctx)
+				if errors.Is(cerr, errRelayConnStalled) {
+					m.close()
+				}
+				return proto.SignalResp{}, cerr
+			}
+			return proto.SignalResp{}, err
+		}
+	case <-ctx.Done():
 		m.remove(id)
-		return proto.SignalResp{}, err
+		cerr := signalCtxErr(ctx)
+		if errors.Is(cerr, errRelayConnStalled) {
+			m.close()
+		}
+		return proto.SignalResp{}, cerr
 	}
 
 	select {
@@ -799,7 +928,11 @@ func (m *relaySignalMux) do(ctx context.Context, op, target string, payload any)
 		return r.resp, nil
 	case <-ctx.Done():
 		m.remove(id)
-		return proto.SignalResp{}, fmt.Errorf("%w: %v", errSessionAbandoned, ctx.Err())
+		cerr := signalCtxErr(ctx)
+		if errors.Is(cerr, errRelayConnStalled) {
+			m.close()
+		}
+		return proto.SignalResp{}, cerr
 	}
 }
 

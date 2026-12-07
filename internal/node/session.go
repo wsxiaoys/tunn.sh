@@ -1210,6 +1210,10 @@ func cloneTabs(tabs []Tab) []Tab {
 	return out
 }
 
+// ctrlFocusTimeout bounds control-channel focus/blur RPCs so a slow muxer core
+// cannot wedge serveCtrl past the client's request timeout.
+var ctrlFocusTimeout = 3 * time.Second
+
 func (s *session) focus() error {
 	s.focusMu.Lock()
 	defer s.focusMu.Unlock()
@@ -1217,6 +1221,11 @@ func (s *session) focus() error {
 	s.focused = true
 	ps := s.proto
 	s.mu.Unlock()
+	if f, ok := ps.(muxer.ProtoContextFocuser); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), ctrlFocusTimeout)
+		defer cancel()
+		return f.FocusContext(ctx)
+	}
 	if f, ok := ps.(muxer.ProtoFocuser); ok {
 		return f.Focus()
 	}
@@ -1230,6 +1239,11 @@ func (s *session) blur() error {
 	s.focused = false
 	ps := s.proto
 	s.mu.Unlock()
+	if f, ok := ps.(muxer.ProtoContextFocuser); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), ctrlFocusTimeout)
+		defer cancel()
+		return f.BlurContext(ctx)
+	}
 	if f, ok := ps.(muxer.ProtoFocuser); ok {
 		return f.Blur()
 	}

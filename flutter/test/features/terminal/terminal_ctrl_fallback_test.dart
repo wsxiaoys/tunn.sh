@@ -967,5 +967,54 @@ void main() {
 
       expect(aux.focusCalls, greaterThan(focusBefore));
     });
+
+    test(
+      'linkDown -> linkUp resets ctrl backoff and immediately polls to recover degraded ctrl',
+      () async {
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.relay,
+            rtt: Duration(milliseconds: 80),
+            link: TunnelLink.down,
+          ),
+        );
+        addTearDown(route.dispose);
+        final aux = _ControllableAuxSession(route: route);
+        final controller = TerminalSessionController(
+          host: buildHost('workstation-a'),
+          repository: ImmediateTerminalRepository(aux),
+          statePollInterval: const Duration(minutes: 5),
+          snapshotAgents: _sampleAgents,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(controller.showCtrlDegradedNotice, isTrue);
+        final resetsBefore = aux.resetBackoffCalls;
+        final fetchesBefore = aux.fetchCalls;
+
+        // Control channel is now healthy on the node; link comes back up.
+        aux.state = const TermState(
+          cwd: '/repo/recovered',
+          muxer: 'rex',
+          tabs: [TerminalTab(id: '1', title: 'main', active: true)],
+        );
+        route.value = const TunnelRoute(
+          kind: TunnelRouteKind.direct,
+          rtt: Duration(milliseconds: 12),
+          link: TunnelLink.up,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(aux.resetBackoffCalls, resetsBefore + 1);
+        expect(aux.fetchCalls, greaterThan(fetchesBefore));
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(controller.showCtrlDegradedNotice, isFalse);
+        expect(controller.cwd, '/repo/recovered');
+        expect(controller.muxer, 'rex');
+      },
+    );
   });
 }

@@ -235,6 +235,13 @@ type ProtoFocuser interface {
 	Blur() error
 }
 
+// ProtoContextFocuser is an optional extension of ProtoFocuser that honors a
+// caller-provided context deadline (e.g. for bounded control-channel RPCs).
+type ProtoContextFocuser interface {
+	FocusContext(ctx context.Context) error
+	BlurContext(ctx context.Context) error
+}
+
 // ProtoSource is a provider capability for cores that supply a framed terminal
 // stream directly in-process instead of an interactive CLI client to exec.
 type ProtoSource interface {

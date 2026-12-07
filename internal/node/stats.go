@@ -2,15 +2,96 @@ package node
 
 import (
 	"bufio"
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+const (
+	darwinStatsTTL         = 2 * time.Second
+	darwinStatsSampleLimit = 4 * time.Second
+)
+
+// darwinStatsCache serves macOS CPU and memory percentages without blocking
+// callers on subprocesses (notably `iostat -c 2`, which sleeps ~1s). Calls
+// return the most recent sample immediately (-1 before the first refresh
+// completes) and trigger at most one bounded background refresh whenever the
+// cache is empty or older than ttl.
+type darwinStatsCache struct {
+	mu         sync.Mutex
+	cpu        int
+	mem        int
+	hasSample  bool
+	sampledAt  time.Time
+	refreshing bool
+
+	ttl         time.Duration
+	sampleLimit time.Duration
+	now         func() time.Time
+	sample      func(ctx context.Context) (cpu, mem int)
+}
+
+func newDarwinStatsCache(
+	ttl, sampleLimit time.Duration,
+	now func() time.Time,
+	sample func(ctx context.Context) (cpu, mem int),
+) *darwinStatsCache {
+	return &darwinStatsCache{
+		cpu:         -1,
+		mem:         -1,
+		ttl:         ttl,
+		sampleLimit: sampleLimit,
+		now:         now,
+		sample:      sample,
+	}
+}
+
+func (c *darwinStatsCache) get() (cpu, mem int) {
+	c.mu.Lock()
+	cpu, mem = c.cpu, c.mem
+	stale := !c.hasSample || c.now().Sub(c.sampledAt) >= c.ttl
+	if stale && !c.refreshing {
+		c.refreshing = true
+		go c.refresh()
+	}
+	c.mu.Unlock()
+	return cpu, mem
+}
+
+func (c *darwinStatsCache) refresh() {
+	ctx, cancel := context.WithTimeout(context.Background(), c.sampleLimit)
+	defer cancel()
+	cpu, mem := c.sample(ctx)
+	c.mu.Lock()
+	if cpu >= 0 {
+		c.cpu = cpu
+	}
+	if mem >= 0 {
+		c.mem = mem
+	}
+	c.hasSample = true
+	c.sampledAt = c.now()
+	c.refreshing = false
+	c.mu.Unlock()
+}
+
+var defaultDarwinStats = newDarwinStatsCache(
+	darwinStatsTTL,
+	darwinStatsSampleLimit,
+	time.Now,
+	sampleDarwinCPUMem,
+)
+
+func sampleDarwinCPUMem(ctx context.Context) (cpu, mem int) {
+	return cpuPercentDarwinCtx(ctx), memPercentDarwinCtx(ctx)
+}
 
 // sysStats is the web terminal status bar's sample: percentages (0–100) of
 // CPU busy, memory used, and used space on the filesystem holding the home
@@ -24,6 +105,10 @@ type sysStats struct {
 // stats samples the machine for a web terminal's status bar. It is best
 // effort: an unknown part is -1, and an old node that never answers is fine.
 func stats() sysStats {
+	if runtime.GOOS == "darwin" {
+		cpu, mem := defaultDarwinStats.get()
+		return sysStats{CPU: cpu, Mem: mem, Disk: diskPercent()}
+	}
 	return sysStats{CPU: cpuPercent(), Mem: memPercent(), Disk: diskPercent()}
 }
 
@@ -109,7 +194,13 @@ func parseProcStat(line string) (cpuSample, bool) {
 // cpuPercentDarwin takes two iostat samples (a second apart) and reads the
 // idle column of the last one; macOS has no cheap cumulative CPU counters.
 func cpuPercentDarwin() int {
-	out, err := exec.Command("iostat", "-c", "2").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), darwinStatsSampleLimit)
+	defer cancel()
+	return cpuPercentDarwinCtx(ctx)
+}
+
+func cpuPercentDarwinCtx(ctx context.Context) int {
+	out, err := exec.CommandContext(ctx, "iostat", "-c", "2").Output()
 	if err != nil {
 		return -1
 	}
@@ -179,11 +270,17 @@ func memPercentLinux() int {
 
 // memPercentDarwin estimates used memory from `vm_stat` against hw.memsize.
 func memPercentDarwin() int {
-	out, err := exec.Command("vm_stat").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), darwinStatsSampleLimit)
+	defer cancel()
+	return memPercentDarwinCtx(ctx)
+}
+
+func memPercentDarwinCtx(ctx context.Context) int {
+	out, err := exec.CommandContext(ctx, "vm_stat").Output()
 	if err != nil {
 		return -1
 	}
-	raw, err := exec.Command("sysctl", "-n", "hw.memsize").Output()
+	raw, err := exec.CommandContext(ctx, "sysctl", "-n", "hw.memsize").Output()
 	if err != nil {
 		return -1
 	}
