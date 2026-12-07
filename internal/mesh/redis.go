@@ -269,7 +269,9 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 	bus.onNodeOffline = func(key string, e epoch) { dir.forget(key, e) }
 	bus.onLiveChanged = func(roomID, fp string) {
 		if fp != "" {
-			m.clearLocalLiveSubscriber(roomID, fp)
+			if obs := m.live(); obs != nil {
+				obs.ClearSubscriber(roomID, fp)
+			}
 		}
 		m.reconcile.schedule(roomID)
 	}

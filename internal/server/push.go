@@ -106,7 +106,7 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 		return 1
 	}
 	if ep.LiveEnabled {
-		s.Mesh.ScheduleLive(roomID)
+		s.LivePush.Schedule(roomID)
 	}
 	return 0
 }
@@ -126,7 +126,8 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, mem store.Me
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	s.Mesh.ClearLiveSubscriber(roomID, fp)
+	s.LivePush.ClearSubscriber(roomID, fp)
+	s.Mesh.NotifyLiveChanged(roomID, fp)
 	s.Mesh.SyncKeys(roomID)
 	return 0
 }
@@ -200,7 +201,8 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 			return 1
 		}
-		s.Mesh.ClearLiveSubscriber(roomID, fp)
+		s.LivePush.ClearSubscriber(roomID, fp)
+		s.Mesh.NotifyLiveChanged(roomID, fp)
 		s.Mesh.SyncKeys(roomID)
 		return 0
 	}
@@ -289,7 +291,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 		return 1
 	}
 	s.Mesh.SyncKeys(roomID)
-	s.Mesh.ScheduleLive(roomID)
+	s.LivePush.Schedule(roomID)
 	return 0
 }
 

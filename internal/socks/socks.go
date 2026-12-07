@@ -67,8 +67,6 @@ const (
 )
 
 const (
-	// tunnSuffix marks a target that belongs to the room: laptop.tunn:8080.
-	tunnSuffix = ".tunn"
 	// tokenBytes is the entropy of the per-start SOCKS5 credentials.
 	tokenBytes = 16
 	// handshakeTimeout bounds the SOCKS5 greeting/auth/request exchange, so a
@@ -520,7 +518,7 @@ func readAddr(c net.Conn, atyp byte) (string, error) {
 // open routes one request: a ".tunn" host goes to its node's loopback, anything
 // else is dialed directly.
 func (s *Server) open(req request) (io.ReadWriteCloser, error) {
-	if strings.HasSuffix(req.host, tunnSuffix) {
+	if strings.HasSuffix(req.host, naming.TargetSuffix) {
 		name, ok := tunnNode(req.host)
 		if !ok {
 			return nil, &socksError{code: repHostUnreachable, msg: "not a node name: " + req.host}
@@ -716,10 +714,10 @@ func (ns *nodeState) close() {
 // Only a valid single-label "laptop.tunn" form routes: bare ".tunn",
 // multi-label "a.b.tunn", and invalid labels are rejected.
 func tunnNode(host string) (string, bool) {
-	if !strings.HasSuffix(host, tunnSuffix) {
+	if !strings.HasSuffix(host, naming.TargetSuffix) {
 		return "", false
 	}
-	name := strings.TrimSuffix(host, tunnSuffix)
+	name := strings.TrimSuffix(host, naming.TargetSuffix)
 	if !naming.ValidName(name) {
 		return "", false
 	}

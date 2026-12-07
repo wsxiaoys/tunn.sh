@@ -82,10 +82,11 @@ const (
 
 // Server bundles the SSH server with its shared state.
 type Server struct {
-	SSH  *ssh.Server
-	Web  *http.Server // tunn.sh; nil when Config.WebAddr is ""
-	Mesh *mesh.Mesh
-	Pair *pair.Registry
+	SSH      *ssh.Server
+	Web      *http.Server // tunn.sh; nil when Config.WebAddr is ""
+	Mesh     *mesh.Mesh
+	LivePush *push.LiveCoordinator
+	Pair     *pair.Registry
 	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes
 	// this edge holds; Peers dials the other edges for splices to theirs
 	// Both nil without an inter-edge address.
@@ -297,7 +298,12 @@ func New(cfg Config) (*Server, error) {
 			log.Printf("push: enabled (%s)", strings.Join(r.Platforms(), ", "))
 		}
 		reg, _ := s.Mesh.Store.(store.PushRegistry)
-		s.Mesh.Push = push.NewSender(pushProv, reg, push.SenderOptions{})
+		sender := push.NewSender(pushProv, reg, push.SenderOptions{})
+		s.Mesh.Push = sender
+		s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{})
+		if s.LivePush != nil {
+			s.Mesh.SetLiveObserver(s.LivePush)
+		}
 	}
 	if cfg.WebAddr != "" {
 		origins := cfg.WebOrigins

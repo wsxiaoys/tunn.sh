@@ -31,9 +31,6 @@ import (
 // DefaultPort is the loopback port the proxy listens on by default.
 const DefaultPort = 22879
 
-// tunnSuffix marks a host that names a room node.
-const tunnSuffix = ".tunn"
-
 // Config configures a Server.
 type Config struct {
 	// Addr is the loopback listen address. Default "127.0.0.1:22879"; it must
@@ -159,7 +156,7 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 	// String matching only: never dnsResolve(), which would force a DNS lookup
 	// for every URL the browser opens.
 	body := "function FindProxyForURL(url, host) {\n" +
-		"  if (shExpMatch(host, \"*.tunn\")) {\n" +
+		"  if (shExpMatch(host, \"*" + naming.TargetSuffix + "\")) {\n" +
 		"    return \"PROXY " + s.addr + "\";\n" +
 		"  }\n" +
 		"  return \"DIRECT\";\n" +
@@ -357,10 +354,10 @@ func normalizeHost(host string) string {
 // multi-label "a.b.tunn", and invalid labels (leading "-", "@", "+", etc.)
 // are rejected. This mirrors internal/socks and mesh.ParseTarget.
 func tunnNode(host string) (string, bool) {
-	if !strings.HasSuffix(host, tunnSuffix) {
+	if !strings.HasSuffix(host, naming.TargetSuffix) {
 		return "", false
 	}
-	name := strings.TrimSuffix(host, tunnSuffix)
+	name := strings.TrimSuffix(host, naming.TargetSuffix)
 	if !naming.ValidName(name) {
 		return "", false
 	}
@@ -515,7 +512,7 @@ func (s *Server) writeBadGateway(w http.ResponseWriter, r *http.Request, t targe
 // depends on the classified failure.
 func badGatewayPage(f failure) string {
 	node := html.EscapeString(f.node)
-	targetHost := node + tunnSuffix
+	targetHost := node + naming.TargetSuffix
 	var title, hint string
 	switch f.kind {
 	case failHostKey:

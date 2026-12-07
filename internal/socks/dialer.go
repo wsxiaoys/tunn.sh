@@ -10,6 +10,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/naming"
 )
 
 // dialer is the production Dialer. A node's inner sshd is reached the way the
@@ -43,7 +44,7 @@ var newTransport = func(cfg dial.RelayClientConfig) dial.RelayTransport {
 // hostKey as the node's host key. The returned client's streams therefore land
 // on the node's own loopback.
 func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (*ssh.Client, func(), error) {
-	target := node + tunnSuffix
+	target := node + naming.TargetSuffix
 	local, remote := net.Pipe()
 	ctx, cancel := context.WithCancel(ctx)
 	release := func() {

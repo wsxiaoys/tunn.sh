@@ -113,7 +113,9 @@ func (m *Mesh) CloseRoom(roomID string) error {
 	for _, n := range m.nodes.inRoom(roomID) {
 		n.kick(ErrRoomClosed.Error())
 	}
-	m.dropLiveRoom(roomID)
+	if obs := m.live(); obs != nil {
+		obs.DropRoom(roomID)
+	}
 	m.changed(roomID)
 	return nil
 }

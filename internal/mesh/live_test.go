@@ -111,7 +111,6 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
-	m.LiveDebounce = 25 * time.Millisecond
 	reg := m.Store.(store.PushRegistry)
 
 	iosProv := newFakePushProvider()
@@ -126,6 +125,11 @@ func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 		LiveBurst: 50,
 	})
 	t.Cleanup(m.Push.Close)
+	coord := push.NewLiveCoordinator(m.Store, m.Push, m.RoomAgentCounts, push.LiveOptions{
+		Debounce: 25 * time.Millisecond,
+	})
+	m.SetLiveObserver(coord)
+	t.Cleanup(coord.Close)
 
 	node1Key := newKey(t)
 	node2Key := newKey(t)
@@ -249,7 +253,7 @@ func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 	if err := reg.PutPushEndpoint(iosEP); err != nil {
 		t.Fatal(err)
 	}
-	m.ScheduleLive(f.room)
+	coord.Schedule(f.room)
 	iosRec = recvLive(t, iosProv.liveCh)
 	if iosRec.ep.Token != "iosupd01" || iosRec.ep.TokenKind != push.TokenKindLiveUpdate ||
 		iosRec.summary.Event != push.LiveEventUpdate || iosRec.summary.Working != 4 {
@@ -338,7 +342,7 @@ func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 	}
 
 	// Subsequent flush while still 0 active must NOT spam `end`.
-	m.SyncLive(f.room)
+	coord.Sync(f.room)
 	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
 	expectNoLive(t, androidProv.liveCh, 80*time.Millisecond)
 }
@@ -346,12 +350,16 @@ func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
-	m.LiveDebounce = 20 * time.Millisecond
 	reg := m.Store.(store.PushRegistry)
 
 	iosProv := newFakePushProvider()
 	m.Push = push.NewSender(iosProv, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
 	t.Cleanup(m.Push.Close)
+	coord := push.NewLiveCoordinator(m.Store, m.Push, m.RoomAgentCounts, push.LiveOptions{
+		Debounce: 20 * time.Millisecond,
+	})
+	m.SetLiveObserver(coord)
+	t.Cleanup(coord.Close)
 
 	nodeKey := newKey(t)
 	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
@@ -380,9 +388,9 @@ func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
 
 	// Before any online node has reported a non-nil Counts snapshot (e.g.
 	// right after first enable while waiting for nodes to reply to
-	// TypeKeys{LiveCounts: true}), SyncLive must NOT prematurely fire
+	// TypeKeys{LiveCounts: true}), Sync must NOT prematurely fire
 	// LiveEventEnd to a freshly uploaded LiveUpdateToken.
-	m.SyncLive(f.room)
+	coord.Sync(f.room)
 	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
 
 	// Once an online node explicitly reports a non-nil 0-active Counts
@@ -402,9 +410,23 @@ func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
 		t.Fatalf("unexpected orphan end: %+v", rec)
 	}
 
-	m.SyncLive(f.room)
+	coord.Sync(f.room)
 	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
 }
+
+type spyLiveObserver struct {
+	cleared chan [2]string
+}
+
+func (s *spyLiveObserver) Schedule(string) {}
+func (s *spyLiveObserver) ClearSubscriber(roomID, fp string) {
+	select {
+	case s.cleared <- [2]string{roomID, fp}:
+	default:
+	}
+}
+func (s *spyLiveObserver) DropRoom(string) {}
+func (s *spyLiveObserver) Close()          {}
 
 func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 	f := newRedisFleet(t)
@@ -472,20 +494,25 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 		t.Fatal("timed out waiting for edgeB node to receive TypeKeys{LiveCounts: true}")
 	}
 
-	// Seed cached liveState on edgeB for app, then disable & clear on edgeA:
-	// edgeB must clear its cached liveState AND send TypeKeys{LiveCounts: false}.
-	edgeB.setLiveState(f.room, app.Fingerprint(), liveDispatchState{working: 2, active: true})
+	// Attach a spy LiveObserver on edgeB, then disable & notify on edgeA:
+	// edgeB must notify its LiveObserver to clear app AND send TypeKeys{LiveCounts: false}.
+	spy := &spyLiveObserver{cleared: make(chan [2]string, 4)}
+	edgeB.SetLiveObserver(spy)
 	ep.LiveEnabled = false
 	if err := regA.PutPushEndpoint(ep); err != nil {
 		t.Fatal(err)
 	}
-	edgeA.ClearLiveSubscriber(f.room, app.Fingerprint())
+	edgeA.NotifyLiveChanged(f.room, app.Fingerprint())
 	edgeA.SyncKeys(f.room)
 
-	waitFor(t, "edgeB liveState cleared", func() bool {
-		_, ok := edgeB.getLiveState(f.room, app.Fingerprint())
-		return !ok
-	})
+	select {
+	case got := <-spy.cleared:
+		if got[0] != f.room || got[1] != app.Fingerprint() {
+			t.Fatalf("edgeB ClearSubscriber = %v, want [%s %s]", got, f.room, app.Fingerprint())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for edgeB LiveObserver.ClearSubscriber")
+	}
 
 	select {
 	case msg := <-msgCh:

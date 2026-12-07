@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/netmon"
 )
 
@@ -502,7 +503,7 @@ func (s *Server) spawnSSH(node string, socksPort int) (process, error) {
 		"-o", "ServerAliveInterval=30",
 		"-D", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)),
 		"--",
-		node+tunnSuffix,
+		node+naming.TargetSuffix,
 	)
 	cmd := exec.Command(s.cfg.SSH[0], args...)
 	errb := &syncBuffer{}
