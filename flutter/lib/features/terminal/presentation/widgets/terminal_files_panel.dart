@@ -32,6 +32,8 @@ Future<void> showTerminalFilesPanel({
   required TerminalSessionController session,
   required AppPalette palette,
   required Brightness brightness,
+  String? initialDirectory,
+  String? initialFile,
   ValueChanged<String>? onOpenLink,
   ValueChanged<String>? onOpenNewTabInDirectory,
   ValueChanged<String>? onInsertPath,
@@ -53,6 +55,8 @@ Future<void> showTerminalFilesPanel({
             session: session,
             palette: palette,
             brightness: brightness,
+            initialDirectory: initialDirectory,
+            initialFile: initialFile,
             onOpenLink: onOpenLink,
             onOpenNewTabInDirectory: onOpenNewTabInDirectory,
             onInsertPath: onInsertPath,
@@ -82,6 +86,8 @@ Future<void> showTerminalFilesPanel({
         session: session,
         palette: palette,
         brightness: brightness,
+        initialDirectory: initialDirectory,
+        initialFile: initialFile,
         scrollController: scrollController,
         onOpenLink: onOpenLink,
         onOpenNewTabInDirectory: onOpenNewTabInDirectory,
@@ -104,6 +110,8 @@ class TerminalFilesPanel extends StatefulWidget {
     required this.palette,
     required this.brightness,
     this.initialTab = TerminalFilesTab.browse,
+    this.initialDirectory,
+    this.initialFile,
     this.scrollController,
     this.onOpenLink,
     this.onOpenNewTabInDirectory,
@@ -115,6 +123,12 @@ class TerminalFilesPanel extends StatefulWidget {
   final AppPalette palette;
   final Brightness brightness;
   final TerminalFilesTab initialTab;
+
+  /// Optional directory to open the Browse tab in, overriding [session.cwd].
+  final String? initialDirectory;
+
+  /// Optional file to open immediately in [TerminalFileViewer].
+  final String? initialFile;
 
   /// The sheet's own controller, so dragging the list resizes a phone sheet;
   /// null (the wide drawer) uses an internal one.
@@ -181,11 +195,29 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   @override
   void initState() {
     super.initState();
-    final reported = widget.session.cwd;
-    if (reported != null && reported.isNotEmpty) {
-      _cwd = reported;
+    _sftp = _cache.peekSftp;
+    _home = _cache.peekHome;
+    if (widget.initialFile != null) {
+      final file = widget.initialFile!;
+      _viewing = file;
+      final parent = dirName(file);
+      _cwd = widget.initialDirectory ?? (parent.isEmpty ? '/' : parent);
+      if (baseName(file).startsWith('.')) {
+        _showHidden = true;
+      }
       _ready = true;
       _seedFromCache();
+    } else if (widget.initialDirectory != null) {
+      _cwd = widget.initialDirectory;
+      _ready = true;
+      _seedFromCache();
+    } else {
+      final reported = widget.session.cwd;
+      if (reported != null && reported.isNotEmpty) {
+        _cwd = reported;
+        _ready = true;
+        _seedFromCache();
+      }
     }
     _wasConnected = widget.session.isConnected;
     _wasLinkReconnecting = widget.session.linkReconnecting;
@@ -585,7 +617,18 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     }
     final viewing = _viewing;
     final sftp = _sftp;
-    if (viewing != null && sftp != null) {
+    if (viewing != null) {
+      if (sftp == null) {
+        return Material(
+          color: palette.panelFor(brightness),
+          child: SafeArea(
+            top: false,
+            child: _fatalError != null
+                ? _emptyState(Icons.folder_off_rounded, _fatalError!)
+                : _loadingBody(),
+          ),
+        );
+      }
       return TerminalFileViewer(
         sftp: sftp,
         path: viewing,
@@ -593,7 +636,12 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         subtitle: _tilde(dirName(viewing)),
         palette: palette,
         brightness: brightness,
-        onBack: () => setState(() => _viewing = null),
+        onBack: () {
+          setState(() => _viewing = null);
+          if (_entries == null && !_browseBusy && _fatalError == null) {
+            unawaited(_loadBrowse());
+          }
+        },
         onInsert: _insertPath,
         onOpenLink: widget.onOpenLink,
         linkReconnecting: widget.session.linkReconnecting,

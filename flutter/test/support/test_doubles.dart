@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
@@ -348,15 +349,20 @@ class FakeSftpSession implements SftpSession {
   FakeSftpSession({
     required this.home,
     required this.tree,
+    this.files = const {},
+    this.onStat,
     this.writeError,
     this.failWriteAtIndex,
   });
 
   final String home;
   final Map<String, List<SftpEntry>> tree;
+  final Map<String, Uint8List> files;
+  final Future<SftpEntry?> Function(String path)? onStat;
   final List<String> madeDirectories = [];
   final Map<String, List<int>> writtenFiles = {};
   final Map<String, int> listCalls = {};
+  final List<String> statCalls = [];
   final List<String> deletedPaths = [];
   int closeCount = 0;
 
@@ -378,6 +384,39 @@ class FakeSftpSession implements SftpSession {
   }
 
   @override
+  Future<SftpEntry?> stat(String path) async {
+    statCalls.add(path);
+    final custom = onStat;
+    if (custom != null) {
+      return custom(path);
+    }
+    if (tree.containsKey(path)) {
+      return SftpEntry(
+        name: baseName(path),
+        path: path,
+        kind: SftpEntryKind.directory,
+      );
+    }
+    for (final entries in tree.values) {
+      for (final entry in entries) {
+        if (entry.path == path) {
+          return entry;
+        }
+      }
+    }
+    final bytes = files[path];
+    if (bytes != null) {
+      return SftpEntry(
+        name: baseName(path),
+        path: path,
+        kind: SftpEntryKind.file,
+        size: bytes.length,
+      );
+    }
+    return null;
+  }
+
+  @override
   Future<String> resolve(String path) async => path == '.' ? home : path;
 
   @override
@@ -385,7 +424,7 @@ class FakeSftpSession implements SftpSession {
     String path, {
     void Function(int bytesRead, int? total)? onProgress,
   }) async {
-    final bytes = Uint8List.fromList([1, 2, 3]);
+    final bytes = files[path] ?? Uint8List.fromList([1, 2, 3]);
     onProgress?.call(bytes.length, bytes.length);
     return bytes;
   }

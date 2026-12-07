@@ -86,4 +86,31 @@ void main() {
       );
     });
   });
+
+  group('normalizePosixPath', () {
+    test('returns empty string for empty, whitespace, or non-absolute paths', () {
+      expect(normalizePosixPath(''), '');
+      expect(normalizePosixPath('   '), '');
+      expect(normalizePosixPath('foo/bar'), '');
+      expect(normalizePosixPath('./foo'), '');
+      expect(normalizePosixPath('../foo'), '');
+      expect(normalizePosixPath('~/foo'), '');
+    });
+
+    test('normalizes root, repeated slashes, and dot segments', () {
+      expect(normalizePosixPath('/'), '/');
+      expect(normalizePosixPath('///'), '/');
+      expect(normalizePosixPath('/././'), '/');
+      expect(normalizePosixPath('  /home//dev/./docs/  '), '/home/dev/docs');
+    });
+
+    test('resolves parent segments and clamps at root', () {
+      expect(
+        normalizePosixPath('/home/dev/project/../other/./file.dart/'),
+        '/home/dev/other/file.dart',
+      );
+      expect(normalizePosixPath('/../../etc/hosts'), '/etc/hosts');
+      expect(normalizePosixPath('/a/b/../../../..'), '/');
+    });
+  });
 }

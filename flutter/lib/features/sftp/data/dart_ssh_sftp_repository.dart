@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/core/ssh/ssh_client_factory.dart';
 import 'package:conduit/core/ssh/ssh_error_formatter.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
@@ -68,6 +69,23 @@ class DartSshSftpSession implements SftpSession {
       return a.name.toLowerCase().compareTo(b.name.toLowerCase());
     });
     return entries;
+  }
+
+  @override
+  Future<SftpEntry?> stat(String path) async {
+    final SftpFileAttrs attr;
+    try {
+      // Follows symlinks by default (`followLink: true`).
+      attr = await sftp.stat(path);
+    } on SftpStatusError catch (error) {
+      if (error.code == SftpStatusCode.noSuchFile ||
+          error.code == SftpStatusCode.permissionDenied ||
+          error.code == SftpStatusCode.failure) {
+        return null;
+      }
+      rethrow;
+    }
+    return _entryFromAttrs(name: baseName(path), path: path, attr: attr);
   }
 
   @override
@@ -150,7 +168,18 @@ class DartSshSftpSession implements SftpSession {
   }
 
   SftpEntry _toEntry(String parent, SftpName name) {
-    final attr = name.attr;
+    return _entryFromAttrs(
+      name: name.filename,
+      path: _join(parent, name.filename),
+      attr: name.attr,
+    );
+  }
+
+  SftpEntry _entryFromAttrs({
+    required String name,
+    required String path,
+    required SftpFileAttrs attr,
+  }) {
     final kind = switch (attr.type) {
       SftpFileType.directory => SftpEntryKind.directory,
       SftpFileType.regularFile => SftpEntryKind.file,
@@ -159,8 +188,8 @@ class DartSshSftpSession implements SftpSession {
     };
     final modifyTime = attr.modifyTime;
     return SftpEntry(
-      name: name.filename,
-      path: _join(parent, name.filename),
+      name: name,
+      path: path,
       kind: kind,
       size: attr.size,
       modifiedAt: modifyTime == null

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/core/platform/external_url_opener.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
@@ -11,6 +12,7 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
+import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -19,6 +21,7 @@ import 'package:conduit/features/terminal/presentation/terminal_workspace_contro
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
@@ -116,6 +119,9 @@ class _TerminalPageState extends State<TerminalPage> {
   // Last (nodeId, cwd) recorded into recent folders, so 3s state polls don't
   // redundantly re-run persistence.
   String? _lastRecordedFolderKey;
+  // Monotonic counter incremented on every terminal tap and session/tab switch
+  // so stale in-flight SFTP stat lookups are discarded.
+  int _tapResolutionGeneration = 0;
 
   @override
   void initState() {
@@ -210,6 +216,9 @@ class _TerminalPageState extends State<TerminalPage> {
     }
     final scopeChanged = _lastScopeKey != null && scopeKey != _lastScopeKey;
     _lastScopeKey = scopeKey;
+    if (scopeChanged || active != _focusedSession) {
+      _tapResolutionGeneration += 1;
+    }
     final snapRequested = _takePendingSnapToBottom(active);
     if (scopeChanged || snapRequested) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -288,6 +297,76 @@ class _TerminalPageState extends State<TerminalPage> {
       return;
     }
     showTunnToast(context, 'URL copied');
+  }
+
+  /// A tap landed on an OSC 8 `file://` hyperlink or plain-text POSIX path in
+  /// the terminal. Verifies that the target exists on the remote node via SFTP
+  /// `stat` and presents a confirmation sheet to open it, browse its folder, or
+  /// copy its absolute path.
+  Future<void> _handleTerminalFilePathTap(
+    TerminalSessionController session,
+    TerminalFilePathTarget target,
+  ) async {
+    final generation = ++_tapResolutionGeneration;
+    if (!session.isConnected) {
+      if (target.fromOsc8 && mounted) {
+        showTunnToast(context, 'Not connected');
+      }
+      return;
+    }
+    final ResolvedTerminalFile? resolved;
+    try {
+      resolved = await resolveTerminalFilePath(
+        target: target,
+        filesCache: session.filesCache,
+        cwd: session.cwd,
+      );
+    } catch (_) {
+      if (target.fromOsc8 &&
+          mounted &&
+          generation == _tapResolutionGeneration &&
+          widget.workspace.activeSession == session) {
+        showTunnToast(context, 'Could not inspect file');
+      }
+      return;
+    }
+    if (!mounted ||
+        generation != _tapResolutionGeneration ||
+        widget.workspace.activeSession != session) {
+      return;
+    }
+    if (resolved == null) {
+      if (target.fromOsc8) {
+        showTunnToast(context, 'File not found');
+      }
+      return;
+    }
+    final action = await showModalBottomSheet<_TerminalFileAction>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => _TerminalFileSheet(resolved: resolved!),
+    );
+    if (!mounted || action == null) {
+      return;
+    }
+    switch (action) {
+      case _TerminalFileAction.copy:
+        await Clipboard.setData(ClipboardData(text: resolved.entry.path));
+        if (!mounted) {
+          return;
+        }
+        showTunnToast(context, 'Path copied');
+      case _TerminalFileAction.openFolder:
+        final dir = resolved.entry.isDirectory
+            ? resolved.entry.path
+            : dirName(resolved.entry.path);
+        await _openFilesPanel(
+          session,
+          initialDirectory: dir.isEmpty ? '/' : dir,
+        );
+      case _TerminalFileAction.open:
+        await _openFilesPanel(session, initialFile: resolved.entry.path);
+    }
   }
 
   /// The header's input-line toggle: shows the Input line when it is hidden,
@@ -463,13 +542,19 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusTerminalIfDirect();
   }
 
-  Future<void> _openFilesPanel(TerminalSessionController session) async {
+  Future<void> _openFilesPanel(
+    TerminalSessionController session, {
+    String? initialDirectory,
+    String? initialFile,
+  }) async {
     String? openTabDir;
     await showTerminalFilesPanel(
       context: context,
       session: session,
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
+      initialDirectory: initialDirectory,
+      initialFile: initialFile,
       onOpenLink: widget.onOpenBrowserUrl == null
           ? null
           : _handleTerminalUrlTap,
@@ -524,6 +609,7 @@ class _TerminalPageState extends State<TerminalPage> {
                 scrollController: _terminalScrollController,
                 readOnly: inputLineActive,
                 onTapTerminal: () {
+                  _tapResolutionGeneration += 1;
                   activeSession.notifyFocus();
                   if (inputLineActive) {
                     _dismissKeyboard();
@@ -532,6 +618,8 @@ class _TerminalPageState extends State<TerminalPage> {
                 onTapUrl: widget.onOpenBrowserUrl == null
                     ? null
                     : _handleTerminalUrlTap,
+                onTapFilePath: (target) =>
+                    unawaited(_handleTerminalFilePathTap(activeSession, target)),
               ),
             ),
             switch (resolveTerminalOverlayState(activeSession)) {
@@ -705,6 +793,142 @@ class _TerminalPageState extends State<TerminalPage> {
 
 /// What the user chose in [_TerminalUrlSheet].
 enum _TerminalUrlAction { open, copy }
+
+/// What the user chose in [_TerminalFileSheet].
+enum _TerminalFileAction { open, openFolder, copy }
+
+/// Compact confirmation shown when a terminal tap lands on an existing remote
+/// file or directory.
+class _TerminalFileSheet extends StatelessWidget {
+  const _TerminalFileSheet({required this.resolved});
+
+  final ResolvedTerminalFile resolved;
+
+  IconData _iconFor(String name) {
+    if (resolved.entry.isDirectory) {
+      return Icons.folder_rounded;
+    }
+    return switch (terminalFileKind(name)) {
+      TerminalFileKind.image => Icons.image_outlined,
+      TerminalFileKind.markdown => Icons.description_outlined,
+      TerminalFileKind.text => Icons.insert_drive_file_outlined,
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final name = baseName(resolved.entry.path);
+    final pathLabel = resolved.line != null
+        ? '${resolved.displayPath}:${resolved.line}'
+        : resolved.displayPath;
+    final compactStyle = OutlinedButton.styleFrom(
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      minimumSize: const Size(0, 40),
+    );
+    final compactPrimaryStyle = FilledButton.styleFrom(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      minimumSize: const Size(0, 40),
+    );
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(_iconFor(name), size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    name,
+                    style: theme.textTheme.titleMedium,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              pathLabel,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontFamily: 'monospace',
+              ),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 16),
+            if (resolved.entry.isDirectory)
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () =>
+                        Navigator.of(context).pop(_TerminalFileAction.copy),
+                    icon: const Icon(Icons.copy_outlined),
+                    label: const Text('Copy'),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => Navigator.of(
+                        context,
+                      ).pop(_TerminalFileAction.openFolder),
+                      icon: const Icon(Icons.folder_open_rounded),
+                      label: const Text(
+                        'Open folder',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    style: compactStyle,
+                    onPressed: () =>
+                        Navigator.of(context).pop(_TerminalFileAction.copy),
+                    icon: const Icon(Icons.copy_outlined, size: 18),
+                    label: const Text('Copy'),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    style: compactStyle,
+                    onPressed: () => Navigator.of(
+                      context,
+                    ).pop(_TerminalFileAction.openFolder),
+                    icon: const Icon(Icons.folder_open_outlined, size: 18),
+                    label: const Text('Folder'),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.icon(
+                      style: compactPrimaryStyle,
+                      onPressed: () =>
+                          Navigator.of(context).pop(_TerminalFileAction.open),
+                      icon: const Icon(Icons.open_in_new, size: 18),
+                      label: const Text(
+                        'Open',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// Compact confirmation shown when a terminal tap lands on a URL.
 class _TerminalUrlSheet extends StatelessWidget {

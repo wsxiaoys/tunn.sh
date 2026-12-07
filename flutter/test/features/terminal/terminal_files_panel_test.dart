@@ -30,6 +30,9 @@ Future<void> _pumpPanel(
   double width = 400,
   double height = 700,
   TerminalFilesTab tab = TerminalFilesTab.browse,
+  String? initialDirectory,
+  String? initialFile,
+  bool settle = true,
   ValueChanged<String>? onOpenNewTabInDirectory,
   ValueChanged<String>? onInsertPath,
 }) async {
@@ -46,6 +49,8 @@ Future<void> _pumpPanel(
               palette: AppPalette.catppuccin,
               brightness: Brightness.dark,
               initialTab: tab,
+              initialDirectory: initialDirectory,
+              initialFile: initialFile,
               onOpenNewTabInDirectory: onOpenNewTabInDirectory,
               onInsertPath: onInsertPath,
             ),
@@ -54,7 +59,11 @@ Future<void> _pumpPanel(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+  }
 }
 
 Future<void> _pumpViewer(
@@ -919,6 +928,126 @@ void main() {
       expect(find.textContaining('Not connected to a node.'), findsNothing);
     });
   });
+
+  group('initialDirectory and initialFile', () {
+    testWidgets('initialDirectory overrides session cwd in Browse tab', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(
+        home: '/home/dev',
+        tree: {
+          '/home/dev': [_dir('/home/dev/project', 'project')],
+          '/home/dev/project': [_file('/home/dev/project/a.txt', 'a.txt')],
+          '/var/log': [_file('/var/log/app.log', 'app.log')],
+        },
+      );
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: '/home/dev/project',
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(
+        tester,
+        session: session,
+        initialDirectory: '/var/log',
+      );
+
+      expect(find.text('/var/log'), findsOneWidget);
+      expect(find.text('app.log'), findsOneWidget);
+      expect(find.text('a.txt'), findsNothing);
+    });
+
+    testWidgets(
+      'initialFile shows loading without flashing Browse, opens viewer, and Back lists parent',
+      (tester) async {
+        final gate = Completer<SftpSession>();
+        final sftp = _FakeSftp(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/docs': [
+              _file('/home/dev/docs/guide.txt', 'guide.txt'),
+              _file('/home/dev/docs/other.txt', 'other.txt'),
+            ],
+          },
+          files: {
+            '/home/dev/docs/guide.txt': Uint8List.fromList(
+              utf8.encode('hello from guide'),
+            ),
+          },
+        );
+        final session = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: '/home/dev',
+          openSftpGate: gate.future,
+        );
+        addTearDown(session.dispose);
+
+        await _pumpPanel(
+          tester,
+          session: session,
+          initialFile: '/home/dev/docs/guide.txt',
+          settle: false,
+        );
+
+        // Before SFTP attaches, never flash the Browse tab bar or list.
+        expect(find.text('Browse'), findsNothing);
+        expect(find.byType(TerminalFileViewer), findsNothing);
+
+        gate.complete(sftp);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.text('guide.txt'), findsOneWidget);
+        expect(find.textContaining('hello from guide'), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalFileViewer), findsNothing);
+        expect(find.text('/home/dev/docs'), findsOneWidget);
+        expect(find.text('other.txt'), findsOneWidget);
+      },
+    );
+
+    testWidgets('initialFile on a dotfile enables hidden files for Back', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(
+        home: '/home/dev',
+        tree: {
+          '/home/dev/project': [
+            _file('/home/dev/project/.env', '.env'),
+            _file('/home/dev/project/README.md', 'README.md'),
+          ],
+        },
+        files: {
+          '/home/dev/project/.env': Uint8List.fromList(utf8.encode('KEY=val')),
+        },
+      );
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: '/home/dev',
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(
+        tester,
+        session: session,
+        initialFile: '/home/dev/project/.env',
+      );
+
+      expect(find.byType(TerminalFileViewer), findsOneWidget);
+      expect(find.text('.env'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+
+      // Hidden files were auto-enabled so the opened dotfile is visible.
+      expect(find.text('.env'), findsOneWidget);
+      expect(find.text('README.md'), findsOneWidget);
+    });
+  });
 }
 
 class _FakeFilesSession extends TerminalSessionController {
@@ -931,12 +1060,14 @@ class _FakeFilesSession extends TerminalSessionController {
     this.pendingExec = const {},
     this.connected = true,
     this.openSftpFailures = 0,
+    this.openSftpGate,
   }) : super(
          host: buildHost('files'),
          repository: NoNetworkTerminalRepository(),
        );
 
   final SftpSession sftp;
+  final Future<SftpSession>? openSftpGate;
   final String? cwdValue;
   final String muxerValue;
   final Map<String, ExecOutput> execResults;
@@ -977,6 +1108,10 @@ class _FakeFilesSession extends TerminalSessionController {
     if (openSftpFailures > 0) {
       openSftpFailures -= 1;
       throw const AppFailure('Not connected to a node.');
+    }
+    final gate = openSftpGate;
+    if (gate != null) {
+      return gate;
     }
     return sftp;
   }
@@ -1040,6 +1175,34 @@ class _FakeSftp implements SftpSession {
       throw StateError('No such directory: $path');
     }
     return List.of(entries);
+  }
+
+  @override
+  Future<SftpEntry?> stat(String path) async {
+    if (tree.containsKey(path)) {
+      return SftpEntry(
+        name: path == '/' ? '/' : path.split('/').last,
+        path: path,
+        kind: SftpEntryKind.directory,
+      );
+    }
+    for (final entries in tree.values) {
+      for (final entry in entries) {
+        if (entry.path == path) {
+          return entry;
+        }
+      }
+    }
+    final bytes = files[path];
+    if (bytes != null) {
+      return SftpEntry(
+        name: path == '/' ? '/' : path.split('/').last,
+        path: path,
+        kind: SftpEntryKind.file,
+        size: bytes.length,
+      );
+    }
+    return null;
   }
 
   @override

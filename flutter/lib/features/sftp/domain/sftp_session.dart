@@ -5,6 +5,10 @@ import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 abstract class SftpSession {
   Future<List<SftpEntry>> list(String path);
 
+  /// Inspects [path] (following symlinks) and returns its entry metadata, or
+  /// null when the path does not exist or cannot be stat'd.
+  Future<SftpEntry?> stat(String path);
+
   Future<String> resolve(String path);
 
   Future<Uint8List> read(

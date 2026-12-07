@@ -18,6 +18,7 @@ class TerminalSurface extends StatefulWidget {
     this.readOnly = false,
     this.onTapTerminal,
     this.onTapUrl,
+    this.onTapFilePath,
     super.key,
   });
 
@@ -40,8 +41,13 @@ class TerminalSurface extends StatefulWidget {
   final VoidCallback? onTapTerminal;
 
   /// Invoked with an `http://` / `https://` URL printed under the tapped cell,
-  /// when a tap lands on one. Null disables link detection.
+  /// when a tap lands on one. Null disables URL detection.
   final ValueChanged<String>? onTapUrl;
+
+  /// Invoked with a remote file or directory path printed under the tapped cell
+  /// (from an OSC 8 `file://` link or plain text). Null disables file-path
+  /// detection.
+  final ValueChanged<TerminalFilePathTarget>? onTapFilePath;
 
   @override
   State<TerminalSurface> createState() => _TerminalSurfaceState();
@@ -134,21 +140,37 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
 
   void _handleTapUp(TapUpDetails details, CellOffset cellOffset) {
     // A tap always keeps its existing job (e.g. dismissing the soft keyboard in
-    // Input line mode); link detection is additive.
+    // Input line mode); link and file-path detection is additive.
     widget.onTapTerminal?.call();
-    if (widget.onTapUrl != null) {
-      final url = extractTerminalUrlAt(widget.session.terminal, cellOffset);
-      if (url != null) {
-        widget.onTapUrl!(url);
+    if (widget.onTapUrl != null || widget.onTapFilePath != null) {
+      final target = extractTerminalTapTargetAt(
+        widget.session.terminal,
+        cellOffset,
+      );
+      switch (target) {
+        case TerminalUrlTarget(:final url):
+          widget.onTapUrl?.call(url);
+        case TerminalFilePathTarget():
+          widget.onTapFilePath?.call(target);
+        case null:
+          break;
       }
     }
   }
 
-  /// A tap on a link is the app's, not the pane's: it must not also reach a
-  /// mouse-reporting program as a click, or the program (herdr, a TUI) opens
-  /// the same link on the node's own host.
+  /// A tap on a link or file path is the app's, not the pane's: it must not
+  /// also reach a mouse-reporting program as a click, or the program (herdr, a
+  /// TUI) opens the same target on the node's own host.
   bool _reservesTap(CellOffset cellOffset) {
-    return extractTerminalUrlAt(widget.session.terminal, cellOffset) != null;
+    final target = extractTerminalTapTargetAt(
+      widget.session.terminal,
+      cellOffset,
+    );
+    return switch (target) {
+      TerminalUrlTarget() => widget.onTapUrl != null,
+      TerminalFilePathTarget() => widget.onTapFilePath != null,
+      null => false,
+    };
   }
 
   @override
@@ -177,10 +199,15 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
                   !widget.session.isActiveTabBlocked,
               readOnly: widget.readOnly,
               onTapUp:
-                  (widget.onTapTerminal == null && widget.onTapUrl == null)
+                  (widget.onTapTerminal == null &&
+                      widget.onTapUrl == null &&
+                      widget.onTapFilePath == null)
                   ? null
                   : _handleTapUp,
-              reservesTap: widget.onTapUrl == null ? null : _reservesTap,
+              reservesTap:
+                  (widget.onTapUrl == null && widget.onTapFilePath == null)
+                  ? null
+                  : _reservesTap,
               deleteDetection: true,
               keyboardType: TextInputType.visiblePassword,
               theme: terminalTheme,

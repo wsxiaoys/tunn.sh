@@ -88,6 +88,30 @@ String normalizeFolderPath(String path) {
   return trimmed;
 }
 
+/// Normalizes an absolute POSIX [path]: trims whitespace, collapses repeated
+/// slashes and `.` segments, and resolves `..` segments (clamping at `/`).
+/// Returns `''` when [path] is empty or does not start with `/`.
+String normalizePosixPath(String path) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty || !trimmed.startsWith('/')) {
+    return '';
+  }
+  final segments = <String>[];
+  for (final segment in trimmed.split('/')) {
+    if (segment.isEmpty || segment == '.') {
+      continue;
+    }
+    if (segment == '..') {
+      if (segments.isNotEmpty) {
+        segments.removeLast();
+      }
+      continue;
+    }
+    segments.add(segment);
+  }
+  return segments.isEmpty ? '/' : '/${segments.join('/')}';
+}
+
 /// Expands a leading `~` or `~/` using [home] and normalizes trailing slashes.
 /// Returns the trimmed input unchanged when [home] is empty or [input] does not
 /// start with `~`.

@@ -1,0 +1,181 @@
+import 'package:conduit/features/sftp/domain/sftp_entry.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
+import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+SftpEntry _file(String path, String name, {int size = 12}) =>
+    SftpEntry(name: name, path: path, kind: SftpEntryKind.file, size: size);
+
+SftpEntry _dir(String path, String name) =>
+    SftpEntry(name: name, path: path, kind: SftpEntryKind.directory);
+
+void main() {
+  group('resolveTerminalFilePath', () {
+    test('expands tilde paths via home, normalizes .., and formats displayPath', () async {
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          '/home/dev': [_dir('/home/dev/docs', 'docs')],
+          '/home/dev/docs': [_file('/home/dev/docs/notes.md', 'notes.md')],
+        },
+      );
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+      );
+
+      final resolved = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: '~/other/../docs/./notes.md',
+          fromOsc8: false,
+          line: 14,
+          column: 3,
+        ),
+        filesCache: cache,
+      );
+
+      expect(resolved, isNotNull);
+      expect(resolved!.entry.path, '/home/dev/docs/notes.md');
+      expect(resolved.displayPath, '~/docs/notes.md');
+      expect(resolved.line, 14);
+      expect(resolved.column, 3);
+      expect(sftp.statCalls, ['/home/dev/docs/notes.md']);
+    });
+
+    test('normalizes absolute paths directly without resolving home first', () async {
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          '/etc': [_file('/etc/hosts', 'hosts')],
+        },
+      );
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+      );
+
+      final resolved = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: '/etc/sub/../hosts',
+          fromOsc8: true,
+        ),
+        filesCache: cache,
+      );
+
+      expect(resolved, isNotNull);
+      expect(resolved!.entry.path, '/etc/hosts');
+      expect(resolved.displayPath, '/etc/hosts');
+    });
+
+    test('resolves relative paths from cwd and falls back to cached git repo root', () async {
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          '/home/dev/repo': [_dir('/home/dev/repo/flutter', 'flutter')],
+          '/home/dev/repo/flutter': [
+            _file('/home/dev/repo/flutter/pubspec.yaml', 'pubspec.yaml'),
+          ],
+          '/home/dev/repo/docs': [
+            _file('/home/dev/repo/docs/guide.md', 'guide.md'),
+          ],
+        },
+      );
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(
+          stdout: '/home/dev/repo\u0000## main\u0000',
+          stderr: '',
+          exitCode: 0,
+        ),
+      );
+      // Warm home and git status for the subdirectory cwd.
+      await cache.resolveHome();
+      await cache.loadGitStatus('/home/dev/repo/flutter');
+
+      // 1) Found directly under cwd.
+      final inCwd = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: './pubspec.yaml',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+        cwd: '/home/dev/repo/flutter',
+      );
+      expect(inCwd?.entry.path, '/home/dev/repo/flutter/pubspec.yaml');
+      expect(inCwd?.displayPath, '~/repo/flutter/pubspec.yaml');
+
+      // 2) Missed under cwd, found via cached repo root.
+      sftp.statCalls.clear();
+      final inRepo = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: 'docs/guide.md',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+        cwd: '/home/dev/repo/flutter',
+      );
+      expect(inRepo?.entry.path, '/home/dev/repo/docs/guide.md');
+      expect(inRepo?.displayPath, '~/repo/docs/guide.md');
+      expect(sftp.statCalls, [
+        '/home/dev/repo/flutter/docs/guide.md',
+        '/home/dev/repo/docs/guide.md',
+      ]);
+    });
+
+    test('falls back to home for relative paths when cwd is unavailable', () async {
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {
+          '/home/dev/notes': [_file('/home/dev/notes/todo.md', 'todo.md')],
+        },
+      );
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+      );
+
+      final resolved = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: 'notes/todo.md',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+      );
+
+      expect(resolved?.entry.path, '/home/dev/notes/todo.md');
+      expect(resolved?.displayPath, '~/notes/todo.md');
+    });
+
+    test('never caches negative stat hits so newly created files are found', () async {
+      final tree = <String, List<SftpEntry>>{'/tmp': []};
+      final sftp = FakeSftpSession(home: '/home/dev', tree: tree);
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1),
+      );
+
+      final first = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: '/tmp/fresh.png',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+      );
+      expect(first, isNull);
+
+      tree['/tmp']!.add(_file('/tmp/fresh.png', 'fresh.png'));
+      final second = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: '/tmp/fresh.png',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+      );
+      expect(second?.entry.path, '/tmp/fresh.png');
+    });
+  });
+}
