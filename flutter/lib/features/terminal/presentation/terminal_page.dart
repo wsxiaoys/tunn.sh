@@ -12,6 +12,7 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/terminal/domain/compose_draft_store.dart';
+import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -20,9 +21,10 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_file_sheet.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
@@ -30,6 +32,7 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.
 import 'package:conduit/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -490,10 +493,10 @@ class _TerminalPageState extends State<TerminalPage>
     final resolvedUrl = inApp
         ? rewriteLoopbackForNode(rawUrl, nodeName)
         : rawUrl;
-    final action = await showModalBottomSheet<_TerminalUrlAction>(
+    final action = await showModalBottomSheet<TerminalUrlAction>(
       context: context,
       showDragHandle: true,
-      builder: (context) => _TerminalUrlSheet(
+      builder: (context) => TerminalUrlSheet(
         url: resolvedUrl,
         rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
         external: !inApp,
@@ -502,7 +505,7 @@ class _TerminalPageState extends State<TerminalPage>
     if (!mounted || action == null) {
       return;
     }
-    if (action == _TerminalUrlAction.open) {
+    if (action == TerminalUrlAction.open) {
       if (inApp) {
         onOpenBrowserUrl(resolvedUrl);
         return;
@@ -570,7 +573,7 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
 
-    final _TerminalFileSheetResult? result;
+    final TerminalFileSheetResult? result;
     if (target.fromOsc8) {
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) {
         return;
@@ -581,10 +584,10 @@ class _TerminalPageState extends State<TerminalPage>
         cwd: session.cwd,
       );
       if (cached != null) {
-        result = await showModalBottomSheet<_TerminalFileSheetResult>(
+        result = await showModalBottomSheet<TerminalFileSheetResult>(
           context: context,
           showDragHandle: true,
-          builder: (context) => _TerminalFileSheet(resolved: cached),
+          builder: (context) => TerminalFileSheet(resolved: cached),
         );
       } else {
         final home = session.filesCache.peekHome;
@@ -600,15 +603,15 @@ class _TerminalPageState extends State<TerminalPage>
           target: target,
           filesCache: session.filesCache,
           cwd: session.cwd,
-        ).then<_TerminalFileResolutionOutcome>(
+        ).then<TerminalFileResolutionOutcome>(
           (resolved) => (resolved: resolved, error: null),
           onError: (Object error, StackTrace _) =>
               (resolved: null, error: error),
         );
-        result = await showModalBottomSheet<_TerminalFileSheetResult>(
+        result = await showModalBottomSheet<TerminalFileSheetResult>(
           context: context,
           showDragHandle: true,
-          builder: (context) => _TerminalFileSheet(
+          builder: (context) => TerminalFileSheet(
             initialTarget: target,
             initialPath: initialPath,
             initialDisplayPath: initialDisplayPath,
@@ -634,10 +637,10 @@ class _TerminalPageState extends State<TerminalPage>
           resolved == null) {
         return;
       }
-      result = await showModalBottomSheet<_TerminalFileSheetResult>(
+      result = await showModalBottomSheet<TerminalFileSheetResult>(
         context: context,
         showDragHandle: true,
-        builder: (context) => _TerminalFileSheet(resolved: resolved!),
+        builder: (context) => TerminalFileSheet(resolved: resolved!),
       );
     }
 
@@ -645,19 +648,19 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
     switch (result.kind) {
-      case _TerminalFileActionKind.copy:
+      case TerminalFileActionKind.copy:
         await Clipboard.setData(ClipboardData(text: result.path));
         if (!mounted) {
           return;
         }
         showTunnToast(context, 'Path copied');
-      case _TerminalFileActionKind.openFolder:
+      case TerminalFileActionKind.openFolder:
         final dir = result.isDirectory ? result.path : dirName(result.path);
         await _openFilesPanel(
           session,
           initialDirectory: dir.isEmpty ? '/' : dir,
         );
-      case _TerminalFileActionKind.open:
+      case TerminalFileActionKind.open:
         await _openFilesPanel(session, initialFile: result.path);
     }
   }
@@ -987,7 +990,7 @@ class _TerminalPageState extends State<TerminalPage>
         ),
       ),
       if (inputLineActive)
-        _ComposeInputBar(
+        TerminalComposeInputBar(
           palette: palette,
           brightness: brightness,
           controller: _composeController,
@@ -1098,580 +1101,4 @@ class _TerminalPageState extends State<TerminalPage>
       },
     );
   }
-}
-
-/// What the user chose in [_TerminalUrlSheet].
-enum _TerminalUrlAction { open, copy }
-
-/// What the user chose in [_TerminalFileSheet].
-enum _TerminalFileActionKind { open, openFolder, copy }
-
-class _TerminalFileSheetResult {
-  const _TerminalFileSheetResult({
-    required this.kind,
-    required this.path,
-    this.isDirectory = false,
-  });
-
-  final _TerminalFileActionKind kind;
-  final String path;
-  final bool isDirectory;
-}
-
-typedef _TerminalFileResolutionOutcome = ({
-  ResolvedTerminalFile? resolved,
-  Object? error,
-});
-
-/// Compact confirmation shown when a terminal tap lands on a remote file or
-/// directory. Supports both an already-resolved entry and a pending OSC 8
-/// `file://` resolution so the sheet opens immediately while `stat` runs.
-class _TerminalFileSheet extends StatefulWidget {
-  const _TerminalFileSheet({
-    this.resolved,
-    this.initialTarget,
-    this.initialPath,
-    this.initialDisplayPath,
-    this.resolution,
-  }) : assert(
-         resolved != null ||
-             (initialTarget != null &&
-                 initialPath != null &&
-                 initialDisplayPath != null &&
-                 resolution != null),
-       );
-
-  final ResolvedTerminalFile? resolved;
-  final TerminalFilePathTarget? initialTarget;
-  final String? initialPath;
-  final String? initialDisplayPath;
-  final Future<_TerminalFileResolutionOutcome>? resolution;
-
-  @override
-  State<_TerminalFileSheet> createState() => _TerminalFileSheetState();
-}
-
-class _TerminalFileSheetState extends State<_TerminalFileSheet> {
-  ResolvedTerminalFile? _resolved;
-  bool _pending = false;
-  String? _statusMessage;
-
-  @override
-  void initState() {
-    super.initState();
-    _resolved = widget.resolved;
-    final resolution = widget.resolution;
-    if (_resolved == null && resolution != null) {
-      _pending = true;
-      unawaited(
-        resolution.then((outcome) {
-          if (!mounted) {
-            return;
-          }
-          setState(() {
-            _pending = false;
-            _resolved = outcome.resolved;
-            if (outcome.error != null) {
-              _statusMessage = 'Could not inspect file';
-            } else if (outcome.resolved == null) {
-              _statusMessage = 'File not found on node';
-            }
-          });
-        }),
-      );
-    }
-  }
-
-  IconData _iconFor(String name, {required bool isDirectory}) {
-    if (isDirectory) {
-      return Icons.folder_rounded;
-    }
-    return switch (terminalFileKind(name)) {
-      TerminalFileKind.image => Icons.image_outlined,
-      TerminalFileKind.markdown => Icons.description_outlined,
-      TerminalFileKind.text => Icons.insert_drive_file_outlined,
-    };
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final resolved = _resolved;
-    final currentPath = resolved?.entry.path ?? widget.initialPath!;
-    final currentDisplayPath =
-        resolved?.displayPath ?? widget.initialDisplayPath!;
-    final currentLine = resolved?.line ?? widget.initialTarget?.line;
-    final isDirectory = resolved?.entry.isDirectory ?? false;
-    final name = baseName(currentPath);
-    final pathLabel = currentLine != null
-        ? '$currentDisplayPath:$currentLine'
-        : currentDisplayPath;
-    final compactStyle = OutlinedButton.styleFrom(
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      minimumSize: const Size(0, 40),
-    );
-    final compactPrimaryStyle = FilledButton.styleFrom(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      minimumSize: const Size(0, 40),
-    );
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Icon(_iconFor(name, isDirectory: isDirectory), size: 20),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    name,
-                    style: theme.textTheme.titleMedium,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              pathLabel,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                fontFamily: 'monospace',
-              ),
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-            ),
-            if (_statusMessage != null) ...[
-              const SizedBox(height: 6),
-              Text(
-                _statusMessage!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.hintColor,
-                ),
-              ),
-            ],
-            const SizedBox(height: 16),
-            if (_pending)
-              Row(
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: () => Navigator.of(context).pop(
-                      _TerminalFileSheetResult(
-                        kind: _TerminalFileActionKind.copy,
-                        path: currentPath,
-                      ),
-                    ),
-                    icon: const Icon(Icons.copy_outlined),
-                    label: const Text('Copy'),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: null,
-                      icon: const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                      label: const Text(
-                        'Checking…',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ),
-                ],
-              )
-            else if (resolved == null)
-              Row(
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: () => Navigator.of(context).pop(
-                      _TerminalFileSheetResult(
-                        kind: _TerminalFileActionKind.copy,
-                        path: currentPath,
-                      ),
-                    ),
-                    icon: const Icon(Icons.copy_outlined),
-                    label: const Text('Copy'),
-                  ),
-                  const SizedBox(width: 12),
-                  const Expanded(
-                    child: FilledButton(
-                      onPressed: null,
-                      child: Text(
-                        'Unavailable',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ),
-                ],
-              )
-            else if (isDirectory)
-              Row(
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: () => Navigator.of(context).pop(
-                      _TerminalFileSheetResult(
-                        kind: _TerminalFileActionKind.copy,
-                        path: resolved.entry.path,
-                        isDirectory: true,
-                      ),
-                    ),
-                    icon: const Icon(Icons.copy_outlined),
-                    label: const Text('Copy'),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: () => Navigator.of(context).pop(
-                        _TerminalFileSheetResult(
-                          kind: _TerminalFileActionKind.openFolder,
-                          path: resolved.entry.path,
-                          isDirectory: true,
-                        ),
-                      ),
-                      icon: const Icon(Icons.folder_open_outlined),
-                      label: const Text(
-                        'Open folder',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ),
-                ],
-              )
-            else
-              Row(
-                children: [
-                  OutlinedButton.icon(
-                    style: compactStyle,
-                    onPressed: () => Navigator.of(context).pop(
-                      _TerminalFileSheetResult(
-                        kind: _TerminalFileActionKind.copy,
-                        path: resolved.entry.path,
-                      ),
-                    ),
-                    icon: const Icon(Icons.copy_outlined, size: 18),
-                    label: const Text('Copy'),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    style: compactStyle,
-                    onPressed: () => Navigator.of(context).pop(
-                      _TerminalFileSheetResult(
-                        kind: _TerminalFileActionKind.openFolder,
-                        path: resolved.entry.path,
-                      ),
-                    ),
-                    icon: const Icon(Icons.folder_open_outlined, size: 18),
-                    label: const Text('Folder'),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: FilledButton.icon(
-                      style: compactPrimaryStyle,
-                      onPressed: () => Navigator.of(context).pop(
-                        _TerminalFileSheetResult(
-                          kind: _TerminalFileActionKind.open,
-                          path: resolved.entry.path,
-                        ),
-                      ),
-                      icon: const Icon(Icons.open_in_new, size: 18),
-                      label: const Text(
-                        'Open',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Compact confirmation shown when a terminal tap lands on a URL.
-class _TerminalUrlSheet extends StatelessWidget {
-  const _TerminalUrlSheet({
-    required this.url,
-    this.rewrittenFrom,
-    this.external = false,
-  });
-
-  final String url;
-
-  /// True when the primary action leaves the app for the system browser;
-  /// false when it opens the in-app Browser through the room.
-  final bool external;
-
-  /// The URL as printed in the terminal, when it differed — a loopback host
-  /// rewritten to the node's room name. Null when no rewrite happened.
-  final String? rewrittenFrom;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text('Open link', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 8),
-            Text(
-              url,
-              style: theme.textTheme.bodyMedium,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-            ),
-            if (rewrittenFrom != null) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Rewritten from $rewrittenFrom',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.hintColor,
-                ),
-              ),
-            ],
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                // `Copy` is sized to its own content, so the primary
-                // `Open in Browser` action keeps the rest of the row and stays
-                // on one line at a phone width.
-                OutlinedButton.icon(
-                  onPressed: () =>
-                      Navigator.of(context).pop(_TerminalUrlAction.copy),
-                  icon: const Icon(Icons.copy_outlined),
-                  label: const Text('Copy'),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: () =>
-                        Navigator.of(context).pop(_TerminalUrlAction.open),
-                    icon: Icon(external ? Icons.launch : Icons.open_in_new),
-                    label: Text(
-                      external ? 'Open' : 'Open in Browser',
-                      maxLines: 1,
-                      softWrap: false,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ComposeInputBar extends StatefulWidget {
-  const _ComposeInputBar({
-    required this.palette,
-    required this.brightness,
-    required this.controller,
-    required this.onSend,
-    required this.onInsert,
-    required this.modifiersArmed,
-    required this.onModifierChord,
-  });
-
-  final AppPalette palette;
-  final Brightness brightness;
-
-  /// Owned by [_TerminalPageState] so the unsent draft survives Input line
-  /// toggles and external path insertions can update the field directly.
-  final TextEditingController controller;
-
-  /// Submits [text] as a line: the caller appends Enter.
-  final ValueChanged<String> onSend;
-
-  /// Sends [text] verbatim with no trailing Enter so it can be completed first
-  /// (Web mobile's "Insert without Enter").
-  final ValueChanged<String> onInsert;
-
-  /// Whether a sticky Ctrl/Alt is latched in the key bar. When true, the next
-  /// typed character is a chord for the shell, not text (Web mobile parity).
-  final bool Function() modifiersArmed;
-
-  /// Sends one typed character as a Ctrl/Alt chord and consumes the latch.
-  final ValueChanged<String> onModifierChord;
-
-  @override
-  State<_ComposeInputBar> createState() => _ComposeInputBarState();
-}
-
-class _ComposeInputBarState extends State<_ComposeInputBar> {
-  final _focusNode = FocusNode();
-
-  @override
-  void dispose() {
-    _focusNode.dispose();
-    super.dispose();
-  }
-
-  void _send() {
-    final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
-    widget.controller.clear();
-    if (text.isEmpty) {
-      return;
-    }
-    widget.onSend(text);
-    _focusNode.requestFocus();
-  }
-
-  void _insert() {
-    final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
-    widget.controller.clear();
-    if (text.isEmpty) {
-      return;
-    }
-    widget.onInsert(text);
-    _focusNode.requestFocus();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: widget.palette.panelFor(widget.brightness),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(2, 6, 4, 6),
-        child: Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: widget.controller,
-                focusNode: _focusNode,
-                // Left unfocused so the terminal opens with the soft keyboard
-                // hidden and fully visible; the user taps the field to type.
-                autocorrect: true,
-                keyboardType: TextInputType.multiline,
-                textInputAction: TextInputAction.send,
-                minLines: 1,
-                maxLines: 4,
-                onSubmitted: (_) => _send(),
-                inputFormatters: [
-                  // Armed Ctrl/Alt: the next typed character is a shell chord,
-                  // not text (Web mobile's input-line onBeforeInput). Send it and
-                  // keep the field unchanged instead of inserting the character.
-                  TextInputFormatter.withFunction((oldValue, newValue) {
-                    if (newValue.composing.isValid &&
-                        !newValue.composing.isCollapsed) {
-                      return newValue;
-                    }
-                    if (!widget.modifiersArmed()) {
-                      return newValue;
-                    }
-                    final char = _singleInsertedChar(
-                      oldValue.text,
-                      newValue.text,
-                    );
-                    if (char == null) {
-                      return newValue;
-                    }
-                    // Defer the send: mutating the terminal (and clearing the
-                    // latch) from inside an input formatter is unsafe.
-                    WidgetsBinding.instance.addPostFrameCallback(
-                      (_) => widget.onModifierChord(char),
-                    );
-                    return oldValue;
-                  }),
-                  // Gboard's action key is inconsistent: sometimes 'Send' (fires
-                  // onSubmitted), sometimes 'Enter' (inserts a newline into the
-                  // field). Catch the newline-insert path here so submitting is
-                  // deterministic regardless of which the IME chooses.
-                  TextInputFormatter.withFunction((oldValue, newValue) {
-                    if (newValue.text.contains('\n') ||
-                        newValue.text.contains('\r')) {
-                      WidgetsBinding.instance.addPostFrameCallback(
-                        (_) => _send(),
-                      );
-                      final clean = newValue.text.replaceAll(
-                        RegExp(r'[\r\n]'),
-                        '',
-                      );
-                      return TextEditingValue(
-                        text: clean,
-                        selection: TextSelection.collapsed(
-                          offset: clean.length,
-                        ),
-                      );
-                    }
-                    return newValue;
-                  }),
-                ],
-                decoration: const InputDecoration(
-                  isDense: true,
-                  hintText: 'Type a line, Enter to send …',
-                  border: OutlineInputBorder(),
-                  contentPadding: EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
-                  ),
-                ),
-              ),
-            ),
-            ValueListenableBuilder<TextEditingValue>(
-              valueListenable: widget.controller,
-              builder: (context, value, _) {
-                final isEmpty = value.text
-                    .replaceAll(RegExp(r'[\r\n]'), '')
-                    .isEmpty;
-                return Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.subdirectory_arrow_right_rounded),
-                      tooltip: 'Insert without Enter',
-                      onPressed: value.text.trim().isEmpty ? null : _insert,
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.send_rounded),
-                      tooltip: 'Send',
-                      onPressed: isEmpty ? null : _send,
-                    ),
-                  ],
-                );
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// The single character an edit inserted, or null when the edit is not a
-/// one-character insertion (a deletion, a paste, a replacement, or no change).
-/// Used to turn an armed Ctrl/Alt into a chord instead of inserting the char.
-String? _singleInsertedChar(String oldText, String newText) {
-  if (newText.length != oldText.length + 1) {
-    return null;
-  }
-  var i = 0;
-  while (i < oldText.length && oldText.codeUnitAt(i) == newText.codeUnitAt(i)) {
-    i += 1;
-  }
-  // Everything before i matches; the remainder after the inserted char must too.
-  if (newText.substring(i + 1) != oldText.substring(i)) {
-    return null;
-  }
-  return newText[i];
 }

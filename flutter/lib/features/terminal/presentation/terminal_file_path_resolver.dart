@@ -1,6 +1,6 @@
 import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
+import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
 
 /// A tapped terminal file or directory path that has been resolved and verified
