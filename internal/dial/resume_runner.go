@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
@@ -145,7 +146,7 @@ func (r *runner) spawnSync() {
 	}
 	// Only the tunn client binary understands the `sync` subcommand; a test
 	// binary (or any other host) must not be re-run with it.
-	if base := filepath.Base(exe); base != "tunn" && base != "tunn.exe" {
+	if base := filepath.Base(exe); base != "tunn" && !strings.EqualFold(base, "tunn.exe") {
 		return
 	}
 	devnull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)

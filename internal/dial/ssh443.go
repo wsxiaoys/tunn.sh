@@ -3,6 +3,7 @@ package dial
 import (
 	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -70,7 +71,11 @@ func ssh443Proxy(cfg Config) (string, bool) {
 	}
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
-		exe = "tunn"
+		if runtime.GOOS == "windows" {
+			exe = "tunn.exe"
+		} else {
+			exe = "tunn"
+		}
 	}
 	ids := ssh443.IdentityFlags(cfg.SSH)
 	if id := ssh443.ResolveIdentity(cfg.SSH, host, port); id != "" && !slices.Contains(ids, id) {

@@ -378,6 +378,7 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 func TestSnippetPS1(t *testing.T) {
 	s := SnippetPS1("tunn.sh", "2222", "")
 	for _, want := range []string{
+		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
 		"Join-Path $env:USERPROFILE '.ssh'",
 		BlockStart,
@@ -393,5 +394,11 @@ func TestSnippetPS1(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("SnippetPS1 missing %q:\n%s", want, s)
 		}
+	}
+	if !strings.HasSuffix(s, "\n}\n") {
+		t.Errorf("SnippetPS1 must end with closing scriptblock:\n%s", s)
+	}
+	if strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
+		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)
 	}
 }

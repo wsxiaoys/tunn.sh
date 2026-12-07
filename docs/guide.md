@@ -221,10 +221,10 @@ On Windows PowerShell:
 ssh tunn.sh skill --ps1 | Out-String | iex
 ```
 
-This writes `~/.agents/skills/tunn/SKILL.md` and automatically symlinks
-`~/.claude/skills/tunn` whenever `~/.claude` exists. The skill teaches coding
-agents to discover room nodes via `ssh tunn.sh info` and work on them over
-`<node>.tunn`.
+This writes `~/.agents/skills/tunn/SKILL.md` and, when `~/.claude` exists,
+symlinks `~/.claude/skills/tunn` on Unix or writes a copy into
+`~/.claude/skills/tunn/SKILL.md` on Windows. The skill teaches coding agents to
+discover room nodes via `ssh tunn.sh info` and work on them over `<node>.tunn`.
 
 - **Help agents pick the right machine:** add a short **note** to each node in
   the TUI (**[1] nodes → e**, e.g., `"Linux x86_64 build box"` or

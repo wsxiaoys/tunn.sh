@@ -311,11 +311,15 @@ func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'
 
 // SnippetPS1 is a self-contained PowerShell (5.1 and 7+) program that installs
 // the managed ProxyJump block into %USERPROFILE%\.ssh\config as UTF-8 without
-// BOM, replacing any prior managed block in place.
+// BOM, replacing any prior managed block in place. The body is wrapped in
+// `& { ... }` so `$ErrorActionPreference` and local variables stay isolated
+// from the caller's interactive session when piped to `Invoke-Expression`.
 func SnippetPS1(relay, port, identity string) string {
 	return "# tunn.sh ssh config installer (PowerShell) — run:  ssh " + relay + " ssh-config --dial=false --ps1 | Out-String | iex\n" +
+		"& {\n" +
 		"$ErrorActionPreference = 'Stop'\n" +
-		BlockInstallerPS1(relay, Block(relay, port, identity))
+		BlockInstallerPS1(relay, Block(relay, port, identity)) +
+		"}\n"
 }
 
 // BlockInstallerPS1 is the PowerShell fragment that atomically replaces the

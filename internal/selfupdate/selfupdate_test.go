@@ -367,3 +367,18 @@ func TestDownloadCleansStaleOld(t *testing.T) {
 		t.Errorf("stale %s was not cleaned up: %v", bak, err)
 	}
 }
+
+func TestSameBinaryPath(t *testing.T) {
+	if !sameBinaryPath("windows", `c:\Users\Dev\.cache\tunn.sh\TUNN.EXE`, `C:\Users\dev\.cache\tunn.sh\tunn.exe`) {
+		t.Error("windows paths differing only in drive/filename casing should match")
+	}
+	if sameBinaryPath("windows", `C:\Users\dev\.cache\tunn.sh\tunn.exe`, `C:\Users\dev\other\tunn.exe`) {
+		t.Error("distinct windows paths must not match")
+	}
+	if sameBinaryPath("linux", "/home/dev/.cache/tunn.sh/tunn", "/home/dev/.cache/tunn.sh/TUNN") {
+		t.Error("linux paths differing in casing must not match")
+	}
+	if !sameBinaryPath("linux", "/home/dev/.cache/tunn.sh//tunn", "/home/dev/.cache/tunn.sh/tunn") {
+		t.Error("equivalent cleaned linux paths should match")
+	}
+}

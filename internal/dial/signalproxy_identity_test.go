@@ -51,6 +51,13 @@ func TestSignalKeyKeysOnIdentity(t *testing.T) {
 	if k := signalKey("tunn.sh"); k == base {
 		t.Fatalf("key must differ across identities with different HOME: both %q", base)
 	}
+	// On Windows (PowerShell), HOME may be unset and USERPROFILE carries the home dir.
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "/tmp/identA")
+	if k := signalKey("tunn.sh"); k != base {
+		t.Fatalf("USERPROFILE fallback key = %q, want %q", k, base)
+	}
+	t.Setenv("USERPROFILE", "")
 	// A second key via the ssh prefix is a second identity.
 	setIdentity(t, "/tmp/identA", "ssh -i /tmp/identB/key")
 	if k := signalKey("tunn.sh"); k == base {

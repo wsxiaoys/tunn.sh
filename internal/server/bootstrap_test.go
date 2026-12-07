@@ -381,17 +381,23 @@ func TestDialSnippetPS1(t *testing.T) {
 
 	s := dialSnippetPS1(ParsePublic("example.com:2222"), cs)
 	for _, want := range []string{
+		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
 		"$env:PROCESSOR_ARCHITEW6432",
 		"$env:PROCESSOR_ARCHITECTURE",
+		"$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cache)",
+		"$env:TUNN_SSH -and $env:TUNN_SSH.Trim()",
 		"'windows/amd64' = '" + cs.byPlatform["windows/amd64"].sum() + "'",
 		"'windows/arm64' = '" + cs.byPlatform["windows/arm64"].sum() + "'",
+		"keeping existing tunn.exe",
 		"New-Object System.Diagnostics.ProcessStartInfo",
 		"[System.Diagnostics.Process]::Start($psi)",
 		"$proc.StandardOutput.BaseStream.CopyTo($fs)",
+		"if ($null -ne $proc) { $proc.Dispose() }",
 		"-p 2222 example.com download $platform",
 		"Get-FileHash -LiteralPath $tmp -Algorithm SHA256",
 		`"$bin.old"`,
+		"Move-Item -LiteralPath $bak -Destination $bin -Force",
 		"[Environment]::GetEnvironmentVariable('Path', 'User')",
 		"[Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')",
 		"& $bin _install-ssh-config --relay 'example.com' --port '2222'",
@@ -404,8 +410,24 @@ func TestDialSnippetPS1(t *testing.T) {
 			t.Errorf("dialSnippetPS1 missing %q:\n%s", want, s)
 		}
 	}
+	if !strings.HasSuffix(s, "\n}\n") {
+		t.Errorf("dialSnippetPS1 must end with closing scriptblock:\n%s", s)
+	}
+	if strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
+		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)
+	}
 	// Only windows/* entries belong in the PowerShell checksum table.
 	if strings.Contains(s, "'linux/amd64'") {
 		t.Errorf("dialSnippetPS1 included non-windows platform:\n%s", s)
+	}
+
+	// POSIX connect bootstrapper must exclude windows/* (caller-only) from its
+	// case list and available platforms message.
+	sh := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
+	if strings.Contains(sh, "windows/amd64") || strings.Contains(sh, "windows/arm64") {
+		t.Errorf("POSIX bootstrapScript must not advertise windows platforms:\n%s", sh)
+	}
+	if !strings.Contains(sh, "available: linux/amd64") {
+		t.Errorf("POSIX bootstrapScript missing linux/amd64 in available list:\n%s", sh)
 	}
 }
