@@ -51,6 +51,9 @@ type session struct {
 	// ID from tabAction so runProto restarts the stream on the new unit.
 	// protoCancel cancels an in-flight dial or close-wait in runProto when
 	// hangup fires. Guarded by mu.
+	// focusMu serializes focus()/blur() with runProto's initial Focus() call
+	// on a newly opened stream. Lock ordering: focusMu -> mu.
+	focusMu     sync.Mutex
 	proto       muxer.ProtoStream
 	protoSwitch chan string
 	protoCancel context.CancelFunc
@@ -783,7 +786,6 @@ func (s *session) runProto(src muxer.ProtoSource) {
 			cols, rows = uint16(s.pty.Cols), uint16(s.pty.Rows)
 			cellW, cellH = cellPixelSize(s.pty.Cols, s.pty.Rows, s.pty.Width, s.pty.H)
 		}
-		focused := s.focused
 		s.mu.Unlock()
 
 		if cols > 0 && rows > 0 {
@@ -793,11 +795,16 @@ func (s *session) runProto(src muxer.ProtoSource) {
 				_ = stream.Resize(cols, rows)
 			}
 		}
-		if focused {
+		s.focusMu.Lock()
+		s.mu.Lock()
+		applyFocus := s.focused && s.proto == stream
+		s.mu.Unlock()
+		if applyFocus {
 			if f, ok := stream.(muxer.ProtoFocuser); ok {
 				_ = f.Focus()
 			}
 		}
+		s.focusMu.Unlock()
 
 		// Build any attach/switch preamble (terminal reset + screen replay)
 		// before pumping live output. Combining reset + replay into one write
@@ -1204,6 +1211,8 @@ func cloneTabs(tabs []Tab) []Tab {
 }
 
 func (s *session) focus() error {
+	s.focusMu.Lock()
+	defer s.focusMu.Unlock()
 	s.mu.Lock()
 	s.focused = true
 	ps := s.proto
@@ -1215,6 +1224,8 @@ func (s *session) focus() error {
 }
 
 func (s *session) blur() error {
+	s.focusMu.Lock()
+	defer s.focusMu.Unlock()
 	s.mu.Lock()
 	s.focused = false
 	ps := s.proto
