@@ -70,6 +70,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool _dismissedBlockedKeypad = false;
   bool _wasBlocked = false;
   String? _lastTabId;
+  String? _lastReportedBlockedKey;
   late Listenable _listenable;
 
   @override
@@ -93,6 +94,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       _dismissedBlockedKeypad = false;
       _wasBlocked = widget.controller.isActiveTabBlocked;
       _lastTabId = widget.controller.effectiveActiveTabId;
+      _lastReportedBlockedKey = null;
       _listenable = Listenable.merge([
         widget.controller,
         widget.controller.keyboard,
@@ -183,6 +185,18 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
             !keyboardUp &&
             !inputLineActive &&
             !_dismissedBlockedKeypad;
+        if (showBlockedKeypad) {
+          final key =
+              '${controller.host.id}:${controller.effectiveActiveTabId ?? ''}';
+          if (_lastReportedBlockedKey != key) {
+            _lastReportedBlockedKey = key;
+            controller.notifyBlockedKeypadReady(
+              source: controller.isExpectedBlockedTab ? 'expected' : 'live',
+            );
+          }
+        } else {
+          _lastReportedBlockedKey = null;
+        }
         return DecoratedBox(
           decoration: BoxDecoration(
             color: palette.canvasFor(brightness),

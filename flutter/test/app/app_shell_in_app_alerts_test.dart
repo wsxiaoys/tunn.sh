@@ -144,6 +144,7 @@ class _PerNodeTerminalRepo implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async {
     return sessionsByNode[host.name] ??
         _AuxTerminalSession(const TermState(muxer: 'herdr'));

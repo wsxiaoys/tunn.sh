@@ -37,14 +37,32 @@ class DartSshTerminalRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async {
     SSHClient? client;
     try {
       client = await _clientFactory.connect(host);
 
-      final shell = await client.shell(
-        pty: SSHPtyConfig(width: columns, height: rows),
-      );
+      final ptyConfig = SSHPtyConfig(width: columns, height: rows);
+      final trimmedTab = initialTabId?.trim();
+      final hasInitialTab = trimmedTab != null && trimmedTab.isNotEmpty;
+
+      SSHSession shell;
+      var initialTabAccepted = false;
+      if (hasInitialTab) {
+        try {
+          shell = await client.shell(
+            pty: ptyConfig,
+            environment: {'TUNN_INITIAL_TAB': trimmedTab},
+          );
+          initialTabAccepted = true;
+        } on SSHChannelRequestError {
+          shell = await client.shell(pty: ptyConfig);
+          initialTabAccepted = false;
+        }
+      } else {
+        shell = await client.shell(pty: ptyConfig);
+      }
 
       // A session opened over the embedded dial bridge exposes its live route
       // through the socket; any other transport has none.
@@ -54,6 +72,7 @@ class DartSshTerminalRepository implements SshTerminalRepository {
         shell: shell,
         tunnelRoute: socket is TunnDialSocket ? socket.route : null,
         eventSink: eventSink,
+        initialTabAccepted: initialTabAccepted,
       );
     } catch (error) {
       client?.close();
@@ -65,12 +84,14 @@ class DartSshTerminalRepository implements SshTerminalRepository {
   }
 }
 
-class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
+class DartSshTerminalSession
+    implements SshTerminalSession, SshSessionAux, InitialTabAwareSession {
   DartSshTerminalSession({
     required this.client,
     required this.shell,
     this.tunnelRoute,
     this.eventSink,
+    this.initialTabAccepted = false,
   }) {
     shell.done.then(
       (_) => _shellEnded = true,
@@ -85,6 +106,9 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
   final ValueListenable<TunnelRoute?>? tunnelRoute;
 
   final TerminalEventSink? eventSink;
+
+  @override
+  final bool initialTabAccepted;
 
   bool _closed = false;
   bool _shellEnded = false;

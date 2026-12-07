@@ -4,6 +4,7 @@ import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/widgets.dart';
 
@@ -21,8 +22,11 @@ bool isBackgroundedLifecycleState(AppLifecycleState state) =>
 /// - Transient `inactive -> resumed` transitions resize terminals but do NOT
 ///   drop pooled relay/SOCKS5 sockets or stop/restart the room watch.
 /// - Real background (`paused`/`hidden`/`detached`) `-> resumed` transitions:
-///   1. Reset pooled relay (`tunn_relay_reset`) and SOCKS5 (`tunn_socks_reset`)
-///      connections off the UI isolate, and await completion.
+///   1. Reset the pooled relay (`tunn_relay_reset`) off the UI isolate and
+///      await completion, while starting any running SOCKS5 proxy reset
+///      (`tunn_socks_reset`) in parallel in the background so browser-only
+///      teardown never delays terminal reconnect, room refresh, or watch
+///      restart.
 ///   2. Refresh the room, reconnect dropped terminal sessions, and restart the
 ///      room watch over the fresh relay connection.
 class AppResumeCoordinator {
@@ -33,6 +37,7 @@ class AppResumeCoordinator {
     this.dialLibrary,
     this.resetRelay,
     this.pushController,
+    this.latencyTracker,
     AppLifecycleState? initialState,
   }) {
     final state = initialState ?? WidgetsBinding.instance.lifecycleState;
@@ -48,6 +53,7 @@ class AppResumeCoordinator {
   TunnDialBackend? dialLibrary;
   Future<void> Function()? resetRelay;
   PushController? pushController;
+  ResumeLatencyTracker? latencyTracker;
 
   bool _wasBackgrounded = false;
   bool _isForeground = true;
@@ -70,6 +76,7 @@ class AppResumeCoordinator {
     TunnDialBackend? dialLibrary,
     Future<void> Function()? resetRelay,
     PushController? pushController,
+    ResumeLatencyTracker? latencyTracker,
   }) {
     this.roomController = roomController;
     this.workspaceController = workspaceController;
@@ -77,6 +84,7 @@ class AppResumeCoordinator {
     this.dialLibrary = dialLibrary;
     this.resetRelay = resetRelay;
     this.pushController = pushController;
+    this.latencyTracker = latencyTracker;
   }
 
   /// Attaches shell hooks so `AppShell` stops its watch on background, updates
@@ -143,20 +151,16 @@ class AppResumeCoordinator {
   }
 
   Future<void> _resumeFromBackground(int generation) async {
-    final resets = <Future<void>>[];
+    latencyTracker?.startForegroundResume(generation: generation);
 
-    final customResetRelay = resetRelay;
-    final dial = dialLibrary;
-    if (customResetRelay != null) {
-      resets.add(_runSafely(customResetRelay));
-    } else if (dial != null) {
-      resets.add(_runSafely(() => resetRelayOffUiThread(dial)));
-    }
-
+    // Reset the standalone browser's SOCKS5 proxy in parallel in the
+    // background so it never delays Phase 2 (room refresh, terminal reconnect,
+    // and room watch restart).
     final proxy = socksProxy;
-    if (proxy != null && proxy.isRunning) {
+    final socksBackground = proxy != null && proxy.isRunning;
+    if (socksBackground) {
       final beforeAddr = proxy.endpoint?.addr;
-      resets.add(
+      unawaited(
         _runSafely(() async {
           final endpoint = await proxy.resetAsync();
           if (_disposed || _resumeGeneration != generation) {
@@ -169,13 +173,25 @@ class AppResumeCoordinator {
       );
     }
 
-    if (resets.isNotEmpty) {
-      await Future.wait(resets);
+    final relayStopwatch = Stopwatch()..start();
+    final customResetRelay = resetRelay;
+    final dial = dialLibrary;
+    if (customResetRelay != null) {
+      await _runSafely(customResetRelay);
+    } else if (dial != null) {
+      await _runSafely(() => resetRelayOffUiThread(dial));
     }
+    relayStopwatch.stop();
 
     if (_disposed || _resumeGeneration != generation) {
       return;
     }
+
+    latencyTracker?.markPhase1Done(
+      generation: generation,
+      relayResetMs: relayStopwatch.elapsedMilliseconds,
+      socksBackground: socksBackground,
+    );
 
     _isForeground = true;
     unawaited(roomController.refreshSilently());

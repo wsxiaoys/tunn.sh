@@ -136,7 +136,37 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 			_ = req.Reply(true, nil)
 		case "env":
 			var kv struct{ Name, Value string }
-			if ssh.Unmarshal(req.Payload, &kv) != nil || !allowedEnv(kv.Name) {
+			if ssh.Unmarshal(req.Payload, &kv) != nil {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			if kv.Name == initialTabEnvName {
+				if s.isStarted() {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				trimmed := strings.TrimSpace(kv.Value)
+				if trimmed == "" {
+					_ = req.Reply(true, nil)
+					continue
+				}
+				tab, ok := validInitialTab(trimmed)
+				if !ok {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				s.mu.Lock()
+				if s.started {
+					s.mu.Unlock()
+					_ = req.Reply(false, nil)
+					continue
+				}
+				s.selectedUnit = tab
+				s.mu.Unlock()
+				_ = req.Reply(true, nil)
+				continue
+			}
+			if !allowedEnv(kv.Name) {
 				_ = req.Reply(false, nil)
 				continue
 			}
@@ -378,7 +408,9 @@ func attachCommand(ctx context.Context, shell string) string {
 
 // shellAttach resolves the active muxer for s.srv.shell and runs its
 // attach-time ensure step under a bounded context, returning the muxer (if any)
-// and the attach command to exec.
+// and the attach command to exec. When the client supplied TUNN_INITIAL_TAB
+// before starting the shell, it selects that tab up front and retargets any
+// AttachRetargeter before exec, falling back cleanly if the tab is stale.
 func (s *session) shellAttach() (muxer.Muxer, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
@@ -388,8 +420,32 @@ func (s *session) shellAttach() (muxer.Muxer, string) {
 	}
 	m := muxer.Active(ctx, q)
 	if m != nil {
-		if cmd := muxer.EnsureAttachUnit(ctx, m, q); cmd != "" {
-			return m, cmd
+		ensureCmd := muxer.EnsureAttachUnit(ctx, m, q)
+		if q.Unit != "" {
+			next, err := m.SelectTab(ctx, q, q.Unit)
+			if err == nil {
+				if next != "" {
+					s.mu.Lock()
+					s.selectedUnit = next
+					s.mu.Unlock()
+					q.Unit = next
+				}
+				if r, ok := m.(muxer.AttachRetargeter); ok {
+					if cmd := r.RetargetCmd(ctx, q); cmd != "" {
+						return m, cmd
+					}
+				}
+			} else {
+				stale := q.Unit
+				s.mu.Lock()
+				if s.selectedUnit == stale {
+					s.selectedUnit = ""
+				}
+				s.mu.Unlock()
+			}
+		}
+		if ensureCmd != "" {
+			return m, ensureCmd
 		}
 	}
 	return m, q.Shell
@@ -637,6 +693,39 @@ func (s *session) runProto(src muxer.ProtoSource) {
 		}
 		s.mu.Unlock()
 		stream, err := src.Source(ctx, q, unit)
+		if err != nil && !switched && unit != "" && ctx.Err() == nil {
+			// A client-requested TUNN_INITIAL_TAB may be stale or closed; clear
+			// it and fall back to the default unit instead of dropping the SSH
+			// session.
+			stale := unit
+			s.mu.Lock()
+			var queued string
+			var hasQueued bool
+			if !s.hangingUp {
+				select {
+				case queued = <-switchCh:
+					hasQueued = true
+				default:
+				}
+			}
+			hangingUp := s.hangingUp
+			if !hasQueued && !hangingUp && s.selectedUnit == stale {
+				s.selectedUnit = ""
+			}
+			s.mu.Unlock()
+			if hangingUp {
+				s.finish(nil)
+				return
+			}
+			if hasQueued {
+				unit = queued
+				switched = true
+				continue
+			}
+			unit = ""
+			q.Unit = ""
+			stream, err = src.Source(ctx, q, "")
+		}
 		if err != nil {
 			nextUnit, retarget, hangingUp := s.awaitRetarget(ctx, switchCh)
 			if retarget {
@@ -1377,6 +1466,25 @@ func (s *session) hangup() {
 	if ps != nil {
 		_ = ps.Close()
 	}
+}
+
+// initialTabEnvName is the SSH "env" request variable a client may send before
+// starting a shell to attach directly to a specific muxer tab/unit without a
+// follow-up control-channel selectTab round-trip. It is consumed by the session
+// and never exported to child shells.
+const initialTabEnvName = "TUNN_INITIAL_TAB"
+
+func validInitialTab(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	if len(v) == 0 || len(v) > 256 {
+		return "", false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] == 0x7f {
+			return "", false
+		}
+	}
+	return v, true
 }
 
 // allowedEnv mirrors sshd's usual AcceptEnv: locale and terminal hints only.

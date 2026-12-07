@@ -6,6 +6,7 @@ import 'package:conduit/features/push/domain/push_service.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:flutter/foundation.dart';
 
 /// Coordinates iOS push permission timing, always-on APNs token registration,
@@ -19,12 +20,11 @@ import 'package:flutter/foundation.dart';
 /// notifications based on app lifecycle state.
 class PushController extends ChangeNotifier {
   PushController({
-    required PushService pushService,
-    required PushRelayClient relayClient,
-    required RoomController roomController,
-  }) : _pushService = pushService,
-       _relayClient = relayClient,
-       _roomController = roomController {
+    required this._pushService,
+    required this._relayClient,
+    required this._roomController,
+    this._latencyTracker,
+  }) {
     _tokenSub = _pushService.onToken.listen(_onToken);
     _tapSub = _pushService.onNotificationTap.listen(_onNotificationTap);
     _roomController.addListener(_onRoomChanged);
@@ -33,6 +33,7 @@ class PushController extends ChangeNotifier {
   final PushService _pushService;
   final PushRelayClient _relayClient;
   final RoomController _roomController;
+  final ResumeLatencyTracker? _latencyTracker;
 
   StreamSubscription<PushTokenEvent>? _tokenSub;
   StreamSubscription<PushTapPayload>? _tapSub;
@@ -160,7 +161,7 @@ class PushController extends ChangeNotifier {
     try {
       final payload = await _pushService.getInitialNotification();
       if (_disposed || payload == null) return;
-      _enqueueTap(payload);
+      _enqueueTap(payload, source: 'initial');
     } catch (error) {
       debugPrint('push: getInitialNotification failed: $error');
     }
@@ -168,10 +169,16 @@ class PushController extends ChangeNotifier {
 
   void _onNotificationTap(PushTapPayload payload) {
     if (_disposed) return;
-    _enqueueTap(payload);
+    _enqueueTap(payload, source: 'tap');
   }
 
-  void _enqueueTap(PushTapPayload payload) {
+  void _enqueueTap(PushTapPayload payload, {required String source}) {
+    _latencyTracker?.startPushTap(
+      node: payload.node,
+      tab: payload.tab,
+      state: payload.state,
+      source: source,
+    );
     _pendingTap = payload;
     _flushPendingTap();
   }

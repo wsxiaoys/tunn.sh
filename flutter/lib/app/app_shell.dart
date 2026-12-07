@@ -35,6 +35,7 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_info_page.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
+import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -64,6 +65,7 @@ class AppShell extends StatefulWidget {
     this.roomWatch,
     this.resumeCoordinator,
     this.pushController,
+    this.latencyTracker,
     this.netcheckProbe,
     this.pingProbe,
     this.relayHostKey = '',
@@ -132,6 +134,10 @@ class AppShell extends StatefulWidget {
   /// Optional push coordinator handling APNs registration, shared Keychain
   /// sync, tap routing, and the passive denied-permission Inbox hint.
   final PushController? pushController;
+
+  /// Optional structured latency diagnostics tracker (`t0`–`t4`) shared across
+  /// push taps, foreground resume, SSH connects, tab switches, and keypad UI.
+  final ResumeLatencyTracker? latencyTracker;
 
   /// The local NAT/edge probe the Room info page runs. Wired in `main.dart`
   /// and injectable for tests.
@@ -251,6 +257,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       workspaceController: widget.workspaceController,
       alertController: _alertController,
       pushController: widget.pushController,
+      latencyTracker: widget.latencyTracker,
       isActive: () => mounted,
       isUnlocked: () => widget.lockController.isUnlocked,
       isTerminalOpen: () =>
@@ -344,6 +351,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       workspaceController: widget.workspaceController,
       alertController: _alertController,
       pushController: widget.pushController,
+      latencyTracker: widget.latencyTracker,
     );
     _watchCoordinator.update(
       roomController: widget.roomController,
@@ -410,6 +418,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         dialLibrary: widget.dialLibrary,
         resetRelay: widget.resetRelay,
         pushController: widget.pushController,
+        latencyTracker: widget.latencyTracker,
       );
     }
     if (oldWidget.pushController != widget.pushController) {
@@ -471,6 +480,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         dialLibrary: widget.dialLibrary,
         resetRelay: widget.resetRelay,
         pushController: widget.pushController,
+        latencyTracker: widget.latencyTracker,
       );
       _ownedResumeCoordinator = owned;
       _resumeCoordinator = owned;
@@ -856,13 +866,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _openTerminal(RoomNode node, {String? initialTabId}) async {
+  Future<void> _openTerminal(
+    RoomNode node, {
+    String? initialTabId,
+    bool expectBlocked = false,
+  }) async {
     if (_terminalPageOpen) return;
     _terminalPageOpen = true;
     _navigationCoordinator.runPreparingTerminal(() {
       _navigationCoordinator.prepareTerminalSession(
         node,
         initialTabId: initialTabId,
+        expectBlocked: expectBlocked,
       );
     });
     _dismissWatchedTargetAlert();

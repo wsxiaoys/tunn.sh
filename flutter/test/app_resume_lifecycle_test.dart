@@ -192,7 +192,7 @@ void main() {
   );
 
   testWidgets(
-    'paused -> inactive -> resumed awaits relay & socks reset BEFORE refresh, terminal reconnect, and RoomWatch restart',
+    'paused -> inactive -> resumed awaits relay reset BEFORE Phase 2 while SOCKS reset runs in parallel in background',
     (tester) async {
       final events = <String>[];
       final roomClient = _RecordingRoomClient(events, testRoom);
@@ -265,29 +265,32 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
 
-      // Phase 1 resets have started, but Phase 2 MUST NOT have started yet.
+      // Phase 1 relay reset and background SOCKS reset have started, but
+      // Phase 2 MUST NOT have started yet while relay reset is pending.
       expect(events, containsAll(['relay_reset_start', 'socks_reset_start']));
       expect(events, isNot(contains('room_refresh')));
       expect(events, isNot(contains('terminal_reconnect')));
       expect(events, isNot(contains('room_watch_start')));
       expect(watchSource.handles, hasLength(1));
 
-      // Completing only relay reset is not enough; socks reset is still pending.
+      // Completing relay reset IMMEDIATELY unblocks Phase 2 even while SOCKS
+      // reset is still pending in the background.
       relayResetGate.complete();
-      await tester.pump();
-      expect(events, contains('relay_reset_done'));
-      expect(events, isNot(contains('room_refresh')));
-      expect(events, isNot(contains('terminal_reconnect')));
-      expect(events, isNot(contains('room_watch_start')));
-
-      // Completing socks reset unblocks Phase 2.
-      socksResetGate.complete('{"ok":true}');
       await settle(tester);
 
+      expect(events, contains('relay_reset_done'));
+      expect(events, contains('room_refresh'));
+      expect(events, contains('terminal_reconnect'));
+      expect(events, contains('room_watch_start'));
+      expect(events, isNot(contains('socks_reset_done')));
       expect(roomClient.fetchCount, 2);
       expect(terminalRepo.connectCount, 2);
       expect(watchSource.handles, hasLength(2));
       expect(watchSource.handles[1].stopCount, 0);
+
+      // Background SOCKS reset still completes cleanly afterwards.
+      socksResetGate.complete('{"ok":true}');
+      await settle(tester);
 
       final relayDoneIdx = events.indexOf('relay_reset_done');
       final socksDoneIdx = events.indexOf('socks_reset_done');
@@ -297,18 +300,17 @@ void main() {
 
       expect(relayDoneIdx, greaterThanOrEqualTo(0));
       expect(socksDoneIdx, greaterThanOrEqualTo(0));
-      final lastResetDone = relayDoneIdx > socksDoneIdx
-          ? relayDoneIdx
-          : socksDoneIdx;
-
-      expect(refreshIdx, greaterThan(lastResetDone));
-      expect(reconnectIdx, greaterThan(lastResetDone));
-      expect(watchIdx, greaterThan(lastResetDone));
+      expect(refreshIdx, greaterThan(relayDoneIdx));
+      expect(reconnectIdx, greaterThan(relayDoneIdx));
+      expect(watchIdx, greaterThan(relayDoneIdx));
+      expect(refreshIdx, lessThan(socksDoneIdx));
+      expect(reconnectIdx, lessThan(socksDoneIdx));
+      expect(watchIdx, lessThan(socksDoneIdx));
     },
   );
 
   testWidgets(
-    'hidden -> resumed also resets relay & socks before refresh, reconnect, and watch restart',
+    'hidden -> resumed awaits relay reset before Phase 2 and runs SOCKS reset in background',
     (tester) async {
       final events = <String>[];
       final roomClient = _RecordingRoomClient(events, testRoom);
@@ -369,13 +371,12 @@ void main() {
 
       final relayIdx = events.indexOf('relay_reset');
       final socksIdx = events.indexOf('socks_reset');
-      final lastReset = relayIdx > socksIdx ? relayIdx : socksIdx;
 
       expect(relayIdx, greaterThanOrEqualTo(0));
       expect(socksIdx, greaterThanOrEqualTo(0));
-      expect(events.indexOf('room_refresh'), greaterThan(lastReset));
-      expect(events.indexOf('terminal_reconnect'), greaterThan(lastReset));
-      expect(events.indexOf('room_watch_start'), greaterThan(lastReset));
+      expect(events.indexOf('room_refresh'), greaterThan(relayIdx));
+      expect(events.indexOf('terminal_reconnect'), greaterThan(relayIdx));
+      expect(events.indexOf('room_watch_start'), greaterThan(relayIdx));
     },
   );
 

@@ -83,6 +83,7 @@ class _RecordingTerminalRepo implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async {
     openedHosts.add(host);
     final session = _AuxTerminalSession(
@@ -168,7 +169,7 @@ void main() {
     final terminalRepo = _RecordingTerminalRepo();
     final workspaceController = TerminalWorkspaceController(
       terminalRepo,
-      FakeNetworkConnectivity(),
+      connectivity: FakeNetworkConnectivity(),
     );
     final themeController = ThemeController(
       ThemePreferencesRepository(MemoryKvStore()),

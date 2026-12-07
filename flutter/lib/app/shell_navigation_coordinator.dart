@@ -6,6 +6,7 @@ import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/foundation.dart';
@@ -25,6 +26,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required this._openTerminal,
     required this._onTerminalTargetPrepared,
     this._pushController,
+    this._latencyTracker,
     this._tabJumpTimeout = const Duration(seconds: 15),
   });
 
@@ -36,16 +38,22 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   final bool Function() _isTerminalOpen;
   final VoidCallback _popToRoot;
   final VoidCallback _popToTerminalRoute;
-  final Future<void> Function(RoomNode node, {String? initialTabId})
+  final Future<void> Function(
+    RoomNode node, {
+    String? initialTabId,
+    bool expectBlocked,
+  })
   _openTerminal;
   final VoidCallback _onTerminalTargetPrepared;
   PushController? _pushController;
+  ResumeLatencyTracker? _latencyTracker;
   final Duration _tabJumpTimeout;
 
   int _selectedTab = 0;
   bool _pendingBrowserHubFocus = false;
   bool _preparingTerminalSession = false;
   PushTapPayload? _pendingPushTap;
+  ({String nodeName, String tab, String hostId})? _speculativePushTarget;
 
   TerminalSessionController? _pendingJumpSession;
   VoidCallback? _pendingJumpListener;
@@ -70,11 +78,13 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required TerminalWorkspaceController workspaceController,
     required InAppAlertController alertController,
     PushController? pushController,
+    ResumeLatencyTracker? latencyTracker,
   }) {
     _roomController = roomController;
     _workspaceController = workspaceController;
     _alertController = alertController;
     _pushController = pushController;
+    _latencyTracker = latencyTracker;
   }
 
   /// Selects a bottom-bar tab (`0` Inbox, `1` Room, `2` Browser).
@@ -127,7 +137,11 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   void handleAlertTap(AgentAlertEvent event) {
     _alertController.consumeAll();
     if (_disposed || !_isActive()) return;
-    navigateToAgentTarget(nodeName: event.nodeName, tab: event.tab);
+    navigateToAgentTarget(
+      nodeName: event.nodeName,
+      tab: event.tab,
+      expectBlocked: event.status.isBlocked,
+    );
   }
 
   /// Routes a tap on the `+N` overflow chip of an in-app alert banner.
@@ -138,22 +152,41 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   }
 
   /// Queues a push notification tap and immediately flushes it if the app is
-  /// unlocked and the room is ready.
+  /// unlocked and the room is ready (or speculatively dialable from a pinned
+  /// cached room).
   void handlePushTap(PushTapPayload payload) {
     if (_disposed) return;
+    _latencyTracker?.ensurePushTap(
+      node: payload.node,
+      tab: payload.tab,
+      state: payload.state,
+    );
     _pendingPushTap = payload;
     flushPendingPushTap();
   }
 
   /// Dispatches any queued push notification tap once the shell is active,
-  /// unlocked, and the room controller has settled.
+  /// unlocked, and the room controller has settled (or speculatively dials
+  /// during cold-start `RoomStatus.connecting` when the cached room pins the
+  /// target node's host key). Also reconciles any in-flight speculative cold-
+  /// start dial once the live room settles.
   void flushPendingPushTap() {
-    final payload = _pendingPushTap;
-    if (_disposed || payload == null || !_isActive() || !_isUnlocked()) {
+    if (_disposed) {
       return;
     }
     final status = _roomController.status;
-    if (status == RoomStatus.loading || status == RoomStatus.connecting) {
+    if (status != RoomStatus.loading && status != RoomStatus.connecting) {
+      _reconcileSpeculativePushTarget();
+    }
+    final payload = _pendingPushTap;
+    if (payload == null || !_isActive() || !_isUnlocked()) {
+      return;
+    }
+    if (status == RoomStatus.loading) {
+      return;
+    }
+    if (status == RoomStatus.connecting) {
+      _trySpeculativeColdStartPush(payload);
       return;
     }
     _pendingPushTap = null;
@@ -162,7 +195,11 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
     _alertController.consumeAll();
     if (payload.hasTerminalTarget) {
-      navigateToAgentTarget(nodeName: payload.node!, tab: payload.tab!);
+      navigateToAgentTarget(
+        nodeName: payload.node!,
+        tab: payload.tab!,
+        expectBlocked: payload.state == 'blocked',
+      );
       final push = _pushController;
       if (push != null) {
         unawaited(
@@ -181,10 +218,111 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
   }
 
+  void _trySpeculativeColdStartPush(PushTapPayload payload) {
+    if (!payload.hasTerminalTarget ||
+        _roomController.identity == null ||
+        !_roomController.relay.isValid) {
+      return;
+    }
+    RoomNode? cachedNode;
+    final nodes = _roomController.room?.nodes;
+    if (nodes != null) {
+      for (final node in nodes) {
+        if (node.name == payload.node &&
+            node.online &&
+            node.hostKey.isNotEmpty) {
+          cachedNode = node;
+          break;
+        }
+      }
+    }
+    if (cachedNode == null) {
+      return;
+    }
+    _pendingPushTap = null;
+    _speculativePushTarget = (
+      nodeName: cachedNode.name,
+      tab: payload.tab!,
+      hostId: roomNodeHostId(cachedNode.name),
+    );
+    _latencyTracker?.markColdStartSpeculative(
+      node: cachedNode.name,
+      tab: payload.tab!,
+    );
+    _alertController.consumeAll();
+    navigateToAgentTarget(
+      nodeName: cachedNode.name,
+      tab: payload.tab!,
+      expectBlocked: payload.state == 'blocked',
+    );
+    final push = _pushController;
+    if (push != null) {
+      unawaited(
+        push.clearDeliveredNotifications(
+          node: payload.node,
+          tab: payload.tab,
+        ),
+      );
+    }
+  }
+
+  void _reconcileSpeculativePushTarget() {
+    final target = _speculativePushTarget;
+    if (target == null) {
+      return;
+    }
+    _speculativePushTarget = null;
+    if (!_isActive()) {
+      return;
+    }
+    final status = _roomController.status;
+    if (status == RoomStatus.needsSetup) {
+      for (final session in List<TerminalSessionController>.of(
+        _workspaceController.sessions,
+      )) {
+        if (session.host.id == target.hostId) {
+          unawaited(_workspaceController.close(session));
+          break;
+        }
+      }
+      _popToRoot();
+      return;
+    }
+    if (status != RoomStatus.ready) {
+      return;
+    }
+    final isOnline =
+        _roomController.room?.nodes.any(
+          (node) => node.name == target.nodeName && node.online,
+        ) ??
+        false;
+    if (isOnline) {
+      return;
+    }
+    TerminalSessionController? speculativeSession;
+    for (final session in _workspaceController.sessions) {
+      if (session.host.id == target.hostId) {
+        speculativeSession = session;
+        break;
+      }
+    }
+    if (speculativeSession != null) {
+      if (speculativeSession.isConnected) {
+        return;
+      }
+      unawaited(_workspaceController.close(speculativeSession));
+    }
+    navigateToInboxTab();
+  }
+
   /// Navigates to `(nodeName, tab)` when that node is still online in the
   /// room, or falls back to the Inbox when the target is stale or missing.
   /// Shared by the in-app alert banner and push notification taps.
-  void navigateToAgentTarget({required String nodeName, required String tab}) {
+  void navigateToAgentTarget({
+    required String nodeName,
+    required String tab,
+    bool expectBlocked = false,
+  }) {
     if (_disposed) return;
     RoomNode? targetNode;
     final nodes = _roomController.room?.nodes;
@@ -205,7 +343,11 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       _preparingTerminalSession = true;
       try {
         cancelPendingTabJump(clearExpectedBlocked: true, clearTabSwitch: true);
-        prepareTerminalSession(targetNode, initialTabId: tab);
+        prepareTerminalSession(
+          targetNode,
+          initialTabId: tab,
+          expectBlocked: expectBlocked,
+        );
       } finally {
         _preparingTerminalSession = false;
       }
@@ -213,7 +355,13 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       return;
     }
     _popToRoot();
-    unawaited(_openTerminal(targetNode, initialTabId: tab));
+    unawaited(
+      _openTerminal(
+        targetNode,
+        initialTabId: tab,
+        expectBlocked: expectBlocked,
+      ),
+    );
   }
 
   /// Opens or reuses the terminal session for [node], configuring expected
@@ -221,18 +369,20 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   TerminalSessionController prepareTerminalSession(
     RoomNode node, {
     String? initialTabId,
+    bool expectBlocked = false,
   }) {
     final session = _workspaceController.open(
       _roomController.hostFor(node),
       snapshotAgents: node.agents,
     );
-    final expectBlocked =
+    final shouldExpectBlocked =
         initialTabId != null &&
         initialTabId.isNotEmpty &&
-        node.agents.any(
-          (agent) => agent.tab == initialTabId && agent.status.isBlocked,
-        );
-    if (expectBlocked) {
+        (expectBlocked ||
+            node.agents.any(
+              (agent) => agent.tab == initialTabId && agent.status.isBlocked,
+            ));
+    if (shouldExpectBlocked) {
       session.expectBlockedTab(initialTabId);
     } else {
       session.clearExpectedBlockedTab();
@@ -250,6 +400,16 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       session.cancelTabSwitch();
     }
     session.requestSnapToBottom();
+    // If reusing an already-opened session that is dead/disconnected/failed
+    // (e.g. while TerminalPage is already mounted on this session), kick off a
+    // silent reconnect immediately. Leave brand-new idle sessions to
+    // TerminalSurface so connect() runs with laid-out viewport dimensions.
+    if (session.status != TerminalConnectionStatus.idle &&
+        session.status != TerminalConnectionStatus.connecting &&
+        !session.isReconnecting &&
+        (!session.isConnected || !session.isSessionAlive)) {
+      unawaited(session.handleAppResumed());
+    }
     return session;
   }
 
@@ -271,19 +431,24 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     String? title,
   }) {
     cancelPendingTabJump(clearTabSwitch: true);
-    if (session.isConnected &&
+    final liveConnected = session.isConnected && session.isSessionAlive;
+    if (liveConnected &&
         session.activeTab?.id == tabId &&
         !session.isSwitchingTab) {
+      _latencyTracker?.markTabSwitchReady(
+        host: session.host.name,
+        tab: tabId,
+        reason: 'already_active',
+        switchMs: 0,
+      );
       return;
     }
     session.beginTabSwitch(tabId, title: title);
-    if (session.isConnected &&
-        !session.isUsingSnapshotTabs &&
-        session.tabs.any((tab) => tab.id == tabId)) {
-      unawaited(session.selectTab(tabId));
+    if (liveConnected && session.hasCtrl) {
+      unawaited(session.selectTab(tabId, silentFailure: true));
       return;
     }
-    if (session.isConnected) {
+    if (liveConnected) {
       session.refreshState();
     }
     void startJumpTimeoutIfConnected() {
@@ -300,8 +465,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
 
     void onSessionChanged() {
-      if (session.status == TerminalConnectionStatus.failed ||
-          session.status == TerminalConnectionStatus.disconnected) {
+      if ((session.status == TerminalConnectionStatus.failed ||
+              session.status == TerminalConnectionStatus.disconnected) &&
+          !session.isReconnecting) {
         cancelPendingTabJump(clearExpectedBlocked: true, clearTabSwitch: true);
         return;
       }
@@ -310,7 +476,15 @@ class ShellNavigationCoordinator extends ChangeNotifier {
           session.tabs.any((tab) => tab.id == tabId)) {
         cancelPendingTabJump();
         if (session.activeTab?.id == tabId) {
-          session.cancelTabSwitch();
+          if (!session.isAwaitingSwitchRedraw) {
+            session.cancelTabSwitch();
+            _latencyTracker?.markTabSwitchReady(
+              host: session.host.name,
+              tab: tabId,
+              reason: 'already_active',
+              switchMs: 0,
+            );
+          }
         } else {
           unawaited(session.selectTab(tabId));
         }
@@ -357,6 +531,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// Cleans up pending tab-jump and switching state after the terminal route
   /// is popped.
   void handleTerminalClosed() {
+    _speculativePushTarget = null;
     cancelPendingTabJump(clearExpectedBlocked: true, clearTabSwitch: true);
     for (final session in List<TerminalSessionController>.of(
       _workspaceController.sessions,
