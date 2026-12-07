@@ -1,6 +1,7 @@
 package muxer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,6 +131,55 @@ func (herdrMuxer) CloseTab(ctx context.Context, q Query, id string) (string, err
 		return q.Unit, err
 	}
 	return "", nil
+}
+
+// CaptureScreen implements ScreenCapturer by reading the pane's recent
+// unwrapped plain text via `herdr pane read`.
+func (herdrMuxer) CaptureScreen(ctx context.Context, _ Query, id string) (string, error) {
+	if id == "" {
+		return "", errors.New("herdr: pane id required")
+	}
+	paneID := id
+	if _, resolved := herdrLookupUnit(herdrPanes(ctx), id); resolved != "" {
+		paneID = resolved
+	}
+	out, err := runContext(ctx, "herdr", "pane", "read", paneID, "--source", "recent-unwrapped", "--format", "text", "--lines", "20")
+	if err != nil {
+		return "", err
+	}
+	return herdrPaneReadParse(out), nil
+}
+
+// herdrPaneReadParse extracts the captured text from `herdr pane read` output,
+// accepting herdr's JSON envelope (`{"result":{"read":{"text":...}}}` or
+// `{"result":{"text":...}}`), flat JSON (`{"text":...}`), or raw plain text.
+func herdrPaneReadParse(out []byte) string {
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var got struct {
+			Result *struct {
+				Read *struct {
+					Text *string `json:"text"`
+				} `json:"read"`
+				Text *string `json:"text"`
+			} `json:"result"`
+			Text *string `json:"text"`
+		}
+		if json.Unmarshal(trimmed, &got) == nil {
+			if got.Result != nil {
+				if got.Result.Read != nil && got.Result.Read.Text != nil {
+					return *got.Result.Read.Text
+				}
+				if got.Result.Text != nil {
+					return *got.Result.Text
+				}
+			}
+			if got.Text != nil {
+				return *got.Text
+			}
+		}
+	}
+	return string(out)
 }
 
 // herdrCwd asks herdr, whose `pane current` reports the focused pane's

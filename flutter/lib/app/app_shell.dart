@@ -7,6 +7,7 @@ import 'package:conduit/app/shell_navigation_coordinator.dart';
 import 'package:conduit/app/socks_sync_coordinator.dart';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/demo_mode.dart';
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
@@ -818,7 +819,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _inboxCoordinator.markRead(item);
     final node = item.liveNode;
     if (node != null && node.online) {
-      unawaited(_openTerminal(node, initialTabId: item.entry.tab));
+      unawaited(
+        _openTerminal(
+          node,
+          initialTabId: item.entry.tab,
+          previewSnippet: item.entry.snippet,
+          previewTimestamp: item.effectiveTimestamp,
+          previewAlertState: item.entry.alertState,
+        ),
+      );
       return;
     }
     if (!mounted) return;
@@ -870,6 +879,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     RoomNode node, {
     String? initialTabId,
     bool expectBlocked = false,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
   }) async {
     if (_terminalPageOpen) return;
     _terminalPageOpen = true;
@@ -878,6 +890,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         node,
         initialTabId: initialTabId,
         expectBlocked: expectBlocked,
+        previewSnippet: previewSnippet,
+        previewTimestamp: previewTimestamp,
+        previewAlertState: previewAlertState,
       );
     });
     _dismissWatchedTargetAlert();

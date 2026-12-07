@@ -1,6 +1,6 @@
 # PLAN — Alert Screen-Tail Snippet (`blocked` / `error`)
 
-**Status:** Draft (awaiting UI mock review)  
+**Status:** Implemented  
 **One-liner:** Attach a bounded, plain-text terminal screen-tail `snippet` to E2EE `blocked` / `error` push alerts and Inbox entries — captured read-only on alert transition with zero steady-state polling overhead and zero PTY resize.
 
 ---

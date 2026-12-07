@@ -34,7 +34,14 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () => popToRootCalls += 1,
       popToTerminalRoute: () {},
-      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {},
+      openTerminal: (
+        _, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {},
       onTerminalTargetPrepared: () {},
     );
     addTearDown(coordinator.dispose);
@@ -73,7 +80,7 @@ void main() {
     addTearDown(alerts.dispose);
 
     var unlocked = false;
-    final opened = <(String, String?)>[];
+    final opened = <(String, String?, String?, String?, AgentState?)>[];
 
     final coordinator = ShellNavigationCoordinator(
       roomController: roomController,
@@ -84,15 +91,34 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () {},
       popToTerminalRoute: () {},
-      openTerminal: (node, {String? initialTabId, bool expectBlocked = false}) async {
-        opened.add((node.name, initialTabId));
+      openTerminal: (
+        node, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {
+        opened.add((
+          node.name,
+          initialTabId,
+          previewSnippet,
+          previewTimestamp,
+          previewAlertState,
+        ));
       },
       onTerminalTargetPrepared: () {},
     );
     addTearDown(coordinator.dispose);
 
     coordinator.handlePushTap(
-      const PushTapPayload(node: 'mac', tab: 't-1'),
+      const PushTapPayload(
+        node: 'mac',
+        tab: 't-1',
+        state: 'blocked',
+        since: '2026-12-05T10:00:00Z',
+        snippet: '❯ 1. Yes\n2. No',
+      ),
     );
     expect(coordinator.hasPendingPushTap, isTrue);
     expect(opened, isEmpty);
@@ -100,7 +126,15 @@ void main() {
     unlocked = true;
     coordinator.flushPendingPushTap();
     expect(coordinator.hasPendingPushTap, isFalse);
-    expect(opened, [('mac', 't-1')]);
+    expect(opened, [
+      (
+        'mac',
+        't-1',
+        '❯ 1. Yes\n2. No',
+        '2026-12-05T10:00:00Z',
+        AgentState.blocked,
+      ),
+    ]);
   });
 
   test('falls back to Inbox when alert or push targets an offline/missing node', () async {
@@ -133,7 +167,14 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () => popToRootCalls += 1,
       popToTerminalRoute: () {},
-      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {
+      openTerminal: (
+        _, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {
         openedTerminal = true;
       },
       onTerminalTargetPrepared: () {},
@@ -198,7 +239,14 @@ void main() {
       isTerminalOpen: () => true,
       popToRoot: () => popToRootCalls += 1,
       popToTerminalRoute: () => popToTerminalCalls += 1,
-      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {
+      openTerminal: (
+        _, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {
         openTerminalCalls += 1;
       },
       onTerminalTargetPrepared: () => preparedCallbacks += 1,
@@ -253,7 +301,14 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () {},
       popToTerminalRoute: () {},
-      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {},
+      openTerminal: (
+        _, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {},
       onTerminalTargetPrepared: () {},
       tabJumpTimeout: const Duration(milliseconds: 25),
     );

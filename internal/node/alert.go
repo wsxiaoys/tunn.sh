@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,11 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
 
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/proto"
 )
 
@@ -25,6 +28,9 @@ const (
 	// maxAlertsPerTick bounds how many alerts one sample tick can emit so a
 	// burst of simultaneous transitions stays coalesced.
 	maxAlertsPerTick = 3
+	// alertCaptureTimeout bounds read-only screen capture per emitted alert so
+	// a slow or stuck muxer never delays or drops a push notification.
+	alertCaptureTimeout = 800 * time.Millisecond
 )
 
 // isAlertableState reports whether an agent state triggers a one-shot alert.
@@ -37,21 +43,45 @@ func alertTuple(state, since string) string {
 	return state + "\x00" + since
 }
 
-// sealAlertEnvelope sanitizes agent into a v1 AlertPayload, encrypts it with a
-// fresh ChaCha20-Poly1305 DEK under AAD "tunn-alert-v1:"+roomID+":"+id, wraps
-// the DEK to each valid Ed25519 recipient via ephemeral X25519 + HKDF-SHA256 +
-// ChaCha20-Poly1305, and signs "tunn-alert-v1:"+roomID+":"+id+":"+ct with
-// hostPriv.
-//
-// Returns ok=false, err=nil if SanitizeAlertPayload rejects agent.
-func sealAlertEnvelope(agent proto.Agent, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey) (*proto.AlertEnvelope, bool, error) {
-	return sealAlertEnvelopeWithRand(agent, hostPriv, roomID, nodeName, recipients, rand.Reader)
+// captureMuxerSnippet performs a single read-only screen capture for tabID on
+// the active muxer and cleans it into a bounded plain-text tail snippet.
+// Returns "" silently on unsupported muxers, errors, or timeouts so an alert
+// push is never delayed or dropped.
+func captureMuxerSnippet(ctx context.Context, shell, tabID string) string {
+	if tabID == "" {
+		return ""
+	}
+	q := muxer.Query{Shell: shell, NeedCwd: false}
+	m := muxer.Active(ctx, q)
+	sc, ok := m.(muxer.ScreenCapturer)
+	if !ok {
+		return ""
+	}
+	cctx, cancel := context.WithTimeout(ctx, alertCaptureTimeout)
+	defer cancel()
+	raw, err := sc.CaptureScreen(cctx, q, tabID)
+	if err != nil || raw == "" {
+		return ""
+	}
+	return muxer.CleanScreenSnippet(raw, proto.MaxAlertSnippetLines, proto.MaxAlertSnippetBytes)
 }
 
-func sealAlertEnvelopeWithRand(agent proto.Agent, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey, rng io.Reader) (*proto.AlertEnvelope, bool, error) {
+// sealAlertEnvelope sanitizes agent and snippet into a v1 AlertPayload,
+// encrypts it with a fresh ChaCha20-Poly1305 DEK under AAD
+// "tunn-alert-v1:"+roomID+":"+id, wraps the DEK to each valid Ed25519 recipient
+// via ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305, and signs
+// "tunn-alert-v1:"+roomID+":"+id+":"+ct with hostPriv.
+//
+// Returns ok=false, err=nil if SanitizeAlertPayload rejects agent.
+func sealAlertEnvelope(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey) (*proto.AlertEnvelope, bool, error) {
+	return sealAlertEnvelopeWithRand(agent, snippet, hostPriv, roomID, nodeName, recipients, rand.Reader)
+}
+
+func sealAlertEnvelopeWithRand(agent proto.Agent, snippet string, hostPriv ed25519.PrivateKey, roomID, nodeName string, recipients map[string]ed25519.PublicKey, rng io.Reader) (*proto.AlertEnvelope, bool, error) {
 	payload, ok := proto.SanitizeAlertPayload(proto.AlertPayload{
-		V:     proto.AlertPayloadVersion,
-		Agent: agent,
+		V:       proto.AlertPayloadVersion,
+		Agent:   agent,
+		Snippet: snippet,
 	})
 	if !ok {
 		return nil, false, nil
@@ -219,9 +249,12 @@ func (o *agentObserver) forgetAlerts(alerts []proto.Agent) {
 	}
 }
 
-// sendAlerts seals and sends each alert in alerts as a TypeAlert frame on the
-// active control stream.
-func (o *agentObserver) sendAlerts(alerts []proto.Agent) {
+// sendAlerts captures an optional bounded screen-tail snippet, seals, and
+// sends each alert in alerts as a TypeAlert frame on the active control stream.
+// Capture only runs for newly emitted alerts (already capped at
+// maxAlertsPerTick) under a short per-alert timeout, and silently degrades to
+// an empty snippet on error, timeout, or envelope size cap overflow.
+func (o *agentObserver) sendAlerts(ctx context.Context, alerts []proto.Agent) {
 	if len(alerts) == 0 {
 		return
 	}
@@ -230,8 +263,23 @@ func (o *agentObserver) sendAlerts(alerts []proto.Agent) {
 		o.forgetAlerts(alerts)
 		return
 	}
+	timeout := o.captureTimeout
+	if timeout <= 0 {
+		timeout = alertCaptureTimeout
+	}
 	for i, agent := range alerts {
-		env, ok, err := sealAlertEnvelope(agent, o.hostPriv, roomID, nodeName, recipients)
+		snippet := ""
+		if o.captureSnippet != nil {
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			snippet = o.captureSnippet(cctx, agent.Tab)
+			cancel()
+		}
+		env, ok, err := sealAlertEnvelope(agent, snippet, o.hostPriv, roomID, nodeName, recipients)
+		if err != nil && snippet != "" {
+			// Never let an optional snippet push an alert envelope over
+			// MaxAlertEnvelopeBytes: retry once without the snippet.
+			env, ok, err = sealAlertEnvelope(agent, "", o.hostPriv, roomID, nodeName, recipients)
+		}
 		if err != nil {
 			if o.log != nil {
 				fmt.Fprintf(o.log, "tunn.sh: alert seal: %v\n", err)

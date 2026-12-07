@@ -26,6 +26,7 @@ final class NotificationService: UNNotificationServiceExtension {
       DeliveredPushAlert.from(
         envelope: envelope,
         agent: presentation.agent,
+        snippet: presentation.snippet ?? "",
         receivedAt: Date()
       )
     )

@@ -130,6 +130,7 @@ class PushTapPayload {
     this.tab,
     this.state,
     this.since,
+    this.snippet,
     this.room,
     this.id,
   });
@@ -138,6 +139,7 @@ class PushTapPayload {
   final String? tab;
   final String? state;
   final String? since;
+  final String? snippet;
   final String? room;
   final String? id;
 
@@ -152,11 +154,15 @@ class PushTapPayload {
       return v is String && v.isNotEmpty ? v : null;
     }
 
+    final rawSnippet = raw['snippet'];
+    final trimmedSnippet = rawSnippet is String ? rawSnippet.trim() : '';
+
     return PushTapPayload(
       node: str('node'),
       tab: str('tab'),
       state: str('state'),
       since: raw['since'] is String ? raw['since'] as String : null,
+      snippet: trimmedSnippet.isEmpty ? null : trimmedSnippet,
       room: str('room'),
       id: str('id'),
     );
@@ -169,9 +175,10 @@ class PushTapPayload {
       other.tab == tab &&
       other.state == state &&
       other.since == since &&
+      other.snippet == snippet &&
       other.room == room &&
       other.id == id;
 
   @override
-  int get hashCode => Object.hash(node, tab, state, since, room, id);
+  int get hashCode => Object.hash(node, tab, state, since, snippet, room, id);
 }

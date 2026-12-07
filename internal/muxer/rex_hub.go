@@ -1098,3 +1098,25 @@ func (h *rexHub) FallbackUnit(ctx context.Context, q Query, closedUnit string) s
 	scopeSess := h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
 	return neighbourUnit(h.listBlockIDs(scopeSess), closedUnit)
 }
+
+// CaptureScreen reads a bounded, read-only plain-text tail of block id via
+// rex's persistent control hub (`com.superlogical.terminal.format`).
+func (h *rexHub) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
+	if id == "" {
+		return "", fmt.Errorf("rex: block id required")
+	}
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return "", err
+	}
+	hc.syncEvents(ctx)
+
+	sess := h.findBlockSession(ctx, hc, id)
+	if sess == "" {
+		sess = h.resolveSessionID(ctx, hc, rexSessionFlag(q.Shell))
+	}
+	if sess == "" {
+		return "", fmt.Errorf("rex: block %q session not found", id)
+	}
+	return rexCaptureBlockText(ctx, hc.ctrl, sess, id, rexCaptureMaxBytes)
+}

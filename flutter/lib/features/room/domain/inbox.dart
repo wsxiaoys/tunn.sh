@@ -74,6 +74,7 @@ class InboxEntry {
     this.cwd = '',
     this.cwdLabel = '',
     this.msg = '',
+    this.snippet = '',
     this.since = '',
     this.status = InboxItemStatus.unread,
     DateTime? readAt,
@@ -96,6 +97,7 @@ class InboxEntry {
   final String cwd;
   final String cwdLabel;
   final String msg;
+  final String snippet;
   final String since;
   final DateTime receivedAt;
   final InboxItemStatus status;
@@ -136,6 +138,7 @@ class InboxEntry {
     String? cwd,
     String? cwdLabel,
     String? msg,
+    String? snippet,
     String? since,
     DateTime? receivedAt,
     InboxItemStatus? status,
@@ -158,6 +161,7 @@ class InboxEntry {
     cwd: cwd ?? this.cwd,
     cwdLabel: cwdLabel ?? this.cwdLabel,
     msg: msg ?? this.msg,
+    snippet: snippet ?? this.snippet,
     since: since ?? this.since,
     receivedAt: receivedAt ?? this.receivedAt,
     status: status ?? this.status,
@@ -179,6 +183,7 @@ class InboxEntry {
     if (cwd.isNotEmpty) 'cwd': cwd,
     if (cwdLabel.isNotEmpty) 'cwd_label': cwdLabel,
     if (msg.isNotEmpty) 'msg': msg,
+    if (snippet.isNotEmpty) 'snippet': snippet,
     if (since.isNotEmpty) 'since': since,
     'received_at': receivedAt.toUtc().toIso8601String(),
     'status': status.name,
@@ -233,6 +238,7 @@ class InboxEntry {
       cwd: str('cwd'),
       cwdLabel: str('cwd_label'),
       msg: str('msg'),
+      snippet: str('snippet'),
       since: str('since'),
       receivedAt: receivedAt,
       status: status,
@@ -257,6 +263,7 @@ class InboxEntry {
       other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.msg == msg &&
+      other.snippet == snippet &&
       other.since == since &&
       other.receivedAt == receivedAt &&
       other.status == status &&
@@ -278,6 +285,7 @@ class InboxEntry {
     cwd,
     cwdLabel,
     msg,
+    snippet,
     since,
     receivedAt,
     status,
@@ -604,18 +612,36 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       since: since,
       pushEnvelopeId: alert.id,
     );
-    if (byId.containsKey(id)) continue;
+    final existing = byId[id];
+    if (existing != null) {
+      // If live RoomInfo created this entry before the delivered push queue
+      // drained, backfill the alert's screen-tail snippet without resetting
+      // read/archive status.
+      if (existing.snippet.isEmpty && alert.snippet.isNotEmpty) {
+        byId[id] = existing.copyWith(snippet: alert.snippet);
+      }
+      continue;
+    }
 
     if (since.isEmpty) {
-      final hasLiveMatch = byId.values.any(
-        (existing) =>
-            existing.nodeName == alert.node &&
-            existing.tab == alert.tab &&
-            existing.alertState == state &&
-            existing.since.isEmpty &&
-            existing.resolvedAt == null,
-      );
-      if (hasLiveMatch) continue;
+      String? matchId;
+      for (final candidate in byId.values) {
+        if (candidate.nodeName == alert.node &&
+            candidate.tab == alert.tab &&
+            candidate.alertState == state &&
+            candidate.since.isEmpty &&
+            candidate.resolvedAt == null) {
+          matchId = candidate.id;
+          break;
+        }
+      }
+      if (matchId != null) {
+        final matched = byId[matchId]!;
+        if (matched.snippet.isEmpty && alert.snippet.isNotEmpty) {
+          byId[matchId] = matched.copyWith(snippet: alert.snippet);
+        }
+        continue;
+      }
     }
 
     final inserted = InboxEntry(
@@ -633,6 +659,7 @@ List<InboxEntry> ingestDeliveredPushAlerts(
       cwd: alert.cwd,
       cwdLabel: alert.cwdLabel,
       msg: alert.msg,
+      snippet: alert.snippet,
       since: since,
       receivedAt: alert.receivedAt?.toUtc() ?? nowUtc,
     );

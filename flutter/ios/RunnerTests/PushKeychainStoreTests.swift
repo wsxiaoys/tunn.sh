@@ -87,7 +87,34 @@ final class PushKeychainStoreTests: XCTestCase {
     XCTAssertTrue(PushInboxQueueStore.drainAll().isEmpty)
   }
 
-  private func makeAlert(id: String, receivedAt: Date) -> DeliveredPushAlert {
+  func testDeliveredPushAlertSnippetPersistenceAndWireDictionary() throws {
+    let snippet = "Bash: git push --force origin feat/auth\n❯ 1. Yes\n2. No"
+    let alert = makeAlert(
+      id: "env-snip",
+      snippet: snippet,
+      receivedAt: Date(timeIntervalSince1970: 1_700_000_010)
+    )
+    let encoded = try JSONEncoder().encode(alert)
+    let decoded = try JSONDecoder().decode(DeliveredPushAlert.self, from: encoded)
+    XCTAssertEqual(decoded, alert)
+    XCTAssertEqual(decoded.snippet, snippet)
+
+    let wire = decoded.toWireDictionary()
+    XCTAssertEqual(wire["snippet"] as? String, snippet)
+
+    // Decoding a persisted entry from before `snippet` existed defaults to "".
+    var legacyDict = wire
+    legacyDict.removeValue(forKey: "snippet")
+    let legacyData = try JSONSerialization.data(withJSONObject: legacyDict)
+    let legacyDecoded = try JSONDecoder().decode(DeliveredPushAlert.self, from: legacyData)
+    XCTAssertEqual(legacyDecoded.snippet, "")
+  }
+
+  private func makeAlert(
+    id: String,
+    snippet: String = "",
+    receivedAt: Date
+  ) -> DeliveredPushAlert {
     DeliveredPushAlert(
       id: id,
       room: "room-1",
@@ -102,6 +129,7 @@ final class PushKeychainStoreTests: XCTestCase {
       cwd: "~/Projects/repo",
       cwdLabel: "repo",
       msg: "Approve tool call",
+      snippet: snippet,
       since: "2026-12-06T12:00:00Z",
       receivedAt: DeliveredPushAlert.formatTimestamp(receivedAt)
     )

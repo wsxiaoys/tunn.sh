@@ -65,10 +65,11 @@ struct PushAlertEnvelope: Codable, Equatable {
   }
 }
 
-/// Decrypted v1 alert payload (`{"v":1,"agent":{...}}`).
+/// Decrypted v1 alert payload (`{"v":1,"agent":{...},"snippet":"..."}`).
 struct PushAlertPayload: Codable, Equatable {
   let v: Int
   let agent: PushAlertAgent
+  let snippet: String?
 }
 
 /// Agent metadata inside a decrypted v1 alert payload.
@@ -109,6 +110,7 @@ struct PushAlertPresentation: Equatable {
   let threadIdentifier: String
   let target: [String: String]
   let agent: PushAlertAgent
+  let snippet: String?
 }
 
 /// Decrypted push alert persisted by the NotificationService extension into
@@ -128,6 +130,7 @@ struct DeliveredPushAlert: Codable, Equatable {
   let cwd: String
   let cwdLabel: String
   let msg: String
+  let snippet: String
   let since: String
   let receivedAt: String
 
@@ -145,6 +148,7 @@ struct DeliveredPushAlert: Codable, Equatable {
     case cwd
     case cwdLabel = "cwd_label"
     case msg
+    case snippet
     case since
     case receivedAt = "received_at"
   }
@@ -163,6 +167,7 @@ struct DeliveredPushAlert: Codable, Equatable {
     cwd: String = "",
     cwdLabel: String,
     msg: String,
+    snippet: String = "",
     since: String,
     receivedAt: String
   ) {
@@ -179,6 +184,7 @@ struct DeliveredPushAlert: Codable, Equatable {
     self.cwd = cwd
     self.cwdLabel = cwdLabel
     self.msg = msg
+    self.snippet = snippet
     self.since = since
     self.receivedAt = receivedAt
   }
@@ -198,6 +204,7 @@ struct DeliveredPushAlert: Codable, Equatable {
     cwd = try container.decodeIfPresent(String.self, forKey: .cwd) ?? ""
     cwdLabel = try container.decode(String.self, forKey: .cwdLabel)
     msg = try container.decode(String.self, forKey: .msg)
+    snippet = try container.decodeIfPresent(String.self, forKey: .snippet) ?? ""
     since = try container.decode(String.self, forKey: .since)
     receivedAt = try container.decode(String.self, forKey: .receivedAt)
   }
@@ -205,6 +212,7 @@ struct DeliveredPushAlert: Codable, Equatable {
   static func from(
     envelope: PushAlertEnvelope,
     agent: PushAlertAgent,
+    snippet: String = "",
     receivedAt: Date = Date()
   ) -> DeliveredPushAlert {
     DeliveredPushAlert(
@@ -221,6 +229,7 @@ struct DeliveredPushAlert: Codable, Equatable {
       cwd: agent.cwd ?? "",
       cwdLabel: agent.cwdLabel ?? "",
       msg: agent.msg ?? "",
+      snippet: snippet,
       since: agent.since ?? "",
       receivedAt: formatTimestamp(receivedAt)
     )
@@ -240,6 +249,7 @@ struct DeliveredPushAlert: Codable, Equatable {
       "cwd": cwd,
       "cwd_label": cwdLabel,
       "msg": msg,
+      "snippet": snippet,
       "since": since,
       "received_at": receivedAt,
     ]
@@ -395,18 +405,38 @@ func openAlert(
     subtitle = agent.state == "error" ? "Error" : "Needs attention"
   }
 
-  let body = nonEmpty(agent.msg)
-    ?? nonEmpty(agent.title)
-    ?? nonEmpty(agent.workspace)
-    ?? ""
+  let snippet = nonEmpty(
+    payload.snippet?.trimmingCharacters(in: .whitespacesAndNewlines)
+  )
+
+  let body: String
+  if let snippet = snippet {
+    if let msg = nonEmpty(agent.msg) {
+      if snippet.localizedCaseInsensitiveContains(msg) {
+        body = snippet
+      } else {
+        body = "\(msg)\n\(snippet)"
+      }
+    } else {
+      body = snippet
+    }
+  } else {
+    body = nonEmpty(agent.msg)
+      ?? nonEmpty(agent.title)
+      ?? nonEmpty(agent.workspace)
+      ?? ""
+  }
 
   let threadIdentifier = "\(envelope.node):\(agent.tab)"
-  let target: [String: String] = [
+  var target: [String: String] = [
     "node": envelope.node,
     "tab": agent.tab,
     "state": agent.state,
     "since": agent.since ?? "",
   ]
+  if let snippet = snippet {
+    target["snippet"] = snippet
+  }
 
   return PushAlertPresentation(
     title: title,
@@ -414,7 +444,8 @@ func openAlert(
     body: body,
     threadIdentifier: threadIdentifier,
     target: target,
-    agent: agent
+    agent: agent,
+    snippet: snippet
   )
 }
 

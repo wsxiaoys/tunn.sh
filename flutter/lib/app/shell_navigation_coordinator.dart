@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
 import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
@@ -42,6 +43,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     RoomNode node, {
     String? initialTabId,
     bool expectBlocked,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
   })
   _openTerminal;
   final VoidCallback _onTerminalTargetPrepared;
@@ -53,7 +57,15 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   bool _pendingBrowserHubFocus = false;
   bool _preparingTerminalSession = false;
   PushTapPayload? _pendingPushTap;
-  ({String nodeName, String tab, String hostId, bool expectBlocked})?
+  ({
+    String nodeName,
+    String tab,
+    String hostId,
+    bool expectBlocked,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
+  })?
   _speculativePushTarget;
 
   TerminalSessionController? _pendingJumpSession;
@@ -202,6 +214,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
         nodeName: payload.node!,
         tab: payload.tab!,
         expectBlocked: payload.state == 'blocked',
+        previewSnippet: payload.snippet,
+        previewTimestamp: payload.since,
+        previewAlertState: AgentState.fromWire(payload.state),
       );
       final push = _pushController;
       if (push != null) {
@@ -244,11 +259,15 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
     _pendingPushTap = null;
     final expectBlocked = payload.state == 'blocked';
+    final previewAlertState = AgentState.fromWire(payload.state);
     _speculativePushTarget = (
       nodeName: cachedNode.name,
       tab: payload.tab!,
       hostId: roomNodeHostId(cachedNode.name),
       expectBlocked: expectBlocked,
+      previewSnippet: payload.snippet,
+      previewTimestamp: payload.since,
+      previewAlertState: previewAlertState,
     );
     _latencyTracker?.markColdStartSpeculative(
       node: cachedNode.name,
@@ -259,6 +278,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       nodeName: cachedNode.name,
       tab: payload.tab!,
       expectBlocked: expectBlocked,
+      previewSnippet: payload.snippet,
+      previewTimestamp: payload.since,
+      previewAlertState: previewAlertState,
     );
     final push = _pushController;
     if (push != null) {
@@ -333,6 +355,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
               replacementNode,
               initialTabId: target.tab,
               expectBlocked: target.expectBlocked,
+              previewSnippet: target.previewSnippet,
+              previewTimestamp: target.previewTimestamp,
+              previewAlertState: target.previewAlertState,
             );
           });
           _onTerminalTargetPrepared();
@@ -364,6 +389,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     required String nodeName,
     required String tab,
     bool expectBlocked = false,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
   }) {
     if (_disposed) return;
     if (_speculativePushTarget != null &&
@@ -393,6 +421,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
           targetNode,
           initialTabId: tab,
           expectBlocked: expectBlocked,
+          previewSnippet: previewSnippet,
+          previewTimestamp: previewTimestamp,
+          previewAlertState: previewAlertState,
         );
       } finally {
         _preparingTerminalSession = false;
@@ -406,6 +437,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
         targetNode,
         initialTabId: tab,
         expectBlocked: expectBlocked,
+        previewSnippet: previewSnippet,
+        previewTimestamp: previewTimestamp,
+        previewAlertState: previewAlertState,
       ),
     );
   }
@@ -416,6 +450,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     RoomNode node, {
     String? initialTabId,
     bool expectBlocked = false,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
   }) {
     final session = _workspaceController.open(
       _roomController.hostFor(node),
@@ -441,7 +478,14 @@ class ShellNavigationCoordinator extends ChangeNotifier {
           break;
         }
       }
-      scheduleTabJump(session, initialTabId, title: initialTabTitle);
+      scheduleTabJump(
+        session,
+        initialTabId,
+        title: initialTabTitle,
+        previewSnippet: previewSnippet,
+        previewTimestamp: previewTimestamp,
+        previewAlertState: previewAlertState,
+      );
     } else {
       session.cancelTabSwitch();
     }
@@ -475,6 +519,9 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     TerminalSessionController session,
     String tabId, {
     String? title,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
   }) {
     cancelPendingTabJump(clearTabSwitch: true);
     final liveConnected = session.isConnected && session.isSessionAlive;
@@ -489,7 +536,13 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       );
       return;
     }
-    session.beginTabSwitch(tabId, title: title);
+    session.beginTabSwitch(
+      tabId,
+      title: title,
+      previewSnippet: previewSnippet,
+      previewTimestamp: previewTimestamp,
+      previewAlertState: previewAlertState,
+    );
     if (liveConnected && session.hasCtrl) {
       unawaited(session.selectTab(tabId, silentFailure: true));
       return;

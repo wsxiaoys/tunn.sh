@@ -136,7 +136,7 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 		Since:          "2026-12-04T12:00:00Z",
 	}
 
-	env, ok, err := sealAlertEnvelope(agent, hostPriv, roomID, nodeName, map[string]ed25519.PublicKey{
+	env, ok, err := sealAlertEnvelope(agent, "❯ 1. Yes\n2. No", hostPriv, roomID, nodeName, map[string]ed25519.PublicKey{
 		recipFP:      recipPub,
 		"SHA256:bad": lowOrder,
 	})
@@ -158,8 +158,9 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 	}
 	if got.Agent.Tab != "pane-1" || got.Agent.Title != "fix[31m bug" ||
 		got.Agent.State != "blocked" || got.Agent.Kind != "permission" ||
-		got.Agent.Msg != "Allow push?" || got.Agent.Since != "2026-12-04T12:00:00Z" {
-		t.Fatalf("recovered agent = %+v", got.Agent)
+		got.Agent.Msg != "Allow push?" || got.Agent.Since != "2026-12-04T12:00:00Z" ||
+		got.Snippet != "❯ 1. Yes\n2. No" {
+		t.Fatalf("recovered payload = %+v", got)
 	}
 
 	// Tamper ct -> Ed25519 signature verification must fail.
@@ -178,7 +179,7 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 	}
 
 	// Invalid agent state must be dropped with ok=false, err=nil.
-	if badEnv, ok, err := sealAlertEnvelope(proto.Agent{Tab: "p1", State: "bogus"}, hostPriv, roomID, nodeName, map[string]ed25519.PublicKey{recipFP: recipPub}); err != nil || ok || badEnv != nil {
+	if badEnv, ok, err := sealAlertEnvelope(proto.Agent{Tab: "p1", State: "bogus"}, "", hostPriv, roomID, nodeName, map[string]ed25519.PublicKey{recipFP: recipPub}); err != nil || ok || badEnv != nil {
 		t.Fatalf("invalid agent was not dropped: (%+v, %v, %v)", badEnv, ok, err)
 	}
 }
@@ -259,6 +260,7 @@ func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
 
 			env, ok, err := sealAlertEnvelopeWithRand(
 				payload.Agent,
+				payload.Snippet,
 				hostPriv,
 				vec.RoomID,
 				vec.NodeName,
@@ -336,6 +338,7 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 	)
 
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.captureSnippet = nil
 	obs.setRoom(roomID, nodeName)
 	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
@@ -494,6 +497,7 @@ func TestAgentObserverEmitsAlertOverPipe(t *testing.T) {
 	)
 
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.captureSnippet = nil
 	obs.setRoom(roomID, nodeName)
 	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
@@ -635,6 +639,7 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	)
 
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.captureSnippet = nil
 	obs.setRoom(roomID, nodeName)
 	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 
@@ -653,7 +658,7 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	if len(alerts) != 2 {
 		t.Fatalf("collectAlerts before nil send = %+v, want 2 alerts", alerts)
 	}
-	obs.sendAlerts(alerts)
+	obs.sendAlerts(t.Context(), alerts)
 
 	// Next collectAlerts must still return both alerts.
 	alerts = obs.collectAlerts(snap)
@@ -666,7 +671,7 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 	_ = deadB.Close()
 	defer deadA.Close()
 	obs.setControl(proto.NewConn(deadA))
-	obs.sendAlerts(alerts)
+	obs.sendAlerts(t.Context(), alerts)
 
 	alerts = obs.collectAlerts(snap)
 	if len(alerts) != 2 || alerts[0].Tab != "p1" || alerts[1].Tab != "p2" {
@@ -687,7 +692,7 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 		}
 	}()
 	obs.setControl(proto.NewConn(partA))
-	obs.sendAlerts(alerts)
+	obs.sendAlerts(t.Context(), alerts)
 
 	select {
 	case m := <-firstMsg:
@@ -724,7 +729,7 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 		}
 	}()
 	obs.setControl(proto.NewConn(okA))
-	obs.sendAlerts(alerts)
+	obs.sendAlerts(t.Context(), alerts)
 
 	select {
 	case m := <-okMsg:
@@ -824,5 +829,206 @@ func TestCollectAlertsInvalidCandidateDoesNotDropSiblings(t *testing.T) {
 	got := obs.collectAlerts(snap)
 	if len(got) != 2 || got[0].Tab != "good-blk" || got[1].Tab != "good-err" {
 		t.Fatalf("collectAlerts with invalid siblings = %+v, want [good-blk, good-err]", got)
+	}
+}
+
+func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const (
+		roomID   = "snippet-room"
+		nodeName = "workstation-a"
+	)
+
+	var (
+		mu       sync.Mutex
+		current  = []Tab{{ID: "p-seed", App: "claude", Status: &AgentStatus{State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"}}}
+		captured []string
+		slowTab  = ""
+	)
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.captureSnippet = nil
+	obs.setRoom(roomID, nodeName)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.interval = 20 * time.Millisecond
+	obs.debounce = 40 * time.Millisecond
+	obs.captureTimeout = 40 * time.Millisecond
+	obs.sample = func(context.Context) ([]Tab, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := make([]Tab, len(current))
+		copy(cp, current)
+		return cp, nil
+	}
+	obs.captureSnippet = func(cctx context.Context, tabID string) string {
+		mu.Lock()
+		captured = append(captured, tabID)
+		isSlow := tabID == slowTab
+		mu.Unlock()
+		if isSlow {
+			<-cctx.Done()
+			return ""
+		}
+		return "Bash: git push origin main\n❯ 1. Yes\n2. No"
+	}
+	go obs.serve(ctx)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	clientCtrl := proto.NewConn(c1)
+	serverCtrl := proto.NewConn(c2)
+
+	alertsCh := make(chan *proto.AlertEnvelope, 8)
+	agentsCh := make(chan uint64, 8)
+	go func() {
+		for {
+			m, err := serverCtrl.Recv()
+			if err != nil {
+				return
+			}
+			switch m.Type {
+			case proto.TypeAlert:
+				alertsCh <- m.Alert
+			case proto.TypeAgents:
+				agentsCh <- m.Seq
+			}
+		}
+	}()
+
+	// Initial connect seeds p-seed silently: capture must NOT run.
+	obs.setControl(clientCtrl)
+	select {
+	case <-agentsCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeAgents")
+	}
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	if len(captured) != 0 {
+		t.Fatalf("capture ran on cold-start/steady-state: %v", captured)
+	}
+	// Transition new tab p1 to blocked: capture runs once and seals snippet.
+	current = []Tab{
+		{ID: "p-seed", App: "claude", Status: &AgentStatus{State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"}},
+		{ID: "p1", App: "claude", Status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow push?", Since: "2026-12-04T12:01:00Z"}},
+	}
+	mu.Unlock()
+
+	select {
+	case env := <-alertsCh:
+		payload := openTestAlert(t, env, hostPub, roomID, recipPriv, recipFP)
+		if payload.Agent.Tab != "p1" {
+			t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
+		}
+		wantSnippet := "Bash: git push origin main\n❯ 1. Yes\n2. No"
+		if payload.Snippet != wantSnippet {
+			t.Fatalf("snippet = %q, want %q", payload.Snippet, wantSnippet)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for p1 alert")
+	}
+
+	// Steady polls must not re-capture p1.
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	if len(captured) != 1 || captured[0] != "p1" {
+		t.Fatalf("captured after steady polls = %v, want [p1]", captured)
+	}
+	// Transition p2 to error with slow capture: must time out at captureTimeout and still send alert with empty snippet.
+	slowTab = "p2"
+	current = append(current, Tab{
+		ID:     "p2",
+		App:    "codex",
+		Status: &AgentStatus{State: "error", Msg: "build failed", Since: "2026-12-04T12:02:00Z"},
+	})
+	mu.Unlock()
+
+	select {
+	case env := <-alertsCh:
+		payload := openTestAlert(t, env, hostPub, roomID, recipPriv, recipFP)
+		if payload.Agent.Tab != "p2" || payload.Agent.State != "error" {
+			t.Fatalf("p2 payload = %+v", payload)
+		}
+		if payload.Snippet != "" {
+			t.Fatalf("timed-out capture produced snippet %q, want empty", payload.Snippet)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for p2 alert after capture timeout")
+	}
+}
+
+func TestSendAlertsOversizedEnvelopeRetriesWithoutSnippet(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const (
+		roomID   = "cap-room"
+		nodeName = "workstation-a"
+	)
+
+	agent := proto.Agent{
+		Tab:   "p1",
+		Title: "deploy",
+		App:   "claude",
+		State: "blocked",
+		Kind:  "permission",
+		Since: "2026-12-04T12:00:00Z",
+	}
+	bigSnippet := strings.Repeat("x", proto.MaxAlertSnippetBytes)
+
+	// Build a recipient map sized so sealing WITH bigSnippet exceeds
+	// MaxAlertEnvelopeBytes while sealing WITHOUT snippet stays within cap.
+	recipients := map[string]ed25519.PublicKey{recipFP: recipPub}
+	for i := 0; i < 100; i++ {
+		pub, _, fp, _ := testEd25519Pair(t)
+		recipients[fp] = pub
+		_, okWith, errWith := sealAlertEnvelope(agent, bigSnippet, hostPriv, roomID, nodeName, recipients)
+		_, okWithout, errWithout := sealAlertEnvelope(agent, "", hostPriv, roomID, nodeName, recipients)
+		if errWith != nil && !okWith && errWithout == nil && okWithout {
+			break
+		}
+	}
+	if _, _, err := sealAlertEnvelope(agent, bigSnippet, hostPriv, roomID, nodeName, recipients); err == nil {
+		t.Fatal("failed to construct recipient count that overflows only with snippet")
+	}
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.setRoom(roomID, nodeName)
+	obs.setRecipients(recipients)
+	obs.captureSnippet = func(context.Context, string) string { return bigSnippet }
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	obs.setControl(proto.NewConn(c1))
+
+	gotCh := make(chan proto.Msg, 1)
+	go func() {
+		m, err := proto.NewConn(c2).Recv()
+		if err == nil {
+			gotCh <- m
+		}
+	}()
+
+	obs.sendAlerts(t.Context(), []proto.Agent{agent})
+
+	select {
+	case m := <-gotCh:
+		if m.Type != proto.TypeAlert {
+			t.Fatalf("got msg type %q, want TypeAlert", m.Type)
+		}
+		payload := openTestAlert(t, m.Alert, hostPub, roomID, recipPriv, recipFP)
+		if payload.Agent.Tab != "p1" {
+			t.Fatalf("alert tab = %q, want p1", payload.Agent.Tab)
+		}
+		if payload.Snippet != "" {
+			t.Fatalf("expected fallback empty snippet, got %q", payload.Snippet)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for fallback alert without snippet")
 	}
 }

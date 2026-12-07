@@ -37,16 +37,19 @@ const (
 	MaxAgentsBlobBytes    = 8 * 1024
 	MaxAlertEnvelopeBytes = 8 * 1024
 	MaxAlertIDBytes       = 64
+	MaxAlertSnippetBytes  = 300
+	MaxAlertSnippetLines  = 5
 )
 
 // AlertPayloadVersion is the current schema version inside a sealed
-// AlertEnvelope plaintext ({"v":1,"agent":{...}}).
+// AlertEnvelope plaintext ({"v":1,"agent":{...},"snippet":"..."}).
 const AlertPayloadVersion = 1
 
 // AlertPayload is the plaintext JSON carried inside a sealed AlertEnvelope.
 type AlertPayload struct {
-	V     int   `json:"v"`
-	Agent Agent `json:"agent"`
+	V       int    `json:"v"`
+	Agent   Agent  `json:"agent"`
+	Snippet string `json:"snippet,omitempty"`
 }
 
 // ValidAgentState reports whether s is one of the five contract agent states.
@@ -286,11 +289,55 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:i]
 }
 
+// CleanAlertSnippet sanitizes a multi-line alert screen-tail snippet: it
+// normalizes line endings, strips C0/DEL/C1 control characters (preserving
+// '\n'), trims each line and drops blank lines, keeps at most the last
+// maxLines lines, and caps the result to maxBytes UTF-8 bytes without splitting
+// a multi-byte rune.
+func CleanAlertSnippet(s string, maxLines, maxBytes int) string {
+	if s == "" || maxLines <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	rawLines := strings.Split(s, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		cleaned := strings.Map(func(r rune) rune {
+			if r == '\t' {
+				return ' '
+			}
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+				return -1
+			}
+			return r
+		}, line)
+		cleaned = strings.TrimSpace(cleaned)
+		if cleaned == "" {
+			continue
+		}
+		lines = append(lines, cleaned)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	joined := strings.Join(lines, "\n")
+	if len(joined) <= maxBytes {
+		return joined
+	}
+	return strings.TrimRight(truncateUTF8(joined, maxBytes), " \t\n")
+}
+
 // SanitizeAlertPayload validates and sanitizes an alert plaintext payload
-// ({"v":1,"agent":{...}}) using SanitizeAgents (which enforces ValidAgentState,
-// ValidAgentKind, ValidAgentSince, progress bounds, control-byte stripping,
-// and MaxAgentFieldBytes truncation). Returns ok=false if the version is
-// unsupported or the agent fails validation.
+// ({"v":1,"agent":{...},"snippet":"..."}) using SanitizeAgents (which enforces
+// ValidAgentState, ValidAgentKind, ValidAgentSince, progress bounds,
+// control-byte stripping, and MaxAgentFieldBytes truncation) and
+// CleanAlertSnippet (preserving '\n', capping to MaxAlertSnippetLines and
+// MaxAlertSnippetBytes). Returns ok=false if the version is unsupported or the
+// agent fails validation.
 func SanitizeAlertPayload(p AlertPayload) (AlertPayload, bool) {
 	if p.V != AlertPayloadVersion {
 		return AlertPayload{}, false
@@ -300,8 +347,9 @@ func SanitizeAlertPayload(p AlertPayload) (AlertPayload, bool) {
 		return AlertPayload{}, false
 	}
 	return AlertPayload{
-		V:     AlertPayloadVersion,
-		Agent: san[0],
+		V:       AlertPayloadVersion,
+		Agent:   san[0],
+		Snippet: CleanAlertSnippet(p.Snippet, MaxAlertSnippetLines, MaxAlertSnippetBytes),
 	}, true
 }
 

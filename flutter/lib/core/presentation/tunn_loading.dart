@@ -90,6 +90,7 @@ class TunnSurfaceOverlay extends StatelessWidget {
     this.backgroundColor,
     this.titleStyle,
     this.subtitleStyle,
+    this.body,
     this.actions = const [],
     this.maxWidth = 340,
     super.key,
@@ -108,6 +109,7 @@ class TunnSurfaceOverlay extends StatelessWidget {
   final Color? backgroundColor;
   final TextStyle? titleStyle;
   final TextStyle? subtitleStyle;
+  final Widget? body;
   final List<Widget> actions;
   final double maxWidth;
 
@@ -184,6 +186,10 @@ class TunnSurfaceOverlay extends StatelessWidget {
                   textAlign: TextAlign.center,
                   style: resolvedSubtitleStyle,
                 ),
+              ],
+              if (body != null) ...[
+                const SizedBox(height: 16),
+                body!,
               ],
               if (actions.isNotEmpty) ...[
                 const SizedBox(height: 18),

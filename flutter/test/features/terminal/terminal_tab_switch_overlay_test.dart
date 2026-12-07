@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:conduit/app/app_shell.dart';
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
@@ -16,10 +18,12 @@ import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -868,6 +872,140 @@ void main() {
           ),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      'TerminalSwitchingOverlay renders Last snapshot preview card when provided and hides it when absent',
+      (tester) async {
+        final fixedNow = DateTime.utc(2026, 12, 5, 12, 0, 0);
+        const snippet =
+            'Bash: git push origin main\n❯ 1. Yes\n2. Allow during this session';
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalSwitchingOverlay(
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.dark,
+                tabTitle: 'fix-auth',
+                blocker: TerminalSwitchBlocker.connecting,
+                previewSnippet: snippet,
+                previewTimestamp: '2026-12-05T11:58:00Z',
+                previewAlertState: AgentState.blocked,
+                clock: () => fixedNow,
+              ),
+            ),
+          ),
+        );
+
+        expect(
+          find.byKey(const ValueKey('terminal-switching-overlay')),
+          findsOneWidget,
+        );
+        final preview = find.byKey(
+          const ValueKey('terminal-switching-preview'),
+        );
+        expect(preview, findsOneWidget);
+        expect(
+          find.descendant(of: preview, matching: find.text('Last snapshot')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: preview, matching: find.text('2m')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: preview, matching: find.text(snippet)),
+          findsOneWidget,
+        );
+
+        // Without previewSnippet, the preview card is omitted.
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: TerminalSwitchingOverlay(
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.dark,
+                tabTitle: 'fix-auth',
+                blocker: TerminalSwitchBlocker.connecting,
+              ),
+            ),
+          ),
+        );
+        expect(
+          find.byKey(const ValueKey('terminal-switching-preview')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'previewSnippet survives beginTabSwitch -> selectTab and clears when switch finishes',
+      (tester) async {
+        final fakeSession = _SwitchableAuxSession(
+          state: const TermState(
+            cwd: '/repo/tab1',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api-server', active: true),
+              TerminalTab(id: 'tab2', title: 'fix-auth'),
+            ],
+          ),
+        );
+        final repo = _SingleSessionRepo(fakeSession);
+        final controller = TerminalSessionController(
+          host: const RoomTarget(
+            id: 'workstation',
+            name: 'workstation',
+            host: 'workstation.local',
+            port: 22,
+          ),
+          repository: repo,
+        );
+        addTearDown(controller.dispose);
+        await controller.connect();
+        await tester.pump();
+
+        const preview = 'Bash: git push\n❯ 1. Yes\n2. No';
+        fakeSession.holdTabActions = true;
+        controller.beginTabSwitch(
+          'tab2',
+          title: 'fix-auth',
+          previewSnippet: preview,
+          previewTimestamp: '2026-12-05T11:58:00Z',
+          previewAlertState: AgentState.blocked,
+        );
+        expect(controller.switchingPreviewSnippet, preview);
+
+        // selectTab for the same target preserves the preview while waiting.
+        final selectFuture = controller.selectTab('tab2');
+        expect(controller.switchingPreviewSnippet, preview);
+        final overlayState = resolveTerminalOverlayState(controller);
+        expect(overlayState, isA<TerminalOverlaySwitching>());
+        expect(
+          (overlayState as TerminalOverlaySwitching).previewSnippet,
+          preview,
+        );
+
+        fakeSession.releaseNextTabAction(
+          overrideState: const TermState(
+            cwd: '/repo/tab2',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'tab1', title: 'api-server'),
+              TerminalTab(id: 'tab2', title: 'fix-auth', active: true),
+            ],
+          ),
+        );
+        await selectFuture;
+        fakeSession.emitStdout('redrawn\r\n');
+        await tester.pump();
+
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.switchingPreviewSnippet, isNull);
+        expect(controller.switchingPreviewTimestamp, isNull);
+        expect(controller.switchingPreviewAlertState, isNull);
       },
     );
   });

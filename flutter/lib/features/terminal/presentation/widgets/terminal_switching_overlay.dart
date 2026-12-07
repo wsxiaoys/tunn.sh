@@ -1,3 +1,6 @@
+import 'package:conduit/core/domain/agent_display.dart';
+import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/presentation/agent_status_dot.dart';
 import 'package:conduit/core/presentation/tunn_loading.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/presentation/terminal_overlay_state.dart';
@@ -16,6 +19,10 @@ class TerminalSwitchingOverlay extends StatelessWidget {
     required this.brightness,
     this.tabTitle,
     this.blocker = TerminalSwitchBlocker.none,
+    this.previewSnippet,
+    this.previewTimestamp,
+    this.previewAlertState,
+    this.clock = DateTime.now,
     super.key,
   });
 
@@ -28,6 +35,19 @@ class TerminalSwitchingOverlay extends StatelessWidget {
 
   /// Underlying blocker preventing the switch from completing immediately.
   final TerminalSwitchBlocker blocker;
+
+  /// Optional last captured alert snippet shown in a dimmed preview card while
+  /// connecting or switching to an alert target.
+  final String? previewSnippet;
+
+  /// Optional ISO-8601 timestamp for [previewSnippet].
+  final String? previewTimestamp;
+
+  /// Optional alert state dot color for [previewSnippet].
+  final AgentState? previewAlertState;
+
+  /// Injectable clock for deterministic relative time formatting in tests.
+  final DateTime Function() clock;
 
   @override
   Widget build(BuildContext context) {
@@ -51,10 +71,85 @@ class TerminalSwitchingOverlay extends StatelessWidget {
 
     final muted = palette.mutedForegroundFor(brightness);
     final foreground = palette.foregroundFor(brightness);
+    final bg = palette.terminalBackgroundFor(brightness);
+    final trimmedPreview = previewSnippet?.trim() ?? '';
+
+    Widget? previewCard;
+    if (trimmedPreview.isNotEmpty) {
+      final relativeAge = (previewTimestamp != null &&
+              previewTimestamp!.isNotEmpty)
+          ? formatCompactRelativeTime(previewTimestamp!, now: clock())
+          : '';
+      final statusColor = previewAlertState != null
+          ? agentStatusColor(previewAlertState!, palette, brightness)
+          : null;
+      final cardBg = brightness == Brightness.dark
+          ? Color.alphaBlend(Colors.white.withValues(alpha: 0.045), bg)
+          : Color.alphaBlend(Colors.black.withValues(alpha: 0.035), bg);
+
+      previewCard = Container(
+        key: const ValueKey('terminal-switching-preview'),
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
+        decoration: BoxDecoration(
+          color: cardBg,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: muted.withValues(alpha: 0.24),
+            width: 0.75,
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (statusColor != null) ...[
+                  AgentStatusDot(color: statusColor, size: 7),
+                  const SizedBox(width: 6),
+                ],
+                Text(
+                  'Last snapshot',
+                  style: TextStyle(
+                    color: muted.withValues(alpha: 0.85),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+                const Spacer(),
+                if (relativeAge.isNotEmpty)
+                  Text(
+                    relativeAge,
+                    style: TextStyle(
+                      color: muted.withValues(alpha: 0.75),
+                      fontSize: 10.5,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              trimmedPreview,
+              maxLines: 5,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontFamily: 'AtkynsonMonoNerdFontMono',
+                fontSize: 11.5,
+                height: 1.45,
+                color: foreground.withValues(alpha: 0.78),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     return TunnSurfaceOverlay(
       key: const ValueKey('terminal-switching-overlay'),
-      backgroundColor: palette.terminalBackgroundFor(brightness),
+      backgroundColor: bg,
       loading: true,
       spinnerColor: palette.accentFor(brightness),
       title: headline,
@@ -69,6 +164,7 @@ class TerminalSwitchingOverlay extends StatelessWidget {
         fontSize: 12.5,
         height: 1.35,
       ),
+      body: previewCard,
     );
   }
 }

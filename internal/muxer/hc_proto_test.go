@@ -36,6 +36,8 @@ type fakeHCServer struct {
 	attachReqs     []fakeHCAttachReq
 	runReqs        []map[string]any
 	killReqs       []string
+	readReqs       []fakeHCReadReq
+	screens        map[string]string
 	receivedFrames []fakeHCRecvFrame
 	conns          []net.Conn
 	nextConnHook   func(*fakeHCClient)
@@ -50,6 +52,11 @@ type fakeHCAttachReq struct {
 	Resumed     bool           `json:"resumed"`
 	SizeControl bool           `json:"size_control"`
 	Display     map[string]any `json:"display"`
+}
+
+type fakeHCReadReq struct {
+	Terminal string `json:"terminal"`
+	Lines    int    `json:"lines"`
 }
 
 type fakeHCRecvFrame struct {
@@ -375,6 +382,25 @@ func (s *fakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 		for _, a := range attaches {
 			_ = a.client.sendFrame(a.channel, hcFrameClose, []byte(`{"reason":"killed","exit_code":null,"signal":1}`))
 		}
+
+	case "terminal.read":
+		var p fakeHCReadReq
+		_ = json.Unmarshal(req.Params, &p)
+		s.mu.Lock()
+		s.readReqs = append(s.readReqs, p)
+		text, ok := s.screens[p.Terminal]
+		if !ok {
+			_, ok = s.terms[p.Terminal]
+		}
+		s.mu.Unlock()
+		if !ok {
+			s.sendRPCError(cl, req.ID, -32000, "not_found")
+			return
+		}
+		s.sendRPCResult(cl, req.ID, map[string]any{
+			"text": text,
+			"how":  "screen",
+		})
 
 	case "terminal.attach":
 		var p fakeHCAttachReq

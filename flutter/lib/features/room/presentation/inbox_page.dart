@@ -523,6 +523,85 @@ class _InboxEntryRow extends StatelessWidget {
       onCard: true,
     );
     final nodeOnline = item.liveNode?.online ?? false;
+    final trimmedSnippet = entry.snippet.trim();
+
+    final mainRow = Row(
+      children: [
+        leading,
+        const SizedBox(width: TunnSpace.md),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (isUnread) ...[
+                    Container(
+                      key: ValueKey('inbox-unread-dot:${entry.id}'),
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: alertColor ?? scheme.primary,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Expanded(
+                    child: Text(
+                      display.primaryText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: titleStyle,
+                    ),
+                  ),
+                  if (relativeTime.isNotEmpty) ...[
+                    const SizedBox(width: TunnSpace.sm),
+                    Text(
+                      relativeTime,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              if (showSecondaryMsg) ...[
+                const SizedBox(height: 2),
+                Text(
+                  display.secondaryMsg!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: isLive && entry.alertState == AgentState.blocked
+                        ? pillColor
+                        : scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 5),
+              Row(
+                children: [
+                  Expanded(child: locationTag),
+                  const SizedBox(width: TunnSpace.sm),
+                  fittedAccessory(context, pill),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: TunnSpace.xs),
+        Icon(
+          Icons.chevron_right_rounded,
+          size: 20,
+          color: nodeOnline
+              ? scheme.onSurfaceVariant
+              : scheme.onSurfaceVariant.withValues(alpha: 0.35),
+        ),
+      ],
+    );
 
     final card = Card(
       key: ValueKey('inbox-item:${entry.nodeName}:${entry.tab}'),
@@ -542,85 +621,26 @@ class _InboxEntryRow extends StatelessWidget {
               TunnSpace.sm,
               10,
             ),
-            child: Row(
-              children: [
-                leading,
-                const SizedBox(width: TunnSpace.md),
-                Expanded(
-                  child: Column(
+            child: trimmedSnippet.isEmpty
+                ? mainRow
+                : Column(
                     mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Row(
-                        children: [
-                          if (isUnread) ...[
-                            Container(
-                              key: ValueKey('inbox-unread-dot:${entry.id}'),
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                color: alertColor ?? scheme.primary,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                          ],
-                          Expanded(
-                            child: Text(
-                              display.primaryText,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: titleStyle,
-                            ),
-                          ),
-                          if (relativeTime.isNotEmpty) ...[
-                            const SizedBox(width: TunnSpace.sm),
-                            Text(
-                              relativeTime,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: scheme.onSurfaceVariant,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                      if (showSecondaryMsg) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          display.secondaryMsg!,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: isLive && entry.alertState == AgentState.blocked
-                                ? pillColor
-                                : scheme.onSurfaceVariant,
-                          ),
+                      mainRow,
+                      const SizedBox(height: 8),
+                      Padding(
+                        padding: const EdgeInsets.only(right: TunnSpace.xs),
+                        child: _InboxSnippetShelf(
+                          entryId: entry.id,
+                          snippet: trimmedSnippet,
+                          isLive: isLive,
+                          alertColor: alertColor,
+                          palette: palette,
                         ),
-                      ],
-                      const SizedBox(height: 5),
-                      Row(
-                        children: [
-                          Expanded(child: locationTag),
-                          const SizedBox(width: TunnSpace.sm),
-                          fittedAccessory(context, pill),
-                        ],
                       ),
                     ],
                   ),
-                ),
-                const SizedBox(width: TunnSpace.xs),
-                Icon(
-                  Icons.chevron_right_rounded,
-                  size: 20,
-                  color: nodeOnline
-                      ? scheme.onSurfaceVariant
-                      : scheme.onSurfaceVariant.withValues(alpha: 0.35),
-                ),
-              ],
-            ),
           ),
         ),
       ),
@@ -716,6 +736,81 @@ class _InboxEntryRow extends StatelessWidget {
       AgentState.idle => 'Idle',
       AgentState.done || AgentState.error || AgentState.blocked => 'Resolved',
     };
+  }
+}
+
+class _InboxSnippetShelf extends StatelessWidget {
+  const _InboxSnippetShelf({
+    required this.entryId,
+    required this.snippet,
+    required this.isLive,
+    required this.alertColor,
+    required this.palette,
+  });
+
+  final String entryId;
+  final String snippet;
+  final bool isLive;
+  final Color? alertColor;
+  final AppPalette palette;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final background = theme.brightness == Brightness.dark
+        ? Color.alphaBlend(
+            Colors.black.withValues(alpha: 0.34),
+            palette.canvasFor(theme.brightness),
+          )
+        : Color.alphaBlend(
+            scheme.onSurface.withValues(alpha: 0.045),
+            scheme.surfaceContainerLow,
+          );
+    final borderColor = scheme.outlineVariant.withValues(
+      alpha: isLive ? 0.85 : 0.55,
+    );
+    final stripeColor = isLive
+        ? (alertColor ?? scheme.primary).withValues(alpha: 0.85)
+        : scheme.outlineVariant;
+
+    return Container(
+      key: ValueKey('inbox-snippet:$entryId'),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: borderColor, width: 0.75),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(5.25),
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(width: 2.5, color: stripeColor),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(9, 7, 10, 7),
+                  child: Text(
+                    snippet,
+                    maxLines: isLive ? 5 : 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'AtkynsonMonoNerdFontMono',
+                      fontSize: 11.0,
+                      height: 1.38,
+                      color: isLive
+                          ? scheme.onSurface.withValues(alpha: 0.88)
+                          : scheme.onSurfaceVariant.withValues(alpha: 0.72),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 
