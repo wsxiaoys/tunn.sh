@@ -13,8 +13,9 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Encrypted local store for the shared push decryption keychain and the
- * persistent delivered-alert inbox queue.
+ * Encrypted local store for the shared push decryption keychain, the
+ * persistent delivered-alert inbox queue, and the dismissed-alert tombstone
+ * queue.
  *
  * Values are AES-256-GCM encrypted using an Android Keystore key
  * (`sh.tunn.app.push.v1`) without user-authentication gating so background
@@ -24,7 +25,7 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * All operations synchronize on a process-wide lock so concurrent background
  * [TunnFirebaseMessagingService] writes and foreground [MainActivity] drains
- * never lose alerts.
+ * never lose alerts or dismissals.
  */
 class PushKeyStore(context: Context) {
     private val appContext: Context = context.applicationContext
@@ -112,9 +113,129 @@ class PushKeyStore(context: Context) {
         }
     }
 
+    fun removeAlert(
+        id: String,
+        node: String? = null,
+        room: String? = null,
+    ): Boolean {
+        if (id.isEmpty()) return false
+        synchronized(lock) {
+            val prefKey = INBOX_PREFIX + id
+            val raw = prefs.getString(prefKey, null) ?: return true
+            if (node != null || room != null) {
+                val plain = decrypt(raw) ?: return true
+                val decoded = DeliveredPushAlert.fromJson(String(plain, Charsets.UTF_8))
+                    ?: return true
+                if (node != null && decoded.node != node) return true
+                if (room != null && decoded.room != room) return true
+            }
+            return prefs.edit().remove(prefKey).commit()
+        }
+    }
+
     fun clearInbox(): Boolean {
         synchronized(lock) {
             val keys = prefs.all.keys.filter { it.startsWith(INBOX_PREFIX) }
+            if (keys.isEmpty()) return true
+            val editor = prefs.edit()
+            for (key in keys) {
+                editor.remove(key)
+            }
+            return editor.commit()
+        }
+    }
+
+    fun enqueueDismissed(
+        record: DismissedPushAlert,
+        maxItems: Int = DEFAULT_MAX_ITEMS,
+    ): Boolean {
+        if (record.id.isEmpty()) return false
+        synchronized(lock) {
+            val plain = record.toJson().toByteArray(Charsets.UTF_8)
+            val encoded = encrypt(plain) ?: return false
+            val ok = prefs.edit().putString(DISMISSED_PREFIX + record.id, encoded).commit()
+            if (ok && maxItems > 0) {
+                pruneExcessDismissedLocked(maxItems)
+            }
+            return ok
+        }
+    }
+
+    fun containsDismissed(
+        id: String,
+        node: String? = null,
+        room: String? = null,
+    ): Boolean {
+        if (id.isEmpty()) return false
+        synchronized(lock) {
+            val raw = prefs.getString(DISMISSED_PREFIX + id, null) ?: return false
+            if (node == null && room == null) return true
+            val plain = decrypt(raw) ?: return false
+            val decoded = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8))
+                ?: return false
+            if (node != null && decoded.node != node) return false
+            if (room != null && decoded.room != room) return false
+            return true
+        }
+    }
+
+    fun removeDismissed(
+        id: String,
+        node: String? = null,
+        room: String? = null,
+    ): Boolean {
+        if (id.isEmpty()) return false
+        synchronized(lock) {
+            val prefKey = DISMISSED_PREFIX + id
+            val raw = prefs.getString(prefKey, null) ?: return true
+            if (node != null || room != null) {
+                val plain = decrypt(raw) ?: return true
+                val decoded = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8))
+                    ?: return true
+                if (node != null && decoded.node != node) return true
+                if (room != null && decoded.room != room) return true
+            }
+            return prefs.edit().remove(prefKey).commit()
+        }
+    }
+
+    /**
+     * Reads all queued dismissals and deletes ONLY the exact keys that were read,
+     * sorted by `dismissedAt` ascending then `id` ascending.
+     */
+    fun drainAllDismissed(): List<DismissedPushAlert> {
+        synchronized(lock) {
+            val snapshot = LinkedHashMap<String, String>()
+            for ((key, value) in prefs.all) {
+                if (key.startsWith(DISMISSED_PREFIX) && value is String) {
+                    snapshot[key] = value
+                }
+            }
+            if (snapshot.isEmpty()) return emptyList()
+
+            val records = ArrayList<DismissedPushAlert>(snapshot.size)
+            val keysToDelete = ArrayList<String>(snapshot.size)
+            for ((key, encoded) in snapshot) {
+                keysToDelete.add(key)
+                val plain = decrypt(encoded) ?: continue
+                val record = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8)) ?: continue
+                records.add(record)
+            }
+
+            val editor = prefs.edit()
+            for (key in keysToDelete) {
+                editor.remove(key)
+            }
+            editor.commit()
+
+            records.sortWith(DISMISSED_ORDER)
+            return records
+        }
+    }
+
+    fun clearDismissed(): Boolean {
+        synchronized(lock) {
+            val keys = prefs.all.keys.filter { it.startsWith(DISMISSED_PREFIX) }
             if (keys.isEmpty()) return true
             val editor = prefs.edit()
             for (key in keys) {
@@ -128,7 +249,7 @@ class PushKeyStore(context: Context) {
         synchronized(lock) {
             val editor = prefs.edit().remove(KEY_KEYCHAIN)
             for (key in prefs.all.keys) {
-                if (key.startsWith(INBOX_PREFIX)) {
+                if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
                     editor.remove(key)
                 }
             }
@@ -160,6 +281,41 @@ class PushKeyStore(context: Context) {
             SortableItem(prefKey, alertId, receivedAtMillis)
         }.sortedWith(
             compareBy<SortableItem> { it.receivedAtMillis }
+                .thenBy { it.alertId }
+        )
+
+        val dropCount = sortable.size - maxItems
+        val editor = prefs.edit()
+        for (i in 0 until dropCount) {
+            editor.remove(sortable[i].prefKey)
+        }
+        editor.commit()
+    }
+
+    private fun pruneExcessDismissedLocked(maxItems: Int) {
+        val entries = ArrayList<Pair<String, String>>()
+        for ((key, value) in prefs.all) {
+            if (key.startsWith(DISMISSED_PREFIX) && value is String) {
+                entries.add(key to value)
+            }
+        }
+        if (entries.size <= maxItems) return
+
+        data class SortableDismissedItem(
+            val prefKey: String,
+            val alertId: String,
+            val dismissedAtMillis: Long,
+        )
+
+        val sortable = entries.map { (prefKey, encoded) ->
+            val alertId = prefKey.removePrefix(DISMISSED_PREFIX)
+            val dismissedAtMillis = decrypt(encoded)
+                ?.let { DismissedPushAlert.fromJson(String(it, Charsets.UTF_8)) }
+                ?.let { DeliveredPushAlert.parseTimestampMillis(it.dismissedAt) }
+                ?: Long.MIN_VALUE
+            SortableDismissedItem(prefKey, alertId, dismissedAtMillis)
+        }.sortedWith(
+            compareBy<SortableDismissedItem> { it.dismissedAtMillis }
                 .thenBy { it.alertId }
         )
 
@@ -249,6 +405,7 @@ class PushKeyStore(context: Context) {
         private const val PREFS_NAME = "sh_tunn_push_store"
         private const val KEY_KEYCHAIN = "keychain"
         private const val INBOX_PREFIX = "inbox:"
+        private const val DISMISSED_PREFIX = "dismissed:"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "sh.tunn.app.push.v1"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
@@ -261,6 +418,11 @@ class PushKeyStore(context: Context) {
 
         private val ALERT_ORDER = compareBy<DeliveredPushAlert>(
             { DeliveredPushAlert.parseTimestampMillis(it.receivedAt) ?: Long.MIN_VALUE },
+            { it.id },
+        )
+
+        private val DISMISSED_ORDER = compareBy<DismissedPushAlert>(
+            { DeliveredPushAlert.parseTimestampMillis(it.dismissedAt) ?: Long.MIN_VALUE },
             { it.id },
         )
     }

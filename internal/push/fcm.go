@@ -207,7 +207,7 @@ type fcmRequest struct {
 type fcmMessage struct {
 	Token   string           `json:"token"`
 	Android fcmAndroidConfig `json:"android"`
-	Data    fcmData          `json:"data"`
+	Data    any              `json:"data"`
 }
 
 type fcmAndroidConfig struct {
@@ -224,6 +224,15 @@ type fcmData struct {
 	CT          string `json:"ct"`
 	Sig         string `json:"sig"`
 	Key         string `json:"key"`
+}
+
+type fcmDismissData struct {
+	V      string `json:"v"`
+	Action string `json:"action"`
+	ID     string `json:"id"`
+	Room   string `json:"room"`
+	Node   string `json:"node"`
+	Sig    string `json:"sig"`
 }
 
 type fcmOAuthResp struct {
@@ -260,11 +269,6 @@ func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) e
 		return errors.New("push: envelope key does not match endpoint fingerprint")
 	}
 
-	tok, err := f.bearerToken(ctx)
-	if err != nil {
-		return err
-	}
-
 	body, err := json.Marshal(fcmRequest{
 		Message: fcmMessage{
 			Token: ep.Token,
@@ -286,6 +290,52 @@ func (f *FCM) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) e
 	})
 	if err != nil {
 		return fmt.Errorf("push: marshal FCM payload: %w", err)
+	}
+	return f.sendMessage(ctx, body)
+}
+
+// Dismiss sends a data-only FCM HTTP v1 message instructing the paired Android
+// app to withdraw any delivered notification matching d.ID.
+func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
+	if !proto.AlertDismissWithinCap(d) {
+		return errors.New("push: invalid alert dismiss")
+	}
+	if ep.FP == "" || ep.Token == "" {
+		return errors.New("push: endpoint missing fingerprint or token")
+	}
+
+	collapseKey := "dismiss:" + d.ID
+	if len(collapseKey) > 64 {
+		collapseKey = d.ID
+	}
+
+	body, err := json.Marshal(fcmRequest{
+		Message: fcmMessage{
+			Token: ep.Token,
+			Android: fcmAndroidConfig{
+				Priority:    "HIGH",
+				CollapseKey: collapseKey,
+			},
+			Data: fcmDismissData{
+				V:      "1",
+				Action: "dismiss",
+				ID:     d.ID,
+				Room:   ep.Room,
+				Node:   ep.Node,
+				Sig:    d.Sig,
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("push: marshal FCM dismiss payload: %w", err)
+	}
+	return f.sendMessage(ctx, body)
+}
+
+func (f *FCM) sendMessage(ctx context.Context, body []byte) error {
+	tok, err := f.bearerToken(ctx)
+	if err != nil {
+		return err
 	}
 
 	endpoint := f.baseURL + "/v1/projects/" + url.PathEscape(f.projectID) + "/messages:send"

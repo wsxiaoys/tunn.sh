@@ -8,8 +8,8 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-// Router dispatches sealed alert pushes by endpoint platform ("ios" -> APNs,
-// "android" -> FCM).
+// Router dispatches sealed alert pushes and dismissals by endpoint platform
+// ("ios" -> APNs, "android" -> FCM).
 type Router struct {
 	providers map[string]Provider
 }
@@ -26,23 +26,42 @@ func NewRouter(providers map[string]Provider) *Router {
 	return &Router{providers: m}
 }
 
+func (r *Router) providerFor(platform string) (Provider, error) {
+	if platform == "" {
+		platform = "ios"
+	}
+	if r == nil {
+		return nil, fmt.Errorf("push: no provider configured for platform %q", platform)
+	}
+	prov, ok := r.providers[platform]
+	if !ok || prov == nil {
+		return nil, fmt.Errorf("push: no provider configured for platform %q", platform)
+	}
+	return prov, nil
+}
+
 // Push dispatches to the provider configured for ep.Platform. An empty
 // ep.Platform defaults to "ios" for backwards compatibility. If no provider is
 // configured for the platform, Push returns a non-ErrBadToken error so valid
 // device tokens are never pruned.
 func (r *Router) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
-	platform := ep.Platform
-	if platform == "" {
-		platform = "ios"
-	}
-	if r == nil {
-		return fmt.Errorf("push: no provider configured for platform %q", platform)
-	}
-	prov, ok := r.providers[platform]
-	if !ok || prov == nil {
-		return fmt.Errorf("push: no provider configured for platform %q", platform)
+	prov, err := r.providerFor(ep.Platform)
+	if err != nil {
+		return err
 	}
 	return prov.Push(ctx, ep, env)
+}
+
+// Dismiss dispatches to the provider configured for ep.Platform. An empty
+// ep.Platform defaults to "ios" for backwards compatibility. If no provider is
+// configured for the platform, Dismiss returns a non-ErrBadToken error so valid
+// device tokens are never pruned.
+func (r *Router) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
+	prov, err := r.providerFor(ep.Platform)
+	if err != nil {
+		return err
+	}
+	return prov.Dismiss(ctx, ep, d)
 }
 
 // Platforms returns the sorted list of platforms configured on r.

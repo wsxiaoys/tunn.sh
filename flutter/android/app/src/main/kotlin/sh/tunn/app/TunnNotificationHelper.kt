@@ -23,14 +23,18 @@ object TunnNotificationHelper {
     const val CHANNEL_NAME = "Agent Alerts"
 
     private const val EXTRA_FROM_NOTIFICATION = "sh.tunn.app.EXTRA_FROM_NOTIFICATION"
+    private const val EXTRA_TARGET_ID = "sh.tunn.app.EXTRA_TARGET_ID"
     private const val EXTRA_TARGET_NODE = "sh.tunn.app.EXTRA_TARGET_NODE"
     private const val EXTRA_TARGET_TAB = "sh.tunn.app.EXTRA_TARGET_TAB"
     private const val EXTRA_TARGET_STATE = "sh.tunn.app.EXTRA_TARGET_STATE"
     private const val EXTRA_TARGET_SINCE = "sh.tunn.app.EXTRA_TARGET_SINCE"
+    private const val EXTRA_TARGET_SNIPPET = "sh.tunn.app.EXTRA_TARGET_SNIPPET"
     private const val EXTRA_FALLBACK_ROOM = "sh.tunn.app.EXTRA_FALLBACK_ROOM"
     private const val EXTRA_FALLBACK_NODE = "sh.tunn.app.EXTRA_FALLBACK_NODE"
     private const val EXTRA_FALLBACK_ID = "sh.tunn.app.EXTRA_FALLBACK_ID"
 
+    private const val NOTIF_EXTRA_ID = "tunn_id"
+    private const val NOTIF_EXTRA_ROOM = "tunn_room"
     private const val NOTIF_EXTRA_NODE = "tunn_node"
     private const val NOTIF_EXTRA_TAB = "tunn_tab"
 
@@ -61,10 +65,15 @@ object TunnNotificationHelper {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_FROM_NOTIFICATION, true)
             if (presentation != null) {
+                putExtra(EXTRA_TARGET_ID, presentation.target["id"] ?: envelope.id)
                 putExtra(EXTRA_TARGET_NODE, presentation.target["node"] ?: envelope.node)
                 putExtra(EXTRA_TARGET_TAB, presentation.target["tab"] ?: presentation.agent.tab)
                 putExtra(EXTRA_TARGET_STATE, presentation.target["state"] ?: presentation.agent.state)
                 putExtra(EXTRA_TARGET_SINCE, presentation.target["since"] ?: "")
+                val snippet = presentation.target["snippet"] ?: presentation.snippet
+                if (!snippet.isNullOrEmpty()) {
+                    putExtra(EXTRA_TARGET_SNIPPET, snippet)
+                }
             } else {
                 putExtra(EXTRA_FALLBACK_ROOM, envelope.room)
                 putExtra(EXTRA_FALLBACK_NODE, envelope.node)
@@ -83,7 +92,10 @@ object TunnNotificationHelper {
         val title: String
         val contentText: String
         val tag: String
-        val notifExtras = Bundle()
+        val notifExtras = Bundle().apply {
+            putString(NOTIF_EXTRA_ID, envelope.id)
+            putString(NOTIF_EXTRA_ROOM, envelope.room)
+        }
 
         if (presentation != null) {
             title = presentation.title
@@ -163,6 +175,53 @@ object TunnNotificationHelper {
         }
     }
 
+    fun removeDeliveredNotificationsForDismiss(
+        context: Context,
+        dismiss: PushAlertDismiss,
+    ) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
+        for (sbn in active) {
+            val extras = sbn.notification.extras
+            if (deliveredNotificationMatchesDismiss(
+                    notifId = extras?.getString(NOTIF_EXTRA_ID),
+                    notifRoom = extras?.getString(NOTIF_EXTRA_ROOM),
+                    notifNode = extras?.getString(NOTIF_EXTRA_NODE),
+                    dismiss = dismiss,
+                )
+            ) {
+                nm.cancel(sbn.tag, sbn.id)
+            }
+        }
+    }
+
+    fun reconcileDeliveredNotifications(
+        context: Context,
+        roomId: String,
+        onlineNodes: Set<String>,
+        activeAlertIds: Set<String>,
+    ) {
+        if (roomId.isEmpty() || onlineNodes.isEmpty()) return
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
+        for (sbn in active) {
+            val extras = sbn.notification.extras
+            if (deliveredNotificationShouldRemoveForRoomReconcile(
+                    notifId = extras?.getString(NOTIF_EXTRA_ID),
+                    notifRoom = extras?.getString(NOTIF_EXTRA_ROOM),
+                    notifNode = extras?.getString(NOTIF_EXTRA_NODE),
+                    roomId = roomId,
+                    onlineNodes = onlineNodes,
+                    activeAlertIds = activeAlertIds,
+                )
+            ) {
+                nm.cancel(sbn.tag, sbn.id)
+            }
+        }
+    }
+
     /**
      * Extracts the Dart `PushTapPayload` wire map from a notification launch
      * or `onNewIntent` [Intent], returning `null` for non-notification intents.
@@ -175,13 +234,19 @@ object TunnNotificationHelper {
         val targetNode = intent.getStringExtra(EXTRA_TARGET_NODE)?.takeIf { it.isNotEmpty() }
         val targetTab = intent.getStringExtra(EXTRA_TARGET_TAB)?.takeIf { it.isNotEmpty() }
         if (targetNode != null && targetTab != null) {
-            val map = LinkedHashMap<String, Any>(4)
+            val map = LinkedHashMap<String, Any>(6)
+            intent.getStringExtra(EXTRA_TARGET_ID)?.takeIf { it.isNotEmpty() }?.let {
+                map["id"] = it
+            }
             map["node"] = targetNode
             map["tab"] = targetTab
             intent.getStringExtra(EXTRA_TARGET_STATE)?.takeIf { it.isNotEmpty() }?.let {
                 map["state"] = it
             }
             map["since"] = intent.getStringExtra(EXTRA_TARGET_SINCE) ?: ""
+            intent.getStringExtra(EXTRA_TARGET_SNIPPET)?.takeIf { it.isNotEmpty() }?.let {
+                map["snippet"] = it
+            }
             return map
         }
 
@@ -201,10 +266,12 @@ object TunnNotificationHelper {
     fun clearTapExtras(intent: Intent?) {
         if (intent == null) return
         intent.removeExtra(EXTRA_FROM_NOTIFICATION)
+        intent.removeExtra(EXTRA_TARGET_ID)
         intent.removeExtra(EXTRA_TARGET_NODE)
         intent.removeExtra(EXTRA_TARGET_TAB)
         intent.removeExtra(EXTRA_TARGET_STATE)
         intent.removeExtra(EXTRA_TARGET_SINCE)
+        intent.removeExtra(EXTRA_TARGET_SNIPPET)
         intent.removeExtra(EXTRA_FALLBACK_ROOM)
         intent.removeExtra(EXTRA_FALLBACK_NODE)
         intent.removeExtra(EXTRA_FALLBACK_ID)

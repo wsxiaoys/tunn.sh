@@ -481,3 +481,100 @@ func TestAlertDismissFanOut(t *testing.T) {
 		t.Fatalf("app2 dismiss = %+v", r2)
 	}
 }
+
+func TestAlertDismissFanOutMixedPlatformsRouter(t *testing.T) {
+	f := newRedisFleet(t)
+	m := f.edge(t, "edge-a")
+	reg := m.Store.(store.PushRegistry)
+
+	iosProv := newFakePushProvider()
+	androidProv := newFakePushProvider()
+	router := push.NewRouter(map[string]push.Provider{
+		"ios":     iosProv,
+		"android": androidProv,
+	})
+	m.Push = push.NewSender(router, reg, push.SenderOptions{Workers: 2, QueueSize: 16})
+	t.Cleanup(m.Push.Close)
+
+	nodeKey := newKey(t)
+	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	iosApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.PutPushEndpoint(store.PushEndpoint{
+		FP:        iosApp.Fingerprint(),
+		RoomID:    f.room,
+		Platform:  "ios",
+		Env:       "prod",
+		Token:     "deadbeef01",
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const fcmTok = "fCm_Token-99:APA91bMixedCase"
+	if err := reg.PutPushEndpoint(store.PushEndpoint{
+		FP:        androidApp.Fingerprint(),
+		RoomID:    f.room,
+		Platform:  "android",
+		Env:       "prod",
+		Token:     fcmTok,
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const nodeHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey"
+	fn := connectHello(t, m, nodeKey, proto.Msg{
+		Type:     proto.TypeHello,
+		HostKey:  nodeHostKey,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	waitFor(t, "gpu online", func() bool { return len(m.Online(f.room)) == 1 })
+
+	if err := fn.ctrl.Send(proto.Msg{
+		Type:    proto.TypeAlertDismiss,
+		Dismiss: &proto.AlertDismiss{ID: "alert-mixed-dismiss-1", Sig: "c2ln"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case rec := <-iosProv.dismissCh:
+		if rec.ep.FP != iosApp.Fingerprint() || rec.ep.Platform != "ios" || rec.ep.Token != "deadbeef01" ||
+			rec.ep.Room != f.room || rec.ep.Node != "gpu" ||
+			rec.dismiss.ID != "alert-mixed-dismiss-1" || rec.dismiss.Sig != "c2ln" {
+			t.Fatalf("unexpected ios dismiss: %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ios dismiss")
+	}
+
+	select {
+	case rec := <-androidProv.dismissCh:
+		if rec.ep.FP != androidApp.Fingerprint() || rec.ep.Platform != "android" || rec.ep.Token != fcmTok ||
+			rec.ep.Room != f.room || rec.ep.Node != "gpu" ||
+			rec.dismiss.ID != "alert-mixed-dismiss-1" || rec.dismiss.Sig != "c2ln" {
+			t.Fatalf("unexpected android dismiss: %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for android dismiss")
+	}
+
+	// Ensure no extra pushes or dismisses arrive on either provider.
+	select {
+	case extra := <-iosProv.dismissCh:
+		t.Fatalf("unexpected extra ios dismiss: %+v", extra)
+	case extra := <-androidProv.dismissCh:
+		t.Fatalf("unexpected extra android dismiss: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

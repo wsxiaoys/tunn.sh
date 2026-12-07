@@ -31,13 +31,16 @@ import io.flutter.plugin.common.MethodChannel
  * - `syncSharedPushKeychain(args)` -> `Bool`
  * - `clearSharedPushKeychain()` -> `Bool`
  * - `drainDeliveredAlerts()` -> `List<Map<String, Any>>`
+ * - `drainDismissedAlerts()` -> `List<Map<String, Any>>`
  * - `clearDeliveredNotifications(args?)` -> `null`
+ * - `reconcileDeliveredNotifications(args)` -> `null`
  * - `clearBadge()` -> `null`
  * - `openSettings()` -> `Bool`
  *
  * Native -> Dart callbacks:
  * - `onToken({"token": String, "env": "prod", "platform": "android"})`
  * - `onNotificationTap(payloadMap)`
+ * - `onAlertDismiss({"id": String, "room": String, "node": String, "dismissed_at": String})`
  */
 class TunnPushBridge(private val activity: Activity) {
     private val appContext: Context = activity.applicationContext
@@ -140,7 +143,12 @@ class TunnPushBridge(private val activity: Activity) {
                 val alerts = pushKeyStore.drainAll()
                 result.success(alerts.map { it.toWireMap() })
             }
+            "drainDismissedAlerts" -> {
+                val dismissed = pushKeyStore.drainAllDismissed()
+                result.success(dismissed.map { it.toWireMap() })
+            }
             "clearDeliveredNotifications" -> clearDeliveredNotifications(call.arguments, result)
+            "reconcileDeliveredNotifications" -> reconcileDeliveredNotifications(call.arguments, result)
             "clearBadge" -> result.success(null)
             "openSettings" -> openSettings(result)
             else -> result.notImplemented()
@@ -288,6 +296,30 @@ class TunnPushBridge(private val activity: Activity) {
         result.success(null)
     }
 
+    private fun reconcileDeliveredNotifications(arguments: Any?, result: MethodChannel.Result) {
+        val args = arguments as? Map<*, *>
+        val roomId = (args?.get("room") as? String)?.takeIf { it.isNotEmpty() }
+        val onlineNodes = (args?.get("online_nodes") as? List<*>)
+            ?.mapNotNull { (it as? String)?.takeIf { s -> s.isNotEmpty() } }
+            ?.toSet()
+            .orEmpty()
+        if (roomId == null || onlineNodes.isEmpty()) {
+            result.success(null)
+            return
+        }
+        val activeAlertIds = (args?.get("active_alert_ids") as? List<*>)
+            ?.mapNotNull { (it as? String)?.takeIf { s -> s.isNotEmpty() } }
+            ?.toSet()
+            .orEmpty()
+        TunnNotificationHelper.reconcileDeliveredNotifications(
+            context = appContext,
+            roomId = roomId,
+            onlineNodes = onlineNodes,
+            activeAlertIds = activeAlertIds,
+        )
+        result.success(null)
+    }
+
     private fun openSettings(result: MethodChannel.Result) {
         val opened = try {
             val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -332,6 +364,40 @@ class TunnPushBridge(private val activity: Activity) {
         }
     }
 
+    fun emitAlertDismiss(record: DismissedPushAlert) {
+        mainHandler.post {
+            if (!isAppForeground) return@post
+            val ch = channel ?: return@post
+            ch.invokeMethod(
+                "onAlertDismiss",
+                record.toWireMap(),
+                object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        if (result == true) {
+                            pushKeyStore.removeDismissed(
+                                id = record.id,
+                                node = record.node,
+                                room = record.room,
+                            )
+                        }
+                    }
+
+                    override fun error(
+                        errorCode: String,
+                        errorMessage: String?,
+                        errorDetails: Any?,
+                    ) {
+                        // Leave tombstone queued for next foreground drain.
+                    }
+
+                    override fun notImplemented() {
+                        // Leave tombstone queued for next foreground drain.
+                    }
+                },
+            )
+        }
+    }
+
     companion object {
         const val CHANNEL_NAME = "sh.tunn/push"
         private const val PREFS_NAME = "sh_tunn_push_prefs"
@@ -358,6 +424,10 @@ class TunnPushBridge(private val activity: Activity) {
             if (token.isEmpty()) return
             cachedToken = token
             activeBridge?.emitToken(token)
+        }
+
+        fun emitAlertDismiss(record: DismissedPushAlert) {
+            activeBridge?.emitAlertDismiss(record)
         }
 
         fun isFirebaseConfigured(context: Context): Boolean {
