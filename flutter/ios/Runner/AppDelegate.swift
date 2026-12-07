@@ -32,6 +32,18 @@ import UserNotifications
     super.application(application, didFailToRegisterForRemoteNotificationsWithError: error)
   }
 
+  override func application(
+    _ application: UIApplication,
+    didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+    fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    pushBridge.handleRemoteNotification(
+      userInfo: userInfo,
+      application: application,
+      completionHandler: completionHandler
+    )
+  }
+
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     TunnBrowserWebView.register(with: engineBridge.pluginRegistry)
@@ -84,13 +96,16 @@ import UserNotifications
 /// - `syncSharedPushKeychain(args)` -> `Bool` (writes JSON blob to shared keychain)
 /// - `clearSharedPushKeychain()` -> `Bool`
 /// - `clearDeliveredNotifications(args?)` -> `nil` (optional `node` / `tab` filters)
+/// - `reconcileDeliveredNotifications(args)` -> `nil` (removes stale delivered notifications for online nodes)
 /// - `drainDeliveredAlerts()` -> `[[String: Any]]` (drains shared keychain inbox queue)
+/// - `drainDismissedAlerts()` -> `[[String: Any]]` (drains shared keychain dismissed queue)
 /// - `clearBadge()` -> `nil`
 /// - `openSettings()` -> `Bool`
 ///
 /// Native -> Dart callbacks:
 /// - `onToken({"token": String, "env": "sandbox"|"prod"})`
 /// - `onNotificationTap(payload)`
+/// - `onAlertDismiss({"id": String, "room": String, "node": String, "dismissed_at": String})`
 private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
   private var channel: FlutterMethodChannel?
   private var cachedToken: String?
@@ -133,6 +148,78 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     ]
     DispatchQueue.main.async {
       channel.invokeMethod("onToken", arguments: payload)
+    }
+  }
+
+  func handleRemoteNotification(
+    userInfo: [AnyHashable: Any],
+    application: UIApplication,
+    completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    guard let dismiss = PushAlertDismiss.from(userInfo: userInfo) else {
+      completionHandler(.noData)
+      return
+    }
+    guard let keychainData = PushKeychainStore.readData(),
+          let keychain = SharedPushKeychain.decode(from: keychainData),
+          verifyAlertDismiss(dismiss: dismiss, keychain: keychain)
+    else {
+      completionHandler(.noData)
+      return
+    }
+
+    _ = PushInboxQueueStore.remove(id: dismiss.id)
+    let record = DismissedPushAlert(
+      id: dismiss.id,
+      room: dismiss.room,
+      node: dismiss.node,
+      dismissedAt: DeliveredPushAlert.formatTimestamp(Date())
+    )
+    _ = PushDismissedQueueStore.enqueue(record)
+
+    if let channel = self.channel {
+      DispatchQueue.main.async {
+        channel.invokeMethod("onAlertDismiss", arguments: record.toWireDictionary()) { result in
+          if (result as? Bool) == true {
+            _ = PushDismissedQueueStore.remove(id: record.id)
+          }
+        }
+      }
+    }
+
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { notifications in
+      let matchingIDs = notifications.compactMap { notification -> String? in
+        let request = notification.request
+        if deliveredNotificationMatchesDismiss(
+          userInfo: request.content.userInfo,
+          requestIdentifier: request.identifier,
+          dismiss: dismiss
+        ) {
+          return request.identifier
+        }
+        return nil
+      }
+      if !matchingIDs.isEmpty {
+        center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+      }
+      let remainingCount = max(0, notifications.count - matchingIDs.count)
+      DispatchQueue.main.async {
+        let currentBadge = application.applicationIconBadgeNumber
+        if let targetBadge = desiredBadgeCountAfterRemoval(
+          currentBadge: currentBadge,
+          removedCount: matchingIDs.count,
+          remainingCount: remainingCount
+        ) {
+          center.setBadgeCount(targetBadge) { _ in
+            DispatchQueue.main.async {
+              completionHandler(.newData)
+            }
+          }
+        } else {
+          completionHandler(.newData)
+        }
+      }
     }
   }
 
@@ -187,6 +274,7 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     case "clearSharedPushKeychain":
       let status = PushKeychainStore.clear()
       _ = PushInboxQueueStore.clear()
+      _ = PushDismissedQueueStore.clear()
       if status == errSecSuccess {
         result(true)
       } else {
@@ -201,8 +289,13 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     case "drainDeliveredAlerts":
       let alerts = PushInboxQueueStore.drainAll()
       result(alerts.map { $0.toWireDictionary() })
+    case "drainDismissedAlerts":
+      let dismissed = PushDismissedQueueStore.drainAll()
+      result(dismissed.map { $0.toWireDictionary() })
     case "clearDeliveredNotifications":
       clearDeliveredNotifications(arguments: call.arguments, result: result)
+    case "reconcileDeliveredNotifications":
+      reconcileDeliveredNotifications(arguments: call.arguments, result: result)
     case "clearBadge":
       clearBadge(result: result)
     case "openSettings":
@@ -341,6 +434,66 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       }
       DispatchQueue.main.async {
         result(nil)
+      }
+    }
+  }
+
+  private func reconcileDeliveredNotifications(arguments: Any?, result: @escaping FlutterResult) {
+    guard let args = arguments as? [String: Any],
+          let roomID = args["room"] as? String,
+          !roomID.isEmpty,
+          let onlineNodesList = args["online_nodes"] as? [String],
+          !onlineNodesList.isEmpty
+    else {
+      result(nil)
+      return
+    }
+    let onlineNodes = Set(onlineNodesList.filter { !$0.isEmpty })
+    guard !onlineNodes.isEmpty else {
+      result(nil)
+      return
+    }
+    let activeAlertIDsList = args["active_alert_ids"] as? [String] ?? []
+    let activeAlertIDs = Set(activeAlertIDsList.filter { !$0.isEmpty })
+    let center = UNUserNotificationCenter.current()
+
+    center.getDeliveredNotifications { notifications in
+      let matchingIDs = notifications.compactMap { notification -> String? in
+        let request = notification.request
+        if deliveredNotificationShouldRemoveForRoomReconcile(
+          userInfo: request.content.userInfo,
+          requestIdentifier: request.identifier,
+          roomID: roomID,
+          onlineNodes: onlineNodes,
+          activeAlertIDs: activeAlertIDs
+        ) {
+          return request.identifier
+        }
+        return nil
+      }
+      guard !matchingIDs.isEmpty else {
+        DispatchQueue.main.async {
+          result(nil)
+        }
+        return
+      }
+      center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+      let remainingCount = max(0, notifications.count - matchingIDs.count)
+      DispatchQueue.main.async {
+        let currentBadge = UIApplication.shared.applicationIconBadgeNumber
+        if let targetBadge = desiredBadgeCountAfterRemoval(
+          currentBadge: currentBadge,
+          removedCount: matchingIDs.count,
+          remainingCount: remainingCount
+        ) {
+          center.setBadgeCount(targetBadge) { _ in
+            DispatchQueue.main.async {
+              result(nil)
+            }
+          }
+        } else {
+          result(nil)
+        }
       }
     }
   }

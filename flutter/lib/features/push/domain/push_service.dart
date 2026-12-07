@@ -13,6 +13,10 @@ abstract interface class PushService {
   /// Fires when the user taps a delivered notification while the app is alive.
   Stream<PushTapPayload> get onNotificationTap;
 
+  /// Fires when iOS receives a verified silent alert dismissal while the app
+  /// is alive.
+  Stream<PushAlertDismissEvent> get onAlertDismiss;
+
   /// Prompts the user for alert/sound/badge permission (or immediately calls
   /// `registerForRemoteNotifications()` when already authorized).
   Future<PushPermissionResult> requestPermission();
@@ -48,6 +52,19 @@ abstract interface class PushService {
   /// Drains decrypted push alerts queued by the iOS NotificationService
   /// extension in the shared Keychain.
   Future<List<DeliveredPushAlert>> drainDeliveredAlerts();
+
+  /// Drains verified silent alert dismissals queued by iOS in the shared
+  /// Keychain.
+  Future<List<PushAlertDismissEvent>> drainDismissedAlerts();
+
+  /// Reconciles delivered system notifications for [roomId], removing stale
+  /// notifications belonging to [onlineNodes] whose alert IDs are no longer in
+  /// [activeAlertIds].
+  Future<void> reconcileDeliveredNotifications({
+    required String roomId,
+    required Set<String> onlineNodes,
+    required Set<String> activeAlertIds,
+  });
 
   void dispose();
 }

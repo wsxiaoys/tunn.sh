@@ -23,6 +23,8 @@ class MethodChannelPushService implements PushService {
       StreamController<PushTokenEvent>.broadcast();
   final StreamController<PushTapPayload> _tapController =
       StreamController<PushTapPayload>.broadcast();
+  final StreamController<PushAlertDismissEvent> _dismissController =
+      StreamController<PushAlertDismissEvent>.broadcast();
   bool _disposed = false;
 
   @override
@@ -30,6 +32,9 @@ class MethodChannelPushService implements PushService {
 
   @override
   Stream<PushTapPayload> get onNotificationTap => _tapController.stream;
+
+  @override
+  Stream<PushAlertDismissEvent> get onAlertDismiss => _dismissController.stream;
 
   Future<Object?> _handleNativeCall(MethodCall call) async {
     if (_disposed) return null;
@@ -44,6 +49,15 @@ class MethodChannelPushService implements PushService {
         if (payload != null && !_tapController.isClosed) {
           _tapController.add(payload);
         }
+      case 'onAlertDismiss':
+        final event = PushAlertDismissEvent.fromWire(call.arguments);
+        if (event != null &&
+            !_dismissController.isClosed &&
+            _dismissController.hasListener) {
+          _dismissController.add(event);
+          return true;
+        }
+        return false;
     }
     return null;
   }
@@ -188,11 +202,59 @@ class MethodChannelPushService implements PushService {
   }
 
   @override
+  Future<List<PushAlertDismissEvent>> drainDismissedAlerts() async {
+    try {
+      final raw = await _channel.invokeMethod<List<Object?>>(
+        'drainDismissedAlerts',
+      );
+      if (raw == null || raw.isEmpty) return const <PushAlertDismissEvent>[];
+      final events = <PushAlertDismissEvent>[];
+      for (final item in raw) {
+        final parsed = PushAlertDismissEvent.fromWire(item);
+        if (parsed != null) {
+          events.add(parsed);
+        }
+      }
+      return events;
+    } on MissingPluginException {
+      return const <PushAlertDismissEvent>[];
+    } on PlatformException {
+      return const <PushAlertDismissEvent>[];
+    }
+  }
+
+  @override
+  Future<void> reconcileDeliveredNotifications({
+    required String roomId,
+    required Set<String> onlineNodes,
+    required Set<String> activeAlertIds,
+  }) async {
+    if (roomId.isEmpty || onlineNodes.isEmpty) return;
+    final sortedNodes = onlineNodes.toList()..sort();
+    final sortedAlerts = activeAlertIds.toList()..sort();
+    try {
+      await _channel.invokeMethod<void>(
+        'reconcileDeliveredNotifications',
+        <String, Object?>{
+          'room': roomId,
+          'online_nodes': sortedNodes,
+          'active_alert_ids': sortedAlerts,
+        },
+      );
+    } on MissingPluginException {
+      // No-op on non-iOS platforms.
+    } on PlatformException {
+      // Non-fatal.
+    }
+  }
+
+  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
     _channel.setMethodCallHandler(null);
     unawaited(_tokenController.close());
     unawaited(_tapController.close());
+    unawaited(_dismissController.close());
   }
 }

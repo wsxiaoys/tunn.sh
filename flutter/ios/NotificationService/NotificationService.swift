@@ -22,14 +22,16 @@ final class NotificationService: UNNotificationServiceExtension {
       return
     }
 
-    _ = PushInboxQueueStore.enqueue(
-      DeliveredPushAlert.from(
-        envelope: envelope,
-        agent: presentation.agent,
-        snippet: presentation.snippet ?? "",
-        receivedAt: Date()
+    if !PushDismissedQueueStore.contains(id: envelope.id) {
+      _ = PushInboxQueueStore.enqueue(
+        DeliveredPushAlert.from(
+          envelope: envelope,
+          agent: presentation.agent,
+          snippet: presentation.snippet ?? "",
+          receivedAt: Date()
+        )
       )
-    )
+    }
 
     bestAttempt.title = presentation.title
     bestAttempt.subtitle = presentation.subtitle

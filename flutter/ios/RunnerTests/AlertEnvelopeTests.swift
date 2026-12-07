@@ -7,11 +7,13 @@ final class AlertEnvelopeTests: XCTestCase {
     let version: Int
     let identities: Identities
     let alertEnvelope: AlertEnvelopeSection
+    let alertDismiss: AlertDismissSection
 
     enum CodingKeys: String, CodingKey {
       case version
       case identities
       case alertEnvelope = "alert_envelope"
+      case alertDismiss = "alert_dismiss"
     }
   }
 
@@ -135,6 +137,52 @@ final class AlertEnvelopeTests: XCTestCase {
     }
   }
 
+  private struct AlertDismissSection: Decodable {
+    let domainPrefix: String
+    let valid: [ValidDismissVector]
+    let invalid: [InvalidDismissVector]
+
+    enum CodingKeys: String, CodingKey {
+      case domainPrefix = "domain_prefix"
+      case valid
+      case invalid
+    }
+  }
+
+  private struct ValidDismissVector: Decodable {
+    let name: String
+    let roomID: String
+    let nodeName: String
+    let id: String
+    let sig: String
+
+    enum CodingKeys: String, CodingKey {
+      case name
+      case roomID = "room_id"
+      case nodeName = "node_name"
+      case id
+      case sig
+    }
+  }
+
+  private struct InvalidDismissVector: Decodable {
+    let name: String
+    let reason: String
+    let roomID: String
+    let nodeName: String
+    let id: String
+    let sig: String
+
+    enum CodingKeys: String, CodingKey {
+      case name
+      case reason
+      case roomID = "room_id"
+      case nodeName = "node_name"
+      case id
+      case sig
+    }
+  }
+
   private func loadVectors() throws -> EnvelopeVectors {
     let testFileURL = URL(fileURLWithPath: #filePath)
     let repoRoot = testFileURL
@@ -242,6 +290,7 @@ final class AlertEnvelopeTests: XCTestCase {
       XCTAssertEqual(presentation.body, vec.expectedPresentation.body, vec.name)
       XCTAssertEqual(presentation.threadIdentifier, vec.expectedPresentation.threadID, vec.name)
 
+      XCTAssertEqual(presentation.target["id"], vec.id, vec.name)
       XCTAssertEqual(presentation.target["node"], vec.nodeName, vec.name)
       XCTAssertEqual(presentation.target["tab"], vec.expectedAgent.tab, vec.name)
       XCTAssertEqual(presentation.target["state"], vec.expectedAgent.state, vec.name)
@@ -341,5 +390,186 @@ final class AlertEnvelopeTests: XCTestCase {
         "invalid vector \(vec.name) (\(vec.reason)) unexpectedly opened"
       )
     }
+  }
+
+  func testValidAndInvalidAlertDismissGoldenVectors() throws {
+    let vectors = try loadVectors()
+    let keychain = makeKeychain(from: vectors)
+    XCTAssertEqual(vectors.alertDismiss.domainPrefix, "tunn-alert-dismiss-v1:")
+    XCTAssertEqual(vectors.alertDismiss.valid.count, vectors.alertEnvelope.valid.count)
+    XCTAssertEqual(vectors.alertDismiss.invalid.count, 7)
+
+    for vec in vectors.alertDismiss.valid {
+      let dismiss = PushAlertDismiss(
+        action: "dismiss",
+        room: vec.roomID,
+        node: vec.nodeName,
+        id: vec.id,
+        sig: vec.sig
+      )
+      XCTAssertTrue(
+        verifyAlertDismiss(dismiss: dismiss, keychain: keychain),
+        "valid dismiss vector \(vec.name) failed verification"
+      )
+
+      let dictPayload: [String: Any] = [
+        "v": 1,
+        "action": "dismiss",
+        "room": vec.roomID,
+        "node": vec.nodeName,
+        "id": vec.id,
+        "sig": vec.sig,
+      ]
+      XCTAssertEqual(PushAlertDismiss.from(userInfo: ["tunn": dictPayload]), dismiss)
+
+      let jsonData = try JSONEncoder().encode(dismiss)
+      XCTAssertEqual(PushAlertDismiss.from(userInfo: ["tunn": jsonData]), dismiss)
+
+      let jsonStr = String(decoding: jsonData, as: UTF8.self)
+      XCTAssertEqual(PushAlertDismiss.from(userInfo: ["tunn": jsonStr]), dismiss)
+    }
+
+    // Non-dismiss payloads return nil from PushAlertDismiss.from(userInfo:).
+    XCTAssertNil(PushAlertDismiss.from(userInfo: ["tunn": ["action": "alert", "room": "r", "node": "n", "id": "i", "sig": "s"]]))
+    XCTAssertNil(PushAlertDismiss.from(userInfo: [:]))
+
+    for vec in vectors.alertDismiss.invalid {
+      let dismiss = PushAlertDismiss(
+        action: "dismiss",
+        room: vec.roomID,
+        node: vec.nodeName,
+        id: vec.id,
+        sig: vec.sig
+      )
+      XCTAssertFalse(
+        verifyAlertDismiss(dismiss: dismiss, keychain: keychain),
+        "invalid dismiss vector \(vec.name) (\(vec.reason)) unexpectedly verified"
+      )
+    }
+  }
+
+  func testDeliveredNotificationMatchingAndReconcileAndBadgeHelpers() {
+    let dismiss = PushAlertDismiss(
+      action: "dismiss",
+      room: "hazy-gecko-59",
+      node: "workstation-a",
+      id: "alert-id-1",
+      sig: "c2ln"
+    )
+
+    // Decrypted notification (both tunn and tunn_target present).
+    let decryptedInfo: [AnyHashable: Any] = [
+      "tunn": ["id": "alert-id-1", "room": "hazy-gecko-59", "node": "workstation-a"],
+      "tunn_target": ["id": "alert-id-1", "node": "workstation-a", "tab": "pane-1"],
+    ]
+    XCTAssertTrue(
+      deliveredNotificationMatchesDismiss(
+        userInfo: decryptedInfo,
+        requestIdentifier: "apns-uuid-1",
+        dismiss: dismiss
+      )
+    )
+
+    // Fallback undecrypted notification (only tunn present).
+    let fallbackInfo: [AnyHashable: Any] = [
+      "tunn": ["id": "alert-id-1", "room": "hazy-gecko-59", "node": "workstation-a"],
+    ]
+    XCTAssertTrue(
+      deliveredNotificationMatchesDismiss(
+        userInfo: fallbackInfo,
+        requestIdentifier: "apns-uuid-2",
+        dismiss: dismiss
+      )
+    )
+
+    // Request identifier fallback when tunn dict is absent.
+    XCTAssertTrue(
+      deliveredNotificationMatchesDismiss(
+        userInfo: [:],
+        requestIdentifier: "alert-id-1",
+        dismiss: dismiss
+      )
+    )
+
+    // Mismatched id, room, or node must NOT match.
+    XCTAssertFalse(
+      deliveredNotificationMatchesDismiss(
+        userInfo: ["tunn": ["id": "alert-id-2", "room": "hazy-gecko-59", "node": "workstation-a"]],
+        requestIdentifier: "apns-uuid-3",
+        dismiss: dismiss
+      )
+    )
+    XCTAssertFalse(
+      deliveredNotificationMatchesDismiss(
+        userInfo: ["tunn": ["id": "alert-id-1", "room": "other-room", "node": "workstation-a"]],
+        requestIdentifier: "apns-uuid-4",
+        dismiss: dismiss
+      )
+    )
+    XCTAssertFalse(
+      deliveredNotificationMatchesDismiss(
+        userInfo: ["tunn": ["id": "alert-id-1", "room": "hazy-gecko-59", "node": "workstation-b"]],
+        requestIdentifier: "apns-uuid-5",
+        dismiss: dismiss
+      )
+    )
+
+    // Room reconcile: online resolved -> remove; online active -> keep; offline -> keep; other room -> keep.
+    let onlineNodes: Set<String> = ["workstation-a"]
+    let activeIDs: Set<String> = ["alert-id-new"]
+
+    XCTAssertTrue(
+      deliveredNotificationShouldRemoveForRoomReconcile(
+        userInfo: ["tunn": ["id": "alert-id-old", "room": "hazy-gecko-59", "node": "workstation-a"]],
+        requestIdentifier: "req-1",
+        roomID: "hazy-gecko-59",
+        onlineNodes: onlineNodes,
+        activeAlertIDs: activeIDs
+      )
+    )
+    XCTAssertFalse(
+      deliveredNotificationShouldRemoveForRoomReconcile(
+        userInfo: ["tunn": ["id": "alert-id-new", "room": "hazy-gecko-59", "node": "workstation-a"]],
+        requestIdentifier: "req-2",
+        roomID: "hazy-gecko-59",
+        onlineNodes: onlineNodes,
+        activeAlertIDs: activeIDs
+      )
+    )
+    XCTAssertFalse(
+      deliveredNotificationShouldRemoveForRoomReconcile(
+        userInfo: ["tunn": ["id": "alert-id-offline", "room": "hazy-gecko-59", "node": "offline-node"]],
+        requestIdentifier: "req-3",
+        roomID: "hazy-gecko-59",
+        onlineNodes: onlineNodes,
+        activeAlertIDs: activeIDs
+      )
+    )
+    XCTAssertFalse(
+      deliveredNotificationShouldRemoveForRoomReconcile(
+        userInfo: ["tunn": ["id": "alert-id-other", "room": "other-room", "node": "workstation-a"]],
+        requestIdentifier: "req-4",
+        roomID: "hazy-gecko-59",
+        onlineNodes: onlineNodes,
+        activeAlertIDs: activeIDs
+      )
+    )
+    XCTAssertFalse(
+      deliveredNotificationShouldRemoveForRoomReconcile(
+        userInfo: [:],
+        requestIdentifier: "req-5",
+        roomID: "hazy-gecko-59",
+        onlineNodes: onlineNodes,
+        activeAlertIDs: activeIDs
+      )
+    )
+
+    // Badge count helper edge cases.
+    XCTAssertEqual(desiredBadgeCountAfterRemoval(currentBadge: 0, removedCount: 1, remainingCount: 0), 0)
+    XCTAssertEqual(desiredBadgeCountAfterRemoval(currentBadge: 2, removedCount: 0, remainingCount: 0), 0)
+    XCTAssertNil(desiredBadgeCountAfterRemoval(currentBadge: 0, removedCount: 0, remainingCount: 0))
+    XCTAssertEqual(desiredBadgeCountAfterRemoval(currentBadge: 3, removedCount: 1, remainingCount: 2), 2)
+    XCTAssertNil(desiredBadgeCountAfterRemoval(currentBadge: 0, removedCount: 1, remainingCount: 2))
+    XCTAssertNil(desiredBadgeCountAfterRemoval(currentBadge: 2, removedCount: 1, remainingCount: 2))
   }
 }

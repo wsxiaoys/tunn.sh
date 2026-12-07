@@ -55,10 +55,11 @@ type Endpoint struct {
 	HostEd25519 string
 }
 
-// Provider delivers one sealed alert envelope (already trimmed to ep.FP) to a
-// single push endpoint.
+// Provider delivers one sealed alert envelope (already trimmed to ep.FP) or
+// host-signed alert dismissal to a single push endpoint.
 type Provider interface {
 	Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error
+	Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error
 }
 
 // Config configures the APNs HTTP/2 provider.
@@ -208,6 +209,24 @@ type tunnPayload struct {
 	Key         string `json:"key"`
 }
 
+type apnsBackgroundPayload struct {
+	APS  apsBackgroundBody  `json:"aps"`
+	Tunn tunnDismissPayload `json:"tunn"`
+}
+
+type apsBackgroundBody struct {
+	ContentAvailable int `json:"content-available"`
+}
+
+type tunnDismissPayload struct {
+	V      int    `json:"v"`
+	Action string `json:"action"`
+	ID     string `json:"id"`
+	Room   string `json:"room"`
+	Node   string `json:"node"`
+	Sig    string `json:"sig"`
+}
+
 type apnsErrorResp struct {
 	Reason string `json:"reason"`
 }
@@ -227,15 +246,6 @@ func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) 
 	wrappedKey, ok := env.Keys[ep.FP]
 	if !ok || wrappedKey == "" {
 		return errors.New("push: envelope key does not match endpoint fingerprint")
-	}
-
-	base, err := a.endpointBaseURL(ep.Env)
-	if err != nil {
-		return err
-	}
-	jwt, err := a.bearerToken()
-	if err != nil {
-		return err
 	}
 
 	body, err := json.Marshal(apnsPayload{
@@ -262,6 +272,51 @@ func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) 
 	if err != nil {
 		return fmt.Errorf("push: marshal payload: %w", err)
 	}
+	return a.sendRequest(ctx, ep, "alert", "10", env.ID, body)
+}
+
+// Dismiss sends a silent background APNs push instructing the paired app to
+// withdraw any delivered notification matching d.ID.
+func (a *APNs) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error {
+	if !proto.AlertDismissWithinCap(d) {
+		return errors.New("push: invalid alert dismiss")
+	}
+	if ep.FP == "" || ep.Token == "" {
+		return errors.New("push: endpoint missing fingerprint or token")
+	}
+
+	collapseID := "dismiss:" + d.ID
+	if len(collapseID) > 64 {
+		collapseID = d.ID
+	}
+	body, err := json.Marshal(apnsBackgroundPayload{
+		APS: apsBackgroundBody{
+			ContentAvailable: 1,
+		},
+		Tunn: tunnDismissPayload{
+			V:      1,
+			Action: "dismiss",
+			ID:     d.ID,
+			Room:   ep.Room,
+			Node:   ep.Node,
+			Sig:    d.Sig,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("push: marshal dismiss payload: %w", err)
+	}
+	return a.sendRequest(ctx, ep, "background", "5", collapseID, body)
+}
+
+func (a *APNs) sendRequest(ctx context.Context, ep Endpoint, pushType, priority, collapseID string, body []byte) error {
+	base, err := a.endpointBaseURL(ep.Env)
+	if err != nil {
+		return err
+	}
+	jwt, err := a.bearerToken()
+	if err != nil {
+		return err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/3/device/"+ep.Token, bytes.NewReader(body))
 	if err != nil {
@@ -269,9 +324,9 @@ func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) 
 	}
 	req.Header.Set("authorization", "bearer "+jwt)
 	req.Header.Set("apns-topic", a.bundleID)
-	req.Header.Set("apns-push-type", "alert")
-	req.Header.Set("apns-priority", "10")
-	req.Header.Set("apns-collapse-id", env.ID)
+	req.Header.Set("apns-push-type", pushType)
+	req.Header.Set("apns-priority", priority)
+	req.Header.Set("apns-collapse-id", collapseID)
 	req.Header.Set("content-type", "application/json")
 
 	resp, err := a.client.Do(req)

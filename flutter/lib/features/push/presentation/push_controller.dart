@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/domain/alert_id.dart';
 import 'package:conduit/features/push/domain/push_keychain_material.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/domain/push_service.dart';
@@ -52,6 +54,7 @@ class PushController extends ChangeNotifier {
 
   String? _lastRegisteredKey;
   String? _lastKeychainDigest;
+  String? _lastReconciledNotificationsDigest;
   PushTapPayload? _pendingTap;
   void Function(PushTapPayload payload)? _onTapDispatch;
 
@@ -104,6 +107,11 @@ class PushController extends ChangeNotifier {
   Future<void> clearDeliveredNotifications({String? node, String? tab}) =>
       _pushService.clearDeliveredNotifications(node: node, tab: tab);
 
+  /// Fires when iOS receives a verified silent alert dismissal while the app
+  /// is alive.
+  Stream<PushAlertDismissEvent> get onAlertDismiss =>
+      _pushService.onAlertDismiss;
+
   /// Drains decrypted push alerts queued by the iOS NotificationService
   /// extension in the shared Keychain.
   Future<List<DeliveredPushAlert>> drainDeliveredAlerts() async {
@@ -116,12 +124,30 @@ class PushController extends ChangeNotifier {
     }
   }
 
+  /// Drains verified silent alert dismissals queued by iOS in the shared
+  /// Keychain.
+  Future<List<PushAlertDismissEvent>> drainDismissedAlerts() async {
+    if (_disposed) return const <PushAlertDismissEvent>[];
+    try {
+      return await _pushService.drainDismissedAlerts();
+    } catch (error) {
+      debugPrint('push: drainDismissedAlerts failed: $error');
+      return const <PushAlertDismissEvent>[];
+    }
+  }
+
   /// Called on foreground resume (via `AppResumeCoordinator`) to clear any
-  /// stale badge and refresh authorization status / token registration.
+  /// stale badge, reconcile delivered system notifications, and refresh
+  /// authorization status / token registration.
   Future<void> handleForegroundResume() async {
     if (_disposed) return;
     unawaited(_pushService.clearBadge());
+    _lastReconciledNotificationsDigest = null;
     if (!_isPaired) return;
+    final room = _roomController.room;
+    if (room != null) {
+      unawaited(_reconcileDeliveredNotifications(room));
+    }
     await _refreshStatusAndRegister(forceRegister: true);
   }
 
@@ -134,6 +160,7 @@ class PushController extends ChangeNotifier {
   ) async {
     _lastRegisteredKey = null;
     _lastKeychainDigest = null;
+    _lastReconciledNotificationsDigest = null;
     _statusCheckedForPaired = false;
     try {
       await _pushService.clearSharedPushKeychain();
@@ -208,6 +235,7 @@ class PushController extends ChangeNotifier {
     if (_roomController.status == RoomStatus.needsSetup) {
       _lastRegisteredKey = null;
       _lastKeychainDigest = null;
+      _lastReconciledNotificationsDigest = null;
       _statusCheckedForPaired = false;
       return;
     }
@@ -219,6 +247,9 @@ class PushController extends ChangeNotifier {
     }
 
     if (_isPaired) {
+      if (room != null) {
+        unawaited(_reconcileDeliveredNotifications(room));
+      }
       if (!_statusCheckedForPaired) {
         _statusCheckedForPaired = true;
         unawaited(_ensurePermissionAndRegistration());
@@ -356,6 +387,51 @@ class PushController extends ChangeNotifier {
       }
     } catch (error) {
       debugPrint('push: syncSharedPushKeychain failed: $error');
+    }
+  }
+
+  Future<void> _reconcileDeliveredNotifications(RoomInfo room) async {
+    if (_disposed || room.room.isEmpty) return;
+    final onlineNodes = <String>{
+      for (final node in room.nodes)
+        if (node.online && node.name.isNotEmpty) node.name,
+    };
+    if (onlineNodes.isEmpty) return;
+    final activeAlertIds = <String>{};
+    for (final node in room.nodes) {
+      if (!node.online || node.name.isEmpty) continue;
+      for (final agent in node.agents) {
+        if (agent.state != AgentState.blocked &&
+            agent.state != AgentState.error) {
+          continue;
+        }
+        final since = agent.effectiveSince.trim();
+        if (since.isEmpty) continue;
+        activeAlertIds.add(
+          computeAlertEnvelopeId(
+            roomId: room.room,
+            nodeName: node.name,
+            tab: agent.tab,
+            state: agent.state.name,
+            since: since,
+          ),
+        );
+      }
+    }
+    final sortedNodes = onlineNodes.toList()..sort();
+    final sortedAlerts = activeAlertIds.toList()..sort();
+    final digest =
+        '${room.room}|${sortedNodes.join(',')}|${sortedAlerts.join(',')}';
+    if (_lastReconciledNotificationsDigest == digest) return;
+    _lastReconciledNotificationsDigest = digest;
+    try {
+      await _pushService.reconcileDeliveredNotifications(
+        roomId: room.room,
+        onlineNodes: onlineNodes,
+        activeAlertIds: activeAlertIds,
+      );
+    } catch (error) {
+      debugPrint('push: reconcileDeliveredNotifications failed: $error');
     }
   }
 

@@ -251,6 +251,12 @@ func (d *doneProvider) Push(ctx context.Context, ep Endpoint, env *proto.AlertEn
 	return err
 }
 
+func (d *doneProvider) Dismiss(ctx context.Context, ep Endpoint, dismiss *proto.AlertDismiss) error {
+	err := d.inner.Dismiss(ctx, ep, dismiss)
+	d.done <- struct{}{}
+	return err
+}
+
 func TestAPNsPruneOn410And400BadDeviceToken(t *testing.T) {
 	_, pemStr := newTestP8Key(t)
 
@@ -648,6 +654,19 @@ func (b *blockingProvider) Push(ctx context.Context, _ Endpoint, _ *proto.AlertE
 	}
 }
 
+func (b *blockingProvider) Dismiss(ctx context.Context, _ Endpoint, _ *proto.AlertDismiss) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestSenderBoundedQueueBackpressure(t *testing.T) {
 	bp := &blockingProvider{
 		started: make(chan struct{}, 1),
@@ -683,5 +702,244 @@ func TestSenderBoundedQueueBackpressure(t *testing.T) {
 	qDrops, rDrops := sender.Dropped()
 	if qDrops != 2 || rDrops != 0 {
 		t.Fatalf("Dropped() = (queue=%d, rate=%d), want (2, 0)", qDrops, rDrops)
+	}
+}
+
+func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
+	key, pemStr := newTestP8Key(t)
+
+	var gotPath string
+	var gotHeaders http.Header
+	var gotBody []byte
+	var dumped string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotHeaders = r.Header.Clone()
+		raw, err := httputil.DumpRequest(r, true)
+		if err != nil {
+			t.Errorf("DumpRequest: %v", err)
+		}
+		dumped = string(raw)
+		var buf [4096]byte
+		n, _ := r.Body.Read(buf[:])
+		gotBody = append([]byte(nil), buf[:n]...)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	fixedNow := time.Unix(1700000100, 0)
+	apns, err := NewAPNs(Config{
+		KeyID:    "KEY1234567",
+		TeamID:   "TEAM123456",
+		BundleID: "sh.tunn.app",
+		KeyP8:    pemStr,
+		BaseURL:  srv.URL,
+		Now:      func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ep := Endpoint{
+		FP:       "SHA256:app-fp",
+		Platform: "ios",
+		Env:      "prod",
+		Token:    "deadbeef0123456789abcdef",
+		Room:     "hazy-gecko-59",
+		Node:     "workstation-a",
+	}
+
+	// Invalid dismisses are rejected without hitting APNs.
+	if err := apns.Dismiss(context.Background(), ep, nil); err == nil {
+		t.Fatal("expected Dismiss(nil) error")
+	}
+	if err := apns.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: "id-1", Sig: ""}); err == nil {
+		t.Fatal("expected Dismiss(empty sig) error")
+	}
+
+	d := &proto.AlertDismiss{
+		ID:  "bd17c39f99982252eeb5cc7202ea81e8",
+		Sig: "c2lnbmF0dXJl",
+	}
+	if err := apns.Dismiss(context.Background(), ep, d); err != nil {
+		t.Fatalf("Dismiss: %v", err)
+	}
+
+	if gotPath != "/3/device/"+ep.Token {
+		t.Fatalf("path = %q, want %q", gotPath, "/3/device/"+ep.Token)
+	}
+	auth := gotHeaders.Get("authorization")
+	if !strings.HasPrefix(auth, "bearer ") {
+		t.Fatalf("authorization = %q, want bearer <jwt>", auth)
+	}
+	_ = verifyES256JWT(t, strings.TrimPrefix(auth, "bearer "), &key.PublicKey, "KEY1234567", "TEAM123456")
+	if got := gotHeaders.Get("apns-topic"); got != "sh.tunn.app" {
+		t.Fatalf("apns-topic = %q, want sh.tunn.app", got)
+	}
+	if got := gotHeaders.Get("apns-push-type"); got != "background" {
+		t.Fatalf("apns-push-type = %q, want background", got)
+	}
+	if got := gotHeaders.Get("apns-priority"); got != "5" {
+		t.Fatalf("apns-priority = %q, want 5", got)
+	}
+	if got := gotHeaders.Get("apns-collapse-id"); got != "dismiss:"+d.ID {
+		t.Fatalf("apns-collapse-id = %q, want dismiss:%s", got, d.ID)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(gotBody, &decoded); err != nil {
+		t.Fatalf("unmarshal body: %v", err)
+	}
+	aps := decoded["aps"].(map[string]any)
+	if aps["content-available"] != float64(1) {
+		t.Fatalf("aps = %+v, want content-available=1", aps)
+	}
+	for _, forbidden := range []string{"alert", "sound", "badge", "mutable-content"} {
+		if _, exists := aps[forbidden]; exists {
+			t.Fatalf("background dismiss aps must not contain %q: %+v", forbidden, aps)
+		}
+	}
+	tunn := decoded["tunn"].(map[string]any)
+	if tunn["v"] != float64(1) ||
+		tunn["action"] != "dismiss" ||
+		tunn["id"] != d.ID ||
+		tunn["room"] != ep.Room ||
+		tunn["node"] != ep.Node ||
+		tunn["sig"] != d.Sig {
+		t.Fatalf("tunn = %+v", tunn)
+	}
+	if len(tunn) != 6 {
+		t.Fatalf("unexpected extra fields in dismiss tunn payload: %+v", tunn)
+	}
+	for _, forbidden := range []string{"ct", "key", "keys", "tab", "cwd", "title"} {
+		if strings.Contains(string(gotBody), `"`+forbidden+`"`) {
+			t.Fatalf("dismiss body leaked field %q: %s", forbidden, dumped)
+		}
+	}
+
+	// 64-byte alert ID: "dismiss:" + id would exceed APNs 64-byte collapse-id cap,
+	// so Dismiss must fall back to raw d.ID.
+	longID := strings.Repeat("a", proto.MaxAlertIDBytes)
+	if err := apns.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: longID, Sig: "c2ln"}); err != nil {
+		t.Fatalf("Dismiss(64B id): %v", err)
+	}
+	if got := gotHeaders.Get("apns-collapse-id"); got != longID || len(got) > 64 {
+		t.Fatalf("apns-collapse-id for 64B id = %q (len %d), want %q", got, len(got), longID)
+	}
+}
+
+func TestSenderDismissPruneAndIndependentRateLimit(t *testing.T) {
+	_, pemStr := newTestP8Key(t)
+
+	// 1. 410 Unregistered on Dismiss prunes the stale token.
+	reg := newMemRegistry()
+	fp := "SHA256:app-dismiss"
+	_ = reg.PutPushEndpoint(store.PushEndpoint{
+		FP:       fp,
+		RoomID:   "room-1",
+		Platform: "ios",
+		Env:      "sandbox",
+		Token:    "stale-tok",
+	})
+	srv410 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusGone)
+		_, _ = w.Write([]byte(`{"reason":"Unregistered"}`))
+	}))
+	defer srv410.Close()
+
+	apns410, err := NewAPNs(Config{
+		KeyID:    "KEY1",
+		TeamID:   "TEAM1",
+		BundleID: "sh.tunn.app",
+		KeyP8:    pemStr,
+		BaseURL:  srv410.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{}, 1)
+	sender410 := NewSender(&doneProvider{inner: apns410, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4})
+	if !sender410.EnqueueDismiss(Endpoint{
+		FP: fp, Platform: "ios", Env: "sandbox", Token: "stale-tok", Room: "room-1", Node: "workstation-a",
+	}, &proto.AlertDismiss{ID: "id-1", Sig: "sig-1"}) {
+		t.Fatal("EnqueueDismiss returned false")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Dismiss delivery")
+	}
+	sender410.Close()
+	if _, found, _ := reg.GetPushEndpoint(fp); found {
+		t.Fatal("expected 410 on Dismiss to prune stale token")
+	}
+
+	// 2. Alert and Dismiss buckets are independent (exhausting one does not starve the other).
+	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvOK.Close()
+	apnsOK, err := NewAPNs(Config{
+		KeyID:    "KEY1",
+		TeamID:   "TEAM1",
+		BundleID: "sh.tunn.app",
+		KeyP8:    pemStr,
+		BaseURL:  srvOK.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	curTime := time.Unix(1700000000, 0)
+	sender := NewSender(apnsOK, nil, SenderOptions{
+		Workers:   2,
+		QueueSize: 64,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curTime
+		},
+	})
+	defer sender.Close()
+
+	ep := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "tok-shared", Room: "r", Node: "n"}
+	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.AlertDismiss{ID: "id", Sig: "sig"}
+
+	// Exhaust alert burst (5).
+	for range DefaultTokenBurst {
+		if !sender.Enqueue(ep, env) {
+			t.Fatal("alert within burst unexpectedly dropped")
+		}
+	}
+	if sender.Enqueue(ep, env) {
+		t.Fatal("alert over burst unexpectedly accepted")
+	}
+
+	// Dismiss burst (10) must still be completely available.
+	for i := range DefaultDismissTokenBurst {
+		if !sender.EnqueueDismiss(ep, dismiss) {
+			t.Fatalf("dismiss %d unexpectedly starved by exhausted alert bucket", i)
+		}
+	}
+	if sender.EnqueueDismiss(ep, dismiss) {
+		t.Fatal("dismiss over burst unexpectedly accepted")
+	}
+
+	// Invalid dismiss returns false without consuming or panicking.
+	if sender.EnqueueDismiss(ep, nil) || sender.EnqueueDismiss(ep, &proto.AlertDismiss{ID: "x"}) {
+		t.Fatal("invalid dismiss unexpectedly enqueued")
+	}
+
+	// Advance 2s -> 1 dismiss token refills, while alert (5s interval) is still empty.
+	mu.Lock()
+	curTime = curTime.Add(DefaultDismissTokenInterval)
+	mu.Unlock()
+	if !sender.EnqueueDismiss(ep, dismiss) {
+		t.Fatal("dismiss token did not refill after 2s")
+	}
+	if sender.Enqueue(ep, env) {
+		t.Fatal("alert token refilled prematurely at 2s")
 	}
 }

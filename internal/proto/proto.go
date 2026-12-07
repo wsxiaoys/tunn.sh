@@ -52,7 +52,11 @@ const (
 	// host-signed agent alert (Msg.Alert). Node → server only; an old server
 	// ignores an unknown type.
 	TypeAlert = "alert"
-	TypeError = "error" // server → node, fatal; the server hangs up
+	// TypeAlertDismiss is a node → server one-shot host-signed dismissal of a
+	// previously emitted alert (Msg.Dismiss). Node → server only; an old server
+	// ignores an unknown type.
+	TypeAlertDismiss = "alert_dismiss"
+	TypeError        = "error" // server → node, fatal; the server hangs up
 )
 
 // Candidate is one way to reach a node directly, as the node reports it in
@@ -84,6 +88,14 @@ type AlertEnvelope struct {
 	CT   string            `json:"ct"`   // base64(nonce || chacha20poly1305(plaintext))
 	Sig  string            `json:"sig"`  // base64(ed25519.Sign(hostPriv, "tunn-alert-v1:"+roomID+":"+id+":"+ct))
 	Keys map[string]string `json:"keys"` // recipientFP -> base64(ephX25519Pub || nonce || chacha20poly1305(dek))
+}
+
+// AlertDismiss is a host-signed dismissal for a previously emitted
+// AlertEnvelope. It carries only the opaque alert ID and host signature so
+// the relay and APNs never see any tab, cwd, command, or message plaintext.
+type AlertDismiss struct {
+	ID  string `json:"id"`  // opaque AlertEnvelope.ID, <= MaxAlertIDBytes
+	Sig string `json:"sig"` // base64(ed25519.Sign(hostPriv, "tunn-alert-dismiss-v1:"+roomID+":"+id))
 }
 
 // Msg is one control message. Fields are used depending on Type.
@@ -126,9 +138,10 @@ type Msg struct {
 	AuthorizedKeys []string `json:"authorized_keys,omitempty"`
 
 	// agents (node → server live sealed agent snapshot and one-shot alerts)
-	Seq   uint64         `json:"seq,omitempty"`
-	Blob  *AgentsBlob    `json:"blob,omitempty"`
-	Alert *AlertEnvelope `json:"alert,omitempty"`
+	Seq     uint64         `json:"seq,omitempty"`
+	Blob    *AgentsBlob    `json:"blob,omitempty"`
+	Alert   *AlertEnvelope `json:"alert,omitempty"`
+	Dismiss *AlertDismiss  `json:"dismiss,omitempty"`
 
 	// error
 	Error string `json:"error,omitempty"`

@@ -60,12 +60,14 @@ type agentObserver struct {
 	connectCh chan struct{}
 
 	// Owned exclusively by serve() once running.
-	since        map[string]agentSince
-	lastSent     []proto.Agent
-	haveSent     bool
-	seq          uint64
-	seenAlerts   map[string]string
-	alertsSeeded bool
+	since            map[string]agentSince
+	lastSent         []proto.Agent
+	haveSent         bool
+	seq              uint64
+	seenAlerts       map[string]string
+	alertsSeeded     bool
+	emittedAlerts    map[string]emittedAlert
+	pendingDismisses []pendingDismiss
 }
 
 func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) *agentObserver {
@@ -81,6 +83,7 @@ func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) 
 		connectCh:      make(chan struct{}, 1),
 		since:          map[string]agentSince{},
 		seenAlerts:     map[string]string{},
+		emittedAlerts:  map[string]emittedAlert{},
 	}
 	o.sample = func(ctx context.Context) ([]Tab, error) {
 		return sampleMuxerTabs(ctx, o.shell)
@@ -427,7 +430,9 @@ func (o *agentObserver) serve(ctx context.Context) {
 			}
 			if snap, ok := poll(); ok {
 				send(snap)
-				o.sendAlerts(ctx, o.collectAlerts(snap))
+				alerts := o.collectAlerts(snap)
+				o.sendDismisses()
+				o.sendAlerts(ctx, alerts)
 			}
 
 		case <-ticker.C:
@@ -438,7 +443,9 @@ func (o *agentObserver) serve(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			o.sendAlerts(ctx, o.collectAlerts(snap))
+			alerts := o.collectAlerts(snap)
+			o.sendDismisses()
+			o.sendAlerts(ctx, alerts)
 			if o.haveSent && proto.AgentsEqual(snap, o.lastSent) {
 				// Snapshot reverted to what was last sent: cancel any pending
 				// debounced publish.

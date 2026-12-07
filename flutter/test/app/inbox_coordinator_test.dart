@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/app/inbox_coordinator.dart';
+import 'package:conduit/core/domain/alert_id.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
@@ -1427,6 +1428,445 @@ void main() {
         (await repo.load('room-a')).map((e) => e.tab),
         ['tab-a'],
       );
+    });
+
+    test('live onAlertDismiss marks matching unread entry read+resolved and persists', () async {
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+      const sinceOld = '2026-12-06T11:50:00Z';
+      const sinceNew = '2026-12-06T11:55:00Z';
+      final oldAlertId = computeAlertEnvelopeId(
+        roomId: 'room-1',
+        nodeName: 'workstation-a',
+        tab: 'tab-1',
+        state: 'blocked',
+        since: sinceOld,
+      );
+
+      await repo.save('room-1', [
+        InboxEntry(
+          id: 'workstation-a:tab-1:blocked:$sinceOld',
+          nodeName: 'workstation-a',
+          tab: 'tab-1',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          since: sinceOld,
+          receivedAt: baseNow,
+        ),
+        InboxEntry(
+          id: 'workstation-a:tab-1:blocked:$sinceNew',
+          nodeName: 'workstation-a',
+          tab: 'tab-1',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.question,
+          since: sinceNew,
+          receivedAt: baseNow,
+        ),
+      ]);
+
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [RoomNode(name: 'workstation-a', online: true)],
+      );
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = FakePushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.badgeCount, 2);
+
+      // Unrelated room dismissal is ignored.
+      pushService.dismissController.add(
+        PushAlertDismissEvent(
+          id: oldAlertId,
+          room: 'other-room',
+          node: 'workstation-a',
+          dismissedAt: baseNow,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.badgeCount, 2);
+
+      // Matching room dismissal marks old entry read+resolved without touching newer alert.
+      pushService.dismissController.add(
+        PushAlertDismissEvent(
+          id: oldAlertId,
+          room: 'room-1',
+          node: 'workstation-a',
+          dismissedAt: baseNow,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final byId = {for (final e in coordinator.entries) e.id: e};
+      expect(
+        byId['workstation-a:tab-1:blocked:$sinceOld']!.status,
+        InboxItemStatus.read,
+      );
+      expect(
+        byId['workstation-a:tab-1:blocked:$sinceOld']!.resolvedAt,
+        baseNow.toUtc(),
+      );
+      expect(
+        byId['workstation-a:tab-1:blocked:$sinceNew']!.status,
+        InboxItemStatus.unread,
+      );
+      expect(coordinator.badgeCount, 1);
+
+      final persisted = await repo.load('room-1');
+      expect(
+        persisted
+            .firstWhere((e) => e.id == 'workstation-a:tab-1:blocked:$sinceOld')
+            .status,
+        InboxItemStatus.read,
+      );
+    });
+
+    test('drainDismissedAlerts suppresses raced DeliveredPushAlert and marks persisted entry read when alerts empty', () async {
+      const since1 = '2026-12-06T11:50:00Z';
+      const since2 = '2026-12-06T11:51:00Z';
+      const since3 = '2026-12-06T11:52:00Z';
+      final id1 = computeAlertEnvelopeId(
+        roomId: 'room-1',
+        nodeName: 'workstation-a',
+        tab: 'tab-1',
+        state: 'blocked',
+        since: since1,
+      );
+      final id2 = computeAlertEnvelopeId(
+        roomId: 'room-1',
+        nodeName: 'workstation-a',
+        tab: 'tab-2',
+        state: 'error',
+        since: since2,
+      );
+      final id3 = computeAlertEnvelopeId(
+        roomId: 'room-1',
+        nodeName: 'workstation-a',
+        tab: 'tab-3',
+        state: 'blocked',
+        since: since3,
+      );
+
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+      await repo.save('room-1', [
+        InboxEntry(
+          id: 'workstation-a:tab-3:blocked:$since3',
+          nodeName: 'workstation-a',
+          tab: 'tab-3',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          since: since3,
+          receivedAt: baseNow,
+        ),
+      ]);
+
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [RoomNode(name: 'workstation-a', online: true)],
+      );
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      // Raced alert1 + non-dismissed alert2 in delivered queue; alert1 dismissed in dismissed queue.
+      final pushService = FakePushService(
+        deliveredAlerts: [
+          DeliveredPushAlert(
+            id: id1,
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-1',
+            state: 'blocked',
+            kind: 'permission',
+            since: since1,
+            receivedAt: baseNow,
+          ),
+          DeliveredPushAlert(
+            id: id2,
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-2',
+            state: 'error',
+            since: since2,
+            receivedAt: baseNow,
+          ),
+        ],
+        dismissedAlerts: [
+          PushAlertDismissEvent(
+            id: id1,
+            room: 'room-1',
+            node: 'workstation-a',
+            dismissedAt: baseNow,
+          ),
+        ],
+      );
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+
+      // alert1 was suppressed before ingest; alert2 ingested; persisted tab-3 still unread.
+      expect(coordinator.entries.any((e) => e.tab == 'tab-1'), isFalse);
+      expect(coordinator.entries.any((e) => e.tab == 'tab-2'), isTrue);
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-3').status,
+        InboxItemStatus.unread,
+      );
+
+      // Next drain has NO delivered alerts, only a dismissal for persisted tab-3.
+      pushService.queuedDismissedAlerts.add(
+        PushAlertDismissEvent(
+          id: id3,
+          room: 'room-1',
+          node: 'workstation-a',
+          dismissedAt: baseNow,
+        ),
+      );
+      await coordinator.drainDeliveredAlerts();
+
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-3').status,
+        InboxItemStatus.read,
+      );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-2').status,
+        InboxItemStatus.unread,
+      );
+    });
+
+    test('pre-load onAlertDismiss applies atomically when storage load finishes', () async {
+      const since = '2026-12-06T11:50:00Z';
+      final alertId = computeAlertEnvelopeId(
+        roomId: 'room-1',
+        nodeName: 'workstation-a',
+        tab: 'tab-0',
+        state: 'blocked',
+        since: since,
+      );
+
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [RoomNode(name: 'workstation-a', online: true)],
+      );
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = FakePushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final delayedRepo = _DelayedInboxRepository();
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: delayedRepo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+
+      // Dismiss arrives BEFORE repo.load completes.
+      pushService.dismissController.add(
+        PushAlertDismissEvent(
+          id: alertId,
+          room: 'room-1',
+          node: 'workstation-a',
+          dismissedAt: baseNow,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      delayedRepo.loadCompleter.complete([
+        InboxEntry(
+          id: 'workstation-a:tab-0:blocked:$since',
+          nodeName: 'workstation-a',
+          tab: 'tab-0',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          since: since,
+          receivedAt: baseNow,
+        ),
+      ]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(coordinator.entries, hasLength(1));
+      expect(coordinator.entries.single.status, InboxItemStatus.read);
+      expect(coordinator.entries.single.resolvedAt, baseNow.toUtc());
+      expect(coordinator.badgeCount, 0);
+      expect(delayedRepo.saved, isNotEmpty);
+    });
+
+    test('markUnread after live onAlertDismiss is not flipped back to read by a subsequent push drain', () async {
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+      const since = '2026-12-06T11:50:00Z';
+      final alertId = computeAlertEnvelopeId(
+        roomId: 'room-1',
+        nodeName: 'workstation-a',
+        tab: 'tab-1',
+        state: 'blocked',
+        since: since,
+      );
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-1',
+                title: 'Resolved worker',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:55:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      await repo.save('room-1', [
+        InboxEntry(
+          id: 'workstation-a:tab-1:blocked:$since',
+          nodeName: 'workstation-a',
+          tab: 'tab-1',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          since: since,
+          receivedAt: baseNow,
+        ),
+      ]);
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = FakePushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      // Live dismiss marks the entry read and records it in pending dismissed IDs.
+      pushService.dismissController.add(
+        PushAlertDismissEvent(
+          id: alertId,
+          room: 'room-1',
+          node: 'workstation-a',
+          dismissedAt: baseNow,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.entries.single.status, InboxItemStatus.read);
+
+      // User manually marks the resolved entry unread again.
+      final item = coordinator.project(room).allItems.single;
+      coordinator.markUnread(item);
+      expect(coordinator.entries.single.status, InboxItemStatus.unread);
+
+      // A later push drain must NOT flip the manually unread entry back to read.
+      await coordinator.drainDeliveredAlerts();
+      expect(coordinator.entries.single.status, InboxItemStatus.unread);
     });
   });
 }

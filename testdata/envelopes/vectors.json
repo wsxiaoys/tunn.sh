@@ -426,5 +426,103 @@
         "keys": {}
       }
     ]
+  },
+  "alert_dismiss": {
+    "domain_prefix": "tunn-alert-dismiss-v1:",
+    "valid": [
+      {
+        "name": "blocked_permission_minimal",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "sig": "6v6M+imhso/zXIhZYTEI5XquACRiyaXlbWWc+PVkVvVtFx6e4ao8qugwYOqB7BpfV+2PqWGKG8FbbR1AIddeBQ=="
+      },
+      {
+        "name": "blocked_question_with_app_and_msg",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "c3a0ba0106238fd2d49def75bb86776d",
+        "sig": "HmCglUOJGWCvKtTyYYv5b8ezWSR+28HY+Z7iipSJE3VTpYQnUyKYxnu54zMT8YEpU1P2cBz53HOvShRh00w8BQ=="
+      },
+      {
+        "name": "error_state_fallback_body",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "2044584a5ecef3d06682461f58b8046a",
+        "sig": "uieT6oYXba+/InHYE9XJQ7MZ7r2UIfsm/El6L4W8Zsn0nwKtpi1OpfO/cgR3cYoMIwyKu5aEfXQcDn6tfhJGDA=="
+      },
+      {
+        "name": "blocked_permission_with_snippet",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "8310f1dd994b7ab5f4d50b626ff48988",
+        "sig": "6N/09KqDJYq44hbwGs/V1EL7GxVQogXclNjiTsIqEuHOYDntQOGKgdw2txHEANO5w8pm7K3Z6ryA4fzgAIPOAw=="
+      },
+      {
+        "name": "blocked_question_with_msg_and_snippet",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "328aee08544ff0eaa03d709cc9c292f3",
+        "sig": "Ul5lMqHINycUUXeOk/+LL4QsK+KE6Xt+zKXSw3oIfMVSKnzwBiWAXW4E+0+J/TfwvAQkAg5KAXLbzMCJ6/jvDg=="
+      }
+    ],
+    "invalid": [
+      {
+        "name": "wrong_room",
+        "reason": "dismissal replayed under a different room_id",
+        "room_id": "other-room-99",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "sig": "6v6M+imhso/zXIhZYTEI5XquACRiyaXlbWWc+PVkVvVtFx6e4ao8qugwYOqB7BpfV+2PqWGKG8FbbR1AIddeBQ=="
+      },
+      {
+        "name": "unknown_node",
+        "reason": "node_name not pinned in recipient keychain",
+        "room_id": "hazy-gecko-59",
+        "node_name": "untrusted-host",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "sig": "6v6M+imhso/zXIhZYTEI5XquACRiyaXlbWWc+PVkVvVtFx6e4ao8qugwYOqB7BpfV+2PqWGKG8FbbR1AIddeBQ=="
+      },
+      {
+        "name": "tampered_id",
+        "reason": "alert id modified after host signing",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "00000000000000000000000000000000",
+        "sig": "6v6M+imhso/zXIhZYTEI5XquACRiyaXlbWWc+PVkVvVtFx6e4ao8qugwYOqB7BpfV+2PqWGKG8FbbR1AIddeBQ=="
+      },
+      {
+        "name": "tampered_sig",
+        "reason": "host signature modified",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "sig": "6/6M+imhso/zXIhZYTEI5XquACRiyaXlbWWc+PVkVvVtFx6e4ao8qugwYOqB7BpfV+2PqWGKG8FbbR1AIddeBQ=="
+      },
+      {
+        "name": "wrong_host_key",
+        "reason": "signed by a different host key than pinned for node",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "sig": "Gp+6mf2JBLRqAbY5Z3PBV1d+bxfNpUZ2zhxfUCG9dOLJS+yg/K0B2HNemxoq+PDy6VTf8GC8eWahpInohpvBAQ=="
+      },
+      {
+        "name": "empty_id",
+        "reason": "missing alert id",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "",
+        "sig": "6v6M+imhso/zXIhZYTEI5XquACRiyaXlbWWc+PVkVvVtFx6e4ao8qugwYOqB7BpfV+2PqWGKG8FbbR1AIddeBQ=="
+      },
+      {
+        "name": "empty_sig",
+        "reason": "missing host signature",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "bd17c39f99982252eeb5cc7202ea81e8",
+        "sig": ""
+      }
+    ]
   }
 }

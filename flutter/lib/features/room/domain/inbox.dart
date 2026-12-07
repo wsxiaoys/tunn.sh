@@ -1,4 +1,5 @@
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/domain/alert_id.dart';
 import 'package:conduit/core/domain/delivered_push_alert.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 
@@ -720,6 +721,74 @@ List<InboxEntry> markTabInboxEntriesRead(
       else
         entry,
   ]);
+}
+
+/// Returns true when [entry] corresponds to the opaque alert envelope
+/// [alertId] in [roomId].
+bool inboxEntryMatchesAlertId(
+  InboxEntry entry, {
+  required String roomId,
+  required String alertId,
+}) {
+  final trimmedAlertId = alertId.trim();
+  if (roomId.isEmpty || trimmedAlertId.isEmpty) return false;
+  final trimmedSince = entry.since.trim();
+  if (trimmedSince.isNotEmpty) {
+    final computed = computeAlertEnvelopeId(
+      roomId: roomId,
+      nodeName: entry.nodeName,
+      tab: entry.tab,
+      state: entry.alertState.name,
+      since: trimmedSince,
+    );
+    if (computed == trimmedAlertId) return true;
+  }
+  return entry.id ==
+      '${entry.nodeName}:${entry.tab}:${entry.alertState.name}:push:$trimmedAlertId';
+}
+
+/// Marks any Inbox entries matching [dismissedIds] in [roomId] as `read` and
+/// `resolved`, then applies history housekeeping.
+List<InboxEntry> dismissInboxAlerts(
+  List<InboxEntry> entries, {
+  required String roomId,
+  required Set<String> dismissedIds,
+  required DateTime now,
+}) {
+  if (dismissedIds.isEmpty || roomId.isEmpty || entries.isEmpty) {
+    return entries;
+  }
+  final nowUtc = now.toUtc();
+  var changed = false;
+  final updated = <InboxEntry>[];
+  for (final entry in entries) {
+    var matched = false;
+    for (final alertId in dismissedIds) {
+      if (inboxEntryMatchesAlertId(
+        entry,
+        roomId: roomId,
+        alertId: alertId,
+      )) {
+        matched = true;
+        break;
+      }
+    }
+    if (matched &&
+        (entry.status == InboxItemStatus.unread || entry.resolvedAt == null)) {
+      updated.add(
+        entry.copyWith(
+          status: InboxItemStatus.read,
+          readAt: entry.readAt ?? nowUtc,
+          resolvedAt: entry.resolvedAt ?? nowUtc,
+        ),
+      );
+      changed = true;
+    } else {
+      updated.add(entry);
+    }
+  }
+  if (!changed) return entries;
+  return applyInboxHousekeeping(updated, now: nowUtc);
 }
 
 /// Applies automatic history housekeeping:

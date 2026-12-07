@@ -55,8 +55,99 @@ final class PushKeychainStoreTests: XCTestCase {
     let alert = makeAlert(id: "env-1", receivedAt: Date(timeIntervalSince1970: 1_700_000_000))
 
     XCTAssertEqual(PushInboxQueueStore.enqueue(alert), errSecMissingEntitlement)
+    XCTAssertEqual(PushInboxQueueStore.remove(id: "env-1"), errSecMissingEntitlement)
     XCTAssertTrue(PushInboxQueueStore.drainAll().isEmpty)
     XCTAssertEqual(PushInboxQueueStore.clear(), errSecMissingEntitlement)
+  }
+
+  func testInboxQueueRemoveSpecificAlert() throws {
+    guard let group = PushKeychainStore.defaultAccessGroupForTesting() else {
+      throw XCTSkip("no entitled keychain access group available in this environment")
+    }
+    PushKeychainStore.accessGroupResolver = { group }
+    _ = PushInboxQueueStore.clear()
+    defer { _ = PushInboxQueueStore.clear() }
+
+    XCTAssertEqual(PushInboxQueueStore.remove(id: ""), errSecParam)
+
+    let t1 = Date(timeIntervalSince1970: 1_700_000_001)
+    let t2 = Date(timeIntervalSince1970: 1_700_000_002)
+    XCTAssertEqual(PushInboxQueueStore.enqueue(makeAlert(id: "env-1", receivedAt: t1)), errSecSuccess)
+    XCTAssertEqual(PushInboxQueueStore.enqueue(makeAlert(id: "env-2", receivedAt: t2)), errSecSuccess)
+
+    XCTAssertEqual(PushInboxQueueStore.remove(id: "env-1"), errSecSuccess)
+    XCTAssertEqual(PushInboxQueueStore.remove(id: "env-missing"), errSecSuccess)
+
+    let drained = PushInboxQueueStore.drainAll()
+    XCTAssertEqual(drained.map { $0.id }, ["env-2"])
+  }
+
+  func testDismissedQueueFailsClosedWhenUnresolved() {
+    PushKeychainStore.accessGroupResolver = { nil }
+    let record = DismissedPushAlert(
+      id: "env-1",
+      room: "room-1",
+      node: "workstation-a",
+      dismissedAt: DeliveredPushAlert.formatTimestamp(Date(timeIntervalSince1970: 1_700_000_000))
+    )
+    XCTAssertEqual(PushDismissedQueueStore.enqueue(record), errSecMissingEntitlement)
+    XCTAssertFalse(PushDismissedQueueStore.contains(id: "env-1"))
+    XCTAssertEqual(PushDismissedQueueStore.remove(id: "env-1"), errSecMissingEntitlement)
+    XCTAssertTrue(PushDismissedQueueStore.drainAll().isEmpty)
+    XCTAssertEqual(PushDismissedQueueStore.clear(), errSecMissingEntitlement)
+  }
+
+  func testDismissedQueueEnqueueContainsDrainCapAndClear() throws {
+    guard let group = PushKeychainStore.defaultAccessGroupForTesting() else {
+      throw XCTSkip("no entitled keychain access group available in this environment")
+    }
+    PushKeychainStore.accessGroupResolver = { group }
+    _ = PushDismissedQueueStore.clear()
+    defer { _ = PushDismissedQueueStore.clear() }
+
+    let d1 = DismissedPushAlert(
+      id: "env-1",
+      room: "room-1",
+      node: "workstation-a",
+      dismissedAt: DeliveredPushAlert.formatTimestamp(Date(timeIntervalSince1970: 1_700_000_001))
+    )
+    let d2 = DismissedPushAlert(
+      id: "env-2",
+      room: "room-1",
+      node: "workstation-a",
+      dismissedAt: DeliveredPushAlert.formatTimestamp(Date(timeIntervalSince1970: 1_700_000_002))
+    )
+    let d3 = DismissedPushAlert(
+      id: "env-3",
+      room: "room-1",
+      node: "workstation-a",
+      dismissedAt: DeliveredPushAlert.formatTimestamp(Date(timeIntervalSince1970: 1_700_000_003))
+    )
+
+    XCTAssertEqual(PushDismissedQueueStore.enqueue(d1, maxItems: 2), errSecSuccess)
+    XCTAssertTrue(PushDismissedQueueStore.contains(id: "env-1"))
+    XCTAssertEqual(PushDismissedQueueStore.enqueue(d2, maxItems: 2), errSecSuccess)
+    XCTAssertEqual(PushDismissedQueueStore.enqueue(d3, maxItems: 2), errSecSuccess)
+
+    // Cap of 2 prunes oldest (env-1).
+    XCTAssertFalse(PushDismissedQueueStore.contains(id: "env-1"))
+    XCTAssertTrue(PushDismissedQueueStore.contains(id: "env-2"))
+    XCTAssertTrue(PushDismissedQueueStore.contains(id: "env-3"))
+
+    let drained = PushDismissedQueueStore.drainAll()
+    XCTAssertEqual(drained.map { $0.id }, ["env-2", "env-3"])
+    XCTAssertFalse(PushDismissedQueueStore.contains(id: "env-2"))
+    XCTAssertTrue(PushDismissedQueueStore.drainAll().isEmpty)
+
+    XCTAssertEqual(PushDismissedQueueStore.enqueue(d1), errSecSuccess)
+    XCTAssertEqual(PushDismissedQueueStore.enqueue(d2), errSecSuccess)
+    XCTAssertEqual(PushDismissedQueueStore.remove(id: ""), errSecParam)
+    XCTAssertEqual(PushDismissedQueueStore.remove(id: "env-1"), errSecSuccess)
+    XCTAssertEqual(PushDismissedQueueStore.remove(id: "env-missing"), errSecSuccess)
+    XCTAssertFalse(PushDismissedQueueStore.contains(id: "env-1"))
+    XCTAssertTrue(PushDismissedQueueStore.contains(id: "env-2"))
+    XCTAssertEqual(PushDismissedQueueStore.clear(), errSecSuccess)
+    XCTAssertFalse(PushDismissedQueueStore.contains(id: "env-2"))
   }
 
   func testInboxQueueEnqueueDrainAndCap() throws {

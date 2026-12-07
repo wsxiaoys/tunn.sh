@@ -297,6 +297,8 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				}
 			case proto.TypeAlert:
 				m.handleAlert(n, msg.Alert)
+			case proto.TypeAlertDismiss:
+				m.handleAlertDismiss(n, msg.Dismiss)
 			}
 		}
 	}()
@@ -356,6 +358,48 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 			Node:        nodeMem.Name,
 			HostEd25519: n.HostKey,
 		}, trimmed)
+	}
+}
+
+// handleAlertDismiss fans out a host-signed TypeAlertDismiss from n to every
+// registered KindApp member of n's room that is authorized to reach n.
+func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
+	if m.Push == nil || !proto.AlertDismissWithinCap(d) {
+		return
+	}
+	reg, ok := m.Store.(store.PushRegistry)
+	if !ok {
+		return
+	}
+	room, ok, err := m.Store.Room(n.Room)
+	if err != nil || !ok {
+		return
+	}
+	nodeMem, ok := room.MemberByKey(n.Key)
+	if !ok || !nodeMem.Node {
+		return
+	}
+	for _, mem := range room.Members {
+		if mem.Kind != store.KindApp || !Allowed(mem, nodeMem) {
+			continue
+		}
+		fp := mem.Fingerprint()
+		if fp == "" {
+			continue
+		}
+		ep, found, err := reg.GetPushEndpoint(fp)
+		if err != nil || !found {
+			continue
+		}
+		m.Push.EnqueueDismiss(push.Endpoint{
+			FP:          ep.FP,
+			Platform:    ep.Platform,
+			Env:         ep.Env,
+			Token:       ep.Token,
+			Room:        n.Room,
+			Node:        nodeMem.Name,
+			HostEd25519: n.HostKey,
+		}, d)
 	}
 }
 
