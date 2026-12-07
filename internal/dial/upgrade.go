@@ -415,7 +415,9 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 	}
 	r.token = newToken()
 	r.resetRace()
-	p, err := r.learn(ctx)
+	lctx, lcancel := context.WithTimeout(ctx, r.upgradeWindow())
+	p, err := r.learn(lctx)
+	lcancel()
 	if err != nil {
 		if len(r.lastPeer.cands) == 0 {
 			return nil, err

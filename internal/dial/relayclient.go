@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -218,6 +219,9 @@ func relayConnDead(err error) bool {
 	if errors.Is(err, errSessionAbandoned) {
 		return false
 	}
+	if errors.Is(err, errRelayConnStalled) {
+		return true
+	}
 	// The relay answered and refused the channel: the connection is fine.
 	var oce *ssh.OpenChannelError
 	if errors.As(err, &oce) {
@@ -352,7 +356,7 @@ func withRelay[T any](c *RelayClient, ctx context.Context, fn func(rc *relayConn
 // signalOp issues one signaling op over the connection's multiplexed `signal`
 // stream.
 func (c *RelayClient) signalOp(rc *relayConn, ctx context.Context, op, target string, payload any) (proto.SignalResp, error) {
-	m, err := rc.ensureMux()
+	m, err := rc.ensureMux(ctx)
 	if err != nil {
 		return proto.SignalResp{}, err
 	}
@@ -464,14 +468,14 @@ type clientPunch struct {
 }
 
 func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	// Bound the whole exchange: a relay that accepts the op and then never
-	// answers (a silent or hung node) must not pin the caller. The bound
-	// covers both the multiplexed signal op and the single-shot fallback, and
-	// derives from the punch's own context so an abandoned punch (Close, or
-	// the caller's context ending) cancels it too.
-	pctx, cancel := context.WithTimeout(p.ctx, punchTimeout)
-	defer cancel()
+	// Bound each attempt: a relay that accepts the op and then never answers (a
+	// silent node or half-open TCP socket) must not pin the caller. Deriving
+	// the timeout inside withRelay gives a retry on a freshly dialed connection
+	// its own budget while still respecting the punch's own context (Close or
+	// caller cancel).
 	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
+		pctx, cancel := context.WithTimeout(p.ctx, punchTimeout)
+		defer cancel()
 		resp, err := p.c.signalOp(rc, pctx, proto.SignalOpPunch, p.c.cfg.Target, req)
 		if err != nil {
 			return proto.PunchResp{}, err
@@ -494,9 +498,9 @@ func (p *clientPunch) Close() error { return nil }
 // Relay runs the in-room peer-relay signaling on the shared relay connection
 // over the multiplexed `signal` stream.
 func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
-	rctx, cancel := context.WithTimeout(ctx, relaySignalTimeout)
-	defer cancel()
 	return withRelay(c, ctx, func(rc *relayConn) (proto.RelayResp, error) {
+		rctx, cancel := context.WithTimeout(ctx, relaySignalTimeout)
+		defer cancel()
 		resp, err := c.signalOp(rc, rctx, proto.SignalOpRelay, c.cfg.Target, req)
 		if err != nil {
 			return proto.RelayResp{}, err
@@ -568,17 +572,98 @@ func (o openedChannel) Close() error {
 	return nil
 }
 
-// channelPipe adapts an ssh.Channel (which has a half-close) to duplex.
+// channelPipe adapts an ssh.Channel (which has a half-close) to duplex and
+// enforces SetDeadline via a timer because ssh.Channel has no native deadlines.
+// When a non-zero deadline expires, the underlying channel is closed so any
+// blocked Read/Write unblocks immediately with os.ErrDeadlineExceeded;
+// SetDeadline(time.Time{}) disarms the timer so steady-state I/O after the
+// resume handshake is unaffected.
 type channelPipe struct {
 	ch        ssh.Channel
 	closeOnce sync.Once
 	onClose   func()
+
+	dlMu       sync.Mutex
+	dlTimer    *time.Timer
+	dlGen      uint64
+	dlExceeded bool
+	closed     bool
 }
 
-func (p *channelPipe) Read(b []byte) (int, error)  { return p.ch.Read(b) }
-func (p *channelPipe) Write(b []byte) (int, error) { return p.ch.Write(b) }
-func (p *channelPipe) CloseWrite() error           { return p.ch.CloseWrite() }
+func (p *channelPipe) deadlineExceeded() bool {
+	p.dlMu.Lock()
+	v := p.dlExceeded
+	p.dlMu.Unlock()
+	return v
+}
+
+func (p *channelPipe) SetDeadline(t time.Time) error {
+	p.dlMu.Lock()
+	if p.dlTimer != nil {
+		p.dlTimer.Stop()
+		p.dlTimer = nil
+	}
+	p.dlGen++
+	gen := p.dlGen
+	if p.closed || t.IsZero() {
+		p.dlMu.Unlock()
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		p.dlExceeded = true
+		p.dlMu.Unlock()
+		_ = p.ch.Close()
+		return nil
+	}
+	p.dlTimer = time.AfterFunc(d, func() {
+		p.dlMu.Lock()
+		if p.closed || p.dlGen != gen {
+			p.dlMu.Unlock()
+			return
+		}
+		p.dlExceeded = true
+		p.dlTimer = nil
+		p.dlMu.Unlock()
+		_ = p.ch.Close()
+	})
+	p.dlMu.Unlock()
+	return nil
+}
+
+func (p *channelPipe) Read(b []byte) (int, error) {
+	if p.deadlineExceeded() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, err := p.ch.Read(b)
+	if err != nil && p.deadlineExceeded() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
+}
+
+func (p *channelPipe) Write(b []byte) (int, error) {
+	if p.deadlineExceeded() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, err := p.ch.Write(b)
+	if err != nil && p.deadlineExceeded() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
+}
+
+func (p *channelPipe) CloseWrite() error { return p.ch.CloseWrite() }
+
 func (p *channelPipe) Close() error {
+	p.dlMu.Lock()
+	p.closed = true
+	p.dlGen++
+	if p.dlTimer != nil {
+		p.dlTimer.Stop()
+		p.dlTimer = nil
+	}
+	p.dlMu.Unlock()
 	err := p.ch.Close()
 	p.closeOnce.Do(func() {
 		if p.onClose != nil {
@@ -591,9 +676,9 @@ func (p *channelPipe) Close() error {
 // Resolve asks the relay for the target's metadata over the multiplexed
 // `signal` stream.
 func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
-	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-	defer cancel()
 	return withRelay(c, ctx, func(rc *relayConn) (proto.ResolveInfo, error) {
+		rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+		defer cancel()
 		resp, err := c.signalOp(rc, rctx, proto.SignalOpResolve, c.cfg.Target, nil)
 		if err != nil {
 			return proto.ResolveInfo{}, err

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -983,6 +984,8 @@ func TestRelayConnDead(t *testing.T) {
 		{"net_op_error", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true},
 		{"abandoned_session", errSessionAbandoned, false},
 		{"abandoned_wrapping_closed", fmt.Errorf("%w: %v", errSessionAbandoned, net.ErrClosed), false},
+		{"stalled_conn", errRelayConnStalled, true},
+		{"stalled_wrapping_deadline", fmt.Errorf("%w: %w", errRelayConnStalled, context.DeadlineExceeded), true},
 		{"open_channel_refusal", &ssh.OpenChannelError{Reason: ssh.Prohibited, Message: "offline"}, false},
 		{"signal_refusal", proto.NewSignalError(proto.ErrCodeOffline, "gpu is offline"), false},
 		// Plain English strings without typed errors must not trigger dead-conn classification.
@@ -995,4 +998,90 @@ func TestRelayConnDead(t *testing.T) {
 			t.Errorf("relayConnDead(%s: %v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
 	}
+}
+
+// TestChannelPipeSetDeadline verifies that channelPipe (via transportConn)
+// enforces SetDeadline on a stalled ssh.Channel Read and disarms the timer
+// cleanly when SetDeadline(time.Time{}) is called.
+func TestChannelPipeSetDeadline(t *testing.T) {
+	t.Run("unblocks-stalled-read", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		fr := startFakeRelay(t, proto.PunchResp{}, func(c net.Conn) {
+			defer c.Close()
+			<-release
+		})
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(RelayClientConfig{
+			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
+			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+		})
+		rw, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer rw.Close()
+
+		tc := newTransportConn(rw)
+		if err := tc.SetDeadline(time.Now().Add(60 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			buf := make([]byte, 16)
+			_, err := tc.Read(buf)
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled channelPipe Read did not unblock when SetDeadline expired")
+		}
+	})
+
+	t.Run("zero-disarms-deadline", func(t *testing.T) {
+		sendData := make(chan struct{})
+		fr := startFakeRelay(t, proto.PunchResp{}, func(c net.Conn) {
+			defer c.Close()
+			<-sendData
+			_, _ = c.Write([]byte("hello\n"))
+		})
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(RelayClientConfig{
+			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
+			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+		})
+		rw, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer rw.Close()
+
+		tc := newTransportConn(rw)
+		if err := tc.SetDeadline(time.Now().Add(60 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline(arm): %v", err)
+		}
+		if err := tc.SetDeadline(time.Time{}); err != nil {
+			t.Fatalf("SetDeadline(zero): %v", err)
+		}
+
+		// Wait well past the original 60ms deadline before sending data.
+		time.Sleep(150 * time.Millisecond)
+		close(sendData)
+
+		buf := make([]byte, len("hello\n"))
+		if _, err := io.ReadFull(tc, buf); err != nil {
+			t.Fatalf("Read after disarmed deadline: %v", err)
+		}
+		if string(buf) != "hello\n" {
+			t.Fatalf("Read = %q, want %q", buf, "hello\n")
+		}
+	})
 }

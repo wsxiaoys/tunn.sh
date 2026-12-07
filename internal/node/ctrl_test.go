@@ -356,6 +356,67 @@ func TestCtrlFocusAndBlur(t *testing.T) {
 	}
 }
 
+type blockingContextFocusStream struct {
+	*fakeProtoStream
+}
+
+func (b *blockingContextFocusStream) Focus() error { return nil }
+func (b *blockingContextFocusStream) Blur() error  { return nil }
+
+func (b *blockingContextFocusStream) FocusContext(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (b *blockingContextFocusStream) BlurContext(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestCtrlFocusAndBlurTimeout verifies that a hung muxer Focus/Blur RPC is
+// bounded by ctrlFocusTimeout so serveCtrl answers promptly and stays usable.
+func TestCtrlFocusAndBlurTimeout(t *testing.T) {
+	origTimeout := ctrlFocusTimeout
+	ctrlFocusTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { ctrlFocusTimeout = origTimeout })
+
+	st := &blockingContextFocusStream{fakeProtoStream: newFakeProtoStream("block:1")}
+	defer st.Close()
+	sess := &session{srv: newInnerServer(hostKey(t), ""), proto: st}
+	cs := &connState{}
+	cs.setShell(sess)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go serveCtrl(c2, cs)
+
+	client := &ctrlClient{c: c1, r: bufio.NewReader(c1)}
+
+	t0 := time.Now()
+	focusReply := client.send(t, `{"op":"focus"}`)
+	if elapsed := time.Since(t0); elapsed > time.Second {
+		t.Fatalf("focus blocked for %v, want ~%v", elapsed, ctrlFocusTimeout)
+	}
+	if !strings.Contains(focusReply, `"error":"context deadline exceeded"`) {
+		t.Fatalf("focus reply = %q, want context deadline exceeded error", focusReply)
+	}
+
+	t0 = time.Now()
+	blurReply := client.send(t, `{"op":"blur"}`)
+	if elapsed := time.Since(t0); elapsed > time.Second {
+		t.Fatalf("blur blocked for %v, want ~%v", elapsed, ctrlFocusTimeout)
+	}
+	if !strings.Contains(blurReply, `"error":"context deadline exceeded"`) {
+		t.Fatalf("blur reply = %q, want context deadline exceeded error", blurReply)
+	}
+
+	// Control stream remains healthy after timed-out focus/blur ops.
+	stateReply := client.send(t, `{"op":"state"}`)
+	if !strings.Contains(stateReply, `"stats"`) {
+		t.Fatalf("state after focus/blur timeout = %q, want stats", stateReply)
+	}
+}
+
 // TestSessionStateRetainsTabsOnTransientError verifies that session.state()
 // preserves the last good tab list when muxerTabs returns a transient error
 // (avoiding a 0-tab flash), and clears it when muxerTabs succeeds with 0 tabs.

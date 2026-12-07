@@ -46,12 +46,17 @@ class TunnCtrlClient {
   TunnCtrlClient(
     this._transport, {
     this.requestTimeout = const Duration(seconds: 5),
+    this.maxConsecutiveTimeouts = 2,
     this.onClosed,
     this.eventSink,
   });
 
   final TunnCtrlTransport _transport;
   final Duration requestTimeout;
+
+  /// Number of consecutive request timeouts (with no intervening response)
+  /// before the client closes and recycles the underlying channel.
+  final int maxConsecutiveTimeouts;
 
   /// Invoked once when the client transitions to closed (EOF, stream error,
   /// write error, or explicit [close]).
@@ -71,6 +76,9 @@ class TunnCtrlClient {
   /// the ordered channel; each such reply is dropped so it cannot answer the
   /// next request.
   int _pendingDrops = 0;
+
+  /// Consecutive request timeouts with no reply received from the node.
+  int _consecutiveTimeouts = 0;
 
   /// The active terminal's state snapshot (`{"op":"state"}`): cwd, node stats,
   /// the attached muxer and its tabs. Null when unavailable.
@@ -242,12 +250,26 @@ class TunnCtrlClient {
         request.completer.isCompleted) {
       return;
     }
+    _consecutiveTimeouts += 1;
+    request.failureReason = 'timeout';
+    if (maxConsecutiveTimeouts > 0 &&
+        _consecutiveTimeouts >= maxConsecutiveTimeouts) {
+      // Repeated timeouts with no response indicate a wedged control stream;
+      // close the client and transport so TunnCtrlChannel opens a fresh stream
+      // instead of timing out indefinitely on the same dead channel.
+      _emit('ctrl_error', {
+        'op': request.body['op'],
+        'error': 'consecutive timeouts ($_consecutiveTimeouts)',
+      });
+      _close(reason: 'timeout');
+      unawaited(_transport.close().catchError((Object _) {}));
+      return;
+    }
     // Stop waiting; keep the channel paired by dropping the eventual (late)
     // reply instead of letting it answer the next request.
     _queue.removeAt(0);
     _busy = false;
     _pendingDrops += 1;
-    request.failureReason = 'timeout';
     request.completer.complete(null);
     _pump();
   }
@@ -257,6 +279,7 @@ class TunnCtrlClient {
     if (_closed) {
       return;
     }
+    _consecutiveTimeouts = 0;
     if (_pendingDrops > 0) {
       _pendingDrops -= 1;
       _pump();
@@ -328,6 +351,8 @@ class TunnCtrlChannel {
     this.initialRetryDelay = const Duration(seconds: 1),
     this.maxRetryDelay = const Duration(seconds: 15),
     this.requestTimeout = const Duration(seconds: 5),
+    this.openTimeout = const Duration(seconds: 5),
+    this.maxConsecutiveTimeouts = 2,
     DateTime Function()? clock,
     this.eventSink,
   }) : _clock = clock ?? DateTime.now;
@@ -336,6 +361,8 @@ class TunnCtrlChannel {
   final Duration initialRetryDelay;
   final Duration maxRetryDelay;
   final Duration requestTimeout;
+  final Duration openTimeout;
+  final int maxConsecutiveTimeouts;
   final DateTime Function() _clock;
   final TerminalEventSink? eventSink;
 
@@ -463,8 +490,17 @@ class TunnCtrlChannel {
   }
 
   Future<TunnCtrlClient?> _open() async {
+    Future<TunnCtrlTransport>? openFuture;
+    var timedOut = false;
     try {
-      final transport = await openTransport();
+      openFuture = openTransport();
+      final transport = await openFuture.timeout(
+        openTimeout,
+        onTimeout: () {
+          timedOut = true;
+          throw TimeoutException('tunn.ctrl open timed out', openTimeout);
+        },
+      );
       if (_closed) {
         unawaited(transport.close().catchError((Object _) {}));
         return null;
@@ -473,6 +509,7 @@ class TunnCtrlChannel {
       created = TunnCtrlClient(
         transport,
         requestTimeout: requestTimeout,
+        maxConsecutiveTimeouts: maxConsecutiveTimeouts,
         onClosed: () {
           if (identical(_client, created)) {
             _client = null;
@@ -489,6 +526,16 @@ class TunnCtrlChannel {
       _nextRetryAt = null;
       return created;
     } catch (error) {
+      if (timedOut && openFuture != null) {
+        // Dispose any late-resolving transport so a hung forwardLocal does not
+        // leak an orphaned SSH channel after openTimeout.
+        unawaited(
+          openFuture.then(
+            (transport) => transport.close().catchError((Object _) {}),
+            onError: (Object _) {},
+          ),
+        );
+      }
       final errorText = error.toString();
       _emit('ctrl_open', {'ok': false, 'error': errorText});
       final shift = _retryAttempt.clamp(0, 10);

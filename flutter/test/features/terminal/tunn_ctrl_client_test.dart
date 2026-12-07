@@ -335,6 +335,54 @@ void main() {
       expect(c.isClosed, isTrue);
       expect(closedCount, 1);
     });
+
+    test('consecutive timeouts close a wedged client and notify onClosed', () async {
+      var closedCount = 0;
+      final wedged = _FakeTransport();
+      final c = TunnCtrlClient(
+        wedged,
+        requestTimeout: const Duration(milliseconds: 50),
+        onClosed: () => closedCount += 1,
+      );
+      addTearDown(c.close);
+
+      // First timeout keeps the client open for late-reply pairing.
+      expect(await c.fetchState(), isNull);
+      expect(c.isClosed, isFalse);
+      expect(closedCount, 0);
+
+      // Second consecutive timeout with no intervening reply closes and
+      // recycles the client and transport.
+      expect(await c.fetchState(), isNull);
+      expect(c.isClosed, isTrue);
+      expect(closedCount, 1);
+      expect(wedged.closeCount, 1);
+    });
+
+    test('a response resets the consecutive timeout counter', () async {
+      final t = _FakeTransport();
+      final c = TunnCtrlClient(
+        t,
+        requestTimeout: const Duration(milliseconds: 60),
+      );
+      addTearDown(c.close);
+
+      // Timeout #1.
+      expect(await c.fetchState(), isNull);
+      expect(c.isClosed, isFalse);
+
+      // Late reply + fresh reply resets consecutive timeouts.
+      final ok = c.fetchState();
+      await pumpEventQueue();
+      t.respond('{"cwd":"/late"}\n');
+      t.respond('{"cwd":"/ok"}\n');
+      expect((await ok)?.cwd, '/ok');
+      expect(c.isClosed, isFalse);
+
+      // Another isolated timeout still does not close the client.
+      expect(await c.fetchState(), isNull);
+      expect(c.isClosed, isFalse);
+    });
   });
 
   group('TunnCtrlChannel', () {
@@ -466,6 +514,74 @@ void main() {
       expect(transports, hasLength(3));
       transports[2].respond('{"cwd":"/third"}\n');
       expect((await f3)?.cwd, '/third');
+    });
+
+    test('openTimeout unblocks a hung openTransport and disposes late transport', () async {
+      final now = DateTime.utc(2026);
+      final lateCompleter = Completer<TunnCtrlTransport>();
+      final lateTransport = _FakeTransport();
+      late _FakeTransport freshTransport;
+      var openAttempts = 0;
+
+      final channel = TunnCtrlChannel(
+        openTransport: () {
+          openAttempts += 1;
+          if (openAttempts == 1) {
+            return lateCompleter.future;
+          }
+          freshTransport = _FakeTransport();
+          return Future<TunnCtrlTransport>.value(freshTransport);
+        },
+        openTimeout: const Duration(milliseconds: 50),
+        clock: () => now,
+      );
+      addTearDown(channel.close);
+
+      // First call times out instead of hanging _opening forever.
+      expect(await channel.fetchState(), isNull);
+      expect(openAttempts, 1);
+      expect(channel.isBackedOff, isTrue);
+
+      // If the hung forwardLocal eventually resolves late, it is closed cleanly.
+      lateCompleter.complete(lateTransport);
+      await pumpEventQueue();
+      expect(lateTransport.closeCount, 1);
+
+      // Resetting backoff opens a fresh transport and recovers.
+      channel.resetBackoff();
+      final f = channel.fetchState();
+      await pumpEventQueue();
+      expect(openAttempts, 2);
+      freshTransport.respond('{"cwd":"/after-open-timeout"}\n');
+      expect((await f)?.cwd, '/after-open-timeout');
+    });
+
+    test('consecutive request timeouts recycle a wedged transport automatically', () async {
+      final transports = <_FakeTransport>[];
+      final channel = TunnCtrlChannel(
+        openTransport: () async {
+          final t = _FakeTransport();
+          transports.add(t);
+          return t;
+        },
+        requestTimeout: const Duration(milliseconds: 50),
+      );
+      addTearDown(channel.close);
+
+      // Two consecutive timeouts on transport 0 close and discard it.
+      expect(await channel.fetchState(), isNull);
+      expect(transports, hasLength(1));
+      expect(transports[0].closeCount, 0);
+
+      expect(await channel.fetchState(), isNull);
+      expect(transports[0].closeCount, 1);
+
+      // Next request opens transport 1 and succeeds.
+      final f = channel.fetchState();
+      await pumpEventQueue();
+      expect(transports, hasLength(2));
+      transports[1].respond('{"cwd":"/recycled"}\n');
+      expect((await f)?.cwd, '/recycled');
     });
   });
 

@@ -608,6 +608,21 @@ class TerminalCtrlCoordinator {
   void onResumeAliveSession() {
     _getAux()?.resetCtrlBackoff();
     if (_ctrlDegraded || !_hasLiveState) {
+      if (_pollingState) {
+        _repollQueued = true;
+      } else {
+        unawaited(_pollState());
+      }
+    }
+  }
+
+  /// Resets control-channel backoff and triggers a fresh state poll when the
+  /// underlying tunnel link recovers from a detached (`linkDown`) state.
+  void onLinkRestored() {
+    _getAux()?.resetCtrlBackoff();
+    if (_pollingState) {
+      _repollQueued = true;
+    } else if (_ctrlDegraded || !_hasLiveState) {
       unawaited(_pollState());
     }
   }

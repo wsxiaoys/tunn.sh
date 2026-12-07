@@ -1734,33 +1734,58 @@ func (s *rexStream) takeOwnership(ctx context.Context) error {
 	return nil
 }
 
-// Focus implements protoFocuser by claiming block ownership (mode="take") and
-// resizing the block to the client's recorded geometry.
-func (s *rexStream) Focus() error {
-	if s.ctrl == nil {
-		return nil
-	}
-	ctx := s.ctx
+// rexFocusTimeout bounds Focus/Blur RPC sequences (own_block + resize, or
+// disown_block) so a slow rex server cannot wedge the sequential control loop
+// for 10-20s.
+var rexFocusTimeout = 3 * time.Second
+
+func (s *rexStream) focusContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return s.takeOwnership(ctx)
+	base := s.ctx
+	if base == nil {
+		return ctx, func() {}
+	}
+	merged, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(base, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
 }
 
-// Blur implements protoFocuser by releasing block ownership via
-// session.disown_block so another connected client can immediately reclaim its
-// geometry. Ignores bad_request when the block is already closed.
-func (s *rexStream) Blur() error {
+// FocusContext implements ProtoContextFocuser by claiming block ownership
+// (mode="take") and resizing the block within ctx's deadline (and s.ctx).
+func (s *rexStream) FocusContext(ctx context.Context) error {
 	if s.ctrl == nil {
 		return nil
 	}
-	ctx := s.ctx
-	if ctx == nil {
-		ctx = context.Background()
+	fctx, cancel := s.focusContext(ctx)
+	defer cancel()
+	return s.takeOwnership(fctx)
+}
+
+// Focus implements ProtoFocuser by claiming block ownership (mode="take") and
+// resizing the block to the client's recorded geometry, bounded by rexFocusTimeout.
+func (s *rexStream) Focus() error {
+	ctx, cancel := context.WithTimeout(context.Background(), rexFocusTimeout)
+	defer cancel()
+	return s.FocusContext(ctx)
+}
+
+// BlurContext implements ProtoContextFocuser by releasing block ownership via
+// session.disown_block within ctx's deadline (and s.ctx). Ignores bad_request
+// when the block is already closed.
+func (s *rexStream) BlurContext(ctx context.Context) error {
+	if s.ctrl == nil {
+		return nil
 	}
+	fctx, cancel := s.focusContext(ctx)
+	defer cancel()
 	s.ownOpMu.Lock()
 	defer s.ownOpMu.Unlock()
-	_, err := s.ctrl.Call(ctx, "session.disown_block", map[string]any{
+	_, err := s.ctrl.Call(fctx, "session.disown_block", map[string]any{
 		"session_id": s.sessionID,
 		"block_ids":  []string{s.blockID},
 	})
@@ -1769,6 +1794,14 @@ func (s *rexStream) Blur() error {
 		return nil
 	}
 	return err
+}
+
+// Blur implements ProtoFocuser by releasing block ownership via
+// session.disown_block, bounded by rexFocusTimeout.
+func (s *rexStream) Blur() error {
+	ctx, cancel := context.WithTimeout(context.Background(), rexFocusTimeout)
+	defer cancel()
+	return s.BlurContext(ctx)
 }
 
 // Write forwards raw terminal input bytes through com.superlogical.terminal.write.

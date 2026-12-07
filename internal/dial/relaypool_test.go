@@ -1,6 +1,7 @@
 package dial
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -1696,5 +1697,277 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	}
 	if _, _, err := rc2.client.SendRequest("keepalive@test", true, nil); err == nil {
 		t.Fatal("idle relayConn was not closed immediately by Reset")
+	}
+}
+
+// TestEnsureMuxTimeoutAndDoesNotBlockReset verifies that relayConn.ensureMux
+// never holds rc.mu across NewSession / Start("signal") (so RelayPool.Reset
+// completes immediately while ensureMux is stalled on a half-open socket) and
+// that a setup timeout drops the stalled connection so withRelay retries on a
+// fresh connection.
+func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
+	origTimeout := muxSetupTimeout
+	muxSetupTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { muxSetupTimeout = origTimeout })
+
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	var connNum atomic.Int32
+	conn1ChanOpened := make(chan struct{})
+	var conn1Once sync.Once
+	testDone := make(chan struct{})
+	t.Cleanup(func() { close(testDone) })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := connNum.Add(1)
+			go func(c net.Conn, n int32) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if n == 1 || n == 2 {
+						// Stall NewSession forever (simulate half-open TCP).
+						if n == 1 {
+							conn1Once.Do(func() { close(conn1ChanOpened) })
+						}
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}}
+							fr.serveSignal(ch)
+							return
+						}
+					}()
+				}
+			}(c, n)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	cfg := RelayClientConfig{
+		Relay:      ln.Addr().String(),
+		User:       "tunn",
+		Target:     "gpu.tunn",
+		Port:       "22",
+		Signer:     testSigner(t),
+		HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
+		HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		Pool:       pool,
+	}
+	client := NewRelayClient(cfg)
+
+	// Part 1: ensureMux stalled on connection #1 must NOT block RelayPool.Reset.
+	rc1, err := client.connect(t.Context())
+	if err != nil {
+		t.Fatalf("connect #1: %v", err)
+	}
+	// Use a long muxSetupTimeout temporarily so Reset races with the in-flight NewSession.
+	muxSetupTimeout = 5 * time.Second
+	muxErrCh := make(chan error, 1)
+	go func() {
+		_, err := rc1.ensureMux(t.Context())
+		muxErrCh <- err
+	}()
+	select {
+	case <-conn1ChanOpened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to receive channel-open on conn #1")
+	}
+
+	resetDone := make(chan struct{})
+	go func() {
+		pool.Reset()
+		close(resetDone)
+	}()
+	select {
+	case <-resetDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("RelayPool.Reset blocked while ensureMux was stalled in NewSession")
+	}
+	select {
+	case err := <-muxErrCh:
+		if err == nil {
+			t.Fatal("ensureMux succeeded after Reset closed conn #1")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ensureMux did not unblock after Reset")
+	}
+
+	// Part 2: ensureMux timeout on connection #2 drops the stalled conn and
+	// withRelay retries on connection #3 and succeeds.
+	muxSetupTimeout = 100 * time.Millisecond
+	p, err := client.StartPunch(t.Context())
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+	defer p.Close()
+	resp, err := p.Exchange(proto.PunchReq{Token: "tok"})
+	if err != nil {
+		t.Fatalf("Exchange after stalled ensureMux on conn #2: %v", err)
+	}
+	if !resp.OK || resp.HostKey != "ssh-ed25519 AAAA ok" {
+		t.Fatalf("Exchange resp = %+v, want OK", resp)
+	}
+	if got := connNum.Load(); got != 3 {
+		t.Fatalf("connections = %d, want 3 (conn #1 reset, conn #2 timed out, conn #3 succeeded)", got)
+	}
+}
+
+// TestRelaySignalMuxTimeoutDropsDeadConnAndRetries verifies that when a pooled
+// relaySignalMux times out on a half-open TCP socket (context.DeadlineExceeded),
+// withRelay drops the dead connection from the pool and retries once on a fresh
+// connection instead of leaving the half-open connection poisoned.
+func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
+	origPunch := punchTimeout
+	punchTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { punchTimeout = origPunch })
+
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	var connNum atomic.Int32
+	var stallConn1 atomic.Bool
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := connNum.Add(1)
+			go func(c net.Conn, n int32) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
+							if n == 1 {
+								// Answer requests until stallConn1 is flipped on, then
+								// silently drop replies (half-open TCP socket).
+								br := bufio.NewReader(ch)
+								for {
+									var req proto.SignalReq
+									if err := proto.ReadSignalReq(br, &req); err != nil {
+										return
+									}
+									if stallConn1.Load() {
+										// Block forever until client drops the conn.
+										_, _ = io.Copy(io.Discard, br)
+										return
+									}
+									resp := proto.SignalResp{ID: req.ID, OK: true, Payload: []byte(`{"ok":true,"host_key":"ssh-ed25519 AAAA warm"}`)}
+									if err := proto.WriteSignalResp(ch, resp); err != nil {
+										return
+									}
+								}
+							}
+							fr.serveSignal(ch)
+							return
+						}
+					}()
+				}
+			}(c, n)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(func() { _ = pool.Close() })
+	c := NewRelayClient(RelayClientConfig{
+		Relay:      ln.Addr().String(),
+		User:       "tunn",
+		Target:     "gpu.tunn",
+		Port:       "22",
+		Signer:     testSigner(t),
+		HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
+		HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		Pool:       pool,
+	})
+
+	// Warm connection #1 and open its relaySignalMux.
+	p1, err := c.StartPunch(t.Context())
+	if err != nil {
+		t.Fatalf("StartPunch #1: %v", err)
+	}
+	resp1, err := p1.Exchange(proto.PunchReq{Token: "t1"})
+	_ = p1.Close()
+	if err != nil || !resp1.OK {
+		t.Fatalf("Exchange #1 = %+v, %v", resp1, err)
+	}
+	rc1 := pool.cached(c.key)
+	if rc1 == nil {
+		t.Fatal("expected pooled connection rc1 after Exchange #1")
+	}
+
+	// Simulate connection #1 going half-open: the next punch must time out,
+	// drop rc1, dial connection #2, and succeed.
+	stallConn1.Store(true)
+	p2, err := c.StartPunch(t.Context())
+	if err != nil {
+		t.Fatalf("StartPunch #2: %v", err)
+	}
+	resp2, err := p2.Exchange(proto.PunchReq{Token: "t2"})
+	_ = p2.Close()
+	if err != nil {
+		t.Fatalf("Exchange #2 after half-open mux timeout: %v", err)
+	}
+	if !resp2.OK || resp2.HostKey != "ssh-ed25519 AAAA fresh" {
+		t.Fatalf("Exchange #2 resp = %+v, want fresh OK", resp2)
+	}
+	if got := connNum.Load(); got != 2 {
+		t.Fatalf("connections = %d, want 2 (stalled conn #1 dropped and retried on #2)", got)
+	}
+	if rc2 := pool.cached(c.key); rc2 == nil || rc2 == rc1 {
+		t.Fatalf("pool.cached = %p, want fresh connection distinct from rc1 (%p)", rc2, rc1)
 	}
 }

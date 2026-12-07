@@ -1139,11 +1139,16 @@ class TerminalSessionController extends ChangeNotifier {
     if (next == _tunnelRoute) {
       return;
     }
+    final wasLinkDown = _tunnelRoute?.linkDown ?? false;
     _tunnelRoute = next;
     if (next != null) {
       _emitLink(next);
     }
     _syncLinkReconnectNotice();
+    final nowLinkDown = next?.linkDown ?? false;
+    if (wasLinkDown && !nowLinkDown && isConnected) {
+      _ctrl.onLinkRestored();
+    }
     notifyListeners();
   }
 

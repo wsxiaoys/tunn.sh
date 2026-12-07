@@ -669,3 +669,32 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 		}
 	})
 }
+
+// TestProbeUpgradeBoundsLearn verifies that probeUpgrade passes a bounded
+// context to r.learn so a stalled learn cannot hold r.raceMu indefinitely and
+// block redial() when the live transport drops.
+func TestProbeUpgradeBoundsLearn(t *testing.T) {
+	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	r := newPeerRelayRunner(t, Config{
+		Target:        "x",
+		UpgradeWindow: 80 * time.Millisecond,
+	}, tr)
+	r.cfg.learnPeer = func(ctx context.Context) (peer, error) {
+		<-ctx.Done()
+		return peer{}, ctx.Err()
+	}
+
+	start := time.Now()
+	_, err := r.probeUpgrade(context.Background(), true)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probeUpgrade err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("probeUpgrade held raceMu for %s, want ~80ms", elapsed)
+	}
+	if !r.raceMu.TryLock() {
+		t.Fatal("raceMu still locked after probeUpgrade returned")
+	}
+	r.raceMu.Unlock()
+}
