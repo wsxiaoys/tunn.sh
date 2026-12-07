@@ -14,5 +14,6 @@ func isBusyRenameErr(err error) bool {
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
 		errors.Is(err, windows.ERROR_FILE_EXISTS) ||
 		errors.Is(err, windows.ERROR_ALREADY_EXISTS) ||
-		errors.Is(err, syscall.EPERM)
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
 }
