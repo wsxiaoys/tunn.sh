@@ -3,6 +3,7 @@ package muxer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -554,4 +555,22 @@ func (tuiosMuxer) CloseTab(ctx context.Context, q Query, id string) (string, err
 		return q.Unit, err
 	}
 	return "", nil
+}
+
+// CaptureScreen implements ScreenCapturer via `tuios capture-pane` with
+// `--trim --unwrap` so soft-wrapped lines rejoin cleanly without resizing.
+func (tuiosMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
+	if id == "" {
+		return "", errors.New("tuios: window id required")
+	}
+	args := []string{"capture-pane"}
+	if sess := tuiosSessionFlag(q.Shell); sess != "" {
+		args = append(args, "-s", sess)
+	}
+	args = append(args, "-w", id, "--trim", "--unwrap")
+	out, err := runContext(ctx, "tuios", args...)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }

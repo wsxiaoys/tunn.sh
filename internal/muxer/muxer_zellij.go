@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -110,6 +111,8 @@ type zellijProgramStatus struct {
 
 // zellijPane is one entry of `zellij action list-panes --json`.
 type zellijPane struct {
+	ID            *int                  `json:"id"`
+	PaneID        string                `json:"pane_id"`
 	TabID         int                   `json:"tab_id"`
 	TabName       string                `json:"tab_name"`
 	Focused       bool                  `json:"is_focused"`
@@ -121,6 +124,19 @@ type zellijPane struct {
 	PaneCommand   string                `json:"pane_command"`
 	ProgramStatus []zellijProgramStatus `json:"program_status"`
 	rawStatus
+}
+
+// dumpPaneArg returns the `--pane-id` value for `zellij action dump-screen`,
+// preferring an explicit `pane_id` string or formatting numeric `id` as
+// `terminal_<id>`.
+func (p zellijPane) dumpPaneArg() string {
+	if s := strings.TrimSpace(p.PaneID); s != "" {
+		return s
+	}
+	if p.ID != nil {
+		return "terminal_" + strconv.Itoa(*p.ID)
+	}
+	return ""
 }
 
 // paneStatusMeta returns the pane's rolled-up AgentStatus and the winning
@@ -360,4 +376,71 @@ func (zellijMuxer) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string
 
 func (zellijMuxer) CloseTab(ctx context.Context, q Query, id string) (string, error) {
 	return q.Unit, runMuxer(ctx, "zellij", zellijArgs(q.Shell, "close-tab-by-id", id)...)
+}
+
+// zellijCaptureRank scores a pane for alert screen capture so a tab with
+// multiple split panes captures the alertable pane (`blocked` > `error` >
+// other), breaking ties by focus and then first seen.
+func zellijCaptureRank(st *AgentStatus) int {
+	if st == nil {
+		return 0
+	}
+	switch st.State {
+	case "blocked":
+		return 2
+	case "error":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func zellijPickCapturePane(panes []zellijPane, tabID int) string {
+	bestArg := ""
+	bestRank := -1
+	bestFocused := false
+	for _, p := range panes {
+		if p.IsPlugin || p.TabID != tabID {
+			continue
+		}
+		arg := p.dumpPaneArg()
+		if arg == "" {
+			continue
+		}
+		st, _, _ := p.paneStatusMeta()
+		rank := zellijCaptureRank(st)
+		if bestArg == "" || rank > bestRank || (rank == bestRank && p.Focused && !bestFocused) {
+			bestArg = arg
+			bestRank = rank
+			bestFocused = p.Focused
+		}
+	}
+	return bestArg
+}
+
+// CaptureScreen implements ScreenCapturer by resolving the tab's winning
+// non-plugin pane via `list-panes --json` and dumping its viewport via
+// `zellij action dump-screen -p <pane_id>`.
+func (zellijMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
+	tabID, err := strconv.Atoi(id)
+	if err != nil {
+		return "", fmt.Errorf("zellij: invalid tab id %q", id)
+	}
+	out, err := runContext(ctx, "zellij", zellijArgs(q.Shell, "list-panes", "--json")...)
+	if err != nil {
+		return "", err
+	}
+	panes, err := zellijPanesErr(out)
+	if err != nil {
+		return "", err
+	}
+	paneArg := zellijPickCapturePane(panes, tabID)
+	if paneArg == "" {
+		return "", fmt.Errorf("zellij: no capturable pane for tab %q", id)
+	}
+	screen, err := runContext(ctx, "zellij", zellijArgs(q.Shell, "dump-screen", "-p", paneArg)...)
+	if err != nil {
+		return "", err
+	}
+	return string(screen), nil
 }

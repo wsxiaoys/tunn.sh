@@ -1,4 +1,5 @@
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/domain/delivered_push_alert.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/room/data/inbox_repository.dart';
@@ -918,6 +919,178 @@ void main() {
       final repo = KvInboxRepository(store);
 
       expect(await repo.load('room-a'), isEmpty);
+    });
+  });
+
+  group('alert snippet handling', () {
+    const sampleSnippet =
+        'Bash: git push --force origin feat/auth\n❯ 1. Yes\n2. Yes, allow during this session\n3. No';
+
+    test('DeliveredPushAlert.fromWire preserves multiline snippet and trims outer whitespace', () {
+      final alert = DeliveredPushAlert.fromWire(<String, Object?>{
+        'id': 'env-snip-1',
+        'room': 'room-1',
+        'node': 'workstation-a',
+        'tab': 'p1',
+        'state': 'blocked',
+        'kind': 'permission',
+        'title': 'fix auth',
+        'app': 'claude',
+        'msg': 'Allow push?',
+        'snippet': '  $sampleSnippet\n  ',
+        'since': '2026-12-05T11:50:00Z',
+        'received_at': '2026-12-05T11:50:01Z',
+      });
+      expect(alert, isNotNull);
+      expect(alert!.snippet, sampleSnippet);
+    });
+
+    test('InboxEntry JSON round-trips snippet and omits when empty', () {
+      final withSnippet = InboxEntry(
+        id: 'workstation-a:p1:blocked:2026-12-05T11:50:00Z',
+        nodeName: 'workstation-a',
+        tab: 'p1',
+        alertState: AgentState.blocked,
+        blockedKind: AgentBlockedKind.permission,
+        snippet: sampleSnippet,
+        since: '2026-12-05T11:50:00Z',
+        receivedAt: baseNow,
+      );
+      final encoded = withSnippet.toJson();
+      expect(encoded['snippet'], sampleSnippet);
+      expect(InboxEntry.fromJson(encoded), withSnippet);
+
+      final withoutSnippet = withSnippet.copyWith(snippet: '');
+      expect(withoutSnippet.toJson().containsKey('snippet'), isFalse);
+      expect(InboxEntry.fromJson(withoutSnippet.toJson())?.snippet, isEmpty);
+    });
+
+    test('reconcileInboxWithRoom preserves existing snippet across live refreshes', () {
+      final existing = [
+        InboxEntry(
+          id: 'workstation-a:p1:blocked:2026-12-05T11:50:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p1',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          title: 'old-title',
+          snippet: sampleSnippet,
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: baseNow,
+        ),
+      ];
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'p1',
+                title: 'updated-title',
+                app: 'claude',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                  msg: 'Allow push?',
+                ),
+                since: '2026-12-05T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final reconciled = reconcileInboxWithRoom(existing, room, now: baseNow);
+      expect(reconciled, hasLength(1));
+      expect(reconciled.single.title, 'updated-title');
+      expect(reconciled.single.snippet, sampleSnippet);
+    });
+
+    test('ingestDeliveredPushAlerts sets snippet on new entry and backfills live-first entry', () {
+      // 1. Live RoomInfo creates entry first without a snippet.
+      final liveFirst = [
+        InboxEntry(
+          id: 'workstation-a:p1:blocked:2026-12-05T11:50:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p1',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          title: 'fix auth',
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: baseNow,
+          status: InboxItemStatus.read,
+          readAt: baseNow,
+        ),
+        InboxEntry(
+          id: 'workstation-a:p2:error:live',
+          nodeName: 'workstation-a',
+          tab: 'p2',
+          alertState: AgentState.error,
+          title: 'build',
+          since: '',
+          receivedAt: baseNow,
+        ),
+      ];
+
+      final alerts = [
+        DeliveredPushAlert(
+          id: 'env-1',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'p1',
+          state: 'blocked',
+          kind: 'permission',
+          snippet: sampleSnippet,
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: baseNow,
+        ),
+        DeliveredPushAlert(
+          id: 'env-2',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'p2',
+          state: 'error',
+          snippet: 'exit status 1\nFAIL internal/node',
+          since: '',
+          receivedAt: baseNow,
+        ),
+        DeliveredPushAlert(
+          id: 'env-3',
+          room: 'room-1',
+          node: 'build-box',
+          tab: 'p3',
+          state: 'blocked',
+          kind: 'question',
+          snippet: '1. Option A\n2. Option B',
+          since: '2026-12-05T11:55:00Z',
+          receivedAt: baseNow,
+        ),
+      ];
+
+      final next = ingestDeliveredPushAlerts(
+        liveFirst,
+        alerts,
+        roomId: 'room-1',
+        now: baseNow,
+      );
+      expect(next, hasLength(3));
+
+      final byId = {for (final e in next) e.id: e};
+      // Live-first entry gets snippet backfilled while preserving read status.
+      final p1 = byId['workstation-a:p1:blocked:2026-12-05T11:50:00Z']!;
+      expect(p1.snippet, sampleSnippet);
+      expect(p1.status, InboxItemStatus.read);
+
+      // Empty-since live match also gets snippet backfilled without duplicating.
+      final p2 = byId['workstation-a:p2:error:live']!;
+      expect(p2.snippet, 'exit status 1\nFAIL internal/node');
+
+      // Brand new push-only alert carries its snippet.
+      final p3 = byId['build-box:p3:blocked:2026-12-05T11:55:00Z']!;
+      expect(p3.snippet, '1. Option A\n2. Option B');
     });
   });
 }

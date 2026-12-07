@@ -248,6 +248,74 @@
           "body": "ws-3",
           "thread_id": "workstation-a:pane-3"
         }
+      },
+      {
+        "name": "blocked_permission_with_snippet",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "8310f1dd994b7ab5f4d50b626ff48988",
+        "plaintext": "{\"v\":1,\"agent\":{\"tab\":\"pane-4\",\"title\":\"fix auth\",\"app\":\"claude\",\"workspace\":\"ws-1\",\"workspace_label\":\"api\",\"state\":\"blocked\",\"kind\":\"permission\",\"since\":\"2026-12-04T12:15:00Z\"},\"snippet\":\"Bash: git push --force origin feat/auth\\n❯ 1. Yes\\n2. Yes, allow during this session\\n3. No, tell Claude what to do\"}",
+        "dek": "45464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061626364",
+        "nonce": "65666768696a6b6c6d6e6f70",
+        "eph_seed": "767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495",
+        "wrap_nonce": "969798999a9b9c9d9e9fa0a1",
+        "ct": "ZWZnaGlqa2xtbm9wQg4AAw2KKJ/e7KZhczTCS7+EsNf7+0OvwMTTo7c++lim9b6VoCisxsN8mU2OAqNJw+finEYFF1WL2nEnCRhccLldCYctCRAnlwimYqbqNdspQ0/WF9uTZJgXhhTV2oq8p1A8052CFUlxcqNzHF//D8BOZiKUHjRm6CJDzv0MjMstQ2DrQBD4Cp3b3GiRE7GCTngHPfy4mBASOaOHcdYzIfBj45BlyGm1fl88ap7VStRUtWtQS8f7k6TBkxEIy+54glfS9myoxy4ZYqrKfhsijnan5VFLYYBunnxEH/gRKG3KL/nEjVDc7h/R8sND+fjeeEsJrrOT2ZUngdJOjrHl3N7jslF7g+3xI4WvWwm4uaExqpyfyz6dNa2gF7d3kAosTBIE6fzFwxmDkQW2DhsKaK1PTIGF0c/rMksnGix8/TExzdXU",
+        "sig": "Xj36teZ5z8hofkz7OjOIkuv3L5YQXhGFqZXXFfUNXtAZq19S7G7iPEqlIhRwyMAkp8LQOMMx9Rc2Lgg50L55BA==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "Bq/ykeTV2OgRsugzx//fuaLmGErxtToT2djUhxdlSimWl5iZmpucnZ6foKF7nn61F+rS0/K63F/rM4umPIAEoEpUVO48K93juKzVgXhOZeQnujTB0kda7M+ori0="
+        },
+        "expected_agent": {
+          "tab": "pane-4",
+          "title": "fix auth",
+          "app": "claude",
+          "workspace": "ws-1",
+          "workspace_label": "api",
+          "state": "blocked",
+          "kind": "permission",
+          "since": "2026-12-04T12:15:00Z"
+        },
+        "expected_snippet": "Bash: git push --force origin feat/auth\n❯ 1. Yes\n2. Yes, allow during this session\n3. No, tell Claude what to do",
+        "expected_presentation": {
+          "title": "workstation-a · claude",
+          "subtitle": "Permission required",
+          "body": "Bash: git push --force origin feat/auth\n❯ 1. Yes\n2. Yes, allow during this session\n3. No, tell Claude what to do",
+          "thread_id": "workstation-a:pane-4"
+        }
+      },
+      {
+        "name": "blocked_question_with_msg_and_snippet",
+        "room_id": "hazy-gecko-59",
+        "node_name": "workstation-a",
+        "id": "328aee08544ff0eaa03d709cc9c292f3",
+        "plaintext": "{\"v\":1,\"agent\":{\"tab\":\"pane-5\",\"title\":\"db migrate\",\"app\":\"claude\",\"workspace\":\"ws-2\",\"workspace_label\":\"backend\",\"cwd_label\":\"srv\",\"state\":\"blocked\",\"kind\":\"question\",\"msg\":\"Approve migration?\",\"since\":\"2026-12-04T12:20:00Z\"},\"snippet\":\"❯ 1. Zero-downtime dual-write\\n2. Maintenance window swap\\n3. Skip for now\"}",
+        "dek": "464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465",
+        "nonce": "666768696a6b6c6d6e6f7071",
+        "eph_seed": "7778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293949596",
+        "wrap_nonce": "9798999a9b9c9d9e9fa0a1a2",
+        "ct": "ZmdoaWprbG1ub3BxOj5tGgrkP5sdZUIzE5mwTILI2Vu70C4HAxzE8mkEL7MxuET1S5N/2gGs2E1Km1Q7fsL62L0WwKdjagXcJGFYLwkiGPUZ/+ZAE8NY+1BavC/FcUw3vqTjopafC0BCTOBpW9WI4FhbIUUrizIx2H3/Plh0AiKnqNfZb2WMOkGgKfx/RKIajP8ogyr8ugK/02RLZroJDKTWXpkxWXb3BLJ+mYWlF9ovuUyYo7zEc+Ir5/REamVw9e/N1s3bDR2I0SDc74X/VqqZ6kPHBqR58/grxncw5cRa2YS57q+X9T5gl+Z27xY8QzITj5EqoiJI+uzPcwcSdun1NJQ20nC/n/gL6doRna6+QaytOF1r3DruER6D0y1SOzZZxTyZW+B0vfEYm8CnWBcaP8fICgrO+RM7HqgMqSgoxEWGsBTyNkkmbD8HfxCHDdkFqiVt3jA=",
+        "sig": "mGTcidxusMUW2II599lAgMO5Z5BryfXPHu/V/VpiVtrcUsfN98O/xu+Nt/6jQGF9S7y0lKeuaz2P0ZjAwKCnAg==",
+        "keys": {
+          "SHA256:ICWTIMFqIa1seHwfScxOpzmnnS/35sGRnuqEN5d9eOM": "Trp4Kiy0DgC/Kly2zA2viU/glu5vAnAGtdC2WIPSvymXmJmam5ydnp+goaLuMNTdznSWKJMP4qC8P0IklQYjoQadHqxNBzKvS6rrLQkwLDwTDnkytiTuM4sXYvE="
+        },
+        "expected_agent": {
+          "tab": "pane-5",
+          "title": "db migrate",
+          "app": "claude",
+          "workspace": "ws-2",
+          "workspace_label": "backend",
+          "cwd_label": "srv",
+          "state": "blocked",
+          "kind": "question",
+          "msg": "Approve migration?",
+          "since": "2026-12-04T12:20:00Z"
+        },
+        "expected_snippet": "❯ 1. Zero-downtime dual-write\n2. Maintenance window swap\n3. Skip for now",
+        "expected_presentation": {
+          "title": "workstation-a · claude",
+          "subtitle": "Question",
+          "body": "Approve migration?\n❯ 1. Zero-downtime dual-write\n2. Maintenance window swap\n3. Skip for now",
+          "thread_id": "workstation-a:pane-5"
+        }
       }
     ],
     "invalid": [

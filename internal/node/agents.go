@@ -44,10 +44,12 @@ type agentObserver struct {
 	shell    string
 	hostPriv ed25519.PrivateKey
 	log      io.Writer
-	interval time.Duration
-	debounce time.Duration
-	sample   func(ctx context.Context) ([]Tab, error)
-	now      func() time.Time
+	interval       time.Duration
+	debounce       time.Duration
+	captureTimeout time.Duration
+	sample         func(ctx context.Context) ([]Tab, error)
+	captureSnippet func(ctx context.Context, tabID string) string
+	now            func() time.Time
 
 	ctrlMu     sync.Mutex
 	ctrl       *proto.Conn
@@ -68,19 +70,23 @@ type agentObserver struct {
 
 func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) *agentObserver {
 	o := &agentObserver{
-		shell:      shell,
-		hostPriv:   hostPriv,
-		log:        log,
-		interval:   agentSampleInterval,
-		debounce:   agentDebounce,
-		now:        time.Now,
-		recipients: map[string]ed25519.PublicKey{},
-		connectCh:  make(chan struct{}, 1),
-		since:      map[string]agentSince{},
-		seenAlerts: map[string]string{},
+		shell:          shell,
+		hostPriv:       hostPriv,
+		log:            log,
+		interval:       agentSampleInterval,
+		debounce:       agentDebounce,
+		captureTimeout: alertCaptureTimeout,
+		now:            time.Now,
+		recipients:     map[string]ed25519.PublicKey{},
+		connectCh:      make(chan struct{}, 1),
+		since:          map[string]agentSince{},
+		seenAlerts:     map[string]string{},
 	}
 	o.sample = func(ctx context.Context) ([]Tab, error) {
 		return sampleMuxerTabs(ctx, o.shell)
+	}
+	o.captureSnippet = func(ctx context.Context, tabID string) string {
+		return captureMuxerSnippet(ctx, o.shell, tabID)
 	}
 	return o
 }
@@ -421,7 +427,7 @@ func (o *agentObserver) serve(ctx context.Context) {
 			}
 			if snap, ok := poll(); ok {
 				send(snap)
-				o.sendAlerts(o.collectAlerts(snap))
+				o.sendAlerts(ctx, o.collectAlerts(snap))
 			}
 
 		case <-ticker.C:
@@ -432,7 +438,7 @@ func (o *agentObserver) serve(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			o.sendAlerts(o.collectAlerts(snap))
+			o.sendAlerts(ctx, o.collectAlerts(snap))
 			if o.haveSent && proto.AgentsEqual(snap, o.lastSent) {
 				// Snapshot reverted to what was last sent: cancel any pending
 				// debounced publish.

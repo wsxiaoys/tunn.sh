@@ -342,3 +342,13 @@ func (rexMuxer) FallbackUnit(ctx context.Context, q Query, closedUnit string) st
 	}
 	return rexHubFor(sock).FallbackUnit(ctx, q, closedUnit)
 }
+
+// CaptureScreen implements ScreenCapturer via rexHub's persistent control
+// WebSocket (`com.superlogical.terminal.format` with text/trim/unwrap).
+func (rexMuxer) CaptureScreen(ctx context.Context, q Query, id string) (string, error) {
+	sock, err := rexSocketPath()
+	if err != nil {
+		return "", err
+	}
+	return rexHubFor(sock).CaptureScreen(ctx, q, id)
+}

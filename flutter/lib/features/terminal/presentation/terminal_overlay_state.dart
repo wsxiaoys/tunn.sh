@@ -1,3 +1,4 @@
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 
 /// Why an in-progress tab switch is currently waiting.
@@ -47,10 +48,16 @@ final class TerminalOverlaySwitching extends TerminalOverlayState {
   const TerminalOverlaySwitching({
     required this.tabTitle,
     required this.blocker,
+    this.previewSnippet,
+    this.previewTimestamp,
+    this.previewAlertState,
   });
 
   final String? tabTitle;
   final TerminalSwitchBlocker blocker;
+  final String? previewSnippet;
+  final String? previewTimestamp;
+  final AgentState? previewAlertState;
 }
 
 /// Full-bleed disconnect / automatic reconnect overlay.
@@ -101,6 +108,9 @@ TerminalOverlayState resolveTerminalOverlayState(
     return TerminalOverlaySwitching(
       tabTitle: session.switchingTabTitle,
       blocker: blocker,
+      previewSnippet: session.switchingPreviewSnippet,
+      previewTimestamp: session.switchingPreviewTimestamp,
+      previewAlertState: session.switchingPreviewAlertState,
     );
   }
 

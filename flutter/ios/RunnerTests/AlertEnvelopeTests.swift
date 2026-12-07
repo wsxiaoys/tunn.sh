@@ -95,6 +95,7 @@ final class AlertEnvelopeTests: XCTestCase {
     let sig: String
     let keys: [String: String]
     let expectedAgent: PushAlertAgent
+    let expectedSnippet: String?
     let expectedPresentation: ExpectedPresentation
 
     enum CodingKeys: String, CodingKey {
@@ -107,6 +108,7 @@ final class AlertEnvelopeTests: XCTestCase {
       case sig
       case keys
       case expectedAgent = "expected_agent"
+      case expectedSnippet = "expected_snippet"
       case expectedPresentation = "expected_presentation"
     }
   }
@@ -203,7 +205,7 @@ final class AlertEnvelopeTests: XCTestCase {
   func testValidAlertVectorsOpenAndRoundTripUserInfo() throws {
     let vectors = try loadVectors()
     let keychain = makeKeychain(from: vectors)
-    XCTAssertGreaterThanOrEqual(vectors.alertEnvelope.valid.count, 3)
+    XCTAssertGreaterThanOrEqual(vectors.alertEnvelope.valid.count, 5)
 
     for vec in vectors.alertEnvelope.valid {
       let envelope = PushAlertEnvelope(
@@ -244,6 +246,8 @@ final class AlertEnvelopeTests: XCTestCase {
       XCTAssertEqual(presentation.target["tab"], vec.expectedAgent.tab, vec.name)
       XCTAssertEqual(presentation.target["state"], vec.expectedAgent.state, vec.name)
       XCTAssertEqual(presentation.target["since"], vec.expectedAgent.since ?? "", vec.name)
+      XCTAssertEqual(presentation.target["snippet"], vec.expectedSnippet, vec.name)
+      XCTAssertEqual(presentation.snippet, vec.expectedSnippet, vec.name)
 
       XCTAssertEqual(presentation.agent.tab, vec.expectedAgent.tab, vec.name)
       XCTAssertEqual(presentation.agent.title, vec.expectedAgent.title, vec.name)

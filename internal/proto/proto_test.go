@@ -922,3 +922,55 @@ func TestTypeAlertJSONAndHelpers(t *testing.T) {
 		t.Error("Ed25519PubToX25519 accepted degenerate y=1 key")
 	}
 }
+
+func TestSanitizeAlertPayloadSnippet(t *testing.T) {
+	// Preserves up to MaxAlertSnippetLines lines, strips C0/DEL/C1 controls,
+	// normalizes CRLF, and drops blank lines.
+	raw := "line0-dropped\r\n\r\n  line1\x00\x07  \n\tline2\x7f\nline3\u0085\nline4\nline5\n\n"
+	san, ok := SanitizeAlertPayload(AlertPayload{
+		V:       AlertPayloadVersion,
+		Agent:   Agent{Tab: "t1", State: "blocked", Kind: "permission"},
+		Snippet: raw,
+	})
+	if !ok {
+		t.Fatal("SanitizeAlertPayload rejected valid payload with snippet")
+	}
+	want := "line1\nline2\nline3\nline4\nline5"
+	if san.Snippet != want {
+		t.Fatalf("Snippet = %q, want %q", san.Snippet, want)
+	}
+
+	// UTF-8 byte cap never splits multi-byte runes.
+	cjk := strings.Repeat("中", 120) // 360 bytes > 300
+	sanCJK, ok := SanitizeAlertPayload(AlertPayload{
+		V:       AlertPayloadVersion,
+		Agent:   Agent{Tab: "t1", State: "blocked"},
+		Snippet: cjk,
+	})
+	if !ok {
+		t.Fatal("SanitizeAlertPayload rejected CJK snippet")
+	}
+	if len(sanCJK.Snippet) != MaxAlertSnippetBytes {
+		t.Fatalf("len(sanCJK.Snippet) = %d, want %d", len(sanCJK.Snippet), MaxAlertSnippetBytes)
+	}
+
+	// Empty / control-only snippet omits "snippet" from marshaled JSON.
+	sanEmpty, ok := SanitizeAlertPayload(AlertPayload{
+		V:       AlertPayloadVersion,
+		Agent:   Agent{Tab: "t1", State: "error"},
+		Snippet: "  \x00\r\n\t  ",
+	})
+	if !ok {
+		t.Fatal("SanitizeAlertPayload rejected empty snippet")
+	}
+	if sanEmpty.Snippet != "" {
+		t.Fatalf("sanEmpty.Snippet = %q, want empty", sanEmpty.Snippet)
+	}
+	b, err := json.Marshal(sanEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"snippet"`) {
+		t.Fatalf("empty snippet was not omitted from JSON: %s", b)
+	}
+}

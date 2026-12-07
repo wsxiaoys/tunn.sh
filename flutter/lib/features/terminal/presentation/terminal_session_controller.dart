@@ -321,12 +321,34 @@ class TerminalSessionController extends ChangeNotifier {
   /// Display title of the tab being switched to, when known.
   String? get switchingTabTitle => _ctrl.switchingTabTitle;
 
+  /// Optional plain-text screen-tail preview shown in the switching overlay
+  /// while connecting or switching to an alert target.
+  String? get switchingPreviewSnippet => _ctrl.switchingPreviewSnippet;
+
+  /// Optional ISO-8601 timestamp for [switchingPreviewSnippet].
+  String? get switchingPreviewTimestamp => _ctrl.switchingPreviewTimestamp;
+
+  /// Optional alert state tint for [switchingPreviewSnippet].
+  AgentState? get switchingPreviewAlertState =>
+      _ctrl.switchingPreviewAlertState;
+
   /// Marks a jump to [tabId] as in progress before the terminal page renders
   /// (e.g. when tapping an agent row on the Room or Inbox screen), so the
   /// previous tab's buffer and header metadata never flash before [tabId]
   /// draws. No-op when already connected and focused on [tabId].
-  void beginTabSwitch(String tabId, {String? title}) =>
-      _ctrl.beginTabSwitch(tabId, title: title);
+  void beginTabSwitch(
+    String tabId, {
+    String? title,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
+  }) => _ctrl.beginTabSwitch(
+    tabId,
+    title: title,
+    previewSnippet: previewSnippet,
+    previewTimestamp: previewTimestamp,
+    previewAlertState: previewAlertState,
+  );
 
   /// Clears any in-progress tab switch indicator (for example when a pending
   /// Room jump times out, the terminal closes, or the node is already on the

@@ -122,3 +122,13 @@ func (hcMuxer) FallbackUnit(ctx context.Context, q Query, closedUnit string) str
 	}
 	return hcHubFor(sock).FallbackUnit(ctx, q, closedUnit)
 }
+
+// CaptureScreen implements ScreenCapturer via hcHub's persistent OpenRPC
+// connection (`terminal.read` with `lines: 0`).
+func (hcMuxer) CaptureScreen(ctx context.Context, _ Query, id string) (string, error) {
+	sock, err := hcSocketPath()
+	if err != nil {
+		return "", err
+	}
+	return hcHubFor(sock).ReadScreen(ctx, id)
+}

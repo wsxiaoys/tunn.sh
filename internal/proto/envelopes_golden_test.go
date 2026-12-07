@@ -109,6 +109,7 @@ type alertValidVector struct {
 	Sig                  string            `json:"sig"`
 	Keys                 map[string]string `json:"keys"`
 	ExpectedAgent        Agent             `json:"expected_agent"`
+	ExpectedSnippet      string            `json:"expected_snippet,omitempty"`
 	ExpectedPresentation alertPresentation `json:"expected_presentation"`
 }
 
@@ -260,6 +261,7 @@ func sealAlertVector(
 	t *testing.T,
 	name, roomID, nodeName string,
 	agent Agent,
+	snippet string,
 	presentation alertPresentation,
 	hostPriv ed25519.PrivateKey,
 	recipFP string,
@@ -268,8 +270,9 @@ func sealAlertVector(
 ) alertValidVector {
 	t.Helper()
 	payload, ok := SanitizeAlertPayload(AlertPayload{
-		V:     AlertPayloadVersion,
-		Agent: agent,
+		V:       AlertPayloadVersion,
+		Agent:   agent,
+		Snippet: snippet,
 	})
 	if !ok {
 		t.Fatalf("SanitizeAlertPayload rejected %s", name)
@@ -309,6 +312,7 @@ func sealAlertVector(
 		Sig:                  sig,
 		Keys:                 map[string]string{recipFP: wrappedB64},
 		ExpectedAgent:        payload.Agent,
+		ExpectedSnippet:      payload.Snippet,
 		ExpectedPresentation: presentation,
 	}
 }
@@ -467,6 +471,9 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 		},
 	}
 
+	permSnippet := "Bash: git push --force origin feat/auth\n❯ 1. Yes\n2. Yes, allow during this session\n3. No, tell Claude what to do"
+	questionSnippet := "❯ 1. Zero-downtime dual-write\n2. Maintenance window swap\n3. Skip for now"
+
 	alertValid := []alertValidVector{
 		sealAlertVector(
 			t,
@@ -482,6 +489,7 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 				Kind:           "permission",
 				Since:          "2026-12-04T12:00:00Z",
 			},
+			"",
 			alertPresentation{
 				Title:    "workstation-a",
 				Subtitle: "Permission required",
@@ -513,6 +521,7 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 				Msg:            "Approve migration?",
 				Since:          "2026-12-04T12:05:00Z",
 			},
+			"",
 			alertPresentation{
 				Title:    "workstation-a · claude",
 				Subtitle: "Question",
@@ -539,6 +548,7 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 				State:     "error",
 				Since:     "2026-12-04T12:10:00Z",
 			},
+			"",
 			alertPresentation{
 				Title:    "workstation-a · codex",
 				Subtitle: "Error",
@@ -552,6 +562,68 @@ func buildEnvelopeVectors(t *testing.T) envelopeVectors {
 			seqBytes(0x63, 12),
 			seqBytes(0x73, 32),
 			seqBytes(0x93, 12),
+		),
+		sealAlertVector(
+			t,
+			"blocked_permission_with_snippet",
+			roomID,
+			nodeName,
+			Agent{
+				Tab:            "pane-4",
+				Title:          "fix auth",
+				App:            "claude",
+				Workspace:      "ws-1",
+				WorkspaceLabel: "api",
+				State:          "blocked",
+				Kind:           "permission",
+				Since:          "2026-12-04T12:15:00Z",
+			},
+			permSnippet,
+			alertPresentation{
+				Title:    "workstation-a · claude",
+				Subtitle: "Permission required",
+				Body:     permSnippet,
+				ThreadID: "workstation-a:pane-4",
+			},
+			hostPriv,
+			recipID.Fingerprint,
+			recipXPub,
+			seqBytes(0x45, 32),
+			seqBytes(0x65, 12),
+			seqBytes(0x76, 32),
+			seqBytes(0x96, 12),
+		),
+		sealAlertVector(
+			t,
+			"blocked_question_with_msg_and_snippet",
+			roomID,
+			nodeName,
+			Agent{
+				Tab:            "pane-5",
+				Title:          "db migrate",
+				App:            "claude",
+				Workspace:      "ws-2",
+				WorkspaceLabel: "backend",
+				CwdLabel:       "srv",
+				State:          "blocked",
+				Kind:           "question",
+				Msg:            "Approve migration?",
+				Since:          "2026-12-04T12:20:00Z",
+			},
+			questionSnippet,
+			alertPresentation{
+				Title:    "workstation-a · claude",
+				Subtitle: "Question",
+				Body:     "Approve migration?\n" + questionSnippet,
+				ThreadID: "workstation-a:pane-5",
+			},
+			hostPriv,
+			recipID.Fingerprint,
+			recipXPub,
+			seqBytes(0x46, 32),
+			seqBytes(0x66, 12),
+			seqBytes(0x77, 32),
+			seqBytes(0x97, 12),
 		),
 	}
 
@@ -1000,8 +1072,8 @@ func TestEnvelopeGoldenVectors(t *testing.T) {
 	if vec.AlertEnvelope.DomainPrefix != alertDomainPrefix || vec.AlertEnvelope.DEKInfo != alertDEKInfo {
 		t.Fatalf("alert_envelope constants mismatch: %q, %q", vec.AlertEnvelope.DomainPrefix, vec.AlertEnvelope.DEKInfo)
 	}
-	if len(vec.AlertEnvelope.Valid) < 3 {
-		t.Fatalf("alert_envelope.valid count = %d, want >= 3", len(vec.AlertEnvelope.Valid))
+	if len(vec.AlertEnvelope.Valid) < 5 {
+		t.Fatalf("alert_envelope.valid count = %d, want >= 5", len(vec.AlertEnvelope.Valid))
 	}
 	pinnedRoom := vec.AlertEnvelope.Valid[0].RoomID
 	pinnedNodes := map[string]ed25519.PublicKey{
@@ -1058,6 +1130,9 @@ func TestEnvelopeGoldenVectors(t *testing.T) {
 			}
 			if payload.V != AlertPayloadVersion || !AgentsEqual([]Agent{payload.Agent}, []Agent{tc.ExpectedAgent}) {
 				t.Fatalf("payload mismatch:\ngot:  %+v\nwant: %+v", payload, tc.ExpectedAgent)
+			}
+			if payload.Snippet != tc.ExpectedSnippet {
+				t.Fatalf("snippet mismatch:\ngot:  %q\nwant: %q", payload.Snippet, tc.ExpectedSnippet)
 			}
 		})
 	}

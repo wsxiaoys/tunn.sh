@@ -48,6 +48,7 @@ const (
 	rexReplayChunkBytes     = 256 * 1024 // JSON-encoded chunk cap per format/blob_read RPC (server cap 960 KiB)
 	rexReplayMaxBytes       = 512 * 1024 // cap total raw VT bytes replayed per attach/switch
 	rexReplayMaxChunks      = 64
+	rexCaptureMaxBytes      = 16 * 1024 // trailing plain-text window for alert snippets
 	rexRPCTimeout           = 10 * time.Second
 	rexDataTimeout          = 8 * time.Second
 	rexInitAPCTimeout       = 2 * time.Second
@@ -1508,6 +1509,75 @@ func rexReplayBlock(ctx context.Context, ctrl *rexControl, sessionID, blockID st
 		return rexJoinTrimmedReplay(prefix, out[len(out)-maxBytes:]), nil
 	}
 	return out, nil
+}
+
+// rexCaptureBlockText fetches a read-only, unwrapped plain-text tail of block
+// (at most maxBytes trailing bytes) via com.superlogical.terminal.format. When
+// scrollback exceeds maxBytes, it reads only the trailing maxBytes range via
+// com.superlogical.terminal.blob_read instead of pulling the entire history.
+func rexCaptureBlockText(ctx context.Context, ctrl *rexControl, sessionID, blockID string, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = rexCaptureMaxBytes
+	}
+	raw, err := ctrl.Call(ctx, "com.superlogical.terminal.format", map[string]any{
+		"session_id": sessionID,
+		"block_id":   blockID,
+		"args": map[string]any{
+			"format":    "text",
+			"trim":      true,
+			"unwrap":    true,
+			"max_bytes": maxBytes,
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	var first struct {
+		Content string `json:"content"`
+		EOF     *bool  `json:"eof"`
+		ID      uint64 `json:"id"`
+		Total   int    `json:"total"`
+	}
+	if err := json.Unmarshal(raw, &first); err != nil {
+		return "", fmt.Errorf("rex: decode format text response: %w", err)
+	}
+	done := first.ID == 0 || (first.EOF != nil && *first.EOF)
+	if done {
+		if len(first.Content) > maxBytes {
+			tail := first.Content[len(first.Content)-maxBytes:]
+			if idx := strings.IndexByte(tail, '\n'); idx >= 0 {
+				tail = tail[idx+1:]
+			}
+			return tail, nil
+		}
+		return first.Content, nil
+	}
+
+	if first.Total > maxBytes {
+		tail, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, first.Total-maxBytes, first.Total, maxBytes)
+		if err != nil {
+			return "", err
+		}
+		if idx := bytes.IndexByte(tail, '\n'); idx >= 0 {
+			tail = tail[idx+1:]
+		}
+		return string(tail), nil
+	}
+
+	rest, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, len(first.Content), first.Total, maxBytes)
+	if err != nil {
+		return "", err
+	}
+	out := make([]byte, 0, len(first.Content)+len(rest))
+	out = append(out, first.Content...)
+	out = append(out, rest...)
+	if len(out) > maxBytes {
+		out = out[len(out)-maxBytes:]
+		if idx := bytes.IndexByte(out, '\n'); idx >= 0 {
+			out = out[idx+1:]
+		}
+	}
+	return string(out), nil
 }
 
 func rexReadBlobRange(ctx context.Context, ctrl *rexControl, sessionID, blockID string, blobID uint64, startOffset, knownTotal, chunkBytes int) ([]byte, error) {

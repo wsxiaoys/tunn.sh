@@ -961,3 +961,29 @@ func (h *hcHub) FallbackUnit(ctx context.Context, _ Query, closedUnit string) st
 	h.mu.Unlock()
 	return neighbourUnit(ids, closedUnit)
 }
+
+// ReadScreen reads the visible screen text of terminal id via OpenRPC
+// `terminal.read` with `lines: 0` (read-only screen capture, zero subprocesses).
+func (h *hcHub) ReadScreen(ctx context.Context, id string) (string, error) {
+	if id == "" {
+		return "", fmt.Errorf("hc: terminal id required")
+	}
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return "", err
+	}
+	raw, err := hc.client.Call(ctx, "terminal.read", map[string]any{
+		"terminal": id,
+		"lines":    0,
+	})
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("hc: decode terminal.read: %w", err)
+	}
+	return resp.Text, nil
+}

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
@@ -102,6 +103,9 @@ class TerminalCtrlCoordinator {
   // directory (or cleared when unknown).
   String? _switchingTabId;
   String? _switchingTabTitle;
+  String? _switchingPreviewSnippet;
+  String? _switchingPreviewTimestamp;
+  AgentState? _switchingPreviewAlertState;
   bool _awaitingSwitchRedraw = false;
   bool _initialTabRedraw = false;
   bool _needsReconnectTabSelect = false;
@@ -181,6 +185,12 @@ class TerminalCtrlCoordinator {
   String? get switchingTabId => _switchingTabId;
 
   String? get switchingTabTitle => _switchingTabTitle;
+
+  String? get switchingPreviewSnippet => _switchingPreviewSnippet;
+
+  String? get switchingPreviewTimestamp => _switchingPreviewTimestamp;
+
+  AgentState? get switchingPreviewAlertState => _switchingPreviewAlertState;
 
   void clearTabActionFailure() {
     if (_tabActionFailure == null) {
@@ -397,7 +407,13 @@ class TerminalCtrlCoordinator {
     return null;
   }
 
-  void beginTabSwitch(String tabId, {String? title}) {
+  void beginTabSwitch(
+    String tabId, {
+    String? title,
+    String? previewSnippet,
+    String? previewTimestamp,
+    AgentState? previewAlertState,
+  }) {
     if (tabId.isEmpty) {
       return;
     }
@@ -416,15 +432,27 @@ class TerminalCtrlCoordinator {
     final resolvedTitle = (title != null && title.isNotEmpty)
         ? title
         : _tabTitleFor(tabId);
+    final trimmedPreview = previewSnippet?.trim() ?? '';
+    final resolvedSnippet = trimmedPreview.isEmpty ? null : trimmedPreview;
+    final resolvedTimestamp = resolvedSnippet == null ? null : previewTimestamp;
+    final resolvedAlertState = resolvedSnippet == null
+        ? null
+        : previewAlertState;
     final switchChanged =
         _switchingTabId != tabId ||
         _switchingTabTitle != resolvedTitle ||
+        _switchingPreviewSnippet != resolvedSnippet ||
+        _switchingPreviewTimestamp != resolvedTimestamp ||
+        _switchingPreviewAlertState != resolvedAlertState ||
         _awaitingSwitchRedraw;
     if (_switchingTabId != tabId || _switchStopwatch == null) {
       _switchStopwatch = Stopwatch()..start();
     }
     _switchingTabId = tabId;
     _switchingTabTitle = resolvedTitle;
+    _switchingPreviewSnippet = resolvedSnippet;
+    _switchingPreviewTimestamp = resolvedTimestamp;
+    _switchingPreviewAlertState = resolvedAlertState;
     _awaitingSwitchRedraw = false;
     _initialTabRedraw = false;
     _needsReconnectTabSelect = false;
@@ -519,10 +547,16 @@ class TerminalCtrlCoordinator {
     final hadSwitch =
         _switchingTabId != null ||
         _switchingTabTitle != null ||
+        _switchingPreviewSnippet != null ||
+        _switchingPreviewTimestamp != null ||
+        _switchingPreviewAlertState != null ||
         _awaitingSwitchRedraw ||
         _switchRedrawTimer != null;
     _switchingTabId = null;
     _switchingTabTitle = null;
+    _switchingPreviewSnippet = null;
+    _switchingPreviewTimestamp = null;
+    _switchingPreviewAlertState = null;
     _awaitingSwitchRedraw = false;
     _initialTabRedraw = false;
     _needsReconnectTabSelect = false;
@@ -940,12 +974,21 @@ class TerminalCtrlCoordinator {
     if (!alreadyActive) {
       _capturePreOptimisticCwd();
       _preserveOptimisticCwdOnEmpty = false;
-      final preservedTitle = _switchingTabId == id ? _switchingTabTitle : null;
-      if (_switchingTabId != id || _switchStopwatch == null) {
+      final sameTarget = _switchingTabId == id;
+      final preservedTitle = sameTarget ? _switchingTabTitle : null;
+      final preservedSnippet = sameTarget ? _switchingPreviewSnippet : null;
+      final preservedTimestamp = sameTarget ? _switchingPreviewTimestamp : null;
+      final preservedAlertState = sameTarget
+          ? _switchingPreviewAlertState
+          : null;
+      if (!sameTarget || _switchStopwatch == null) {
         _switchStopwatch = Stopwatch()..start();
       }
       _switchingTabId = id;
       _switchingTabTitle = _tabTitleFor(id) ?? preservedTitle;
+      _switchingPreviewSnippet = preservedSnippet;
+      _switchingPreviewTimestamp = preservedTimestamp;
+      _switchingPreviewAlertState = preservedAlertState;
       _awaitingSwitchRedraw = false;
       _initialTabRedraw = false;
       _needsReconnectTabSelect = false;

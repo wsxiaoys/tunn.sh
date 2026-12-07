@@ -700,13 +700,22 @@ class _TerminalPageState extends State<TerminalPage> {
             ),
             switch (resolveTerminalOverlayState(activeSession)) {
               TerminalOverlayLive() => const SizedBox.shrink(),
-              TerminalOverlaySwitching(:final tabTitle, :final blocker) =>
+              TerminalOverlaySwitching(
+                :final tabTitle,
+                :final blocker,
+                :final previewSnippet,
+                :final previewTimestamp,
+                :final previewAlertState,
+              ) =>
                 Positioned.fill(
                   child: TerminalSwitchingOverlay(
                     palette: palette,
                     brightness: brightness,
                     tabTitle: tabTitle,
                     blocker: blocker,
+                    previewSnippet: previewSnippet,
+                    previewTimestamp: previewTimestamp,
+                    previewAlertState: previewAlertState,
                   ),
                 ),
               // The resume link is detached but the session is intact: a

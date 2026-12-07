@@ -597,4 +597,120 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'renders monospace snippet shelf on live (5 lines) and resolved (2 lines) cards and omits it when empty',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-live',
+              title: 'fix-auth',
+              app: 'claude',
+              workspaceLabel: 'api',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+              since: '2026-12-05T11:55:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-resolved',
+              title: 'db-migrate',
+              app: 'codex',
+              status: AgentStatus(state: AgentState.working),
+              since: '2026-12-05T11:58:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-plain',
+              title: 'plain-alert',
+              app: 'pi',
+              status: AgentStatus(state: AgentState.error),
+              since: '2026-12-05T11:50:00Z',
+            ),
+          ],
+        ),
+      ]);
+
+      const liveId = 'workstation-a:p-live:blocked:2026-12-05T11:55:00Z';
+      const resolvedId = 'workstation-a:p-resolved:error:2026-12-05T11:40:00Z';
+      const plainId = 'workstation-a:p-plain:error:2026-12-05T11:50:00Z';
+      const liveSnippet =
+          'Bash: git push origin feat/auth\nDo you want to proceed?\n❯ 1. Yes\n2. Allow session\n3. No';
+      const resolvedSnippet = 'FAIL internal/node\nexit status 1\nline 3';
+
+      final entries = [
+        InboxEntry(
+          id: liveId,
+          nodeName: 'workstation-a',
+          tab: 'p-live',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          title: 'fix-auth',
+          app: 'claude',
+          workspaceLabel: 'api',
+          snippet: liveSnippet,
+          since: '2026-12-05T11:55:00Z',
+          receivedAt: fixedNow,
+        ),
+        InboxEntry(
+          id: resolvedId,
+          nodeName: 'workstation-a',
+          tab: 'p-resolved',
+          alertState: AgentState.error,
+          title: 'db-migrate',
+          app: 'codex',
+          snippet: resolvedSnippet,
+          since: '2026-12-05T11:40:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 40),
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11, 45),
+          resolvedAt: DateTime.utc(2026, 12, 5, 11, 58),
+        ),
+        InboxEntry(
+          id: plainId,
+          nodeName: 'workstation-a',
+          tab: 'p-plain',
+          alertState: AgentState.error,
+          title: 'plain-alert',
+          app: 'pi',
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
+        ),
+      ];
+
+      await tester.pumpWidget(wrap(controller, entries: entries));
+      await tester.pumpAndSettle();
+
+      // Live card shows 5-line monospace snippet shelf.
+      final liveShelf = find.byKey(const ValueKey('inbox-snippet:$liveId'));
+      expect(liveShelf, findsOneWidget);
+      final liveText = tester.widget<Text>(
+        find.descendant(of: liveShelf, matching: find.byType(Text)),
+      );
+      expect(liveText.data, liveSnippet);
+      expect(liveText.maxLines, 5);
+      expect(liveText.style?.fontFamily, 'AtkynsonMonoNerdFontMono');
+
+      // Resolved card shows dimmed 2-line monospace snippet shelf.
+      final resolvedShelf = find.byKey(
+        const ValueKey('inbox-snippet:$resolvedId'),
+      );
+      expect(resolvedShelf, findsOneWidget);
+      final resolvedText = tester.widget<Text>(
+        find.descendant(of: resolvedShelf, matching: find.byType(Text)),
+      );
+      expect(resolvedText.data, resolvedSnippet);
+      expect(resolvedText.maxLines, 2);
+
+      // Card without snippet renders no snippet shelf.
+      expect(
+        find.byKey(const ValueKey('inbox-snippet:$plainId')),
+        findsNothing,
+      );
+    },
+  );
 }

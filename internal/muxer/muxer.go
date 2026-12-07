@@ -269,6 +269,23 @@ type AttachRetargeter interface {
 	RetargetCmd(ctx context.Context, q Query) string
 }
 
+// ScreenCapturer is an optional capability on a Muxer that captures a
+// read-only plain-text snapshot of a unit's terminal screen without resizing
+// the PTY or changing focus.
+type ScreenCapturer interface {
+	CaptureScreen(ctx context.Context, q Query, id string) (string, error)
+}
+
+// CaptureScreen captures a read-only plain-text screen snapshot for unit id on
+// m, returning ("", nil) when m is nil or does not implement ScreenCapturer.
+func CaptureScreen(ctx context.Context, m Muxer, q Query, id string) (string, error) {
+	sc, ok := m.(ScreenCapturer)
+	if !ok {
+		return "", nil
+	}
+	return sc.CaptureScreen(ctx, q, id)
+}
+
 // attachUnitEnsurer is an optional capability on a Muxer that can attach with
 // ZERO units: hc's flat terminals, tuios's windows, rex's blocks. ensureAttachUnit
 // creates one unit when the target reports none, so an interactive attach lands in

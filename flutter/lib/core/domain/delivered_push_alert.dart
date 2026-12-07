@@ -23,6 +23,7 @@ class DeliveredPushAlert {
     this.cwd = '',
     this.cwdLabel = '',
     this.msg = '',
+    this.snippet = '',
     this.since = '',
     this.receivedAt,
   });
@@ -40,6 +41,7 @@ class DeliveredPushAlert {
   final String cwd;
   final String cwdLabel;
   final String msg;
+  final String snippet;
   final String since;
   final DateTime? receivedAt;
 
@@ -77,6 +79,7 @@ class DeliveredPushAlert {
       cwd: str('cwd'),
       cwdLabel: str('cwd_label'),
       msg: str('msg'),
+      snippet: str('snippet'),
       since: str('since'),
       receivedAt: receivedAt,
     );
@@ -98,6 +101,7 @@ class DeliveredPushAlert {
       other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.msg == msg &&
+      other.snippet == snippet &&
       other.since == since &&
       other.receivedAt == receivedAt;
 
@@ -116,6 +120,7 @@ class DeliveredPushAlert {
     cwd,
     cwdLabel,
     msg,
+    snippet,
     since,
     receivedAt,
   );
