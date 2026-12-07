@@ -244,7 +244,10 @@ class ResumeLatencyTracker {
     final t0 = _t0;
     if (t0 == null) return false;
     final elapsed = _clock().difference(t0);
-    if (elapsed.isNegative) return true;
+    if (elapsed.isNegative) {
+      final sw = _stopwatch;
+      return sw != null && sw.elapsed <= _pushResumeMergeWindow;
+    }
     return elapsed <= _pushResumeMergeWindow;
   }
 
@@ -256,10 +259,10 @@ class ResumeLatencyTracker {
       return clockElapsed;
     }
     final sw = _stopwatch;
-    if (sw != null && clockElapsed == 0) {
+    if (sw != null) {
       return sw.elapsedMilliseconds;
     }
-    return clockElapsed < 0 ? 0 : clockElapsed;
+    return 0;
   }
 
   void _emit(String kind, Map<String, Object?> fields) {

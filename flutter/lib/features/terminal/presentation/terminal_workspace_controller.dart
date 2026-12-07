@@ -131,7 +131,12 @@ class TerminalWorkspaceController extends ChangeNotifier {
       _cancelResumeGates.add(openGate);
       timer = Timer(_inactiveResumeHeadStart, openGate);
     }
-    unawaited(activeFuture.whenComplete(openGate));
+    unawaited(
+      activeFuture.then<void>(
+        (_) => openGate(),
+        onError: (Object _, StackTrace _) => openGate(),
+      ),
+    );
 
     await gate.future;
     if (_disposed) {

@@ -50,11 +50,15 @@ class TerminalReconnectCoordinator {
   int _reconnectAttempt = 0;
   bool _userDisconnected = false;
   bool _silentReconnect = false;
+  Future<void>? _silentReconnectFuture;
   bool _disposed = false;
 
   /// Whether an automatic or foreground-resume reconnect is in flight or
   /// pending.
-  bool get isReconnecting => _silentReconnect || _reconnectTimer != null;
+  bool get isReconnecting =>
+      _silentReconnect ||
+      _silentReconnectFuture != null ||
+      _reconnectTimer != null;
 
   /// Whether the current connect/teardown cycle is a silent reconnect.
   bool get isSilentReconnect => _silentReconnect;
@@ -118,6 +122,14 @@ class TerminalReconnectCoordinator {
   /// alive, resumes it in place; otherwise reconnects silently and falls back
   /// to automatic backoff if that attempt does not succeed.
   Future<void> handleAppResumed({bool isActive = true}) async {
+    final inFlight = _silentReconnectFuture;
+    if (inFlight != null) {
+      if (!_disposed && !_userDisconnected && isActive) {
+        _onPrepareResumeReconnect();
+      }
+      await inFlight;
+      return;
+    }
     final status = _getStatus();
     if (_disposed ||
         _userDisconnected ||
@@ -183,10 +195,25 @@ class TerminalReconnectCoordinator {
     }
   }
 
-  Future<void> _reconnectSilently() async {
+  Future<void> _reconnectSilently() {
     if (_disposed) {
-      return;
+      return Future<void>.value();
     }
+    final existing = _silentReconnectFuture;
+    if (existing != null) {
+      return existing;
+    }
+    late final Future<void> future;
+    future = _runReconnectSilently(() {
+      if (identical(_silentReconnectFuture, future)) {
+        _silentReconnectFuture = null;
+      }
+    });
+    _silentReconnectFuture = future;
+    return future;
+  }
+
+  Future<void> _runReconnectSilently(VoidCallback onDone) async {
     _silentReconnect = true;
     try {
       await _closeSessionForReconnect();
@@ -197,6 +224,7 @@ class TerminalReconnectCoordinator {
       await _connect();
     } finally {
       _silentReconnect = false;
+      onDone();
     }
   }
 

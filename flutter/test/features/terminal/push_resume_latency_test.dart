@@ -56,6 +56,8 @@ class _ControllableAuxSession
   @override
   final bool initialTabAccepted;
   Completer<void>? fetchStateGate;
+  Completer<void>? closeGate;
+  bool fetchStateReturnsNull = false;
   bool refuseSelectTab = false;
   final ValueListenable<TunnelRoute?>? route;
 
@@ -97,6 +99,10 @@ class _ControllableAuxSession
   @override
   Future<void> close() async {
     alive = false;
+    final gate = closeGate;
+    if (gate != null) {
+      await gate.future;
+    }
     if (!_done.isCompleted) {
       _done.complete();
     }
@@ -114,6 +120,9 @@ class _ControllableAuxSession
     final gate = fetchStateGate;
     if (gate != null) {
       await gate.future;
+    }
+    if (fetchStateReturnsNull) {
+      return null;
     }
     return state;
   }
@@ -171,7 +180,8 @@ class _CapturingTerminalRepository implements SshTerminalRepository {
   )
   _factory;
 
-  final List<({String host, String? initialTabId})> connects = [];
+  final List<({String host, String hostKey, String? initialTabId})> connects =
+      [];
 
   @override
   Future<SshTerminalSession> connect(
@@ -181,7 +191,11 @@ class _CapturingTerminalRepository implements SshTerminalRepository {
     String? initialTabId,
   }) {
     final index = connects.length;
-    connects.add((host: host.name, initialTabId: initialTabId));
+    connects.add((
+      host: host.name,
+      hostKey: host.hostKey,
+      initialTabId: initialTabId,
+    ));
     return _factory(host, initialTabId, index);
   }
 }
@@ -1077,6 +1091,389 @@ void main() {
         expect(find.byType(TerminalPage), findsNothing);
         expect(find.text('Inbox'), findsWidgets);
         expect(harness.workspaceController.sessions, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'replaces unconnected speculative session and re-dials when live room has rotated hostKey',
+      (tester) async {
+        const oldKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLDKEY';
+        const newKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINEWKEY';
+        const cachedRoom = RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [RoomNode(name: 'gpu', online: true, hostKey: oldKey)],
+        );
+        final firstConnect = Completer<SshTerminalSession>();
+        final harness = await pumpColdStart(
+          tester,
+          cachedRoom: cachedRoom,
+          initialPush: const PushTapPayload(
+            node: 'gpu',
+            tab: 'tab-7',
+            state: 'blocked',
+          ),
+          connectFactory: (host, initialTabId, callIndex) {
+            if (callIndex == 0) {
+              return firstConnect.future;
+            }
+            return Future.value(
+              _ControllableAuxSession(
+                state: const TermState(
+                  muxer: 'rex',
+                  tabs: [
+                    TerminalTab(
+                      id: 'tab-7',
+                      title: 'claude',
+                      active: true,
+                      status: AgentStatus(state: AgentState.blocked),
+                    ),
+                  ],
+                ),
+                initialTabAccepted: initialTabId == 'tab-7',
+              ),
+            );
+          },
+        );
+        addTearDown(() {
+          harness.pushController.dispose();
+          harness.roomController.dispose();
+          harness.workspaceController.dispose();
+          harness.pushService.dispose();
+        });
+
+        expect(harness.terminalRepo.connects, hasLength(1));
+        expect(harness.terminalRepo.connects.single.hostKey, oldKey);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        // Live room arrives with a rotated hostKey while speculative connect
+        // has not yet succeeded -> must close stale session and re-dial with
+        // newKey, preserving target tab and expectBlocked.
+        harness.roomClient.completer.complete(
+          const RoomInfo(
+            room: 'room-1',
+            self: 'ios',
+            nodes: [RoomNode(name: 'gpu', online: true, hostKey: newKey)],
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(harness.terminalRepo.connects, hasLength(2));
+        expect(harness.terminalRepo.connects.last.hostKey, newKey);
+        expect(harness.terminalRepo.connects.last.initialTabId, 'tab-7');
+        expect(
+          harness.workspaceController.activeSession?.status,
+          TerminalConnectionStatus.connected,
+        );
+      },
+    );
+
+    testWidgets(
+      'switching to another node before fetchRoom settles does not yank user to Inbox when speculative node is offline',
+      (tester) async {
+        const cachedRoom = RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [
+            RoomNode(
+              name: 'gpu',
+              online: true,
+              hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGPUKEY',
+            ),
+            RoomNode(
+              name: 'mac',
+              online: true,
+              hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMACKEY',
+            ),
+          ],
+        );
+        final pendingGpu = Completer<SshTerminalSession>();
+        final harness = await pumpColdStart(
+          tester,
+          cachedRoom: cachedRoom,
+          initialPush: const PushTapPayload(
+            node: 'gpu',
+            tab: 'tab-7',
+            state: 'blocked',
+          ),
+          connectFactory: (host, _, _) {
+            if (host.name == 'gpu') {
+              return pendingGpu.future;
+            }
+            return Future.value(
+              _ControllableAuxSession(
+                state: const TermState(
+                  muxer: 'rex',
+                  tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+                ),
+              ),
+            );
+          },
+        );
+        addTearDown(() {
+          harness.pushController.dispose();
+          harness.roomController.dispose();
+          harness.workspaceController.dispose();
+          harness.pushService.dispose();
+        });
+
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(harness.workspaceController.activeSession?.host.name, 'gpu');
+
+        // User switches to 'mac' while fetchRoom is still in flight.
+        final macSession = harness.workspaceController.open(
+          harness.roomController.hostFor(cachedRoom.nodes[1]),
+        );
+        await macSession.connect();
+        await tester.pump();
+        expect(harness.workspaceController.activeSession?.host.name, 'mac');
+
+        // Live room settles with gpu offline and mac online -> must NOT yank
+        // the user back to Inbox while they are viewing mac!
+        harness.roomClient.completer.complete(
+          const RoomInfo(
+            room: 'room-1',
+            self: 'ios',
+            nodes: [
+              RoomNode(name: 'gpu', online: false),
+              RoomNode(
+                name: 'mac',
+                online: true,
+                hostKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMACKEY',
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(TerminalPage), findsOneWidget);
+        expect(harness.workspaceController.activeSession?.host.name, 'mac');
+        expect(
+          harness.workspaceController.sessions.map((s) => s.host.name),
+          ['mac'],
+        );
+      },
+    );
+  });
+
+  group('Review regression tests', () {
+    test(
+      'overlapping handleAppResumed calls while _closeSession is pending coalesce into one silent reconnect preserving initialTabId and expectedBlockedTabId',
+      () async {
+        final closeGate = Completer<void>();
+        final sessions = <_ControllableAuxSession>[];
+        final repo = _CapturingTerminalRepository((host, initialTabId, index) async {
+          final session = _ControllableAuxSession(
+            state: TermState(
+              muxer: 'rex',
+              tabs: [
+                TerminalTab(
+                  id: 'tab-1',
+                  title: 'shell',
+                  active: initialTabId != 'tab-7',
+                ),
+                TerminalTab(
+                  id: 'tab-7',
+                  title: 'claude',
+                  active: initialTabId == 'tab-7',
+                  status: const AgentStatus(state: AgentState.blocked),
+                ),
+              ],
+            ),
+            initialTabAccepted: initialTabId == 'tab-7',
+          );
+          if (index == 0) {
+            session.closeGate = closeGate;
+          }
+          sessions.add(session);
+          return session;
+        });
+
+        final controller = TerminalSessionController(
+          host: buildHost('gpu'),
+          repository: repo,
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await Future<void>.delayed(Duration.zero);
+        expect(repo.connects, hasLength(1));
+
+        // Mark old socket dead and arm pending blocked-tab navigation.
+        sessions.first.alive = false;
+        controller.expectBlockedTab('tab-7');
+        controller.beginTabSwitch('tab-7', title: 'claude');
+
+        // Trigger two overlapping handleAppResumed() calls while _closeSession
+        // is blocked on closeGate.
+        final first = controller.handleAppResumed();
+        await Future<void>.delayed(Duration.zero);
+        final second = controller.handleAppResumed();
+
+        expect(controller.isReconnecting, isTrue);
+        expect(controller.isExpectedBlockedTab, isTrue);
+        expect(controller.switchingTabId, 'tab-7');
+
+        closeGate.complete();
+        await Future.wait([first, second]);
+
+        // Only ONE reconnect connect() call should have fired, carrying
+        // initialTabId: 'tab-7' and preserving blocked state.
+        expect(repo.connects, hasLength(2));
+        expect(repo.connects.last.initialTabId, 'tab-7');
+        expect(controller.status, TerminalConnectionStatus.connected);
+        expect(controller.isActiveTabBlocked, isTrue);
+      },
+    );
+
+    test(
+      'optimistic selectTab(silentFailure: true) clears isExpectedBlockedTab when tabAction fails and fetchState is unavailable',
+      () async {
+        final auxSession = _ControllableAuxSession(
+          state: const TermState(
+            muxer: 'herdr',
+            tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
+          ),
+        );
+        final repo = _CapturingTerminalRepository((_, _, _) async => auxSession);
+        final controller = TerminalSessionController(
+          host: buildHost('mac'),
+          repository: repo,
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await Future<void>.delayed(Duration.zero);
+
+        controller.expectBlockedTab('tab-stale');
+        controller.beginTabSwitch('tab-stale', title: 'gone');
+        expect(controller.isExpectedBlockedTab, isTrue);
+
+        auxSession.refuseSelectTab = true;
+        auxSession.fetchStateReturnsNull = true;
+
+        final ok = await controller.selectTab('tab-stale', silentFailure: true);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(ok, isFalse);
+        expect(controller.isExpectedBlockedTab, isFalse);
+        expect(controller.isActiveTabBlocked, isFalse);
+        expect(controller.tabActionFailure, isNull);
+      },
+    );
+
+    testWidgets(
+      'TerminalKeyboardBar emits blocked_keypad_ready once per trace across consecutive traces on the same mounted blocked tab',
+      (tester) async {
+        final events = <TerminalEvent>[];
+        final tracker = ResumeLatencyTracker(eventSink: events.add);
+        final auxSession = _ControllableAuxSession(
+          state: const TermState(
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(
+                id: 'tab-7',
+                title: 'claude',
+                active: true,
+                status: AgentStatus(state: AgentState.blocked),
+              ),
+            ],
+          ),
+        );
+        final repo = _CapturingTerminalRepository((_, _, _) async => auxSession);
+        final controller = TerminalSessionController(
+          host: buildHost('gpu'),
+          repository: repo,
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+          latencyTracker: tracker,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+
+        // Trace 1: mount keyboard bar on blocked tab-7 -> emits t4 once.
+        tracker.startPushTap(
+          node: 'gpu',
+          tab: 'tab-7',
+          state: 'blocked',
+          source: 'tap',
+        );
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalKeyboardBar(
+                controller: controller,
+                focusNode: focusNode,
+                palette: AppPalette.tunn,
+                brightness: Brightness.dark,
+                rows: defaultTerminalKeyboardRows,
+              ),
+            ),
+          ),
+        );
+
+        // Trigger a rebuild within the same trace -> must NOT duplicate t4.
+        controller.requestSnapToBottom();
+        await tester.pump();
+        expect(
+          events.where((e) => e.kind == 'blocked_keypad_ready'),
+          hasLength(1),
+        );
+        expect(
+          events.firstWhere((e) => e.kind == 'blocked_keypad_ready').fields['trace_id'],
+          1,
+        );
+
+        // Trace 2: new push tap trace on the SAME still-mounted blocked tab ->
+        // next rebuild emits a fresh t4 for trace 2!
+        tracker.startPushTap(
+          node: 'gpu',
+          tab: 'tab-7',
+          state: 'blocked',
+          source: 'tap',
+        );
+        controller.requestSnapToBottom();
+        await tester.pump();
+
+        final t4Events = events
+            .where((e) => e.kind == 'blocked_keypad_ready')
+            .toList();
+        expect(t4Events, hasLength(2));
+        expect(t4Events.map((e) => e.fields['trace_id']), [1, 2]);
+      },
+    );
+
+    test(
+      'ResumeLatencyTracker falls back to monotonic stopwatch when wall clock steps backwards',
+      () {
+        var now = DateTime.utc(2026, 12, 7, 3);
+        final events = <TerminalEvent>[];
+        final tracker = ResumeLatencyTracker(
+          eventSink: events.add,
+          clock: () => now,
+        );
+
+        final traceId = tracker.startPushTap(
+          node: 'gpu',
+          tab: 'tab-7',
+          source: 'tap',
+        );
+        // Simulate NTP wall-clock step backward by 30 seconds.
+        now = now.subtract(const Duration(seconds: 30));
+        final merged = tracker.startForegroundResume(generation: 1);
+        expect(merged, traceId);
+        final resumeEv = events.last;
+        expect(resumeEv.fields['since_t0_ms'], isA<int>());
+        expect(resumeEv.fields['since_t0_ms']! as int, greaterThanOrEqualTo(0));
       },
     );
   });

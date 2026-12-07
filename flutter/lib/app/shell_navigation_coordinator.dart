@@ -53,7 +53,8 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   bool _pendingBrowserHubFocus = false;
   bool _preparingTerminalSession = false;
   PushTapPayload? _pendingPushTap;
-  ({String nodeName, String tab, String hostId})? _speculativePushTarget;
+  ({String nodeName, String tab, String hostId, bool expectBlocked})?
+  _speculativePushTarget;
 
   TerminalSessionController? _pendingJumpSession;
   VoidCallback? _pendingJumpListener;
@@ -108,6 +109,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// requesting address-bar focus.
   void exitBrowserToHub({bool focusAddress = false}) {
     if (_disposed) return;
+    _speculativePushTarget = null;
     var changed = false;
     if (focusAddress && !_pendingBrowserHubFocus) {
       _pendingBrowserHubFocus = true;
@@ -126,6 +128,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   /// Pops any pushed routes and selects the Inbox tab.
   void navigateToInboxTab() {
     if (_disposed) return;
+    _speculativePushTarget = null;
     _popToRoot();
     if (_selectedTab != 0) {
       _selectedTab = 0;
@@ -240,10 +243,12 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       return;
     }
     _pendingPushTap = null;
+    final expectBlocked = payload.state == 'blocked';
     _speculativePushTarget = (
       nodeName: cachedNode.name,
       tab: payload.tab!,
       hostId: roomNodeHostId(cachedNode.name),
+      expectBlocked: expectBlocked,
     );
     _latencyTracker?.markColdStartSpeculative(
       node: cachedNode.name,
@@ -253,7 +258,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     navigateToAgentTarget(
       nodeName: cachedNode.name,
       tab: payload.tab!,
-      expectBlocked: payload.state == 'blocked',
+      expectBlocked: expectBlocked,
     );
     final push = _pushController;
     if (push != null) {
@@ -291,13 +296,15 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     if (status != RoomStatus.ready) {
       return;
     }
-    final isOnline =
-        _roomController.room?.nodes.any(
-          (node) => node.name == target.nodeName && node.online,
-        ) ??
-        false;
-    if (isOnline) {
-      return;
+    RoomNode? liveNode;
+    final nodes = _roomController.room?.nodes;
+    if (nodes != null) {
+      for (final node in nodes) {
+        if (node.name == target.nodeName && node.online) {
+          liveNode = node;
+          break;
+        }
+      }
     }
     TerminalSessionController? speculativeSession;
     for (final session in _workspaceController.sessions) {
@@ -306,13 +313,47 @@ class ShellNavigationCoordinator extends ChangeNotifier {
         break;
       }
     }
-    if (speculativeSession != null) {
-      if (speculativeSession.isConnected) {
-        return;
+    if (liveNode != null) {
+      if (speculativeSession != null &&
+          !speculativeSession.isConnected &&
+          liveNode.hostKey.isNotEmpty &&
+          speculativeSession.host.hostKey != liveNode.hostKey) {
+        final wasViewing =
+            identical(_workspaceController.activeSession, speculativeSession) &&
+            _isTerminalOpen();
+        if (wasViewing) {
+          final replacementNode = liveNode;
+          runPreparingTerminal(() {
+            cancelPendingTabJump(
+              clearExpectedBlocked: true,
+              clearTabSwitch: true,
+            );
+            unawaited(_workspaceController.close(speculativeSession!));
+            prepareTerminalSession(
+              replacementNode,
+              initialTabId: target.tab,
+              expectBlocked: target.expectBlocked,
+            );
+          });
+          _onTerminalTargetPrepared();
+        } else {
+          unawaited(_workspaceController.close(speculativeSession));
+        }
       }
+      return;
+    }
+    if (speculativeSession != null && speculativeSession.isConnected) {
+      return;
+    }
+    final shouldReturnToInbox =
+        speculativeSession != null &&
+        identical(_workspaceController.activeSession, speculativeSession);
+    if (speculativeSession != null) {
       unawaited(_workspaceController.close(speculativeSession));
     }
-    navigateToInboxTab();
+    if (shouldReturnToInbox) {
+      navigateToInboxTab();
+    }
   }
 
   /// Navigates to `(nodeName, tab)` when that node is still online in the
@@ -324,6 +365,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     bool expectBlocked = false,
   }) {
     if (_disposed) return;
+    if (_speculativePushTarget != null &&
+        _speculativePushTarget!.nodeName != nodeName) {
+      _speculativePushTarget = null;
+    }
     RoomNode? targetNode;
     final nodes = _roomController.room?.nodes;
     if (nodes != null) {
