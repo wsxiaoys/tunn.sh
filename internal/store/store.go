@@ -52,7 +52,7 @@ const (
 
 // Access is what a key may do in its room. Kind names the device ("ssh" or
 // "app"); a node-only key has none. A device manages the room and reaches
-// every node — through relay.tunn.sh, or through the SSH front door's client
+// every node — through tunn.sh, or through the SSH front door's client
 // commands and ssh -J. Node means the key runs `connect` and reaches every
 // other node in the room; an app is not a machine, so it is never a node.
 type Access struct {

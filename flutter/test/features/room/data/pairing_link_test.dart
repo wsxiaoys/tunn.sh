@@ -5,12 +5,12 @@ void main() {
   group('PairingLink.parse', () {
     test('a hosted link uses the default relay', () {
       final link = PairingLink.parse(
-        'https://app.tunn.sh/pair#t=0123456789abcdef0123456789abcdef',
+        'https://tunn.sh/pair#t=0123456789abcdef0123456789abcdef',
       );
       expect(link.secret, '0123456789abcdef0123456789abcdef');
-      expect(link.origin, 'https://app.tunn.sh');
-      expect(link.pairUri.toString(), 'wss://relay.tunn.sh/v1/pair');
-      expect(link.relayHost, 'relay.tunn.sh');
+      expect(link.origin, 'https://tunn.sh');
+      expect(link.pairUri.toString(), 'wss://tunn.sh/v1/pair');
+      expect(link.relayHost, 'tunn.sh');
     });
 
     test('a custom &relay= replaces the relay and keeps its port', () {
@@ -47,9 +47,9 @@ void main() {
       '   ',
       'not a link',
       'ssh tunn.sh',
-      'ftp://app.tunn.sh/pair#t=abc',
-      'https://app.tunn.sh/#t=abc',
-      'https://app.tunn.sh/other#t=abc',
+      'ftp://tunn.sh/pair#t=abc',
+      'https://tunn.sh/#t=abc',
+      'https://tunn.sh/other#t=abc',
       'https:///pair#t=abc',
     ]) {
       test('rejects ${bad.isEmpty ? 'an empty paste' : '"$bad"'}', () {
@@ -62,10 +62,10 @@ void main() {
 
     test('rejects a link with no secret', () {
       for (final bad in [
-        'https://app.tunn.sh/pair',
-        'https://app.tunn.sh/pair#',
-        'https://app.tunn.sh/pair#t=',
-        'https://app.tunn.sh/pair#relay=wss://r.example.com',
+        'https://tunn.sh/pair',
+        'https://tunn.sh/pair#',
+        'https://tunn.sh/pair#t=',
+        'https://tunn.sh/pair#relay=wss://r.example.com',
       ]) {
         expect(
           () => PairingLink.parse(bad),
@@ -84,7 +84,7 @@ void main() {
     test('rejects a relay that is not a WebSocket address', () {
       expect(
         () => PairingLink.parse(
-          'https://app.tunn.sh/pair#t=abc&relay=https://relay.tunn.sh',
+          'https://tunn.sh/pair#t=abc&relay=https://tunn.sh',
         ),
         throwsA(
           isA<PairingLinkException>().having(

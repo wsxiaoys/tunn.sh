@@ -103,7 +103,7 @@ void main() {
     final seed = Uint8List.fromList(List<int>.generate(32, (i) => i));
     final identity = _identityFromSeed(seed);
     final link = PairingLink.parse(
-      'https://app.tunn.sh/pair#t=secret123&relay=wss%3A%2F%2Frelay.example.com%3A8443',
+      'https://tunn.sh/pair#t=secret123&relay=wss%3A%2F%2Frelay.example.com%3A8443',
     );
     final nonce = Uint8List.fromList(List<int>.generate(32, (i) => 255 - i));
 
@@ -135,7 +135,7 @@ void main() {
         connects.single.$1.toString(),
         'wss://relay.example.com:8443/v1/pair',
       );
-      expect(connects.single.$2, 'https://app.tunn.sh');
+      expect(connects.single.$2, 'https://tunn.sh');
 
       socket.push({'type': 'challenge', 'nonce': base64.encode(nonce)});
       await socket.sentHello.future;
@@ -150,7 +150,7 @@ void main() {
       );
       final expected = signInMessage(
         nonce,
-        'https://app.tunn.sh',
+        'https://tunn.sh',
         'relay.example.com:8443',
       );
       expect(
