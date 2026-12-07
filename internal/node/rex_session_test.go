@@ -992,6 +992,143 @@ func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 	})
 }
 
+type focusingProtoStream struct {
+	*fakeProtoStream
+	evMu       sync.Mutex
+	events     []string
+	focusCount int
+	blurCount  int
+}
+
+func (f *focusingProtoStream) Resize(cols, rows uint16) error {
+	f.evMu.Lock()
+	f.events = append(f.events, "resize")
+	f.evMu.Unlock()
+	return f.fakeProtoStream.Resize(cols, rows)
+}
+
+func (f *focusingProtoStream) Focus() error {
+	f.evMu.Lock()
+	f.focusCount++
+	f.events = append(f.events, "focus")
+	f.evMu.Unlock()
+	return nil
+}
+
+func (f *focusingProtoStream) Blur() error {
+	f.evMu.Lock()
+	f.blurCount++
+	f.events = append(f.events, "blur")
+	f.evMu.Unlock()
+	return nil
+}
+
+func (f *focusingProtoStream) Replay(context.Context) ([]byte, error) {
+	f.evMu.Lock()
+	f.events = append(f.events, "replay")
+	f.evMu.Unlock()
+	return []byte("SCREEN[" + f.id + "]"), nil
+}
+
+func (f *focusingProtoStream) snapshotEvents() ([]string, int, int) {
+	f.evMu.Lock()
+	defer f.evMu.Unlock()
+	return append([]string(nil), f.events...), f.focusCount, f.blurCount
+}
+
+type focusingProtoSource struct {
+	mu      sync.Mutex
+	streams map[string]*focusingProtoStream
+}
+
+func (s *focusingProtoSource) Source(_ context.Context, _ muxer.Query, id string) (muxer.ProtoStream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" {
+		id = "block:1"
+	}
+	st := &focusingProtoStream{fakeProtoStream: newFakeProtoStream(id)}
+	if s.streams == nil {
+		s.streams = map[string]*focusingProtoStream{}
+	}
+	s.streams[id] = st
+	return st, nil
+}
+
+// TestSessionRunProtoFocusLifecycle verifies that session.focus() before
+// runProto opens the stream applies Resize -> Focus -> Replay on open, that tab
+// switches while focused also focus the new stream, and that tab switches after
+// blur do not focus the new stream.
+func TestSessionRunProtoFocusLifecycle(t *testing.T) {
+	src := &focusingProtoSource{}
+	srv := newInnerServer(hostKey(t), "rex attach")
+	ch := newFakeSSHChannel()
+	sess := &session{
+		srv:  srv,
+		ch:   ch,
+		pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		sess.hangup()
+		select {
+		case <-sess.done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	// 1. focus() called BEFORE runProto opens the stream.
+	if err := sess.focus(); err != nil {
+		t.Fatalf("pre-open focus(): %v", err)
+	}
+	go sess.runProto(src)
+
+	waitOutput(t, ch, protoAttachReset+"SCREEN[block:1]")
+	src.mu.Lock()
+	st1 := src.streams["block:1"]
+	src.mu.Unlock()
+	events1, focus1, _ := st1.snapshotEvents()
+	wantEvents1 := []string{"resize", "focus", "replay"}
+	if strings.Join(events1, ",") != strings.Join(wantEvents1, ",") || focus1 != 1 {
+		t.Fatalf("block:1 events=%v focusCount=%d, want %v (focusCount=1)", events1, focus1, wantEvents1)
+	}
+
+	// 2. Tab switch while focused applies Resize -> Focus -> Replay on block:2.
+	if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:2"}); err != nil {
+		t.Fatalf("tabAction select block:2: %v", err)
+	}
+	waitOutput(t, ch, protoSwitchReset+"SCREEN[block:2]")
+	src.mu.Lock()
+	st2 := src.streams["block:2"]
+	src.mu.Unlock()
+	events2, focus2, _ := st2.snapshotEvents()
+	if strings.Join(events2, ",") != strings.Join(wantEvents1, ",") || focus2 != 1 {
+		t.Fatalf("block:2 events=%v focusCount=%d, want %v (focusCount=1)", events2, focus2, wantEvents1)
+	}
+
+	// 3. After blur(), a subsequent tab switch must NOT call Focus() on block:3.
+	if err := sess.blur(); err != nil {
+		t.Fatalf("blur(): %v", err)
+	}
+	_, _, blur2 := st2.snapshotEvents()
+	if blur2 != 1 {
+		t.Fatalf("block:2 blurCount = %d, want 1", blur2)
+	}
+
+	if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:3"}); err != nil {
+		t.Fatalf("tabAction select block:3: %v", err)
+	}
+	waitOutput(t, ch, protoSwitchReset+"SCREEN[block:3]")
+	src.mu.Lock()
+	st3 := src.streams["block:3"]
+	src.mu.Unlock()
+	events3, focus3, _ := st3.snapshotEvents()
+	wantEvents3 := []string{"resize", "replay"}
+	if strings.Join(events3, ",") != strings.Join(wantEvents3, ",") || focus3 != 0 {
+		t.Fatalf("block:3 events=%v focusCount=%d, want %v (focusCount=0)", events3, focus3, wantEvents3)
+	}
+}
+
 // TestRexControlLargeResponseConcurrentAndPing verifies that /api/control sets
 // a 4 MiB read limit (handling >32 KiB responses without ErrMessageTooBig),
 // routes concurrent out-of-order RPC responses by ID, and answers WebSocket

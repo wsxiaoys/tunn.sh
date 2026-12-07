@@ -698,14 +698,18 @@ class TerminalSessionController extends ChangeNotifier {
   /// Signals that this terminal gained user/app focus and sends best-effort
   /// `{"op":"focus"}` over `tunn.ctrl:0`. Guarded by [_focused] and
   /// [_focusSentForConnection] so redundant focus calls never spam RPCs, while
-  /// a fresh connection or reconnect re-asserts focus once connected.
-  void notifyFocus() {
+  /// a fresh connection or reconnect re-asserts focus once connected. Passing
+  /// [force] true re-sends `focus` even when already focused (for example when
+  /// the user explicitly taps the terminal after desktop took ownership).
+  void notifyFocus({bool force = false}) {
     if (_disposed) {
       return;
     }
     final transitioned = !_focused;
     _focused = true;
-    if (transitioned || !_focusSentForConnection) {
+    if (force) {
+      _sendFocusIfConnected(force: true);
+    } else if (transitioned || !_focusSentForConnection) {
       _sendFocusIfConnected();
     }
   }
@@ -726,9 +730,12 @@ class TerminalSessionController extends ChangeNotifier {
     unawaited(aux.blur().catchError((Object _) {}));
   }
 
-  void _sendFocusIfConnected() {
+  void _sendFocusIfConnected({bool force = false}) {
     final aux = _aux;
-    if (_disposed || aux == null || !isConnected || _focusSentForConnection) {
+    if (_disposed ||
+        aux == null ||
+        !isConnected ||
+        (!force && _focusSentForConnection)) {
       return;
     }
     _focusSentForConnection = true;
@@ -737,10 +744,10 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _resumeAliveSession({required bool isActive}) {
     _ctrl.onResumeAliveSession();
-    forceResize();
     if (isActive) {
       notifyFocus();
     }
+    forceResize();
   }
 
   /// Called when the app moves to the background or becomes inactive.
