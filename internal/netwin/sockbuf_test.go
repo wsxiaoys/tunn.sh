@@ -187,10 +187,7 @@ func rawSockBufs(t *testing.T, conn syscall.Conn) (rcv, snd int) {
 	}
 	var readErr error
 	if err := rc.Control(func(fd uintptr) {
-		if rcv, readErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); readErr != nil {
-			return
-		}
-		snd, readErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+		rcv, snd, readErr = getRawSockBufs(fd)
 	}); err != nil {
 		t.Fatalf("Control: %v", err)
 	}

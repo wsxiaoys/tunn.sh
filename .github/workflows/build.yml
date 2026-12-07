@@ -3,7 +3,19 @@ name: build
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'LICENSE'
+      - 'scripts/rec-tmux.sh'
+      - 'scripts/cast-to-gif.sh'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'LICENSE'
+      - 'scripts/rec-tmux.sh'
+      - 'scripts/cast-to-gif.sh'
   workflow_dispatch:
 
 permissions:
@@ -14,8 +26,77 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Lightweight path filter so Go-only PRs skip Flutter, Flutter-only PRs skip
+  # Go, and windows-latest (2x cost) runs only on Windows-touching PRs or
+  # manual workflow_dispatch.
+  changes:
+    name: detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      flutter: ${{ steps.filter.outputs.flutter }}
+      windows: ${{ steps.filter.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "flutter=true" >> "$GITHUB_OUTPUT"
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+            files=$(git diff --name-only "$base...HEAD" || true)
+          else
+            before="${{ github.event.before }}"
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+              files=$(git diff --name-only "$before...HEAD" || true)
+            else
+              files=""
+            fi
+          fi
+
+          echo "Changed files:"
+          echo "$files"
+
+          # Safety fallback: if diff is empty (e.g. force-push/initial), run Linux checks.
+          if [ -z "$files" ]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "flutter=true" >> "$GITHUB_OUTPUT"
+            echo "windows=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          go_changed=false
+          flutter_changed=false
+          win_changed=false
+
+          if echo "$files" | grep -qEv '^flutter/' || echo "$files" | grep -qE '^flutter/tool/test_release_ios\.sh$'; then
+            go_changed=true
+          fi
+          if echo "$files" | grep -qE '^flutter/'; then
+            flutter_changed=true
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] && echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then
+            win_changed=true
+          fi
+
+          echo "go=$go_changed" >> "$GITHUB_OUTPUT"
+          echo "flutter=$flutter_changed" >> "$GITHUB_OUTPUT"
+          echo "windows=$win_changed" >> "$GITHUB_OUTPUT"
+
   test:
     name: go test
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -39,8 +120,32 @@ jobs:
       - name: release-ios script tests
         run: sh flutter/tool/test_release_ios.sh
 
+  windows:
+    name: windows caller & ps1 test
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet (windows)
+        shell: pwsh
+        run: go vet ./cmd/tunn
+      - name: go test (windows caller packages)
+        shell: pwsh
+        run: go test -v -count=1 ./internal/netwin ./internal/ssh443 ./internal/sshconfig ./internal/skill ./internal/selfupdate ./cmd/tunn
+      - name: live PowerShell 5.1 + 7 & Win32-OpenSSH test
+        shell: pwsh
+        run: go test -v -count=1 ./internal/server -run 'TestWindowsPS1|TestParseClientName|TestDialSnippetPS1|TestCmdSkill'
+
   flutter:
     name: flutter test
+    needs: changes
+    if: needs.changes.outputs.flutter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
