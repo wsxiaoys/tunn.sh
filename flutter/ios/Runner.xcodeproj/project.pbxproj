@@ -13,6 +13,7 @@
 		74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74858FAE1ED2DC5600515810 /* AppDelegate.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		7884E8812EC3CC0700C636F5 /* TunnBrowserWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */; };
+		7884E8832EC3CC0700C636F7 /* TunnPushBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */; };
 		7884E8712EC3CC0700C636F3 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		78F100112EC4000100C636F1 /* PushAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100012EC4000100C636F1 /* PushAlert.swift */; };
@@ -109,6 +110,7 @@
 		74858FAE1ED2DC5600515810 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnBrowserWebView.swift; sourceTree = "<group>"; };
+		7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnPushBridge.swift; sourceTree = "<group>"; };
 		7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 		78F100012EC4000100C636F1 /* PushAlert.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAlert.swift; sourceTree = "<group>"; };
@@ -266,6 +268,7 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */,
+				7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */,
 				78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */,
@@ -518,6 +521,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				7884E8812EC3CC0700C636F5 /* TunnBrowserWebView.swift in Sources */,
+				7884E8832EC3CC0700C636F7 /* TunnPushBridge.swift in Sources */,
 				78F200142EC4000100C636F1 /* TunnLiveActivityManager.swift in Sources */,
 				78F100442EC4000100C636F1 /* PushAlert.swift in Sources */,
 				78F100132EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
