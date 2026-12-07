@@ -1971,3 +1971,300 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 		t.Fatalf("pool.cached = %p, want fresh connection distinct from rc1 (%p)", rc2, rc1)
 	}
 }
+
+// TestSignalTimeoutPreservesLiveDialRelayStream verifies two invariants for a
+// pooled relayConn carrying an active DialRelay stream (activeRefs > 0):
+//  1. A short caller context.WithTimeout expiring during ensureMux or a signal
+//     RPC (e.g. probeUpgrade's 1.5s upgradeWindow) returns errSessionAbandoned
+//     and leaves both the pooled rc and its live DialRelay stream intact.
+//  2. An op timeout (e.g. punchTimeout) expiring while the caller context is
+//     still live retires rc from the pool without killing the active DialRelay
+//     stream, dials a fresh connection for the retry, and closes rc only once
+//     the active stream itself closes.
+func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
+	echoCheck := func(t *testing.T, rw duplex, msg string) {
+		t.Helper()
+		if _, err := rw.Write([]byte(msg)); err != nil {
+			t.Fatalf("stream.Write(%q): %v", msg, err)
+		}
+		buf := make([]byte, len(msg))
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(rw, buf)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("stream.Read(%q): %v", msg, err)
+			}
+			if string(buf) != msg {
+				t.Fatalf("stream echoed %q, want %q", buf, msg)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out reading echo for %q", msg)
+		}
+	}
+
+	t.Run("caller-deadline-during-ensureMux-keeps-stream", func(t *testing.T) {
+		hostSigner := testSigner(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+		srvCfg.AddHostKey(hostSigner)
+
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+					if err != nil {
+						return
+					}
+					defer sc.Close()
+					go ssh.DiscardRequests(reqs)
+					for nc := range chans {
+						switch nc.ChannelType() {
+						case "direct-tcpip":
+							ch, dreqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							go ssh.DiscardRequests(dreqs)
+							go func() {
+								defer ch.Close()
+								_, _ = io.Copy(ch, ch)
+							}()
+						case "session":
+							// Hold NewSession so ensureMux waits past the caller's deadline.
+							continue
+						default:
+							_ = nc.Reject(ssh.UnknownChannelType, "")
+						}
+					}
+				}(c)
+			}
+		}()
+
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(RelayClientConfig{
+			Relay:      ln.Addr().String(),
+			User:       "tunn",
+			Target:     "gpu.tunn",
+			Port:       "22",
+			Signer:     testSigner(t),
+			HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
+			HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+			Pool:       pool,
+		})
+
+		rw, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer rw.Close()
+		rc1 := pool.cached(c.key)
+		echoCheck(t, rw, "before-mux-deadline\n")
+
+		// Short caller deadline (simulating probeUpgrade's upgradeWindow).
+		probeCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		defer cancel()
+		_, err = c.Resolve(probeCtx)
+		if !errors.Is(err, errSessionAbandoned) {
+			t.Fatalf("Resolve err = %v, want errSessionAbandoned", err)
+		}
+		if pool.cached(c.key) != rc1 {
+			t.Fatal("caller deadline during ensureMux evicted/dropped pooled rc")
+		}
+		echoCheck(t, rw, "after-mux-deadline\n")
+	})
+
+	t.Run("caller-deadline-during-rpc-keeps-stream", func(t *testing.T) {
+		fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}, func(c net.Conn) {
+			defer c.Close()
+			_, _ = io.Copy(c, c)
+		})
+		proxy := startKillableProxy(t, fr.addr)
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(RelayClientConfig{
+			Relay:      proxy.addr,
+			User:       "tunn",
+			Target:     "gpu.tunn",
+			Port:       "22",
+			Signer:     testSigner(t),
+			HostKey:    ssh.FixedHostKey(fr.pub),
+			HostKeyPin: ssh.FingerprintSHA256(fr.pub),
+			Pool:       pool,
+		})
+
+		rw, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		defer rw.Close()
+		rc1 := pool.cached(c.key)
+		echoCheck(t, rw, "before-rpc-deadline\n")
+
+		// Relay op is unanswered on fr (answerRelay == false), so probeCtx's
+		// short deadline expires during m.do.
+		probeCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		defer cancel()
+		_, err = c.Relay(probeCtx, proto.RelayReq{Version: 1})
+		if !errors.Is(err, errSessionAbandoned) {
+			t.Fatalf("Relay err = %v, want errSessionAbandoned", err)
+		}
+		if pool.cached(c.key) != rc1 {
+			t.Fatal("caller deadline during signal RPC evicted/dropped pooled rc")
+		}
+		echoCheck(t, rw, "after-rpc-deadline\n")
+
+		// The shared mux and connection must still be healthy on the same TCP conn.
+		p, err := c.StartPunch(t.Context())
+		if err != nil {
+			t.Fatalf("StartPunch: %v", err)
+		}
+		defer p.Close()
+		if _, err := p.Exchange(proto.PunchReq{Token: "still-healthy"}); err != nil {
+			t.Fatalf("Exchange after caller deadline: %v", err)
+		}
+		if got := proxy.connTotal(); got != 1 {
+			t.Fatalf("relay connections = %d, want 1", got)
+		}
+	})
+
+	t.Run("op-timeout-retires-active-rc-without-killing-stream", func(t *testing.T) {
+		origPunch := punchTimeout
+		punchTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { punchTimeout = origPunch })
+
+		hostSigner := testSigner(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+
+		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+		srvCfg.AddHostKey(hostSigner)
+
+		var connNum atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				n := connNum.Add(1)
+				go func(c net.Conn, n int32) {
+					defer c.Close()
+					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+					if err != nil {
+						return
+					}
+					defer sc.Close()
+					go ssh.DiscardRequests(reqs)
+					for nc := range chans {
+						switch nc.ChannelType() {
+						case "direct-tcpip":
+							ch, dreqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							go ssh.DiscardRequests(dreqs)
+							go func() {
+								defer ch.Close()
+								_, _ = io.Copy(ch, ch)
+							}()
+						case "session":
+							ch, creqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							go func() {
+								defer ch.Close()
+								for r := range creqs {
+									if r.Type != "exec" {
+										_ = r.Reply(false, nil)
+										continue
+									}
+									_ = r.Reply(true, nil)
+									fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
+									if n == 1 {
+										fr.hangPunch.Store(true)
+									}
+									fr.serveSignal(ch)
+									return
+								}
+							}()
+						default:
+							_ = nc.Reject(ssh.UnknownChannelType, "")
+						}
+					}
+				}(c, n)
+			}
+		}()
+
+		pool := &RelayPool{}
+		t.Cleanup(func() { _ = pool.Close() })
+		c := NewRelayClient(RelayClientConfig{
+			Relay:      ln.Addr().String(),
+			User:       "tunn",
+			Target:     "gpu.tunn",
+			Port:       "22",
+			Signer:     testSigner(t),
+			HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
+			HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+			Pool:       pool,
+		})
+
+		rw, err := c.DialRelay(t.Context())
+		if err != nil {
+			t.Fatalf("DialRelay: %v", err)
+		}
+		rc1 := pool.cached(c.key)
+		echoCheck(t, rw, "before-op-timeout\n")
+
+		// Punch on conn #1 hits punchTimeout while caller ctx is live: rc1 is
+		// retired (NOT closed, because activeRefs == 1), and withRelay retries
+		// on fresh conn #2 and succeeds.
+		p, err := c.StartPunch(t.Context())
+		if err != nil {
+			t.Fatalf("StartPunch: %v", err)
+		}
+		defer p.Close()
+		resp, err := p.Exchange(proto.PunchReq{Token: "retry-fresh"})
+		if err != nil {
+			t.Fatalf("Exchange after op timeout on active rc: %v", err)
+		}
+		if !resp.OK || resp.HostKey != "ssh-ed25519 AAAA fresh" {
+			t.Fatalf("Exchange resp = %+v, want fresh OK", resp)
+		}
+		if got := connNum.Load(); got != 2 {
+			t.Fatalf("connections = %d, want 2", got)
+		}
+		if rc2 := pool.cached(c.key); rc2 == nil || rc2 == rc1 {
+			t.Fatalf("pool.cached = %p, want fresh connection distinct from rc1 (%p)", rc2, rc1)
+		}
+
+		// The live DialRelay stream on retired rc1 must still be alive!
+		echoCheck(t, rw, "after-op-timeout\n")
+
+		// Closing the last active stream on retired rc1 closes rc1 cleanly.
+		if err := rw.Close(); err != nil {
+			t.Fatalf("rw.Close: %v", err)
+		}
+		if _, _, err := rc1.client.SendRequest("keepalive@test", true, nil); err == nil {
+			t.Fatal("retired rc1 was not closed after its last active stream closed")
+		}
+	})
+}

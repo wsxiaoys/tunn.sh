@@ -1814,7 +1814,7 @@ func (s *rexStream) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	if s.clientID != "" && !isBareFocusOut(p) && !s.isOwning() {
-		_ = s.takeOwnership(s.ctx)
+		_ = s.Focus()
 	}
 
 	s.writeMu.Lock()

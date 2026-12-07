@@ -341,10 +341,14 @@ func withRelay[T any](c *RelayClient, ctx context.Context, fn func(rc *relayConn
 		return zero, err
 	}
 	v, err := fn(rc)
-	if err == nil || !relayConnDead(err) {
+	if err == nil || ctx.Err() != nil || !relayConnDead(err) {
 		return v, err
 	}
-	c.cfg.Pool.drop(rc)
+	if errors.Is(err, errRelayConnStalled) {
+		c.cfg.Pool.retire(rc)
+	} else {
+		c.cfg.Pool.drop(rc)
+	}
 	rc, err = c.connect(ctx)
 	if err != nil {
 		var zero T
@@ -354,13 +358,16 @@ func withRelay[T any](c *RelayClient, ctx context.Context, fn func(rc *relayConn
 }
 
 // signalOp issues one signaling op over the connection's multiplexed `signal`
-// stream.
-func (c *RelayClient) signalOp(rc *relayConn, ctx context.Context, op, target string, payload any) (proto.SignalResp, error) {
-	m, err := rc.ensureMux(ctx)
+// stream, bounding the RPC by timeout while keeping caller parentCtx expiry
+// (Canceled or DeadlineExceeded) distinct from an op timeout.
+func (c *RelayClient) signalOp(rc *relayConn, parentCtx context.Context, timeout time.Duration, op, target string, payload any) (proto.SignalResp, error) {
+	m, err := rc.ensureMux(parentCtx)
 	if err != nil {
 		return proto.SignalResp{}, err
 	}
-	return m.do(ctx, op, target, payload)
+	opCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+	return m.do(parentCtx, opCtx, op, target, payload)
 }
 
 // ── punch ───────────────────────────────────────────────────────────────────
@@ -470,13 +477,11 @@ type clientPunch struct {
 func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 	// Bound each attempt: a relay that accepts the op and then never answers (a
 	// silent node or half-open TCP socket) must not pin the caller. Deriving
-	// the timeout inside withRelay gives a retry on a freshly dialed connection
-	// its own budget while still respecting the punch's own context (Close or
-	// caller cancel).
+	// the op timeout inside signalOp gives a retry on a freshly dialed
+	// connection its own budget while keeping caller p.ctx expiry distinct from
+	// an op timeout.
 	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
-		pctx, cancel := context.WithTimeout(p.ctx, punchTimeout)
-		defer cancel()
-		resp, err := p.c.signalOp(rc, pctx, proto.SignalOpPunch, p.c.cfg.Target, req)
+		resp, err := p.c.signalOp(rc, p.ctx, punchTimeout, proto.SignalOpPunch, p.c.cfg.Target, req)
 		if err != nil {
 			return proto.PunchResp{}, err
 		}
@@ -499,9 +504,7 @@ func (p *clientPunch) Close() error { return nil }
 // over the multiplexed `signal` stream.
 func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.RelayResp, error) {
-		rctx, cancel := context.WithTimeout(ctx, relaySignalTimeout)
-		defer cancel()
-		resp, err := c.signalOp(rc, rctx, proto.SignalOpRelay, c.cfg.Target, req)
+		resp, err := c.signalOp(rc, ctx, relaySignalTimeout, proto.SignalOpRelay, c.cfg.Target, req)
 		if err != nil {
 			return proto.RelayResp{}, err
 		}
@@ -677,9 +680,7 @@ func (p *channelPipe) Close() error {
 // `signal` stream.
 func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (proto.ResolveInfo, error) {
-		rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-		defer cancel()
-		resp, err := c.signalOp(rc, rctx, proto.SignalOpResolve, c.cfg.Target, nil)
+		resp, err := c.signalOp(rc, ctx, resolveTimeout, proto.SignalOpResolve, c.cfg.Target, nil)
 		if err != nil {
 			return proto.ResolveInfo{}, err
 		}
