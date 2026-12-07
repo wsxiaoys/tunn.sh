@@ -337,5 +337,69 @@ void main() {
       final resolved = await future;
       expect(resolved?.entry.path, '/home/dev/repo/flutter/docs/guide.md');
     });
+
+    test('cached repo hit does not shadow uncached cwd file', () async {
+      final tree = <String, List<SftpEntry>>{
+        '/home/dev/repo/docs': [_file('/home/dev/repo/docs/guide.md', 'guide.md')],
+        '/home/dev/repo/flutter/docs': [
+          _file('/home/dev/repo/flutter/docs/guide.md', 'guide.md'),
+        ],
+      };
+      final sftp = FakeSftpSession(home: '/home/dev', tree: tree);
+      final cache = TerminalFilesCache(
+        openSftp: () async => sftp,
+        exec: (_) async => const ExecOutput(
+          stdout: '/home/dev/repo\u0000## main\u0000',
+          stderr: '',
+          exitCode: 0,
+        ),
+      );
+      await cache.resolveHome();
+      await cache.loadGitStatus('/home/dev/repo/flutter');
+      // Only cache the repo-root docs folder; leave cwd's docs folder uncached.
+      await cache.loadEntries('/home/dev/repo/docs');
+      sftp.statCalls.clear();
+
+      // Synchronous peek must NOT return the lower-priority cached repo hit.
+      expect(
+        peekResolvedTerminalFilePath(
+          target: const TerminalFilePathTarget(
+            rawPath: 'docs/guide.md',
+            fromOsc8: false,
+          ),
+          filesCache: cache,
+          cwd: '/home/dev/repo/flutter',
+        ),
+        isNull,
+      );
+
+      // Async resolution stats cwd (reusing cached repo without re-stating it)
+      // and returns cwd's file.
+      final resolved = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: 'docs/guide.md',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+        cwd: '/home/dev/repo/flutter',
+      );
+      expect(resolved?.entry.path, '/home/dev/repo/flutter/docs/guide.md');
+      expect(sftp.statCalls, ['/home/dev/repo/flutter/docs/guide.md']);
+
+      // When cwd's file does not exist, it falls back to the cached repo hit
+      // without issuing a second stat for the cached repo path.
+      tree.remove('/home/dev/repo/flutter/docs');
+      sftp.statCalls.clear();
+      final fallback = await resolveTerminalFilePath(
+        target: const TerminalFilePathTarget(
+          rawPath: 'docs/guide.md',
+          fromOsc8: false,
+        ),
+        filesCache: cache,
+        cwd: '/home/dev/repo/flutter',
+      );
+      expect(fallback?.entry.path, '/home/dev/repo/docs/guide.md');
+      expect(sftp.statCalls, ['/home/dev/repo/flutter/docs/guide.md']);
+    });
   });
 }

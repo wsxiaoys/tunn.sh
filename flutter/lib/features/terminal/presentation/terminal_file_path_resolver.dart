@@ -70,9 +70,12 @@ ResolvedTerminalFile _toResolvedFile(
   );
 }
 
-/// Synchronously checks the fresh positive browse cache for [target] across its
-/// candidate paths in priority order (`cwd` before cached git repo root).
+/// Synchronously checks the fresh positive browse cache for [target]'s
+/// highest-priority candidate (`cwd` before cached git repo root).
 ///
+/// Only short-circuits when the #1 priority candidate itself is positively
+/// cached — a cache miss on `cwd` never proves non-existence, so a cached
+/// lower-priority `repo` hit must not shadow an uncached `cwd` file.
 /// Returns `null` on any cache miss, stale entry, root `/`, symlink, or
 /// special file — never proves non-existence.
 ResolvedTerminalFile? peekResolvedTerminalFilePath({
@@ -91,11 +94,12 @@ ResolvedTerminalFile? peekResolvedTerminalFilePath({
     cwd: cwd,
     home: home,
   );
-  for (final candidate in candidates) {
-    final entry = filesCache.peekFreshEntry(candidate);
-    if (entry != null && _isSupportedFileEntry(entry)) {
-      return _toResolvedFile(entry, target, home);
-    }
+  if (candidates.isEmpty) {
+    return null;
+  }
+  final entry = filesCache.peekFreshEntry(candidates.first);
+  if (entry != null && _isSupportedFileEntry(entry)) {
+    return _toResolvedFile(entry, target, home);
   }
   return null;
 }
@@ -103,11 +107,12 @@ ResolvedTerminalFile? peekResolvedTerminalFilePath({
 /// Resolves [target] against the remote session's [cwd], cached git repo root,
 /// or home directory, and confirms existence via [TerminalFilesCache.stat].
 ///
-/// Checks fresh positive browse-cache hits first (0 RTT), then dispatches
-/// `stat` across all candidates in parallel and returns the highest-priority
-/// regular file or directory. Rejects special files (`SftpEntryKind.other`)
-/// and unresolved symlinks. Returns `null` when none of the candidate paths
-/// exist on the remote host.
+/// Short-circuits in 0 RTT only when the highest-priority candidate hits the
+/// fresh positive browse cache; otherwise probes uncached candidates in
+/// parallel (reusing any lower-priority fresh cached hit without a redundant
+/// `stat`) and returns the highest-priority regular file or directory. Rejects
+/// special files (`SftpEntryKind.other`) and unresolved symlinks. Returns
+/// `null` when none of the candidate paths exist on the remote host.
 Future<ResolvedTerminalFile?> resolveTerminalFilePath({
   required TerminalFilePathTarget target,
   required TerminalFilesCache filesCache,
@@ -133,20 +138,25 @@ Future<ResolvedTerminalFile?> resolveTerminalFilePath({
     return null;
   }
 
-  // 0-RTT positive cache fast-path in candidate priority order.
+  // 0-RTT positive cache fast-path is only sound when the #1 priority
+  // candidate itself hits the fresh cache.
+  final firstCached = filesCache.peekFreshEntry(candidates.first);
+  if (firstCached != null && _isSupportedFileEntry(firstCached)) {
+    return _toResolvedFile(firstCached, target, filesCache.peekHome ?? home);
+  }
+
+  // Probe candidates in parallel up to (and including) the first lower-priority
+  // cached hit, preserving priority (`cwd` over cached git repo root) while
+  // avoiding a redundant `stat` on an already-cached fallback.
+  final probes =
+      <Future<({SftpEntry? entry, Object? error, StackTrace? stack})>>[];
   for (final candidate in candidates) {
     final cached = filesCache.peekFreshEntry(candidate);
     if (cached != null && _isSupportedFileEntry(cached)) {
-      return _toResolvedFile(cached, target, filesCache.peekHome);
+      probes.add(Future.value((entry: cached, error: null, stack: null)));
+      break;
     }
-  }
-
-  // Dispatch SFTP stat for all candidates in parallel, preserving candidate
-  // priority (`cwd` over cached git repo root).
-  final results = await Future.wait<
-    ({SftpEntry? entry, Object? error, StackTrace? stack})
-  >([
-    for (final candidate in candidates)
+    probes.add(
       filesCache
           .stat(candidate)
           .then<({SftpEntry? entry, Object? error, StackTrace? stack})>(
@@ -154,7 +164,9 @@ Future<ResolvedTerminalFile?> resolveTerminalFilePath({
             onError: (Object error, StackTrace stack) =>
                 (entry: null, error: error, stack: stack),
           ),
-  ]);
+    );
+  }
+  final results = await Future.wait(probes);
 
   Object? firstError;
   StackTrace? firstStack;
@@ -168,7 +180,7 @@ Future<ResolvedTerminalFile?> resolveTerminalFilePath({
     }
     final entry = result.entry;
     if (entry != null && _isSupportedFileEntry(entry)) {
-      return _toResolvedFile(entry, target, filesCache.peekHome);
+      return _toResolvedFile(entry, target, filesCache.peekHome ?? home);
     }
   }
   if (errorCount == results.length && firstError != null) {
