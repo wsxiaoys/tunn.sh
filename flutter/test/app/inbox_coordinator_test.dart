@@ -364,6 +364,7 @@ void main() {
               ),
             ],
           ),
+          RoomNode(name: 'workstation-b', online: false),
         ],
       );
 
@@ -389,7 +390,7 @@ void main() {
             since: '2026-12-06T11:50:00Z',
             receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2),
           ),
-          // Background alert whose agent already recovered to working
+          // Background alert whose agent already recovered to working on online node
           DeliveredPushAlert(
             id: 'env-bg',
             room: 'room-1',
@@ -400,6 +401,18 @@ void main() {
             msg: 'Build failed',
             since: '2026-12-06T11:45:00Z',
             receivedAt: DateTime.utc(2026, 12, 6, 11, 45, 2),
+          ),
+          // Background alert on an offline node stays unread
+          DeliveredPushAlert(
+            id: 'env-offline',
+            room: 'room-1',
+            node: 'workstation-b',
+            tab: 'tab-off',
+            state: 'error',
+            title: 'Offline worker',
+            msg: 'Timed out',
+            since: '2026-12-06T11:46:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 46, 2),
           ),
         ],
       );
@@ -428,11 +441,16 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       expect(pushService.drainDeliveredAlertsCalls, 1);
-      expect(coordinator.entries, hasLength(2));
+      expect(coordinator.entries, hasLength(3));
       final bg = coordinator.entries.firstWhere((e) => e.tab == 'tab-bg');
-      expect(bg.status, InboxItemStatus.unread);
+      expect(bg.status, InboxItemStatus.read);
+      expect(bg.readAt, baseNow);
       expect(bg.resolvedAt, baseNow);
-      expect(await repo.load('room-1'), hasLength(2));
+      final off = coordinator.entries.firstWhere((e) => e.tab == 'tab-off');
+      expect(off.status, InboxItemStatus.unread);
+      expect(off.resolvedAt, isNull);
+      expect(coordinator.badgeCount, 2);
+      expect(await repo.load('room-1'), hasLength(3));
     });
 
     test('drainDeliveredAlerts auto-marks drained alerts read when terminal is actively viewing that tab', () async {
@@ -444,15 +462,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-viewed',
-                title: 'Viewed tab',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:59:00Z',
-              ),
-            ],
+            online: false,
           ),
         ],
       );
@@ -547,15 +557,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-viewed',
-                title: 'Viewed tab',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:59:00Z',
-              ),
-            ],
+            online: false,
           ),
         ],
       );
@@ -772,15 +774,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-warm',
-                title: 'Recovered worker',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:59:00Z',
-              ),
-            ],
+            online: false,
           ),
         ],
       );
@@ -952,6 +946,7 @@ void main() {
               ),
             ],
           ),
+          RoomNode(name: 'workstation-b', online: false),
         ],
       );
 
@@ -1003,7 +998,7 @@ void main() {
         DeliveredPushAlert(
           id: 'env-other',
           room: 'room-1',
-          node: 'workstation-a',
+          node: 'workstation-b',
           tab: 'tab-2',
           state: 'error',
           title: 'Other error',
@@ -1030,14 +1025,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-skew',
-                title: 'Skew test',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
+            online: false,
           ),
         ],
       );
@@ -1109,19 +1097,7 @@ void main() {
         nodes: [
           RoomNode(
             name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-1',
-                title: 'Worker 1',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 'tab-2',
-                title: 'Worker 2',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
+            online: false,
           ),
         ],
       );
@@ -1480,7 +1456,7 @@ void main() {
       const room = RoomInfo(
         room: 'room-1',
         self: 'dev',
-        nodes: [RoomNode(name: 'workstation-a', online: true)],
+        nodes: [RoomNode(name: 'workstation-a', online: false)],
       );
       final roomController = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -1607,7 +1583,7 @@ void main() {
       const room = RoomInfo(
         room: 'room-1',
         self: 'dev',
-        nodes: [RoomNode(name: 'workstation-a', online: true)],
+        nodes: [RoomNode(name: 'workstation-a', online: false)],
       );
       final roomController = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -1716,7 +1692,7 @@ void main() {
       const room = RoomInfo(
         room: 'room-1',
         self: 'dev',
-        nodes: [RoomNode(name: 'workstation-a', online: true)],
+        nodes: [RoomNode(name: 'workstation-a', online: false)],
       );
       final roomController = RoomController(
         InMemoryRoomRepository(paired: true),
@@ -1797,20 +1773,7 @@ void main() {
       const room = RoomInfo(
         room: 'room-1',
         self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-1',
-                title: 'Resolved worker',
-                status: AgentStatus(state: AgentState.working),
-                since: '2026-12-06T11:55:00Z',
-              ),
-            ],
-          ),
-        ],
+        nodes: [RoomNode(name: 'workstation-a', online: false)],
       );
 
       await repo.save('room-1', [
@@ -1896,8 +1859,8 @@ void main() {
         room: 'room-1',
         self: 'dev',
         nodes: [
-          RoomNode(name: 'workstation-a', online: true),
-          RoomNode(name: 'workstation-b', online: true),
+          RoomNode(name: 'workstation-a', online: false),
+          RoomNode(name: 'workstation-b', online: false),
         ],
       );
       final roomController = RoomController(

@@ -621,18 +621,26 @@ void main() {
       });
 
       expect(pushService.drainDeliveredAlertsCalls, greaterThanOrEqualTo(1));
+      // Node is online and tab-9 already moved on to working -> auto-marked
+      // read so Unread stays clean and badge stays hidden.
+      expect(find.text('All caught up'), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:tab-9')),
+        tester
+            .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
+            .isLabelVisible,
+        isFalse,
+      );
+
+      // History entry is preserved in All with single-state origin pill 'Error'.
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('inbox-item:workstation-a:tab-9'));
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.text('Error')),
         findsOneWidget,
       );
-      expect(find.text('Error · Working'), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('nav-inbox-badge')),
-          matching: find.text('1'),
-        ),
-        findsOneWidget,
-      );
+      expect(find.text('Error · Working'), findsNothing);
     },
   );
 }

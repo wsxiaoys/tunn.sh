@@ -475,11 +475,9 @@ class _InboxEntryRow extends StatelessWidget {
       titleStyle = baseTitleStyle?.copyWith(fontWeight: FontWeight.w600);
     }
 
-    final pillLabel = isLive
-        ? (display.primaryIsBlockedFallback
-              ? 'Blocked'
-              : agentStatusPillLabel(agent.status))
-        : _resolvedPillLabel(item);
+    final pillLabel = display.primaryIsBlockedFallback
+        ? 'Blocked'
+        : agentStatusPillLabel(agent.status);
     final pill = TunnStatusPill(
       label: pillLabel,
       color: pillColor,
@@ -677,30 +675,6 @@ class _InboxEntryRow extends StatelessWidget {
       },
       child: card,
     );
-  }
-
-  static String _resolvedPillLabel(InboxProjectionItem item) {
-    final origin = switch (item.entry.alertState) {
-      AgentState.blocked => 'Blocked',
-      AgentState.error => 'Error',
-      AgentState.done => 'Done',
-      AgentState.working => 'Working',
-      AgentState.idle => 'Idle',
-    };
-    final liveNode = item.liveNode;
-    final String current;
-    if (liveNode == null || !liveNode.online) {
-      current = 'Offline';
-    } else if (item.liveAgent == null) {
-      current = 'Closed';
-    } else {
-      current = switch (item.liveAgent!.state) {
-        AgentState.working => 'Working',
-        AgentState.idle => 'Idle',
-        AgentState.done || AgentState.error || AgentState.blocked => 'Resolved',
-      };
-    }
-    return '$origin · $current';
   }
 }
 
