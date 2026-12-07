@@ -153,6 +153,9 @@ func (herdrMuxer) CaptureScreen(ctx context.Context, _ Query, id string) (string
 // herdrPaneReadParse extracts the captured text from `herdr pane read` output,
 // accepting herdr's JSON envelope (`{"result":{"read":{"text":...}}}` or
 // `{"result":{"text":...}}`), flat JSON (`{"text":...}`), or raw plain text.
+// A JSON envelope with an explicit `result` or `error` field that carries no
+// text (e.g. `text: null` or an error response) returns "" rather than leaking
+// raw JSON onto lock-screen notifications.
 func herdrPaneReadParse(out []byte) string {
 	trimmed := bytes.TrimSpace(out)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
@@ -163,7 +166,8 @@ func herdrPaneReadParse(out []byte) string {
 				} `json:"read"`
 				Text *string `json:"text"`
 			} `json:"result"`
-			Text *string `json:"text"`
+			Error json.RawMessage `json:"error"`
+			Text  *string         `json:"text"`
 		}
 		if json.Unmarshal(trimmed, &got) == nil {
 			if got.Result != nil {
@@ -173,6 +177,10 @@ func herdrPaneReadParse(out []byte) string {
 				if got.Result.Text != nil {
 					return *got.Result.Text
 				}
+				return ""
+			}
+			if len(bytes.TrimSpace(got.Error)) > 0 && !bytes.Equal(bytes.TrimSpace(got.Error), []byte("null")) {
+				return ""
 			}
 			if got.Text != nil {
 				return *got.Text

@@ -1030,7 +1030,6 @@ void main() {
           tab: 'p2',
           alertState: AgentState.error,
           title: 'build',
-          since: '',
           receivedAt: baseNow,
         ),
       ];
@@ -1054,7 +1053,6 @@ void main() {
           tab: 'p2',
           state: 'error',
           snippet: 'exit status 1\nFAIL internal/node',
-          since: '',
           receivedAt: baseNow,
         ),
         DeliveredPushAlert(

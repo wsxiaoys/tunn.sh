@@ -49,8 +49,65 @@ func CleanScreenSnippet(raw string, maxLines, maxBytes int) string {
 		lines = lines[len(lines)-maxLines:]
 	}
 
-	joined := strings.Join(lines, "\n")
+	joined := joinSnippetLinesWithinCap(lines, maxBytes)
 	return truncateSnippetUTF8(joined, maxBytes)
+}
+
+// joinSnippetLinesWithinCap joins lines with "\n". When the combined output
+// exceeds maxBytes across multiple lines, it allocates space via water-filling
+// so short trailing choices (e.g. "❯ 1. Yes", "2. No") stay intact while any
+// single long unwrapped line (e.g. a 300B command) shrinks to fit.
+func joinSnippetLinesWithinCap(lines []string, maxBytes int) string {
+	joined := strings.Join(lines, "\n")
+	if len(joined) <= maxBytes || len(lines) <= 1 {
+		return joined
+	}
+	avail := maxBytes - (len(lines) - 1)
+	if avail < len(lines)*4 {
+		return joined
+	}
+
+	out := make([]string, len(lines))
+	copy(out, lines)
+	fixed := make([]bool, len(out))
+	remainingBytes := avail
+	remainingCount := len(out)
+
+	for remainingCount > 0 {
+		share := remainingBytes / remainingCount
+		progressed := false
+		for i, line := range out {
+			if fixed[i] {
+				continue
+			}
+			if len(line) <= share {
+				fixed[i] = true
+				remainingBytes -= len(line)
+				remainingCount--
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	if remainingCount > 0 {
+		baseCap := remainingBytes / remainingCount
+		extra := remainingBytes % remainingCount
+		for i, line := range out {
+			if fixed[i] {
+				continue
+			}
+			capBytes := baseCap
+			if extra > 0 {
+				capBytes++
+				extra--
+			}
+			out[i] = truncateSnippetUTF8(line, capBytes)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // stripANSI removes 7-bit ESC sequences (CSI, OSC, DCS/SOS/PM/APC, and short
@@ -250,22 +307,64 @@ func isTuiFooterNoise(line string) bool {
 	}
 
 	// Bottom agent status bar lines (e.g. "Opus 4.6 | 42% ctx | ~/repo",
-	// "gpt-5.4 · 85% context left · ~/repo"). Require both a context/token
-	// indicator and a status-bar separator or explicit context-left phrasing so
-	// normal sentences mentioning percentages are never dropped.
+	// "gpt-5.4 · 85% context left · ~/repo", "claude | 42.1k tokens | ~/repo").
+	// Require both a status-bar separator and a context/numeric-token metric
+	// (and no error keywords) so real API/auth errors mentioning "tokens" or
+	// percentages are never dropped.
 	hasStatusSep := strings.Contains(line, " | ") ||
 		strings.Contains(line, " · ") ||
 		strings.Contains(line, " • ")
-	if hasStatusSep && (strings.Contains(lower, "% ctx") ||
+	if hasStatusSep && !hasErrorKeyword(lower) && (strings.Contains(lower, "% ctx") ||
 		strings.Contains(lower, "% context") ||
 		strings.Contains(lower, "% left") ||
-		strings.Contains(lower, "tokens")) {
+		hasNumericTokenMetric(lower)) {
 		return true
 	}
 	if strings.HasPrefix(lower, "context:") && strings.Contains(lower, "%") {
 		return true
 	}
 
+	return false
+}
+
+func hasErrorKeyword(lower string) bool {
+	for _, kw := range []string{"error", "failed", "invalid", "denied", "exceeded", "remaining", "limit", "panic", "fatal"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNumericTokenMetric reports whether lower contains a status-bar token count
+// such as "42.1k tokens", "12,340 tokens", or "8500 tok".
+func hasNumericTokenMetric(lower string) bool {
+	fields := strings.Fields(lower)
+	for i := 1; i < len(fields); i++ {
+		if !strings.HasPrefix(fields[i], "token") {
+			continue
+		}
+		prev := strings.TrimRight(fields[i-1], "km")
+		if prev == "" {
+			continue
+		}
+		hasDigit := false
+		allNum := true
+		for _, r := range prev {
+			if r >= '0' && r <= '9' {
+				hasDigit = true
+				continue
+			}
+			if r == '.' || r == ',' {
+				continue
+			}
+			allNum = false
+			break
+		}
+		if hasDigit && allNum {
+			return true
+		}
+	}
 	return false
 }
 

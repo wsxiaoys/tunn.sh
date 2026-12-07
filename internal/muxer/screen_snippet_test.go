@@ -393,3 +393,91 @@ func TestRexCaptureScreenSingleAndLargeTailWindow(t *testing.T) {
 		t.Errorf("blobOffsets = %v, want [%d]", blobOffsets, wantOffset)
 	}
 }
+
+func TestHerdrPaneReadParseRejectsNullTextAndErrorJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "null text in nested read",
+			in:   `{"result":{"type":"pane_read","read":{"pane_id":"p1","text":null}}}`,
+			want: "",
+		},
+		{
+			name: "omitted text in result",
+			in:   `{"result":{"type":"pane_read","read":{"pane_id":"p1"}}}`,
+			want: "",
+		},
+		{
+			name: "json error envelope",
+			in:   `{"error":{"code":"not_found","message":"pane gone"}}`,
+			want: "",
+		},
+		{
+			name: "valid plain text starting with brace",
+			in:   "{not json at all\n❯ 1. Yes\n",
+			want: "{not json at all\n❯ 1. Yes\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := herdrPaneReadParse([]byte(tc.in)); got != tc.want {
+				t.Errorf("herdrPaneReadParse(%s) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRexTrimPartialLeadingLineMultiByteWithoutNewline(t *testing.T) {
+	// Slice in the middle of a 3-byte Chinese rune ("中" = 0xE4 0xB8 0xAD) with no newline.
+	raw := "中" + "确认部署"
+	mid := raw[1:] // starts on UTF-8 continuation bytes 0xB8 0xAD
+	got := rexTrimPartialLeadingLine(mid)
+	if !utf8.ValidString(got) {
+		t.Fatalf("rexTrimPartialLeadingLine returned invalid UTF-8: %x", []byte(got))
+	}
+	if got != "确认部署" {
+		t.Errorf("got %q, want %q", got, "确认部署")
+	}
+}
+
+func TestCleanScreenSnippetPreservesErrorWithTokensAndLongCommandChoices(t *testing.T) {
+	// Error line containing separator + "tokens" must NOT be mistaken for a status bar.
+	errScreen := "Running request...\nError: 401 | invalid tokens\n"
+	gotErr := CleanScreenSnippet(errScreen, 5, 300)
+	if !strings.Contains(gotErr, "Error: 401 | invalid tokens") {
+		t.Errorf("legitimate token error stripped: %q", gotErr)
+	}
+	// Real status bar with numeric token count IS stripped.
+	statusScreen := "Approve action?\n❯ 1. Yes\nclaude-opus-4-6 | 42.1k tokens | ~/repo\n"
+	gotStatus := CleanScreenSnippet(statusScreen, 5, 300)
+	if strings.Contains(gotStatus, "42.1k tokens") {
+		t.Errorf("status bar not stripped: %q", gotStatus)
+	}
+	if !strings.Contains(gotStatus, "1. Yes") {
+		t.Errorf("expected prompt preserved: %q", gotStatus)
+	}
+
+	// Very long unwrapped command on line 1 must not crowd out trailing choices.
+	longCmd := "Bash: curl -X POST https://api.example.com/v1/deployments " + strings.Repeat("--header 'X-Meta: value' ", 15)
+	menu := strings.Join([]string{
+		longCmd,
+		"❯ 1. Yes",
+		"2. Yes, allow during this session",
+		"3. No, tell Claude what to do",
+	}, "\n")
+	gotMenu := CleanScreenSnippet(menu, 5, 300)
+	if len(gotMenu) > 300 {
+		t.Fatalf("len(gotMenu) = %d > 300", len(gotMenu))
+	}
+	if !utf8.ValidString(gotMenu) {
+		t.Fatalf("gotMenu is invalid UTF-8")
+	}
+	for _, want := range []string{"Bash: curl", "1. Yes", "2. Yes, allow during this session", "3. No, tell Claude what to do"} {
+		if !strings.Contains(gotMenu, want) {
+			t.Errorf("gotMenu missing %q:\n%s", want, gotMenu)
+		}
+	}
+}

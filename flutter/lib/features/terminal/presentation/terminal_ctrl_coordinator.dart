@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';

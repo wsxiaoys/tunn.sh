@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:conduit/app/app_shell.dart';
-import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
@@ -878,7 +877,7 @@ void main() {
     testWidgets(
       'TerminalSwitchingOverlay renders Last snapshot preview card when provided and hides it when absent',
       (tester) async {
-        final fixedNow = DateTime.utc(2026, 12, 5, 12, 0, 0);
+        final fixedNow = DateTime.utc(2026, 12, 5, 12);
         const snippet =
             'Bash: git push origin main\n❯ 1. Yes\n2. Allow during this session';
 
