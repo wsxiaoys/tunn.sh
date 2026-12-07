@@ -231,6 +231,32 @@ void main() {
       );
     });
 
+    test('features/push/ never depends on features/terminal/', () {
+      final violations = <String>[];
+
+      for (final file in libFiles) {
+        if (!file.startsWith('features/push/')) {
+          continue;
+        }
+        for (final directive in directivesByFile[file]!) {
+          final target = directive.internalPath;
+          if (target != null && target.startsWith('features/terminal/')) {
+            violations.add(
+              '  $file -> $target (${directive.kind} \'${directive.rawUri}\')',
+            );
+          }
+        }
+      }
+
+      expect(
+        violations,
+        isEmpty,
+        reason:
+            'features/push/ must never depend on features/terminal/:\n'
+            '${violations.join('\n')}',
+      );
+    });
+
     test('cross-feature dependency graph is strictly acyclic (DAG)', () {
       final featureGraph = <String, Set<String>>{};
       final fileEdgesByFeaturePair =

@@ -1,6 +1,7 @@
 package tunn_test
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -9,22 +10,44 @@ import (
 // deps lists the packages a command links.
 func deps(t *testing.T, pkg string) []string {
 	t.Helper()
-	out, err := exec.Command("go", "list", "-deps", pkg).Output()
+	return depsWithEnv(t, pkg)
+}
+
+// depsWithEnv lists the packages a target links under extra environment variables.
+func depsWithEnv(t *testing.T, pkg string, extraEnv ...string) []string {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-deps", pkg)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	return strings.Fields(string(out))
 }
 
+func matchesBadDep(dep, bad string) bool {
+	return dep == bad || strings.HasPrefix(dep, bad+"/") || (strings.HasSuffix(bad, "/") && strings.HasPrefix(dep, bad))
+}
+
 // The node client stays small and static: no server-side state. It does link
 // the Charm stack for the install picker (`tunn connect`), and coder/websocket
 // for the rex provider's local control/data streams to the rex server.
 func TestClientDeps(t *testing.T) {
+	bad := []string{
+		"tunn.sh/internal/mesh",
+		"tunn.sh/internal/store",
+		"tunn.sh/internal/server",
+		"tunn.sh/internal/edgehttp",
+		"tunn.sh/internal/tui",
+		"tunn.sh/internal/pair",
+		"tunn.sh/internal/push",
+		"github.com/redis/go-redis",
+	}
 	for _, d := range deps(t, "./cmd/tunn") {
-		for _, bad := range []string{"tunn.sh/internal/mesh", "tunn.sh/internal/store", "tunn.sh/internal/server",
-			"tunn.sh/internal/edgehttp", "tunn.sh/internal/tui", "tunn.sh/internal/pair",
-			"github.com/redis/go-redis"} {
-			if d == bad || strings.HasPrefix(d, bad+"/") || (strings.HasSuffix(bad, "/") && strings.HasPrefix(d, bad)) {
+		for _, b := range bad {
+			if matchesBadDep(d, b) {
 				t.Errorf("cmd/tunn links %s", d)
 			}
 		}
@@ -41,7 +64,7 @@ func TestNodeDeps(t *testing.T) {
 	for _, pkg := range []string{"./internal/node", "./internal/muxer"} {
 		for _, d := range deps(t, pkg) {
 			for _, b := range bad {
-				if d == b || strings.HasPrefix(d, b+"/") || (strings.HasSuffix(b, "/") && strings.HasPrefix(d, b)) {
+				if matchesBadDep(d, b) {
 					t.Errorf("%s links %s", pkg, d)
 				}
 			}
@@ -60,6 +83,7 @@ func TestLibtunnDeps(t *testing.T) {
 		"tunn.sh/internal/edgehttp",
 		"tunn.sh/internal/tui",
 		"tunn.sh/internal/pair",
+		"tunn.sh/internal/push",
 		"tunn.sh/internal/node",
 		"tunn.sh/internal/muxer",
 		"tunn.sh/internal/selfupdate",
@@ -72,7 +96,7 @@ func TestLibtunnDeps(t *testing.T) {
 	}
 	for _, d := range deps(t, "./cmd/libtunn") {
 		for _, b := range bad {
-			if d == b || strings.HasPrefix(d, b+"/") || (strings.HasSuffix(b, "/") && strings.HasPrefix(d, b)) {
+			if matchesBadDep(d, b) {
 				t.Errorf("cmd/libtunn links %s", d)
 			}
 		}
@@ -89,22 +113,35 @@ func TestDialDeps(t *testing.T) {
 	}
 	for _, d := range deps(t, "./internal/dial") {
 		for _, b := range bad {
-			if d == b || strings.HasPrefix(d, b+"/") {
+			if matchesBadDep(d, b) {
 				t.Errorf("internal/dial links %s", d)
 			}
 		}
 	}
 }
 
-// proto, relayproto, resume, diag, netmon and usersvc are dependency-free
-// (standard library only); netmon additionally uses netiface, itself
-// stdlib-only.
+// proto, relayproto, resume, diag, netmon, usersvc, and naming are
+// dependency-free (standard library only); netmon additionally uses netiface,
+// itself stdlib-only.
 func TestProtoStdlibOnly(t *testing.T) {
-	pkgs := []string{"./internal/proto", "./internal/relayproto", "./internal/resume", "./internal/diag", "./internal/netmon", "./internal/usersvc"}
+	pkgs := []string{
+		"./internal/proto",
+		"./internal/relayproto",
+		"./internal/resume",
+		"./internal/diag",
+		"./internal/netmon",
+		"./internal/usersvc",
+		"./internal/naming",
+	}
 	allowed := []string{
-		"tunn.sh/internal/proto", "tunn.sh/internal/relayproto", "tunn.sh/internal/resume",
-		"tunn.sh/internal/diag", "tunn.sh/internal/netmon", "tunn.sh/internal/netiface",
+		"tunn.sh/internal/proto",
+		"tunn.sh/internal/relayproto",
+		"tunn.sh/internal/resume",
+		"tunn.sh/internal/diag",
+		"tunn.sh/internal/netmon",
+		"tunn.sh/internal/netiface",
 		"tunn.sh/internal/usersvc",
+		"tunn.sh/internal/naming",
 	}
 	for _, pkg := range pkgs {
 		for _, d := range deps(t, pkg) {
@@ -115,6 +152,75 @@ func TestProtoStdlibOnly(t *testing.T) {
 				continue
 			}
 			t.Errorf("%s links %s", pkg, d)
+		}
+	}
+}
+
+// Server-side subsystems keep clean layering: internal/push does not depend on
+// mesh, server, edgehttp, TUI, node, muxer, or dial; internal/mesh does not
+// depend on server, edgehttp, TUI, node, muxer, or dial.
+func TestServerBoundaryDeps(t *testing.T) {
+	cases := []struct {
+		pkg string
+		bad []string
+	}{
+		{
+			pkg: "./internal/push",
+			bad: []string{
+				"tunn.sh/internal/mesh",
+				"tunn.sh/internal/server",
+				"tunn.sh/internal/edgehttp",
+				"tunn.sh/internal/tui",
+				"tunn.sh/internal/node",
+				"tunn.sh/internal/muxer",
+				"tunn.sh/internal/dial",
+			},
+		},
+		{
+			pkg: "./internal/mesh",
+			bad: []string{
+				"tunn.sh/internal/server",
+				"tunn.sh/internal/edgehttp",
+				"tunn.sh/internal/tui",
+				"tunn.sh/internal/node",
+				"tunn.sh/internal/muxer",
+				"tunn.sh/internal/dial",
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, d := range deps(t, tc.pkg) {
+			for _, b := range tc.bad {
+				if matchesBadDep(d, b) {
+					t.Errorf("%s links %s", tc.pkg, d)
+				}
+			}
+		}
+	}
+}
+
+// The Windows caller-only build of cmd/tunn stays lean: no node daemon/muxers,
+// no server-side state, no Redis, and no TUI/Charm stack.
+func TestWindowsClientDeps(t *testing.T) {
+	bad := []string{
+		"tunn.sh/internal/node",
+		"tunn.sh/internal/muxer",
+		"tunn.sh/internal/mesh",
+		"tunn.sh/internal/store",
+		"tunn.sh/internal/server",
+		"tunn.sh/internal/edgehttp",
+		"tunn.sh/internal/tui",
+		"tunn.sh/internal/pair",
+		"tunn.sh/internal/push",
+		"github.com/redis/go-redis",
+		"charm.land/",
+		"github.com/charmbracelet/",
+	}
+	for _, d := range depsWithEnv(t, "./cmd/tunn", "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0") {
+		for _, b := range bad {
+			if matchesBadDep(d, b) {
+				t.Errorf("cmd/tunn (windows/amd64) links %s", d)
+			}
 		}
 	}
 }
