@@ -1,5 +1,5 @@
 import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
+import 'package:conduit/core/domain/delivered_push_alert.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 
 export 'package:conduit/core/domain/agent_display.dart'
