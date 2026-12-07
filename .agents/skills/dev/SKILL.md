@@ -26,9 +26,9 @@ design answers into the repo docs (plan / BACKLOG), not just chat.
 
 ## 2. Milestone — only when it is milestone-sized
 
-For a feature or design that needs alignment, write `docs/dev/PLAN-M<n>.md`
+For a feature or design that needs alignment, write `docs/dev/PLAN-<name>.md`
 (status · one-liner · why · scope · design · phases · open questions ·
-decisions); `docs/dev/archive/PLAN-M*.md` shows the shape.
+decisions), and remove it once shipped (git history keeps the record).
 
 For a **minor, self-contained change**, skip the milestone and go straight to a
 worktree + PR.
