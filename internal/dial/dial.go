@@ -14,8 +14,11 @@
 //  2. race — dial the candidates over QUIC on the caller's own UDP socket
 //     (shared with STUN and the punch probes, so LAN and WAN use the same NAT
 //     mapping). Stage 1 races the node's host (LAN) candidates with a short
-//     head start; stage 2, only when both ends are non-symmetric and have a
-//     srflx, sprays punch probes and races the srflx (WAN) candidates; stage 3
+//     head start; stage 2 races the srflx (WAN) candidates whenever the node
+//     advertises any and the caller has a srflx mapping of its own or is itself
+//     symmetric — a symmetric caller has no mapping to offer, so it sprays
+//     probes at the node's endpoint-independent mapping instead, which works
+//     only when the node does not filter by source port; stage 3
 //     asks the relay for in-room peer relays (`ssh <relay> relay <target>`) and
 //     races the top ones, which splice the caller to the node without the
 //     relay's data plane seeing a byte; the `ssh -W` relay fallback starts once
@@ -57,8 +60,9 @@ import (
 const DefaultHeadStart = 150 * time.Millisecond
 
 // DefaultWanWindow is how long WAN punching gets (spray + QUIC) before the
-// relay fallback starts. It is only spent when both ends are punchable; a
-// symmetric NAT skips it entirely.
+// relay fallback starts. It is only spent when the TARGET node advertises srflx
+// candidates — a symmetric node advertises none and skips the stage entirely —
+// while a symmetric CALLER still spends it against a cone node.
 const DefaultWanWindow = 700 * time.Millisecond
 
 // DefaultPeerRelayWindow is how long the in-room peer-relay stage gets (dial the
