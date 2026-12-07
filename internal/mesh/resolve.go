@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/store"
 )
 
@@ -54,7 +55,7 @@ func TargetHost(name string) string { return name + TargetSuffix }
 func ParseTarget(host string) (name string, err error) {
 	host = strings.ToLower(host)
 	name = strings.TrimSuffix(host, TargetSuffix)
-	if !store.ValidName(name) {
+	if !naming.ValidName(name) {
 		return "", fmt.Errorf("%q: %w", host, ErrBadTarget)
 	}
 	return name, nil

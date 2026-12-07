@@ -37,7 +37,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/env"
-	"tunn.sh/internal/store"
+	"tunn.sh/internal/naming"
 )
 
 // SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
@@ -708,7 +708,7 @@ func tunnNode(host string) (string, bool) {
 		return "", false
 	}
 	name := strings.TrimSuffix(host, tunnSuffix)
-	if !store.ValidName(name) {
+	if !naming.ValidName(name) {
 		return "", false
 	}
 	return name, true

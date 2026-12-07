@@ -24,6 +24,8 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/naming"
 )
 
 // Errors returned by Store.
@@ -395,7 +397,7 @@ func (s *Local) AddMember(roomID, keyLine, name string, a Access) (Member, error
 		return Member{}, err
 	}
 	auto := name == ""
-	if !auto && !ValidName(name) {
+	if !auto && !naming.ValidName(name) {
 		return Member{}, ErrBadName
 	}
 	a, ok := a.valid()
@@ -436,7 +438,7 @@ func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
 	if err != nil {
 		return Member{}, err
 	}
-	base := NormalizeName(label)
+	base := naming.NormalizeName(label)
 	if base == "" {
 		base = "app"
 	}
@@ -468,7 +470,7 @@ func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
 // a node nor a device is refused (use RemoveMember); the room must keep at
 // least one device. A changed name is no longer automatic.
 func (s *Local) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
-	if !ValidName(newName) {
+	if !naming.ValidName(newName) {
 		return Member{}, ErrBadName
 	}
 	a, ok := a.valid()

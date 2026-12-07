@@ -27,6 +27,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/store"
 )
@@ -166,7 +167,7 @@ func New(m *mesh.Mesh, roomID, self, sshCmd string) Model {
 	}
 	md.inputs[fieldKey].Placeholder = "ssh-ed25519 AAAA… user@host"
 	md.inputs[fieldName].Placeholder = "derived from the key comment or hostname"
-	md.inputs[fieldName].CharLimit = store.MaxName
+	md.inputs[fieldName].CharLimit = naming.MaxName
 	md.noteIn = textarea.New()
 	md.noteIn.Prompt = ""
 	md.noteIn.ShowLineNumbers = false

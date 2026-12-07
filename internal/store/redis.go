@@ -14,6 +14,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"tunn.sh/internal/naming"
 	"tunn.sh/internal/redisretry"
 )
 
@@ -413,7 +414,7 @@ func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error
 		return Member{}, err
 	}
 	auto := name == ""
-	if !auto && !ValidName(name) {
+	if !auto && !naming.ValidName(name) {
 		return Member{}, ErrBadName
 	}
 	a, ok := a.valid()
@@ -457,7 +458,7 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 	if err != nil {
 		return Member{}, err
 	}
-	base := NormalizeName(label)
+	base := naming.NormalizeName(label)
 	if base == "" {
 		base = "app"
 	}
@@ -492,7 +493,7 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 // a node nor a device is refused (use RemoveMember); the room must keep at
 // least one device. A changed name is no longer automatic.
 func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
-	if !ValidName(newName) {
+	if !naming.ValidName(newName) {
 		return Member{}, ErrBadName
 	}
 	a, ok := a.valid()
