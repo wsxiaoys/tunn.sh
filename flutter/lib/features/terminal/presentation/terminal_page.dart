@@ -600,7 +600,6 @@ class _TerminalPageState extends State<TerminalPage> {
               activeSession.sendKey(TerminalKey.enter);
             });
           },
-          onSendEnter: () => activeSession.sendKey(TerminalKey.enter),
           // Insert without Enter: raw text, no trailing CR, so it can
           // be completed before submitting (Web mobile's button).
           onInsert: activeSession.sendText,
@@ -777,7 +776,6 @@ class _ComposeInputBar extends StatefulWidget {
     required this.brightness,
     required this.controller,
     required this.onSend,
-    required this.onSendEnter,
     required this.onInsert,
     required this.modifiersArmed,
     required this.onModifierChord,
@@ -792,9 +790,6 @@ class _ComposeInputBar extends StatefulWidget {
 
   /// Submits [text] as a line: the caller appends Enter.
   final ValueChanged<String> onSend;
-
-  /// Sends a bare Enter key without summoning the soft keyboard.
-  final VoidCallback onSendEnter;
 
   /// Sends [text] verbatim with no trailing Enter so it can be completed first
   /// (Web mobile's "Insert without Enter").
@@ -824,15 +819,10 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
     final text = widget.controller.text.replaceAll(RegExp(r'[\r\n]'), '');
     widget.controller.clear();
     if (text.isEmpty) {
-      widget.onSendEnter();
       return;
     }
     widget.onSend(text);
     _focusNode.requestFocus();
-  }
-
-  void _sendEnter() {
-    widget.onSendEnter();
   }
 
   void _insert() {
@@ -941,13 +931,9 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
                       onPressed: value.text.trim().isEmpty ? null : _insert,
                     ),
                     IconButton(
-                      icon: Icon(
-                        isEmpty
-                            ? Icons.keyboard_return_rounded
-                            : Icons.send_rounded,
-                      ),
-                      tooltip: isEmpty ? 'Enter' : 'Send',
-                      onPressed: isEmpty ? _sendEnter : _send,
+                      icon: const Icon(Icons.send_rounded),
+                      tooltip: 'Send',
+                      onPressed: isEmpty ? null : _send,
                     ),
                   ],
                 );
