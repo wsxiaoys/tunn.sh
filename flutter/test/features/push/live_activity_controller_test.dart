@@ -30,6 +30,35 @@ class _MutableRoomClient implements RoomClient {
   }) async => room;
 }
 
+class _GatedPushService extends FakePushService {
+  _GatedPushService({super.status});
+
+  int isSupportedCalls = 0;
+  Completer<bool>? isSupportedGate;
+  Completer<PushStatus>? getStatusGate;
+
+  @override
+  Future<bool> isLiveActivitySupported() async {
+    isSupportedCalls += 1;
+    final gate = isSupportedGate;
+    if (gate != null) {
+      isSupportedGate = null;
+      return gate.future;
+    }
+    return super.isLiveActivitySupported();
+  }
+
+  @override
+  Future<PushStatus> getStatus() async {
+    final gate = getStatusGate;
+    if (gate != null) {
+      getStatusGate = null;
+      return gate.future;
+    }
+    return super.getStatus();
+  }
+}
+
 RoomIdentity _makeIdentity() {
   final generated = const Dartssh2SshKeyService().generateEd25519(
     comment: 'tunn-mobile',
@@ -508,6 +537,104 @@ void main() {
       expect(isInboxDeepLink('tunn://inbox'), isTrue);
       expect(isInboxDeepLink('TUNN://INBOX'), isTrue);
       expect(isInboxDeepLink('https://tunn.sh'), isFalse);
+    });
+
+    test('concurrent load() calls share one in-flight future and do not clobber setEnabled', () async {
+      final gatedPush = _GatedPushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'ios',
+          env: 'prod',
+        ),
+      );
+      final supportGate = Completer<bool>();
+      gatedPush.isSupportedGate = supportGate;
+
+      final gatedController = LiveActivityController(
+        pushService: gatedPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        kvStore: kvStore,
+      );
+      addTearDown(() {
+        gatedController.dispose();
+        gatedPush.dispose();
+      });
+
+      await roomController.init();
+
+      final loadA = gatedController.load();
+      final loadB = gatedController.load();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(gatedPush.isSupportedCalls, 1);
+
+      // User toggles enabled while initial load() is still awaiting native support.
+      final toggleFuture = gatedController.setEnabled(true);
+      supportGate.complete(true);
+      await Future.wait([loadA, loadB, toggleFuture]);
+
+      expect(gatedPush.isSupportedCalls, 1);
+      expect(gatedController.isEnabled, isTrue);
+      expect(gatedPush.liveActivityEnabledCalls, [true]);
+      expect(relayCmds, ['push live --enabled=true --platform ios --env prod']);
+    });
+
+    test('setEnabled(true) racing with handleClearIdentity never re-enables native or relay', () async {
+      final gatedPush = _GatedPushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'ios',
+          env: 'prod',
+        ),
+      );
+      final gatedController = LiveActivityController(
+        pushService: gatedPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        kvStore: kvStore,
+      );
+      addTearDown(() {
+        gatedController.dispose();
+        gatedPush.dispose();
+      });
+
+      await roomController.init();
+      await gatedController.load();
+      gatedPush.liveActivityEnabledCalls.clear();
+      gatedPush.endedLiveActivities.clear();
+      relayCmds.clear();
+
+      // Pause setEnabled(true) inside _refreshPlatformStatus().
+      final statusGate = Completer<PushStatus>();
+      gatedPush.getStatusGate = statusGate;
+
+      final enableFuture = gatedController.setEnabled(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(gatedController.isUpdating, isTrue);
+
+      // Unpair interrupts the in-flight setEnabled(true).
+      await gatedController.handleClearIdentity(identity, repo.relay);
+      expect(gatedController.isEnabled, isFalse);
+      expect(gatedController.isUpdating, isFalse);
+
+      // Resume the stale getStatus() call from setEnabled(true).
+      statusGate.complete(
+        const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'ios',
+          env: 'prod',
+        ),
+      );
+      await enableFuture;
+
+      expect(gatedController.isEnabled, isFalse);
+      expect(gatedController.isUpdating, isFalse);
+      // Native must NEVER receive setLiveActivityEnabled(true) or active counts.
+      expect(gatedPush.liveActivityEnabledCalls, [false]);
+      expect(gatedPush.syncedLiveActivityCounts, isEmpty);
+      expect(gatedPush.endedLiveActivities, [true]);
+      expect(relayCmds, ['push live --enabled=false']);
     });
   });
 

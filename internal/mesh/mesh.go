@@ -362,7 +362,7 @@ func (m *Mesh) handleAlert(n *Node, env *proto.AlertEnvelope) {
 			continue
 		}
 		ep, found, err := reg.GetPushEndpoint(fp)
-		if err != nil || !found {
+		if err != nil || !found || ep.Token == "" {
 			continue
 		}
 		trimmed := &proto.AlertEnvelope{
@@ -410,7 +410,7 @@ func (m *Mesh) handleAlertDismiss(n *Node, d *proto.AlertDismiss) {
 			continue
 		}
 		ep, found, err := reg.GetPushEndpoint(fp)
-		if err != nil || !found {
+		if err != nil || !found || ep.Token == "" {
 			continue
 		}
 		m.Push.EnqueueDismiss(push.Endpoint{

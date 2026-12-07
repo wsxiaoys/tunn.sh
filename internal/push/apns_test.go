@@ -1288,4 +1288,25 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 			t.Fatal("alert starved by exhausted live bucket")
 		}
 	}
+
+	// Empty token is rejected cleanly by Enqueue, EnqueueDismiss, and EnqueueLive
+	// without allocating rate limiters under "".
+	emptyEP := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "", Room: "r1"}
+	if s2.Enqueue(emptyEP, env) {
+		t.Fatal("Enqueue accepted empty token")
+	}
+	if s2.EnqueueDismiss(emptyEP, &proto.AlertDismiss{ID: "a1", Sig: "sig"}) {
+		t.Fatal("EnqueueDismiss accepted empty token")
+	}
+	if s2.EnqueueLive(emptyEP, LiveSummary{Event: LiveEventUpdate, Working: 1}) {
+		t.Fatal("EnqueueLive accepted empty token")
+	}
+	s2.mu.Lock()
+	_, hasEmptyAlertLim := s2.limiters[""]
+	_, hasEmptyDismissLim := s2.dismissLimiters[""]
+	_, hasEmptyLiveLim := s2.liveLimiters[""]
+	s2.mu.Unlock()
+	if hasEmptyAlertLim || hasEmptyDismissLim || hasEmptyLiveLim {
+		t.Fatalf("empty token created limiter entries: alert=%v dismiss=%v live=%v", hasEmptyAlertLim, hasEmptyDismissLim, hasEmptyLiveLim)
+	}
 }

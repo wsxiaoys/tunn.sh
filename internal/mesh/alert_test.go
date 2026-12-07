@@ -595,3 +595,106 @@ func TestAlertDismissFanOutMixedPlatformsRouter(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestAlertAndDismissSkipEmptyDeviceToken(t *testing.T) {
+	f := newRedisFleet(t)
+	m := f.edge(t, "edge-a")
+	reg := m.Store.(store.PushRegistry)
+
+	prov := newFakePushProvider()
+	m.Push = push.NewSender(prov, reg, push.SenderOptions{Workers: 2, QueueSize: 16})
+	t.Cleanup(m.Push.Close)
+
+	nodeKey := newKey(t)
+	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	liveOnlyApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	regApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-registered")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// App enabled Live Activity before calling `push register`: Token is "".
+	if err := reg.PutPushEndpoint(store.PushEndpoint{
+		FP:             liveOnlyApp.Fingerprint(),
+		RoomID:         f.room,
+		Platform:       "ios",
+		Env:            "prod",
+		Token:          "",
+		LiveEnabled:    true,
+		LiveStartToken: "aabbccdd",
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutPushEndpoint(store.PushEndpoint{
+		FP:        regApp.Fingerprint(),
+		RoomID:    f.room,
+		Platform:  "ios",
+		Env:       "prod",
+		Token:     "deadbeef01",
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fn := connectHello(t, m, nodeKey, proto.Msg{
+		Type:     proto.TypeHello,
+		HostKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey",
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	waitFor(t, "gpu online", func() bool { return len(m.Online(f.room)) == 1 })
+
+	if err := fn.ctrl.Send(proto.Msg{
+		Type: proto.TypeAlert,
+		Alert: &proto.AlertEnvelope{
+			ID:  "alert-empty-tok",
+			CT:  "Y2lwaGVydGV4dA==",
+			Sig: "c2ln",
+			Keys: map[string]string{
+				liveOnlyApp.Fingerprint(): "dek-live-only",
+				regApp.Fingerprint():      "dek-reg",
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rec := <-prov.ch:
+		if rec.ep.FP != regApp.Fingerprint() || rec.ep.Token != "deadbeef01" {
+			t.Fatalf("unexpected alert push: %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for registered app alert")
+	}
+	select {
+	case extra := <-prov.ch:
+		t.Fatalf("empty-token endpoint unexpectedly received alert: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if err := fn.ctrl.Send(proto.Msg{
+		Type:    proto.TypeAlertDismiss,
+		Dismiss: &proto.AlertDismiss{ID: "alert-empty-tok", Sig: "c2ln"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rec := <-prov.dismissCh:
+		if rec.ep.FP != regApp.Fingerprint() || rec.ep.Token != "deadbeef01" {
+			t.Fatalf("unexpected dismiss push: %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for registered app dismiss")
+	}
+	select {
+	case extra := <-prov.dismissCh:
+		t.Fatalf("empty-token endpoint unexpectedly received dismiss: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

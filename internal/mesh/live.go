@@ -114,8 +114,16 @@ func (m *Mesh) SyncLive(roomID string) {
 
 // ClearLiveSubscriber forgets cached live-dispatch state for one app
 // fingerprint in roomID (e.g. after `push live --enabled=false` or
-// `push unregister`), so a future opt-in starts cleanly.
+// `push unregister`) locally and notifies peer edges over Redis to clear their
+// cached state and re-sync TypeKeys{LiveCounts}.
 func (m *Mesh) ClearLiveSubscriber(roomID, fp string) {
+	m.clearLocalLiveSubscriber(roomID, fp)
+	if m != nil && roomID != "" {
+		m.events.liveChanged(roomID, fp)
+	}
+}
+
+func (m *Mesh) clearLocalLiveSubscriber(roomID, fp string) {
 	if m == nil || roomID == "" || fp == "" {
 		return
 	}
@@ -259,8 +267,11 @@ func (m *Mesh) flushLive(roomID string) {
 	}
 
 	var agg liveCounts
+	reportedCounts := false
 	if len(nodeKeys) > 0 {
-		for _, c := range m.nodes.agentCounts(nodeKeys) {
+		countsByNode := m.nodes.agentCounts(nodeKeys)
+		reportedCounts = len(countsByNode) > 0
+		for _, c := range countsByNode {
 			agg.working += int(c.Working)
 			agg.blocked += int(c.Blocked)
 			agg.error += int(c.Error)
@@ -285,7 +296,7 @@ func (m *Mesh) flushLive(roomID string) {
 			continue
 		}
 		if !found || !ep.LiveEnabled {
-			m.ClearLiveSubscriber(roomID, fp)
+			m.clearLocalLiveSubscriber(roomID, fp)
 			continue
 		}
 		keepFPs[fp] = true
@@ -364,7 +375,11 @@ func (m *Mesh) flushLive(roomID string) {
 				}
 			} else {
 				if ep.LiveUpdateToken != "" {
-					shouldEnd := !hasPrev || prev.active || ep.LiveUpdateToken != prev.updateToken
+					// Avoid firing LiveEventEnd to a brand-new subscriber before
+					// online nodes have responded to TypeKeys{LiveCounts: true}
+					// with their first non-nil Counts snapshot.
+					shouldEnd := (hasPrev && prev.active) ||
+						(reportedCounts && (!hasPrev || ep.LiveUpdateToken != prev.updateToken))
 					if !shouldEnd {
 						continue
 					}

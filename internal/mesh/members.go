@@ -146,9 +146,11 @@ func (m *Mesh) HasLiveSubscriber(roomID string) bool {
 }
 
 // SyncKeys pushes the room's current authorized caller keys and LiveCounts
-// flag to every node of roomID held by this edge.
+// flag to every node of roomID held by this edge, and broadcasts a room-scoped
+// live event on Redis so peer edges re-sync their nodes too.
 func (m *Mesh) SyncKeys(roomID string) {
 	m.syncKeys(roomID)
+	m.events.liveChanged(roomID, "")
 }
 
 func (m *Mesh) syncKeys(roomID string) {

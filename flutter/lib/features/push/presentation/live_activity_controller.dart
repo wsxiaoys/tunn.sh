@@ -51,9 +51,11 @@ class LiveActivityController extends ChangeNotifier {
   StreamSubscription<String>? _deepLinkSub;
 
   bool _loaded = false;
+  Future<void>? _loadFuture;
   bool _isSupported = false;
   bool _enabled = false;
   bool _updating = false;
+  int _mutationEpoch = 0;
   bool _disposed = false;
   bool _initialDeepLinkChecked = false;
 
@@ -101,39 +103,58 @@ class LiveActivityController extends ChangeNotifier {
 
   /// Loads persisted preference, checks platform support, syncs native state,
   /// and consumes any cold-launch deep link.
-  Future<void> load() async {
-    if (_disposed || _loaded) return;
+  ///
+  /// Concurrent calls share a single in-flight future so startup callers (such
+  /// as `main.dart` and `AppShell`) never duplicate native queries or clobber
+  /// an intervening toggle/unpair mutation.
+  Future<void> load() {
+    if (_disposed || _loaded) return Future<void>.value();
+    return _loadFuture ??= _performLoad();
+  }
 
-    final rawPref = await _kvStore.read(liveActivityEnabledKvKey);
-    if (_disposed) return;
-    _enabled = rawPref == 'true';
-
+  Future<void> _performLoad() async {
+    final loadEpoch = _mutationEpoch;
     try {
-      _isSupported = await _pushService.isLiveActivitySupported();
-    } catch (error) {
-      debugPrint('live_activity: isLiveActivitySupported failed: $error');
-      _isSupported = false;
-    }
-    if (_disposed) return;
+      final rawPref = await _kvStore.read(liveActivityEnabledKvKey);
+      if (_disposed) return;
+      if (loadEpoch == _mutationEpoch) {
+        _enabled = rawPref == 'true';
+      }
 
-    await _refreshPlatformStatus();
-    if (_disposed) return;
-
-    _loaded = true;
-    _notify();
-
-    unawaited(_checkInitialDeepLink());
-
-    if (_isSupported) {
       try {
-        await _pushService.setLiveActivityEnabled(_enabled);
+        _isSupported = await _pushService.isLiveActivitySupported();
       } catch (error) {
-        debugPrint('live_activity: setLiveActivityEnabled failed: $error');
+        debugPrint('live_activity: isLiveActivitySupported failed: $error');
+        _isSupported = false;
       }
-      if (!_disposed && _enabled && _isPaired) {
-        await _syncRelay(force: false);
-        _syncRoomCounts();
+      if (_disposed) return;
+
+      await _refreshPlatformStatus();
+      if (_disposed) return;
+
+      _loaded = true;
+      _notify();
+
+      unawaited(_checkInitialDeepLink());
+
+      if (_isSupported && loadEpoch == _mutationEpoch) {
+        try {
+          await _pushService.setLiveActivityEnabled(_enabled);
+        } catch (error) {
+          debugPrint('live_activity: setLiveActivityEnabled failed: $error');
+        }
+        if (!_disposed &&
+            loadEpoch == _mutationEpoch &&
+            _enabled &&
+            _isPaired) {
+          await _syncRelay(force: false);
+          if (!_disposed && loadEpoch == _mutationEpoch) {
+            _syncRoomCounts();
+          }
+        }
       }
+    } finally {
+      _loadFuture = null;
     }
   }
 
@@ -168,6 +189,7 @@ class LiveActivityController extends ChangeNotifier {
     if (_disposed) return;
     if (_enabled == enabled && !_updating) return;
 
+    final epoch = ++_mutationEpoch;
     _enabled = enabled;
     _updating = true;
     _notify();
@@ -180,7 +202,7 @@ class LiveActivityController extends ChangeNotifier {
     } catch (error) {
       debugPrint('live_activity: kv write failed: $error');
     }
-    if (_disposed) return;
+    if (_disposed || epoch != _mutationEpoch) return;
 
     if (!enabled) {
       _wasActive = false;
@@ -192,11 +214,13 @@ class LiveActivityController extends ChangeNotifier {
       } catch (error) {
         debugPrint('live_activity: endLiveActivity failed: $error');
       }
+      if (_disposed || epoch != _mutationEpoch) return;
       try {
         await _pushService.setLiveActivityEnabled(false);
       } catch (error) {
         debugPrint('live_activity: setLiveActivityEnabled(false) failed: $error');
       }
+      if (_disposed || epoch != _mutationEpoch) return;
       final identity = _roomController.identity;
       final relay = _roomController.relay;
       if (identity != null && relay.isValid) {
@@ -212,19 +236,21 @@ class LiveActivityController extends ChangeNotifier {
       }
     } else {
       await _refreshPlatformStatus();
-      if (_disposed) return;
+      if (_disposed || epoch != _mutationEpoch) return;
       try {
         await _pushService.setLiveActivityEnabled(true);
       } catch (error) {
         debugPrint('live_activity: setLiveActivityEnabled(true) failed: $error');
       }
-      if (!_disposed && _isPaired) {
+      if (_disposed || epoch != _mutationEpoch) return;
+      if (_isPaired) {
         await _syncRelay(force: true);
+        if (_disposed || epoch != _mutationEpoch) return;
         _syncRoomCounts(force: true);
       }
     }
 
-    if (!_disposed) {
+    if (!_disposed && epoch == _mutationEpoch) {
       _updating = false;
       _notify();
     }
@@ -253,13 +279,16 @@ class LiveActivityController extends ChangeNotifier {
     RelayConfig relay,
   ) async {
     final wasEnabled = _enabled;
+    final wasUpdating = _updating;
+    _mutationEpoch += 1;
     _enabled = false;
+    _updating = false;
     _wasActive = false;
     _lastSyncedCounts = null;
     _lastRelaySyncKey = null;
     _startToken = null;
     _updateToken = null;
-    if (wasEnabled) {
+    if (wasEnabled || wasUpdating) {
       _notify();
     }
     try {

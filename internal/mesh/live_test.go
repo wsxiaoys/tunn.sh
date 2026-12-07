@@ -353,6 +353,10 @@ func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
 	m.Push = push.NewSender(iosProv, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
 	t.Cleanup(m.Push.Close)
 
+	nodeKey := newKey(t)
+	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
 	iosApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-orphan")
 	if err != nil {
 		t.Fatal(err)
@@ -371,9 +375,27 @@ func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Room has 0 active agents and edge has no prior state for this FP:
-	// iOS device with an update_token receives one `end` (Done=1), then stops.
+	fn := connectNode(t, m, nodeKey)
+	waitFor(t, "gpu online", func() bool { return len(m.Online(f.room)) == 1 })
+
+	// Before any online node has reported a non-nil Counts snapshot (e.g.
+	// right after first enable while waiting for nodes to reply to
+	// TypeKeys{LiveCounts: true}), SyncLive must NOT prematurely fire
+	// LiveEventEnd to a freshly uploaded LiveUpdateToken.
 	m.SyncLive(f.room)
+	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
+
+	// Once an online node explicitly reports a non-nil 0-active Counts
+	// snapshot, the fresh edge knows the room is genuinely idle and sends one
+	// LiveEventEnd (Done=1), then stops.
+	if err := fn.ctrl.Send(proto.Msg{
+		Type:   proto.TypeAgents,
+		Seq:    1,
+		Blob:   testBlob("ct-idle", "sig-idle"),
+		Counts: &proto.AgentCounts{},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	rec := recvLive(t, iosProv.liveCh)
 	if rec.ep.Token != "orphanupd01" || rec.ep.TokenKind != push.TokenKindLiveUpdate ||
 		rec.summary.Event != push.LiveEventEnd || rec.summary.Done != 1 {
@@ -382,4 +404,95 @@ func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
 
 	m.SyncLive(f.room)
 	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
+}
+
+func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
+	f := newRedisFleet(t)
+	edgeA := f.edge(t, "edge-a")
+	edgeB := f.edge(t, "edge-b")
+	regA := edgeA.Store.(store.PushRegistry)
+
+	nodeKey := newKey(t)
+	if _, err := edgeA.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	app, err := edgeA.AddDevice(f.room, newKey(t), "iphone-multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait until edgeB's cache sees both members before connecting the node on edgeB.
+	waitFor(t, "edgeB sees room members", func() bool {
+		r, ok, _ := edgeB.Store.Room(f.room)
+		if !ok {
+			return false
+		}
+		_, hasNode := r.MemberByKey(nodeKey)
+		_, hasApp := r.MemberByKey(app.Key)
+		return hasNode && hasApp
+	})
+
+	fnB := connectLeased(t, edgeB, nodeKey)
+	if fnB.w.LiveCounts {
+		t.Fatal("initial welcome.LiveCounts on edgeB = true, want false")
+	}
+
+	// App runs `push live --enabled=true` on edgeA: edgeB's node must receive
+	// TypeKeys{LiveCounts: true}.
+	ep := store.PushEndpoint{
+		FP:          app.Fingerprint(),
+		RoomID:      f.room,
+		Platform:    "ios",
+		Env:         "prod",
+		Token:       "devtok-multi",
+		LiveEnabled: true,
+		UpdatedAt:   time.Now().UTC(),
+	}
+	if err := regA.PutPushEndpoint(ep); err != nil {
+		t.Fatal(err)
+	}
+	edgeA.SyncKeys(f.room)
+
+	msgCh := make(chan proto.Msg, 8)
+	go func() {
+		for {
+			m, err := fnB.ctrl.Recv()
+			if err != nil {
+				return
+			}
+			msgCh <- m
+		}
+	}()
+
+	select {
+	case msg := <-msgCh:
+		if msg.Type != proto.TypeKeys || !msg.LiveCounts {
+			t.Fatalf("edgeB node msg after edgeA enable = %+v, want TypeKeys LiveCounts=true", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for edgeB node to receive TypeKeys{LiveCounts: true}")
+	}
+
+	// Seed cached liveState on edgeB for app, then disable & clear on edgeA:
+	// edgeB must clear its cached liveState AND send TypeKeys{LiveCounts: false}.
+	edgeB.setLiveState(f.room, app.Fingerprint(), liveDispatchState{working: 2, active: true})
+	ep.LiveEnabled = false
+	if err := regA.PutPushEndpoint(ep); err != nil {
+		t.Fatal(err)
+	}
+	edgeA.ClearLiveSubscriber(f.room, app.Fingerprint())
+	edgeA.SyncKeys(f.room)
+
+	waitFor(t, "edgeB liveState cleared", func() bool {
+		_, ok := edgeB.getLiveState(f.room, app.Fingerprint())
+		return !ok
+	})
+
+	select {
+	case msg := <-msgCh:
+		if msg.Type != proto.TypeKeys || msg.LiveCounts {
+			t.Fatalf("edgeB node msg after edgeA disable = %+v, want TypeKeys LiveCounts=false", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for edgeB node to receive TypeKeys{LiveCounts: false}")
+	}
 }
