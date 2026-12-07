@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -303,6 +304,7 @@ func TestRexSocketEnvResolution(t *testing.T) {
 	}{
 		{"/tmp/hermes-runtime/rex/server.sock", "/tmp/hermes-runtime/rex/server.sock"},
 		{"unix:///tmp/hermes-runtime/rex/server.sock", "/tmp/hermes-runtime/rex/server.sock"},
+		{"unix:///Users/dev/Library/Application%20Support/rex/server.sock", "/Users/dev/Library/Application Support/rex/server.sock"},
 		{"unix:/tmp/rex.sock", "/tmp/rex.sock"},
 		{"%2Ftmp%2Frex%2Fserver.sock", "/tmp/rex/server.sock"},
 	} {
@@ -316,6 +318,67 @@ func TestRexSocketEnvResolution(t *testing.T) {
 			t.Errorf("parseRexSocketEnv(%q) = %q, want error", bad, got)
 		}
 	}
+}
+
+func TestRexSocketPathDarwinApplicationSupport(t *testing.T) {
+	// Keep the temp home short so the Unix socket path fits within macOS's
+	// 104-byte sockaddr_un.sun_path limit.
+	home, err := os.MkdirTemp("/tmp", "tr-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+
+	sockDir := filepath.Join(home, "Library", "Application Support", "rex")
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	sockPath := filepath.Join(sockDir, "server.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen(%q): %v", sockPath, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	withRexRunUserDir(t, "")
+
+	t.Run("darwin discovers Application Support socket", func(t *testing.T) {
+		prev := rexGOOS
+		rexGOOS = "darwin"
+		t.Cleanup(func() { rexGOOS = prev })
+
+		withEnviron(t, []string{"HOME=" + home})
+		got, err := rexSocketPath()
+		if err != nil || got != sockPath {
+			t.Fatalf("rexSocketPath() = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+	})
+
+	t.Run("darwin discovers Application Support socket even when XDG_STATE_HOME is set", func(t *testing.T) {
+		prev := rexGOOS
+		rexGOOS = "darwin"
+		t.Cleanup(func() { rexGOOS = prev })
+
+		withEnviron(t, []string{
+			"HOME=" + home,
+			"XDG_STATE_HOME=" + filepath.Join(home, "empty-state"),
+		})
+		got, err := rexSocketPath()
+		if err != nil || got != sockPath {
+			t.Fatalf("rexSocketPath() = (%q, %v), want (%q, nil)", got, err, sockPath)
+		}
+	})
+
+	t.Run("linux ignores macOS Application Support path", func(t *testing.T) {
+		prev := rexGOOS
+		rexGOOS = "linux"
+		t.Cleanup(func() { rexGOOS = prev })
+
+		withEnviron(t, []string{"HOME=" + home})
+		if got, err := rexSocketPath(); err == nil {
+			t.Fatalf("rexSocketPath() = %q, want error on linux", got)
+		}
+	})
 }
 
 // fakeProtoStream is an in-memory ProtoStream for testing session.runProto.
