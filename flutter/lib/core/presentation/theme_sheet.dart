@@ -9,21 +9,23 @@ import 'package:flutter/services.dart';
 Future<void> showThemeSheet({
   required BuildContext context,
   required ThemeController controller,
+  Widget? extraSection,
 }) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     builder: (context) => AnnotatedRegion<SystemUiOverlayStyle>(
       value: AppTheme.systemUiOverlayStyle(Theme.of(context).brightness),
-      child: _ThemeSheet(controller: controller),
+      child: _ThemeSheet(controller: controller, extraSection: extraSection),
     ),
   );
 }
 
 class _ThemeSheet extends StatelessWidget {
-  const _ThemeSheet({required this.controller});
+  const _ThemeSheet({required this.controller, this.extraSection});
 
   final ThemeController controller;
+  final Widget? extraSection;
 
   @override
   Widget build(BuildContext context) {
@@ -65,6 +67,10 @@ class _ThemeSheet extends StatelessWidget {
                   const SizedBox(height: 10),
                   _TerminalAppearanceControls(controller: controller),
                   const SizedBox(height: 22),
+                  if (extraSection != null) ...[
+                    extraSection!,
+                    const SizedBox(height: 22),
+                  ],
                   const TunnSectionLabel('Palette'),
                   const SizedBox(height: 10),
                   GridView.builder(

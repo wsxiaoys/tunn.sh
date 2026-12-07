@@ -23,7 +23,7 @@ import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
 import 'package:conduit/features/push/presentation/live_activity_controller.dart';
-import 'package:conduit/features/push/presentation/live_activity_sheet.dart';
+import 'package:conduit/features/push/presentation/live_activity_section.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/inbox_repository.dart';
@@ -747,13 +747,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final liveActivity = widget.liveActivityController;
     return ListenableBuilder(
       listenable: Listenable.merge([
         widget.roomController,
         _inboxCoordinator,
         _navigationCoordinator,
-        ?liveActivity,
       ]),
       builder: (context, _) {
         final controller = widget.roomController;
@@ -815,7 +813,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             palette: widget.themeController.palette,
             onOpenTerminal: _openTerminal,
             onOpenAppearance: _openAppearance,
-            onOpenLiveActivity: _liveActivityMenuCallback,
             onOpenRoomInfo: () => unawaited(_openRoomInfo()),
             onLock: _lock,
             onDisconnect: _disconnect,
@@ -828,7 +825,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               palette: widget.themeController.palette,
               onOpenBrowser: () => unawaited(_openBrowser()),
               onOpenAppearance: _openAppearance,
-              onOpenLiveActivity: _liveActivityMenuCallback,
               onLock: _lock,
               onDisconnect: _disconnect,
               focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
@@ -925,7 +921,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onOpenItem: _onOpenInboxItem,
       onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
       onOpenAppearance: _openAppearance,
-      onOpenLiveActivity: _liveActivityMenuCallback,
       onLock: _lock,
       onDisconnect: _disconnect,
       showPushDeniedHint: showDeniedHint,
@@ -1040,22 +1035,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _openAppearance() async {
+    final liveActivity = widget.liveActivityController;
+    final showLiveActivity = liveActivity != null && liveActivity.isSupported;
+    if (showLiveActivity) {
+      unawaited(liveActivity.refreshStatus());
+    }
     await showThemeSheet(
       context: context,
       controller: widget.themeController,
-    );
-  }
-
-  VoidCallback? get _liveActivityMenuCallback {
-    final controller = widget.liveActivityController;
-    if (controller == null || !controller.isSupported) return null;
-    return () => unawaited(_openLiveActivity(controller));
-  }
-
-  Future<void> _openLiveActivity(LiveActivityController controller) async {
-    await showLiveActivitySheet(
-      context: context,
-      controller: controller,
+      extraSection: showLiveActivity
+          ? LiveActivitySection(controller: liveActivity)
+          : null,
     );
   }
 

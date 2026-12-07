@@ -28,7 +28,6 @@ class InboxPage extends StatefulWidget {
     required this.onOpenItem,
     required this.onOpenRoomTab,
     required this.onOpenAppearance,
-    this.onOpenLiveActivity,
     required this.onLock,
     required this.onDisconnect,
     this.showPushDeniedHint = false,
@@ -49,7 +48,6 @@ class InboxPage extends StatefulWidget {
   final ValueChanged<InboxProjectionItem> onOpenItem;
   final VoidCallback onOpenRoomTab;
   final VoidCallback onOpenAppearance;
-  final VoidCallback? onOpenLiveActivity;
   final VoidCallback onLock;
   final VoidCallback onDisconnect;
 
@@ -110,7 +108,6 @@ class _InboxPageState extends State<InboxPage> {
                 controller: widget.controller,
                 hasOpenWork: widget.hasOpenWork,
                 onOpenAppearance: widget.onOpenAppearance,
-                onOpenLiveActivity: widget.onOpenLiveActivity,
                 onLock: widget.onLock,
                 onDisconnect: widget.onDisconnect,
                 bodyOwnsInitialLoading: true,
