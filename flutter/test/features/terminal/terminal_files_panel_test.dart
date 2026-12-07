@@ -1047,6 +1047,43 @@ void main() {
       expect(find.text('.env'), findsOneWidget);
       expect(find.text('README.md'), findsOneWidget);
     });
+
+    testWidgets(
+      'initialFile fatal open error still renders top bar with Refresh and Close',
+      (tester) async {
+        final sftp = _FakeSftp(
+          home: '/home/dev',
+          tree: {
+            '/home/dev/docs': [_file('/home/dev/docs/a.txt', 'a.txt')],
+          },
+          files: {
+            '/home/dev/docs/a.txt': Uint8List.fromList(utf8.encode('ok')),
+          },
+        );
+        final session = _FakeFilesSession(
+          sftp: sftp,
+          cwdValue: '/home/dev',
+          openSftpFailures: 1,
+        );
+        addTearDown(session.dispose);
+
+        await _pumpPanel(
+          tester,
+          session: session,
+          initialFile: '/home/dev/docs/a.txt',
+        );
+
+        expect(find.textContaining('Not connected to a node.'), findsOneWidget);
+        expect(find.byTooltip('Refresh'), findsOneWidget);
+        expect(find.byTooltip('Close'), findsOneWidget);
+
+        // Retrying from Refresh heals and opens the viewer.
+        await tester.tap(find.byTooltip('Refresh'));
+        await tester.pumpAndSettle();
+        expect(find.byType(TerminalFileViewer), findsOneWidget);
+        expect(find.textContaining('ok'), findsOneWidget);
+      },
+    );
   });
 }
 

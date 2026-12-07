@@ -4,7 +4,7 @@ import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
 
 /// A tapped terminal file or directory path that has been resolved and verified
-/// to exist on the remote host via SFTP `stat`.
+/// to exist on the remote host via SFTP `stat` or a fresh browse cache hit.
 class ResolvedTerminalFile {
   const ResolvedTerminalFile({
     required this.entry,
@@ -19,10 +19,95 @@ class ResolvedTerminalFile {
   final int? column;
 }
 
+bool _isSupportedFileEntry(SftpEntry entry) =>
+    entry.kind == SftpEntryKind.file || entry.kind == SftpEntryKind.directory;
+
+List<String> _buildCandidatePaths({
+  required String rawPath,
+  required TerminalFilesCache filesCache,
+  required String? cwd,
+  required String? home,
+}) {
+  final candidates = <String>[];
+  void addCandidate(String path) {
+    final normalized = normalizePosixPath(path);
+    if (normalized.isNotEmpty && !candidates.contains(normalized)) {
+      candidates.add(normalized);
+    }
+  }
+
+  if (rawPath == '~' || rawPath.startsWith('~/')) {
+    if (home != null && home.isNotEmpty) {
+      addCandidate(expandTildePath(rawPath, home));
+    }
+  } else if (rawPath.startsWith('/')) {
+    addCandidate(rawPath);
+  } else if (cwd != null && cwd.startsWith('/')) {
+    addCandidate(joinPath(cwd, rawPath));
+    final repo = filesCache.peekGitStatus(cwd)?.repo;
+    if (repo != null && repo.isNotEmpty && repo != cwd && repo.startsWith('/')) {
+      addCandidate(joinPath(repo, rawPath));
+    }
+  } else if (home != null && home.isNotEmpty) {
+    addCandidate(joinPath(home, rawPath));
+  }
+  return candidates;
+}
+
+ResolvedTerminalFile _toResolvedFile(
+  SftpEntry entry,
+  TerminalFilePathTarget target,
+  String? home,
+) {
+  final displayPath = home != null && home.isNotEmpty
+      ? tildePath(entry.path, home)
+      : entry.path;
+  return ResolvedTerminalFile(
+    entry: entry,
+    displayPath: displayPath,
+    line: target.line,
+    column: target.column,
+  );
+}
+
+/// Synchronously checks the fresh positive browse cache for [target] across its
+/// candidate paths in priority order (`cwd` before cached git repo root).
+///
+/// Returns `null` on any cache miss, stale entry, root `/`, symlink, or
+/// special file — never proves non-existence.
+ResolvedTerminalFile? peekResolvedTerminalFilePath({
+  required TerminalFilePathTarget target,
+  required TerminalFilesCache filesCache,
+  String? cwd,
+}) {
+  final rawPath = target.rawPath.trim();
+  if (rawPath.isEmpty) {
+    return null;
+  }
+  final home = filesCache.peekHome;
+  final candidates = _buildCandidatePaths(
+    rawPath: rawPath,
+    filesCache: filesCache,
+    cwd: cwd,
+    home: home,
+  );
+  for (final candidate in candidates) {
+    final entry = filesCache.peekFreshEntry(candidate);
+    if (entry != null && _isSupportedFileEntry(entry)) {
+      return _toResolvedFile(entry, target, home);
+    }
+  }
+  return null;
+}
+
 /// Resolves [target] against the remote session's [cwd], cached git repo root,
 /// or home directory, and confirms existence via [TerminalFilesCache.stat].
 ///
-/// Returns `null` when none of the candidate paths exist on the remote host.
+/// Checks fresh positive browse-cache hits first (0 RTT), then dispatches
+/// `stat` across all candidates in parallel and returns the highest-priority
+/// regular file or directory. Rejects special files (`SftpEntryKind.other`)
+/// and unresolved symlinks. Returns `null` when none of the candidate paths
+/// exist on the remote host.
 Future<ResolvedTerminalFile?> resolveTerminalFilePath({
   required TerminalFilePathTarget target,
   required TerminalFilesCache filesCache,
@@ -33,44 +118,61 @@ Future<ResolvedTerminalFile?> resolveTerminalFilePath({
     return null;
   }
 
-  final candidates = <String>[];
-  void addCandidate(String path) {
-    final normalized = normalizePosixPath(path);
-    if (normalized.isNotEmpty && !candidates.contains(normalized)) {
-      candidates.add(normalized);
-    }
+  final needsHome =
+      rawPath == '~' ||
+      rawPath.startsWith('~/') ||
+      (!rawPath.startsWith('/') && (cwd == null || !cwd.startsWith('/')));
+  final home = needsHome ? await filesCache.resolveHome() : filesCache.peekHome;
+  final candidates = _buildCandidatePaths(
+    rawPath: rawPath,
+    filesCache: filesCache,
+    cwd: cwd,
+    home: home,
+  );
+  if (candidates.isEmpty) {
+    return null;
   }
 
-  if (rawPath == '~' || rawPath.startsWith('~/')) {
-    final home = await filesCache.resolveHome();
-    addCandidate(expandTildePath(rawPath, home));
-  } else if (rawPath.startsWith('/')) {
-    addCandidate(rawPath);
-  } else if (cwd != null && cwd.startsWith('/')) {
-    addCandidate(joinPath(cwd, rawPath));
-    final repo = filesCache.peekGitStatus(cwd)?.repo;
-    if (repo != null && repo.isNotEmpty && repo != cwd && repo.startsWith('/')) {
-      addCandidate(joinPath(repo, rawPath));
-    }
-  } else {
-    final home = await filesCache.resolveHome();
-    addCandidate(joinPath(home, rawPath));
-  }
-
+  // 0-RTT positive cache fast-path in candidate priority order.
   for (final candidate in candidates) {
-    final entry = await filesCache.stat(candidate);
-    if (entry != null) {
-      final home = filesCache.peekHome;
-      final displayPath = home != null && home.isNotEmpty
-          ? tildePath(entry.path, home)
-          : entry.path;
-      return ResolvedTerminalFile(
-        entry: entry,
-        displayPath: displayPath,
-        line: target.line,
-        column: target.column,
-      );
+    final cached = filesCache.peekFreshEntry(candidate);
+    if (cached != null && _isSupportedFileEntry(cached)) {
+      return _toResolvedFile(cached, target, filesCache.peekHome);
     }
+  }
+
+  // Dispatch SFTP stat for all candidates in parallel, preserving candidate
+  // priority (`cwd` over cached git repo root).
+  final results = await Future.wait<
+    ({SftpEntry? entry, Object? error, StackTrace? stack})
+  >([
+    for (final candidate in candidates)
+      filesCache
+          .stat(candidate)
+          .then<({SftpEntry? entry, Object? error, StackTrace? stack})>(
+            (entry) => (entry: entry, error: null, stack: null),
+            onError: (Object error, StackTrace stack) =>
+                (entry: null, error: error, stack: stack),
+          ),
+  ]);
+
+  Object? firstError;
+  StackTrace? firstStack;
+  var errorCount = 0;
+  for (final result in results) {
+    if (result.error != null) {
+      errorCount += 1;
+      firstError ??= result.error;
+      firstStack ??= result.stack;
+      continue;
+    }
+    final entry = result.entry;
+    if (entry != null && _isSupportedFileEntry(entry)) {
+      return _toResolvedFile(entry, target, filesCache.peekHome);
+    }
+  }
+  if (errorCount == results.length && firstError != null) {
+    Error.throwWithStackTrace(firstError, firstStack!);
   }
   return null;
 }

@@ -1201,8 +1201,11 @@ void main() {
       terminal.write('${osc8('file://~/foo.png', 'd')}\r\n');
       terminal.write('${osc8('file://', 'e')}\r\n');
       terminal.write('${osc8('file://workstation-a', 'f')}\r\n');
-      terminal.write('${osc8('javascript:alert(1)', 'g')}\r\n');
-      terminal.write('${osc8('data:text/plain,hi', 'h')}\r\n');
+      terminal.write('${osc8('file://#a/b', 'g')}\r\n');
+      terminal.write('${osc8('file://?a=/b', 'h')}\r\n');
+      terminal.write('${osc8('file:relative', 'i')}\r\n');
+      terminal.write('${osc8('javascript:alert(1)', 'j')}\r\n');
+      terminal.write('${osc8('data:text/plain,hi', 'k')}\r\n');
 
       expect(terminal.linkAt(const CellOffset(0, 0)), 'file:///etc/hosts');
       expect(
@@ -1218,6 +1221,9 @@ void main() {
       expect(terminal.linkAt(const CellOffset(0, 5)), isNull);
       expect(terminal.linkAt(const CellOffset(0, 6)), isNull);
       expect(terminal.linkAt(const CellOffset(0, 7)), isNull);
+      expect(terminal.linkAt(const CellOffset(0, 8)), isNull);
+      expect(terminal.linkAt(const CellOffset(0, 9)), isNull);
+      expect(terminal.linkAt(const CellOffset(0, 10)), isNull);
     });
 
     test('parses OSC 8 file:// URIs with decoding, tilde host, and line anchors', () {
@@ -1401,11 +1407,11 @@ void main() {
       // 1) Break after `-` with word-wrap gap
       final dashAfter = Terminal()..resize(60, 10);
       dashAfter.write(
-        '\x1b[1;1H~/.gemini/antigravity-cli/brain/fa7d6d4f-aeac-4288-',
+        '\x1b[1;1H~/.gemini/antigravity-cli/brain/12345678-1234-4123-',
       );
-      dashAfter.write('\x1b[2;1Hb67d-1234567890ab/mock_1.png');
+      dashAfter.write('\x1b[2;1H8123-1234567890ab/mock_1.png');
       const expected1 =
-          '~/.gemini/antigravity-cli/brain/fa7d6d4f-aeac-4288-b67d-1234567890ab/mock_1.png';
+          '~/.gemini/antigravity-cli/brain/12345678-1234-4123-8123-1234567890ab/mock_1.png';
       expect(
         extractTerminalTapTargetAt(dashAfter, const CellOffset(10, 0)),
         const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
@@ -1415,10 +1421,10 @@ void main() {
         const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
       );
 
-      // 2) Break before `-` (`...fa7d6d4f` + `-aeac-...`)
+      // 2) Break before `-` (`...12345678` + `-1234-...`)
       final dashBefore = Terminal()..resize(60, 10);
-      dashBefore.write('\x1b[1;1H~/.gemini/antigravity-cli/brain/fa7d6d4f');
-      dashBefore.write('\x1b[2;1H-aeac-4288-b67d-1234567890ab/mock_1.png');
+      dashBefore.write('\x1b[1;1H~/.gemini/antigravity-cli/brain/12345678');
+      dashBefore.write('\x1b[2;1H-1234-4123-8123-1234567890ab/mock_1.png');
       expect(
         extractTerminalTapTargetAt(dashBefore, const CellOffset(10, 0)),
         const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),

@@ -158,9 +158,11 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     }
   }
 
-  /// A tap on a link or file path is the app's, not the pane's: it must not
-  /// also reach a mouse-reporting program as a click, or the program (herdr, a
-  /// TUI) opens the same target on the node's own host.
+  /// A tap on an unambiguous link (URL or explicit OSC 8 `file://` hyperlink)
+  /// is the app's, not the pane's: it must not also reach a mouse-reporting
+  /// program as a click, or the program (herdr, a TUI) opens the same link on
+  /// the node's own host. Plain-text slash tokens (e.g. `/help`, `y/n`) are
+  /// intentionally NOT reserved at press time so TUI buttons stay interactive.
   bool _reservesTap(CellOffset cellOffset) {
     final target = extractTerminalTapTargetAt(
       widget.session.terminal,
@@ -168,7 +170,8 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     );
     return switch (target) {
       TerminalUrlTarget() => widget.onTapUrl != null,
-      TerminalFilePathTarget() => widget.onTapFilePath != null,
+      TerminalFilePathTarget(:final fromOsc8) =>
+        fromOsc8 && widget.onTapFilePath != null,
       null => false,
     };
   }

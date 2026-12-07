@@ -1144,11 +1144,25 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
         if (parsed.host.isEmpty) return null;
       case 'file':
         if (parsed.path.isEmpty) return null;
-        // Dart's Uri.tryParse('file://') normalizes an empty path to '/', so
-        // explicitly require a path slash after `file://`.
-        if (uri.length >= 7 &&
-            uri.substring(0, 7).toLowerCase() == 'file://' &&
-            uri.indexOf('/', 7) < 0) {
+        // Require the hierarchical `file://` form with a path slash after the
+        // authority and before any query (`?`) or fragment (`#`), rejecting
+        // degenerate `file://`, `file://host`, `file://#a/b`, `file://?a=/b`,
+        // and opaque `file:relative`.
+        if (uri.length < 8 ||
+            uri.substring(0, 7).toLowerCase() != 'file://') {
+          return null;
+        }
+        final queryIdx = uri.indexOf('?', 7);
+        final fragIdx = uri.indexOf('#', 7);
+        var authorityAndPathEnd = uri.length;
+        if (queryIdx >= 0 && queryIdx < authorityAndPathEnd) {
+          authorityAndPathEnd = queryIdx;
+        }
+        if (fragIdx >= 0 && fragIdx < authorityAndPathEnd) {
+          authorityAndPathEnd = fragIdx;
+        }
+        final slashIdx = uri.indexOf('/', 7);
+        if (slashIdx < 0 || slashIdx >= authorityAndPathEnd) {
           return null;
         }
       default:

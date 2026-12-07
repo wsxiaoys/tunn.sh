@@ -74,4 +74,29 @@ void main() {
     );
     expect((await session.list('/')).map((entry) => entry.name), contains('README'));
   });
+
+  test('stat inspects root, files, directories, and returns null for missing paths', () async {
+    final session = DemoSftpSession();
+
+    final root = await session.stat('/');
+    expect(root, isNotNull);
+    expect(root!.name, '/');
+    expect(root.path, '/');
+    expect(root.isDirectory, isTrue);
+
+    final file = await session.stat('/README');
+    expect(file, isNotNull);
+    expect(file!.name, 'README');
+    expect(file.path, '/README');
+    expect(file.isDirectory, isFalse);
+    expect(file.size, greaterThan(0));
+
+    final dir = await session.stat('/notes');
+    expect(dir, isNotNull);
+    expect(dir!.name, 'notes');
+    expect(dir.path, '/notes');
+    expect(dir.isDirectory, isTrue);
+
+    expect(await session.stat('/does-not-exist'), isNull);
+  });
 }
