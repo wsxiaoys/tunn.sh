@@ -70,7 +70,7 @@ jobs:
           if echo "$files" | grep -qEv '^flutter/' || echo "$files" | grep -qE '^flutter/tool/test_release_ios\.sh$'; then
             go_changed=true
           fi
-          if echo "$files" | grep -qE '^flutter/'; then
+          if echo "$files" | grep -qE '^(flutter/|testdata/envelopes/|\.github/workflows/build\.yml$)'; then
             flutter_changed=true
           fi
           if echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill|usersvc|sysproxy|webproxy)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then
@@ -145,12 +145,22 @@ jobs:
         with:
           channel: stable
           cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
       - name: flutter pub get
         run: flutter pub get
       - name: flutter analyze
         run: flutter analyze --no-fatal-infos
       - name: flutter test
         run: flutter test
+      - name: android kotlin unit test
+        run: |
+          flutter build apk --debug --config-only
+          cd android
+          ./gradlew :app:testDebugUnitTest --tests sh.tunn.app.PushAlertTest
 
   # Manual-only, non-blocking cross-stack QA matrix (not a required check).
   # Muxers (hc/rex/herdr/tuios) are not installed on stock ubuntu-latest, so

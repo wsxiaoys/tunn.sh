@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:conduit/core/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:dartssh2/dartssh2.dart';
 
 /// The byte channel a [TunnCtrlClient] speaks the JSON-lines protocol over: a

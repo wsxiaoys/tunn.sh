@@ -1,13 +1,13 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/resume_latency_tracker.dart';
 import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/domain/terminal_event.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
-import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/foundation.dart';
 

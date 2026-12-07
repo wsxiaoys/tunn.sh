@@ -3,11 +3,11 @@ import 'dart:ffi';
 import 'dart:isolate';
 
 import 'package:conduit/app/app_resume_coordinator.dart';
+import 'package:conduit/core/domain/terminal_event.dart';
 import 'package:conduit/core/ssh/native_tunn_dial.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';

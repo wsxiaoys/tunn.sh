@@ -1,11 +1,11 @@
 import 'dart:async';
 
+import 'package:conduit/core/domain/resume_latency_tracker.dart';
 import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
 import 'package:conduit/features/push/presentation/live_activity_controller.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/widgets.dart';
 
