@@ -1,6 +1,7 @@
 package skill
 
 import (
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,5 +162,24 @@ func TestInstall(t *testing.T) {
 	}
 	if _, err := os.Readlink(link); err != nil {
 		t.Errorf("link dropped after a second install: %v", err)
+	}
+}
+
+func TestSnippetPS1(t *testing.T) {
+	s := SnippetPS1("hazy-gecko-59")
+	wantB64 := base64.StdEncoding.EncodeToString([]byte(Markdown("hazy-gecko-59")))
+	for _, want := range []string{
+		"$ErrorActionPreference = 'Stop'",
+		`Join-Path $env:USERPROFILE '.agents\skills\tunn'`,
+		`[Convert]::FromBase64String('` + wantB64 + `')`,
+		"[IO.File]::WriteAllBytes($tmp, $bytes)",
+		"Move-Item -LiteralPath $tmp -Destination $dest -Force",
+		`Join-Path $env:USERPROFILE '.claude'`,
+		`Join-Path $claudeRoot 'skills\tunn'`,
+		`Copy-Item -LiteralPath $dest -Destination (Join-Path $claudeDir 'SKILL.md') -Force`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("SnippetPS1 missing %q:\n%s", want, s)
+		}
 	}
 }

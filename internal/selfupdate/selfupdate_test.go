@@ -282,3 +282,88 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 		t.Errorf("bin = %q, want payload", got)
 	}
 }
+
+func TestBinaryNameAndTempPattern(t *testing.T) {
+	for goos, want := range map[string]string{
+		"windows": "tunn.exe",
+		"linux":   "tunn",
+		"darwin":  "tunn",
+	} {
+		if got := BinaryNameFor(goos); got != want {
+			t.Errorf("BinaryNameFor(%q) = %q, want %q", goos, got, want)
+		}
+	}
+	for goos, want := range map[string]string{
+		"windows": "tunn.dl.*.exe",
+		"linux":   "tunn.dl.*",
+		"darwin":  "tunn.dl.*",
+	} {
+		if got := tempPatternFor(goos); got != want {
+			t.Errorf("tempPatternFor(%q) = %q, want %q", goos, got, want)
+		}
+	}
+}
+
+func TestReplaceFileWithStaleOld(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "tunn.dl.9999")
+	dst := filepath.Join(dir, "tunn")
+	bak := dst + ".old"
+	if err := os.WriteFile(src, []byte("new-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bak, []byte("stale-old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Windows-style rename that refuses to overwrite an existing target.
+	rename := func(oldpath, newpath string) error {
+		if _, err := os.Stat(newpath); err == nil {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	if err := ReplaceFileWith(src, dst, rename); err != nil {
+		t.Fatalf("ReplaceFileWith with stale .old: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new-binary" {
+		t.Errorf("dst = %q, want %q", got, "new-binary")
+	}
+	if _, err := os.Stat(bak); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("bak still exists: %v", err)
+	}
+}
+
+func TestDownloadCleansStaleOld(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, BinaryName())
+	bak := bin + ".old"
+	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bak, []byte("STALE"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	payloadPath := filepath.Join(dir, "payload")
+	if err := os.WriteFile(payloadPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Download(context.Background(), DownloadConfig{
+		Command:  []string{"/bin/cat", payloadPath},
+		CacheDir: dir,
+		WantSHA:  shaOf(payload),
+	}); err != nil {
+		t.Fatalf("Download = %v, want nil", err)
+	}
+	if _, err := os.Stat(bak); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale %s was not cleaned up: %v", bak, err)
+	}
+}

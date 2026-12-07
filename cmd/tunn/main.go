@@ -85,6 +85,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSync(args[1:], stderr)
 	case "_refresh-ssh-config":
 		return runRefreshSSHConfig(args[1:], stderr)
+	case "_install-ssh-config":
+		return runInstallSSHConfig(args[1:], stderr)
 	case "netcheck":
 		return runNetcheck(args[1:], stdout, stderr)
 	case "ping":
@@ -124,6 +126,7 @@ const (
 
 	usageSync             = "tunn _sync [--relay <host[:port]>] [--cache <dir>] [--state <dir>]"
 	usageRefreshSSHConfig = "tunn _refresh-ssh-config [--relay <host[:port]>]"
+	usageInstallSSHConfig = "tunn _install-ssh-config [--relay <host>] [--port <port>] [--dial=true|false]"
 	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
 	usageWebInternal      = "tunn _web [--port 22879] [--relay <host[:port]>]"

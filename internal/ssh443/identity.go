@@ -45,7 +45,7 @@ func ResolveIdentity(sshCmd []string, host, port string) string {
 }
 
 func expandHome(p string) string {
-	if p != "~" && !strings.HasPrefix(p, "~/") {
+	if p != "~" && !strings.HasPrefix(p, "~/") && !strings.HasPrefix(p, `~\`) {
 		return p
 	}
 	home, err := os.UserHomeDir()
@@ -55,5 +55,6 @@ func expandHome(p string) string {
 	if p == "~" {
 		return home
 	}
-	return filepath.Join(home, p[2:])
+	rest := strings.ReplaceAll(p[2:], `\`, "/")
+	return filepath.Join(home, filepath.FromSlash(rest))
 }

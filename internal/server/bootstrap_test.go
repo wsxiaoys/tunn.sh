@@ -99,6 +99,8 @@ func TestLoadClientSet(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{
 		"tunn-linux-amd64", "tunn-linux-arm64", "tunn-darwin-arm64",
+		"tunn-windows-amd64.exe", "tunn-windows-arm64.exe",
+		"tunn-windows-amd64", "tunn-linux-amd64.exe",
 		"SHA256SUMS", "tunn.sh-linux-amd64", "tunn-linux-amd64.sha256",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o755); err != nil {
@@ -109,7 +111,7 @@ func TestLoadClientSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := cs.list(), "darwin/arm64, linux/amd64, linux/arm64"; got != want {
+	if got, want := cs.list(), "darwin/arm64, linux/amd64, linux/arm64, windows/amd64, windows/arm64"; got != want {
 		t.Fatalf("platforms = %q, want %q", got, want)
 	}
 	if _, err := loadClientSet("", filepath.Join(dir, "missing")); err == nil {
@@ -359,5 +361,51 @@ func TestClientLink(t *testing.T) {
 	run()
 	if _, err := os.Lstat(link); !os.IsNotExist(err) {
 		t.Fatalf("missing client still linked: %v", err)
+	}
+}
+
+func TestDialSnippetPS1(t *testing.T) {
+	dir := t.TempDir()
+	amd64Bin := filepath.Join(dir, "tunn-windows-amd64.exe")
+	arm64Bin := filepath.Join(dir, "tunn-windows-arm64.exe")
+	linuxBin := filepath.Join(dir, "tunn-linux-amd64")
+	for _, p := range []string{amd64Bin, arm64Bin, linuxBin} {
+		if err := os.WriteFile(p, []byte("bin-"+filepath.Base(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := newClientSet()
+	cs.add("windows/amd64", amd64Bin)
+	cs.add("windows/arm64", arm64Bin)
+	cs.add("linux/amd64", linuxBin)
+
+	s := dialSnippetPS1(ParsePublic("example.com:2222"), cs)
+	for _, want := range []string{
+		"$ErrorActionPreference = 'Stop'",
+		"$env:PROCESSOR_ARCHITEW6432",
+		"$env:PROCESSOR_ARCHITECTURE",
+		"'windows/amd64' = '" + cs.byPlatform["windows/amd64"].sum() + "'",
+		"'windows/arm64' = '" + cs.byPlatform["windows/arm64"].sum() + "'",
+		"New-Object System.Diagnostics.ProcessStartInfo",
+		"[System.Diagnostics.Process]::Start($psi)",
+		"$proc.StandardOutput.BaseStream.CopyTo($fs)",
+		"-p 2222 example.com download $platform",
+		"Get-FileHash -LiteralPath $tmp -Algorithm SHA256",
+		`"$bin.old"`,
+		"[Environment]::GetEnvironmentVariable('Path', 'User')",
+		"[Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')",
+		"& $bin _install-ssh-config --relay 'example.com' --port '2222'",
+		"& $bin _signal --relay 'example.com:2222' --warm",
+		"ProxyJump example.com",
+		"[Text.UTF8Encoding]::new($false)",
+		"\n'@\n",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("dialSnippetPS1 missing %q:\n%s", want, s)
+		}
+	}
+	// Only windows/* entries belong in the PowerShell checksum table.
+	if strings.Contains(s, "'linux/amd64'") {
+		t.Errorf("dialSnippetPS1 included non-windows platform:\n%s", s)
 	}
 }

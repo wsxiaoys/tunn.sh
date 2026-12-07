@@ -439,3 +439,55 @@ func webListenFromPAC(pacURL string) string {
 	}
 	return u.Host
 }
+
+// webStatus is the caller-side `tunn web` state `tunn status` reports: whether
+// the persistent service is installed/running, where it listens, and what
+// system-PAC state sysproxy recorded.
+type webStatus struct {
+	Installed bool   `json:"installed"`
+	Running   bool   `json:"running"`
+	Mode      string `json:"mode"`
+	UnitPath  string `json:"unit_path,omitempty"`
+	Listen    string `json:"listen,omitempty"`
+	PAC       string `json:"pac,omitempty"`
+	PACState  string `json:"pac_state"`
+}
+
+// webStatusReport inspects the caller-side `tunn web` installation: whether the
+// service artifact is on disk, whether its PAC endpoint answers, and what
+// sysproxy recorded. It is read-only — it never writes state or applies PAC.
+func webStatusReport() webStatus {
+	ws := webStatus{Mode: "none", PACState: "not-installed"}
+	if home, err := webUserHome(); err == nil && home != "" {
+		switch {
+		case usersvc.FileExists(usersvc.UnitPath(home, webUnitName)):
+			ws.Installed, ws.Mode, ws.UnitPath = true, "systemd", usersvc.UnitPath(home, webUnitName)
+		case usersvc.FileExists(usersvc.PlistPath(home, webLaunchLabel)):
+			ws.Installed, ws.Mode, ws.UnitPath = true, "launchd", usersvc.PlistPath(home, webLaunchLabel)
+		}
+	}
+	if st, ok, err := webLoadState(webPACStatePath()); err == nil && ok {
+		ws.PACState = "active"
+		ws.PAC = st.PACURL
+		if a := webListenFromPAC(st.PACURL); a != "" {
+			ws.Listen = a
+		}
+	}
+	if ws.Listen == "" {
+		ws.Listen = net.JoinHostPort("127.0.0.1", strconv.Itoa(webDefaultPort))
+	}
+	ws.Running = webProbe(ws.Listen)
+	return ws
+}
+
+// writeWebStatus prints the caller-side `tunn web` summary line.
+func writeWebStatus(w io.Writer, ws webStatus) {
+	switch {
+	case ws.Running:
+		fmt.Fprintf(w, "web:     running (%s) · PAC %s\n", ws.Listen, ws.PACState)
+	case ws.Installed:
+		fmt.Fprintf(w, "web:     installed, stopped (%s) · PAC %s\n", ws.Listen, ws.PACState)
+	default:
+		fmt.Fprintln(w, "web:     not installed")
+	}
+}

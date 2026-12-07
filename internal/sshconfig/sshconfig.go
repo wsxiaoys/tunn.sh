@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"tunn.sh/internal/env"
 )
 
 // The markers delimit the managed block so it can be found, refreshed, and
@@ -52,6 +55,23 @@ func Block(relay, port, identity string) string {
 // answered during a network blip, defeating the resume. The plain ProxyJump
 // block (Block) is untouched: it has no resume engine behind it.
 func DialBlock(relay, port, identity string) string {
+	return DialBlockFor("unix", relay, port, identity, "")
+}
+
+// DialBlockFor renders the dial managed block for goos. On Unix it emits the
+// sh-guarded ProxyCommand that falls back to `ssh -W` if the binary is absent.
+// On Windows it invokes tunn.exe directly with forward slashes and double
+// quotes (avoiding PowerShell cold-start latency and working across
+// Win32-OpenSSH, PowerShell, VS Code/Cursor Remote-SSH, and Git Bash).
+func DialBlockFor(goos, relay, port, identity, binPath string) string {
+	if goos == "windows" {
+		if binPath == "" {
+			binPath = "tunn.exe"
+		}
+		slashBin := strings.ReplaceAll(binPath, `\`, "/")
+		pc := fmt.Sprintf(`"%s" dial --relay %s -- %%h %%p`, slashBin, relay)
+		return block(relay, port, identity, "  ProxyCommand "+pc+"\n  ServerAliveInterval 0\n")
+	}
 	return block(relay, port, identity, "  ProxyCommand "+proxyCommand(relay)+"\n  ServerAliveInterval 0\n")
 }
 
@@ -104,6 +124,47 @@ func Replace(existing, block string) string {
 	return existing + "\n\n" + block
 }
 
+// Install atomically installs or updates the managed block in the ssh config at
+// path, creating the file (and ~/.ssh directory) if absent. Content is written
+// as UTF-8 without BOM using LF line endings. When dialMode is true, binPath is
+// used on Windows (defaulting to <CacheDir>/tunn.exe when empty).
+func Install(path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
+	if dialMode && runtime.GOOS == "windows" && binPath == "" {
+		binPath = filepath.Join(env.CacheDir(), "tunn.exe")
+	}
+	return installFor(runtime.GOOS, path, relay, port, identity, dialMode, binPath)
+}
+
+func installFor(goos, path, relay, port, identity string, dialMode bool, binPath string) (changed bool, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	raw := string(b)
+	existing := normalizeConfigText(raw)
+	var blk string
+	if dialMode {
+		blk = DialBlockFor(goos, relay, port, identity, binPath)
+	} else {
+		blk = Block(relay, port, identity)
+	}
+	next := Replace(existing, blk)
+	if err == nil && next == raw {
+		return false, nil
+	}
+	if err := writeAtomic(path, []byte(next)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// normalizeConfigText strips a leading UTF-8 BOM and normalizes CRLF to LF so
+// managed edits stay clean UTF-8 without BOM and LF endings.
+func normalizeConfigText(s string) string {
+	s = strings.TrimPrefix(s, "\xef\xbb\xbf")
+	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
 // Refresh rewrites the managed block in the ssh config at path with a fresh
 // DialBlock (dial is the default mode), replacing the old block in place. It
 // preserves any IdentityFile and Port lines found inside the OLD managed
@@ -112,6 +173,14 @@ func Replace(existing, block string) string {
 // no-op: (false, nil). The file is written through a unique temp file in the
 // same directory and renamed into place (atomic, mode 0600).
 func Refresh(path, relay string) (changed bool, err error) {
+	binPath := ""
+	if runtime.GOOS == "windows" {
+		binPath = filepath.Join(env.CacheDir(), "tunn.exe")
+	}
+	return refreshFor(runtime.GOOS, path, relay, binPath)
+}
+
+func refreshFor(goos, path, relay, binPath string) (changed bool, err error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -119,7 +188,8 @@ func Refresh(path, relay string) (changed bool, err error) {
 		}
 		return false, err
 	}
-	existing := string(b)
+	raw := string(b)
+	existing := normalizeConfigText(raw)
 	start := strings.Index(existing, BlockStart)
 	if start < 0 {
 		return false, nil
@@ -130,8 +200,8 @@ func Refresh(path, relay string) (changed bool, err error) {
 	}
 	oldBlock := existing[start : end+len(BlockEnd)]
 	port, identity := blockIdentity(oldBlock)
-	next := Replace(existing, DialBlock(relay, port, identity))
-	if next == existing {
+	next := Replace(existing, DialBlockFor(goos, relay, port, identity, binPath))
+	if next == raw {
 		return false, nil
 	}
 	if err := writeAtomic(path, []byte(next)); err != nil {
@@ -238,3 +308,61 @@ echo "tunn.sh: installed the ssh config block in $cfg" >&2
 
 // shq single-quotes s for POSIX sh.
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// SnippetPS1 is a self-contained PowerShell (5.1 and 7+) program that installs
+// the managed ProxyJump block into %USERPROFILE%\.ssh\config as UTF-8 without
+// BOM, replacing any prior managed block in place.
+func SnippetPS1(relay, port, identity string) string {
+	return "# tunn.sh ssh config installer (PowerShell) — run:  ssh " + relay + " ssh-config --dial=false --ps1 | Out-String | iex\n" +
+		"$ErrorActionPreference = 'Stop'\n" +
+		BlockInstallerPS1(relay, Block(relay, port, identity))
+}
+
+// BlockInstallerPS1 is the PowerShell fragment that atomically replaces the
+// managed block in %USERPROFILE%\.ssh\config while preserving everything
+// outside BlockStart/BlockEnd, writing UTF-8 without BOM and LF endings.
+// Compatible with both Windows PowerShell 5.1 and PowerShell 7+.
+func BlockInstallerPS1(relay, block string) string {
+	body := strings.TrimRight(block, "\n")
+	return `$sshDir = Join-Path $env:USERPROFILE '.ssh'
+if (-not (Test-Path -LiteralPath $sshDir)) {
+  New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+}
+$cfg = Join-Path $sshDir 'config'
+$start = ` + psq(BlockStart) + `
+$end = ` + psq(BlockEnd) + `
+$block = @'
+` + body + `
+'@
+$block = $block -replace "` + "`r`n" + `", "` + "`n" + `"
+$kept = New-Object System.Collections.Generic.List[string]
+if (Test-Path -LiteralPath $cfg) {
+  $raw = [IO.File]::ReadAllText($cfg) -replace "` + "`r`n" + `", "` + "`n" + `"
+  $skip = $false
+  foreach ($line in ($raw -split "` + "`n" + `")) {
+    if ($line.StartsWith($start)) { $skip = $true; continue }
+    if ($line.StartsWith($end)) { $skip = $false; continue }
+    if (-not $skip) { [void]$kept.Add($line) }
+  }
+  while ($kept.Count -gt 0 -and $kept[$kept.Count - 1] -eq '') {
+    $kept.RemoveAt($kept.Count - 1)
+  }
+}
+if ($kept.Count -gt 0) {
+  $out = ($kept -join "` + "`n" + `") + "` + "`n`n" + `" + $block + "` + "`n" + `"
+} else {
+  $out = $block + "` + "`n" + `"
+}
+$tmp = "$cfg.tunn.$PID"
+try {
+  [IO.File]::WriteAllText($tmp, $out, [Text.UTF8Encoding]::new($false))
+  Move-Item -LiteralPath $tmp -Destination $cfg -Force
+} finally {
+  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+[Console]::Error.WriteLine("tunn.sh: installed the ssh config block in $cfg")
+`
+}
+
+// psq single-quotes s for PowerShell.
+func psq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }

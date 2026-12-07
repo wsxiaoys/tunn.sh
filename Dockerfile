@@ -7,9 +7,10 @@
 #   docker build -t tunn.sh .
 #
 # The image runs the linux/amd64 server and carries the tunn clients for
-# linux/amd64, linux/arm64 and darwin/arm64, because the server hands them
-# out to nodes over SSH. The darwin client is signed out of band before this
-# build (scripts/sign-clients.sh) so macOS treats every version as the same app.
+# linux/amd64, linux/arm64, darwin/arm64, windows/amd64 and windows/arm64,
+# because the server hands them out over SSH. The darwin client is signed out
+# of band before this build (scripts/sign-clients.sh) so macOS treats every
+# version as the same app.
 FROM --platform=linux/amd64 alpine:3.22
 
 # OCI labels, so an image names its source however it was built. CI's
@@ -31,11 +32,11 @@ RUN apk add --no-cache ca-certificates && \
     mkdir -p /usr/local/share/tunn/clients /data/rooms && \
     chown -R tunn:tunn /data
 
-# The same six static binaries `make dist` produces, taken prebuilt from dist/,
+# The same static binaries `make dist` produces, taken prebuilt from dist/,
 # so the darwin client carries whatever signature `scripts/sign-clients.sh`
 # gave it.
 COPY dist/tunn.sh-linux-amd64 /usr/local/bin/tunn.sh
-COPY dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 /usr/local/share/tunn/clients/
+COPY dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe /usr/local/share/tunn/clients/
 COPY dist/SHA256SUMS /usr/local/share/tunn/clients/SHA256SUMS
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 

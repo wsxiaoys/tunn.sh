@@ -89,9 +89,9 @@ IDENTIFIER=${CODESIGN_IDENTIFIER:-sh.tunn.client}
 # CODESIGN_P12_PASS_FILE is canonical; CODESIGN_P12_PASS is a legacy alias.
 P12_PASS_FILE=${CODESIGN_P12_PASS_FILE:-${CODESIGN_P12_PASS:-}}
 
-# The six binaries `make dist` writes, in its order — mirrored from the Makefile
+# The binaries `make dist` writes, in its order — mirrored from the Makefile
 # so a refreshed SHA256SUMS keeps the same shape.
-DIST_FILES="tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64"
+DIST_FILES="tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe"
 
 if [ -z "${CODESIGN_P12:-}" ]; then
 	echo "sign-clients: CODESIGN_P12 is not set; leaving the macOS client ad-hoc signed."

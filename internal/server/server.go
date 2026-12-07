@@ -479,7 +479,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	case "ssh-config":
 		code = s.cmdSSHConfig(sess, args[1:])
 	case "skill":
-		code = s.cmdSkill(sess)
+		code = s.cmdSkill(sess, args[1:])
 	case "sync":
 		code = s.cmdSync(sess, args[1:])
 	case "resolve":
