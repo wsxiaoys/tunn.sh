@@ -95,7 +95,7 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte("relay.tunn.sh — open https://tunn.sh\n"))
+	_, _ = w.Write([]byte("tunn.sh relay — open https://tunn.sh\n"))
 }
 
 // siteHost is the apex: its root is the landing page, every other
