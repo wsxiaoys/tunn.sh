@@ -65,6 +65,13 @@
 #   TUNN_IOS_NSE_PROFILE_UUID optional; when set, the profile installed under
 #                         that UUID is verified against TUNN_IOS_NSE_PROFILE_NAME
 #                         instead of resolving the NSE profile by name.
+#   TUNN_IOS_LA_PROFILE_NAME optional; the App Store provisioning profile for
+#                         the TunnLiveActivity extension (<bundle>.LiveActivity).
+#                         When set alongside TUNN_IOS_PROFILE_NAME, it is
+#                         resolved-or-created and written in provisioningProfiles.
+#   TUNN_IOS_LA_PROFILE_UUID optional; when set, the profile installed under
+#                         that UUID is verified against TUNN_IOS_LA_PROFILE_NAME
+#                         instead of resolving the LiveActivity profile by name.
 #   TUNN_IOS_UPLOADER     altool (default) or itms. See --help.
 #   TUNN_IOS_BUILD_NAME   overrides the build name (default: the part of
 #                         flutter/pubspec.yaml's `version:` before '+').
@@ -127,6 +134,13 @@ Environment:
   TUNN_IOS_NSE_PROFILE_UUID  optional; when set, the profile already installed
                          under this UUID is verified against
                          TUNN_IOS_NSE_PROFILE_NAME instead of resolving by name.
+  TUNN_IOS_LA_PROFILE_NAME  optional; the App Store provisioning profile for
+                         the TunnLiveActivity extension (<bundle>.LiveActivity).
+                         When set alongside TUNN_IOS_PROFILE_NAME, it is
+                         resolved-or-created and added to the manual export plist.
+  TUNN_IOS_LA_PROFILE_UUID  optional; when set, the profile already installed
+                         under this UUID is verified against
+                         TUNN_IOS_LA_PROFILE_NAME instead of resolving by name.
   TUNN_IOS_UPLOADER      uploader to use, one of:
                            altool  (default) xcrun altool --upload-app, the
                                    command Flutter's own `build ipa` output
@@ -150,9 +164,10 @@ Environment:
 Signing: with TUNN_IOS_PROFILE_NAME unset both archive and export rely on this
 Mac's Xcode being signed in to the Apple Developer team in
 ios/Flutter/Signing.xcconfig. Set TUNN_IOS_PROFILE_NAME (and optionally
-TUNN_IOS_NSE_PROFILE_NAME) to force manual signing for both the archive (via a
-generated, gitignored flutter/ios/Flutter/ReleaseSigning.xcconfig removed on
-exit) and the export (via a generated manual plist), needing no Xcode login.
+TUNN_IOS_NSE_PROFILE_NAME / TUNN_IOS_LA_PROFILE_NAME) to force manual signing
+for both the archive (via a generated, gitignored
+flutter/ios/Flutter/ReleaseSigning.xcconfig removed on exit) and the export
+(via a generated manual plist), needing no Xcode login.
 Either way the key authenticates the upload.
 EOF
 }
@@ -182,6 +197,8 @@ profile_name=${TUNN_IOS_PROFILE_NAME:-}
 profile_uuid=${TUNN_IOS_PROFILE_UUID:-}
 nse_profile_name=${TUNN_IOS_NSE_PROFILE_NAME:-}
 nse_profile_uuid=${TUNN_IOS_NSE_PROFILE_UUID:-}
+la_profile_name=${TUNN_IOS_LA_PROFILE_NAME:-}
+la_profile_uuid=${TUNN_IOS_LA_PROFILE_UUID:-}
 
 # Where Xcode looks for installed provisioning profiles.
 profile_dir="${HOME:-/tmp}/Library/MobileDevice/Provisioning Profiles"
@@ -321,16 +338,18 @@ read_bundle_id() {
 }
 
 # Write the signingStyle=manual export plist to $1, mapping bundle id $2 to the
-# profile named $3 (and optionally NSE bundle id $4 to profile $5). Generated at
-# run time into flutter/build/ios/ (gitignored) because profile names are
-# operator values that must not be committed; flutter/ios/ExportOptions.plist
-# stays the automatic variant.
+# profile named $3 (and optionally NSE bundle id $4 -> $5, LiveActivity bundle
+# id $6 -> $7). Generated at run time into flutter/build/ios/ (gitignored)
+# because profile names are operator values that must not be committed;
+# flutter/ios/ExportOptions.plist stays the automatic variant.
 write_manual_plist() {
 	out_plist=$1
 	app_bundle=$2
 	app_profile=$3
 	ext_bundle=${4:-}
 	ext_profile=${5:-}
+	la_bundle=${6:-}
+	la_profile=${7:-}
 	parent=$(dirname "$out_plist")
 	mkdir -p "$parent"
 	{
@@ -352,6 +371,12 @@ EOF
 			cat <<EOF
 		<key>$ext_bundle</key>
 		<string>$ext_profile</string>
+EOF
+		fi
+		if [ -n "$la_bundle" ] && [ -n "$la_profile" ]; then
+			cat <<EOF
+		<key>$la_bundle</key>
+		<string>$la_profile</string>
 EOF
 		fi
 		cat <<'EOF'
@@ -574,19 +599,24 @@ explain_export_failure() {
 # archive pass. Removed on exit by the staging trap above.
 # CODE_SIGN_STYLE = Manual is inert on its own (project.pbxproj's own setting
 # overrides a base xcconfig) and is kept only to match intent;
-# TUNN_CODE_SIGN_STYLE / TUNN_NSE_CODE_SIGN_STYLE are the keys that actually
-# take effect, per target. The NSE style follows its profile: an app-only release
-# (no TUNN_IOS_NSE_PROFILE_NAME) leaves the NotificationService target on Xcode
-# automatic signing rather than forcing Manual with an empty specifier.
+# TUNN_CODE_SIGN_STYLE / TUNN_NSE_CODE_SIGN_STYLE / TUNN_LA_CODE_SIGN_STYLE are
+# the keys that actually take effect, per target. Each extension's style follows
+# its profile: omitting a profile leaves that extension on Xcode automatic
+# signing rather than forcing Manual with an empty specifier.
 write_signing_xcconfig() {
 	app_profile=$1
 	ext_profile=${2:-}
+	la_profile=${3:-}
 	nse_style=Automatic
 	if [ -n "$ext_profile" ]; then
 		nse_style=Manual
 	fi
+	la_style=Automatic
+	if [ -n "$la_profile" ]; then
+		la_style=Manual
+	fi
 	if [ "$dry_run" = 1 ]; then
-		echo "release-ios: DRY_RUN: write $generated_signing (TUNN_CODE_SIGN_STYLE = Manual, CODE_SIGN_IDENTITY = Apple Distribution, TUNN_APP_PROFILE_SPECIFIER = $app_profile, TUNN_NSE_CODE_SIGN_STYLE = $nse_style, TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile})"
+		echo "release-ios: DRY_RUN: write $generated_signing (TUNN_CODE_SIGN_STYLE = Manual, CODE_SIGN_IDENTITY = Apple Distribution, TUNN_APP_PROFILE_SPECIFIER = $app_profile, TUNN_NSE_CODE_SIGN_STYLE = $nse_style, TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile}, TUNN_LA_CODE_SIGN_STYLE = $la_style, TUNN_LA_PROFILE_SPECIFIER =${la_profile:+ $la_profile})"
 		return 0
 	fi
 	cat > "$generated_signing" <<EOF
@@ -598,6 +628,8 @@ CODE_SIGN_IDENTITY = Apple Distribution
 TUNN_APP_PROFILE_SPECIFIER = $app_profile
 TUNN_NSE_CODE_SIGN_STYLE = $nse_style
 TUNN_NSE_PROFILE_SPECIFIER =${ext_profile:+ $ext_profile}
+TUNN_LA_CODE_SIGN_STYLE = $la_style
+TUNN_LA_PROFILE_SPECIFIER =${la_profile:+ $la_profile}
 EOF
 }
 
@@ -628,9 +660,19 @@ if [ -n "$profile_name" ]; then
 			install_profile "$nse_profile_name" "$nse_bundle" "$nse_profile_uuid" "TUNN_IOS_NSE_PROFILE_UUID"
 		fi
 	fi
+	la_bundle=
+	if [ -n "$la_profile_name" ]; then
+		la_bundle="${bundle}.LiveActivity"
+		echo "release-ios: signing: manual LiveActivity (profile '$la_profile_name' for '$la_bundle')"
+		if [ -n "$la_profile_uuid" ]; then
+			use_installed_profile "$la_profile_name" "$la_profile_uuid" "TUNN_IOS_LA_PROFILE_UUID"
+		else
+			install_profile "$la_profile_name" "$la_bundle" "$la_profile_uuid" "TUNN_IOS_LA_PROFILE_UUID"
+		fi
+	fi
 	plist=$flutter_dir/build/ios/ExportOptions.manual.plist
-	write_manual_plist "$plist" "$bundle" "$profile_name" "$nse_bundle" "$nse_profile_name"
-	write_signing_xcconfig "$profile_name" "$nse_profile_name"
+	write_manual_plist "$plist" "$bundle" "$profile_name" "$nse_bundle" "$nse_profile_name" "$la_bundle" "$la_profile_name"
+	write_signing_xcconfig "$profile_name" "$nse_profile_name" "$la_profile_name"
 	echo "release-ios: signing: archive forced to manual ($generated_signing)"
 else
 	echo "release-ios: signing: automatic ($plist; set TUNN_IOS_PROFILE_NAME to sign through the API key instead)"

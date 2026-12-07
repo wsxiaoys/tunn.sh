@@ -64,6 +64,17 @@ func (r *Router) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss
 	return prov.Dismiss(ctx, ep, d)
 }
 
+// PushLive dispatches to the provider configured for ep.Platform. An empty
+// ep.Platform defaults to "ios". If no provider is configured for the platform,
+// PushLive returns a non-ErrBadToken error so valid tokens are never pruned.
+func (r *Router) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error {
+	prov, err := r.providerFor(ep.Platform)
+	if err != nil {
+		return err
+	}
+	return prov.PushLive(ctx, ep, summary)
+}
+
 // Platforms returns the sorted list of platforms configured on r.
 func (r *Router) Platforms() []string {
 	if r == nil || len(r.providers) == 0 {

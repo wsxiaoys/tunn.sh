@@ -21,6 +21,8 @@ import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
+import 'package:conduit/features/push/presentation/live_activity_controller.dart';
+import 'package:conduit/features/push/presentation/live_activity_sheet.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/inbox_repository.dart';
@@ -68,6 +70,7 @@ class AppShell extends StatefulWidget {
     this.roomWatch,
     this.resumeCoordinator,
     this.pushController,
+    this.liveActivityController,
     this.latencyTracker,
     this.netcheckProbe,
     this.pingProbe,
@@ -141,6 +144,9 @@ class AppShell extends StatefulWidget {
   /// Optional push coordinator handling APNs registration, shared Keychain
   /// sync, tap routing, and the passive denied-permission Inbox hint.
   final PushController? pushController;
+
+  /// Optional opt-in Live Activity (iOS) / Live Status (Android) controller.
+  final LiveActivityController? liveActivityController;
 
   /// Optional structured latency diagnostics tracker (`t0`–`t4`) shared across
   /// push taps, foreground resume, SSH connects, tab switches, and keypad UI.
@@ -307,10 +313,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _syncTerminalSnapshots();
     unawaited(_browserWorkspace.loadPersisted());
     widget.pushController?.attachTapHandler(_navigationCoordinator.handlePushTap);
+    widget.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _mountAlertOverlay();
       widget.pushController?.start();
+      unawaited(widget.liveActivityController?.load());
       unawaited(widget.roomController.init());
     });
     widget.roomController.addListener(_onRoomControllerChanged);
@@ -447,6 +455,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         dialLibrary: widget.dialLibrary,
         resetRelay: widget.resetRelay,
         pushController: widget.pushController,
+        liveActivityController: widget.liveActivityController,
         latencyTracker: widget.latencyTracker,
       );
     }
@@ -458,6 +467,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _navigationCoordinator.handlePushTap,
       );
       widget.pushController?.start();
+    }
+    if (oldWidget.liveActivityController != widget.liveActivityController) {
+      oldWidget.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
+      widget.liveActivityController?.attachDeepLinkHandler(_handleDeepLink);
+      unawaited(widget.liveActivityController?.load());
     }
     if (oldWidget.roomWatch != widget.roomWatch ||
         oldWidget.relayHostKey != widget.relayHostKey) {
@@ -477,6 +491,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.pushController?.detachTapHandler(
       _navigationCoordinator.handlePushTap,
     );
+    widget.liveActivityController?.detachDeepLinkHandler(_handleDeepLink);
     _alertOverlayEntry?.remove();
     _alertOverlayEntry?.dispose();
     _alertOverlayEntry = null;
@@ -512,6 +527,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         dialLibrary: widget.dialLibrary,
         resetRelay: widget.resetRelay,
         pushController: widget.pushController,
+        liveActivityController: widget.liveActivityController,
         latencyTracker: widget.latencyTracker,
       );
       _ownedResumeCoordinator = owned;
@@ -729,11 +745,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final liveActivity = widget.liveActivityController;
     return ListenableBuilder(
       listenable: Listenable.merge([
         widget.roomController,
         _inboxCoordinator,
         _navigationCoordinator,
+        ?liveActivity,
       ]),
       builder: (context, _) {
         final controller = widget.roomController;
@@ -795,6 +813,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             palette: widget.themeController.palette,
             onOpenTerminal: _openTerminal,
             onOpenAppearance: _openAppearance,
+            onOpenLiveActivity: _liveActivityMenuCallback,
             onOpenRoomInfo: () => unawaited(_openRoomInfo()),
             onLock: _lock,
             onDisconnect: _disconnect,
@@ -807,6 +826,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               palette: widget.themeController.palette,
               onOpenBrowser: () => unawaited(_openBrowser()),
               onOpenAppearance: _openAppearance,
+              onOpenLiveActivity: _liveActivityMenuCallback,
               onLock: _lock,
               onDisconnect: _disconnect,
               focusAddress: _navigationCoordinator.pendingBrowserHubFocus,
@@ -903,6 +923,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       onOpenItem: _onOpenInboxItem,
       onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
       onOpenAppearance: _openAppearance,
+      onOpenLiveActivity: _liveActivityMenuCallback,
       onLock: _lock,
       onDisconnect: _disconnect,
       showPushDeniedHint: showDeniedHint,
@@ -1021,6 +1042,27 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       context: context,
       controller: widget.themeController,
     );
+  }
+
+  VoidCallback? get _liveActivityMenuCallback {
+    final controller = widget.liveActivityController;
+    if (controller == null || !controller.isSupported) return null;
+    return () => unawaited(_openLiveActivity(controller));
+  }
+
+  Future<void> _openLiveActivity(LiveActivityController controller) async {
+    await showLiveActivitySheet(
+      context: context,
+      controller: controller,
+    );
+  }
+
+  void _handleDeepLink(String url) {
+    if (!mounted || !isInboxDeepLink(url)) return;
+    _navigationCoordinator.navigateToInboxTab();
+    if (widget.roomController.status != RoomStatus.needsSetup) {
+      unawaited(widget.roomController.refreshSilently());
+    }
   }
 
   /// Opens the Room info page from the room header card: the device-global

@@ -4,6 +4,24 @@ import UIKit
 class SceneDelegate: FlutterSceneDelegate {
     private var privacyOverlay: UIView?
 
+    override func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        super.scene(scene, willConnectTo: session, options: connectionOptions)
+        for context in connectionOptions.urlContexts {
+            (UIApplication.shared.delegate as? AppDelegate)?.handleDeepLink(context.url)
+        }
+    }
+
+    override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        super.scene(scene, openURLContexts: URLContexts)
+        for context in URLContexts {
+            (UIApplication.shared.delegate as? AppDelegate)?.handleDeepLink(context.url)
+        }
+    }
+
     override func sceneWillResignActive(_ scene: UIScene) {
         super.sceneWillResignActive(scene)
         guard let windowScene = scene as? UIWindowScene,

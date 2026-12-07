@@ -43,6 +43,21 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>TunnAPNsEnvironment</key>
 	<string>$(APS_ENVIRONMENT)</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>sh.tunn.deeplink</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>tunn</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

@@ -29,6 +29,11 @@ const (
 	// dismissals cannot starve each other.
 	DefaultDismissTokenBurst    = 10
 	DefaultDismissTokenInterval = 2 * time.Second
+	// DefaultLiveTokenBurst and DefaultLiveTokenInterval enforce a separate
+	// per-token bucket for Live Activity / Live Status updates so live updates
+	// never starve alerts or dismissals.
+	DefaultLiveTokenBurst    = 6
+	DefaultLiveTokenInterval = 2 * time.Second
 	// DefaultPushTimeout bounds one APNs HTTP request.
 	DefaultPushTimeout = 10 * time.Second
 
@@ -46,6 +51,8 @@ type SenderOptions struct {
 	Burst        int
 	DismissRate  rate.Limit
 	DismissBurst int
+	LiveRate     rate.Limit
+	LiveBurst    int
 	PushTimeout  time.Duration
 	Now          func() time.Time
 }
@@ -54,6 +61,7 @@ type sendJob struct {
 	ep      Endpoint
 	env     *proto.AlertEnvelope
 	dismiss *proto.AlertDismiss
+	live    *LiveSummary
 }
 
 type tokenLimiter struct {
@@ -70,6 +78,8 @@ type Sender struct {
 	burst            int
 	dismissRateLimit rate.Limit
 	dismissBurst     int
+	liveRateLimit    rate.Limit
+	liveBurst        int
 	pushTimeout      time.Duration
 	now              func() time.Time
 
@@ -81,6 +91,7 @@ type Sender struct {
 	mu              sync.Mutex
 	limiters        map[string]*tokenLimiter
 	dismissLimiters map[string]*tokenLimiter
+	liveLimiters    map[string]*tokenLimiter
 	logLim          *rate.Limiter
 
 	queueDropped atomic.Int64
@@ -117,6 +128,14 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 	if dBurst <= 0 {
 		dBurst = DefaultDismissTokenBurst
 	}
+	lLim := opts.LiveRate
+	if lLim <= 0 {
+		lLim = rate.Every(DefaultLiveTokenInterval)
+	}
+	lBurst := opts.LiveBurst
+	if lBurst <= 0 {
+		lBurst = DefaultLiveTokenBurst
+	}
 	timeout := opts.PushTimeout
 	if timeout <= 0 {
 		timeout = DefaultPushTimeout
@@ -134,6 +153,8 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 		burst:            burst,
 		dismissRateLimit: dLim,
 		dismissBurst:     dBurst,
+		liveRateLimit:    lLim,
+		liveBurst:        lBurst,
 		pushTimeout:      timeout,
 		now:              nowFn,
 		queue:            make(chan sendJob, qSize),
@@ -141,6 +162,7 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 		cancel:           cancel,
 		limiters:         map[string]*tokenLimiter{},
 		dismissLimiters:  map[string]*tokenLimiter{},
+		liveLimiters:     map[string]*tokenLimiter{},
 		logLim:           rate.NewLimiter(rate.Every(10*time.Second), 1),
 	}
 	for range workers {
@@ -195,6 +217,29 @@ func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.AlertDismiss) bool {
 	}
 }
 
+// EnqueueLive schedules one desensitized live summary delivery without
+// blocking. It uses its own per-token rate bucket so live updates never starve
+// alerts or dismissals.
+func (s *Sender) EnqueueLive(ep Endpoint, summary LiveSummary) bool {
+	if s == nil || s.ctx.Err() != nil || ep.Token == "" || !validLiveEvent(summary.Event) {
+		return false
+	}
+	if !s.allowLiveToken(ep.Token) {
+		s.rateDropped.Add(1)
+		s.logDrops()
+		return false
+	}
+	cp := summary
+	select {
+	case s.queue <- sendJob{ep: ep, live: &cp}:
+		return true
+	default:
+		s.queueDropped.Add(1)
+		s.logDrops()
+		return false
+	}
+}
+
 // Close stops the worker pool and waits for in-flight deliveries to return.
 func (s *Sender) Close() {
 	if s == nil {
@@ -219,6 +264,10 @@ func (s *Sender) allowToken(token string) bool {
 
 func (s *Sender) allowDismissToken(token string) bool {
 	return s.allowTokenWith(s.dismissLimiters, s.dismissRateLimit, s.dismissBurst, token)
+}
+
+func (s *Sender) allowLiveToken(token string) bool {
+	return s.allowTokenWith(s.liveLimiters, s.liveRateLimit, s.liveBurst, token)
 }
 
 func (s *Sender) allowTokenWith(limiters map[string]*tokenLimiter, rLim rate.Limit, burst int, token string) bool {
@@ -266,29 +315,52 @@ func (s *Sender) deliver(job sendJob) {
 	defer cancel()
 
 	var err error
-	if job.dismiss != nil {
+	switch {
+	case job.live != nil:
+		err = s.provider.PushLive(ctx, job.ep, *job.live)
+	case job.dismiss != nil:
 		err = s.provider.Dismiss(ctx, job.ep, job.dismiss)
-	} else {
+	default:
 		err = s.provider.Push(ctx, job.ep, job.env)
 	}
 	if err == nil {
 		return
 	}
 	if errors.Is(err, ErrBadToken) && s.registry != nil {
-		s.pruneIfUnchanged(job.ep.FP, job.ep.Token)
+		s.pruneIfUnchanged(job.ep)
 	}
 	log.Printf("push: %s: %v", job.ep.FP, err)
 }
 
-// pruneIfUnchanged deletes tunn:push:<fp> only if the stored token still
-// matches failedToken, avoiding a race against a concurrent re-registration.
-func (s *Sender) pruneIfUnchanged(fp, failedToken string) {
-	cur, found, err := s.registry.GetPushEndpoint(fp)
+// pruneIfUnchanged clears or deletes the rejected token in tunn:push:<fp> only
+// if the stored value still matches ep.Token, avoiding a race against a
+// concurrent re-registration. For iOS Live Activity tokens (TokenKindLiveStart
+// and TokenKindLiveUpdate), only that specific field is cleared so the device
+// push endpoint and opt-in remain intact.
+func (s *Sender) pruneIfUnchanged(ep Endpoint) {
+	cur, found, err := s.registry.GetPushEndpoint(ep.FP)
 	if err != nil || !found {
 		return
 	}
-	if cur.Token != failedToken {
-		return
+	switch ep.TokenKind {
+	case TokenKindLiveStart:
+		if cur.LiveStartToken != ep.Token {
+			return
+		}
+		cur.LiveStartToken = ""
+		cur.UpdatedAt = s.now().UTC()
+		_ = s.registry.PutPushEndpoint(cur)
+	case TokenKindLiveUpdate:
+		if cur.LiveUpdateToken != ep.Token {
+			return
+		}
+		cur.LiveUpdateToken = ""
+		cur.UpdatedAt = s.now().UTC()
+		_ = s.registry.PutPushEndpoint(cur)
+	default:
+		if cur.Token != ep.Token {
+			return
+		}
+		_ = s.registry.DeletePushEndpoint(ep.FP)
 	}
-	_ = s.registry.DeletePushEndpoint(fp)
 }

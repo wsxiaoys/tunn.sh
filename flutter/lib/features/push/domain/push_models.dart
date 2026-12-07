@@ -1,3 +1,5 @@
+import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter/foundation.dart';
 
 export 'package:conduit/core/domain/delivered_push_alert.dart';
@@ -262,4 +264,152 @@ class PushAlertDismissEvent {
 
   @override
   int get hashCode => Object.hash(id, room, node, dismissedAt);
+}
+
+/// Desensitized room-level aggregate coding-agent counts used by iOS Live
+/// Activity and Android Live Status notification.
+///
+/// Carries ONLY non-negative aggregate counts — never node names, paths,
+/// commands, prompts, or terminal snippets.
+@immutable
+class LiveActivityCounts {
+  const LiveActivityCounts({
+    this.working = 0,
+    this.blocked = 0,
+    this.error = 0,
+    this.done = 0,
+  });
+
+  static const LiveActivityCounts zero = LiveActivityCounts();
+
+  final int working;
+  final int blocked;
+  final int error;
+  final int done;
+
+  /// True when at least one agent is actively working, blocked, or errored.
+  bool get isActive => working + blocked + error > 0;
+
+  /// Computes aggregate counts across all online nodes in [room], ignoring
+  /// `idle` agents and offline nodes.
+  factory LiveActivityCounts.fromRoom(RoomInfo room) {
+    var working = 0;
+    var blocked = 0;
+    var error = 0;
+    var done = 0;
+    for (final node in room.nodes) {
+      if (!node.online) continue;
+      for (final agent in node.agents) {
+        switch (agent.state) {
+          case AgentState.working:
+            working += 1;
+          case AgentState.blocked:
+            blocked += 1;
+          case AgentState.error:
+            error += 1;
+          case AgentState.done:
+            done += 1;
+          case AgentState.idle:
+            break;
+        }
+      }
+    }
+    return LiveActivityCounts(
+      working: working,
+      blocked: blocked,
+      error: error,
+      done: done,
+    );
+  }
+
+  Map<String, int> toWire() => <String, int>{
+    'working': working,
+    'blocked': blocked,
+    'error': error,
+    'done': done,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is LiveActivityCounts &&
+      other.working == working &&
+      other.blocked == blocked &&
+      other.error == error &&
+      other.done == done;
+
+  @override
+  int get hashCode => Object.hash(working, blocked, error, done);
+
+  @override
+  String toString() =>
+      'LiveActivityCounts(working: $working, blocked: $blocked, '
+      'error: $error, done: $done)';
+}
+
+/// Kind of Live Activity token event delivered by iOS ActivityKit.
+enum LiveActivityTokenKind {
+  start,
+  update,
+  clearUpdate;
+
+  static LiveActivityTokenKind? fromWire(Object? raw) {
+    switch (raw) {
+      case 'start':
+        return LiveActivityTokenKind.start;
+      case 'update':
+        return LiveActivityTokenKind.update;
+      case 'clear_update':
+        return LiveActivityTokenKind.clearUpdate;
+      default:
+        return null;
+    }
+  }
+}
+
+/// Live Activity push token event delivered by `sh.tunn/push`
+/// `onLiveActivityToken`.
+@immutable
+class LiveActivityTokenEvent {
+  const LiveActivityTokenEvent({
+    required this.kind,
+    this.token,
+    this.env = 'prod',
+  });
+
+  final LiveActivityTokenKind kind;
+
+  /// Lowercase hex APNs Live Activity token (`start` / `update`), or null for
+  /// [LiveActivityTokenKind.clearUpdate].
+  final String? token;
+
+  /// APNs environment (`"sandbox"` or `"prod"`).
+  final String env;
+
+  static LiveActivityTokenEvent? fromWire(Object? raw) {
+    if (raw is! Map) return null;
+    final kind = LiveActivityTokenKind.fromWire(raw['kind']);
+    if (kind == null) return null;
+    final rawEnv = raw['env'];
+    final env = rawEnv is String && rawEnv.isNotEmpty ? rawEnv : 'prod';
+    if (kind == LiveActivityTokenKind.clearUpdate) {
+      return LiveActivityTokenEvent(kind: kind, env: env);
+    }
+    final rawToken = raw['token'];
+    if (rawToken is! String || rawToken.trim().isEmpty) return null;
+    return LiveActivityTokenEvent(
+      kind: kind,
+      token: rawToken.trim().toLowerCase(),
+      env: env,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is LiveActivityTokenEvent &&
+      other.kind == kind &&
+      other.token == token &&
+      other.env == env;
+
+  @override
+  int get hashCode => Object.hash(kind, token, env);
 }

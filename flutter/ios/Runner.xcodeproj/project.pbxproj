@@ -25,6 +25,16 @@
 		78F100442EC4000100C636F1 /* PushAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100012EC4000100C636F1 /* PushAlert.swift */; };
 		78F100182EC4000100C636F1 /* PushKeychainStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */; };
 		78F100172EC4000100C636F1 /* NotificationService.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 78F100062EC4000100C636F1 /* NotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		78F200112EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200012EC4000100C636F1 /* LiveActivityAttributes.swift */; };
+		78F200122EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200012EC4000100C636F1 /* LiveActivityAttributes.swift */; };
+		78F200132EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200012EC4000100C636F1 /* LiveActivityAttributes.swift */; };
+		78F200142EC4000100C636F1 /* TunnLiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */; };
+		78F200152EC4000100C636F1 /* TunnLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200032EC4000100C636F1 /* TunnLiveActivityBundle.swift */; };
+		78F200162EC4000100C636F1 /* TunnLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200042EC4000100C636F1 /* TunnLiveActivityWidget.swift */; };
+		78F200172EC4000100C636F1 /* LiveActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F200072EC4000100C636F1 /* LiveActivityTests.swift */; };
+		78F200182EC4000100C636F1 /* TunnLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 78F200062EC4000100C636F1 /* TunnLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		78F200192EC4000100C636F1 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F200082EC4000100C636F1 /* WidgetKit.framework */; };
+		78F2001A2EC4000100C636F1 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 78F200092EC4000100C636F1 /* SwiftUI.framework */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -45,6 +55,13 @@
 			remoteGlobalIDString = 78F100502EC4000100C636F1;
 			remoteInfo = NotificationService;
 		};
+		78F200412EC4000100C636F1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 97C146E61CF9000F007C117D /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 78F200502EC4000100C636F1;
+			remoteInfo = TunnLiveActivity;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -57,6 +74,17 @@
 				78F100172EC4000100C636F1 /* NotificationService.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		78F200342EC4000100C636F1 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				78F200182EC4000100C636F1 /* TunnLiveActivity.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		9705A1C41CF9048500538489 /* Embed Frameworks */ = {
@@ -92,6 +120,15 @@
 		78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlertEnvelopeTests.swift; sourceTree = "<group>"; };
 		78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushKeychainStoreTests.swift; sourceTree = "<group>"; };
 		78F100082EC4000100C636F1 /* Runner.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Runner.entitlements; sourceTree = "<group>"; };
+		78F200012EC4000100C636F1 /* LiveActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityAttributes.swift; sourceTree = "<group>"; };
+		78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnLiveActivityManager.swift; sourceTree = "<group>"; };
+		78F200032EC4000100C636F1 /* TunnLiveActivityBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnLiveActivityBundle.swift; sourceTree = "<group>"; };
+		78F200042EC4000100C636F1 /* TunnLiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnLiveActivityWidget.swift; sourceTree = "<group>"; };
+		78F200052EC4000100C636F1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		78F200062EC4000100C636F1 /* TunnLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TunnLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		78F200072EC4000100C636F1 /* LiveActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityTests.swift; sourceTree = "<group>"; };
+		78F200082EC4000100C636F1 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		78F200092EC4000100C636F1 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -107,6 +144,15 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		78F200322EC4000100C636F1 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				78F200192EC4000100C636F1 /* WidgetKit.framework in Frameworks */,
+				78F2001A2EC4000100C636F1 /* SwiftUI.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -127,6 +173,7 @@
 				331C807B294A618700263BE5 /* RunnerTests.swift */,
 				78F100072EC4000100C636F1 /* AlertEnvelopeTests.swift */,
 				78F100192EC4000100C636F1 /* PushKeychainStoreTests.swift */,
+				78F200072EC4000100C636F1 /* LiveActivityTests.swift */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -136,6 +183,7 @@
 			children = (
 				78F100012EC4000100C636F1 /* PushAlert.swift */,
 				78F100022EC4000100C636F1 /* PushKeychainStore.swift */,
+				78F200012EC4000100C636F1 /* LiveActivityAttributes.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -148,6 +196,25 @@
 				78F100052EC4000100C636F1 /* NotificationService.entitlements */,
 			);
 			path = NotificationService;
+			sourceTree = "<group>";
+		};
+		78F200222EC4000100C636F1 /* TunnLiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				78F200032EC4000100C636F1 /* TunnLiveActivityBundle.swift */,
+				78F200042EC4000100C636F1 /* TunnLiveActivityWidget.swift */,
+				78F200052EC4000100C636F1 /* Info.plist */,
+			);
+			path = TunnLiveActivity;
+			sourceTree = "<group>";
+		};
+		78F200232EC4000100C636F1 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				78F200082EC4000100C636F1 /* WidgetKit.framework */,
+				78F200092EC4000100C636F1 /* SwiftUI.framework */,
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 		9740EEB11CF90186004384FC /* Flutter */ = {
@@ -169,6 +236,8 @@
 				97C146F01CF9000F007C117D /* Runner */,
 				78F100212EC4000100C636F1 /* Shared */,
 				78F100222EC4000100C636F1 /* NotificationService */,
+				78F200222EC4000100C636F1 /* TunnLiveActivity */,
+				78F200232EC4000100C636F1 /* Frameworks */,
 				97C146EF1CF9000F007C117D /* Products */,
 				331C8082294A63A400263BE5 /* RunnerTests */,
 			);
@@ -180,6 +249,7 @@
 				97C146EE1CF9000F007C117D /* Runner.app */,
 				331C8081294A63A400263BE5 /* RunnerTests.xctest */,
 				78F100062EC4000100C636F1 /* NotificationService.appex */,
+				78F200062EC4000100C636F1 /* TunnLiveActivity.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -196,6 +266,7 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */,
+				78F200022EC4000100C636F1 /* TunnLiveActivityManager.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */,
 				78F100082EC4000100C636F1 /* Runner.entitlements */,
@@ -240,6 +311,23 @@
 			productReference = 78F100062EC4000100C636F1 /* NotificationService.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		78F200502EC4000100C636F1 /* TunnLiveActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 78F200512EC4000100C636F1 /* Build configuration list for PBXNativeTarget "TunnLiveActivity" */;
+			buildPhases = (
+				78F200312EC4000100C636F1 /* Sources */,
+				78F200322EC4000100C636F1 /* Frameworks */,
+				78F200332EC4000100C636F1 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TunnLiveActivity;
+			productName = TunnLiveActivity;
+			productReference = 78F200062EC4000100C636F1 /* TunnLiveActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		97C146ED1CF9000F007C117D /* Runner */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 97C147051CF9000F007C117D /* Build configuration list for PBXNativeTarget "Runner" */;
@@ -250,12 +338,14 @@
 				97C146EC1CF9000F007C117D /* Resources */,
 				9705A1C41CF9048500538489 /* Embed Frameworks */,
 				78F100342EC4000100C636F1 /* Embed App Extensions */,
+				78F200342EC4000100C636F1 /* Embed Foundation Extensions */,
 				3B06AD1E1E4923F5004D2608 /* Thin Binary */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				78F100422EC4000100C636F1 /* PBXTargetDependency */,
+				78F200422EC4000100C636F1 /* PBXTargetDependency */,
 			);
 			name = Runner;
 			packageProductDependencies = (
@@ -280,6 +370,9 @@
 						TestTargetID = 97C146ED1CF9000F007C117D;
 					};
 					78F100502EC4000100C636F1 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					78F200502EC4000100C636F1 = {
 						CreatedOnToolsVersion = 15.0;
 					};
 					97C146ED1CF9000F007C117D = {
@@ -307,6 +400,7 @@
 				97C146ED1CF9000F007C117D /* Runner */,
 				331C8080294A63A400263BE5 /* RunnerTests */,
 				78F100502EC4000100C636F1 /* NotificationService */,
+				78F200502EC4000100C636F1 /* TunnLiveActivity */,
 			);
 		};
 /* End PBXProject section */
@@ -320,6 +414,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		78F100332EC4000100C636F1 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		78F200332EC4000100C636F1 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -382,8 +483,10 @@
 				331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */,
 				78F100162EC4000100C636F1 /* AlertEnvelopeTests.swift in Sources */,
 				78F100182EC4000100C636F1 /* PushKeychainStoreTests.swift in Sources */,
+				78F200172EC4000100C636F1 /* LiveActivityTests.swift in Sources */,
 				78F100122EC4000100C636F1 /* PushAlert.swift in Sources */,
 				78F100432EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
+				78F200132EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -397,6 +500,16 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		78F200312EC4000100C636F1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				78F200152EC4000100C636F1 /* TunnLiveActivityBundle.swift in Sources */,
+				78F200162EC4000100C636F1 /* TunnLiveActivityWidget.swift in Sources */,
+				78F200122EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		97C146EA1CF9000F007C117D /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -405,8 +518,10 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				7884E8812EC3CC0700C636F5 /* TunnBrowserWebView.swift in Sources */,
+				78F200142EC4000100C636F1 /* TunnLiveActivityManager.swift in Sources */,
 				78F100442EC4000100C636F1 /* PushAlert.swift in Sources */,
 				78F100132EC4000100C636F1 /* PushKeychainStore.swift in Sources */,
+				78F200112EC4000100C636F1 /* LiveActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -422,6 +537,11 @@
 			isa = PBXTargetDependency;
 			target = 78F100502EC4000100C636F1 /* NotificationService */;
 			targetProxy = 78F100412EC4000100C636F1 /* PBXContainerItemProxy */;
+		};
+		78F200422EC4000100C636F1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 78F200502EC4000100C636F1 /* TunnLiveActivity */;
+			targetProxy = 78F200412EC4000100C636F1 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -686,6 +806,81 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).NotificationService";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_NSE_PROFILE_SPECIFIER)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Profile;
+		};
+		78F200612EC4000100C636F1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 9740EEB21CF90195004384FC /* Debug.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnLiveActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).LiveActivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		78F200622EC4000100C636F1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = "$(TUNN_LA_CODE_SIGN_STYLE)";
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnLiveActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).LiveActivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_LA_PROFILE_SPECIFIER)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		78F200632EC4000100C636F1 /* Profile */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = "$(TUNN_LA_CODE_SIGN_STYLE)";
+				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnLiveActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(TUNN_BUNDLE_ID).LiveActivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_LA_PROFILE_SPECIFIER)";
 				SKIP_INSTALL = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -962,6 +1157,16 @@
 				78F100612EC4000100C636F1 /* Debug */,
 				78F100622EC4000100C636F1 /* Release */,
 				78F100632EC4000100C636F1 /* Profile */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		78F200512EC4000100C636F1 /* Build configuration list for PBXNativeTarget "TunnLiveActivity" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				78F200612EC4000100C636F1 /* Debug */,
+				78F200622EC4000100C636F1 /* Release */,
+				78F200632EC4000100C636F1 /* Profile */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

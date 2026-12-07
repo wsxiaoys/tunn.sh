@@ -12,7 +12,7 @@ import (
 	"tunn.sh/internal/store"
 )
 
-const pushUsage = "tunn.sh: usage: push register --platform <ios|android> --env <prod|sandbox> --token <token> | push unregister"
+const pushUsage = "tunn.sh: usage: push register --platform <ios|android> --env <prod|sandbox> --token <token> | push unregister | push live --enabled <true|false> [--platform <ios|android>] [--env <prod|sandbox>] [--start-token <hex>] [--update-token <hex>] [--clear-update-token]"
 
 var pushPlatforms = map[string]bool{
 	"ios":     true,
@@ -24,8 +24,9 @@ var pushEnvs = map[string]bool{
 	"sandbox": true,
 }
 
-// cmdPush handles `ssh tunn.sh push register ...` and `ssh tunn.sh push unregister`.
-// Only paired app keys (KindApp) may manage their push endpoint record.
+// cmdPush handles `ssh tunn.sh push register ...`, `ssh tunn.sh push unregister`,
+// and `ssh tunn.sh push live ...`. Only paired app keys (KindApp) may manage
+// their push endpoint record.
 func (s *Server) cmdPush(sess ssh.Session, args []string) int {
 	room, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
@@ -45,7 +46,9 @@ func (s *Server) cmdPush(sess ssh.Session, args []string) int {
 	case "register":
 		return s.cmdPushRegister(sess, room.ID, mem, args[1:])
 	case "unregister":
-		return s.cmdPushUnregister(sess, mem, args[1:])
+		return s.cmdPushUnregister(sess, room.ID, mem, args[1:])
+	case "live":
+		return s.cmdPushLive(sess, room.ID, mem, args[1:])
 	default:
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
@@ -77,13 +80,26 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
 		return 1
 	}
+	fp := mem.Fingerprint()
 	ep := store.PushEndpoint{
-		FP:        mem.Fingerprint(),
+		FP:        fp,
 		RoomID:    roomID,
 		Platform:  platform,
 		Env:       env,
 		Token:     token,
 		UpdatedAt: time.Now().UTC(),
+	}
+	cur, found, err := reg.GetPushEndpoint(fp)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	// Preserve Live Activity opt-in and tokens across routine APNs/FCM token
+	// refreshes for the same room and platform.
+	if found && cur.RoomID == roomID && cur.Platform == platform {
+		ep.LiveEnabled = cur.LiveEnabled
+		ep.LiveStartToken = cur.LiveStartToken
+		ep.LiveUpdateToken = cur.LiveUpdateToken
 	}
 	if err := reg.PutPushEndpoint(ep); err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
@@ -92,7 +108,7 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 	return 0
 }
 
-func (s *Server) cmdPushUnregister(sess ssh.Session, mem store.Member, args []string) int {
+func (s *Server) cmdPushUnregister(sess ssh.Session, roomID string, mem store.Member, args []string) int {
 	if len(args) != 0 {
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
@@ -102,11 +118,190 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, mem store.Member, args []st
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
 		return 1
 	}
-	if err := reg.DeletePushEndpoint(mem.Fingerprint()); err != nil {
+	fp := mem.Fingerprint()
+	if err := reg.DeletePushEndpoint(fp); err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
+	s.Mesh.ClearLiveSubscriber(roomID, fp)
+	s.Mesh.SyncKeys(roomID)
 	return 0
+}
+
+func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, args []string) int {
+	fs := flag.NewFlagSet("push live", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		enabledStr       string
+		platform         string
+		env              string
+		rawStartToken    string
+		rawUpdateToken   string
+		clearUpdateToken bool
+	)
+	fs.StringVar(&enabledStr, "enabled", "", "")
+	fs.StringVar(&platform, "platform", "", "")
+	fs.StringVar(&env, "env", "", "")
+	fs.StringVar(&rawStartToken, "start-token", "", "")
+	fs.StringVar(&rawUpdateToken, "update-token", "", "")
+	fs.BoolVar(&clearUpdateToken, "clear-update-token", false, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
+	}
+
+	var enabled bool
+	switch enabledStr {
+	case "true":
+		enabled = true
+	case "false":
+		enabled = false
+	default:
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
+	}
+	if platform != "" && !pushPlatforms[platform] {
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
+	}
+	if env != "" && !pushEnvs[env] {
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
+	}
+
+	fp := mem.Fingerprint()
+
+	if !enabled {
+		if rawStartToken != "" || rawUpdateToken != "" || clearUpdateToken {
+			fmt.Fprintln(sess.Stderr(), pushUsage)
+			return 2
+		}
+		reg, ok := s.Mesh.Store.(store.PushRegistry)
+		if !ok {
+			fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
+			return 1
+		}
+		cur, found, err := reg.GetPushEndpoint(fp)
+		if err != nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+			return 1
+		}
+		if !found {
+			return 0
+		}
+		cur.LiveEnabled = false
+		cur.LiveStartToken = ""
+		cur.LiveUpdateToken = ""
+		cur.UpdatedAt = time.Now().UTC()
+		if err := reg.PutPushEndpoint(cur); err != nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+			return 1
+		}
+		s.Mesh.ClearLiveSubscriber(roomID, fp)
+		s.Mesh.SyncKeys(roomID)
+		return 0
+	}
+
+	if clearUpdateToken && rawUpdateToken != "" {
+		fmt.Fprintln(sess.Stderr(), pushUsage)
+		return 2
+	}
+	var startToken, updateToken string
+	if rawStartToken != "" {
+		var ok bool
+		startToken, ok = normalizeLiveHexToken(rawStartToken)
+		if !ok {
+			fmt.Fprintln(sess.Stderr(), pushUsage)
+			return 2
+		}
+	}
+	if rawUpdateToken != "" {
+		var ok bool
+		updateToken, ok = normalizeLiveHexToken(rawUpdateToken)
+		if !ok {
+			fmt.Fprintln(sess.Stderr(), pushUsage)
+			return 2
+		}
+	}
+
+	reg, ok := s.Mesh.Store.(store.PushRegistry)
+	if !ok {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: push registry is not available on this server")
+		return 1
+	}
+
+	cur, found, err := reg.GetPushEndpoint(fp)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	if !found {
+		if platform == "" || env == "" {
+			fmt.Fprintln(sess.Stderr(), pushUsage)
+			return 2
+		}
+		cur = store.PushEndpoint{
+			FP:       fp,
+			RoomID:   roomID,
+			Platform: platform,
+			Env:      env,
+		}
+	} else {
+		cur.FP = fp
+		cur.RoomID = roomID
+		if platform != "" {
+			cur.Platform = platform
+		}
+		if env != "" {
+			cur.Env = env
+		}
+		if !pushPlatforms[cur.Platform] || !pushEnvs[cur.Env] {
+			fmt.Fprintln(sess.Stderr(), pushUsage)
+			return 2
+		}
+	}
+
+	if cur.Platform == "android" {
+		if startToken != "" || updateToken != "" || clearUpdateToken {
+			fmt.Fprintln(sess.Stderr(), pushUsage)
+			return 2
+		}
+		cur.LiveStartToken = ""
+		cur.LiveUpdateToken = ""
+	} else {
+		if startToken != "" {
+			cur.LiveStartToken = startToken
+		}
+		if clearUpdateToken {
+			cur.LiveUpdateToken = ""
+		} else if updateToken != "" {
+			cur.LiveUpdateToken = updateToken
+		}
+	}
+
+	cur.LiveEnabled = true
+	cur.UpdatedAt = time.Now().UTC()
+	if err := reg.PutPushEndpoint(cur); err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	s.Mesh.SyncKeys(roomID)
+	s.Mesh.ScheduleLive(roomID)
+	return 0
+}
+
+func normalizeLiveHexToken(raw string) (string, bool) {
+	tok := strings.TrimSpace(raw)
+	if tok == "" || len(tok) > 512 {
+		return "", false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return "", false
+		}
+	}
+	return strings.ToLower(tok), true
 }
 
 func normalizePushToken(platform, raw string) (string, bool) {

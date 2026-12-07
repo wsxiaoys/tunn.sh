@@ -117,8 +117,11 @@ func (s *Server) stopBackground() {
 		if s.sweepStop != nil {
 			s.sweepStop()
 		}
-		if s.Mesh != nil && s.Mesh.Push != nil {
-			s.Mesh.Push.Close()
+		if s.Mesh != nil {
+			s.Mesh.Close()
+			if s.Mesh.Push != nil {
+				s.Mesh.Push.Close()
+			}
 		}
 		if s.meshStop != nil {
 			s.meshStop()

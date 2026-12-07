@@ -21,6 +21,24 @@ class TunnFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
 
+        val liveSummary = PushLiveSummary.fromFcmData(message.data)
+        if (liveSummary != null) {
+            val store = PushKeyStore(applicationContext)
+            if (store.isLiveActivityEnabled()) {
+                TunnNotificationHelper.showLiveSummaryNotification(
+                    context = applicationContext,
+                    working = liveSummary.working,
+                    blocked = liveSummary.blocked,
+                    error = liveSummary.error,
+                    done = liveSummary.done,
+                    isEnd = liveSummary.isEnd,
+                )
+            } else {
+                TunnNotificationHelper.cancelLiveSummaryNotification(applicationContext)
+            }
+            return
+        }
+
         val dismiss = PushAlertDismiss.fromFcmData(message.data)
         if (dismiss != null) {
             val store = PushKeyStore(applicationContext)

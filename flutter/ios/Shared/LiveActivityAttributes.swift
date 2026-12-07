@@ -1,0 +1,151 @@
+import Foundation
+
+#if canImport(ActivityKit)
+import ActivityKit
+#endif
+
+/// Semantic urgency level for the Option A — Minimalist Numeric Pulse surface.
+public enum TunnLiveActivityUrgency: String, Equatable, Sendable {
+  case working
+  case blocked
+  case error
+  case done
+}
+
+/// Pure Swift value type representing desensitized room-level agent counts.
+/// Carries ONLY non-negative aggregate counts — never node names, paths,
+/// commands, prompts, or terminal snippets.
+public struct TunnLiveActivityCounts: Codable, Hashable, Sendable {
+  public var working: Int
+  public var blocked: Int
+  public var error: Int
+  public var done: Int
+
+  public init(working: Int = 0, blocked: Int = 0, error: Int = 0, done: Int = 0) {
+    self.working = max(0, working)
+    self.blocked = max(0, blocked)
+    self.error = max(0, error)
+    self.done = max(0, done)
+  }
+
+  public var isActive: Bool {
+    working + blocked + error > 0
+  }
+}
+
+/// Pure Swift formatting output shared across the WidgetExtension and unit tests.
+public struct TunnLiveActivityDisplay: Equatable, Sendable {
+  public let urgency: TunnLiveActivityUrgency
+  public let headline: String
+  public let subtitle: String
+  public let pillLabel: String
+  public let compactText: String
+  public let minimalText: String
+
+  public static func from(_ counts: TunnLiveActivityCounts) -> TunnLiveActivityDisplay {
+    from(
+      working: counts.working,
+      blocked: counts.blocked,
+      error: counts.error,
+      done: counts.done
+    )
+  }
+
+  public static func from(
+    working rawWorking: Int,
+    blocked rawBlocked: Int,
+    error rawError: Int,
+    done rawDone: Int
+  ) -> TunnLiveActivityDisplay {
+    let working = max(0, rawWorking)
+    let blocked = max(0, rawBlocked)
+    let error = max(0, rawError)
+    _ = max(0, rawDone)
+
+    if error > 0 {
+      var parts = ["\(error) error"]
+      if blocked > 0 { parts.append("\(blocked) blocked") }
+      if working > 0 { parts.append("\(working) working") }
+      return TunnLiveActivityDisplay(
+        urgency: .error,
+        headline: parts.joined(separator: " · "),
+        subtitle: "Attention required · Tap for Inbox",
+        pillLabel: "Error",
+        compactText: "\(error)×",
+        minimalText: "!"
+      )
+    }
+
+    if blocked > 0 {
+      var parts = ["\(blocked) blocked"]
+      if working > 0 { parts.append("\(working) working") }
+      return TunnLiveActivityDisplay(
+        urgency: .blocked,
+        headline: parts.joined(separator: " · "),
+        subtitle: "Input needed · Tap to open Inbox",
+        pillLabel: "Blocked",
+        compactText: "\(blocked)!",
+        minimalText: "\(blocked)!"
+      )
+    }
+
+    if working > 0 {
+      return TunnLiveActivityDisplay(
+        urgency: .working,
+        headline: "\(working) working",
+        subtitle: "Agents running · Tap for Inbox",
+        pillLabel: "Working",
+        compactText: "\(working)",
+        minimalText: "\(working)"
+      )
+    }
+
+    return TunnLiveActivityDisplay(
+      urgency: .done,
+      headline: "All done",
+      subtitle: "No active agents",
+      pillLabel: "Done",
+      compactText: "✓",
+      minimalText: "✓"
+    )
+  }
+}
+
+#if canImport(ActivityKit)
+/// ActivityKit attributes for tunn.sh room-level coding-agent counts.
+///
+/// Intentionally carries ZERO static PII fields (no room ID, node name,
+/// path, command, or terminal text) because APNs `liveactivity` payloads are
+/// not end-to-end encrypted.
+@available(iOS 16.2, *)
+public struct TunnAgentsAttributes: ActivityAttributes {
+  public struct ContentState: Codable, Hashable, Sendable {
+    public var working: Int
+    public var blocked: Int
+    public var error: Int
+    public var done: Int
+
+    public init(working: Int = 0, blocked: Int = 0, error: Int = 0, done: Int = 0) {
+      self.working = max(0, working)
+      self.blocked = max(0, blocked)
+      self.error = max(0, error)
+      self.done = max(0, done)
+    }
+
+    public var isActive: Bool {
+      working + blocked + error > 0
+    }
+
+    public var display: TunnLiveActivityDisplay {
+      TunnLiveActivityDisplay.from(
+        working: working,
+        blocked: blocked,
+        error: error,
+        done: done
+      )
+    }
+  }
+
+  public init() {}
+}
+#endif

@@ -41,19 +41,23 @@ type nodeDirectory interface {
 	// with the fields a peer-relay pick ranks on. Unlike inRoom/elsewhere it
 	// is room-wide, so PickRelays reads one list however the nodes are held.
 	peers(roomID string) []relayPeer
-	// setAgents stores n's sealed agent blob under (epoch, seq) CAS semantics,
-	// returning true iff the write committed.
-	setAgents(n *Node, seq uint64, blob *proto.AgentsBlob) bool
+	// setAgents stores n's sealed agent blob (and optional opt-in counts) under
+	// (epoch, seq) CAS semantics, returning true iff the write committed.
+	setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, counts *proto.AgentCounts) bool
 	// agents batch-reads the sealed agent blobs for keys in one round trip
 	// (MGET on Redis, in-memory map locally).
 	agents(keys []string) map[string]*proto.AgentsBlob
+	// agentCounts batch-reads the opt-in desensitized AgentCounts for keys in
+	// one round trip (MGET on Redis, in-memory map locally).
+	agentCounts(keys []string) map[string]proto.AgentCounts
 }
 
 // localAgents is one node's latest sealed agent blob in the in-process directory.
 type localAgents struct {
-	n    *Node
-	seq  uint64
-	blob *proto.AgentsBlob
+	n      *Node
+	seq    uint64
+	blob   *proto.AgentsBlob
+	counts *proto.AgentCounts
 }
 
 // localDirectory is the in-process node directory: a node not in its map is
@@ -170,8 +174,8 @@ func cloneAgentsBlob(b *proto.AgentsBlob) *proto.AgentsBlob {
 	}
 }
 
-func (d *localDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob) bool {
-	if !agentsBlobWithinCap(blob) {
+func (d *localDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, counts *proto.AgentCounts) bool {
+	if !agentsBlobWithinCap(blob) || (counts != nil && !counts.Valid()) {
 		return false
 	}
 	d.mu.Lock()
@@ -182,7 +186,7 @@ func (d *localDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob) 
 	if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n && seq <= cur.seq {
 		return false
 	}
-	d.agentsMap[n.Key] = localAgents{n: n, seq: seq, blob: cloneAgentsBlob(blob)}
+	d.agentsMap[n.Key] = localAgents{n: n, seq: seq, blob: cloneAgentsBlob(blob), counts: counts.Clone()}
 	return true
 }
 
@@ -196,6 +200,21 @@ func (d *localDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
 	for _, k := range keys {
 		if cur, ok := d.agentsMap[k]; ok && cur.blob != nil {
 			out[k] = cloneAgentsBlob(cur.blob)
+		}
+	}
+	return out
+}
+
+func (d *localDirectory) agentCounts(keys []string) map[string]proto.AgentCounts {
+	if len(keys) == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string]proto.AgentCounts, len(keys))
+	for _, k := range keys {
+		if cur, ok := d.agentsMap[k]; ok && cur.counts != nil && cur.counts.Valid() {
+			out[k] = *cur.counts
 		}
 	}
 	return out

@@ -53,6 +53,68 @@ type AlertPayload struct {
 	Snippet string `json:"snippet,omitempty"`
 }
 
+// AgentCounts carries opt-in, desensitized per-state agent counts for Live
+// Activity / Live Status updates. Attached on TypeAgents only when a room has
+// at least one opted-in live subscriber (Msg.LiveCounts on TypeWelcome /
+// TypeKeys).
+type AgentCounts struct {
+	Working uint8 `json:"working,omitempty"`
+	Blocked uint8 `json:"blocked,omitempty"`
+	Error   uint8 `json:"error,omitempty"`
+	Done    uint8 `json:"done,omitempty"`
+}
+
+// CountAgents summarizes agents into working, blocked, error, and done counts,
+// ignoring idle and unknown states and capping the total at MaxAgentsPerNode.
+func CountAgents(agents []Agent) AgentCounts {
+	var c AgentCounts
+	total := 0
+	for _, a := range agents {
+		if total >= MaxAgentsPerNode {
+			break
+		}
+		switch a.State {
+		case "working":
+			c.Working++
+			total++
+		case "blocked":
+			c.Blocked++
+			total++
+		case "error":
+			c.Error++
+			total++
+		case "done":
+			c.Done++
+			total++
+		}
+	}
+	return c
+}
+
+// Valid reports whether the sum of counts stays within MaxAgentsPerNode.
+func (c AgentCounts) Valid() bool {
+	return int(c.Working)+int(c.Blocked)+int(c.Error)+int(c.Done) <= MaxAgentsPerNode
+}
+
+// Active returns the number of active (working, blocked, or error) agents.
+func (c AgentCounts) Active() int {
+	return int(c.Working) + int(c.Blocked) + int(c.Error)
+}
+
+// Equal reports whether c and other hold identical counts.
+func (c AgentCounts) Equal(other AgentCounts) bool {
+	return c == other
+}
+
+// Clone returns a shallow copy of c, or nil when c is nil.
+func (c *AgentCounts) Clone() *AgentCounts {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
 // ValidAgentState reports whether s is one of the five contract agent states.
 func ValidAgentState(s string) bool {
 	switch s {

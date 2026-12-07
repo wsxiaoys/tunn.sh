@@ -323,4 +323,169 @@ func TestPushLocalStoreUnavailable(t *testing.T) {
 	if code != 1 || stderr == "" {
 		t.Fatalf("local push unregister = code %d, stderr %q; want exit 1", code, stderr)
 	}
+	_, stderr, code = d.run(t, c, "push live --enabled true --platform ios --env sandbox")
+	if code != 1 || stderr == "" {
+		t.Fatalf("local push live = code %d, stderr %q; want exit 1", code, stderr)
+	}
+}
+
+func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
+	mr := miniredis.RunT(t)
+	s, err := New(Config{
+		RedisURL:    "redis://" + mr.Addr(),
+		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+		Public:      "tunn.sh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.SSH.Serve(ln) }()
+	t.Cleanup(func() { _ = s.SSH.Close() })
+	addr := ln.Addr().String()
+
+	adminSigner := newTestSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	iosSigner := newTestSigner(t)
+	iosMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(iosSigner.PublicKey())), "app-ios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	androidSigner := newTestSigner(t)
+	androidMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(androidSigner.PublicKey())), "app-android")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adminClient := dialSSH(t, addr, adminSigner)
+	iosClient := dialSSH(t, addr, iosSigner)
+	androidClient := dialSSH(t, addr, androidSigner)
+
+	readEP := func(fp string) store.PushEndpoint {
+		t.Helper()
+		raw, err := mr.Get("tunn:push:" + fp)
+		if err != nil {
+			t.Fatalf("mr.Get(tunn:push:%s): %v", fp, err)
+		}
+		var ep store.PushEndpoint
+		if err := json.Unmarshal([]byte(raw), &ep); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return ep
+	}
+
+	// Non-app key is refused with exit 1.
+	if _, stderr, code := runSSH(t, adminClient, "push live --enabled true --platform ios --env prod"); code != 1 || stderr == "" {
+		t.Fatalf("admin push live = code %d, stderr %q; want exit 1", code, stderr)
+	}
+
+	// Disabling when no endpoint exists is idempotent (exit 0, creates nothing).
+	if out, stderr, code := runSSH(t, iosClient, "push live --enabled false"); code != 0 || out != "" || stderr != "" {
+		t.Fatalf("push live --enabled false (missing) = code %d, out %q, err %q; want 0", code, out, stderr)
+	}
+	if mr.Exists("tunn:push:" + iosMem.Fingerprint()) {
+		t.Fatal("push live --enabled false created an endpoint when none existed")
+	}
+
+	// Enabling without an existing endpoint requires --platform and --env.
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true"); code != 2 || !strings.Contains(stderr, "usage:") {
+		t.Fatalf("push live missing platform/env = code %d, stderr %q; want exit 2", code, stderr)
+	}
+
+	// Enable iOS live with platform/env and mixed-case start-token (no prior register).
+	if out, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env sandbox --start-token DeAdBeEf01"); code != 0 || out != "" || stderr != "" {
+		t.Fatalf("ios push live enable = code %d, out %q, err %q; want 0", code, out, stderr)
+	}
+	ep := readEP(iosMem.Fingerprint())
+	if !ep.LiveEnabled || ep.Platform != "ios" || ep.Env != "sandbox" || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "" {
+		t.Fatalf("stored iOS live EP = %+v", ep)
+	}
+	if !s.Mesh.HasLiveSubscriber(room.ID) {
+		t.Fatal("HasLiveSubscriber = false after enable, want true")
+	}
+
+	// Upload update-token without repeating platform/env or start-token -> preserves start-token.
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --update-token CAFEBABE02"); code != 0 || stderr != "" {
+		t.Fatalf("ios push live update-token = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = readEP(iosMem.Fingerprint())
+	if !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "cafebabe02" || ep.Platform != "ios" || ep.Env != "sandbox" {
+		t.Fatalf("after update-token EP = %+v", ep)
+	}
+
+	// Routine `push register` for the same (roomID, platform) preserves LiveEnabled & live tokens!
+	if _, stderr, code := runSSH(t, iosClient, "push register --platform ios --env prod --token 0123456789abcdef"); code != 0 || stderr != "" {
+		t.Fatalf("ios push register refresh = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = readEP(iosMem.Fingerprint())
+	if ep.Token != "0123456789abcdef" || ep.Env != "prod" || !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "cafebabe02" {
+		t.Fatalf("push register wiped live fields: %+v", ep)
+	}
+
+	// Clear update-token while preserving start-token and LiveEnabled.
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --clear-update-token"); code != 0 || stderr != "" {
+		t.Fatalf("ios clear-update-token = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = readEP(iosMem.Fingerprint())
+	if !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "" {
+		t.Fatalf("after clear-update-token EP = %+v", ep)
+	}
+
+	// Disable iOS live clears LiveEnabled, LiveStartToken, LiveUpdateToken, while keeping device Token.
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled false"); code != 0 || stderr != "" {
+		t.Fatalf("ios disable live = code %d, stderr %q; want 0", code, stderr)
+	}
+	ep = readEP(iosMem.Fingerprint())
+	if ep.LiveEnabled || ep.LiveStartToken != "" || ep.LiveUpdateToken != "" || ep.Token != "0123456789abcdef" {
+		t.Fatalf("after disable EP = %+v", ep)
+	}
+	if s.Mesh.HasLiveSubscriber(room.ID) {
+		t.Fatal("HasLiveSubscriber = true after disable, want false")
+	}
+
+	// Android register + enable live (reusing existing platform/env).
+	if _, stderr, code := runSSH(t, androidClient, "push register --platform android --env prod --token fcm_tok:123"); code != 0 || stderr != "" {
+		t.Fatalf("android register = code %d, stderr %q; want 0", code, stderr)
+	}
+	if _, stderr, code := runSSH(t, androidClient, "push live --enabled true"); code != 0 || stderr != "" {
+		t.Fatalf("android enable live = code %d, stderr %q; want 0", code, stderr)
+	}
+	aep := readEP(androidMem.Fingerprint())
+	if !aep.LiveEnabled || aep.Platform != "android" || aep.Token != "fcm_tok:123" {
+		t.Fatalf("android live EP = %+v", aep)
+	}
+
+	// Validation errors exit 2 with single-line usage.
+	for _, tc := range []struct {
+		client *gossh.Client
+		cmd    string
+	}{
+		{iosClient, "push live"},
+		{iosClient, "push live --enabled maybe"},
+		{iosClient, "push live --enabled true --start-token not-hex!"},
+		{iosClient, "push live --enabled true --start-token " + strings.Repeat("a", 513)},
+		{iosClient, "push live --enabled true --update-token zz"},
+		{iosClient, "push live --enabled true --update-token abcd --clear-update-token"},
+		{iosClient, "push live --enabled false --start-token abcd"},
+		{iosClient, "push live --enabled true extra"},
+		{androidClient, "push live --enabled true --start-token deadbeef"},
+		{androidClient, "push live --enabled true --update-token deadbeef"},
+		{androidClient, "push live --enabled true --clear-update-token"},
+	} {
+		_, stderr, code := runSSH(t, tc.client, tc.cmd)
+		if code != 2 {
+			t.Errorf("%q = code %d (stderr %q); want exit 2", tc.cmd, code, stderr)
+		}
+		if lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n"); len(lines) != 1 || !strings.Contains(lines[0], "usage:") {
+			t.Errorf("%q stderr = %q; want single-line usage", tc.cmd, stderr)
+		}
+	}
 }

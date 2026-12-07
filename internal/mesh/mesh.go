@@ -153,9 +153,15 @@ type Mesh struct {
 	// tests and non-server uses) simply omits Build from the welcome.
 	ClientSum func(platform string) (string, bool)
 
-	// Push, when set, dispatches sealed TypeAlert frames to registered paired
-	// apps. Nil disables push fan-out (e.g. when APNs env is unset).
+	// Push, when set, dispatches sealed TypeAlert frames and opt-in
+	// desensitized Live Activity / Live Status summaries to registered paired
+	// apps. Nil disables push fan-out (e.g. when APNs/FCM env is unset).
 	Push *push.Sender
+
+	// LiveDebounce bounds how long room-level Live Activity / Live Status
+	// count updates coalesce before dispatching. Zero uses defaultLiveDebounce
+	// (2500ms).
+	LiveDebounce time.Duration
 
 	// SessionRate caps each session's node stream, both directions sharing
 	// one token bucket, in bytes per second once SessionBurst bytes are
@@ -190,12 +196,26 @@ type Mesh struct {
 	mu   sync.Mutex
 	ssh  map[string]int       // member key → open SSH connections
 	seen map[string]time.Time // member key → last activity
+
+	liveMu     sync.Mutex
+	liveClosed bool
+	liveTimers map[string]*time.Timer
+	liveState  map[string]map[string]liveDispatchState
+	liveRoomMu map[string]*sync.Mutex
 }
 
 // New returns a Mesh backed by st.
 func New(st store.Store) *Mesh {
-	return &Mesh{Store: st, nodes: newLocalDirectory(), events: &localBus{},
-		ssh: map[string]int{}, seen: map[string]time.Time{}}
+	return &Mesh{
+		Store:      st,
+		nodes:      newLocalDirectory(),
+		events:     &localBus{},
+		ssh:        map[string]int{},
+		seen:       map[string]time.Time{},
+		liveTimers: map[string]*time.Timer{},
+		liveState:  map[string]map[string]liveDispatchState{},
+		liveRoomMu: map[string]*sync.Mutex{},
+	}
 }
 
 // yamuxConfig is the edge's node tunnel yamux configuration: the defaults plus
@@ -265,6 +285,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Build:          build,
 		Skill:          skill.Markdown(room.ID),
 		AuthorizedKeys: CallerKeys(room, mem),
+		LiveCounts:     m.HasLiveSubscriber(room.ID),
 	}); err != nil {
 		return err
 	}
@@ -290,9 +311,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				n.setNAT(cleanNAT(msg.NAT))
 				m.nodes.updateLease(n)
 			case proto.TypeAgents:
-				if agentsBlobWithinCap(msg.Blob) {
-					if m.nodes.setAgents(n, msg.Seq, msg.Blob) {
+				if agentsBlobWithinCap(msg.Blob) && (msg.Counts == nil || msg.Counts.Valid()) {
+					if m.nodes.setAgents(n, msg.Seq, msg.Blob, msg.Counts) {
 						m.bump()
+						m.ScheduleLive(n.Room)
 					}
 				}
 			case proto.TypeAlert:
@@ -541,6 +563,7 @@ func (m *Mesh) unregister(n *Node) {
 	m.nodes.remove(n)
 	m.held.Add(-1)
 	m.bump()
+	m.ScheduleLive(n.Room)
 }
 
 func (m *Mesh) node(roomID, key string) *Node { return m.nodes.get(roomID, key) }

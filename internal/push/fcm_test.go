@@ -688,6 +688,7 @@ type recordingProvider struct {
 	mu           sync.Mutex
 	calls        []Endpoint
 	dismissCalls []Endpoint
+	liveCalls    []Endpoint
 }
 
 func (r *recordingProvider) Push(_ context.Context, ep Endpoint, _ *proto.AlertEnvelope) error {
@@ -700,6 +701,13 @@ func (r *recordingProvider) Push(_ context.Context, ep Endpoint, _ *proto.AlertE
 func (r *recordingProvider) Dismiss(_ context.Context, ep Endpoint, _ *proto.AlertDismiss) error {
 	r.mu.Lock()
 	r.dismissCalls = append(r.dismissCalls, ep)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingProvider) PushLive(_ context.Context, ep Endpoint, _ LiveSummary) error {
+	r.mu.Lock()
+	r.liveCalls = append(r.liveCalls, ep)
 	r.mu.Unlock()
 	return nil
 }
@@ -1106,4 +1114,119 @@ func TestNewFromEnvCombinations(t *testing.T) {
 			t.Fatalf("Platforms() = %v, want [android ios]", got)
 		}
 	})
+}
+
+func TestFCMPushLivePayloadAndRouterDispatch(t *testing.T) {
+	_, pemStr := newTestRSAKeyPKCS8(t)
+	saJSON := makeServiceAccountJSON(t, "tunn-prod", "fcm-sender@tunn-prod.iam.gserviceaccount.com", pemStr, "")
+	now := time.Unix(1770000123, 0).UTC()
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"ya29.live-tok","expires_in":3600}`))
+	}))
+	defer oauthSrv.Close()
+
+	var (
+		mu      sync.Mutex
+		gotBody []byte
+	)
+	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = b
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"projects/tunn-prod/messages/live-1"}`))
+	}))
+	defer fcmSrv.Close()
+
+	fcm, err := NewFCM(FCMConfig{
+		ServiceAccountJSON: saJSON,
+		BaseURL:            fcmSrv.URL,
+		TokenURL:           oauthSrv.URL,
+		Now:                func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ep := Endpoint{FP: "SHA256:pixel", Platform: "android", Env: "prod", Token: "fcm-tok-1", Room: "hazy-gecko-59"}
+
+	// Normal priority update
+	if err := fcm.PushLive(context.Background(), ep, LiveSummary{
+		Event:        LiveEventUpdate,
+		Working:      3,
+		Blocked:      0,
+		Error:        0,
+		Done:         1,
+		HighPriority: false,
+	}); err != nil {
+		t.Fatalf("FCM.PushLive(update): %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(gotBody, &doc); err != nil {
+		t.Fatal(err)
+	}
+	msg := doc["message"].(map[string]any)
+	if msg["token"] != "fcm-tok-1" {
+		t.Fatalf("token = %v", msg["token"])
+	}
+	if _, hasNotif := msg["notification"]; hasNotif {
+		t.Fatalf("FCM PushLive must be data-only: %+v", msg)
+	}
+	android := msg["android"].(map[string]any)
+	if android["priority"] != "normal" || android["collapse_key"] != "tunn_live_hazy-gecko-59" || android["ttl"] != "120s" {
+		t.Fatalf("android = %+v", android)
+	}
+	data := msg["data"].(map[string]any)
+	wantData := map[string]string{
+		"tunn_v":       "1",
+		"tunn_kind":    "live_summary",
+		"tunn_event":   "update",
+		"tunn_working": "3",
+		"tunn_blocked": "0",
+		"tunn_error":   "0",
+		"tunn_done":    "1",
+		"tunn_ts":      "1770000123",
+	}
+	for k, want := range wantData {
+		if data[k] != want {
+			t.Fatalf("data[%q] = %v, want %q", k, data[k], want)
+		}
+	}
+
+	// High priority end
+	if err := fcm.PushLive(context.Background(), ep, LiveSummary{
+		Event: LiveEventEnd,
+		Done:  1,
+	}); err != nil {
+		t.Fatalf("FCM.PushLive(end): %v", err)
+	}
+	if err := json.Unmarshal(gotBody, &doc); err != nil {
+		t.Fatal(err)
+	}
+	msg = doc["message"].(map[string]any)
+	android = msg["android"].(map[string]any)
+	data = msg["data"].(map[string]any)
+	if android["priority"] != "high" {
+		t.Fatalf("end priority = %v, want high", android["priority"])
+	}
+	if data["tunn_event"] != "end" || data["tunn_done"] != "1" || data["tunn_working"] != "0" {
+		t.Fatalf("end data = %+v", data)
+	}
+
+	// Router dispatches PushLive by platform.
+	iosRec := &recordingProvider{}
+	andRec := &recordingProvider{}
+	router := NewRouter(map[string]Provider{"ios": iosRec, "android": andRec})
+	if err := router.PushLive(context.Background(), Endpoint{FP: "fp1", Platform: "ios", Token: "t1"}, LiveSummary{Event: LiveEventStart, Working: 1}); err != nil {
+		t.Fatalf("router.PushLive(ios): %v", err)
+	}
+	if err := router.PushLive(context.Background(), Endpoint{FP: "fp2", Platform: "android", Token: "t2"}, LiveSummary{Event: LiveEventUpdate, Working: 1}); err != nil {
+		t.Fatalf("router.PushLive(android): %v", err)
+	}
+	if len(iosRec.liveCalls) != 1 || len(andRec.liveCalls) != 1 {
+		t.Fatalf("router liveCalls ios=%d android=%d, want 1 each", len(iosRec.liveCalls), len(andRec.liveCalls))
+	}
 }

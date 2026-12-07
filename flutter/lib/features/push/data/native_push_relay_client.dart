@@ -81,6 +81,65 @@ class NativePushRelayClient implements PushRelayClient {
     await _exec(relay: relay, identity: identity, cmd: 'push unregister');
   }
 
+  @override
+  Future<void> registerLiveActivity({
+    required RoomIdentity identity,
+    required RelayConfig relay,
+    required bool enabled,
+    String? platform,
+    String? env,
+    String? startToken,
+    String? updateToken,
+    bool clearUpdateToken = false,
+  }) async {
+    if (!enabled) {
+      await _exec(
+        relay: relay,
+        identity: identity,
+        cmd: 'push live --enabled=false',
+      );
+      return;
+    }
+
+    final args = <String>['push', 'live', '--enabled=true'];
+
+    final normalizedPlatform = platform?.trim();
+    if (normalizedPlatform != null && normalizedPlatform.isNotEmpty) {
+      if (normalizedPlatform != 'ios' && normalizedPlatform != 'android') {
+        throw AppFailure('Unsupported push platform: $platform');
+      }
+      args.addAll(['--platform', normalizedPlatform]);
+    }
+
+    final normalizedEnv = env?.trim();
+    if (normalizedEnv != null && normalizedEnv.isNotEmpty) {
+      if (normalizedEnv != 'sandbox' && normalizedEnv != 'prod') {
+        throw AppFailure('Invalid push environment: $env');
+      }
+      args.addAll(['--env', normalizedEnv]);
+    }
+
+    final normalizedStart = startToken?.trim();
+    if (normalizedStart != null && normalizedStart.isNotEmpty) {
+      if (!_hexTokenPattern.hasMatch(normalizedStart)) {
+        throw const AppFailure('Invalid Live Activity start token.');
+      }
+      args.addAll(['--start-token', normalizedStart.toLowerCase()]);
+    }
+
+    final normalizedUpdate = updateToken?.trim();
+    if (clearUpdateToken) {
+      args.add('--clear-update-token');
+    } else if (normalizedUpdate != null && normalizedUpdate.isNotEmpty) {
+      if (!_hexTokenPattern.hasMatch(normalizedUpdate)) {
+        throw const AppFailure('Invalid Live Activity update token.');
+      }
+      args.addAll(['--update-token', normalizedUpdate.toLowerCase()]);
+    }
+
+    await _exec(relay: relay, identity: identity, cmd: args.join(' '));
+  }
+
   Future<String> _exec({
     required RelayConfig relay,
     required RoomIdentity identity,

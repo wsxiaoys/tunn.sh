@@ -3,13 +3,15 @@
 // ends, so the file is normally absent. Dev builds fall back to
 // SigningDefaults.xcconfig (Automatic).
 //
-// The effective keys are TUNN_CODE_SIGN_STYLE (app) and TUNN_NSE_CODE_SIGN_STYLE
-// (NotificationService extension): project.pbxproj sets
-// `CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"` / `"$(TUNN_NSE_CODE_SIGN_STYLE)"`,
-// because a plain `CODE_SIGN_STYLE` assignment in an xcconfig is overridden by the
-// pbxproj's own build setting. TUNN_NSE_CODE_SIGN_STYLE is Manual only when a NSE
-// profile is supplied, so an app-only release keeps the extension on automatic
-// signing instead of forcing Manual with an empty specifier.
+// The effective keys are TUNN_CODE_SIGN_STYLE (app), TUNN_NSE_CODE_SIGN_STYLE
+// (NotificationService extension), and TUNN_LA_CODE_SIGN_STYLE
+// (TunnLiveActivity extension): project.pbxproj sets
+// `CODE_SIGN_STYLE = "$(TUNN_CODE_SIGN_STYLE)"` / `"$(TUNN_NSE_CODE_SIGN_STYLE)"`
+// / `"$(TUNN_LA_CODE_SIGN_STYLE)"`, because a plain `CODE_SIGN_STYLE` assignment
+// in an xcconfig is overridden by the pbxproj's own build setting. Each
+// extension style is Manual only when its profile is supplied, so an app-only
+// release keeps extensions on automatic signing instead of forcing Manual with
+// an empty specifier.
 //
 // scripts/release-ios.sh owns this file: a real run deletes any existing copy
 // before it starts and removes its own when the run ends, so do not keep a
@@ -20,3 +22,5 @@ CODE_SIGN_IDENTITY = Apple Distribution
 TUNN_APP_PROFILE_SPECIFIER = <App Store profile name>
 TUNN_NSE_CODE_SIGN_STYLE = Manual
 TUNN_NSE_PROFILE_SPECIFIER = <NotificationService App Store profile name>
+TUNN_LA_CODE_SIGN_STYLE = Manual
+TUNN_LA_PROFILE_SPECIFIER = <LiveActivity App Store profile name>

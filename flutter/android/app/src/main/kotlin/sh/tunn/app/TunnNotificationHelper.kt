@@ -22,6 +22,13 @@ object TunnNotificationHelper {
     const val CHANNEL_ID = "tunn_agent_alerts"
     const val CHANNEL_NAME = "Agent Alerts"
 
+    const val LIVE_CHANNEL_ID = "tunn_agent_live"
+    const val LIVE_CHANNEL_NAME = "Live Agent Status"
+    const val LIVE_SUMMARY_NOTIFICATION_ID = 0x54554E4E
+    const val LIVE_SUMMARY_TAG = "tunn_live_summary"
+    const val EXTRA_OPEN_INBOX = "sh.tunn.app.EXTRA_OPEN_INBOX"
+    private const val LIVE_SUMMARY_END_TIMEOUT_MS = 90_000L
+
     private const val EXTRA_FROM_NOTIFICATION = "sh.tunn.app.EXTRA_FROM_NOTIFICATION"
     private const val EXTRA_TARGET_ID = "sh.tunn.app.EXTRA_TARGET_ID"
     private const val EXTRA_TARGET_NODE = "sh.tunn.app.EXTRA_TARGET_NODE"
@@ -53,6 +60,89 @@ object TunnNotificationHelper {
         }
         nm.createNotificationChannel(channel)
     }
+
+    fun ensureLiveChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        if (nm.getNotificationChannel(LIVE_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            LIVE_CHANNEL_ID,
+            LIVE_CHANNEL_NAME,
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Silent ongoing count of active coding agents in your room"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    fun showLiveSummaryNotification(
+        context: Context,
+        working: Int,
+        blocked: Int,
+        error: Int,
+        done: Int,
+        isEnd: Boolean,
+    ) {
+        ensureLiveChannel(context)
+        val presentation = formatLiveSummaryNotification(
+            working = working,
+            blocked = blocked,
+            error = error,
+            done = done,
+            isEnd = isEnd,
+        )
+
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_INBOX, true)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            LIVE_SUMMARY_NOTIFICATION_ID,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val builder = NotificationCompat.Builder(context, LIVE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_tunn)
+            .setContentTitle(presentation.title)
+            .setContentText(presentation.text)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setOngoing(presentation.ongoing)
+            .setAutoCancel(!presentation.ongoing)
+            .setContentIntent(pendingIntent)
+
+        if (!presentation.ongoing) {
+            builder.setTimeoutAfter(LIVE_SUMMARY_END_TIMEOUT_MS)
+        }
+
+        try {
+            NotificationManagerCompat.from(context).notify(
+                LIVE_SUMMARY_TAG,
+                LIVE_SUMMARY_NOTIFICATION_ID,
+                builder.build(),
+            )
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Missing POST_NOTIFICATIONS permission; skipping live summary display", se)
+        }
+    }
+
+    fun cancelLiveSummaryNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        nm.cancel(LIVE_SUMMARY_TAG, LIVE_SUMMARY_NOTIFICATION_ID)
+    }
+
+    private fun isLiveSummaryNotification(tag: String?, id: Int): Boolean =
+        tag == LIVE_SUMMARY_TAG && id == LIVE_SUMMARY_NOTIFICATION_ID
 
     fun showAlertNotification(
         context: Context,
@@ -145,12 +235,17 @@ object TunnNotificationHelper {
         val normalizedTab = tab?.takeIf { it.isNotEmpty() }
 
         if (normalizedNode == null && normalizedTab == null) {
-            nm.cancelAll()
+            val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
+            for (sbn in active) {
+                if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
+                nm.cancel(sbn.tag, sbn.id)
+            }
             return
         }
 
         val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
         for (sbn in active) {
+            if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
             val extras = sbn.notification.extras
             val targetNode = extras?.getString(NOTIF_EXTRA_NODE)
             val targetTab = extras?.getString(NOTIF_EXTRA_TAB)
@@ -183,6 +278,7 @@ object TunnNotificationHelper {
             ?: return
         val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
         for (sbn in active) {
+            if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
             val extras = sbn.notification.extras
             if (deliveredNotificationMatchesDismiss(
                     notifId = extras?.getString(NOTIF_EXTRA_ID),
@@ -207,6 +303,7 @@ object TunnNotificationHelper {
             ?: return
         val active = runCatching { nm.activeNotifications }.getOrNull() ?: return
         for (sbn in active) {
+            if (isLiveSummaryNotification(sbn.tag, sbn.id)) continue
             val extras = sbn.notification.extras
             if (deliveredNotificationShouldRemoveForRoomReconcile(
                     notifId = extras?.getString(NOTIF_EXTRA_ID),
@@ -275,5 +372,36 @@ object TunnNotificationHelper {
         intent.removeExtra(EXTRA_FALLBACK_ROOM)
         intent.removeExtra(EXTRA_FALLBACK_NODE)
         intent.removeExtra(EXTRA_FALLBACK_ID)
+    }
+
+    /**
+     * Extracts a `tunn://inbox` deep link from a Live Status notification tap
+     * ([EXTRA_OPEN_INBOX]) or a `tunn://inbox` URI launch intent.
+     */
+    fun extractDeepLink(intent: Intent?): String? {
+        if (intent == null) return null
+        if (intent.getBooleanExtra(EXTRA_OPEN_INBOX, false)) {
+            return "tunn://inbox"
+        }
+        val uri = intent.data
+        if (uri != null &&
+            uri.scheme.equals("tunn", ignoreCase = true) &&
+            uri.host.equals("inbox", ignoreCase = true)
+        ) {
+            return "tunn://inbox"
+        }
+        return null
+    }
+
+    fun clearDeepLinkExtras(intent: Intent?) {
+        if (intent == null) return
+        intent.removeExtra(EXTRA_OPEN_INBOX)
+        val uri = intent.data
+        if (uri != null &&
+            uri.scheme.equals("tunn", ignoreCase = true) &&
+            uri.host.equals("inbox", ignoreCase = true)
+        ) {
+            intent.data = null
+        }
     }
 }

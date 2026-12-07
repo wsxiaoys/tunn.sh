@@ -66,6 +66,18 @@ class PushKeyStore(context: Context) {
         }
     }
 
+    fun isLiveActivityEnabled(): Boolean {
+        synchronized(lock) {
+            return prefs.getBoolean(KEY_LIVE_ACTIVITY_ENABLED, false)
+        }
+    }
+
+    fun setLiveActivityEnabled(enabled: Boolean): Boolean {
+        synchronized(lock) {
+            return prefs.edit().putBoolean(KEY_LIVE_ACTIVITY_ENABLED, enabled).commit()
+        }
+    }
+
     fun enqueueAlert(
         alert: DeliveredPushAlert,
         maxItems: Int = DEFAULT_MAX_ITEMS,
@@ -249,7 +261,9 @@ class PushKeyStore(context: Context) {
 
     fun clearAll(): Boolean {
         synchronized(lock) {
-            val editor = prefs.edit().remove(KEY_KEYCHAIN)
+            val editor = prefs.edit()
+                .remove(KEY_KEYCHAIN)
+                .remove(KEY_LIVE_ACTIVITY_ENABLED)
             for (key in prefs.all.keys) {
                 if (key.startsWith(INBOX_PREFIX) || key.startsWith(DISMISSED_PREFIX)) {
                     editor.remove(key)
@@ -505,6 +519,7 @@ class PushKeyStore(context: Context) {
         private const val TAG = "TunnPushKeyStore"
         private const val PREFS_NAME = "sh_tunn_push_store"
         private const val KEY_KEYCHAIN = "keychain"
+        private const val KEY_LIVE_ACTIVITY_ENABLED = "live_activity_enabled"
         private const val INBOX_PREFIX = "inbox:"
         private const val DISMISSED_PREFIX = "dismissed:"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"

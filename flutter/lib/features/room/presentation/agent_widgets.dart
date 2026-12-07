@@ -318,10 +318,10 @@ class AgentListRow extends StatelessWidget {
   }
 }
 
-enum RoomMenuAction { appearance, lock, disconnect }
+enum RoomMenuAction { appearance, liveActivity, lock, disconnect }
 
-/// Shared AppBar actions (Refresh + Appearance / Lock / Disconnect menu) for
-/// the Room, Inbox, and Browser tabs.
+/// Shared AppBar actions (Refresh + Appearance / Live Activity / Lock /
+/// Disconnect menu) for the Room, Inbox, and Browser tabs.
 ///
 /// Pass [bodyOwnsInitialLoading] = true when the tab renders a full-surface
 /// loading overlay while `controller.room == null`, so the AppBar refresh
@@ -331,6 +331,7 @@ List<Widget> buildRoomAppBarActions({
   required RoomController controller,
   required bool Function() hasOpenWork,
   required VoidCallback onOpenAppearance,
+  VoidCallback? onOpenLiveActivity,
   required VoidCallback onLock,
   required VoidCallback onDisconnect,
   bool bodyOwnsInitialLoading = false,
@@ -353,6 +354,8 @@ List<Widget> buildRoomAppBarActions({
         switch (action) {
           case RoomMenuAction.appearance:
             onOpenAppearance();
+          case RoomMenuAction.liveActivity:
+            onOpenLiveActivity?.call();
           case RoomMenuAction.lock:
             onLock();
           case RoomMenuAction.disconnect:
@@ -365,13 +368,18 @@ List<Widget> buildRoomAppBarActions({
             );
         }
       },
-      itemBuilder: (context) => const [
-        PopupMenuItem(
+      itemBuilder: (context) => [
+        const PopupMenuItem(
           value: RoomMenuAction.appearance,
           child: Text('Appearance'),
         ),
-        PopupMenuItem(value: RoomMenuAction.lock, child: Text('Lock')),
-        PopupMenuItem(
+        if (onOpenLiveActivity != null)
+          const PopupMenuItem(
+            value: RoomMenuAction.liveActivity,
+            child: Text('Live Activity'),
+          ),
+        const PopupMenuItem(value: RoomMenuAction.lock, child: Text('Lock')),
+        const PopupMenuItem(
           value: RoomMenuAction.disconnect,
           child: Text('Disconnect'),
         ),

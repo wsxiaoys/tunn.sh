@@ -69,11 +69,42 @@ abstract interface class PushService {
     required Set<String> activeAlertIds,
   });
 
+  /// Fires whenever iOS ActivityKit emits a push-to-start token, an active
+  /// Live Activity push token, or signals that the active update token should
+  /// be cleared.
+  Stream<LiveActivityTokenEvent> get onLiveActivityToken;
+
+  /// Fires when the app receives an in-app deep link (e.g. `tunn://inbox` from
+  /// tapping the Live Activity or Android Live Status notification) while
+  /// alive.
+  Stream<String> get onDeepLink;
+
+  /// Returns true when the current platform supports Live Activity / Live
+  /// Status (iOS 16.2+ and Android); false on desktop/unsupported platforms.
+  Future<bool> isLiveActivitySupported();
+
+  /// Persists the opt-in preference on the native layer (used by Android's
+  /// background FCM receiver and iOS ActivityKit observers).
+  Future<void> setLiveActivityEnabled(bool enabled);
+
+  /// Syncs room-level aggregate agent counts to the active Live Activity (iOS)
+  /// or ongoing Live Status notification (Android).
+  Future<void> syncLiveActivity(LiveActivityCounts counts);
+
+  /// Ends any active Live Activity or Live Status notification. When
+  /// [dismissImmediately] is false, platforms may show a brief "All done"
+  /// state before auto-dismissing.
+  Future<void> endLiveActivity({bool dismissImmediately = false});
+
+  /// One-shot consume of a cold-launch deep link URI (e.g. `tunn://inbox`),
+  /// or null.
+  Future<String?> getInitialDeepLink();
+
   void dispose();
 }
 
-/// Relay transport for `push register` and `push unregister`, backed by the
-/// embedded libtunn engine's `tunn_relay_exec` export.
+/// Relay transport for `push register`, `push unregister`, and `push live`,
+/// backed by the embedded libtunn engine's `tunn_relay_exec` export.
 abstract interface class PushRelayClient {
   Future<void> registerToken({
     required RelayConfig relay,
@@ -86,5 +117,16 @@ abstract interface class PushRelayClient {
   Future<void> unregister({
     required RelayConfig relay,
     required RoomIdentity identity,
+  });
+
+  Future<void> registerLiveActivity({
+    required RoomIdentity identity,
+    required RelayConfig relay,
+    required bool enabled,
+    String? platform,
+    String? env,
+    String? startToken,
+    String? updateToken,
+    bool clearUpdateToken = false,
   });
 }

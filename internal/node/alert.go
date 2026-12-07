@@ -343,7 +343,7 @@ func (o *agentObserver) sendDismisses() {
 	if len(o.pendingDismisses) == 0 {
 		return
 	}
-	ctrl, roomID, _, recipients := o.snapshotMeta()
+	ctrl, roomID, _, recipients, _ := o.snapshotMeta()
 	if ctrl == nil || len(o.hostPriv) != ed25519.PrivateKeySize {
 		return
 	}
@@ -395,7 +395,7 @@ func (o *agentObserver) sendAlerts(ctx context.Context, alerts []proto.Agent) {
 	if len(alerts) == 0 {
 		return
 	}
-	ctrl, roomID, nodeName, recipients := o.snapshotMeta()
+	ctrl, roomID, nodeName, recipients, _ := o.snapshotMeta()
 	if ctrl == nil || len(o.hostPriv) != ed25519.PrivateKeySize {
 		o.forgetAlerts(alerts)
 		return

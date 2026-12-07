@@ -113,8 +113,42 @@ func (m *Mesh) CloseRoom(roomID string) error {
 	for _, n := range m.nodes.inRoom(roomID) {
 		n.kick(ErrRoomClosed.Error())
 	}
+	m.dropLiveRoom(roomID)
 	m.changed(roomID)
 	return nil
+}
+
+// HasLiveSubscriber reports whether any KindApp member of roomID has opted
+// into Live Activity / Live Status updates.
+func (m *Mesh) HasLiveSubscriber(roomID string) bool {
+	reg, ok := m.Store.(store.PushRegistry)
+	if !ok {
+		return false
+	}
+	room, ok, err := m.Store.Room(roomID)
+	if err != nil || !ok {
+		return false
+	}
+	for _, mem := range room.Members {
+		if mem.Kind != store.KindApp {
+			continue
+		}
+		fp := mem.Fingerprint()
+		if fp == "" {
+			continue
+		}
+		ep, found, err := reg.GetPushEndpoint(fp)
+		if err == nil && found && ep.LiveEnabled {
+			return true
+		}
+	}
+	return false
+}
+
+// SyncKeys pushes the room's current authorized caller keys and LiveCounts
+// flag to every node of roomID held by this edge.
+func (m *Mesh) SyncKeys(roomID string) {
+	m.syncKeys(roomID)
 }
 
 func (m *Mesh) syncKeys(roomID string) {
@@ -122,12 +156,17 @@ func (m *Mesh) syncKeys(roomID string) {
 	if err != nil || !ok {
 		return
 	}
+	liveCounts := m.HasLiveSubscriber(roomID)
 	for _, n := range m.nodes.inRoom(roomID) {
 		mem, ok := room.MemberByKey(n.Key)
 		if !ok || !mem.Node {
 			continue // being kicked
 		}
-		_ = n.ctrl.Send(proto.Msg{Type: proto.TypeKeys, AuthorizedKeys: CallerKeys(room, mem)})
+		_ = n.ctrl.Send(proto.Msg{
+			Type:           proto.TypeKeys,
+			AuthorizedKeys: CallerKeys(room, mem),
+			LiveCounts:     liveCounts,
+		})
 	}
 }
 

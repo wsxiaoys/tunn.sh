@@ -787,4 +787,175 @@ class PushAlertTest {
             )
         )
     }
+
+    @Test
+    fun parsesValidLiveSummaryPayloadsAndRejectsMalformedOnes() {
+        val update = PushLiveSummary.fromFcmData(
+            mapOf(
+                "tunn_v" to "1",
+                "tunn_kind" to "live_summary",
+                "tunn_event" to "update",
+                "tunn_working" to "2",
+                "tunn_blocked" to "1",
+                "tunn_error" to "0",
+                "tunn_done" to "3",
+                "tunn_ts" to "1733577600",
+            )
+        )
+        assertEquals(
+            PushLiveSummary(
+                working = 2,
+                blocked = 1,
+                error = 0,
+                done = 3,
+                isEnd = false,
+                timestamp = 1733577600L,
+            ),
+            update,
+        )
+
+        val end = PushLiveSummary.fromFcmData(
+            mapOf(
+                "tunn_v" to "1",
+                "tunn_kind" to "live_summary",
+                "tunn_event" to "end",
+                "tunn_working" to "0",
+                "tunn_blocked" to "0",
+                "tunn_error" to "0",
+                "tunn_done" to "1",
+            )
+        )
+        assertEquals(
+            PushLiveSummary(
+                working = 0,
+                blocked = 0,
+                error = 0,
+                done = 1,
+                isEnd = true,
+                timestamp = null,
+            ),
+            end,
+        )
+
+        // Wrong version / kind / event
+        assertNull(
+            PushLiveSummary.fromFcmData(
+                mapOf(
+                    "tunn_v" to "2",
+                    "tunn_kind" to "live_summary",
+                    "tunn_event" to "update",
+                    "tunn_working" to "1",
+                    "tunn_blocked" to "0",
+                    "tunn_error" to "0",
+                )
+            )
+        )
+        assertNull(
+            PushLiveSummary.fromFcmData(
+                mapOf(
+                    "tunn_v" to "1",
+                    "tunn_kind" to "alert",
+                    "tunn_event" to "update",
+                    "tunn_working" to "1",
+                    "tunn_blocked" to "0",
+                    "tunn_error" to "0",
+                )
+            )
+        )
+        assertNull(
+            PushLiveSummary.fromFcmData(
+                mapOf(
+                    "tunn_v" to "1",
+                    "tunn_kind" to "live_summary",
+                    "tunn_event" to "start",
+                    "tunn_working" to "1",
+                    "tunn_blocked" to "0",
+                    "tunn_error" to "0",
+                )
+            )
+        )
+
+        // Negative or non-numeric counts
+        assertNull(
+            PushLiveSummary.fromFcmData(
+                mapOf(
+                    "tunn_v" to "1",
+                    "tunn_kind" to "live_summary",
+                    "tunn_event" to "update",
+                    "tunn_working" to "-1",
+                    "tunn_blocked" to "0",
+                    "tunn_error" to "0",
+                )
+            )
+        )
+        assertNull(
+            PushLiveSummary.fromFcmData(
+                mapOf(
+                    "tunn_v" to "1",
+                    "tunn_kind" to "live_summary",
+                    "tunn_event" to "update",
+                    "tunn_working" to "abc",
+                    "tunn_blocked" to "0",
+                    "tunn_error" to "0",
+                )
+            )
+        )
+        assertNull(
+            PushLiveSummary.fromFcmData(
+                mapOf(
+                    "tunn_v" to "1",
+                    "tunn_kind" to "live_summary",
+                    "tunn_event" to "update",
+                    "tunn_working" to "1",
+                    "tunn_blocked" to "0",
+                    "tunn_error" to "0",
+                    "tunn_ts" to "-5",
+                )
+            )
+        )
+    }
+
+    @Test
+    fun formatsOptionALiveSummaryCopyForEveryState() {
+        assertEquals(
+            LiveSummaryPresentation(
+                title = "All done",
+                text = "No active agents",
+                ongoing = false,
+            ),
+            formatLiveSummaryNotification(0, 0, 0, 2, isEnd = true),
+        )
+        assertEquals(
+            LiveSummaryPresentation(
+                title = "All done",
+                text = "No active agents",
+                ongoing = false,
+            ),
+            formatLiveSummaryNotification(0, 0, 0, 0, isEnd = false),
+        )
+        assertEquals(
+            LiveSummaryPresentation(
+                title = "1 error · 2 blocked · 3 working",
+                text = "Attention required · Tap for Inbox",
+                ongoing = true,
+            ),
+            formatLiveSummaryNotification(3, 2, 1, 0, isEnd = false),
+        )
+        assertEquals(
+            LiveSummaryPresentation(
+                title = "1 blocked · 2 working",
+                text = "Input needed · Tap to open Inbox",
+                ongoing = true,
+            ),
+            formatLiveSummaryNotification(2, 1, 0, 0, isEnd = false),
+        )
+        assertEquals(
+            LiveSummaryPresentation(
+                title = "3 working",
+                text = "Agents running · Tap for Inbox",
+                ongoing = true,
+            ),
+            formatLiveSummaryNotification(3, 0, 0, 0, isEnd = false),
+        )
+    }
 }

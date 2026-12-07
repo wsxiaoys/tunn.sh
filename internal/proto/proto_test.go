@@ -1029,3 +1029,118 @@ func TestTypeAlertDismissJSONAndCap(t *testing.T) {
 		t.Error("AlertDismissWithinCap(valid) = false, want true")
 	}
 }
+
+func TestAgentCountsAndLiveFieldsJSON(t *testing.T) {
+	// Empty slice produces zero counts.
+	if got := CountAgents(nil); !got.Equal(AgentCounts{}) || !got.Valid() || got.Active() != 0 {
+		t.Fatalf("CountAgents(nil) = %+v", got)
+	}
+
+	// Counts working/blocked/error/done and ignores idle/unknown.
+	agents := []Agent{
+		{Tab: "1", State: "working"},
+		{Tab: "2", State: "working"},
+		{Tab: "3", State: "blocked", Kind: "permission"},
+		{Tab: "4", State: "error"},
+		{Tab: "5", State: "done"},
+		{Tab: "6", State: "idle"},
+		{Tab: "7", State: "unknown"},
+	}
+	got := CountAgents(agents)
+	want := AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
+	if !got.Equal(want) {
+		t.Fatalf("CountAgents = %+v, want %+v", got, want)
+	}
+	if !got.Valid() {
+		t.Fatal("Valid() = false, want true")
+	}
+	if got.Active() != 4 {
+		t.Fatalf("Active() = %d, want 4", got.Active())
+	}
+
+	// Caps total within MaxAgentsPerNode even if input exceeds it.
+	many := make([]Agent, MaxAgentsPerNode+10)
+	for i := range many {
+		many[i] = Agent{Tab: fmt.Sprintf("t%d", i), State: "working"}
+	}
+	capped := CountAgents(many)
+	if capped.Working != MaxAgentsPerNode || !capped.Valid() || capped.Active() != MaxAgentsPerNode {
+		t.Fatalf("capped CountAgents = %+v, want Working=%d", capped, MaxAgentsPerNode)
+	}
+
+	// Valid() rejects sums exceeding MaxAgentsPerNode.
+	if (AgentCounts{Working: 20, Blocked: 10, Error: 2, Done: 1}).Valid() {
+		t.Fatal("Valid() = true for sum 33, want false")
+	}
+	if !(AgentCounts{Working: 20, Blocked: 10, Error: 1, Done: 1}).Valid() {
+		t.Fatal("Valid() = false for sum 32, want true")
+	}
+
+	// Clone handles nil and returns an independent copy.
+	var nilCounts *AgentCounts
+	if nilCounts.Clone() != nil {
+		t.Fatal("nil.Clone() != nil")
+	}
+	cp := got.Clone()
+	if cp == nil || !cp.Equal(got) {
+		t.Fatalf("Clone() = %+v, want %+v", cp, got)
+	}
+	cp.Working = 99
+	if got.Working != 2 {
+		t.Fatal("mutating Clone() mutated original")
+	}
+
+	// JSON round-trip and omitempty for LiveCounts and Counts on Msg.
+	welcome := Msg{Type: TypeWelcome, Room: "r1", Name: "gpu", LiveCounts: true}
+	b, err := json.Marshal(welcome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"live_counts":true`) {
+		t.Fatalf("welcome JSON missing live_counts: %s", b)
+	}
+	var gotWelcome Msg
+	if err := json.Unmarshal(b, &gotWelcome); err != nil {
+		t.Fatal(err)
+	}
+	if !gotWelcome.LiveCounts {
+		t.Fatalf("unmarshaled LiveCounts = false, want true")
+	}
+
+	welcomeOff, err := json.Marshal(Msg{Type: TypeWelcome, Room: "r1", Name: "gpu"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(welcomeOff), "live_counts") {
+		t.Fatalf("LiveCounts=false must be omitted: %s", welcomeOff)
+	}
+
+	agentsMsg := Msg{
+		Type:   TypeAgents,
+		Seq:    3,
+		Blob:   &AgentsBlob{CT: "ct", Sig: "sig"},
+		Counts: &want,
+	}
+	b, err = json.Marshal(agentsMsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"counts":{"working":2,"blocked":1,"error":1,"done":1}`) {
+		t.Fatalf("agents JSON missing counts: %s", b)
+	}
+	var gotAgents Msg
+	if err := json.Unmarshal(b, &gotAgents); err != nil {
+		t.Fatal(err)
+	}
+	if gotAgents.Counts == nil || !gotAgents.Counts.Equal(want) {
+		t.Fatalf("round-trip Counts = %+v, want %+v", gotAgents.Counts, want)
+	}
+
+	agentsNoCounts, err := json.Marshal(Msg{Type: TypeAgents, Seq: 4, Blob: &AgentsBlob{CT: "ct", Sig: "sig"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(agentsNoCounts), "counts") {
+		t.Fatalf("nil Counts must be omitted: %s", agentsNoCounts)
+	}
+}

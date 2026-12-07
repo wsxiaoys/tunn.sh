@@ -1,0 +1,458 @@
+import 'dart:async';
+
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/push/domain/push_models.dart';
+import 'package:conduit/features/push/domain/push_service.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:flutter/foundation.dart';
+
+/// Persisted preference key for the opt-in Live Activity / Live Status feature.
+const String liveActivityEnabledKvKey = 'live_activity_enabled';
+
+/// Canonical deep link URI opened when tapping the iOS Live Activity or Android
+/// Live Status notification.
+const String tunnInboxDeepLink = 'tunn://inbox';
+
+/// Returns true when [rawUrl] targets the app's Inbox tab (`tunn://inbox`).
+bool isInboxDeepLink(String rawUrl) {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null) return false;
+  return uri.scheme.toLowerCase() == 'tunn' &&
+      uri.host.toLowerCase() == 'inbox';
+}
+
+/// Coordinates opt-in Live Activity (iOS ActivityKit) and Live Status
+/// notification (Android FCM) state, token sync with the relay, foreground
+/// count mirroring, unpair cleanup, and `tunn://inbox` deep-link dispatch.
+///
+/// Disabled by default (`false`): enabling requires an explicit opt-in toggle
+/// because Apple's `liveactivity` pushes and Android's `live_summary` messages
+/// carry room-level aggregate counts in plaintext (never node names, paths,
+/// commands, or terminal text).
+class LiveActivityController extends ChangeNotifier {
+  LiveActivityController({
+    required this._pushService,
+    required this._relayClient,
+    required this._roomController,
+    required this._kvStore,
+  }) {
+    _tokenSub = _pushService.onLiveActivityToken.listen(_onTokenEvent);
+    _deepLinkSub = _pushService.onDeepLink.listen(_onDeepLink);
+    _roomController.addListener(_onRoomChanged);
+  }
+
+  final PushService _pushService;
+  final PushRelayClient _relayClient;
+  final RoomController _roomController;
+  final KvStore _kvStore;
+
+  StreamSubscription<LiveActivityTokenEvent>? _tokenSub;
+  StreamSubscription<String>? _deepLinkSub;
+
+  bool _loaded = false;
+  bool _isSupported = false;
+  bool _enabled = false;
+  bool _updating = false;
+  bool _disposed = false;
+  bool _initialDeepLinkChecked = false;
+
+  String _platform = 'ios';
+  String _env = 'prod';
+  PushAuthorizationStatus _authorizationStatus =
+      PushAuthorizationStatus.unknown;
+
+  String? _startToken;
+  String? _updateToken;
+  bool _wasActive = false;
+  LiveActivityCounts? _lastSyncedCounts;
+  String? _lastRelaySyncKey;
+
+  String? _pendingDeepLink;
+  void Function(String url)? _onDeepLinkDispatch;
+
+  /// Whether [load] has finished reading persisted state and platform support.
+  bool get isLoaded => _loaded;
+
+  /// True on iOS 16.2+ and Android; false on desktop or unsupported runtimes.
+  bool get isSupported => _isSupported;
+
+  /// Whether the user has opted in to Live Activity / Live Status.
+  bool get isEnabled => _enabled;
+
+  /// True while an opt-in/out toggle transition is in flight.
+  bool get isUpdating => _updating;
+
+  /// Active mobile push platform (`"ios"` or `"android"`).
+  String get platform => _platform;
+
+  /// Last observed system notification authorization status.
+  PushAuthorizationStatus get authorizationStatus => _authorizationStatus;
+
+  /// Pending cold-launch or queued deep link waiting for a UI handler.
+  String? get pendingDeepLink => _pendingDeepLink;
+
+  bool get _isPaired =>
+      _roomController.status == RoomStatus.ready &&
+      _roomController.room != null &&
+      _roomController.room!.room.isNotEmpty &&
+      _roomController.identity != null &&
+      _roomController.relay.isValid;
+
+  /// Loads persisted preference, checks platform support, syncs native state,
+  /// and consumes any cold-launch deep link.
+  Future<void> load() async {
+    if (_disposed || _loaded) return;
+
+    final rawPref = await _kvStore.read(liveActivityEnabledKvKey);
+    if (_disposed) return;
+    _enabled = rawPref == 'true';
+
+    try {
+      _isSupported = await _pushService.isLiveActivitySupported();
+    } catch (error) {
+      debugPrint('live_activity: isLiveActivitySupported failed: $error');
+      _isSupported = false;
+    }
+    if (_disposed) return;
+
+    await _refreshPlatformStatus();
+    if (_disposed) return;
+
+    _loaded = true;
+    _notify();
+
+    unawaited(_checkInitialDeepLink());
+
+    if (_isSupported) {
+      try {
+        await _pushService.setLiveActivityEnabled(_enabled);
+      } catch (error) {
+        debugPrint('live_activity: setLiveActivityEnabled failed: $error');
+      }
+      if (!_disposed && _enabled && _isPaired) {
+        await _syncRelay(force: false);
+        _syncRoomCounts();
+      }
+    }
+  }
+
+  /// Registers the UI handler that routes deep links (e.g. `tunn://inbox`).
+  void attachDeepLinkHandler(void Function(String url) handler) {
+    _onDeepLinkDispatch = handler;
+    _flushPendingDeepLink();
+  }
+
+  void detachDeepLinkHandler(void Function(String url) handler) {
+    if (identical(_onDeepLinkDispatch, handler)) {
+      _onDeepLinkDispatch = null;
+    }
+  }
+
+  /// Opens the app's system Settings page (for re-enabling denied notifications).
+  Future<bool> openSystemSettings() => _pushService.openSystemSettings();
+
+  /// Refreshes system notification status from the native bridge.
+  Future<void> refreshStatus() async {
+    if (_disposed) return;
+    final before = _authorizationStatus;
+    await _refreshPlatformStatus();
+    if (!_disposed && before != _authorizationStatus) {
+      _notify();
+    }
+  }
+
+  /// Enables or disables Live Activity / Live Status, persists the choice,
+  /// updates native state, and notifies the relay.
+  Future<void> setEnabled(bool enabled) async {
+    if (_disposed) return;
+    if (_enabled == enabled && !_updating) return;
+
+    _enabled = enabled;
+    _updating = true;
+    _notify();
+
+    try {
+      await _kvStore.write(
+        liveActivityEnabledKvKey,
+        enabled ? 'true' : 'false',
+      );
+    } catch (error) {
+      debugPrint('live_activity: kv write failed: $error');
+    }
+    if (_disposed) return;
+
+    if (!enabled) {
+      _wasActive = false;
+      _lastSyncedCounts = null;
+      _lastRelaySyncKey = null;
+      _updateToken = null;
+      try {
+        await _pushService.endLiveActivity(dismissImmediately: true);
+      } catch (error) {
+        debugPrint('live_activity: endLiveActivity failed: $error');
+      }
+      try {
+        await _pushService.setLiveActivityEnabled(false);
+      } catch (error) {
+        debugPrint('live_activity: setLiveActivityEnabled(false) failed: $error');
+      }
+      final identity = _roomController.identity;
+      final relay = _roomController.relay;
+      if (identity != null && relay.isValid) {
+        try {
+          await _relayClient.registerLiveActivity(
+            identity: identity,
+            relay: relay,
+            enabled: false,
+          );
+        } catch (error) {
+          debugPrint('live_activity: disable on relay failed: $error');
+        }
+      }
+    } else {
+      await _refreshPlatformStatus();
+      if (_disposed) return;
+      try {
+        await _pushService.setLiveActivityEnabled(true);
+      } catch (error) {
+        debugPrint('live_activity: setLiveActivityEnabled(true) failed: $error');
+      }
+      if (!_disposed && _isPaired) {
+        await _syncRelay(force: true);
+        _syncRoomCounts(force: true);
+      }
+    }
+
+    if (!_disposed) {
+      _updating = false;
+      _notify();
+    }
+  }
+
+  /// Called on foreground resume to refresh notification status, re-sync relay
+  /// registration, and push the latest room counts to native.
+  Future<void> handleForegroundResume() async {
+    if (_disposed || !_loaded) return;
+    final before = _authorizationStatus;
+    await _refreshPlatformStatus();
+    if (_disposed) return;
+    if (before != _authorizationStatus) {
+      _notify();
+    }
+    if (_isSupported && _enabled && _isPaired) {
+      await _syncRelay(force: true);
+      _syncRoomCounts(force: true);
+    }
+  }
+
+  /// Disables Live Activity, clears local state, ends any active Live Activity,
+  /// and unregisters on the relay when the user disconnects/unpairs.
+  Future<void> handleClearIdentity(
+    RoomIdentity? identity,
+    RelayConfig relay,
+  ) async {
+    final wasEnabled = _enabled;
+    _enabled = false;
+    _wasActive = false;
+    _lastSyncedCounts = null;
+    _lastRelaySyncKey = null;
+    _startToken = null;
+    _updateToken = null;
+    if (wasEnabled) {
+      _notify();
+    }
+    try {
+      await _kvStore.delete(liveActivityEnabledKvKey);
+    } catch (error) {
+      debugPrint('live_activity: kv delete failed: $error');
+    }
+    try {
+      await _pushService.endLiveActivity(dismissImmediately: true);
+    } catch (error) {
+      debugPrint('live_activity: endLiveActivity on unpair failed: $error');
+    }
+    try {
+      await _pushService.setLiveActivityEnabled(false);
+    } catch (error) {
+      debugPrint('live_activity: setLiveActivityEnabled(false) on unpair failed: $error');
+    }
+    if (identity != null && relay.isValid) {
+      try {
+        await _relayClient.registerLiveActivity(
+          identity: identity,
+          relay: relay,
+          enabled: false,
+        );
+      } catch (error) {
+        debugPrint('live_activity: relay disable on unpair failed: $error');
+      }
+    }
+  }
+
+  Future<void> _refreshPlatformStatus() async {
+    try {
+      final status = await _pushService.getStatus();
+      if (_disposed) return;
+      _platform = status.platform;
+      _env = status.env;
+      _authorizationStatus = status.status;
+    } catch (error) {
+      debugPrint('live_activity: getStatus failed: $error');
+    }
+  }
+
+  Future<void> _checkInitialDeepLink() async {
+    if (_initialDeepLinkChecked || _disposed) return;
+    _initialDeepLinkChecked = true;
+    try {
+      final url = await _pushService.getInitialDeepLink();
+      if (_disposed || url == null || url.isEmpty) return;
+      _enqueueDeepLink(url);
+    } catch (error) {
+      debugPrint('live_activity: getInitialDeepLink failed: $error');
+    }
+  }
+
+  void _onDeepLink(String url) {
+    if (_disposed || url.trim().isEmpty) return;
+    _enqueueDeepLink(url.trim());
+  }
+
+  void _enqueueDeepLink(String url) {
+    _pendingDeepLink = url;
+    _flushPendingDeepLink();
+  }
+
+  void _flushPendingDeepLink() {
+    final url = _pendingDeepLink;
+    final handler = _onDeepLinkDispatch;
+    if (url == null || handler == null || _disposed) return;
+    _pendingDeepLink = null;
+    handler(url);
+  }
+
+  void _onTokenEvent(LiveActivityTokenEvent event) {
+    if (_disposed) return;
+    _platform = 'ios';
+    _env = event.env;
+    var clearUpdateToken = false;
+    switch (event.kind) {
+      case LiveActivityTokenKind.start:
+        _startToken = event.token;
+      case LiveActivityTokenKind.update:
+        _updateToken = event.token;
+      case LiveActivityTokenKind.clearUpdate:
+        _updateToken = null;
+        clearUpdateToken = true;
+    }
+    if (_enabled && _isPaired) {
+      unawaited(_syncRelay(force: true, clearUpdateToken: clearUpdateToken));
+    }
+  }
+
+  void _onRoomChanged() {
+    if (_disposed) return;
+    if (_roomController.status == RoomStatus.needsSetup) {
+      _lastRelaySyncKey = null;
+      _lastSyncedCounts = null;
+      _wasActive = false;
+      return;
+    }
+    if (!_loaded || !_isSupported || !_enabled || !_isPaired) {
+      return;
+    }
+    unawaited(_syncRelay(force: false));
+    _syncRoomCounts();
+  }
+
+  void _syncRoomCounts({bool force = false}) {
+    if (_disposed || !_isSupported || !_enabled || !_isPaired) return;
+    final room = _roomController.room;
+    if (room == null) return;
+    final counts = LiveActivityCounts.fromRoom(room);
+    if (counts.isActive) {
+      if (!force && _lastSyncedCounts == counts) return;
+      _lastSyncedCounts = counts;
+      _wasActive = true;
+      unawaited(_safeSyncLiveActivity(counts));
+    } else if (_wasActive) {
+      _wasActive = false;
+      _lastSyncedCounts = counts;
+      unawaited(_safeEndLiveActivity(dismissImmediately: false));
+    }
+  }
+
+  Future<void> _safeSyncLiveActivity(LiveActivityCounts counts) async {
+    try {
+      await _pushService.syncLiveActivity(counts);
+    } catch (error) {
+      debugPrint('live_activity: syncLiveActivity failed: $error');
+    }
+  }
+
+  Future<void> _safeEndLiveActivity({required bool dismissImmediately}) async {
+    try {
+      await _pushService.endLiveActivity(
+        dismissImmediately: dismissImmediately,
+      );
+    } catch (error) {
+      debugPrint('live_activity: endLiveActivity failed: $error');
+    }
+  }
+
+  Future<void> _syncRelay({
+    required bool force,
+    bool clearUpdateToken = false,
+  }) async {
+    if (_disposed || !_enabled || !_isPaired) return;
+    final identity = _roomController.identity;
+    final relay = _roomController.relay;
+    if (identity == null || !relay.isValid) return;
+
+    final startToken = _platform == 'ios' ? _startToken : null;
+    final updateToken = _platform == 'ios' && !clearUpdateToken
+        ? _updateToken
+        : null;
+    final key =
+        '${relay.endpoint}|${identity.fingerprintSha256}|$_platform|$_env|'
+        '${startToken ?? ''}|${updateToken ?? ''}|$clearUpdateToken';
+    if (!force && _lastRelaySyncKey == key) return;
+
+    try {
+      await _relayClient.registerLiveActivity(
+        identity: identity,
+        relay: relay,
+        enabled: true,
+        platform: _platform,
+        env: _env,
+        startToken: startToken,
+        updateToken: updateToken,
+        clearUpdateToken: clearUpdateToken,
+      );
+      if (!_disposed) {
+        _lastRelaySyncKey = key;
+      }
+    } catch (error) {
+      debugPrint('live_activity: registerLiveActivity failed: $error');
+    }
+  }
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _roomController.removeListener(_onRoomChanged);
+    unawaited(_tokenSub?.cancel());
+    unawaited(_deepLinkSub?.cancel());
+    _tokenSub = null;
+    _deepLinkSub = null;
+    _onDeepLinkDispatch = null;
+    super.dispose();
+  }
+}

@@ -1,7 +1,7 @@
-# PLAN — iOS Live Activity & Dynamic Island (Desensitized Agent Counts)
+# PLAN — Live Activity & Dynamic Island (iOS) + Live Status (Android)
 
-**Status:** Proposed (Phase 1 — Visual Mock & Design Review)  
-**One-liner:** Add an opt-in, privacy-preserving iOS Dynamic Island & Lock Screen Live Activity that shows room-level aggregate coding-agent counts (`working` / `blocked` / `error` / `done`) with zero text, node names, paths, commands, or terminal snippets.
+**Status:** Implemented  
+**One-liner:** Add an opt-in, privacy-preserving iOS Dynamic Island & Lock Screen Live Activity (and Android ongoing Live Status notification via FCM) that shows room-level aggregate coding-agent counts (`working` / `blocked` / `error` / `done`) with zero text, node names, paths, commands, or terminal snippets.
 
 ---
 
@@ -79,9 +79,10 @@ Paired iOS users already receive E2EE push alerts (`NotificationServiceExtension
 
 ---
 
-## 5. Open Decisions (Before Phase 2 Implementation)
+## 5. Approved Decisions
 
-1. **Visual direction:** Option A (Minimalist Numeric Pulse, ~64pt), Option B (Segmented Status Bar, ~76pt), or hybrid (e.g., Option A Lock Screen + Option B 3-cell Expanded Island)?
-2. **Privacy / aggregation route:** Confirm Approach 1 (opt-in desensitized counts aggregated on relay + APNs `liveactivity`)?
-3. **Palette scope for v1:** Pin v1 to `AppPalette.tunn` (no App Groups / zero impact on existing profiles), or add an App Group to mirror all 23 user-selected palettes?
-4. **Remote start scope:** Include iOS 17.2+ `push-to-start` in v1 (with iOS 17.0–17.1 foreground-start fallback)?
+1. **Visual direction:** **Option A — Minimalist Numeric Pulse** (~64pt Lock Screen card, single-band layout with `>_` brand plate, tabular aggregate counts, subtle monochrome `• Working` pill, warm coral `Blocked`, danger red `Error`, mint `✓ Done`, and Dynamic Island Minimal/Compact/Expanded surfaces).
+2. **Privacy / aggregation route:** **Approach 1** — opt-in desensitized room-level integer counts aggregated on the relay, delivered via APNs `liveactivity` (iOS) and FCM `live_summary` data-only messages (Android), with zero PII (no node names, paths, commands, or terminal text).
+3. **Palette scope for v1:** Pinned to `AppPalette.tunn` dark & light tokens with **no App Groups** in v1, keeping existing `Runner` and `NotificationService` App IDs and provisioning profiles untouched.
+4. **Remote start & Android scope:** iOS 17.2+ `push-to-start` (with iOS 17.0–17.1 foreground-start fallback) plus Android silent ongoing Live Status notification (`tunn_agent_live` channel) driven by FCM `live_summary` and foreground sync.
+5. **Deep link:** `tunn://inbox` (iOS `.widgetURL` + `CFBundleURLTypes`; Android `EXTRA_OPEN_INBOX` + `tunn://inbox` intent filter) routing straight to the Inbox tab and refreshing the room snapshot.

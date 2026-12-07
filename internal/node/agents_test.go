@@ -1184,3 +1184,99 @@ func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, _, recipFP, _ := testEd25519Pair(t)
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.interval = time.Hour // drive publishes via connect/toggle nudges
+	obs.debounce = 20 * time.Millisecond
+	obs.sample = func(context.Context) ([]Tab, error) {
+		return []Tab{
+			{ID: "p1", Title: "work-1", Status: &AgentStatus{State: "working"}},
+			{ID: "p2", Title: "work-2", Status: &AgentStatus{State: "working"}},
+			{ID: "p3", Title: "blk-1", Status: &AgentStatus{State: "blocked", Kind: "permission"}},
+			{ID: "p4", Title: "err-1", Status: &AgentStatus{State: "error"}},
+			{ID: "p5", Title: "done-1", Status: &AgentStatus{State: "done"}},
+			{ID: "p6", Title: "idle-1", Status: &AgentStatus{State: "idle"}},
+		}, nil
+	}
+	go obs.serve(ctx)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	clientCtrl := proto.NewConn(c1)
+	serverCtrl := proto.NewConn(c2)
+
+	received := make(chan proto.Msg, 8)
+	go func() {
+		for {
+			m, err := serverCtrl.Recv()
+			if err != nil {
+				return
+			}
+			if m.Type == proto.TypeAgents {
+				received <- m
+			}
+		}
+	}()
+
+	obs.setRoom("hazy-gecko-59", "gpu")
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+	obs.setControl(clientCtrl)
+
+	// Default off: Counts must be nil.
+	select {
+	case m := <-received:
+		if m.Seq != 1 {
+			t.Fatalf("first seq = %d, want 1", m.Seq)
+		}
+		if m.Counts != nil {
+			t.Fatalf("default liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeAgents")
+	}
+
+	// Toggle false -> true: immediately nudges and publishes accurate Counts.
+	obs.setLiveCounts(true)
+	select {
+	case m := <-received:
+		if m.Seq != 2 {
+			t.Fatalf("second seq = %d, want 2", m.Seq)
+		}
+		want := proto.AgentCounts{Working: 2, Blocked: 1, Error: 1, Done: 1}
+		if m.Counts == nil || !m.Counts.Equal(want) {
+			t.Fatalf("liveCounts on sent Counts = %+v, want %+v", m.Counts, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for TypeAgents after setLiveCounts(true)")
+	}
+
+	// Setting true again when already true must not spuriously republish.
+	obs.setLiveCounts(true)
+	select {
+	case extra := <-received:
+		t.Fatalf("unexpected republish on no-op setLiveCounts(true): %+v", extra)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Toggle true -> false: immediately nudges and publishes Counts == nil.
+	obs.setLiveCounts(false)
+	select {
+	case m := <-received:
+		if m.Seq != 3 {
+			t.Fatalf("third seq = %d, want 3", m.Seq)
+		}
+		if m.Counts != nil {
+			t.Fatalf("liveCounts off sent non-nil Counts = %+v, want nil", m.Counts)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for TypeAgents after setLiveCounts(false)")
+	}
+}
