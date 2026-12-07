@@ -30,12 +30,21 @@ import UserNotifications
 /// - `onLiveActivityToken({"kind": "start"|"update"|"clear_update", "token"?: String, "env": "sandbox"|"prod"})`
 /// - `onDeepLink("tunn://inbox")`
 final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
+  private struct PendingLiveActivityTokenEvent {
+    let kind: String
+    let token: String?
+  }
+
   private var channel: FlutterMethodChannel?
   private var cachedToken: String?
   private var pendingInitialNotification: [String: Any]?
   private var initialNotificationConsumed = false
   private var pendingInitialDeepLink: String?
   private var initialDeepLinkConsumed = false
+  private var pendingStartTokenEvent: PendingLiveActivityTokenEvent?
+  private var pendingUpdateTokenEvent: PendingLiveActivityTokenEvent?
+  private var tokenSyncBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+  private var tokenSyncBackgroundEndWorkItem: DispatchWorkItem?
   private let liveActivityManager = TunnLiveActivityManager()
 
   override init() {
@@ -70,7 +79,54 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
   }
 
   private func emitLiveActivityToken(kind: String, token: String?) {
-    guard let channel = channel else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.beginTokenSyncBackgroundTaskIfNeeded()
+      guard let channel = self.channel else {
+        let event = PendingLiveActivityTokenEvent(kind: kind, token: token)
+        if kind == "start" {
+          self.pendingStartTokenEvent = event
+        } else {
+          self.pendingUpdateTokenEvent = event
+        }
+        return
+      }
+      self.invokeLiveActivityToken(on: channel, kind: kind, token: token)
+    }
+  }
+
+  private func flushPendingLiveActivityTokens(on channel: FlutterMethodChannel) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      let startEvent = self.pendingStartTokenEvent
+      let updateEvent = self.pendingUpdateTokenEvent
+      self.pendingStartTokenEvent = nil
+      self.pendingUpdateTokenEvent = nil
+      if startEvent != nil || updateEvent != nil {
+        self.beginTokenSyncBackgroundTaskIfNeeded()
+      }
+      if let startEvent = startEvent {
+        self.invokeLiveActivityToken(
+          on: channel,
+          kind: startEvent.kind,
+          token: startEvent.token
+        )
+      }
+      if let updateEvent = updateEvent {
+        self.invokeLiveActivityToken(
+          on: channel,
+          kind: updateEvent.kind,
+          token: updateEvent.token
+        )
+      }
+    }
+  }
+
+  private func invokeLiveActivityToken(
+    on channel: FlutterMethodChannel,
+    kind: String,
+    token: String?
+  ) {
     var payload: [String: Any] = [
       "kind": kind,
       "env": apnsEnvironment,
@@ -78,9 +134,56 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     if let token = token, !token.isEmpty {
       payload["token"] = token
     }
-    DispatchQueue.main.async {
-      channel.invokeMethod("onLiveActivityToken", arguments: payload)
+    channel.invokeMethod("onLiveActivityToken", arguments: payload)
+  }
+
+  private func beginTokenSyncBackgroundTaskIfNeeded() {
+    guard UIApplication.shared.applicationState == .background else {
+      return
     }
+    var newTaskID: UIBackgroundTaskIdentifier = .invalid
+    newTaskID = UIApplication.shared.beginBackgroundTask(
+      withName: "tunn.liveActivityTokenSync"
+    ) { [weak self] in
+      let expiredID = newTaskID
+      if Thread.isMainThread {
+        self?.endTokenSyncBackgroundTask(matching: expiredID)
+      } else {
+        DispatchQueue.main.async {
+          self?.endTokenSyncBackgroundTask(matching: expiredID)
+        }
+      }
+    }
+    guard newTaskID != .invalid else {
+      return
+    }
+    let oldTaskID = tokenSyncBackgroundTask
+    tokenSyncBackgroundEndWorkItem?.cancel()
+    tokenSyncBackgroundTask = newTaskID
+    let workItem = DispatchWorkItem { [weak self] in
+      self?.endTokenSyncBackgroundTask(matching: newTaskID)
+    }
+    tokenSyncBackgroundEndWorkItem = workItem
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: workItem)
+    if oldTaskID != .invalid {
+      UIApplication.shared.endBackgroundTask(oldTaskID)
+    }
+  }
+
+  private func endTokenSyncBackgroundTask(matching expectedID: UIBackgroundTaskIdentifier? = nil) {
+    let currentID = tokenSyncBackgroundTask
+    guard currentID != .invalid else {
+      tokenSyncBackgroundEndWorkItem?.cancel()
+      tokenSyncBackgroundEndWorkItem = nil
+      return
+    }
+    if let expectedID = expectedID, expectedID != currentID {
+      return
+    }
+    tokenSyncBackgroundEndWorkItem?.cancel()
+    tokenSyncBackgroundEndWorkItem = nil
+    tokenSyncBackgroundTask = .invalid
+    UIApplication.shared.endBackgroundTask(currentID)
   }
 
   /// The APNs environment reported to Dart must always agree with the
@@ -107,6 +210,7 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     channel.setMethodCallHandler { [weak self] call, result in
       self?.handleMethodCall(call, result: result)
     }
+    flushPendingLiveActivityTokens(on: channel)
   }
 
   func handleDeviceToken(_ deviceToken: Data) {

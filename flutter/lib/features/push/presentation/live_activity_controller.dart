@@ -69,6 +69,10 @@ class LiveActivityController extends ChangeNotifier {
   bool _wasActive = false;
   LiveActivityCounts? _lastSyncedCounts;
   String? _lastRelaySyncKey;
+  Future<void>? _syncRelayInFlight;
+  bool _syncRelayPending = false;
+  bool _syncRelayPendingForce = false;
+  bool _syncRelayPendingClearUpdate = false;
 
   String? _pendingDeepLink;
   void Function(String url)? _onDeepLinkDispatch;
@@ -267,7 +271,10 @@ class LiveActivityController extends ChangeNotifier {
       _notify();
     }
     if (_isSupported && _enabled && _isPaired) {
-      await _syncRelay(force: true);
+      await _syncRelay(
+        force: true,
+        clearUpdateToken: _platform == 'ios' && _updateToken == null,
+      );
       _syncRoomCounts(force: true);
     }
   }
@@ -431,6 +438,65 @@ class LiveActivityController extends ChangeNotifier {
   }
 
   Future<void> _syncRelay({
+    required bool force,
+    bool clearUpdateToken = false,
+  }) async {
+    if (_disposed || !_enabled || !_isPaired) return;
+    if (_syncRelayInFlight != null) {
+      _syncRelayPending = true;
+      _syncRelayPendingForce = _syncRelayPendingForce || force;
+      if (clearUpdateToken) {
+        _syncRelayPendingClearUpdate = true;
+      } else if (_platform == 'ios' && _updateToken != null) {
+        _syncRelayPendingClearUpdate = false;
+      }
+      await _syncRelayInFlight;
+      return;
+    }
+
+    final future = _runSyncRelayLoop(
+      force: force,
+      clearUpdateToken: clearUpdateToken,
+    );
+    _syncRelayInFlight = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_syncRelayInFlight, future)) {
+        _syncRelayInFlight = null;
+      }
+    }
+  }
+
+  Future<void> _runSyncRelayLoop({
+    required bool force,
+    required bool clearUpdateToken,
+  }) async {
+    var nextForce = force;
+    var nextClear = clearUpdateToken;
+    while (true) {
+      await _performSyncRelay(
+        force: nextForce,
+        clearUpdateToken: nextClear,
+      );
+      if (!_syncRelayPending || _disposed || !_enabled || !_isPaired) {
+        _syncRelayPending = false;
+        _syncRelayPendingForce = false;
+        _syncRelayPendingClearUpdate = false;
+        return;
+      }
+      nextForce = _syncRelayPendingForce;
+      nextClear =
+          _syncRelayPendingClearUpdate &&
+          _platform == 'ios' &&
+          _updateToken == null;
+      _syncRelayPending = false;
+      _syncRelayPendingForce = false;
+      _syncRelayPendingClearUpdate = false;
+    }
+  }
+
+  Future<void> _performSyncRelay({
     required bool force,
     bool clearUpdateToken = false,
   }) async {
