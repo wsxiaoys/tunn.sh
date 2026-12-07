@@ -263,6 +263,65 @@ final class AlertEnvelopeTests: XCTestCase {
     }
   }
 
+  func testOpenAlertDeduplicatesMsgAlreadyInSnippet() throws {
+    let vectors = try loadVectors()
+    let keychain = makeKeychain(from: vectors)
+
+    guard let hostSeed = hexDecode(vectors.identities.host.seed, expectedBytes: 32),
+          let recipXPubBytes = hexDecode(vectors.identities.recipient.x25519Pub, expectedBytes: 32)
+    else {
+      XCTFail("failed to decode test identity hex")
+      return
+    }
+    let hostPriv = try Curve25519.Signing.PrivateKey(rawRepresentation: hostSeed)
+    let recipXPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: recipXPubBytes)
+
+    let room = vectors.alertEnvelope.valid[0].roomID
+    let node = vectors.alertEnvelope.valid[0].nodeName
+    let id = "dedup0123456789abcdef0123456789a"
+    let snippet = "Approve migration?\n❯ 1. Yes\n2. No"
+    let payloadJSON = """
+    {"v":1,"agent":{"tab":"pane-dedup","title":"db migrate","app":"claude","state":"blocked","kind":"question","msg":"approve migration?","since":"2026-12-04T12:25:00Z"},"snippet":"Approve migration?\\n❯ 1. Yes\\n2. No"}
+    """
+    let dek = SymmetricKey(size: .bits256)
+    let aad = Data("tunn-alert-v1:\(room):\(id)".utf8)
+    let sealedPayload = try ChaChaPoly.seal(Data(payloadJSON.utf8), using: dek, authenticating: aad)
+    let ct = sealedPayload.combined.base64EncodedString()
+
+    let ephPriv = Curve25519.KeyAgreement.PrivateKey()
+    let shared = try ephPriv.sharedSecretFromKeyAgreement(with: recipXPub)
+    var salt = Data(capacity: 64)
+    salt.append(ephPriv.publicKey.rawRepresentation)
+    salt.append(recipXPub.rawRepresentation)
+    let wrapKey = shared.hkdfDerivedSymmetricKey(
+      using: SHA256.self,
+      salt: salt,
+      sharedInfo: Data("tunn-alert-dek-v1".utf8),
+      outputByteCount: 32
+    )
+    let dekData = dek.withUnsafeBytes { Data($0) }
+    let wrappedDEKBox = try ChaChaPoly.seal(dekData, using: wrapKey)
+    var wrappedRaw = Data(ephPriv.publicKey.rawRepresentation)
+    wrappedRaw.append(wrappedDEKBox.combined)
+
+    let sigMsg = Data("tunn-alert-v1:\(room):\(id):\(ct)".utf8)
+    let sig = try hostPriv.signature(for: sigMsg).base64EncodedString()
+
+    let envelope = PushAlertEnvelope(
+      room: room,
+      node: node,
+      id: id,
+      ct: ct,
+      sig: sig,
+      keys: [vectors.identities.recipient.fingerprint: wrappedRaw.base64EncodedString()]
+    )
+
+    let presentation = openAlert(envelope: envelope, keychain: keychain)
+    XCTAssertNotNil(presentation)
+    XCTAssertEqual(presentation?.snippet, snippet)
+    XCTAssertEqual(presentation?.body, snippet)
+  }
+
   func testInvalidAlertVectorsRejected() throws {
     let vectors = try loadVectors()
     let keychain = makeKeychain(from: vectors)

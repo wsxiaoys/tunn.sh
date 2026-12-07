@@ -109,25 +109,31 @@ class TerminalSwitchingOverlay extends StatelessWidget {
                   AgentStatusDot(color: statusColor, size: 7),
                   const SizedBox(width: 6),
                 ],
-                Text(
-                  'Last snapshot',
-                  style: TextStyle(
-                    color: muted.withValues(alpha: 0.85),
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.2,
+                Expanded(
+                  child: Text(
+                    'Last snapshot',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: muted.withValues(alpha: 0.85),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.2,
+                    ),
                   ),
                 ),
-                const Spacer(),
-                if (relativeAge.isNotEmpty)
+                if (relativeAge.isNotEmpty) ...[
+                  const SizedBox(width: 8),
                   Text(
                     relativeAge,
+                    maxLines: 1,
                     style: TextStyle(
                       color: muted.withValues(alpha: 0.75),
                       fontSize: 10.5,
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
+                ],
               ],
             ),
             const SizedBox(height: 6),

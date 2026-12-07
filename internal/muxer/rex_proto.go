@@ -1544,11 +1544,7 @@ func rexCaptureBlockText(ctx context.Context, ctrl *rexControl, sessionID, block
 	done := first.ID == 0 || (first.EOF != nil && *first.EOF)
 	if done {
 		if len(first.Content) > maxBytes {
-			tail := first.Content[len(first.Content)-maxBytes:]
-			if idx := strings.IndexByte(tail, '\n'); idx >= 0 {
-				tail = tail[idx+1:]
-			}
-			return tail, nil
+			return rexTrimPartialLeadingLine(first.Content[len(first.Content)-maxBytes:]), nil
 		}
 		return first.Content, nil
 	}
@@ -1558,10 +1554,7 @@ func rexCaptureBlockText(ctx context.Context, ctrl *rexControl, sessionID, block
 		if err != nil {
 			return "", err
 		}
-		if idx := bytes.IndexByte(tail, '\n'); idx >= 0 {
-			tail = tail[idx+1:]
-		}
-		return string(tail), nil
+		return rexTrimPartialLeadingLine(string(tail)), nil
 	}
 
 	rest, err := rexReadBlobRange(ctx, ctrl, sessionID, blockID, first.ID, len(first.Content), first.Total, maxBytes)
@@ -1572,12 +1565,24 @@ func rexCaptureBlockText(ctx context.Context, ctrl *rexControl, sessionID, block
 	out = append(out, first.Content...)
 	out = append(out, rest...)
 	if len(out) > maxBytes {
-		out = out[len(out)-maxBytes:]
-		if idx := bytes.IndexByte(out, '\n'); idx >= 0 {
-			out = out[idx+1:]
-		}
+		return rexTrimPartialLeadingLine(string(out[len(out)-maxBytes:])), nil
 	}
 	return string(out), nil
+}
+
+// rexTrimPartialLeadingLine drops a truncated leading line after byte-slicing
+// the tail of a large capture. When the slice contains no newline (e.g. a
+// single >16 KiB unwrapped line), it still advances past any leading UTF-8
+// continuation bytes so multi-byte characters are never split into U+FFFD.
+func rexTrimPartialLeadingLine(tail string) string {
+	if idx := strings.IndexByte(tail, '\n'); idx >= 0 {
+		return tail[idx+1:]
+	}
+	i := 0
+	for i < len(tail) && !utf8.RuneStart(tail[i]) {
+		i++
+	}
+	return tail[i:]
 }
 
 func rexReadBlobRange(ctx context.Context, ctrl *rexControl, sessionID, blockID string, blobID uint64, startOffset, knownTotal, chunkBytes int) ([]byte, error) {
