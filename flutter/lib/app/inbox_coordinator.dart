@@ -46,7 +46,30 @@ class InboxCoordinator extends ChangeNotifier {
   Future<void> _saveQueue = Future<void>.value();
   bool _drainingDeliveredAlerts = false;
   bool _drainAgain = false;
+  int? _staleSnapshotVersion;
   bool _disposed = false;
+
+  /// Marks the currently held [RoomController.room] snapshot as stale (e.g.
+  /// when the app enters the background or locks) so drained push alerts are
+  /// not reconciled against a pre-background room snapshot before a fresh live
+  /// [RoomInfo] arrives.
+  void markRoomSnapshotStale() {
+    if (_disposed) return;
+    _staleSnapshotVersion = _roomController.liveSnapshotVersion;
+  }
+
+  bool get _isRoomSnapshotStale {
+    final staleVersion = _staleSnapshotVersion;
+    if (staleVersion == null) return false;
+    if (_roomController.liveSnapshotVersion != staleVersion) {
+      _staleSnapshotVersion = null;
+      return false;
+    }
+    return true;
+  }
+
+  bool get _canReconcileLiveRoom =>
+      _roomController.status == RoomStatus.ready && !_isRoomSnapshotStale;
 
   /// Current per-room Inbox entries.
   List<InboxEntry> get entries => _entries;
@@ -68,12 +91,16 @@ class InboxCoordinator extends ChangeNotifier {
     PushController? pushController,
     DateTime Function()? clock,
   }) {
+    final roomControllerChanged = !identical(_roomController, roomController);
     final repoChanged = _repository != repository;
     final pushChanged = _pushController != pushController;
     _roomController = roomController;
     _workspaceController = workspaceController;
     _repository = repository;
     _pushController = pushController;
+    if (roomControllerChanged) {
+      _staleSnapshotVersion = null;
+    }
     if (pushChanged) {
       _subscribeToPushDismiss();
     }
@@ -100,6 +127,7 @@ class InboxCoordinator extends ChangeNotifier {
       _loadedForRoom = null;
       _loadingForRoom = null;
       _drainAgain = false;
+      _staleSnapshotVersion = null;
       _clearPendingTabReads();
       _clearPendingDismissedAlertIds();
       if (hadEntries) {
@@ -129,6 +157,7 @@ class InboxCoordinator extends ChangeNotifier {
         _loadedForRoom = null;
         _loadingForRoom = null;
         _drainAgain = false;
+        _staleSnapshotVersion = null;
         _clearPendingTabReads();
         _clearPendingDismissedAlertIds();
         if (hadEntries) {
@@ -141,7 +170,7 @@ class InboxCoordinator extends ChangeNotifier {
         _loadingForRoom = null;
         final now = _clock();
         final existingIds = <String>{for (final entry in _entries) entry.id};
-        var next = _roomController.status == RoomStatus.ready
+        var next = _canReconcileLiveRoom
             ? reconcileInboxWithRoom(_entries, room, now: now)
             : applyInboxHousekeeping(_entries, now: now);
         final newlyHydratedIds = <String>{
@@ -179,7 +208,7 @@ class InboxCoordinator extends ChangeNotifier {
       unawaited(_load(roomId, repo));
       return;
     }
-    if (_roomController.status == RoomStatus.ready) {
+    if (_canReconcileLiveRoom) {
       _reconcile(room);
     }
   }
@@ -212,7 +241,7 @@ class InboxCoordinator extends ChangeNotifier {
     };
     final now = _clock();
     final base = mergedById.values.toList();
-    var next = _roomController.status == RoomStatus.ready
+    var next = _canReconcileLiveRoom
         ? reconcileInboxWithRoom(base, currentRoom, now: now)
         : applyInboxHousekeeping(base, now: now);
     final newlyHydratedIds = <String>{
@@ -349,7 +378,7 @@ class InboxCoordinator extends ChangeNotifier {
             roomId: roomId,
             now: now,
           );
-          if (_roomController.status == RoomStatus.ready) {
+          if (_canReconcileLiveRoom) {
             next = reconcileInboxWithRoom(next, currentRoom, now: now);
           }
           final newlyIngestedIds = <String>{

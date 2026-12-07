@@ -122,6 +122,25 @@ class _CompleterRoomClient implements RoomClient {
   }) => completer.future;
 }
 
+class _SequencedRoomClient implements RoomClient {
+  _SequencedRoomClient(this._responses);
+
+  final List<Future<RoomInfo> Function()> _responses;
+  int fetchCount = 0;
+
+  @override
+  Future<RoomInfo> fetchRoom({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) {
+    final index = fetchCount < _responses.length
+        ? fetchCount
+        : _responses.length - 1;
+    fetchCount += 1;
+    return _responses[index]();
+  }
+}
+
 RoomIdentity _makeIdentity() {
   final generated = const Dartssh2SshKeyService().generateEd25519(
     comment: 'tunn-ios',
@@ -641,6 +660,304 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Error · Working'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'AppShell warm resume marks room snapshot stale so drained alerts stay unread until refreshSilently delivers fresh RoomInfo',
+    (tester) async {
+      const preBackgroundRoom = RoomInfo(
+        room: 'room-1',
+        self: 'ios',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-live',
+                title: 'Build release',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-moved',
+                title: 'Lint check',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final resumeFetchCompleter = Completer<RoomInfo>();
+      final roomClient = _SequencedRoomClient([
+        () async => preBackgroundRoom,
+        () => resumeFetchCompleter.future,
+      ]);
+      final pushService = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+        ),
+      );
+      final harness = await pumpShell(
+        tester,
+        room: preBackgroundRoom,
+        roomClient: roomClient,
+        pushService: pushService,
+      );
+      addTearDown(() {
+        harness.pushController.dispose();
+        harness.roomController.dispose();
+        harness.workspaceController.dispose();
+        harness.pushService.dispose();
+      });
+
+      expect(roomClient.fetchCount, 1);
+      expect(find.text('All caught up'), findsOneWidget);
+
+      // Background the app -> AppShell marks room snapshot stale.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+
+      // Queue two background push alerts that arrived while paused.
+      pushService.queuedDeliveredAlerts = [
+        DeliveredPushAlert(
+          id: 'env-resume-live',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'tab-live',
+          state: 'done',
+          title: 'Build release',
+          since: '2026-12-06T12:01:00Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 2),
+        ),
+        DeliveredPushAlert(
+          id: 'env-resume-moved',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'tab-moved',
+          state: 'error',
+          title: 'Lint check',
+          since: '2026-12-06T12:00:30Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 32),
+        ),
+      ];
+
+      // Resume -> drainDeliveredAlerts finishes BEFORE gated refreshSilently().
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(roomClient.fetchCount, 2);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-moved')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('2'),
+        ),
+        findsOneWidget,
+      );
+
+      // Fresh RoomInfo arrives: tab-live is still done, tab-moved moved back
+      // to working -> tab-live stays in Unread, tab-moved auto-reads into All.
+      resumeFetchCompleter.complete(
+        const RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-live',
+                  title: 'Build release',
+                  status: AgentStatus(state: AgentState.done),
+                  since: '2026-12-06T12:01:00Z',
+                ),
+                RoomAgent(
+                  tab: 'tab-moved',
+                  title: 'Lint check',
+                  status: AgentStatus(state: AgentState.working),
+                  since: '2026-12-06T12:02:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-moved')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-moved')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'AppShell lock -> unlock marks room snapshot stale so drained alerts stay unread until fresh watch RoomInfo arrives',
+    (tester) async {
+      const preLockRoom = RoomInfo(
+        room: 'room-1',
+        self: 'ios',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-live',
+                title: 'Deploy prod',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-closed',
+                title: 'Old task',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final pushService = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+        ),
+      );
+      final harness = await pumpShell(
+        tester,
+        room: preLockRoom,
+        pushService: pushService,
+      );
+      addTearDown(() {
+        harness.pushController.dispose();
+        harness.roomController.dispose();
+        harness.workspaceController.dispose();
+        harness.pushService.dispose();
+      });
+
+      // Lock the app -> AppShell marks room snapshot stale.
+      harness.lockController.lock();
+      await tester.pump();
+
+      pushService.queuedDeliveredAlerts = [
+        DeliveredPushAlert(
+          id: 'env-lock-live',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'tab-live',
+          state: 'done',
+          title: 'Deploy prod',
+          since: '2026-12-06T12:01:00Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 2),
+        ),
+        DeliveredPushAlert(
+          id: 'env-lock-closed',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'tab-closed',
+          state: 'error',
+          title: 'Old task',
+          since: '2026-12-06T12:00:30Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 32),
+        ),
+      ];
+
+      // Unlock triggers drainDeliveredAlerts while RoomController still holds
+      // the pre-lock snapshot -> both drained alerts remain unread.
+      await harness.lockController.unlock();
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-closed')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('2'),
+        ),
+        findsOneWidget,
+      );
+
+      // Fresh watched snapshot arrives: tab-live is live done, tab-closed is
+      // gone -> tab-live stays in Unread, tab-closed auto-reads into All.
+      harness.roomController.applyWatchedRoom(
+        const RoomInfo(
+          room: 'room-1',
+          self: 'ios',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-live',
+                  title: 'Deploy prod',
+                  status: AgentStatus(state: AgentState.done),
+                  since: '2026-12-06T12:01:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-live')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-closed')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:tab-closed')),
+        findsOneWidget,
+      );
     },
   );
 }

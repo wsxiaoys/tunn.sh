@@ -563,6 +563,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _handleAppBackground() {
     _composeDraftStore.flush().ignore();
     _alertController.suspendForBackground(widget.roomController.room);
+    _inboxCoordinator.markRoomSnapshotStale();
     _watchCoordinator.sync();
   }
 
@@ -574,6 +575,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _onLockControllerChanged() {
     if (!widget.lockController.isUnlocked) {
       _alertController.suspendForBackground(widget.roomController.room);
+      _inboxCoordinator.markRoomSnapshotStale();
     } else {
       unawaited(_inboxCoordinator.drainDeliveredAlerts());
       _navigationCoordinator.flushPendingPushTap();
