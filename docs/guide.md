@@ -66,6 +66,21 @@ See [How It Works](../README.md#how-it-works) for the transport details.
 The installer writes a managed block to `~/.ssh/config`; it does not enroll
 this computer as a node.
 
+**Windows (PowerShell):** Windows Terminal is recommended (Windows support is
+caller-only — connecting a Windows machine as a target node is not yet
+supported):
+
+```powershell
+ssh tunn.sh ssh-config --ps1 | Out-String | iex
+ssh builder.tunn
+```
+
+This downloads and verifies `tunn.exe` into `%USERPROFILE%\.cache\tunn.sh`,
+adds it to your user `PATH`, and writes the managed block to
+`%USERPROFILE%\.ssh\config` (UTF-8 without BOM), which works from PowerShell,
+Win32-OpenSSH, VS Code / Cursor Remote-SSH, and Git Bash. Pass `--dial=false`
+for a relay-only `ProxyJump` block.
+
 **No installation needed: use OpenSSH with `-J`.**
 
 ```sh
@@ -198,6 +213,12 @@ install or refresh it anytime with:
 
 ```sh
 ssh tunn.sh skill | sh
+```
+
+On Windows PowerShell:
+
+```powershell
+ssh tunn.sh skill --ps1 | Out-String | iex
 ```
 
 This writes `~/.agents/skills/tunn/SKILL.md` and automatically symlinks

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -270,15 +271,24 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 }
 
 // baseArgs builds the common ssh flags shared by punch and the relay fallback,
-// including the short-lived ControlMaster socket so the fallback reuses the
-// punch connection with no extra SSH handshake.
+// including the short-lived ControlMaster socket on Unix so the fallback reuses
+// the punch connection with no extra SSH handshake. Win32-OpenSSH does not
+// support ControlMaster, so those flags are omitted on Windows.
 func (t *sshCLI) baseArgs(batch bool) []string {
+	return t.baseArgsFor(runtime.GOOS, batch)
+}
+
+func (t *sshCLI) baseArgsFor(goos string, batch bool) []string {
 	args := []string{
 		"-T",
 		"-o", "ConnectTimeout=5",
-		"-o", "ControlMaster=auto",
-		"-o", "ControlPath=" + t.controlPath(),
-		"-o", "ControlPersist=300",
+	}
+	if goos != "windows" {
+		args = append(args,
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPath="+t.controlPath(),
+			"-o", "ControlPersist=300",
+		)
 	}
 	if t.proxyCmd != "" {
 		args = append(args, "-o", "ProxyCommand="+t.proxyCmd)

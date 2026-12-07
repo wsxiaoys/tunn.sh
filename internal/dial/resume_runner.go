@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
@@ -156,7 +155,7 @@ func (r *runner) spawnSync() {
 	cmd := exec.Command(exe, "_sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir, "--state", r.cfg.StateDir)
 	cmd.Env = os.Environ()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachChild(cmd)
 	if err := cmd.Start(); err != nil {
 		devnull.Close()
 		return

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -145,5 +146,41 @@ func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
 	}
 	if rw != nil {
 		t.Fatal("DialRelay returned a stream alongside an error")
+	}
+}
+
+func TestBaseArgsForOS(t *testing.T) {
+	cli := &sshCLI{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
+
+	unixArgs := strings.Join(cli.baseArgsFor("linux", true), " ")
+	for _, want := range []string{
+		"ControlMaster=auto",
+		"ControlPath=",
+		"ControlPersist=300",
+		"BatchMode=yes",
+		"ProxyCommand=tunn _ssh443 wss://tunn.sh",
+		"-p 2222",
+	} {
+		if !strings.Contains(unixArgs, want) {
+			t.Errorf("linux baseArgsFor missing %q: %s", want, unixArgs)
+		}
+	}
+
+	winArgs := strings.Join(cli.baseArgsFor("windows", true), " ")
+	for _, banned := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
+		if strings.Contains(winArgs, banned) {
+			t.Errorf("windows baseArgsFor must omit %q: %s", banned, winArgs)
+		}
+	}
+	for _, want := range []string{
+		"-T",
+		"ConnectTimeout=5",
+		"BatchMode=yes",
+		"ProxyCommand=tunn _ssh443 wss://tunn.sh",
+		"-p 2222",
+	} {
+		if !strings.Contains(winArgs, want) {
+			t.Errorf("windows baseArgsFor missing %q: %s", want, winArgs)
+		}
 	}
 }

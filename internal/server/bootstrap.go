@@ -90,17 +90,30 @@ func (cs *clientSet) empty() bool { return len(cs.byPlatform) == 0 }
 
 func (cs *clientSet) list() string { return strings.Join(cs.platforms, ", ") }
 
-// parseClientName recognizes the release artifact names tunn-<os>-<arch>.
+// parseClientName recognizes the release artifact names tunn-<os>-<arch>
+// (and tunn-windows-<arch>.exe for Windows).
 func parseClientName(name string) (platform string, ok bool) {
 	if !strings.HasPrefix(name, "tunn-") {
 		return "", false
 	}
-	parts := strings.Split(strings.TrimPrefix(name, "tunn-"), "-")
+	rest := strings.TrimPrefix(name, "tunn-")
+	hasExe := strings.HasSuffix(rest, ".exe")
+	if hasExe {
+		rest = strings.TrimSuffix(rest, ".exe")
+	}
+	parts := strings.Split(rest, "-")
 	if len(parts) != 2 {
 		return "", false
 	}
 	switch parts[0] {
 	case "linux", "darwin":
+		if hasExe {
+			return "", false
+		}
+	case "windows":
+		if !hasExe {
+			return "", false
+		}
 	default:
 		return "", false
 	}
@@ -170,6 +183,9 @@ func (c *client) sum() string {
 
 // shq single-quotes s for POSIX sh.
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// psq single-quotes s for PowerShell.
+func psq(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client binary to hand out' >&2\nexit 1\n"
 
@@ -343,6 +359,132 @@ done
 # caller resolve/punch is fast; a failure here is ignored.
 if [ -x ` + binExpr + ` ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache ` + binExpr + ` _signal --relay ` + relay + ` --warm >/dev/null 2>&1 || true; fi
 `, true
+}
+
+// clientInstallScriptPS1 builds the Windows PowerShell (5.1 and 7+) bootstrap
+// preamble that detects windows/amd64 or windows/arm64, fetches tunn.exe via
+// raw stdout bytes ([System.Diagnostics.Process] StandardOutput.BaseStream,
+// avoiding PS 5.1 text-pipeline corruption), verifies its SHA-256 digest,
+// installs it at $cache\tunn.exe (moving a locked binary aside to .old), and
+// idempotently adds $cache to the User PATH and current session PATH.
+func clientInstallScriptPS1(pub Public, clients *clientSet) string {
+	var sums strings.Builder
+	if clients != nil {
+		for _, platform := range clients.platforms {
+			if !strings.HasPrefix(platform, "windows/") {
+				continue
+			}
+			sum := clients.byPlatform[platform].sum()
+			if sum == "" {
+				continue
+			}
+			fmt.Fprintf(&sums, "  %s = %s\n", psq(platform), psq(sum))
+		}
+	}
+	sshArgs := pub.Host
+	if pub.Port != "22" && pub.Port != "" {
+		sshArgs = "-p " + pub.Port + " " + pub.Host
+	}
+	return `$rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$rawArchUpper = if ($rawArch) { $rawArch.ToUpperInvariant() } else { '' }
+$arch = switch ($rawArchUpper) {
+  'AMD64' { 'amd64' }
+  'ARM64' { 'arm64' }
+  default { '' }
+}
+$platform = if ($arch) { "windows/$arch" } else { '' }
+$cache = if ($env:TUNN_CACHE) { $env:TUNN_CACHE } else { Join-Path $env:USERPROFILE '.cache\tunn.sh' }
+$bin = Join-Path $cache 'tunn.exe'
+$sums = @{
+` + sums.String() + `}
+$sum = if ($platform -and $sums.ContainsKey($platform)) { $sums[$platform] } else { '' }
+$sshSpec = if ($env:TUNN_SSH) { $env:TUNN_SSH.Trim() } else { 'ssh' }
+$sshParts = [regex]::Split($sshSpec, '\s+')
+$sshExe = $sshParts[0]
+$sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] -join ' ') + ' ' } else { '' }
+if (-not $sum) {
+  [Console]::Error.WriteLine("tunn.sh: no tunn client for $platform; falling back to ProxyJump")
+} else {
+  $need = $true
+  if (Test-Path -LiteralPath $bin) {
+    try {
+      $cur = (Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($cur -eq $sum) { $need = $false }
+    } catch {}
+  }
+  if ($need) {
+    if (-not (Test-Path -LiteralPath $cache)) {
+      New-Item -ItemType Directory -Path $cache -Force | Out-Null
+    }
+    $tmp = "$bin.tmp.$PID.exe"
+    [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
+    try {
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $sshExe
+      $psi.Arguments = "${sshExtra}` + sshArgs + ` download $platform"
+      $psi.UseShellExecute = $false
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      $psi.RedirectStandardInput = $true
+      $psi.CreateNoWindow = $true
+      $proc = [System.Diagnostics.Process]::Start($psi)
+      $proc.StandardInput.Close()
+      $errTask = $proc.StandardError.ReadToEndAsync()
+      $fs = [IO.File]::Create($tmp)
+      try {
+        $proc.StandardOutput.BaseStream.CopyTo($fs)
+      } finally {
+        $fs.Dispose()
+      }
+      $proc.WaitForExit()
+      $null = $errTask.GetAwaiter().GetResult()
+      if ($proc.ExitCode -eq 0) {
+        $got = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($got -eq $sum) {
+          try {
+            Move-Item -LiteralPath $tmp -Destination $bin -Force
+          } catch {
+            $bak = "$bin.old"
+            if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
+            Move-Item -LiteralPath $bin -Destination $bak -Force
+            Move-Item -LiteralPath $tmp -Destination $bin -Force
+            Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+          }
+        } else {
+          [Console]::Error.WriteLine('tunn.sh: checksum mismatch for tunn client; falling back to ProxyJump')
+        }
+      } else {
+        [Console]::Error.WriteLine('tunn.sh: could not fetch the tunn client; falling back to ProxyJump')
+      }
+    } catch {
+      [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); falling back to ProxyJump")
+    } finally {
+      if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+  }
+}
+if (Test-Path -LiteralPath $bin) {
+  $normCache = $cache.TrimEnd('\', '/')
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $userEntries = if ($userPath) { @($userPath -split ';' | Where-Object { $_ -ne '' }) } else { @() }
+  $inUserPath = $false
+  foreach ($e in $userEntries) {
+    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inUserPath = $true; break }
+  }
+  if (-not $inUserPath) {
+    $newUserPath = if ($userEntries.Count -gt 0) { ($userEntries -join ';') + ';' + $cache } else { $cache }
+    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+  }
+  $sessEntries = if ($env:Path) { @($env:Path -split ';' | Where-Object { $_ -ne '' }) } else { @() }
+  $inSessPath = $false
+  foreach ($e in $sessEntries) {
+    if ($e.TrimEnd('\', '/').Equals($normCache, [StringComparison]::OrdinalIgnoreCase)) { $inSessPath = $true; break }
+  }
+  if (-not $inSessPath) {
+    $env:Path = if ($env:Path) { $env:Path.TrimEnd(';') + ';' + $cache } else { $cache }
+  }
+}
+`
 }
 
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It

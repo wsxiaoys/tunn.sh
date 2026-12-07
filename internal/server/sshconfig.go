@@ -27,15 +27,24 @@ func (s *Server) cmdSSHConfig(sess ssh.Session, args []string) int {
 	fs := flag.NewFlagSet("ssh-config", flag.ContinueOnError)
 	fs.SetOutput(sess.Stderr())
 	fs.Usage = func() {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: ssh-config [--dial=false]")
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: ssh-config [--dial=false] [--ps1]")
 	}
 	dial := fs.Bool("dial", true, "install the tunn dial ProxyCommand (--dial=false writes a ProxyJump instead)")
+	ps1 := fs.Bool("ps1", false, "emit a Windows PowerShell installer instead of POSIX sh")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 {
 		fs.Usage()
 		return 2
+	}
+	if *ps1 {
+		if *dial {
+			fmt.Fprint(sess, dialSnippetPS1(s.Public, s.clients))
+			return 0
+		}
+		fmt.Fprint(sess, sshconfig.SnippetPS1(s.Public.Host, s.Public.Port, ""))
+		return 0
 	}
 	if *dial {
 		fmt.Fprint(sess, dialSnippet(s.Public, s.clients))
@@ -59,4 +68,37 @@ umask 077
 # Install the tunn client at $cache/tunn, so the ProxyCommand below can find it.
 # Best effort: without it the block's guard falls back to ssh -W.
 ` + fetch + sshconfig.BlockInstaller(pub.Host, sshconfig.DialBlock(pub.Host, pub.Port, ""))
+}
+
+// dialSnippetPS1 is the Windows PowerShell (5.1 and 7+) dial installer: fetch
+// and SHA-256-verify tunn.exe via raw stdout stream, add $cache to User PATH,
+// delegate ~/.ssh/config editing to `tunn.exe _install-ssh-config`, and warm
+// `_signal`. If fetching tunn.exe fails, falls back cleanly to writing the
+// ProxyJump block directly as UTF-8 without BOM.
+func dialSnippetPS1(pub Public, clients *clientSet) string {
+	fetch := clientInstallScriptPS1(pub, clients)
+	installArgs := "--relay " + psq(pub.Host)
+	if pub.Port != "" && pub.Port != "22" {
+		installArgs += " --port " + psq(pub.Port)
+	}
+	return `# tunn.sh ssh config installer (PowerShell) — run:  ` + pub.SSH() + ` ssh-config --ps1 | Out-String | iex
+$ErrorActionPreference = 'Stop'
+` + fetch + `if (Test-Path -LiteralPath $bin) {
+  $prevCache = $env:TUNN_CACHE
+  $prevEAP = $ErrorActionPreference
+  $env:TUNN_CACHE = $cache
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $bin _install-ssh-config ` + installArgs + `
+    if ($LASTEXITCODE -ne 0) { throw "tunn.exe _install-ssh-config failed (exit $LASTEXITCODE)" }
+    try {
+      & $bin _signal --relay ` + psq(pub.Jump()) + ` --warm 2>$null | Out-Null
+    } catch {}
+  } finally {
+    $env:TUNN_CACHE = $prevCache
+    $ErrorActionPreference = $prevEAP
+  }
+} else {
+` + sshconfig.BlockInstallerPS1(pub.Host, sshconfig.Block(pub.Host, pub.Port, "")) + `}
+`
 }

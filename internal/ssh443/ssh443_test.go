@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -143,5 +145,46 @@ func TestWithHandshakeTimeout(t *testing.T) {
 	}
 	if want, _ := tighter.Deadline(); !gotDeadline.Equal(want) {
 		t.Fatalf("deadline = %v, want the caller's %v", gotDeadline, want)
+	}
+}
+
+func TestProxyCommandForOS(t *testing.T) {
+	unixGot := proxyCommandFor("linux", "/opt/my dir/tunn", "wss://tunn.sh", []string{"/home/u/my key/id_ed25519"})
+	unixWant := `'/opt/my dir/tunn' _ssh443 -i '/home/u/my key/id_ed25519' wss://tunn.sh`
+	if unixGot != unixWant {
+		t.Errorf("linux proxyCommandFor =\n%s\nwant\n%s", unixGot, unixWant)
+	}
+
+	winGot := proxyCommandFor("windows", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`, "wss://tunn.sh", []string{`C:\Users\dev user\.ssh\id_ed25519`})
+	winWant := `"C:/Users/dev user/.cache/tunn.sh/tunn.exe" _ssh443 -i "C:/Users/dev user/.ssh/id_ed25519" wss://tunn.sh`
+	if winGot != winWant {
+		t.Errorf("windows proxyCommandFor =\n%s\nwant\n%s", winGot, winWant)
+	}
+	if strings.Contains(winGot, "'") {
+		t.Errorf("windows proxyCommandFor must not use single quotes: %s", winGot)
+	}
+
+	winSimple := proxyCommandFor("windows", `C:\Users\dev\.cache\tunn.sh\tunn.exe`, "wss://tunn.sh", []string{`C:\Users\dev\.ssh\id_ed25519`})
+	winSimpleWant := `C:/Users/dev/.cache/tunn.sh/tunn.exe _ssh443 -i C:/Users/dev/.ssh/id_ed25519 wss://tunn.sh`
+	if winSimple != winSimpleWant {
+		t.Errorf("windows simple proxyCommandFor =\n%s\nwant\n%s", winSimple, winSimpleWant)
+	}
+}
+
+func TestExpandHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	if got, want := expandHome("~"), home; got != want {
+		t.Errorf("expandHome(~) = %q, want %q", got, want)
+	}
+	if got, want := expandHome("~/.ssh/id_ed25519"), filepath.Join(home, ".ssh", "id_ed25519"); got != want {
+		t.Errorf("expandHome(~/.ssh/id_ed25519) = %q, want %q", got, want)
+	}
+	if got, want := expandHome(`~\.ssh\id_ed25519`), filepath.Join(home, ".ssh", "id_ed25519"); got != want {
+		t.Errorf(`expandHome(~\.ssh\id_ed25519) = %q, want %q`, got, want)
+	}
+	if got, want := expandHome("/abs/key"), "/abs/key"; got != want {
+		t.Errorf("expandHome(/abs/key) = %q, want %q", got, want)
 	}
 }

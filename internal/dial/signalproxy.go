@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"tunn.sh/internal/netmon"
@@ -258,7 +257,7 @@ func launchSignalProxy(relay, sock string) error {
 	cmd := exec.Command(exe, "_signal", "--relay", relay, "--sock", sock)
 	cmd.Env = os.Environ()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachChild(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}

@@ -30,6 +30,17 @@ ssh tunn.sh ssh-config | sh
 ssh <node>.tunn
 ```
 
+On **Windows (PowerShell)** — [Windows Terminal](https://aka.ms/terminal) recommended (caller-only; connecting a Windows machine as a target node is not yet supported):
+
+```powershell
+# install tunn.exe dialer and managed ~/.ssh/config (or add --dial=false for relay-only)
+ssh tunn.sh ssh-config --ps1 | Out-String | iex
+ssh <node>.tunn
+
+# optional: install the coding agent skill
+ssh tunn.sh skill --ps1 | Out-String | iex
+```
+
 For step-by-step setup, container patterns, access control, and troubleshooting,
 see [the tunn.sh guide](docs/guide.md).
 
@@ -53,8 +64,9 @@ see [the tunn.sh guide](docs/guide.md).
   coding agents can discover room nodes and run commands or transfer files over
   SSH.
 - **Zero-privilege static binary** — prebuilt for `linux/amd64`, `linux/arm64`,
-  and `darwin/arm64`, auto-updated in place, with no root, `/dev/net/tun`,
-  inbound firewall rules, or accounts.
+  `darwin/arm64`, `windows/amd64`, and `windows/arm64` (Windows is caller-only),
+  auto-updated in place, with no root, `/dev/net/tun`, inbound firewall rules,
+  or accounts.
 
 ## How It Works
 

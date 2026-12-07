@@ -20,7 +20,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"tunn.sh/internal/dial"
@@ -117,9 +116,9 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 
-	// Replace $cache/tunn only when this process *is* that binary: a dev or
-	// package-managed binary must not be clobbered.
-	bin := filepath.Join(dir, "tunn")
+	// Replace $cache/tunn (or tunn.exe on Windows) only when this process *is*
+	// that binary: a dev or package-managed binary must not be clobbered.
+	bin := filepath.Join(dir, selfupdate.BinaryName())
 	replaced := false
 	if resp.Build != "" && eligible(dir) {
 		if cur, _ := selfupdate.FileSHA256(bin); cur != resp.Build {
@@ -213,23 +212,6 @@ func writeStamp(path string, s stamp) error {
 	return os.Rename(tmp, path)
 }
 
-// tryLock takes a non-blocking exclusive flock on path. It returns a release
-// func and whether the lock was acquired.
-func tryLock(path string) (func(), bool) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return func() {}, false
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return func() {}, false
-	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, true
-}
-
 // eligible reports whether the running executable is the sync-managed binary
 // at <cache>/tunn: the resolved executable path equals it and the entry is not
 // a symlink. TUNN_SYNC=false disables sync entirely.
@@ -245,19 +227,28 @@ func splitRelay(s string) (host, port string) {
 	return s, ""
 }
 
-// syncBaseArgs matches the dial agent's ControlMaster options so the sync ssh
-// reuses the warm master: -T, a short connect timeout, ControlMaster=auto on
-// the same control path with ControlPersist=300, BatchMode, and -p for a
-// non-22 relay port.
+// syncBaseArgs matches the dial agent's ControlMaster options on Unix so the
+// sync ssh reuses the warm master: -T, a short connect timeout,
+// ControlMaster=auto on the same control path with ControlPersist=300,
+// BatchMode, and -p for a non-22 relay port. On Windows, Win32-OpenSSH does not
+// support ControlMaster, so those flags are omitted.
 func syncBaseArgs(relay string) []string {
+	return syncBaseArgsFor(runtime.GOOS, relay)
+}
+
+func syncBaseArgsFor(goos, relay string) []string {
 	args := []string{
 		"-T",
 		"-o", "ConnectTimeout=5",
-		"-o", "ControlMaster=auto",
-		"-o", "ControlPath=" + dial.ControlSocketPath(),
-		"-o", "ControlPersist=300",
-		"-o", "BatchMode=yes",
 	}
+	if goos != "windows" {
+		args = append(args,
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPath="+dial.ControlSocketPath(),
+			"-o", "ControlPersist=300",
+		)
+	}
+	args = append(args, "-o", "BatchMode=yes")
 	if _, port := splitRelay(relay); port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}

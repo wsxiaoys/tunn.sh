@@ -286,3 +286,112 @@ func runSnippet(t *testing.T, home, script string) {
 		t.Fatalf("snippet: %v\n%s", err, out)
 	}
 }
+
+func TestDialBlockForWindows(t *testing.T) {
+	blk := DialBlockFor("windows", "tunn.sh", "2222", "~/.ssh/id", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`)
+	for _, want := range []string{
+		BlockStart,
+		"Host tunn.sh\n",
+		"  Port 2222\n",
+		"  IdentityFile ~/.ssh/id\n",
+		"Host *.tunn\n",
+		`  ProxyCommand "C:/Users/dev user/.cache/tunn.sh/tunn.exe" dial --relay tunn.sh -- %h %p` + "\n",
+		"  ServerAliveInterval 0\n",
+		BlockEnd,
+	} {
+		if !strings.Contains(blk, want) {
+			t.Errorf("windows DialBlockFor missing %q:\n%s", want, blk)
+		}
+	}
+	if strings.Contains(blk, "sh -c") || strings.Contains(blk, `\`) {
+		t.Errorf("windows DialBlockFor must not contain sh -c or backslashes:\n%s", blk)
+	}
+	// Unix DialBlockFor matches DialBlock exactly.
+	if got, want := DialBlockFor("linux", "tunn.sh", "22", "", "/unused"), DialBlock("tunn.sh", "22", ""); got != want {
+		t.Errorf("linux DialBlockFor mismatch:\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestInstallAndRefreshWindows(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, ".ssh", "config")
+	bin := `C:\Users\dev\.cache\tunn.sh\tunn.exe`
+
+	// Creates ~/.ssh/config when absent.
+	changed, err := installFor("windows", cfg, "tunn.sh", "2222", "", true, bin)
+	if err != nil || !changed {
+		t.Fatalf("initial installFor: changed=%v err=%v", changed, err)
+	}
+	b, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(b)
+	if strings.HasPrefix(got, "\xef\xbb\xbf") {
+		t.Error("config must not have UTF-8 BOM")
+	}
+	if strings.Contains(got, "\r\n") {
+		t.Error("config must use LF endings")
+	}
+	wantPC := `  ProxyCommand "C:/Users/dev/.cache/tunn.sh/tunn.exe" dial --relay tunn.sh -- %h %p`
+	if !strings.Contains(got, wantPC) || !strings.Contains(got, "  Port 2222\n") {
+		t.Errorf("installed windows config unexpected:\n%s", got)
+	}
+
+	// Idempotent second install.
+	if changed, err := installFor("windows", cfg, "tunn.sh", "2222", "", true, bin); err != nil || changed {
+		t.Fatalf("second installFor: changed=%v err=%v, want false nil", changed, err)
+	}
+
+	// Install in --dial=false (ProxyJump) mode replaces the block and preserves
+	// user content with CRLF/BOM normalized.
+	withUser := "\xef\xbb\xbfHost mybox\r\n  HostName example.com\r\n\r\n" + got
+	if err := os.WriteFile(cfg, []byte(withUser), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := installFor("windows", cfg, "tunn.sh", "22", "", false, bin); err != nil || !changed {
+		t.Fatalf("ProxyJump installFor: changed=%v err=%v", changed, err)
+	}
+	b, _ = os.ReadFile(cfg)
+	got = string(b)
+	if strings.HasPrefix(got, "\xef\xbb\xbf") || strings.Contains(got, "\r\n") {
+		t.Errorf("BOM or CRLF remained:\n%q", got)
+	}
+	if !strings.Contains(got, "Host mybox\n  HostName example.com\n") || !strings.Contains(got, "  ProxyJump tunn.sh\n") {
+		t.Errorf("ProxyJump install unexpected:\n%s", got)
+	}
+
+	// Refresh on Windows preserves Windows ProxyCommand (and any pinned port/identity).
+	if changed, err := refreshFor("windows", cfg, "tunn.sh", bin); err != nil || !changed {
+		t.Fatalf("refreshFor windows: changed=%v err=%v", changed, err)
+	}
+	b, _ = os.ReadFile(cfg)
+	got = string(b)
+	if !strings.Contains(got, wantPC) || strings.Contains(got, "sh -c") {
+		t.Errorf("refreshFor windows did not write Windows ProxyCommand:\n%s", got)
+	}
+	if changed, err := refreshFor("windows", cfg, "tunn.sh", bin); err != nil || changed {
+		t.Fatalf("second refreshFor windows: changed=%v err=%v, want false nil", changed, err)
+	}
+}
+
+func TestSnippetPS1(t *testing.T) {
+	s := SnippetPS1("tunn.sh", "2222", "")
+	for _, want := range []string{
+		"$ErrorActionPreference = 'Stop'",
+		"Join-Path $env:USERPROFILE '.ssh'",
+		BlockStart,
+		BlockEnd,
+		"Host tunn.sh",
+		"  Port 2222",
+		"  ProxyJump tunn.sh",
+		"[Text.UTF8Encoding]::new($false)",
+		"[IO.File]::WriteAllText(",
+		"Move-Item -LiteralPath $tmp -Destination $cfg -Force",
+		"\n'@\n",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("SnippetPS1 missing %q:\n%s", want, s)
+		}
+	}
+}

@@ -7,6 +7,7 @@ package skill
 
 import (
 	_ "embed"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,5 +152,38 @@ for spec in ".claude:../../.agents/skills/tunn"; do
   ln -s "$rel" "$dir" 2>/dev/null || { mkdir -p "$dir"; cp "$main/SKILL.md" "$dir/SKILL.md"; }
 done
 echo "tunn.sh: installed the agent skill in $main" >&2
+`
+}
+
+// SnippetPS1 is a self-contained PowerShell (5.1 and 7+) program that installs
+// the room's agent skill into %USERPROFILE%\.agents\skills\tunn\SKILL.md as
+// UTF-8 without BOM and copies it into %USERPROFILE%\.claude\skills\tunn\SKILL.md
+// when %USERPROFILE%\.claude exists. It is idempotent.
+func SnippetPS1(room string) string {
+	b64 := base64.StdEncoding.EncodeToString([]byte(Markdown(room)))
+	return `# tunn.sh agent-skill installer (PowerShell) — run:  ssh tunn.sh skill --ps1 | Out-String | iex
+$ErrorActionPreference = 'Stop'
+$main = Join-Path $env:USERPROFILE '.agents\skills\tunn'
+if (-not (Test-Path -LiteralPath $main)) {
+  New-Item -ItemType Directory -Path $main -Force | Out-Null
+}
+$bytes = [Convert]::FromBase64String('` + b64 + `')
+$dest = Join-Path $main 'SKILL.md'
+$tmp = "$dest.tmp.$PID"
+try {
+  [IO.File]::WriteAllBytes($tmp, $bytes)
+  Move-Item -LiteralPath $tmp -Destination $dest -Force
+} finally {
+  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+$claudeRoot = Join-Path $env:USERPROFILE '.claude'
+if (Test-Path -LiteralPath $claudeRoot) {
+  $claudeDir = Join-Path $claudeRoot 'skills\tunn'
+  if (-not (Test-Path -LiteralPath $claudeDir)) {
+    New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
+  }
+  Copy-Item -LiteralPath $dest -Destination (Join-Path $claudeDir 'SKILL.md') -Force
+}
+[Console]::Error.WriteLine("tunn.sh: installed the agent skill in $main")
 `
 }

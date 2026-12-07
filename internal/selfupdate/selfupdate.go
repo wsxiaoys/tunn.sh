@@ -14,8 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"tunn.sh/internal/env"
@@ -23,6 +23,27 @@ import (
 
 // PreflightTimeout bounds the `tmp version` smoke check.
 const PreflightTimeout = 5 * time.Second
+
+// BinaryName returns the platform-appropriate tunn executable filename
+// ("tunn.exe" on Windows, "tunn" elsewhere).
+func BinaryName() string {
+	return BinaryNameFor(runtime.GOOS)
+}
+
+// BinaryNameFor returns the tunn executable filename for goos.
+func BinaryNameFor(goos string) string {
+	if goos == "windows" {
+		return "tunn.exe"
+	}
+	return "tunn"
+}
+
+func tempPatternFor(goos string) string {
+	if goos == "windows" {
+		return "tunn.dl.*.exe"
+	}
+	return "tunn.dl.*"
+}
 
 // Eligible reports whether the running executable is the update-managed binary
 // at <cache>/tunn: the resolved executable path equals it and the entry is not
@@ -45,7 +66,7 @@ func Eligible(cache string, execPath func() (string, error)) bool {
 	if err != nil {
 		return false
 	}
-	bin := filepath.Join(cache, "tunn")
+	bin := filepath.Join(cache, BinaryName())
 	fi, err := os.Lstat(bin)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
 		return false
@@ -101,13 +122,16 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.ETXTBSY) {
+	if !isBusyRenameErr(err) {
 		return err
 	}
 	// Move the existing binary aside, install the new one, then drop the old.
-	// If the move-aside fails (e.g. dst does not exist) there is nothing to
-	// restore, so surface the original rename error.
+	// Remove any stale .old file first so it cannot block moving dst aside
+	// (common on Windows when a previous upgrade could not delete the running
+	// binary). If the move-aside fails (e.g. dst does not exist) there is
+	// nothing to restore, so surface the original rename error.
 	bak := dst + ".old"
+	_ = os.Remove(bak)
 	if rerr := rename(dst, bak); rerr != nil {
 		return err
 	}
@@ -117,7 +141,7 @@ func ReplaceFileWith(src, dst string, rename func(oldpath, newpath string) error
 		}
 		return err
 	}
-	os.Remove(bak)
+	_ = os.Remove(bak)
 	return nil
 }
 
@@ -152,8 +176,11 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 		replace = ReplaceFile
 	}
 
+	dst := filepath.Join(cfg.CacheDir, BinaryName())
+	_ = os.Remove(dst + ".old")
+
 	cmd := exec.CommandContext(ctx, cfg.Command[0], cfg.Command[1:]...)
-	f, err := os.CreateTemp(cfg.CacheDir, "tunn.dl.*")
+	f, err := os.CreateTemp(cfg.CacheDir, tempPatternFor(runtime.GOOS))
 	if err != nil {
 		return err
 	}
@@ -188,7 +215,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := replace(tmp, filepath.Join(cfg.CacheDir, "tunn")); err != nil {
+	if err := replace(tmp, dst); err != nil {
 		os.Remove(tmp)
 		return err
 	}

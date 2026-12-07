@@ -1,6 +1,9 @@
 package ssh443
 
-import "strings"
+import (
+	"runtime"
+	"strings"
+)
 
 // IdentityFlags extracts the identity files from an ssh command prefix: the
 // value after each -i/-identity, so a ProxyCommand can authenticate the :443
@@ -24,8 +27,20 @@ func IdentityFlags(sshCmd []string) []string {
 
 // ProxyCommand renders the ssh ProxyCommand value that tunnels an ssh
 // connection through the :443 endpoint: `<exe> _ssh443 [-i <id>]… <url>`, with
-// every argument shell-quoted because ssh runs it through a shell.
+// every argument quoted for the platform's OpenSSH ProxyCommand runner.
 func ProxyCommand(exe, url string, identities []string) string {
+	return proxyCommandFor(runtime.GOOS, exe, url, identities)
+}
+
+func proxyCommandFor(goos, exe, url string, identities []string) string {
+	if goos == "windows" {
+		parts := []string{winQuote(strings.ReplaceAll(exe, `\`, "/")), "_ssh443"}
+		for _, id := range identities {
+			parts = append(parts, "-i", winQuote(strings.ReplaceAll(id, `\`, "/")))
+		}
+		parts = append(parts, winQuote(url))
+		return strings.Join(parts, " ")
+	}
 	parts := []string{shellQuote(exe), "_ssh443"}
 	for _, id := range identities {
 		parts = append(parts, "-i", shellQuote(id))
@@ -41,4 +56,13 @@ func shellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// winQuote quotes s for Win32-OpenSSH ProxyCommand using double quotes when
+// needed (no POSIX single quotes).
+func winQuote(s string) string {
+	if s != "" && !strings.ContainsAny(s, " \t\n\"&|<>^()%!;'") {
+		return s
+	}
+	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }

@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 import (
@@ -27,22 +29,6 @@ func TestUsageListsStatusAndDisconnect(t *testing.T) {
 			t.Errorf("usage missing %q:\n%s", want, out)
 		}
 	}
-}
-
-// statusEnv points every dir at a fresh temporary tree so `status` sees a
-// machine where nothing is installed.
-func statusEnv(t *testing.T) (home, state string) {
-	t.Helper()
-	home = t.TempDir()
-	state = filepath.Join(home, "state")
-	t.Setenv("HOME", home)
-	t.Setenv("TUNN_STATE", state)
-	t.Setenv("TUNN_CACHE", filepath.Join(home, "cache"))
-	t.Setenv("TUNN_DATA", filepath.Join(home, "data"))
-	t.Setenv("XDG_STATE_HOME", "")
-	t.Setenv("XDG_CACHE_HOME", "")
-	t.Setenv("XDG_DATA_HOME", "")
-	return home, state
 }
 
 // `tunn status` on a machine with nothing installed: exit 1, a "stopped"
@@ -278,19 +264,6 @@ func numberedLines(from, to int) string {
 		fmt.Fprintf(&b, "line %03d\n", i)
 	}
 	return b.String()
-}
-
-// waitFor polls cond until it holds or the test times out.
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("condition not met within 5s")
 }
 
 // syncBuffer is a writer safe to hand a follow goroutine while the test reads it.

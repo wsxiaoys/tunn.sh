@@ -305,3 +305,30 @@ esac`)
 		t.Errorf("<cache>/tunn = %q, want the untouched original", got)
 	}
 }
+
+func TestSyncBaseArgsForOS(t *testing.T) {
+	unixArgs := strings.Join(syncBaseArgsFor("linux", "tunn.sh:2222"), " ")
+	for _, want := range []string{
+		"ControlMaster=auto",
+		"ControlPath=",
+		"ControlPersist=300",
+		"BatchMode=yes",
+		"-p 2222",
+	} {
+		if !strings.Contains(unixArgs, want) {
+			t.Errorf("linux syncBaseArgsFor missing %q: %s", want, unixArgs)
+		}
+	}
+
+	winArgs := strings.Join(syncBaseArgsFor("windows", "tunn.sh:2222"), " ")
+	for _, banned := range []string{"ControlMaster", "ControlPath", "ControlPersist"} {
+		if strings.Contains(winArgs, banned) {
+			t.Errorf("windows syncBaseArgsFor must omit %q: %s", banned, winArgs)
+		}
+	}
+	for _, want := range []string{"-T", "ConnectTimeout=5", "BatchMode=yes", "-p 2222"} {
+		if !strings.Contains(winArgs, want) {
+			t.Errorf("windows syncBaseArgsFor missing %q: %s", want, winArgs)
+		}
+	}
+}
