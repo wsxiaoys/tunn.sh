@@ -354,10 +354,11 @@ func (c *Client) Connected() bool { return c.s.isConnected() }
 
 // OnTransport registers f to observe transport up/down transitions: true when a
 // transport is installed (OPEN or REATTACH) and false when the session detaches
-// or terminates. When the session already has a live transport at registration,
-// f is called with true at once. Pass nil to unregister. f runs without the
-// session mutex held and must not call back into the Client.
-func (c *Client) OnTransport(f func(up bool)) { c.s.setConnCallback(f) }
+// or terminates. When f is non-nil, f is invoked synchronously at registration
+// with the session's current authoritative state (true or false). Pass nil to
+// unregister (which fences any in-flight callback before returning). f runs
+// without the session mutex held and must not call back into the Client.
+func (c *Client) OnTransport(f func(up bool)) { c.s.setConnCallbackWithState(f) }
 
 // LastRTT returns the most recent PING/PONG round-trip sample and whether one
 // has been recorded yet.

@@ -254,14 +254,15 @@ type runner struct {
 	port      string
 	token     string
 
-	udpMu     sync.RWMutex
-	pc        net.PacketConn
-	stunPC    *stun.ChanConn
-	stunCh    chan stun.Datagram
-	tr        *quic.Transport
-	udpClosed chan struct{}
-	udpCtx    context.Context
-	udpCancel context.CancelFunc
+	udpMu       sync.RWMutex
+	udpShutdown bool
+	pc          net.PacketConn
+	stunPC      *stun.ChanConn
+	stunCh      chan stun.Datagram
+	tr          *quic.Transport
+	udpClosed   chan struct{}
+	udpCtx      context.Context
+	udpCancel   context.CancelFunc
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
