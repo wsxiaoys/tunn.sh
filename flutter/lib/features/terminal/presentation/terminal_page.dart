@@ -221,14 +221,13 @@ class _TerminalPageState extends State<TerminalPage>
       return;
     }
 
-    // Transient disconnect or silent foreground-resume reconnect clears
-    // TermState tabs until the new connection re-fetches them. Stay anchored
-    // on the last confirmed tab scope so the compose box does not wipe and
-    // in-flight edits stay bound to the right tab.
+    // Transient disconnect, silent reconnect, post-connect pre-TermState
+    // window, or ctrl degradation clears active tabs until live TermState
+    // lands. Stay anchored on the last confirmed tab scope so the compose box
+    // does not wipe and in-flight edits stay bound to the right tab.
     if (prevHostId == nextHostId &&
         !_isTransientTabId(prevTabId) &&
-        nextTabId.isEmpty &&
-        (!active.isConnected || active.isReconnecting)) {
+        nextTabId.isEmpty) {
       return;
     }
 
@@ -265,7 +264,7 @@ class _TerminalPageState extends State<TerminalPage>
 
     if (isTransientHydration) {
       _draftStore.removeDraft(prevScopeKey);
-    } else {
+    } else if (_hasEditedCurrentScope) {
       _draftStore.setDraft(prevScopeKey, _composeController.text);
     }
     _hasEditedCurrentScope = false;

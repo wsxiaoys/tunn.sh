@@ -148,8 +148,12 @@ class ComposeDraftStore {
     _setBeforeLoad.clear();
     _migratedBeforeLoad.clear();
     _removedBeforeLoad.clear();
-    if (removedFromDisk && !_dirty && !_disposed) {
-      _markDirtyAndScheduleFlush();
+    if (removedFromDisk && !_dirty) {
+      _mutationVersion++;
+      _dirty = true;
+      if (!_disposed) {
+        _scheduleDebounce();
+      }
     }
   }
 
@@ -271,12 +275,13 @@ class ComposeDraftStore {
       _dirty = false;
       return Future<void>.value();
     }
-    if (!_dirty) {
+    if (!_dirty && (_loaded || _removedBeforeLoad.isEmpty)) {
       return _persistChain;
     }
     return _enqueuePersist(() async {
       if (!_loaded) {
         await load();
+        _cancelDebounce();
       }
       if (!_dirty) {
         return;
@@ -318,7 +323,7 @@ class ComposeDraftStore {
       return;
     }
     _clearListeners.clear();
-    if (_dirty) {
+    if (_dirty || (!_loaded && _removedBeforeLoad.isNotEmpty)) {
       unawaited(
         flush().then<void>((_) {}, onError: (Object _, StackTrace _) {}),
       );
@@ -338,6 +343,10 @@ class ComposeDraftStore {
   void _markDirtyAndScheduleFlush() {
     _mutationVersion++;
     _dirty = true;
+    _scheduleDebounce();
+  }
+
+  void _scheduleDebounce() {
     _cancelDebounce();
     if (_repository == null) {
       return;

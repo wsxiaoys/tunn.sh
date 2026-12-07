@@ -433,5 +433,82 @@ void main() {
         expect(store.draftFor('host-1:tab-1'), 'kept');
       },
     );
+
+    test(
+      'removeDraft before load followed by flush persists deletion when key exists on disk',
+      () async {
+        final gate = Completer<Map<String, String>>();
+        final repo = _GatedDraftRepository()..loadGate = gate;
+        final store = ComposeDraftStore(
+          repository: repo,
+          debounceDuration: const Duration(seconds: 5),
+        );
+        addTearDown(store.dispose);
+
+        final loadFuture = store.load();
+        store.removeDraft('host-1:tab-1');
+        final flushFuture = store.flush();
+
+        gate.complete(<String, String>{
+          'host-1:tab-1': 'stale draft',
+          'host-1:tab-2': 'kept draft',
+        });
+        await loadFuture;
+        await flushFuture;
+
+        expect(repo.saveCalls, 1);
+        expect(repo.stored, <String, String>{'host-1:tab-2': 'kept draft'});
+        expect(store.drafts, <String, String>{'host-1:tab-2': 'kept draft'});
+      },
+    );
+
+    test(
+      'removeDraft before load followed by flush writes nothing when key absent on disk',
+      () async {
+        final gate = Completer<Map<String, String>>();
+        final repo = _GatedDraftRepository()..loadGate = gate;
+        final store = ComposeDraftStore(repository: repo);
+        addTearDown(store.dispose);
+
+        final loadFuture = store.load();
+        store.removeDraft('host-1:absent');
+        final flushFuture = store.flush();
+
+        gate.complete(<String, String>{'host-1:tab-1': 'kept'});
+        await loadFuture;
+        await flushFuture;
+
+        expect(repo.saveCalls, 0);
+        expect(store.drafts, <String, String>{'host-1:tab-1': 'kept'});
+      },
+    );
+
+    test(
+      'removeDraft before load followed by dispose still persists deletion on disk',
+      () async {
+        final gate = Completer<Map<String, String>>();
+        final repo = _GatedDraftRepository()..loadGate = gate;
+        final store = ComposeDraftStore(
+          repository: repo,
+          debounceDuration: const Duration(seconds: 5),
+        );
+
+        final loadFuture = store.load();
+        store.removeDraft('host-1:tab-1');
+        store.dispose();
+
+        gate.complete(<String, String>{
+          'host-1:tab-1': 'should delete',
+          'host-1:tab-2': 'kept',
+        });
+        await loadFuture;
+        // Let the enqueued flush settle after load finishes.
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(repo.saveCalls, 1);
+        expect(repo.stored, <String, String>{'host-1:tab-2': 'kept'});
+      },
+    );
   });
 }
