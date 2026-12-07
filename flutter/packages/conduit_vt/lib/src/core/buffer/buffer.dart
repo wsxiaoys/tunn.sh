@@ -56,6 +56,13 @@ class Buffer {
 
   var _savedPendingWrap = false;
 
+  int _scrollbackResetRevision = 0;
+
+  /// Monotonic counter incremented whenever scrollback is cleared or the buffer
+  /// is reset, allowing the renderer to distinguish a buffer reset from user
+  /// scrolling even when new lines refill the buffer before layout runs.
+  int get scrollbackResetRevision => _scrollbackResetRevision;
+
   final _savedCursorStyle = CursorStyle();
 
   final charset = Charset();
@@ -457,6 +464,7 @@ class Buffer {
 
   /// Remove all lines above the top of the viewport.
   void clearScrollback() {
+    _scrollbackResetRevision++;
     if (height <= viewHeight) {
       return;
     }
@@ -466,6 +474,7 @@ class Buffer {
 
   /// Clears the viewport and scrollback buffer. Then fill with empty lines.
   void clear() {
+    _scrollbackResetRevision++;
     _pendingWrap = false;
     lines.clear();
     for (int i = 0; i < viewHeight; i++) {

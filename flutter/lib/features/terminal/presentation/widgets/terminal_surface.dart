@@ -2,6 +2,7 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 class TerminalSurface extends StatefulWidget {
@@ -15,6 +16,7 @@ class TerminalSurface extends StatefulWidget {
     required this.terminalMouseInput,
     required this.focusNode,
     this.scrollController,
+    this.scrollToBottomSignal,
     this.readOnly = false,
     this.onTapTerminal,
     this.onTapUrl,
@@ -31,6 +33,10 @@ class TerminalSurface extends StatefulWidget {
   final bool terminalMouseInput;
   final FocusNode? focusNode;
   final ScrollController? scrollController;
+
+  /// Notifies the inner [TerminalView] to snap to the bottom and re-arm
+  /// follow-bottom, even when `pixels == maxScrollExtent` already.
+  final ValueListenable<int>? scrollToBottomSignal;
 
   /// Input line mode: the terminal takes no soft-keyboard input, so a tap or
   /// scroll never pops the keyboard up.
@@ -54,6 +60,7 @@ class TerminalSurface extends StatefulWidget {
 }
 
 class _TerminalSurfaceState extends State<TerminalSurface> {
+  final _terminalViewKey = GlobalKey<TerminalViewState>();
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
@@ -71,6 +78,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     _terminalController = TerminalController(
       pointerInputs: _pointerInputsFor(widget.terminalMouseInput),
     );
+    widget.scrollToBottomSignal?.addListener(_handleScrollToBottomSignal);
     WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
   }
 
@@ -82,6 +90,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         _pointerInputsFor(widget.terminalMouseInput),
       );
     }
+    if (oldWidget.scrollToBottomSignal != widget.scrollToBottomSignal) {
+      oldWidget.scrollToBottomSignal?.removeListener(
+        _handleScrollToBottomSignal,
+      );
+      widget.scrollToBottomSignal?.addListener(_handleScrollToBottomSignal);
+    }
     if (oldWidget.session != widget.session) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
     }
@@ -89,8 +103,13 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
 
   @override
   void dispose() {
+    widget.scrollToBottomSignal?.removeListener(_handleScrollToBottomSignal);
     _terminalController.dispose();
     super.dispose();
+  }
+
+  void _handleScrollToBottomSignal() {
+    _terminalViewKey.currentState?.scrollToBottom();
   }
 
   Future<void> _connectIfNeeded() async {
@@ -193,6 +212,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         onPointerCancel: _handlePointerEnd,
         child: TerminalView(
               widget.session.terminal,
+              key: _terminalViewKey,
               controller: _terminalController,
               scrollController: widget.scrollController,
               focusNode: widget.focusNode,
