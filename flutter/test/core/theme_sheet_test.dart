@@ -162,4 +162,87 @@ void main() {
     expect(custom.label, 'gs');
     expect(custom.text, 'git status');
   });
+
+  testWidgets(
+    'appearance sheet renders extraSection between Terminal and Palette when provided and omits it when null',
+    (tester) async {
+      final controller = ThemeController(InMemoryThemePreferences());
+      await controller.load();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  FilledButton(
+                    onPressed: () {
+                      showThemeSheet(
+                        context: context,
+                        controller: controller,
+                        extraSection: const Text(
+                          'Extra Section Content',
+                          key: ValueKey('extra-section-marker'),
+                        ),
+                      );
+                    },
+                    child: const Text('With Extra'),
+                  ),
+                  FilledButton(
+                    onPressed: () {
+                      showThemeSheet(context: context, controller: controller);
+                    },
+                    child: const Text('Without Extra'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // With extraSection provided
+      await tester.tap(find.text('With Extra'));
+      await tester.pumpAndSettle();
+
+      final extraFinder = find.byKey(const ValueKey('extra-section-marker'));
+      final paletteFinder = find.text('PALETTE');
+      await tester.scrollUntilVisible(
+        find.text('Send mouse taps'),
+        120,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Send mouse taps'), findsOneWidget);
+      expect(extraFinder, findsOneWidget);
+      expect(paletteFinder, findsOneWidget);
+      // Extra section sits between Terminal (Send mouse taps) and Palette.
+      expect(
+        tester.getTopLeft(extraFinder).dy,
+        greaterThan(tester.getTopLeft(find.text('Send mouse taps')).dy),
+      );
+      expect(
+        tester.getTopLeft(paletteFinder).dy,
+        greaterThan(tester.getTopLeft(extraFinder).dy),
+      );
+
+      // Dismiss sheet
+      Navigator.of(tester.element(paletteFinder)).pop();
+      await tester.pumpAndSettle();
+
+      // Without extraSection (null)
+      await tester.tap(find.text('Without Extra'));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('PALETTE'),
+        120,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.pumpAndSettle();
+
+      expect(extraFinder, findsNothing);
+    },
+  );
 }

@@ -318,10 +318,10 @@ class AgentListRow extends StatelessWidget {
   }
 }
 
-enum RoomMenuAction { appearance, liveActivity, lock, disconnect }
+enum RoomMenuAction { appearance, lock, disconnect }
 
-/// Shared AppBar actions (Refresh + Appearance / Live Activity / Lock /
-/// Disconnect menu) for the Room, Inbox, and Browser tabs.
+/// Shared AppBar actions (Refresh + Appearance / Lock / Disconnect menu) for
+/// the Room, Inbox, and Browser tabs.
 ///
 /// Pass [bodyOwnsInitialLoading] = true when the tab renders a full-surface
 /// loading overlay while `controller.room == null`, so the AppBar refresh
@@ -331,7 +331,6 @@ List<Widget> buildRoomAppBarActions({
   required RoomController controller,
   required bool Function() hasOpenWork,
   required VoidCallback onOpenAppearance,
-  VoidCallback? onOpenLiveActivity,
   required VoidCallback onLock,
   required VoidCallback onDisconnect,
   bool bodyOwnsInitialLoading = false,
@@ -358,8 +357,6 @@ List<Widget> buildRoomAppBarActions({
         switch (action) {
           case RoomMenuAction.appearance:
             onOpenAppearance();
-          case RoomMenuAction.liveActivity:
-            onOpenLiveActivity?.call();
           case RoomMenuAction.lock:
             onLock();
           case RoomMenuAction.disconnect:
@@ -378,12 +375,6 @@ List<Widget> buildRoomAppBarActions({
           padding: EdgeInsets.symmetric(horizontal: 18),
           child: Text('Appearance'),
         ),
-        if (onOpenLiveActivity != null)
-          const PopupMenuItem(
-            value: RoomMenuAction.liveActivity,
-            padding: EdgeInsets.symmetric(horizontal: 18),
-            child: Text('Live Activity'),
-          ),
         const PopupMenuItem(
           value: RoomMenuAction.lock,
           padding: EdgeInsets.symmetric(horizontal: 18),
