@@ -243,6 +243,9 @@ func clientInstallScript(pub Public, clients *clientSet, strict bool, binExpr st
 	var available []string
 	if clients != nil {
 		for _, platform := range clients.platforms {
+			if strings.HasPrefix(platform, "windows/") {
+				continue
+			}
 			sum := clients.byPlatform[platform].sum()
 			if sum == "" {
 				continue
@@ -394,16 +397,18 @@ $arch = switch ($rawArchUpper) {
 }
 $platform = if ($arch) { "windows/$arch" } else { '' }
 $cache = if ($env:TUNN_CACHE) { $env:TUNN_CACHE } else { Join-Path $env:USERPROFILE '.cache\tunn.sh' }
+$cache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cache)
 $bin = Join-Path $cache 'tunn.exe'
 $sums = @{
 ` + sums.String() + `}
 $sum = if ($platform -and $sums.ContainsKey($platform)) { $sums[$platform] } else { '' }
-$sshSpec = if ($env:TUNN_SSH) { $env:TUNN_SSH.Trim() } else { 'ssh' }
+$sshSpec = if ($env:TUNN_SSH -and $env:TUNN_SSH.Trim()) { $env:TUNN_SSH.Trim() } else { 'ssh' }
 $sshParts = [regex]::Split($sshSpec, '\s+')
 $sshExe = $sshParts[0]
 $sshExtra = if ($sshParts.Length -gt 1) { ($sshParts[1..($sshParts.Length - 1)] -join ' ') + ' ' } else { '' }
+$fallbackMsg = if (Test-Path -LiteralPath $bin) { 'keeping existing tunn.exe' } else { 'falling back to ProxyJump' }
 if (-not $sum) {
-  [Console]::Error.WriteLine("tunn.sh: no tunn client for $platform; falling back to ProxyJump")
+  [Console]::Error.WriteLine("tunn.sh: no tunn client for $platform; $fallbackMsg")
 } else {
   $need = $true
   if (Test-Path -LiteralPath $bin) {
@@ -417,6 +422,7 @@ if (-not $sum) {
       New-Item -ItemType Directory -Path $cache -Force | Out-Null
     }
     $tmp = "$bin.tmp.$PID.exe"
+    $proc = $null
     [Console]::Error.WriteLine("tunn.sh: fetching tunn client ($platform)")
     try {
       $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -447,18 +453,24 @@ if (-not $sum) {
             $bak = "$bin.old"
             if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
             Move-Item -LiteralPath $bin -Destination $bak -Force
-            Move-Item -LiteralPath $tmp -Destination $bin -Force
+            try {
+              Move-Item -LiteralPath $tmp -Destination $bin -Force
+            } catch {
+              try { Move-Item -LiteralPath $bak -Destination $bin -Force } catch {}
+              throw
+            }
             Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
           }
         } else {
-          [Console]::Error.WriteLine('tunn.sh: checksum mismatch for tunn client; falling back to ProxyJump')
+          [Console]::Error.WriteLine("tunn.sh: checksum mismatch for tunn client; $fallbackMsg")
         }
       } else {
-        [Console]::Error.WriteLine('tunn.sh: could not fetch the tunn client; falling back to ProxyJump')
+        [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client; $fallbackMsg")
       }
     } catch {
-      [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); falling back to ProxyJump")
+      [Console]::Error.WriteLine("tunn.sh: could not fetch the tunn client ($($_.Exception.Message)); $fallbackMsg")
     } finally {
+      if ($null -ne $proc) { $proc.Dispose() }
       if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
   }

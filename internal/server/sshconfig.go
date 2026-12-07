@@ -74,7 +74,9 @@ umask 077
 // and SHA-256-verify tunn.exe via raw stdout stream, add $cache to User PATH,
 // delegate ~/.ssh/config editing to `tunn.exe _install-ssh-config`, and warm
 // `_signal`. If fetching tunn.exe fails, falls back cleanly to writing the
-// ProxyJump block directly as UTF-8 without BOM.
+// ProxyJump block directly as UTF-8 without BOM. Wrapped in `& { ... }` so
+// `$ErrorActionPreference` and local variables stay isolated from the caller's
+// interactive session when piped to `Invoke-Expression`.
 func dialSnippetPS1(pub Public, clients *clientSet) string {
 	fetch := clientInstallScriptPS1(pub, clients)
 	installArgs := "--relay " + psq(pub.Host)
@@ -82,6 +84,7 @@ func dialSnippetPS1(pub Public, clients *clientSet) string {
 		installArgs += " --port " + psq(pub.Port)
 	}
 	return `# tunn.sh ssh config installer (PowerShell) — run:  ` + pub.SSH() + ` ssh-config --ps1 | Out-String | iex
+& {
 $ErrorActionPreference = 'Stop'
 ` + fetch + `if (Test-Path -LiteralPath $bin) {
   $prevCache = $env:TUNN_CACHE
@@ -100,5 +103,6 @@ $ErrorActionPreference = 'Stop'
   }
 } else {
 ` + sshconfig.BlockInstallerPS1(pub.Host, sshconfig.Block(pub.Host, pub.Port, "")) + `}
+}
 `
 }

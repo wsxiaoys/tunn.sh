@@ -169,17 +169,28 @@ func TestSnippetPS1(t *testing.T) {
 	s := SnippetPS1("hazy-gecko-59")
 	wantB64 := base64.StdEncoding.EncodeToString([]byte(Markdown("hazy-gecko-59")))
 	for _, want := range []string{
+		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
 		`Join-Path $env:USERPROFILE '.agents\skills\tunn'`,
 		`[Convert]::FromBase64String('` + wantB64 + `')`,
 		"[IO.File]::WriteAllBytes($tmp, $bytes)",
 		"Move-Item -LiteralPath $tmp -Destination $dest -Force",
-		`Join-Path $env:USERPROFILE '.claude'`,
+		"Test-Path -LiteralPath $claudeRoot -PathType Container",
 		`Join-Path $claudeRoot 'skills\tunn'`,
-		`Copy-Item -LiteralPath $dest -Destination (Join-Path $claudeDir 'SKILL.md') -Force`,
+		"[IO.File]::WriteAllBytes($claudeTmp, $bytes)",
+		"Move-Item -LiteralPath $claudeTmp -Destination $claudeDest -Force",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("SnippetPS1 missing %q:\n%s", want, s)
 		}
+	}
+	if strings.Contains(s, "Copy-Item") {
+		t.Errorf("SnippetPS1 must not use Copy-Item (crashes on self-overwrite via symlink):\n%s", s)
+	}
+	if !strings.HasSuffix(s, "\n}\n") {
+		t.Errorf("SnippetPS1 must end with closing scriptblock:\n%s", s)
+	}
+	if strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
+		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)
 	}
 }

@@ -157,11 +157,14 @@ echo "tunn.sh: installed the agent skill in $main" >&2
 
 // SnippetPS1 is a self-contained PowerShell (5.1 and 7+) program that installs
 // the room's agent skill into %USERPROFILE%\.agents\skills\tunn\SKILL.md as
-// UTF-8 without BOM and copies it into %USERPROFILE%\.claude\skills\tunn\SKILL.md
-// when %USERPROFILE%\.claude exists. It is idempotent.
+// UTF-8 without BOM and writes a copy into %USERPROFILE%\.claude\skills\tunn\SKILL.md
+// when %USERPROFILE%\.claude is a directory. Wrapped in `& { ... }` so local
+// variables and `$ErrorActionPreference` never leak into the caller's shell.
+// It is idempotent and safe even if `.claude\skills\tunn` is a symlink.
 func SnippetPS1(room string) string {
 	b64 := base64.StdEncoding.EncodeToString([]byte(Markdown(room)))
 	return `# tunn.sh agent-skill installer (PowerShell) — run:  ssh tunn.sh skill --ps1 | Out-String | iex
+& {
 $ErrorActionPreference = 'Stop'
 $main = Join-Path $env:USERPROFILE '.agents\skills\tunn'
 if (-not (Test-Path -LiteralPath $main)) {
@@ -177,13 +180,21 @@ try {
   if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
 $claudeRoot = Join-Path $env:USERPROFILE '.claude'
-if (Test-Path -LiteralPath $claudeRoot) {
+if (Test-Path -LiteralPath $claudeRoot -PathType Container) {
   $claudeDir = Join-Path $claudeRoot 'skills\tunn'
   if (-not (Test-Path -LiteralPath $claudeDir)) {
     New-Item -ItemType Directory -Path $claudeDir -Force | Out-Null
   }
-  Copy-Item -LiteralPath $dest -Destination (Join-Path $claudeDir 'SKILL.md') -Force
+  $claudeDest = Join-Path $claudeDir 'SKILL.md'
+  $claudeTmp = "$claudeDest.tmp.$PID"
+  try {
+    [IO.File]::WriteAllBytes($claudeTmp, $bytes)
+    Move-Item -LiteralPath $claudeTmp -Destination $claudeDest -Force
+  } finally {
+    if (Test-Path -LiteralPath $claudeTmp) { Remove-Item -LiteralPath $claudeTmp -Force -ErrorAction SilentlyContinue }
+  }
 }
 [Console]::Error.WriteLine("tunn.sh: installed the agent skill in $main")
+}
 `
 }

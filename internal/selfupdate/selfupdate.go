@@ -71,7 +71,19 @@ func Eligible(cache string, execPath func() (string, error)) bool {
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
-	return exe == bin
+	resolvedBin, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		return false
+	}
+	return sameBinaryPath(runtime.GOOS, exe, resolvedBin)
+}
+
+func sameBinaryPath(goos, a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if goos == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 // FileSHA256 returns the hex-encoded SHA-256 digest of the file at path.

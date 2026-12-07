@@ -97,8 +97,12 @@ func signalIdentity(relay string, sshCmd []string) string {
 		b.WriteString("\x00")
 		b.WriteString(a)
 	}
+	home := os.Getenv("HOME")
+	if home == "" {
+		home = os.Getenv("USERPROFILE")
+	}
 	b.WriteString("\nhome\x00")
-	b.WriteString(os.Getenv("HOME"))
+	b.WriteString(home)
 	b.WriteString("\nagent\x00")
 	b.WriteString(os.Getenv("SSH_AUTH_SOCK"))
 	return b.String()
@@ -141,7 +145,7 @@ var signalExecFn = func() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if base := filepath.Base(exe); base != "tunn" && base != "tunn.exe" {
+	if base := filepath.Base(exe); base != "tunn" && !strings.EqualFold(base, "tunn.exe") {
 		return "", errors.New("signal: not the tunn client binary")
 	}
 	return exe, nil
