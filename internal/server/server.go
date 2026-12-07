@@ -291,8 +291,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("push: %w", err)
 	}
 	if pushProv == nil {
-		log.Printf("push: disabled (APNs env not configured)")
+		log.Printf("push: disabled (APNs/FCM env not configured)")
 	} else {
+		if r, ok := pushProv.(*push.Router); ok {
+			log.Printf("push: enabled (%s)", strings.Join(r.Platforms(), ", "))
+		}
 		reg, _ := s.Mesh.Store.(store.PushRegistry)
 		s.Mesh.Push = push.NewSender(pushProv, reg, push.SenderOptions{})
 	}

@@ -12,10 +12,11 @@ import (
 	"tunn.sh/internal/store"
 )
 
-const pushUsage = "tunn.sh: usage: push register --platform ios --env <prod|sandbox> --token <hex> | push unregister"
+const pushUsage = "tunn.sh: usage: push register --platform <ios|android> --env <prod|sandbox> --token <token> | push unregister"
 
 var pushPlatforms = map[string]bool{
-	"ios": true,
+	"ios":     true,
+	"android": true,
 }
 
 var pushEnvs = map[string]bool{
@@ -66,7 +67,7 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
 	}
-	token, ok := normalizePushToken(rawToken)
+	token, ok := normalizePushToken(platform, rawToken)
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), pushUsage)
 		return 2
@@ -108,16 +109,35 @@ func (s *Server) cmdPushUnregister(sess ssh.Session, mem store.Member, args []st
 	return 0
 }
 
-func normalizePushToken(raw string) (string, bool) {
+func normalizePushToken(platform, raw string) (string, bool) {
 	tok := strings.TrimSpace(raw)
-	if tok == "" || len(tok) > 64 {
+	if tok == "" {
 		return "", false
 	}
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+	switch platform {
+	case "ios":
+		if len(tok) > 64 {
 			return "", false
 		}
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return "", false
+			}
+		}
+		return strings.ToLower(tok), true
+	case "android":
+		if len(tok) > 512 {
+			return "", false
+		}
+		for i := 0; i < len(tok); i++ {
+			c := tok[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == ':' || c == '_' || c == '-') {
+				return "", false
+			}
+		}
+		return tok, true
+	default:
+		return "", false
 	}
-	return strings.ToLower(tok), true
 }

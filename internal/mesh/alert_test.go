@@ -196,6 +196,99 @@ func TestAlertFanOut(t *testing.T) {
 	}
 }
 
+func TestAlertFanOutMixedPlatformsRouter(t *testing.T) {
+	f := newRedisFleet(t)
+	m := f.edge(t, "edge-a")
+	reg := m.Store.(store.PushRegistry)
+
+	iosProv := newFakePushProvider()
+	androidProv := newFakePushProvider()
+	router := push.NewRouter(map[string]push.Provider{
+		"ios":     iosProv,
+		"android": androidProv,
+	})
+	m.Push = push.NewSender(router, reg, push.SenderOptions{Workers: 2, QueueSize: 16})
+	t.Cleanup(m.Push.Close)
+
+	nodeKey := newKey(t)
+	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	iosApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	androidApp, err := m.Store.AddDevice(f.room, newKey(t), "pixel-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.PutPushEndpoint(store.PushEndpoint{
+		FP:        iosApp.Fingerprint(),
+		RoomID:    f.room,
+		Platform:  "ios",
+		Env:       "prod",
+		Token:     "deadbeef01",
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const fcmTok = "fCm_Token-99:APA91bMixedCase"
+	if err := reg.PutPushEndpoint(store.PushEndpoint{
+		FP:        androidApp.Fingerprint(),
+		RoomID:    f.room,
+		Platform:  "android",
+		Env:       "prod",
+		Token:     fcmTok,
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const nodeHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey"
+	fn := connectHello(t, m, nodeKey, proto.Msg{
+		Type:     proto.TypeHello,
+		HostKey:  nodeHostKey,
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	})
+	waitFor(t, "gpu online", func() bool { return len(m.Online(f.room)) == 1 })
+
+	env := &proto.AlertEnvelope{
+		ID:  "alert-mixed-1",
+		CT:  "Y2lwaGVydGV4dA==",
+		Sig: "c2ln",
+		Keys: map[string]string{
+			iosApp.Fingerprint():     "dek-ios",
+			androidApp.Fingerprint(): "dek-android",
+		},
+	}
+	if err := fn.ctrl.Send(proto.Msg{Type: proto.TypeAlert, Alert: env}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case rec := <-iosProv.ch:
+		if rec.ep.Platform != "ios" || rec.ep.Token != "deadbeef01" || rec.env.Keys[iosApp.Fingerprint()] != "dek-ios" {
+			t.Fatalf("unexpected ios push: %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ios push")
+	}
+
+	select {
+	case rec := <-androidProv.ch:
+		if rec.ep.Platform != "android" || rec.ep.Token != fcmTok || rec.ep.Room != f.room || rec.ep.Node != "gpu" || rec.ep.HostEd25519 != nodeHostKey {
+			t.Fatalf("unexpected android endpoint: %+v", rec.ep)
+		}
+		if len(rec.env.Keys) != 1 || rec.env.Keys[androidApp.Fingerprint()] != "dek-android" {
+			t.Fatalf("unexpected android envelope keys: %+v", rec.env.Keys)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for android push")
+	}
+}
+
 func TestAlertNilPushIgnored(t *testing.T) {
 	st, err := store.Open("")
 	if err != nil {

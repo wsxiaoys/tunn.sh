@@ -1,7 +1,7 @@
 // Package push sends end-to-end encrypted agent alerts to paired mobile apps
-// over APNs HTTP/2. The edge holds no key that opens an AlertEnvelope: it
-// relays only the opaque ciphertext, signature, and the single recipient's
-// wrapped DEK, with generic placeholder alert copy.
+// over APNs HTTP/2 (iOS) and FCM HTTP v1 (Android). The edge holds no key that
+// opens an AlertEnvelope: it relays only the opaque ciphertext, signature, and
+// the single recipient's wrapped DEK.
 package push
 
 import (
@@ -38,13 +38,13 @@ const (
 	defaultHTTPTimeout = 10 * time.Second
 )
 
-// ErrBadToken indicates APNs rejected the device token as invalid or
-// unregistered (410 Unregistered or 400 BadDeviceToken). Callers may prune the
-// stored endpoint if its token has not changed.
+// ErrBadToken indicates the push service (APNs or FCM) rejected the device
+// token as invalid or unregistered. Callers may prune the stored endpoint if
+// its token has not changed.
 var ErrBadToken = errors.New("push: invalid or unregistered device token")
 
 // Endpoint identifies a target device and the node context needed to build the
-// APNs payload.
+// push payload.
 type Endpoint struct {
 	FP          string
 	Platform    string
@@ -92,11 +92,11 @@ type APNs struct {
 	jwtIssuedAt time.Time
 }
 
-// NewFromEnv builds an APNs Provider from operator environment variables:
+// NewAPNsFromEnv builds an APNs Provider from operator environment variables:
 // TUNN_APNS_KEY_ID, TUNN_APNS_TEAM_ID, TUNN_APNS_BUNDLE_ID, and
 // TUNN_APNS_KEY_P8. If any variable is unset, it returns a real nil Provider
-// and nil error so self-hosted relays run with push disabled.
-func NewFromEnv() (Provider, error) {
+// and nil error.
+func NewAPNsFromEnv() (Provider, error) {
 	cfg := Config{
 		KeyID:    strings.TrimSpace(os.Getenv("TUNN_APNS_KEY_ID")),
 		TeamID:   strings.TrimSpace(os.Getenv("TUNN_APNS_TEAM_ID")),

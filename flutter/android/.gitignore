@@ -12,3 +12,6 @@ GeneratedPluginRegistrant.java
 key.properties
 **/*.keystore
 **/*.jks
+
+# Firebase Console credentials (copy from app/google-services.json.example)
+app/google-services.json

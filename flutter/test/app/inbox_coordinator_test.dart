@@ -129,6 +129,7 @@ class _NoopPushRelayClient implements PushRelayClient {
   Future<void> registerToken({
     required RelayConfig relay,
     required RoomIdentity identity,
+    String platform = 'ios',
     required String env,
     required String token,
   }) async {}
