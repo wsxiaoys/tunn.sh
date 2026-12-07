@@ -117,6 +117,25 @@ class _FakeSftp implements SftpSession {
   }
 
   @override
+  Future<SftpEntry?> stat(String path) async {
+    if (tree.containsKey(path)) {
+      return SftpEntry(
+        name: path == '/' ? '/' : path.split('/').last,
+        path: path,
+        kind: SftpEntryKind.directory,
+      );
+    }
+    for (final entries in tree.values) {
+      for (final entry in entries) {
+        if (entry.path == path) {
+          return entry;
+        }
+      }
+    }
+    return null;
+  }
+
+  @override
   Future<String> resolve(String path) async {
     resolveCalls += 1;
     return path == '.' ? home : path;

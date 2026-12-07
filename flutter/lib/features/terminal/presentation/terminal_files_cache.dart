@@ -222,6 +222,19 @@ class TerminalFilesCache {
 
   // ── Cache-first peeks (synchronous, for the first paint) ───────────────────
 
+  /// The already-open shared SFTP session, or null before it has been opened.
+  SftpSession? get peekSftp => _sftp;
+
+  /// The already-resolved remote home directory, or null before resolution.
+  String? get peekHome => _home;
+
+  /// Inspects [path] on the remote host via the shared SFTP session.
+  /// Never caches negative results so freshly created files are always found.
+  Future<SftpEntry?> stat(String path) async {
+    final sftp = await sharedSftp();
+    return sftp.stat(path);
+  }
+
   /// The cached folder listing for [path], or null when none was fetched.
   CachedEntries? peekEntries(String path) => _entries[path];
 

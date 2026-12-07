@@ -86,6 +86,16 @@ class DemoSftpSession implements SftpSession {
   }
 
   @override
+  Future<SftpEntry?> stat(String path) async {
+    final target = _normalize(path);
+    final node = _nodes[target];
+    if (node == null) {
+      return null;
+    }
+    return _entryFor(target, node);
+  }
+
+  @override
   Future<String> resolve(String path) async => _normalize(path);
 
   @override
@@ -184,7 +194,7 @@ class DemoSftpSession implements SftpSession {
 
   SftpEntry _entryFor(String path, _DemoNode node) {
     return SftpEntry(
-      name: path.substring(path.lastIndexOf('/') + 1),
+      name: path == '/' ? '/' : path.substring(path.lastIndexOf('/') + 1),
       path: path,
       kind: node.isDirectory ? SftpEntryKind.directory : SftpEntryKind.file,
       size: node.bytes?.length,

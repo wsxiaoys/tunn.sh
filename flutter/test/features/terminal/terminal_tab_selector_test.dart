@@ -2213,6 +2213,25 @@ class _FakeSelectorSftp implements SftpSession {
   }
 
   @override
+  Future<SftpEntry?> stat(String path) async {
+    if (_tree.containsKey(path)) {
+      return SftpEntry(
+        name: baseName(path),
+        path: path,
+        kind: SftpEntryKind.directory,
+      );
+    }
+    for (final entries in _tree.values) {
+      for (final entry in entries) {
+        if (entry.path == path) {
+          return entry;
+        }
+      }
+    }
+    return null;
+  }
+
+  @override
   Future<String> resolve(String path) async => path == '.' ? home : path;
 
   @override

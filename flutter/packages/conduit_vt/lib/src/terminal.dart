@@ -1121,9 +1121,10 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     _cursorStyle.link = uri.isEmpty ? 0 : hyperlinks.open(uri);
   }
 
-  /// The absolute `http://` / `https://` URI of the OSC 8 hyperlink covering
-  /// the cell at [offset] in the active buffer, or null when the cell has no
-  /// hyperlink, its target is another scheme, or [offset] is out of range.
+  /// The absolute `http://`, `https://`, or `file://` URI of the OSC 8
+  /// hyperlink covering the cell at [offset] in the active buffer, or null when
+  /// the cell has no hyperlink, its target is another scheme, or [offset] is
+  /// out of range.
   String? linkAt(CellOffset offset) {
     final lines = _buffer.lines;
     if (offset.y < 0 || offset.y >= lines.length) return null;
@@ -1137,10 +1138,21 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     final uri = hyperlinks.uriOf(line.getLink(x));
     if (uri == null) return null;
     final parsed = Uri.tryParse(uri);
-    if (parsed == null ||
-        (parsed.scheme != 'http' && parsed.scheme != 'https') ||
-        parsed.host.isEmpty) {
-      return null;
+    if (parsed == null) return null;
+    switch (parsed.scheme) {
+      case 'http' || 'https':
+        if (parsed.host.isEmpty) return null;
+      case 'file':
+        if (parsed.path.isEmpty) return null;
+        // Dart's Uri.tryParse('file://') normalizes an empty path to '/', so
+        // explicitly require a path slash after `file://`.
+        if (uri.length >= 7 &&
+            uri.substring(0, 7).toLowerCase() == 'file://' &&
+            uri.indexOf('/', 7) < 0) {
+          return null;
+        }
+      default:
+        return null;
     }
     return uri;
   }

@@ -1181,4 +1181,366 @@ void main() {
       expect(isLoopbackUrl('http://box.tunn:5173'), isFalse);
     });
   });
+
+  group('extractTerminalTapTargetAt', () {
+    String osc8(String uri, String label, {String params = ''}) =>
+        '\x1b]8;$params;$uri\x1b\\$label\x1b]8;;\x1b\\';
+
+    late Terminal terminal;
+
+    setUp(() {
+      terminal = Terminal();
+    });
+
+    test('Terminal.linkAt accepts valid file:// URIs and rejects degenerate ones', () {
+      terminal.write('${osc8('file:///etc/hosts', 'a')}\r\n');
+      terminal.write('${osc8('file://localhost/tmp/a.png', 'b')}\r\n');
+      terminal.write(
+        '${osc8('file://workstation-a/home/dev/a.md#L10-L20', 'c')}\r\n',
+      );
+      terminal.write('${osc8('file://~/foo.png', 'd')}\r\n');
+      terminal.write('${osc8('file://', 'e')}\r\n');
+      terminal.write('${osc8('file://workstation-a', 'f')}\r\n');
+      terminal.write('${osc8('javascript:alert(1)', 'g')}\r\n');
+      terminal.write('${osc8('data:text/plain,hi', 'h')}\r\n');
+
+      expect(terminal.linkAt(const CellOffset(0, 0)), 'file:///etc/hosts');
+      expect(
+        terminal.linkAt(const CellOffset(0, 1)),
+        'file://localhost/tmp/a.png',
+      );
+      expect(
+        terminal.linkAt(const CellOffset(0, 2)),
+        'file://workstation-a/home/dev/a.md#L10-L20',
+      );
+      expect(terminal.linkAt(const CellOffset(0, 3)), 'file://~/foo.png');
+      expect(terminal.linkAt(const CellOffset(0, 4)), isNull);
+      expect(terminal.linkAt(const CellOffset(0, 5)), isNull);
+      expect(terminal.linkAt(const CellOffset(0, 6)), isNull);
+      expect(terminal.linkAt(const CellOffset(0, 7)), isNull);
+    });
+
+    test('parses OSC 8 file:// URIs with decoding, tilde host, and line anchors', () {
+      terminal.write('${osc8('file:///etc/hosts', 'hosts')}\r\n');
+      terminal.write('${osc8('file://localhost/tmp/my%20file.png', 'img')}\r\n');
+      terminal.write(
+        '${osc8('file://workstation-a/home/dev/a.md#L10-L20', 'doc')}\r\n',
+      );
+      terminal.write('${osc8('file://~/foo.png', 'home')}\r\n');
+      terminal.write('${osc8('file:///home/dev/main.dart:42:7', 'src')}\r\n');
+      terminal.write('${osc8('file:///tmp/100%ZZ/a.txt', 'badpct')}\r\n');
+
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(1, 0)),
+        const TerminalFilePathTarget(rawPath: '/etc/hosts', fromOsc8: true),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(1, 1)),
+        const TerminalFilePathTarget(
+          rawPath: '/tmp/my file.png',
+          fromOsc8: true,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(1, 2)),
+        const TerminalFilePathTarget(
+          rawPath: '/home/dev/a.md',
+          fromOsc8: true,
+          line: 10,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(1, 3)),
+        const TerminalFilePathTarget(rawPath: '~/foo.png', fromOsc8: true),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(1, 4)),
+        const TerminalFilePathTarget(
+          rawPath: '/home/dev/main.dart',
+          fromOsc8: true,
+          line: 42,
+          column: 7,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(1, 5)),
+        const TerminalFilePathTarget(
+          rawPath: '/tmp/100%ZZ/a.txt',
+          fromOsc8: true,
+        ),
+      );
+      // extractTerminalUrlAt still excludes file:// links.
+      expect(extractTerminalUrlAt(terminal, const CellOffset(1, 0)), isNull);
+    });
+
+    test('matches home, absolute, explicit relative, and bare multi-segment paths', () {
+      terminal.resize(120, 24);
+      terminal.write('home ~/docs/notes.md here\r\n');
+      terminal.write('abs /etc/hosts and /var/log/\r\n');
+      terminal.write('rel ./scripts/build.sh and ../shared/config.yaml\r\n');
+      terminal.write(
+        'bare flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart\r\n',
+      );
+      terminal.write('doc docs/dev/BACKLOG.md\r\n');
+
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(8, 0)),
+        const TerminalFilePathTarget(
+          rawPath: '~/docs/notes.md',
+          fromOsc8: false,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(6, 1)),
+        const TerminalFilePathTarget(rawPath: '/etc/hosts', fromOsc8: false),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(22, 1)),
+        const TerminalFilePathTarget(rawPath: '/var/log/', fromOsc8: false),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(8, 2)),
+        const TerminalFilePathTarget(
+          rawPath: './scripts/build.sh',
+          fromOsc8: false,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(32, 2)),
+        const TerminalFilePathTarget(
+          rawPath: '../shared/config.yaml',
+          fromOsc8: false,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(20, 3)),
+        const TerminalFilePathTarget(
+          rawPath:
+              'flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart',
+          fromOsc8: false,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(10, 4)),
+        const TerminalFilePathTarget(
+          rawPath: 'docs/dev/BACKLOG.md',
+          fromOsc8: false,
+        ),
+      );
+    });
+
+    test('handles punctuation boundaries, balanced parens/brackets, and line anchors', () {
+      terminal.write('see (docs/dev/BACKLOG.md#L10-L20).\r\n');
+      terminal.write('err:lib/main.dart:42:7, next\r\n');
+      terminal.write('fn(/tmp/a.txt) and pages/[id]/page.tsx and img/mock(1).png\r\n');
+      terminal.write('已保存：~/brain/mock_1.png（查看）\r\n');
+
+      // Tap inside path and inside #L10-L20 anchor.
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(10, 0)),
+        const TerminalFilePathTarget(
+          rawPath: 'docs/dev/BACKLOG.md',
+          fromOsc8: false,
+          line: 10,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(26, 0)),
+        const TerminalFilePathTarget(
+          rawPath: 'docs/dev/BACKLOG.md',
+          fromOsc8: false,
+          line: 10,
+        ),
+      );
+      // Tapping trailing ). returns null.
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(32, 0)), isNull);
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(33, 0)), isNull);
+
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(19, 1)),
+        const TerminalFilePathTarget(
+          rawPath: 'lib/main.dart',
+          fromOsc8: false,
+          line: 42,
+          column: 7,
+        ),
+      );
+
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(6, 2)),
+        const TerminalFilePathTarget(rawPath: '/tmp/a.txt', fromOsc8: false),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(25, 2)),
+        const TerminalFilePathTarget(
+          rawPath: 'pages/[id]/page.tsx',
+          fromOsc8: false,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(48, 2)),
+        const TerminalFilePathTarget(
+          rawPath: 'img/mock(1).png',
+          fromOsc8: false,
+        ),
+      );
+
+      // After CJK full-width colon (4 wide chars = 8 cells).
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(10, 3)),
+        const TerminalFilePathTarget(
+          rawPath: '~/brain/mock_1.png',
+          fromOsc8: false,
+        ),
+      );
+      // Tapping trailing full-width paren returns null.
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(26, 3)), isNull);
+    });
+
+    test('rejoins hard-wrapped file paths across dashes, mid-extension, CJK prefixes, and indents', () {
+      // 1) Break after `-` with word-wrap gap
+      final dashAfter = Terminal()..resize(60, 10);
+      dashAfter.write(
+        '\x1b[1;1H~/.gemini/antigravity-cli/brain/fa7d6d4f-aeac-4288-',
+      );
+      dashAfter.write('\x1b[2;1Hb67d-1234567890ab/mock_1.png');
+      const expected1 =
+          '~/.gemini/antigravity-cli/brain/fa7d6d4f-aeac-4288-b67d-1234567890ab/mock_1.png';
+      expect(
+        extractTerminalTapTargetAt(dashAfter, const CellOffset(10, 0)),
+        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
+      );
+      expect(
+        extractTerminalTapTargetAt(dashAfter, const CellOffset(5, 1)),
+        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
+      );
+
+      // 2) Break before `-` (`...fa7d6d4f` + `-aeac-...`)
+      final dashBefore = Terminal()..resize(60, 10);
+      dashBefore.write('\x1b[1;1H~/.gemini/antigravity-cli/brain/fa7d6d4f');
+      dashBefore.write('\x1b[2;1H-aeac-4288-b67d-1234567890ab/mock_1.png');
+      expect(
+        extractTerminalTapTargetAt(dashBefore, const CellOffset(10, 0)),
+        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
+      );
+      expect(
+        extractTerminalTapTargetAt(dashBefore, const CellOffset(5, 1)),
+        const TerminalFilePathTarget(rawPath: expected1, fromOsc8: false),
+      );
+
+      // 3) CJK prefix + mid-extension wrap (`.pn` + `g`)
+      final cjkWrap = Terminal()..resize(54, 10);
+      cjkWrap.write(
+        '\x1b[1;1H截图：~/.gemini/antigravity-cli/brain/mock_2b_inbox.pn',
+      );
+      cjkWrap.write('\x1b[2;1Hg');
+      const expected3 = '~/.gemini/antigravity-cli/brain/mock_2b_inbox.png';
+      expect(
+        extractTerminalTapTargetAt(cjkWrap, const CellOffset(12, 0)),
+        const TerminalFilePathTarget(rawPath: expected3, fromOsc8: false),
+      );
+      expect(
+        extractTerminalTapTargetAt(cjkWrap, const CellOffset(0, 1)),
+        const TerminalFilePathTarget(rawPath: expected3, fromOsc8: false),
+      );
+
+      // 4) Indented wrapped relative path
+      final indented = Terminal()..resize(60, 10);
+      indented.write(
+        '\x1b[1;1H     flutter/lib/features/terminal/presentation/widgets/ter',
+      );
+      indented.write('\x1b[2;1H     minal_switching_overlay.dart');
+      const expected4 =
+          'flutter/lib/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
+      expect(
+        extractTerminalTapTargetAt(indented, const CellOffset(10, 0)),
+        const TerminalFilePathTarget(rawPath: expected4, fromOsc8: false),
+      );
+      expect(
+        extractTerminalTapTargetAt(indented, const CellOffset(10, 1)),
+        const TerminalFilePathTarget(rawPath: expected4, fromOsc8: false),
+      );
+      // Tapping the leading indent spaces on row 1 returns null.
+      expect(extractTerminalTapTargetAt(indented, const CellOffset(2, 1)), isNull);
+    });
+
+    test('URLs always take priority over file paths and non-paths are rejected', () {
+      terminal.write(
+        'url https://example.com/a/b/c and file /home/dev/notes.md\r\n',
+      );
+      terminal.write(
+        'other ftp://foo/bar ftp://host:21/dir/file.txt ssh://workstation-a/tmp/a\r\n',
+      );
+      terminal.write('dates 2026/12/07 and 1/2 and /1/2/3 and /proc/1234\r\n');
+      terminal.write('degenerate / //foo/bar ~/ ./ ../ foo/ README.md\r\n');
+
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(22, 0)),
+        const TerminalUrlTarget('https://example.com/a/b/c'),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(44, 0)),
+        const TerminalFilePathTarget(
+          rawPath: '/home/dev/notes.md',
+          fromOsc8: false,
+        ),
+      );
+
+      // Non-http URI schemes never match as file paths.
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(13, 1)), isNull);
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(33, 1)), isNull);
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(64, 1)), isNull);
+
+      // All-numeric dates/fractions are rejected, while /proc/1234 is kept.
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(8, 2)), isNull);
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(22, 2)), isNull);
+      expect(extractTerminalTapTargetAt(terminal, const CellOffset(31, 2)), isNull);
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(44, 2)),
+        const TerminalFilePathTarget(rawPath: '/proc/1234', fromOsc8: false),
+      );
+
+      // Degenerate tokens are rejected.
+      for (final x in [11, 15, 23, 26, 29, 34, 41]) {
+        expect(
+          extractTerminalTapTargetAt(terminal, CellOffset(x, 3)),
+          isNull,
+          reason: 'cell $x on degenerate row should return null',
+        );
+      }
+    });
+
+    test('does not glue stacked home paths or CLI flags onto a path', () {
+      terminal.resize(34, 10);
+      terminal.write('\x1b[1;1H~/.config/tunn/first_config_file.y');
+      terminal.write('\x1b[2;1H~/other/second_file.yaml');
+
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(4, 0)),
+        const TerminalFilePathTarget(
+          rawPath: '~/.config/tunn/first_config_file.y',
+          fromOsc8: false,
+        ),
+      );
+      expect(
+        extractTerminalTapTargetAt(terminal, const CellOffset(4, 1)),
+        const TerminalFilePathTarget(
+          rawPath: '~/other/second_file.yaml',
+          fromOsc8: false,
+        ),
+      );
+
+      final flags = Terminal()..resize(40, 10);
+      flags.write('\x1b[1;1Hopen docs/dev/guide.md');
+      flags.write('\x1b[2;1H--very-long-command-line-flag-option');
+      expect(
+        extractTerminalTapTargetAt(flags, const CellOffset(10, 0)),
+        const TerminalFilePathTarget(
+          rawPath: 'docs/dev/guide.md',
+          fromOsc8: false,
+        ),
+      );
+      expect(extractTerminalTapTargetAt(flags, const CellOffset(5, 1)), isNull);
+    });
+  });
 }

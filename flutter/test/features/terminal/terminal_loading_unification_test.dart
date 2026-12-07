@@ -190,6 +190,9 @@ class _FakeSftpSession implements SftpSession {
   Future<void> rename(String from, String to) async {}
 
   @override
+  Future<SftpEntry?> stat(String path) async => null;
+
+  @override
   Future<String> resolve(String path) async => '/home/dev';
 
   @override

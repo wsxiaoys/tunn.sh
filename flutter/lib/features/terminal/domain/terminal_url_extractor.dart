@@ -2,14 +2,70 @@ import 'dart:math' as math;
 
 import 'package:conduit_vt/conduit_vt.dart';
 
-/// Characters that commonly trail a URL in terminal output — `done (see
-/// http://localhost:3000).` or `-> "http://127.0.0.1:8080"` — and must not be
-/// treated as part of the link.
+/// A tappable target extracted from a terminal cell: either an `http://` /
+/// `https://` URL or a file/directory path (from an OSC 8 `file://` hyperlink
+/// or plain terminal text).
+sealed class TerminalTapTarget {
+  const TerminalTapTarget();
+}
+
+/// An `http://` or `https://` link target.
+final class TerminalUrlTarget extends TerminalTapTarget {
+  const TerminalUrlTarget(this.url);
+
+  final String url;
+
+  @override
+  bool operator ==(Object other) =>
+      other is TerminalUrlTarget && other.url == url;
+
+  @override
+  int get hashCode => url.hashCode;
+
+  @override
+  String toString() => 'TerminalUrlTarget($url)';
+}
+
+/// A remote file or directory path target extracted from an OSC 8 `file://`
+/// hyperlink or plain terminal text.
+final class TerminalFilePathTarget extends TerminalTapTarget {
+  const TerminalFilePathTarget({
+    required this.rawPath,
+    required this.fromOsc8,
+    this.line,
+    this.column,
+  });
+
+  final String rawPath;
+  final bool fromOsc8;
+  final int? line;
+  final int? column;
+
+  @override
+  bool operator ==(Object other) =>
+      other is TerminalFilePathTarget &&
+      other.rawPath == rawPath &&
+      other.fromOsc8 == fromOsc8 &&
+      other.line == line &&
+      other.column == column;
+
+  @override
+  int get hashCode => Object.hash(rawPath, fromOsc8, line, column);
+
+  @override
+  String toString() =>
+      'TerminalFilePathTarget(rawPath: $rawPath, fromOsc8: $fromOsc8, '
+      'line: $line, column: $column)';
+}
+
+/// Characters that commonly trail a URL or file path in terminal output —
+/// `done (see http://localhost:3000).` or `-> "docs/README.md"` — and must not
+/// be treated as part of the target.
 const _trailingPunctuation = '.,;:!?)]"\'>';
 
 /// Maximum number of non-`isWrapped` rows to scan upward or downward when
-/// rejoining a URL that a multiplexer or TUI wrapped across rows with explicit
-/// cursor positioning.
+/// rejoining a URL or path that a multiplexer or TUI wrapped across rows with
+/// explicit cursor positioning.
 const _maxHardWrapRows = 30;
 
 /// The URL body is restricted to characters that are legal in a URL, so the
@@ -19,6 +75,26 @@ const _maxHardWrapRows = 30;
 /// not swallowed together with the trailing text. The ASCII punctuation that
 /// commonly trails a link (`).`, `,`) stays in the match and is trimmed below.
 final _urlPattern = RegExp(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]+");
+
+/// Matches candidate plain-text POSIX file paths with an optional trailing
+/// `#L<line>(-L?<end>)` or `:<line>(:<col>)` anchor:
+/// - Home-relative: `~/...`
+/// - Absolute: `/...` (not starting with `//`)
+/// - Explicit relative: `./...`, `../...`
+/// - Bare multi-segment relative: `seg1/seg2...`
+final _filePathPattern = RegExp(
+  r'(?:'
+  r'~/(?:[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*)'
+  r'|/(?!/)[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*'
+  r'|\.\.?/[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*'
+  r'|[A-Za-z0-9._@\-+][A-Za-z0-9._~+\-@%$]*/[A-Za-z0-9._~+\-@%$()\[\]][A-Za-z0-9._~+\-@%$()\[\]/]*'
+  r')(?:(?:#L\d+(?:-L?\d+)?)|(?::\d+(?::\d+)?))?',
+);
+
+final _osc8LineFragmentPattern = RegExp(r'^L(\d+)(?:(?:-L?\d+)|(?::(\d+)))?$');
+final _trailingHashLinePattern = RegExp(r'#L(\d+)(?:-L?\d+)?$');
+final _trailingLineColPattern = RegExp(r':(\d+)(?::(\d+))?$');
+final _digitsOnlyPattern = RegExp(r'^[0-9]+$');
 
 /// Matches a list bullet, numbered list item, shell prompt, or comment marker
 /// followed by whitespace (e.g. `- `, `* `, `2. `, `$ `, `# `), which starts a
@@ -202,7 +278,25 @@ const _sentencePunctuationCodePoints = {
 /// Returns the `http://` / `https://` URL printed under [offset], or null when
 /// the tapped cell is not part of one.
 ///
-/// Long URLs on narrow screens wrap across multiple rows in two ways:
+/// File paths and OSC 8 `file://` links are intentionally excluded here; use
+/// [extractTerminalTapTargetAt] to extract both URLs and file paths.
+String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
+  return switch (extractTerminalTapTargetAt(terminal, offset)) {
+    TerminalUrlTarget(:final url) => url,
+    TerminalFilePathTarget() || null => null,
+  };
+}
+
+/// Returns the URL or file-path target printed under [offset], or null when
+/// the tapped cell is not part of one.
+///
+/// Precedence:
+/// 1. OSC 8 hyperlinks (`http://`, `https://`, `file://`).
+/// 2. Plain-text `http://` / `https://` URLs (always winning over file paths).
+/// 3. Plain-text POSIX file paths (`~/...`, `/...`, `./...`, `../...`, and
+///    multi-segment relative paths such as `docs/dev/BACKLOG.md`).
+///
+/// Long targets on narrow screens wrap across multiple rows in two ways:
 /// - Soft wraps, where the terminal marks continuation rows with `isWrapped`.
 /// - Hard wraps, where a multiplexer (tmux/screen) or full-screen TUI draws
 ///   each row with explicit cursor positioning or `\r\n` (optionally inside a
@@ -211,12 +305,24 @@ const _sentencePunctuationCodePoints = {
 /// Both are rejoined into a single logical string while mapping the tapped cell
 /// column accurately across double-width characters (CJK, emoji) and surrogate
 /// pairs. Out-of-range offsets yield null rather than throwing.
-String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
-  // An OSC 8 hyperlink wins: its visible label (`#376`) usually carries no
-  // URL at all, and when it does the program's own target is authoritative.
+TerminalTapTarget? extractTerminalTapTargetAt(
+  Terminal terminal,
+  CellOffset offset,
+) {
+  // An OSC 8 hyperlink wins: its visible label (`#376` or a short filename)
+  // usually carries no full target at all, and when it does the program's own
+  // target is authoritative.
   final hyperlink = terminal.linkAt(offset);
   if (hyperlink != null) {
-    return hyperlink;
+    final uri = Uri.tryParse(hyperlink);
+    if (uri != null) {
+      if (uri.scheme == 'http' || uri.scheme == 'https') {
+        return TerminalUrlTarget(hyperlink);
+      }
+      if (uri.scheme == 'file') {
+        return _parseOsc8FileUri(uri);
+      }
+    }
   }
   final buffer = terminal.buffer;
   final lines = buffer.lines;
@@ -249,7 +355,7 @@ String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
 
   // Walk upward and downward from the tapped row, following soft wraps
   // (`isWrapped`) unconditionally and hard wraps when adjacent rows look like
-  // a split URL within the same pane/box.
+  // a split URL or path within the same pane/box.
   var first = offset.y;
   final hardJoinUp = <bool>[];
   var hardStepsUp = 0;
@@ -381,10 +487,230 @@ String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
       continue;
     }
     if (tappedIndex >= match.start && tappedIndex < match.start + url.length) {
-      return url;
+      return TerminalUrlTarget(url);
     }
   }
+
+  return _extractPlainTextFilePathAt(text, tappedIndex);
+}
+
+TerminalFilePathTarget? _parseOsc8FileUri(Uri uri) {
+  final rawUriPath = uri.host == '~' ? '~${uri.path}' : uri.path;
+  var decodedPath = _decodePercentEncodedPath(rawUriPath);
+  if (decodedPath.isEmpty) {
+    return null;
+  }
+
+  int? line;
+  int? column;
+  final fragment = uri.fragment;
+  if (fragment.isNotEmpty) {
+    final fragMatch = _osc8LineFragmentPattern.firstMatch(fragment);
+    if (fragMatch != null) {
+      line = int.tryParse(fragMatch.group(1)!);
+      final colGroup = fragMatch.group(2);
+      if (colGroup != null) {
+        column = int.tryParse(colGroup);
+      }
+    }
+  }
+
+  final lineColMatch = _trailingLineColPattern.firstMatch(decodedPath);
+  if (lineColMatch != null && lineColMatch.start > 0) {
+    decodedPath = decodedPath.substring(0, lineColMatch.start);
+    line ??= int.tryParse(lineColMatch.group(1)!);
+    final colGroup = lineColMatch.group(2);
+    if (colGroup != null) {
+      column ??= int.tryParse(colGroup);
+    }
+  }
+
+  if (decodedPath.isEmpty) {
+    return null;
+  }
+  return TerminalFilePathTarget(
+    rawPath: decodedPath,
+    fromOsc8: true,
+    line: line,
+    column: column,
+  );
+}
+
+String _decodePercentEncodedPath(String path) {
+  if (!path.contains('%')) {
+    return path;
+  }
+  return path
+      .split('/')
+      .map((segment) {
+        if (!segment.contains('%')) {
+          return segment;
+        }
+        try {
+          return Uri.decodeComponent(segment);
+        } on ArgumentError {
+          return segment;
+        }
+      })
+      .join('/');
+}
+
+TerminalFilePathTarget? _extractPlainTextFilePathAt(
+  String text,
+  int tappedIndex,
+) {
+  for (final match in _filePathPattern.allMatches(text)) {
+    if (tappedIndex < match.start || tappedIndex >= match.end) {
+      continue;
+    }
+    if (match.start > 0 &&
+        !_isPathLeftBoundary(text.codeUnitAt(match.start - 1))) {
+      continue;
+    }
+    if (_isInsideUriScheme(text, match.start)) {
+      continue;
+    }
+
+    final trimmed = _trimTrailingPunctuation(match.group(0)!);
+    if (trimmed.isEmpty) {
+      continue;
+    }
+    if (tappedIndex >= match.start + trimmed.length) {
+      continue;
+    }
+
+    var path = trimmed;
+    int? line;
+    int? column;
+
+    final hashMatch = _trailingHashLinePattern.firstMatch(path);
+    if (hashMatch != null) {
+      line = int.tryParse(hashMatch.group(1)!);
+      path = path.substring(0, hashMatch.start);
+    } else {
+      final lineColMatch = _trailingLineColPattern.firstMatch(path);
+      if (lineColMatch != null) {
+        line = int.tryParse(lineColMatch.group(1)!);
+        final colGroup = lineColMatch.group(2);
+        if (colGroup != null) {
+          column = int.tryParse(colGroup);
+        }
+        path = path.substring(0, lineColMatch.start);
+      }
+    }
+
+    path = _trimTrailingPunctuation(path);
+    if (!_isValidPlainTextPath(path)) {
+      continue;
+    }
+
+    return TerminalFilePathTarget(
+      rawPath: path,
+      fromOsc8: false,
+      line: line,
+      column: column,
+    );
+  }
   return null;
+}
+
+bool _isPathLeftBoundary(int codeUnit) {
+  if (codeUnit > 0x7F) {
+    return true;
+  }
+  switch (codeUnit) {
+    case 0x09: // \t
+    case 0x0A: // \n
+    case 0x0D: // \r
+    case 0x20: // space
+    case 0x22: // "
+    case 0x27: // '
+    case 0x28: // (
+    case 0x2C: // ,
+    case 0x3A: // :
+    case 0x3B: // ;
+    case 0x3C: // <
+    case 0x3D: // =
+    case 0x5B: // [
+    case 0x60: // `
+    case 0x7B: // {
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// True when [index] sits inside the body of a `<scheme>://...` URI token
+/// (e.g. `ftp://host:21/dir/file.txt` where `:` precedes `21/dir/file.txt`).
+bool _isInsideUriScheme(String text, int index) {
+  var i = index - 1;
+  while (i >= 0) {
+    final cu = text.codeUnitAt(i);
+    if (cu <= 0x20 ||
+        cu > 0x7F ||
+        cu == 0x22 /* '"' */ ||
+        cu == 0x27 /* "'" */ ||
+        cu == 0x28 /* '(' */ ||
+        cu == 0x29 /* ')' */ ||
+        cu == 0x2C /* ',' */ ||
+        cu == 0x3B /* ';' */ ||
+        cu == 0x3C /* '<' */ ||
+        cu == 0x3D /* '=' */ ||
+        cu == 0x3E /* '>' */ ||
+        cu == 0x5B /* '[' */ ||
+        cu == 0x5D /* ']' */ ||
+        cu == 0x60 /* '`' */ ||
+        cu == 0x7B /* '{' */ ||
+        cu == 0x7D /* '}' */) {
+      break;
+    }
+    if (cu == 0x3A /* ':' */ &&
+        i + 2 < text.length &&
+        text.codeUnitAt(i + 1) == 0x2F /* '/' */ &&
+        text.codeUnitAt(i + 2) == 0x2F /* '/' */) {
+      return true;
+    }
+    i--;
+  }
+  return false;
+}
+
+bool _isValidPlainTextPath(String path) {
+  if (path.isEmpty || path == '/' || path.startsWith('//')) {
+    return false;
+  }
+  if (path.startsWith('~/')) {
+    if (path.length <= 2) {
+      return false;
+    }
+  } else if (path.startsWith('./')) {
+    if (path.length <= 2) {
+      return false;
+    }
+  } else if (path.startsWith('../')) {
+    if (path.length <= 3) {
+      return false;
+    }
+  } else if (!path.startsWith('/')) {
+    final segments = path.split('/').where((s) => s.isNotEmpty).toList();
+    if (segments.length < 2) {
+      return false;
+    }
+  }
+  return !_isAllNumericPathSegments(path);
+}
+
+bool _isAllNumericPathSegments(String path) {
+  final segments = path.split('/').where((s) => s.isNotEmpty);
+  if (segments.isEmpty) {
+    return true;
+  }
+  for (final segment in segments) {
+    if (!_digitsOnlyPattern.hasMatch(segment)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 enum _BorderKind { box, pipe }
@@ -722,13 +1048,20 @@ _HardWrapMatch _checkHardWrappedContinuation(
     }
   }
 
+  // Never glue a new home-relative path (`~/...`) onto the previous line.
+  if (lowerStartChar == 0x7E /* '~' */ &&
+      lowerStart + 1 < lowerRight &&
+      lower.getCodePoint(lowerStart + 1) == 0x2F /* '/' */) {
+    return _HardWrapMatch.none;
+  }
+
   // Flexible indentation / alignment check: covers flush-left / outer-margin
   // return (`<= upperStart`), hanging indents (`+1..+4`, e.g. `- `, `10. `,
-  // `● `, `⎿  `), and alignment directly under `http://` / `https://` after a
-  // label (`Preview: https://...`).
+  // `● `, `⎿  `), and alignment directly under `http://` / `https://` or the
+  // trailing path token after a label (`Preview: https://...`, `File: /...`).
   final upperStart = _firstNonSpaceCol(upper, bounds.contentLeft, upperRight);
-  final alignedWithUrl = schemeStart != null && lowerStart == schemeStart;
-  final validIndent = lowerStart <= upperStart + 4 || alignedWithUrl;
+  final alignedWithToken = urlTokenStart > upperStart && lowerStart == urlTokenStart;
+  final validIndent = lowerStart <= upperStart + 4 || alignedWithToken;
   if (!validIndent) {
     return _HardWrapMatch.none;
   }
@@ -794,10 +1127,15 @@ _HardWrapMatch _checkHardWrappedContinuation(
       upperIsBreakDelimiter = !_hasInteriorSpace(upper, upperStart, upperEnd);
     }
   }
+  final isContinuationDash =
+      lowerStartChar == 0x2D /* '-' */ &&
+      lowerStart + 1 < lowerRight &&
+      _isAsciiWordCodePoint(lower.getCodePoint(lowerStart + 1));
   final isBreakBoundary =
       !isDoubleSlashSeam &&
       (upperIsBreakDelimiter ||
-          _continuationDelimiterCodePoints.contains(lowerStartChar));
+          _continuationDelimiterCodePoints.contains(lowerStartChar) ||
+          isContinuationDash);
   if (isBreakBoundary) {
     final tokenLen =
         lowerStartChar == 0x2F /* '/' */ && !endsWithColonSlash
@@ -1155,6 +1493,13 @@ bool _matchesAsciiPrefix(BufferLine line, int from, int to, String prefix) {
   }
   return true;
 }
+
+/// True for ASCII letters, digits, and `_`.
+bool _isAsciiWordCodePoint(int cp) =>
+    (cp >= 0x30 && cp <= 0x39) ||
+    (cp >= 0x41 && cp <= 0x5A) ||
+    (cp >= 0x61 && cp <= 0x7A) ||
+    cp == 0x5F;
 
 /// True for any character accepted by [_urlPattern]'s body.
 bool _isUrlCodePoint(int cp) {
