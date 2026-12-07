@@ -669,8 +669,9 @@ func TestFCMErrorMappingAndSenderPruning(t *testing.T) {
 }
 
 type recordingProvider struct {
-	mu    sync.Mutex
-	calls []Endpoint
+	mu           sync.Mutex
+	calls        []Endpoint
+	dismissCalls []Endpoint
 }
 
 func (r *recordingProvider) Push(_ context.Context, ep Endpoint, _ *proto.AlertEnvelope) error {
@@ -678,6 +679,259 @@ func (r *recordingProvider) Push(_ context.Context, ep Endpoint, _ *proto.AlertE
 	r.calls = append(r.calls, ep)
 	r.mu.Unlock()
 	return nil
+}
+
+func (r *recordingProvider) Dismiss(_ context.Context, ep Endpoint, _ *proto.AlertDismiss) error {
+	r.mu.Lock()
+	r.dismissCalls = append(r.dismissCalls, ep)
+	r.mu.Unlock()
+	return nil
+}
+
+func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
+	_, pemStr := newTestRSAKeyPKCS8(t)
+	saJSON := makeServiceAccountJSON(t, "tunn-prod", "fcm-sender@tunn-prod.iam.gserviceaccount.com", pemStr, "")
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"ya29.dismiss-tok","expires_in":3600}`))
+	}))
+	defer oauthSrv.Close()
+
+	var hits atomic.Int32
+	var gotPath, gotAuth, gotCT string
+	var gotBody []byte
+	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotCT = r.Header.Get("Content-Type")
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"projects/tunn-prod/messages/dismiss-1"}`))
+	}))
+	defer fcmSrv.Close()
+
+	fcm, err := NewFCM(FCMConfig{
+		ServiceAccountJSON: saJSON,
+		BaseURL:            fcmSrv.URL,
+		TokenURL:           oauthSrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewFCM: %v", err)
+	}
+
+	ep := Endpoint{
+		FP:       "SHA256:android-fp",
+		Platform: "android",
+		Env:      "prod",
+		Token:    "fCm_Tok-123:APA91bMixedCaseToken",
+		Room:     "hazy-gecko-59",
+		Node:     "workstation-a",
+	}
+
+	// Invalid dismisses and missing endpoint fields must be rejected without hitting FCM.
+	if err := fcm.Dismiss(context.Background(), ep, nil); err == nil {
+		t.Fatal("expected Dismiss(nil) error")
+	}
+	if err := fcm.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: "id-1", Sig: ""}); err == nil {
+		t.Fatal("expected Dismiss(empty sig) error")
+	}
+	if err := fcm.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: "id-1", Sig: strings.Repeat("A", proto.MaxAlertDismissBytes)}); err == nil {
+		t.Fatal("expected Dismiss(oversized) error")
+	}
+	if err := fcm.Dismiss(context.Background(), Endpoint{FP: "", Token: "tok"}, &proto.AlertDismiss{ID: "id-1", Sig: "sig"}); err == nil {
+		t.Fatal("expected Dismiss(empty FP) error")
+	}
+	if err := fcm.Dismiss(context.Background(), Endpoint{FP: ep.FP, Token: ""}, &proto.AlertDismiss{ID: "id-1", Sig: "sig"}); err == nil {
+		t.Fatal("expected Dismiss(empty Token) error")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("invalid Dismiss calls hit FCM %d times, want 0", hits.Load())
+	}
+
+	d := &proto.AlertDismiss{
+		ID:  "bd17c39f99982252eeb5cc7202ea81e8",
+		Sig: "c2lnbmF0dXJl",
+	}
+	if err := fcm.Dismiss(context.Background(), ep, d); err != nil {
+		t.Fatalf("Dismiss: %v", err)
+	}
+
+	if gotPath != "/v1/projects/tunn-prod/messages:send" {
+		t.Fatalf("path = %q, want /v1/projects/tunn-prod/messages:send", gotPath)
+	}
+	if gotAuth != "Bearer ya29.dismiss-tok" {
+		t.Fatalf("Authorization = %q, want Bearer ya29.dismiss-tok", gotAuth)
+	}
+	if gotCT != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", gotCT)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(gotBody, &decoded); err != nil {
+		t.Fatalf("unmarshal body: %v", err)
+	}
+	msg := decoded["message"].(map[string]any)
+	if _, hasNotif := msg["notification"]; hasNotif {
+		t.Fatalf("FCM dismiss must be data-only (no notification key): %+v", msg)
+	}
+	if msg["token"] != ep.Token {
+		t.Fatalf("message.token = %v, want %q", msg["token"], ep.Token)
+	}
+	androidCfg := msg["android"].(map[string]any)
+	if androidCfg["priority"] != "HIGH" || androidCfg["collapse_key"] != "dismiss:"+d.ID {
+		t.Fatalf("message.android = %+v, want priority=HIGH collapse_key=dismiss:%s", androidCfg, d.ID)
+	}
+	data := msg["data"].(map[string]any)
+	wantData := map[string]string{
+		"v":      "1",
+		"action": "dismiss",
+		"id":     d.ID,
+		"room":   ep.Room,
+		"node":   ep.Node,
+		"sig":    d.Sig,
+	}
+	if len(data) != len(wantData) {
+		t.Fatalf("message.data len = %d (%+v), want %d", len(data), data, len(wantData))
+	}
+	for k, want := range wantData {
+		if got, ok := data[k].(string); !ok || got != want {
+			t.Fatalf("message.data[%q] = %#v, want %q", k, data[k], want)
+		}
+	}
+
+	// 64-byte alert ID: "dismiss:" + id exceeds 64 bytes, so collapse_key must fall back to d.ID.
+	longID := strings.Repeat("a", proto.MaxAlertIDBytes)
+	if err := fcm.Dismiss(context.Background(), ep, &proto.AlertDismiss{ID: longID, Sig: "c2ln"}); err != nil {
+		t.Fatalf("Dismiss(64B id): %v", err)
+	}
+	var decodedLong map[string]any
+	if err := json.Unmarshal(gotBody, &decodedLong); err != nil {
+		t.Fatalf("unmarshal long body: %v", err)
+	}
+	longAndroid := decodedLong["message"].(map[string]any)["android"].(map[string]any)
+	if got := longAndroid["collapse_key"].(string); got != longID || len(got) > 64 {
+		t.Fatalf("collapse_key for 64B id = %q (len %d), want %q", got, len(got), longID)
+	}
+}
+
+func TestFCMDismissUnregisteredPrunesViaSender(t *testing.T) {
+	_, pemStr := newTestRSAKeyPKCS8(t)
+	saJSON := makeServiceAccountJSON(t, "tunn-prod", "svc@tunn-prod.iam.gserviceaccount.com", pemStr, "")
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"ya29.tok","expires_in":3600}`))
+	}))
+	defer oauthSrv.Close()
+
+	const unregBody = `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}`
+
+	t.Run("prunes stale token on UNREGISTERED", func(t *testing.T) {
+		reg := newMemRegistry()
+		fp := "SHA256:android-dismiss-fp"
+		staleTok := "stale-fcm:token"
+		_ = reg.PutPushEndpoint(store.PushEndpoint{
+			FP:       fp,
+			RoomID:   "room-1",
+			Platform: "android",
+			Env:      "prod",
+			Token:    staleTok,
+		})
+
+		fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(unregBody))
+		}))
+		defer fcmSrv.Close()
+
+		fcm, err := NewFCM(FCMConfig{
+			ServiceAccountJSON: saJSON,
+			BaseURL:            fcmSrv.URL,
+			TokenURL:           oauthSrv.URL,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ep := Endpoint{FP: fp, Platform: "android", Env: "prod", Token: staleTok, Room: "room-1", Node: "gpu"}
+		dismiss := &proto.AlertDismiss{ID: "alert-1", Sig: "sig-1"}
+
+		// Direct Dismiss returns ErrBadToken.
+		if err := fcm.Dismiss(context.Background(), ep, dismiss); !errors.Is(err, ErrBadToken) {
+			t.Fatalf("Dismiss err = %v, want ErrBadToken", err)
+		}
+
+		done := make(chan struct{}, 1)
+		sender := NewSender(&doneProvider{inner: fcm, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4})
+		if !sender.EnqueueDismiss(ep, dismiss) {
+			t.Fatal("EnqueueDismiss returned false")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FCM Dismiss delivery")
+		}
+		sender.Close()
+
+		if _, found, err := reg.GetPushEndpoint(fp); err != nil || found {
+			t.Fatalf("GetPushEndpoint after UNREGISTERED = (found=%v, err=%v), want (false, nil)", found, err)
+		}
+	})
+
+	t.Run("does not prune concurrently re-registered token", func(t *testing.T) {
+		reg := newMemRegistry()
+		fp := "SHA256:android-dismiss-rereg"
+		oldTok := "old-fcm:token"
+		newTok := "new-fcm:token"
+		_ = reg.PutPushEndpoint(store.PushEndpoint{
+			FP:       fp,
+			RoomID:   "room-1",
+			Platform: "android",
+			Env:      "prod",
+			Token:    oldTok,
+		})
+
+		fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = reg.PutPushEndpoint(store.PushEndpoint{
+				FP:       fp,
+				RoomID:   "room-1",
+				Platform: "android",
+				Env:      "prod",
+				Token:    newTok,
+			})
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(unregBody))
+		}))
+		defer fcmSrv.Close()
+
+		fcm, err := NewFCM(FCMConfig{
+			ServiceAccountJSON: saJSON,
+			BaseURL:            fcmSrv.URL,
+			TokenURL:           oauthSrv.URL,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan struct{}, 1)
+		sender := NewSender(&doneProvider{inner: fcm, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4})
+		if !sender.EnqueueDismiss(Endpoint{FP: fp, Platform: "android", Env: "prod", Token: oldTok, Room: "room-1", Node: "gpu"}, &proto.AlertDismiss{ID: "alert-1", Sig: "sig-1"}) {
+			t.Fatal("EnqueueDismiss returned false")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for FCM Dismiss delivery")
+		}
+		sender.Close()
+
+		got, found, err := reg.GetPushEndpoint(fp)
+		if err != nil || !found || got.Token != newTok {
+			t.Fatalf("GetPushEndpoint = (%+v, found=%v, err=%v), want token=%q", got, found, err, newTok)
+		}
+	})
 }
 
 func TestRouterDispatchAndMissingPlatform(t *testing.T) {
@@ -690,6 +944,7 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 
 	fp := "SHA256:fp"
 	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.AlertDismiss{ID: "id", Sig: "sig"}
 
 	if err := router.Push(context.Background(), Endpoint{FP: fp, Platform: "ios", Token: "ios-tok"}, env); err != nil {
 		t.Fatalf("ios push: %v", err)
@@ -708,6 +963,24 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 		t.Fatalf("android calls = %+v", androidProv.calls)
 	}
 
+	// Router.Dismiss mirrors Router.Push platform dispatch.
+	if err := router.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "ios", Token: "ios-tok"}, dismiss); err != nil {
+		t.Fatalf("ios dismiss: %v", err)
+	}
+	if err := router.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "", Token: "legacy-ios-tok"}, dismiss); err != nil {
+		t.Fatalf("empty platform dismiss: %v", err)
+	}
+	if err := router.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, dismiss); err != nil {
+		t.Fatalf("android dismiss: %v", err)
+	}
+
+	if len(iosProv.dismissCalls) != 2 || iosProv.dismissCalls[0].Token != "ios-tok" || iosProv.dismissCalls[1].Token != "legacy-ios-tok" {
+		t.Fatalf("ios dismissCalls = %+v", iosProv.dismissCalls)
+	}
+	if len(androidProv.dismissCalls) != 1 || androidProv.dismissCalls[0].Token != "android-tok" {
+		t.Fatalf("android dismissCalls = %+v", androidProv.dismissCalls)
+	}
+
 	// Unconfigured platform must return a non-ErrBadToken error and NOT prune via Sender.
 	iosOnly := NewRouter(map[string]Provider{"ios": iosProv})
 	err := iosOnly.Push(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, env)
@@ -717,13 +990,24 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 	if errors.Is(err, ErrBadToken) {
 		t.Fatalf("unconfigured platform error must not wrap ErrBadToken: %v", err)
 	}
+	dismissErr := iosOnly.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, dismiss)
+	if dismissErr == nil {
+		t.Fatal("expected Dismiss error for unconfigured android platform")
+	}
+	if errors.Is(dismissErr, ErrBadToken) {
+		t.Fatalf("unconfigured platform Dismiss error must not wrap ErrBadToken: %v", dismissErr)
+	}
 
 	reg := newMemRegistry()
 	_ = reg.PutPushEndpoint(store.PushEndpoint{FP: fp, RoomID: "r", Platform: "android", Env: "prod", Token: "android-tok"})
-	pushDone := make(chan struct{}, 1)
+	pushDone := make(chan struct{}, 2)
 	sender := NewSender(&doneProvider{inner: iosOnly, done: pushDone}, reg, SenderOptions{Workers: 1, QueueSize: 4})
 	if !sender.Enqueue(Endpoint{FP: fp, Platform: "android", Env: "prod", Token: "android-tok"}, env) {
 		t.Fatal("Enqueue returned false")
+	}
+	<-pushDone
+	if !sender.EnqueueDismiss(Endpoint{FP: fp, Platform: "android", Env: "prod", Token: "android-tok"}, dismiss) {
+		t.Fatal("EnqueueDismiss returned false")
 	}
 	<-pushDone
 	sender.Close()

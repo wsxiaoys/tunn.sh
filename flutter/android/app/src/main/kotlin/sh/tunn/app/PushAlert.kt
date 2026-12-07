@@ -288,6 +288,155 @@ data class PushAlertEnvelope(
 }
 
 /**
+ * Host-signed silent alert dismissal carried inside an FCM data message or JSON
+ * payload.
+ */
+data class PushAlertDismiss(
+    val v: Int = 1,
+    val action: String,
+    val id: String,
+    val room: String,
+    val node: String,
+    val sig: String,
+) {
+    companion object {
+        /**
+         * Parses a dismissal from an FCM flat string-keyed data map:
+         * `action` (must be `"dismiss"`), `v` (optional, must be `"1"` if present),
+         * `id`, `room`, `node`, `sig`. Also tolerates a JSON-encoded `tunn` field
+         * if present.
+         */
+        fun fromFcmData(data: Map<String, String>): PushAlertDismiss? {
+            if (data.isEmpty()) return null
+
+            val tunnJson = data["tunn"]
+            if (!tunnJson.isNullOrEmpty() && data["action"].isNullOrEmpty()) {
+                return fromJson(tunnJson)
+            }
+
+            val action = data["action"]
+            if (action != "dismiss") return null
+
+            val version = data["v"]
+            if (!version.isNullOrEmpty() && version != "1") {
+                return null
+            }
+
+            val id = data["id"]?.takeIf { it.isNotEmpty() } ?: return null
+            val room = data["room"]?.takeIf { it.isNotEmpty() } ?: return null
+            val node = data["node"]?.takeIf { it.isNotEmpty() } ?: return null
+            val sig = data["sig"]?.takeIf { it.isNotEmpty() } ?: return null
+
+            return PushAlertDismiss(
+                v = 1,
+                action = action,
+                id = id,
+                room = room,
+                node = node,
+                sig = sig,
+            )
+        }
+
+        fun fromJson(json: String): PushAlertDismiss? {
+            if (json.isBlank()) return null
+            val obj = runCatching { JSONObject(json) }.getOrNull() ?: return null
+            return fromJsonObject(obj)
+        }
+
+        fun fromJsonObject(obj: JSONObject): PushAlertDismiss? {
+            val action = obj.optNonNullString("action") ?: return null
+            if (action != "dismiss") return null
+
+            if (obj.has("v") && !obj.isNull("v")) {
+                val rawV = obj.get("v")
+                val validV = when (rawV) {
+                    is Number -> rawV.toInt() == 1 && rawV.toDouble() == 1.0
+                    is String -> rawV == "1"
+                    else -> false
+                }
+                if (!validV) return null
+            }
+
+            val id = obj.optNonNullString("id") ?: return null
+            val room = obj.optNonNullString("room") ?: return null
+            val node = obj.optNonNullString("node") ?: return null
+            val sig = obj.optNonNullString("sig") ?: return null
+
+            return PushAlertDismiss(
+                v = 1,
+                action = action,
+                id = id,
+                room = room,
+                node = node,
+                sig = sig,
+            )
+        }
+    }
+}
+
+/**
+ * Verified alert dismissal persisted in the encrypted local dismissed queue so
+ * the Flutter app can sync its Inbox and [TunnFirebaseMessagingService] can
+ * suppress out-of-order alerts for already-dismissed IDs.
+ */
+data class DismissedPushAlert(
+    val id: String,
+    val room: String,
+    val node: String,
+    val dismissedAt: String,
+) {
+    fun toWireMap(): Map<String, Any> = linkedMapOf(
+        "id" to id,
+        "room" to room,
+        "node" to node,
+        "dismissed_at" to dismissedAt,
+    )
+
+    fun toJson(): String = JSONObject()
+        .put("id", id)
+        .put("room", room)
+        .put("node", node)
+        .put("dismissed_at", dismissedAt)
+        .toString()
+
+    companion object {
+        fun from(
+            dismiss: PushAlertDismiss,
+            dismissedAtMillis: Long = System.currentTimeMillis(),
+        ): DismissedPushAlert = DismissedPushAlert(
+            id = dismiss.id,
+            room = dismiss.room,
+            node = dismiss.node,
+            dismissedAt = DeliveredPushAlert.formatTimestamp(dismissedAtMillis),
+        )
+
+        fun fromJson(raw: String): DismissedPushAlert? {
+            if (raw.isBlank()) return null
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val id = obj.optNonNullString("id")?.takeIf { it.isNotEmpty() } ?: return null
+            val room = obj.optNonNullString("room")?.takeIf { it.isNotEmpty() } ?: return null
+            val node = obj.optNonNullString("node")?.takeIf { it.isNotEmpty() } ?: return null
+            val dismissedAt = obj.optNonNullString("dismissed_at") ?: return null
+            return DismissedPushAlert(
+                id = id,
+                room = room,
+                node = node,
+                dismissedAt = dismissedAt,
+            )
+        }
+    }
+}
+
+/**
+ * Decrypted v1 alert payload (`{"v":1,"agent":{...},"snippet":"..."}`).
+ */
+data class PushAlertPayload(
+    val v: Int,
+    val agent: PushAlertAgent,
+    val snippet: String? = null,
+)
+
+/**
  * Agent metadata inside a decrypted v1 alert payload (`{"v":1,"agent":{...}}`).
  */
 data class PushAlertAgent(
@@ -315,6 +464,7 @@ data class PushAlertPresentation(
     val threadIdentifier: String,
     val target: Map<String, String>,
     val agent: PushAlertAgent,
+    val snippet: String? = null,
 )
 
 /**
@@ -335,6 +485,7 @@ data class DeliveredPushAlert(
     val cwd: String = "",
     val cwdLabel: String = "",
     val msg: String = "",
+    val snippet: String = "",
     val since: String = "",
     val receivedAt: String,
 ) {
@@ -352,6 +503,7 @@ data class DeliveredPushAlert(
         map["cwd"] = cwd
         map["cwd_label"] = cwdLabel
         map["msg"] = msg
+        map["snippet"] = snippet
         map["since"] = since
         map["received_at"] = receivedAt
         if (!kind.isNullOrEmpty()) {
@@ -372,6 +524,7 @@ data class DeliveredPushAlert(
         fun from(
             envelope: PushAlertEnvelope,
             agent: PushAlertAgent,
+            snippet: String = "",
             receivedAtMillis: Long = System.currentTimeMillis(),
         ): DeliveredPushAlert = DeliveredPushAlert(
             id = envelope.id,
@@ -387,6 +540,7 @@ data class DeliveredPushAlert(
             cwd = agent.cwd ?: "",
             cwdLabel = agent.cwdLabel ?: "",
             msg = agent.msg ?: "",
+            snippet = snippet,
             since = agent.since ?: "",
             receivedAt = formatTimestamp(receivedAtMillis),
         )
@@ -414,6 +568,7 @@ data class DeliveredPushAlert(
                 cwd = obj.optNonNullString("cwd") ?: "",
                 cwdLabel = obj.optNonNullString("cwd_label") ?: "",
                 msg = obj.optNonNullString("msg") ?: "",
+                snippet = obj.optNonNullString("snippet") ?: "",
                 since = obj.optNonNullString("since") ?: "",
                 receivedAt = receivedAt,
             )
@@ -470,8 +625,85 @@ data class DeliveredPushAlert(
 }
 
 private const val ALERT_DOMAIN_PREFIX = "tunn-alert-v1:"
+private const val ALERT_DISMISS_DOMAIN_PREFIX = "tunn-alert-dismiss-v1:"
+private const val MAX_ALERT_ID_BYTES = 64
 private val ALERT_DEK_INFO = "tunn-alert-dek-v1".toByteArray(Charsets.UTF_8)
 private const val WRAPPED_DEK_BYTE_LENGTH = 32 + 12 + 32 + 16 // ephPub(32) || nonce(12) || dek(32) || tag(16)
+
+/**
+ * Verifies a host-signed silent alert dismissal against the paired room and
+ * pinned node Ed25519 public key stored in [keychain].
+ */
+fun verifyAlertDismiss(
+    dismiss: PushAlertDismiss,
+    keychain: SharedPushKeychain,
+): Boolean {
+    if (dismiss.v != 1 ||
+        dismiss.action != "dismiss" ||
+        dismiss.room.isEmpty() ||
+        dismiss.node.isEmpty() ||
+        dismiss.id.isEmpty() ||
+        dismiss.id.toByteArray(Charsets.UTF_8).size > MAX_ALERT_ID_BYTES ||
+        dismiss.sig.isEmpty()
+    ) {
+        return false
+    }
+    if (dismiss.room != keychain.roomId) return false
+    val hostPubHex = keychain.nodes[dismiss.node] ?: return false
+    val hostPubBytes = hexDecode(hostPubHex, expectedBytes = 32) ?: return false
+    val hostPubKey = runCatching { Ed25519PublicKeyParameters(hostPubBytes, 0) }.getOrNull()
+        ?: return false
+    val sigBytes = decodeBase64(dismiss.sig) ?: return false
+    if (sigBytes.size != 64) return false
+
+    val sigMsg = "$ALERT_DISMISS_DOMAIN_PREFIX${dismiss.room}:${dismiss.id}"
+        .toByteArray(Charsets.UTF_8)
+    val verifier = Ed25519Signer()
+    verifier.init(false, hostPubKey)
+    verifier.update(sigMsg, 0, sigMsg.size)
+    return verifier.verifySignature(sigBytes)
+}
+
+/**
+ * Returns `true` if a delivered system notification carrying [notifId],
+ * [notifRoom], and [notifNode] matches [dismiss].
+ */
+fun deliveredNotificationMatchesDismiss(
+    notifId: String?,
+    notifRoom: String?,
+    notifNode: String?,
+    dismiss: PushAlertDismiss,
+): Boolean {
+    val id = nonEmpty(notifId) ?: return false
+    if (id != dismiss.id) return false
+    val room = nonEmpty(notifRoom)
+    if (room != null && room != dismiss.room) return false
+    val node = nonEmpty(notifNode)
+    if (node != null && node != dismiss.node) return false
+    return true
+}
+
+/**
+ * Returns `true` if a delivered system notification should be removed during
+ * room reconciliation: it belongs to [roomId] and one of [onlineNodes], and
+ * its alert ID is no longer in [activeAlertIds].
+ */
+fun deliveredNotificationShouldRemoveForRoomReconcile(
+    notifId: String?,
+    notifRoom: String?,
+    notifNode: String?,
+    roomId: String,
+    onlineNodes: Set<String>,
+    activeAlertIds: Set<String>,
+): Boolean {
+    if (roomId.isEmpty()) return false
+    val room = nonEmpty(notifRoom) ?: return false
+    if (room != roomId) return false
+    val node = nonEmpty(notifNode) ?: return false
+    if (!onlineNodes.contains(node)) return false
+    val alertId = nonEmpty(notifId) ?: return false
+    return !activeAlertIds.contains(alertId)
+}
 
 /**
  * Verifies and decrypts [envelope] using the keys in [keychain].
@@ -593,6 +825,12 @@ fun openAlert(
         since = agentObj.optNonNullString("since"),
     )
 
+    val payload = PushAlertPayload(
+        v = 1,
+        agent = agent,
+        snippet = nonEmpty(payloadObj.optNonNullString("snippet")),
+    )
+
     val title = if (!agent.app.isNullOrEmpty()) {
         "${envelope.node} · ${agent.app}"
     } else {
@@ -606,18 +844,37 @@ fun openAlert(
         else -> if (agent.state == "error") "Error" else "Needs attention"
     }
 
-    val body = nonEmpty(agent.msg)
-        ?: nonEmpty(agent.title)
-        ?: nonEmpty(agent.workspace)
-        ?: ""
+    val snippet = nonEmpty(payload.snippet?.trim())
+
+    val body = if (snippet != null) {
+        val msg = nonEmpty(agent.msg)
+        if (msg != null) {
+            if (snippet.contains(msg, ignoreCase = true)) {
+                snippet
+            } else {
+                "$msg\n$snippet"
+            }
+        } else {
+            snippet
+        }
+    } else {
+        nonEmpty(agent.msg)
+            ?: nonEmpty(agent.title)
+            ?: nonEmpty(agent.workspace)
+            ?: ""
+    }
 
     val threadIdentifier = "${envelope.node}:${agent.tab}"
     val target = linkedMapOf(
+        "id" to envelope.id,
         "node" to envelope.node,
         "tab" to agent.tab,
         "state" to agent.state,
         "since" to (agent.since ?: ""),
     )
+    if (snippet != null) {
+        target["snippet"] = snippet
+    }
 
     return PushAlertPresentation(
         title = title,
@@ -626,6 +883,7 @@ fun openAlert(
         threadIdentifier = threadIdentifier,
         target = target,
         agent = agent,
+        snippet = snippet,
     )
 }
 

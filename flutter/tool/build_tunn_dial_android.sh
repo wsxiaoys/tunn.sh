@@ -3,7 +3,7 @@
 # proxy engine (libtunn.so) for Android ABIs (arm64-v8a + x86_64) into
 # flutter/android/app/src/main/jniLibs/<abi>/libtunn.so.
 #
-# Checks both the 15 exported tunn_* C symbols and 16KB ELF LOAD alignment
+# Checks both the 16 exported tunn_* C symbols and 16KB ELF LOAD alignment
 # required by Google Play.
 set -eu
 
@@ -33,7 +33,7 @@ toolchain="$ndk/toolchains/llvm/prebuilt/$host_tag/bin"
 api_level="${ANDROID_API_LEVEL:-24}"
 abis="${ANDROID_ABIS:-arm64-v8a x86_64}"
 
-want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_probe tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
 
 cd "$root"
 
@@ -56,7 +56,7 @@ build_abi() {
     go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$so" ./cmd/libtunn
   rm -f "$dest/libtunn.h"
 
-  # Check all 15 exported C symbols.
+  # Check all 16 exported C symbols.
   defined="$("$toolchain/llvm-nm" -D --defined-only "$so")"
   missing=""
   for sym in $want_symbols; do
@@ -75,7 +75,7 @@ build_abi() {
     exit 1
   fi
 
-  echo "checked: $so (15 symbols, 16KB aligned, $(du -h "$so" | cut -f1))"
+  echo "checked: $so (16 symbols, 16KB aligned, $(du -h "$so" | cut -f1))"
 }
 
 for abi in $abis; do
