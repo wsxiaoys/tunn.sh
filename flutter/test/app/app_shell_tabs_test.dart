@@ -9,6 +9,8 @@ import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/push/domain/push_service.dart';
+import 'package:conduit/features/push/presentation/live_activity_controller.dart';
 import 'package:conduit/features/room/data/inbox_repository.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/inbox_repository.dart';
@@ -21,7 +23,37 @@ import 'package:conduit/features/terminal/presentation/terminal_workspace_contro
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../features/push/push_controller_test.dart';
 import '../support/test_doubles.dart';
+
+class _NoopPushRelayClient implements PushRelayClient {
+  @override
+  Future<void> registerToken({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String platform = 'ios',
+    required String env,
+    required String token,
+  }) async {}
+
+  @override
+  Future<void> unregister({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) async {}
+
+  @override
+  Future<void> registerLiveActivity({
+    required RoomIdentity identity,
+    required RelayConfig relay,
+    required bool enabled,
+    String? platform,
+    String? env,
+    String? startToken,
+    String? updateToken,
+    bool clearUpdateToken = false,
+  }) async {}
+}
 
 class _FakeWatchHandle implements RoomWatchHandle {
   final StreamController<String> controller = StreamController<String>();
@@ -65,24 +97,30 @@ void main() {
     required RoomController controller,
     required InboxRepository inboxRepo,
     RoomWatchSource? roomWatch,
+    AppLockController? lockController,
+    LiveActivityController? liveActivityController,
   }) async {
     final workspace = TerminalWorkspaceController(
       NoNetworkTerminalRepository(),
     );
     addTearDown(workspace.dispose);
-    final lockController = AppLockController(AlwaysAuthenticates());
-    await lockController.unlock();
+    final effectiveLock =
+        lockController ?? AppLockController(AlwaysAuthenticates());
+    if (lockController == null) {
+      await effectiveLock.unlock();
+    }
     return MaterialApp(
       home: AppShell(
         roomController: controller,
         terminalRepository: NoNetworkTerminalRepository(),
         workspaceController: workspace,
         themeController: ThemeController(InMemoryThemePreferences()),
-        lockController: lockController,
+        lockController: effectiveLock,
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),
         inboxRepository: inboxRepo,
         roomWatch: roomWatch,
+        liveActivityController: liveActivityController,
         clock: () => DateTime.utc(2026, 12, 5, 12),
       ),
     );
@@ -622,4 +660,230 @@ void main() {
       expect(tester.getSize(navBarFinder).height, 60);
     },
   );
+
+  group('transient Inbox All filter', () {
+    Future<({RoomController controller, InboxRepository inboxRepo})>
+    seedReadInbox() async {
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
+      await inboxRepo.save('ab12', [
+        InboxEntry(
+          id: 'workstation-a:p-done:done:2026-12-05T11:55:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-done',
+          alertState: AgentState.done,
+          title: 'build-green',
+          since: '2026-12-05T11:55:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 55),
+          status: InboxItemStatus.read,
+        ),
+      ]);
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [
+              RoomNode(
+                name: 'workstation-a',
+                online: true,
+                agents: [
+                  RoomAgent(
+                    tab: 'p-done',
+                    title: 'build-green',
+                    status: AgentStatus(state: AgentState.done),
+                    since: '2026-12-05T11:55:00Z',
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+      addTearDown(controller.dispose);
+      return (controller: controller, inboxRepo: inboxRepo);
+    }
+
+    bool isFilterSelected(WidgetTester tester, String key) {
+      final semantics = tester.widget<Semantics>(
+        find
+            .ancestor(
+              of: find.byKey(ValueKey(key)),
+              matching: find.byType(Semantics),
+            )
+            .first,
+      );
+      return semantics.properties.selected ?? false;
+    }
+
+    void expectOnUnread(WidgetTester tester) {
+      expect(isFilterSelected(tester, 'inbox-filter-unread'), isTrue);
+      expect(isFilterSelected(tester, 'inbox-filter-all'), isFalse);
+      expect(find.text('All caught up'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsNothing,
+      );
+    }
+
+    void expectOnAll(WidgetTester tester) {
+      expect(isFilterSelected(tester, 'inbox-filter-unread'), isFalse);
+      expect(isFilterSelected(tester, 'inbox-filter-all'), isTrue);
+      expect(find.text('All caught up'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsOneWidget,
+      );
+    }
+
+    testWidgets(
+      'switching Inbox All -> Room -> Inbox and re-tapping Inbox tab both reset to Unread',
+      (tester) async {
+        final seeded = await seedReadInbox();
+        await tester.pumpWidget(
+          await buildShell(
+            controller: seeded.controller,
+            inboxRepo: seeded.inboxRepo,
+          ),
+        );
+        await settle(tester);
+
+        expectOnUnread(tester);
+
+        // Switch to All, then Room, then back to Inbox -> resets to Unread.
+        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+        await settle(tester);
+        expectOnAll(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+        await settle(tester);
+        expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+        await settle(tester);
+        expectOnUnread(tester);
+
+        // Switch to All, then re-tap active Inbox bottom nav tab -> resets to Unread.
+        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+        await settle(tester);
+        expectOnAll(tester);
+
+        await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+        await settle(tester);
+        expectOnUnread(tester);
+      },
+    );
+
+    testWidgets(
+      'opening a terminal from an item in All and popping back preserves All',
+      (tester) async {
+        final seeded = await seedReadInbox();
+        await tester.pumpWidget(
+          await buildShell(
+            controller: seeded.controller,
+            inboxRepo: seeded.inboxRepo,
+          ),
+        );
+        await settle(tester);
+
+        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+        await settle(tester);
+        expectOnAll(tester);
+
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+        expectOnAll(tester);
+      },
+    );
+
+    testWidgets(
+      'deep link tunn://inbox resets All to Unread both on Inbox and from Terminal opened from All',
+      (tester) async {
+        final seeded = await seedReadInbox();
+        final pushService = FakePushService();
+        addTearDown(pushService.dispose);
+        final liveActivityController = LiveActivityController(
+          pushService: pushService,
+          relayClient: _NoopPushRelayClient(),
+          roomController: seeded.controller,
+          kvStore: MemoryKvStore(),
+        );
+        addTearDown(liveActivityController.dispose);
+
+        await tester.pumpWidget(
+          await buildShell(
+            controller: seeded.controller,
+            inboxRepo: seeded.inboxRepo,
+            liveActivityController: liveActivityController,
+          ),
+        );
+        await settle(tester);
+
+        // 1. Deep link while on Inbox All resets to Unread.
+        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+        await settle(tester);
+        expectOnAll(tester);
+
+        pushService.deepLinkController.add(tunnInboxDeepLink);
+        await settle(tester);
+        expectOnUnread(tester);
+
+        // 2. Deep link while in Terminal opened from All pops Terminal and lands on Unread.
+        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+        await settle(tester);
+        expectOnAll(tester);
+
+        await tester.tap(
+          find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        );
+        await settle(tester);
+        expect(find.byType(TerminalPage), findsOneWidget);
+
+        pushService.deepLinkController.add(tunnInboxDeepLink);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(TerminalPage), findsNothing);
+        expectOnUnread(tester);
+      },
+    );
+
+    testWidgets(
+      'locking and unlocking the app while on All resets to Unread',
+      (tester) async {
+        final seeded = await seedReadInbox();
+        final lockController = AppLockController(AlwaysAuthenticates());
+        await lockController.unlock();
+
+        await tester.pumpWidget(
+          await buildShell(
+            controller: seeded.controller,
+            inboxRepo: seeded.inboxRepo,
+            lockController: lockController,
+          ),
+        );
+        await settle(tester);
+
+        await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+        await settle(tester);
+        expectOnAll(tester);
+
+        lockController.lock();
+        await tester.pump();
+        // Reset already happened on lock so unlocking lands directly on Unread.
+        expectOnUnread(tester);
+
+        await lockController.unlock();
+        await settle(tester);
+        expectOnUnread(tester);
+      },
+    );
+  });
 }

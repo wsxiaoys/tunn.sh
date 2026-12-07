@@ -576,6 +576,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (!widget.lockController.isUnlocked) {
       _alertController.suspendForBackground(widget.roomController.room);
       _inboxCoordinator.markRoomSnapshotStale();
+      _navigationCoordinator.resetInboxFilter();
     } else {
       unawaited(_inboxCoordinator.drainDeliveredAlerts());
       _navigationCoordinator.flushPendingPushTap();
@@ -610,6 +611,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _lastRoomStatus != RoomStatus.needsSetup &&
         status == RoomStatus.needsSetup) {
       _composeDraftStore.clear().ignore();
+      _navigationCoordinator.resetInboxFilter();
     }
     _lastRoomStatus = status;
     _syncBrowserNodes();
@@ -929,6 +931,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           : () => unawaited(push.openSystemSettings()),
       onDismissPushDeniedHint: push?.dismissDeniedHint,
       clock: widget.clock,
+      filter: _navigationCoordinator.inboxFilter,
+      onFilterChanged: _navigationCoordinator.setInboxFilter,
     );
     if (push == null) {
       return buildPage(showDeniedHint: false);

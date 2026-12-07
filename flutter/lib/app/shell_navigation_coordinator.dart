@@ -6,6 +6,7 @@ import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
 import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
+import 'package:conduit/features/room/domain/inbox.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -56,6 +57,7 @@ class ShellNavigationCoordinator extends ChangeNotifier {
   final Duration _tabJumpTimeout;
 
   int _selectedTab = 0;
+  InboxFilter _inboxFilter = InboxFilter.unread;
   bool _pendingBrowserHubFocus = false;
   bool _preparingTerminalSession = false;
   PushTapPayload? _pendingPushTap;
@@ -77,6 +79,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
 
   /// Currently selected bottom-bar tab index (`0` Inbox, `1` Room, `2` Browser).
   int get selectedTab => _selectedTab;
+
+  /// Transient Inbox filter tab (always resets to [InboxFilter.unread] on
+  /// shell navigation).
+  InboxFilter get inboxFilter => _inboxFilter;
 
   /// Whether the Browser Hub should focus its address bar on next frame.
   bool get pendingBrowserHubFocus => _pendingBrowserHubFocus;
@@ -102,10 +108,28 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     _latencyTracker = latencyTracker;
   }
 
+  /// Updates the transient Inbox filter (`Unread` vs `All`).
+  void setInboxFilter(InboxFilter filter) {
+    if (_disposed || _inboxFilter == filter) return;
+    _inboxFilter = filter;
+    notifyListeners();
+  }
+
+  /// Resets the transient Inbox filter back to [InboxFilter.unread].
+  void resetInboxFilter() => setInboxFilter(InboxFilter.unread);
+
   /// Selects a bottom-bar tab (`0` Inbox, `1` Room, `2` Browser).
   void selectTab(int index) {
-    if (_disposed || _selectedTab == index) return;
+    if (_disposed) return;
+    if (_selectedTab == index) {
+      if (index == 0 && _inboxFilter != InboxFilter.unread) {
+        _inboxFilter = InboxFilter.unread;
+        notifyListeners();
+      }
+      return;
+    }
     _selectedTab = index;
+    _inboxFilter = InboxFilter.unread;
     if (index == 0) {
       _alertController.dismiss();
     }
@@ -133,6 +157,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
       _selectedTab = 2;
       changed = true;
     }
+    if (_inboxFilter != InboxFilter.unread) {
+      _inboxFilter = InboxFilter.unread;
+      changed = true;
+    }
     if (changed) {
       notifyListeners();
     }
@@ -144,8 +172,16 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     if (_disposed) return;
     _speculativePushTarget = null;
     _popToRoot();
+    var changed = false;
     if (_selectedTab != 0) {
       _selectedTab = 0;
+      changed = true;
+    }
+    if (_inboxFilter != InboxFilter.unread) {
+      _inboxFilter = InboxFilter.unread;
+      changed = true;
+    }
+    if (changed) {
       notifyListeners();
     }
   }
