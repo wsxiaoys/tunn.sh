@@ -653,7 +653,7 @@ func TestRenderSchtasksXML(t *testing.T) {
 		`<UserId>S-1-5-21-100-200-300-1001</UserId>`,
 		`<LogonType>InteractiveToken</LogonType>`,
 		`<RunLevel>LeastPrivilege</RunLevel>`,
-		`<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`,
+		`<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>`,
 		`<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>`,
 		`<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>`,
 		`<AllowHardTerminate>true</AllowHardTerminate>`,
@@ -706,7 +706,31 @@ func TestRenderSchtasksXMLQuotesAndEscapes(t *testing.T) {
 	}
 }
 
+func TestRenderSchtasksXMLUnicodeAndEmptyArg(t *testing.T) {
+	spec := Spec{
+		Description: "tunn web — 日本語 🚀",
+		UnitName:    "tunn-web",
+		Argv:        []string{`C:\Users\José\tunn.exe`, "_web", "--empty", "", "--log", `C:\Users\日本語\🚀\web.log`},
+	}
+	raw := RenderSchtasksXML(spec, "S-1-5-21-1")
+	xml := decodeUTF16LEBOM(t, raw)
+
+	for _, want := range []string{
+		`<Description>tunn web — 日本語 🚀</Description>`,
+		`<Command>C:\Users\José\tunn.exe</Command>`,
+		`<Arguments>_web --empty &#34;&#34; --log C:\Users\日本語\🚀\web.log</Arguments>`,
+	} {
+		if !strings.Contains(xml, want) {
+			t.Errorf("schtasks XML missing %q:\n%s", want, xml)
+		}
+	}
+}
+
 func TestInstallSchtasks(t *testing.T) {
+	prevWait := schtasksStopWait
+	schtasksStopWait = 0
+	t.Cleanup(func() { schtasksStopWait = prevWait })
+
 	t.Run("first install", func(t *testing.T) {
 		stateDir := t.TempDir()
 		run := &fakeRun{}
@@ -786,6 +810,7 @@ func TestUninstallSchtasks(t *testing.T) {
 		}
 		wantCalls := []string{
 			"schtasks /?",
+			"schtasks /Query /TN tunn-web",
 			"schtasks /End /TN tunn-web",
 			"schtasks /Delete /TN tunn-web /F",
 		}
@@ -795,6 +820,29 @@ func TestUninstallSchtasks(t *testing.T) {
 		wantActions := []string{"deleted scheduled task tunn-web", "removed " + path}
 		if !reflect.DeepEqual(actions, wantActions) {
 			t.Errorf("actions = %v, want %v", actions, wantActions)
+		}
+		if FileExists(path) {
+			t.Error("XML file still present")
+		}
+	})
+
+	t.Run("task already deleted in scheduler", func(t *testing.T) {
+		stateDir := t.TempDir()
+		path := TaskXMLPath(stateDir, "tunn-web")
+		if err := os.WriteFile(path, []byte("xml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run := &fakeRun{fail: map[string]error{"schtasks /Query /TN tunn-web": os.ErrNotExist}}
+		actions, err := UninstallSchtasks(stateDir, "tunn-web", run.run)
+		if err != nil {
+			t.Fatalf("UninstallSchtasks: %v", err)
+		}
+		wantCalls := []string{"schtasks /?", "schtasks /Query /TN tunn-web"}
+		if !reflect.DeepEqual(run.calls, wantCalls) {
+			t.Errorf("calls = %v, want %v", run.calls, wantCalls)
+		}
+		if want := []string{"removed " + path}; !reflect.DeepEqual(actions, want) {
+			t.Errorf("actions = %v, want %v", actions, want)
 		}
 		if FileExists(path) {
 			t.Error("XML file still present")

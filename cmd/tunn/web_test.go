@@ -425,7 +425,7 @@ func TestStatusHumanIncludesWeb(t *testing.T) {
 // path).
 func TestWebDaemonServesPACAndSignal(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("tunn web is Unix-only")
+		t.Skip("uses a #!/bin/sh fake ssh script")
 	}
 	statusEnv(t)
 

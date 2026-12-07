@@ -8,12 +8,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf16"
 )
 
+// schtasksStopWait is how long InstallSchtasks waits after `schtasks /End`
+// succeeds so the previous instance can exit and release its TCP port before
+// the replacement task starts. A var so tests do not sleep.
+var schtasksStopWait = 250 * time.Millisecond
+
 // TaskXMLPath is the Task Scheduler XML file persisted in stateDir for
-// taskName. Its presence is also how `tunn status` detects an installed
-// Windows scheduled task without shelling out to schtasks.
+// taskName. Its presence lets `tunn web off` and status checks detect an
+// installed Windows scheduled task without shelling out to schtasks.
 func TaskXMLPath(stateDir, taskName string) string {
 	return filepath.Join(stateDir, taskName+".task.xml")
 }
@@ -67,7 +73,7 @@ func RenderSchtasksXML(spec Spec, userID string) []byte {
 	b.WriteString("    </Principal>\r\n")
 	b.WriteString("  </Principals>\r\n")
 	b.WriteString("  <Settings>\r\n")
-	b.WriteString("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+	b.WriteString("    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>\r\n")
 	b.WriteString("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
 	b.WriteString("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
 	b.WriteString("    <AllowHardTerminate>true</AllowHardTerminate>\r\n")
@@ -118,7 +124,11 @@ func InstallSchtasks(stateDir, userID string, spec Spec, opt Options) (string, e
 		return "", err
 	}
 	// Best-effort stop any running instance before replacing and starting.
-	_, _ = opt.Run("schtasks", "/End", "/TN", spec.UnitName)
+	// When /End succeeds, wait briefly for the old process to exit and release
+	// its TCP port before launching the replacement.
+	if _, err := opt.Run("schtasks", "/End", "/TN", spec.UnitName); err == nil && schtasksStopWait > 0 {
+		time.Sleep(schtasksStopWait)
+	}
 	if err := verb(opt.Run, "schtasks", "/Create", "/TN", spec.UnitName, "/XML", path, "/F"); err != nil {
 		return path, err
 	}
@@ -138,11 +148,13 @@ func UninstallSchtasks(stateDir, taskName string, run Runner) ([]string, error) 
 	}
 	var actions []string
 	if SchtasksReachable(run) {
-		_, _ = run("schtasks", "/End", "/TN", taskName)
-		if err := verb(run, "schtasks", "/Delete", "/TN", taskName, "/F"); err != nil {
-			return actions, err
+		if _, qerr := run("schtasks", "/Query", "/TN", taskName); qerr == nil {
+			_, _ = run("schtasks", "/End", "/TN", taskName)
+			if err := verb(run, "schtasks", "/Delete", "/TN", taskName, "/F"); err != nil {
+				return actions, err
+			}
+			actions = append(actions, "deleted scheduled task "+taskName)
 		}
-		actions = append(actions, "deleted scheduled task "+taskName)
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return actions, err
