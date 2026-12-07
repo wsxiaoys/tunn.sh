@@ -173,9 +173,9 @@ release run, not to every PR that happens to touch the client: the export count 
 the **archived** binary (`xcrun dyld_info -exports`) and the `App Icon and Launch
 Image Assets Validation` block. *Releasing* below is where that machinery runs.
 
-**The transport is not a verdict.** `ssh tunn.sh+laptop` fails for
+**The transport is not a verdict.** `ssh laptop.tunn` fails for
 seconds-to-minutes while the node re-registers on the relay
-(`no path to tunn.sh+laptop`), and a failed *dial* never says anything about the
+(`no path to laptop.tunn`), and a failed *dial* never says anything about the
 tree. A step that must reach the Mac retries the transport; it does not report a
 failed gate.
 

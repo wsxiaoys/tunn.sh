@@ -284,7 +284,7 @@ func runWebDaemon(args []string, stderr io.Writer) int {
 // when ctx is cancelled (SIGINT/SIGTERM). It is factored out of runWebDaemon so
 // a test can drive the whole lifecycle in-process.
 func serveWeb(ctx context.Context, cfg webDaemonConfig, stderr io.Writer) int {
-	srv, err := webStartProxy(webproxy.Config{Addr: cfg.Addr, Relay: cfg.Relay, Log: cfg.Log})
+	srv, err := webStartProxy(webproxy.Config{Addr: cfg.Addr, Log: cfg.Log})
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: _web:", err)
 		return exitErr

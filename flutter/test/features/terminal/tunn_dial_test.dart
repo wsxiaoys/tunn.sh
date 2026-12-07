@@ -239,7 +239,18 @@ void main() {
       expect(tunnTargetForHost('a.b.tunn'), isNull);
       expect(tunnTargetForHost('gpu.tunn.tunn'), isNull);
       expect(tunnTargetForHost('my gpu.tunn'), isNull);
+      expect(tunnTargetForHost('-gpu.tunn'), isNull);
+      expect(tunnTargetForHost('gpu-.tunn'), isNull);
+      expect(tunnTargetForHost('foo@bar.tunn'), isNull);
+      expect(tunnTargetForHost('${'a' * 33}.tunn'), isNull);
       expect(tunnTargetForHost(''), isNull);
+    });
+
+    test('accepts boundary valid single-label names', () {
+      expect(tunnTargetForHost('a.tunn')?.target, 'a.tunn');
+      expect(tunnTargetForHost('gpu-1.tunn')?.target, 'gpu-1.tunn');
+      final maxLabel = 'a' * 32;
+      expect(tunnTargetForHost('$maxLabel.tunn')?.target, '$maxLabel.tunn');
     });
 
     test('explicit relayHost overrides the default relay', () {
