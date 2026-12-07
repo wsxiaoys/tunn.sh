@@ -12,7 +12,7 @@ import 'package:conduit/features/room/domain/inbox_repository.dart';
 class KvInboxRepository implements InboxRepository {
   const KvInboxRepository(this._storage);
 
-  static const String storageKey = 'tunn.inbox.v2';
+  static const String storageKey = 'tunn.inbox.v3';
 
   final KvStore _storage;
 

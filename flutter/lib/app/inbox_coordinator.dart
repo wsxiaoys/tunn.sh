@@ -12,7 +12,7 @@ import 'package:flutter/foundation.dart';
 /// [InboxRepository], reconciling live [RoomInfo] snapshots, draining
 /// background iOS `NotificationService` alerts via [PushController],
 /// auto-reading entries for actively viewed terminal tabs, and handling manual
-/// read/unread/archive actions.
+/// read/unread actions.
 class InboxCoordinator extends ChangeNotifier {
   InboxCoordinator({
     required this._roomController,
@@ -192,18 +192,46 @@ class InboxCoordinator extends ChangeNotifier {
       }
       if (!_sameEntries(next, _entries)) {
         _apply(currentRoom.room, next);
+        maybeAutoReadViewedTab();
       }
     } finally {
       _drainingDeliveredAlerts = false;
     }
   }
 
-  /// Marks [item] as `read`.
+  /// Marks [item] as `read` when [InboxProjectionItem.canMarkRead] is true.
   void markRead(InboxProjectionItem item) {
+    if (_disposed || !item.canMarkRead) return;
+    final room = _roomController.room;
+    if (room == null || room.room.isEmpty) return;
+    final next = markInboxEntryRead(_entries, item.entry.id, now: _clock());
+    if (_sameEntries(next, _entries)) return;
+    _apply(room.room, next);
+  }
+
+  /// Marks [item] as `read` when opened in the terminal (including live
+  /// `blocked` items, so they auto-clear cleanly once the watcher delivers
+  /// `working` even if the user navigates back first).
+  void markOpened(InboxProjectionItem item) {
     if (_disposed) return;
     final room = _roomController.room;
     if (room == null || room.room.isEmpty) return;
     final next = markInboxEntryRead(_entries, item.entry.id, now: _clock());
+    if (_sameEntries(next, _entries)) return;
+    _apply(room.room, next);
+  }
+
+  /// Marks all `unread` entries for `(nodeName, tab)` as `read`.
+  void markTabRead({required String nodeName, required String tab}) {
+    if (_disposed || nodeName.isEmpty || tab.isEmpty) return;
+    final room = _roomController.room;
+    if (room == null || room.room.isEmpty) return;
+    final next = markTabInboxEntriesRead(
+      _entries,
+      nodeName: nodeName,
+      tab: tab,
+      now: _clock(),
+    );
     if (_sameEntries(next, _entries)) return;
     _apply(room.room, next);
   }
@@ -218,48 +246,21 @@ class InboxCoordinator extends ChangeNotifier {
     _apply(room.room, next);
   }
 
-  /// Archives [item] when [InboxProjectionItem.canArchive] is true.
-  void archive(InboxProjectionItem item) {
-    if (_disposed || !item.canArchive) return;
-    final room = _roomController.room;
-    if (room == null || room.room.isEmpty) return;
-    final next = archiveInboxEntry(_entries, item.entry.id, now: _clock());
-    if (_sameEntries(next, _entries)) return;
-    _apply(room.room, next);
-  }
-
-  /// Restores an archived [item] back to Inbox (`read` by default, or `unread`
-  /// when [asUnread] is true).
-  void unarchive(InboxProjectionItem item, {bool asUnread = false}) {
-    if (_disposed) return;
-    final room = _roomController.room;
-    if (room == null || room.room.isEmpty) return;
-    final next = unarchiveInboxEntry(
-      _entries,
-      item.entry.id,
-      asUnread: asUnread,
-      now: _clock(),
-    );
-    if (_sameEntries(next, _entries)) return;
-    _apply(room.room, next);
-  }
-
-  /// Marks all `unread` entries as `read`.
+  /// Marks all `unread` entries except live `blocked` alerts as `read`.
   void markAllRead() {
     if (_disposed) return;
     final room = _roomController.room;
     if (room == null || room.room.isEmpty) return;
-    final next = markAllInboxRead(_entries, now: _clock());
-    if (_sameEntries(next, _entries)) return;
-    _apply(room.room, next);
-  }
-
-  /// Archives all entries that are both `read` and resolved.
-  void archiveReadResolved() {
-    if (_disposed) return;
-    final room = _roomController.room;
-    if (room == null || room.room.isEmpty) return;
-    final next = archiveReadResolvedInboxEntries(_entries, now: _clock());
+    final projection = projectInbox(room, _entries);
+    final liveBlockedIds = <String>{
+      for (final item in projection.unreadItems)
+        if (item.isLiveBlocked) item.entry.id,
+    };
+    final next = markAllInboxRead(
+      _entries,
+      now: _clock(),
+      skipIds: liveBlockedIds,
+    );
     if (_sameEntries(next, _entries)) return;
     _apply(room.room, next);
   }

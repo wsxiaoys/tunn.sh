@@ -185,41 +185,104 @@ void main() {
       );
       expect(oldEntry.resolvedAt, baseNow);
 
-      // Manual markRead / markUnread / archive (blocked cannot archive).
+      // Manual markRead / markUnread / markAllRead / markOpened / markTabRead.
       final proj = coordinator.project(room);
-      final blkItem = proj.inboxItems.firstWhere((i) => i.entry.tab == 'tab-blk');
-      final errItem = proj.inboxItems.firstWhere((i) => i.entry.tab == 'tab-err');
+      final blkItem = proj.allItems.firstWhere((i) => i.entry.tab == 'tab-blk');
+      final errItem = proj.allItems.firstWhere((i) => i.entry.tab == 'tab-err');
+      final oldItem = proj.allItems.firstWhere((i) => i.entry.tab == 'tab-old');
 
-      coordinator.archive(blkItem);
+      // markRead refuses live blocked (!item.canMarkRead).
+      coordinator.markRead(blkItem);
       expect(
         coordinator.entries.firstWhere((e) => e.tab == 'tab-blk').status,
         InboxItemStatus.unread,
       );
 
+      // markAllRead skips live blocked and marks tab-err read.
       coordinator.markAllRead();
-      // Live read blocked still counts toward badge!
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-blk').status,
+        InboxItemStatus.unread,
+      );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-err').status,
+        InboxItemStatus.read,
+      );
       expect(coordinator.badgeCount, 1);
 
-      coordinator.archiveReadResolved();
+      // markUnread restores tab-old and tab-err to unread.
+      coordinator.markUnread(oldItem);
+      coordinator.markUnread(errItem);
       expect(
         coordinator.entries.firstWhere((e) => e.tab == 'tab-old').status,
-        InboxItemStatus.archived,
+        InboxItemStatus.unread,
       );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-err').status,
+        InboxItemStatus.unread,
+      );
+      expect(coordinator.badgeCount, 3);
 
-      coordinator.unarchive(
-        coordinator.project(room).archivedItems.single,
-        asUnread: true,
+      // markTabRead marks only the specified (nodeName, tab).
+      coordinator.markTabRead(nodeName: 'workstation-a', tab: 'tab-err');
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-err').status,
+        InboxItemStatus.read,
       );
       expect(
         coordinator.entries.firstWhere((e) => e.tab == 'tab-old').status,
         InboxItemStatus.unread,
       );
 
-      coordinator.archive(errItem);
+      // markOpened marks live blocked as read, yet it stays in Unread & badge
+      // until resolved.
+      coordinator.markOpened(blkItem);
       expect(
-        coordinator.entries.firstWhere((e) => e.tab == 'tab-err').status,
-        InboxItemStatus.archived,
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-blk').status,
+        InboxItemStatus.read,
       );
+      expect(
+        coordinator.project(room).unreadItems.any((i) => i.entry.tab == 'tab-blk'),
+        isTrue,
+      );
+
+      // When watcher moves tab-blk to working, it auto-clears from Unread.
+      roomController.applyWatchedRoom(
+        const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-blk',
+                  title: 'Approve tool',
+                  status: AgentStatus(state: AgentState.working),
+                  since: '2026-12-06T12:01:00Z',
+                ),
+                RoomAgent(
+                  tab: 'tab-err',
+                  title: 'Tests failed',
+                  status: AgentStatus(state: AgentState.error),
+                  since: '2026-12-06T11:58:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      coordinator.sync();
+      expect(
+        coordinator
+            .project(roomController.room!)
+            .unreadItems
+            .map((i) => i.entry.tab)
+            .toList(),
+        ['tab-old'],
+      );
+      expect(coordinator.badgeCount, 1);
 
       // Disconnect -> needsSetup clears in-memory entries.
       await roomController.disconnect();
@@ -322,6 +385,111 @@ void main() {
       expect(bg.status, InboxItemStatus.unread);
       expect(bg.resolvedAt, baseNow);
       expect(await repo.load('room-1'), hasLength(2));
+    });
+
+    test('drainDeliveredAlerts auto-marks drained alerts read when terminal is actively viewing that tab', () async {
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+      const room = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-viewed',
+                title: 'Viewed tab',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:59:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(info: room),
+      );
+      await roomController.init();
+
+      final auxSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab-viewed', title: 'Viewed tab', active: true),
+            TerminalTab(id: 'tab-other', title: 'Other tab'),
+          ],
+        ),
+      );
+      final workspace = TerminalWorkspaceController(
+        _SingleSessionTerminalRepo(auxSession),
+      );
+      addTearDown(workspace.dispose);
+      final session = workspace.open(roomController.hostFor(room.nodes.single));
+      await session.connect();
+      await Future<void>.delayed(Duration.zero);
+
+      final pushService = FakePushService(
+        deliveredAlerts: [
+          DeliveredPushAlert(
+            id: 'env-viewed',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-viewed',
+            state: 'done',
+            title: 'Viewed tab',
+            since: '2026-12-06T11:50:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 50, 2),
+          ),
+          DeliveredPushAlert(
+            id: 'env-other',
+            room: 'room-1',
+            node: 'workstation-a',
+            tab: 'tab-other',
+            state: 'error',
+            title: 'Other tab',
+            since: '2026-12-06T11:51:00Z',
+            receivedAt: DateTime.utc(2026, 12, 6, 11, 51, 2),
+          ),
+        ],
+      );
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => true,
+        repository: repo,
+        pushController: pushController,
+        clock: () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(coordinator.entries, hasLength(2));
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-viewed').status,
+        InboxItemStatus.read,
+      );
+      expect(
+        coordinator.entries.firstWhere((e) => e.tab == 'tab-other').status,
+        InboxItemStatus.unread,
+      );
+      expect(coordinator.badgeCount, 1);
     });
 
     test('maybeAutoReadViewedTab marks unread entries for active tab read only when terminal is actively viewed', () async {

@@ -115,21 +115,29 @@ void main() {
       final projection = projectInbox(room, entries);
 
       expect(
-        projection.inboxItems
+        projection.unreadItems
             .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
             .toList(),
         ['workstation-a:t-blk', 'workstation-a:t-err', 'workstation-a:t-done'],
       );
+      expect(
+        projection.allItems
+            .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
+            .toList(),
+        ['workstation-a:t-done', 'workstation-a:t-err', 'workstation-a:t-blk'],
+      );
       expect(projection.unreadCount, 3);
       expect(projection.badgeCount, 3);
+      expect(projection.hasMarkableUnreadItems, isTrue);
       expect(projection.workingCount, 1);
       expect(projection.idleCount, 2);
-      expect(projection.inboxItems.first.canArchive, isFalse);
-      expect(projection.inboxItems[1].canArchive, isTrue);
-      expect(projection.inboxItems[2].canArchive, isTrue);
+      expect(projection.unreadItems.first.canMarkRead, isFalse);
+      expect(projection.unreadItems.first.isLiveBlocked, isTrue);
+      expect(projection.unreadItems[1].canMarkRead, isTrue);
+      expect(projection.unreadItems[2].canMarkRead, isTrue);
     });
 
-    test('orders live blocked oldest-first, error newest-first, done newest-first, resolved newest-receivedAt-first', () {
+    test('orders Unread by urgency and All chronologically newest-first', () {
       const room = RoomInfo(
         room: 'room-1',
         self: 'dev',
@@ -220,7 +228,7 @@ void main() {
       final projection = projectInbox(room, entries);
 
       expect(
-        projection.inboxItems
+        projection.unreadItems
             .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
             .toList(),
         [
@@ -237,9 +245,29 @@ void main() {
           'devbox:r-old',
         ],
       );
+      // All tab is sorted chronologically newest-first (by parsed `since` when
+      // non-empty else `receivedAt`).
+      expect(
+        projection.allItems
+            .map((e) => '${e.entry.nodeName}:${e.entry.tab}')
+            .toList(),
+        [
+          'alpha:d-empty-since', // receivedAt 12:00:00Z
+          'zebra:e-new', // since 12:00:00Z
+          'zebra:d-new', // since 11:30:00Z
+          'zebra:b-new', // since 11:00:00Z
+          'alpha:b-tie', // since 10:00:00Z
+          'zebra:b-tie', // since 10:00:00Z
+          'alpha:b-oldest', // since 09:30:00Z
+          'zebra:e-old', // since 09:00:00Z
+          'zebra:d-old', // since 08:00:00Z
+          'devbox:r-new', // since 07:30:00Z
+          'devbox:r-old', // since 07:00:00Z
+        ],
+      );
     });
 
-    test('preserves read status across room updates, stamps resolvedAt on recovery, and counts live read blocked in badge', () {
+    test('preserves read status across room updates, keeps live read blocked in Unread & badge until resolved, then auto-clears', () {
       const initialRoom = RoomInfo(
         room: 'room-1',
         self: 'dev',
@@ -272,10 +300,14 @@ void main() {
       var entries = reconcileInboxWithRoom(const [], initialRoom, now: baseNow);
       entries = markAllInboxRead(entries, now: baseNow);
 
-      // Live read blocked STILL counts toward badge; live read done does not.
+      // Live read blocked STILL stays in Unread & counts toward badge;
+      // live read done leaves Unread and does not count toward badge.
       final projRead = projectInbox(initialRoom, entries);
-      expect(projRead.unreadCount, 0);
+      expect(projRead.unreadItems.map((i) => i.entry.tab), ['t-blk']);
+      expect(projRead.unreadCount, 1);
       expect(projRead.badgeCount, 1);
+      expect(projRead.hasMarkableUnreadItems, isFalse);
+      expect(projRead.allItems, hasLength(2));
 
       // Update metadata on blocked; move done to working.
       const updatedRoom = RoomInfo(
@@ -316,6 +348,39 @@ void main() {
       expect(blk.resolvedAt, isNull);
       expect(done.status, InboxItemStatus.read);
       expect(done.resolvedAt, t1);
+
+      // Once the live read blocked transitions to working, it auto-leaves Unread
+      // and drops badgeCount to 0 while remaining in All.
+      const resolvedRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'Updated title',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-05T12:02:00Z',
+              ),
+              RoomAgent(
+                tab: 't-done',
+                title: 'Build',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-05T12:01:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final t2 = baseNow.add(const Duration(minutes: 2));
+      entries = reconcileInboxWithRoom(entries, resolvedRoom, now: t2);
+      final projResolved = projectInbox(resolvedRoom, entries);
+      expect(projResolved.unreadItems, isEmpty);
+      expect(projResolved.badgeCount, 0);
+      expect(projResolved.allItems, hasLength(2));
     });
   });
 
@@ -429,7 +494,7 @@ void main() {
   });
 
   group('lifecycle actions & housekeeping', () {
-    test('mark read/unread, archive/unarchive, markTabInboxEntriesRead, archiveReadResolved', () {
+    test('mark read/unread, markTabInboxEntriesRead, and markAllInboxRead with skipIds', () {
       final e1 = InboxEntry(
         id: 'n1:t1:done:2026-12-05T10:00:00Z',
         nodeName: 'n1',
@@ -447,9 +512,17 @@ void main() {
         since: '2026-12-05T10:01:00Z',
         receivedAt: DateTime.utc(2026, 12, 5, 10, 1),
       );
+      final e3 = InboxEntry(
+        id: 'n1:t3:blocked:2026-12-05T10:02:00Z',
+        nodeName: 'n1',
+        tab: 't3',
+        alertState: AgentState.blocked,
+        since: '2026-12-05T10:02:00Z',
+        receivedAt: DateTime.utc(2026, 12, 5, 10, 2),
+      );
 
       var list = markTabInboxEntriesRead(
-        [e1, e2],
+        [e1, e2, e3],
         nodeName: 'n1',
         tab: 't1',
         now: baseNow,
@@ -457,136 +530,81 @@ void main() {
       expect(list[0].status, InboxItemStatus.read);
       expect(list[0].readAt, baseNow);
       expect(list[1].status, InboxItemStatus.unread);
+      expect(list[2].status, InboxItemStatus.unread);
 
-      // Archive read+resolved only archives e1 (not unread/unresolved e2).
-      list = archiveReadResolvedInboxEntries(list, now: baseNow);
-      expect(list[0].status, InboxItemStatus.archived);
-      expect(list[0].archivedAt, baseNow);
-      expect(list[1].status, InboxItemStatus.unread);
-
-      // Unarchive as unread clears readAt and archivedAt.
-      list = unarchiveInboxEntry(list, e1.id, asUnread: true, now: baseNow);
-      expect(list[0].status, InboxItemStatus.unread);
-      expect(list[0].readAt, isNull);
-      expect(list[0].archivedAt, isNull);
-
-      // Mark read, archive, then unarchive as read.
-      list = markInboxEntryRead(list, e1.id, now: baseNow);
-      list = archiveInboxEntry(list, e1.id, now: baseNow);
-      list = unarchiveInboxEntry(list, e1.id, now: baseNow);
+      // markAllInboxRead skips IDs in skipIds (e.g. live blocked).
+      list = markAllInboxRead(list, now: baseNow, skipIds: {e3.id});
       expect(list[0].status, InboxItemStatus.read);
-      expect(list[0].archivedAt, isNull);
+      expect(list[1].status, InboxItemStatus.read);
+      expect(list[2].status, InboxItemStatus.unread);
 
-      // Mark unread restores unread.
+      // Mark unread clears readAt; markInboxEntryRead sets readAt again.
       list = markInboxEntryUnread(list, e1.id);
       expect(list[0].status, InboxItemStatus.unread);
       expect(list[0].readAt, isNull);
+
+      list = markInboxEntryRead(list, e1.id, now: baseNow);
+      expect(list[0].status, InboxItemStatus.read);
+      expect(list[0].readAt, baseNow);
     });
 
-    test('auto-archives read+resolved entries after 1h since max(readAt, resolvedAt)', () {
-      final readAt = DateTime.utc(2026, 12, 5, 10, 30);
-      final resolvedAt = DateTime.utc(2026, 12, 5, 10, 0);
-      final readAndResolved = InboxEntry(
-        id: 'n1:t1:done:1',
+    test('housekeeping preserves unread and still-live read entries past 7 days, purges resolved read entries past 7 days', () {
+      final oldAnchor = baseNow.subtract(const Duration(days: 7));
+      final unreadOldResolved = InboxEntry(
+        id: 'n1:t-unread:done:1',
         nodeName: 'n1',
-        tab: 't1',
+        tab: 't-unread',
         alertState: AgentState.done,
-        receivedAt: DateTime.utc(2026, 12, 5, 9, 55),
+        receivedAt: baseNow.subtract(const Duration(days: 10)),
+        resolvedAt: baseNow.subtract(const Duration(days: 10)),
+      );
+      final stillLiveReadOld = InboxEntry(
+        id: 'n1:t-live-read:done:2',
+        nodeName: 'n1',
+        tab: 't-live-read',
+        alertState: AgentState.done,
+        receivedAt: baseNow.subtract(const Duration(days: 10)),
         status: InboxItemStatus.read,
-        readAt: readAt,
-        resolvedAt: resolvedAt,
+        readAt: baseNow.subtract(const Duration(days: 9)),
       );
-      final unreadResolved = InboxEntry(
-        id: 'n1:t2:done:2',
+      final resolvedReadExpired = InboxEntry(
+        id: 'n1:t-expired:done:3',
         nodeName: 'n1',
-        tab: 't2',
+        tab: 't-expired',
         alertState: AgentState.done,
-        receivedAt: DateTime.utc(2026, 12, 5, 9, 0),
-        resolvedAt: DateTime.utc(2026, 12, 5, 9, 5),
-      );
-      final readUnresolved = InboxEntry(
-        id: 'n1:t3:error:3',
-        nodeName: 'n1',
-        tab: 't3',
-        alertState: AgentState.error,
-        receivedAt: DateTime.utc(2026, 12, 5, 9, 0),
+        receivedAt: baseNow.subtract(const Duration(days: 8)),
         status: InboxItemStatus.read,
-        readAt: DateTime.utc(2026, 12, 5, 9, 5),
+        readAt: oldAnchor,
+        resolvedAt: baseNow.subtract(const Duration(days: 8)),
       );
-
-      // 59m after max(readAt, resolvedAt) -> NOT yet auto-archived.
-      final before = applyInboxHousekeeping(
-        [readAndResolved, unreadResolved, readUnresolved],
-        now: DateTime.utc(2026, 12, 5, 11, 29),
-      );
-      expect(
-        before.firstWhere((e) => e.id == readAndResolved.id).status,
-        InboxItemStatus.read,
-      );
-
-      // 60m after max(readAt, resolvedAt) -> auto-archived; others untouched.
-      final atOneHour = DateTime.utc(2026, 12, 5, 11, 30);
-      final after = applyInboxHousekeeping(
-        [readAndResolved, unreadResolved, readUnresolved],
-        now: atOneHour,
-      );
-      expect(
-        after.firstWhere((e) => e.id == readAndResolved.id).status,
-        InboxItemStatus.archived,
-      );
-      expect(
-        after.firstWhere((e) => e.id == readAndResolved.id).archivedAt,
-        atOneHour,
-      );
-      expect(
-        after.firstWhere((e) => e.id == unreadResolved.id).status,
-        InboxItemStatus.unread,
-      );
-      expect(
-        after.firstWhere((e) => e.id == readUnresolved.id).status,
-        InboxItemStatus.read,
-      );
-    });
-
-    test('unarchiving an auto-archived entry resets readAt for a fresh 1h grace window', () {
-      final resolvedAt = DateTime.utc(2026, 12, 5, 10);
-      final autoArchived = InboxEntry(
-        id: 'n1:t1:done:1',
+      final resolvedReadKeptByRecentReadAt = InboxEntry(
+        id: 'n1:t-recent-read:done:4',
         nodeName: 'n1',
-        tab: 't1',
+        tab: 't-recent-read',
         alertState: AgentState.done,
-        receivedAt: DateTime.utc(2026, 12, 5, 9, 50),
-        status: InboxItemStatus.archived,
-        readAt: DateTime.utc(2026, 12, 5, 10, 5),
-        resolvedAt: resolvedAt,
-        archivedAt: DateTime.utc(2026, 12, 5, 11, 5),
+        receivedAt: baseNow.subtract(const Duration(days: 10)),
+        status: InboxItemStatus.read,
+        readAt: baseNow.subtract(const Duration(days: 6, hours: 23)),
+        resolvedAt: baseNow.subtract(const Duration(days: 9)),
       );
 
-      final unarchiveTime = DateTime.utc(2026, 12, 5, 12);
-      final restored = unarchiveInboxEntry(
-        [autoArchived],
-        autoArchived.id,
-        now: unarchiveTime,
+      final result = applyInboxHousekeeping(
+        [
+          unreadOldResolved,
+          stillLiveReadOld,
+          resolvedReadExpired,
+          resolvedReadKeptByRecentReadAt,
+        ],
+        now: baseNow,
       );
-      expect(restored.single.status, InboxItemStatus.read);
-      expect(restored.single.readAt, unarchiveTime);
-      expect(restored.single.archivedAt, isNull);
 
-      // Immediately after unarchiving and 59m later -> stays read!
-      final immediate = applyInboxHousekeeping(restored, now: unarchiveTime);
-      expect(immediate.single.status, InboxItemStatus.read);
-      final beforeHour = applyInboxHousekeeping(
-        restored,
-        now: unarchiveTime.add(const Duration(minutes: 59)),
+      expect(result.any((e) => e.id == unreadOldResolved.id), isTrue);
+      expect(result.any((e) => e.id == stillLiveReadOld.id), isTrue);
+      expect(result.any((e) => e.id == resolvedReadExpired.id), isFalse);
+      expect(
+        result.any((e) => e.id == resolvedReadKeptByRecentReadAt.id),
+        isTrue,
       );
-      expect(beforeHour.single.status, InboxItemStatus.read);
-
-      // After another full hour -> auto-archives again.
-      final afterHour = applyInboxHousekeeping(
-        restored,
-        now: unarchiveTime.add(kInboxAutoArchiveAfter),
-      );
-      expect(afterHour.single.status, InboxItemStatus.archived);
     });
 
     test('resolved empty-since entry is not falsely projected as live when a new empty-since alert appears', () {
@@ -627,20 +645,20 @@ void main() {
       );
 
       final projection = projectInbox(room, [oldResolved, newLive]);
-      final oldItem = projection.inboxItems.firstWhere(
+      final oldItem = projection.allItems.firstWhere(
         (i) => i.entry.id == oldResolved.id,
       );
-      final liveItem = projection.inboxItems.firstWhere(
+      final liveItem = projection.allItems.firstWhere(
         (i) => i.entry.id == newLive.id,
       );
 
       expect(oldItem.isLiveAlert, isFalse);
-      expect(oldItem.canArchive, isTrue);
+      expect(oldItem.canMarkRead, isTrue);
       expect(liveItem.isLiveAlert, isTrue);
-      expect(liveItem.canArchive, isFalse);
+      expect(liveItem.canMarkRead, isFalse);
     });
 
-    test('per-tab auto-superseding archives older resolved reminders when a new alert arrives on the same tab', () {
+    test('per-tab auto-superseding marks older unread resolved reminders read when a new alert arrives on the same tab', () {
       const blockedRoom = RoomInfo(
         room: 'room-1',
         self: 'dev',
@@ -688,17 +706,20 @@ void main() {
       expect(entries, hasLength(1));
 
       // New `done` arrives on the same tab -> prior `blocked` resolves and
-      // auto-archives into Archived while new `done` is the single Inbox item.
+      // is marked `read` while new `done` is the single Unread item; All keeps both.
       entries = reconcileInboxWithRoom(entries, doneRoom, now: t1);
       final proj = projectInbox(doneRoom, entries);
-      expect(proj.inboxItems, hasLength(1));
-      expect(proj.inboxItems.single.entry.alertState, AgentState.done);
-      expect(proj.archivedItems, hasLength(1));
-      expect(proj.archivedItems.single.entry.alertState, AgentState.blocked);
-      expect(proj.archivedItems.single.entry.archivedAt, t1);
+      expect(proj.unreadItems, hasLength(1));
+      expect(proj.unreadItems.single.entry.alertState, AgentState.done);
+      expect(proj.allItems, hasLength(2));
+      final superseded = proj.allItems.firstWhere(
+        (i) => i.entry.alertState == AgentState.blocked,
+      );
+      expect(superseded.entry.status, InboxItemStatus.read);
+      expect(superseded.entry.readAt, t1);
     });
 
-    test('ingestDeliveredPushAlerts supersedes older resolved entries for the same tab', () {
+    test('ingestDeliveredPushAlerts marks older unread resolved entries for the same tab read', () {
       final oldResolved = InboxEntry(
         id: 'workstation-a:t-1:blocked:2026-12-05T11:30:00Z',
         nodeName: 'workstation-a',
@@ -728,22 +749,23 @@ void main() {
       final inserted = result.firstWhere(
         (e) => e.alertState == AgentState.done,
       );
-      expect(superseded.status, InboxItemStatus.archived);
-      expect(superseded.archivedAt, baseNow);
+      expect(superseded.status, InboxItemStatus.read);
+      expect(superseded.readAt, baseNow);
       expect(inserted.status, InboxItemStatus.unread);
     });
 
-    test('auto-purges archived entries older than 7 days and caps archived count at 200', () {
+    test('auto-purges resolved read entries older than 7 days and caps resolved read count at 200', () {
       final expired = InboxEntry(
         id: 'n1:old:done:0',
         nodeName: 'n1',
         tab: 'old',
         alertState: AgentState.done,
         receivedAt: baseNow.subtract(const Duration(days: 8)),
-        status: InboxItemStatus.archived,
-        archivedAt: baseNow.subtract(const Duration(days: 7)),
+        status: InboxItemStatus.read,
+        readAt: baseNow.subtract(const Duration(days: 7)),
+        resolvedAt: baseNow.subtract(const Duration(days: 7)),
       );
-      final recentArchived = List<InboxEntry>.generate(
+      final recentResolvedRead = List<InboxEntry>.generate(
         210,
         (i) => InboxEntry(
           id: 'n1:tab-$i:done:$i',
@@ -751,18 +773,19 @@ void main() {
           tab: 'tab-$i',
           alertState: AgentState.done,
           receivedAt: baseNow.subtract(Duration(minutes: 210 - i)),
-          status: InboxItemStatus.archived,
-          archivedAt: baseNow.subtract(Duration(minutes: 210 - i)),
+          status: InboxItemStatus.read,
+          readAt: baseNow.subtract(Duration(minutes: 210 - i)),
+          resolvedAt: baseNow.subtract(Duration(minutes: 210 - i)),
         ),
       );
 
       final result = applyInboxHousekeeping(
-        [expired, ...recentArchived],
+        [expired, ...recentResolvedRead],
         now: baseNow,
       );
 
       expect(result.any((e) => e.id == expired.id), isFalse);
-      expect(result, hasLength(kInboxArchivedMaxCount));
+      expect(result, hasLength(kInboxHistoryMaxCount));
       // Newest entry (tab-209) kept; oldest overflow (tab-0..tab-9) dropped.
       expect(result.any((e) => e.tab == 'tab-209'), isTrue);
       expect(result.any((e) => e.tab == 'tab-0'), isFalse);
@@ -770,9 +793,9 @@ void main() {
     });
 
     test(
-      'reconcileInboxWithRoom preserves manually unarchived older entry while a live alert remains active on the same tab',
+      'reconcileInboxWithRoom preserves manually marked-unread older entry while a live alert remains active on the same tab',
       () {
-        final room = RoomInfo(
+        const room = RoomInfo(
           room: 'room-1',
           self: 'dev',
           nodes: [
@@ -783,7 +806,7 @@ void main() {
                 RoomAgent(
                   tab: 'p1',
                   title: 'deploy',
-                  status: const AgentStatus(state: AgentState.done),
+                  status: AgentStatus(state: AgentState.done),
                   since: '2026-12-05T11:30:00Z',
                 ),
               ],
@@ -798,10 +821,9 @@ void main() {
             alertState: AgentState.blocked,
             since: '2026-12-05T11:00:00Z',
             receivedAt: DateTime.utc(2026, 12, 5, 11, 0),
-            status: InboxItemStatus.archived,
+            status: InboxItemStatus.read,
             readAt: DateTime.utc(2026, 12, 5, 11, 5),
             resolvedAt: DateTime.utc(2026, 12, 5, 11, 10),
-            archivedAt: DateTime.utc(2026, 12, 5, 11, 30),
           ),
           InboxEntry(
             id: 'workstation-a:p1:done:2026-12-05T11:30:00Z',
@@ -814,10 +836,9 @@ void main() {
           ),
         ];
 
-        final restored = unarchiveInboxEntry(
+        final restored = markInboxEntryUnread(
           initial,
           'workstation-a:p1:blocked:2026-12-05T11:00:00Z',
-          now: baseNow,
         );
         final afterPoll = reconcileInboxWithRoom(
           restored,
@@ -827,8 +848,8 @@ void main() {
         final older = afterPoll.firstWhere(
           (e) => e.id == 'workstation-a:p1:blocked:2026-12-05T11:00:00Z',
         );
-        expect(older.status, InboxItemStatus.read);
-        expect(older.archivedAt, isNull);
+        expect(older.status, InboxItemStatus.unread);
+        expect(older.readAt, isNull);
       },
     );
   });

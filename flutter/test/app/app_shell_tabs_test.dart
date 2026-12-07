@@ -185,7 +185,7 @@ void main() {
   );
 
   testWidgets(
-    'tapping done marks read, hides badge at zero, persists read status, keeps resolved reminder in Inbox, and Unread empty hint switches to Room',
+    'tapping done marks read, removes from Unread, hides badge at zero, stays in All, and Unread empty hint switches to Room',
     (tester) async {
       final store = MemoryKvStore();
       final inboxRepo = KvInboxRepository(store);
@@ -195,7 +195,7 @@ void main() {
           self: 'dev',
           nodes: [
             RoomNode(
-              name: 'laptop',
+              name: 'workstation-a',
               online: true,
               agents: [
                 RoomAgent(
@@ -232,18 +232,22 @@ void main() {
       );
 
       // Tap done row -> opens Terminal and marks entry read.
-      await tester.tap(find.byKey(const ValueKey('inbox-item:laptop:p-done')));
+      await tester.tap(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+      );
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
 
-      // Pop back to Inbox -> item remains in Inbox as read, badge hidden.
+      // Pop back to Inbox -> default Unread filter is now empty ('All caught up')
+      // and badge is hidden.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       expect(find.byType(TerminalPage), findsNothing);
+      expect(find.text('All caught up'), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('inbox-item:laptop:p-done')),
-        findsOneWidget,
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsNothing,
       );
       expect(
         tester
@@ -257,12 +261,17 @@ void main() {
       expect(persisted, hasLength(1));
       expect(persisted.single.status, InboxItemStatus.read);
 
-      // Switching to Unread filter shows empty state with Room hint.
+      // Switching to All filter still shows the read item.
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
+        findsOneWidget,
+      );
+
+      // Switch back to Unread and tap empty state hint -> switches to Room tab.
       await tester.tap(find.byKey(const ValueKey('inbox-filter-unread')));
       await settle(tester);
-      expect(find.text('All caught up'), findsOneWidget);
-
-      // Tapping empty state hint switches to Room tab.
       await tester.tap(find.byKey(const ValueKey('inbox-zero-room-hint')));
       await settle(tester);
       expect(find.byKey(const ValueKey('room-header')), findsOneWidget);
@@ -274,7 +283,7 @@ void main() {
           self: 'dev',
           nodes: [
             RoomNode(
-              name: 'laptop',
+              name: 'workstation-a',
               online: true,
               agents: [
                 RoomAgent(
@@ -292,6 +301,166 @@ void main() {
       final afterResolve = await inboxRepo.load('ab12');
       expect(afterResolve, hasLength(1));
       expect(afterResolve.single.resolvedAt, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'live blocked opened stays in Unread until watcher delivers working, then auto-clears and appears dimmed in All as Blocked · Working',
+    (tester) async {
+      final store = MemoryKvStore();
+      final inboxRepo = KvInboxRepository(store);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'p-blk',
+                  title: 'approve-deploy',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                  ),
+                  since: '2026-12-05T11:50:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+
+      await tester.pumpWidget(
+        await buildShell(controller: controller, inboxRepo: inboxRepo),
+      );
+      await settle(tester);
+
+      // Tap live blocked -> opens Terminal and marks entry read via markOpened.
+      await tester.tap(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-blk')),
+      );
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+
+      // Pop back BEFORE watcher delivers working -> stays in Unread and badge = 1
+      // because item.isLiveBlocked is still true!
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await settle(tester);
+      expect(
+        find.byKey(const ValueKey('inbox-item:workstation-a:p-blk')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
+      final afterOpen = await inboxRepo.load('ab12');
+      expect(afterOpen.single.status, InboxItemStatus.read);
+
+      // Watcher delivers working -> auto-clears from Unread, badge drops to 0.
+      controller.applyWatchedRoom(
+        const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'p-blk',
+                  title: 'approve-deploy',
+                  status: AgentStatus(state: AgentState.working),
+                  since: '2026-12-05T11:56:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+
+      expect(find.text('All caught up'), findsOneWidget);
+      expect(
+        tester
+            .widget<Badge>(find.byKey(const ValueKey('nav-inbox-badge')))
+            .isLabelVisible,
+        isFalse,
+      );
+
+      // Switch to All -> shows resolved pill 'Blocked · Working'.
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
+      await settle(tester);
+      final row = find.byKey(const ValueKey('inbox-item:workstation-a:p-blk'));
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.text('Blocked · Working')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'tapping an offline node inbox item shows SnackBar and leaves it unread in Unread',
+    (tester) async {
+      final store = MemoryKvStore();
+      final inboxRepo = KvInboxRepository(store);
+      await inboxRepo.save('ab12', [
+        InboxEntry(
+          id: 'workstation-b:p-off:error:2026-12-05T11:40:00Z',
+          nodeName: 'workstation-b',
+          tab: 'p-off',
+          alertState: AgentState.error,
+          title: 'offline-error',
+          since: '2026-12-05T11:40:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 40),
+        ),
+      ]);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-b', online: false)],
+        ),
+      );
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+
+      await tester.pumpWidget(
+        await buildShell(controller: controller, inboxRepo: inboxRepo),
+      );
+      await settle(tester);
+
+      final row = find.byKey(const ValueKey('inbox-item:workstation-b:p-off'));
+      expect(row, findsOneWidget);
+
+      await tester.tap(row);
+      await settle(tester);
+
+      expect(find.byType(TerminalPage), findsNothing);
+      expect(find.text('workstation-b is offline'), findsOneWidget);
+      expect(row, findsOneWidget);
+      final persisted = await inboxRepo.load('ab12');
+      expect(persisted.single.status, InboxItemStatus.unread);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
     },
   );
 

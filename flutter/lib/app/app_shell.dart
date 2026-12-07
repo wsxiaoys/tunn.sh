@@ -281,6 +281,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _dismissWatchedTargetAlert();
         _inboxCoordinator.maybeAutoReadViewedTab();
       },
+      onAgentTargetOpened: (nodeName, tab) {
+        _inboxCoordinator.markTabRead(nodeName: nodeName, tab: tab);
+      },
     );
 
     _syncBrowserNodes();
@@ -816,9 +819,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   void _onOpenInboxItem(InboxProjectionItem item) {
-    _inboxCoordinator.markRead(item);
     final node = item.liveNode;
     if (node != null && node.online) {
+      _inboxCoordinator.markOpened(item);
       unawaited(
         _openTerminal(
           node,
@@ -850,10 +853,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       entries: _inboxCoordinator.entries,
       onMarkRead: _inboxCoordinator.markRead,
       onMarkUnread: _inboxCoordinator.markUnread,
-      onArchive: _inboxCoordinator.archive,
-      onUnarchive: _inboxCoordinator.unarchive,
       onMarkAllRead: _inboxCoordinator.markAllRead,
-      onArchiveRead: _inboxCoordinator.archiveReadResolved,
       onOpenItem: _onOpenInboxItem,
       onOpenRoomTab: () => _navigationCoordinator.selectTab(1),
       onOpenAppearance: _openAppearance,

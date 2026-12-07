@@ -15,7 +15,7 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 
 /// Persistent agent reminder inbox across all nodes in the room with
-/// `Inbox`, `Unread`, and `Archived` filters.
+/// `Unread` and `All` filters.
 class InboxPage extends StatefulWidget {
   const InboxPage({
     required this.controller,
@@ -24,10 +24,7 @@ class InboxPage extends StatefulWidget {
     required this.entries,
     required this.onMarkRead,
     required this.onMarkUnread,
-    required this.onArchive,
-    required this.onUnarchive,
     required this.onMarkAllRead,
-    required this.onArchiveRead,
     required this.onOpenItem,
     required this.onOpenRoomTab,
     required this.onOpenAppearance,
@@ -37,7 +34,7 @@ class InboxPage extends StatefulWidget {
     this.onOpenPushSettings,
     this.onDismissPushDeniedHint,
     this.clock = DateTime.now,
-    this.initialFilter = InboxFilter.inbox,
+    this.initialFilter = InboxFilter.unread,
     super.key,
   });
 
@@ -47,10 +44,7 @@ class InboxPage extends StatefulWidget {
   final List<InboxEntry> entries;
   final ValueChanged<InboxProjectionItem> onMarkRead;
   final ValueChanged<InboxProjectionItem> onMarkUnread;
-  final ValueChanged<InboxProjectionItem> onArchive;
-  final void Function(InboxProjectionItem item, {bool asUnread}) onUnarchive;
   final VoidCallback onMarkAllRead;
-  final VoidCallback onArchiveRead;
   final ValueChanged<InboxProjectionItem> onOpenItem;
   final VoidCallback onOpenRoomTab;
   final VoidCallback onOpenAppearance;
@@ -70,7 +64,7 @@ class InboxPage extends StatefulWidget {
   /// Injectable clock for deterministic relative time formatting in tests.
   final DateTime Function() clock;
 
-  /// Initial filter tab (defaults to [InboxFilter.inbox]).
+  /// Initial filter tab (defaults to [InboxFilter.unread]).
   final InboxFilter initialFilter;
 
   @override
@@ -96,13 +90,7 @@ class _InboxPageState extends State<InboxPage> {
             ? null
             : projectInbox(room, widget.entries);
         final showMarkAllRead =
-            projection != null &&
-            (_filter == InboxFilter.inbox || _filter == InboxFilter.unread) &&
-            projection.unreadCount > 0;
-        final showArchiveRead =
-            projection != null &&
-            _filter == InboxFilter.inbox &&
-            projection.hasArchivableReadItems;
+            projection != null && projection.hasMarkableUnreadItems;
 
         return Scaffold(
           appBar: AppBar(
@@ -114,13 +102,6 @@ class _InboxPageState extends State<InboxPage> {
                   icon: const Icon(Icons.done_all_rounded),
                   tooltip: 'Mark all read',
                   onPressed: widget.onMarkAllRead,
-                ),
-              if (showArchiveRead)
-                IconButton(
-                  key: const ValueKey('inbox-archive-read'),
-                  icon: const Icon(Icons.inventory_2_outlined),
-                  tooltip: 'Archive read',
-                  onPressed: widget.onArchiveRead,
                 ),
               ...buildRoomAppBarActions(
                 context: context,
@@ -288,9 +269,6 @@ class _InboxPageState extends State<InboxPage> {
               onTap: () => widget.onOpenItem(item),
               onMarkRead: () => widget.onMarkRead(item),
               onMarkUnread: () => widget.onMarkUnread(item),
-              onArchive: () => widget.onArchive(item),
-              onUnarchive: ({bool asUnread = false}) =>
-                  widget.onUnarchive(item, asUnread: asUnread),
             ),
             const SizedBox(height: 8),
           ],
@@ -346,21 +324,15 @@ class _InboxFilterBar extends StatelessWidget {
         children: [
           _buildSegment(
             context: context,
-            filter: InboxFilter.inbox,
-            label: 'Inbox',
-            segmentKey: const ValueKey('inbox-filter-inbox'),
-          ),
-          _buildSegment(
-            context: context,
             filter: InboxFilter.unread,
             label: unreadLabel,
             segmentKey: const ValueKey('inbox-filter-unread'),
           ),
           _buildSegment(
             context: context,
-            filter: InboxFilter.archived,
-            label: 'Archived',
-            segmentKey: const ValueKey('inbox-filter-archived'),
+            filter: InboxFilter.all,
+            label: 'All',
+            segmentKey: const ValueKey('inbox-filter-all'),
           ),
         ],
       ),
@@ -418,8 +390,6 @@ class _InboxEntryRow extends StatelessWidget {
     required this.onTap,
     required this.onMarkRead,
     required this.onMarkUnread,
-    required this.onArchive,
-    required this.onUnarchive,
   });
 
   final InboxProjectionItem item;
@@ -429,17 +399,16 @@ class _InboxEntryRow extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onMarkRead;
   final VoidCallback onMarkUnread;
-  final VoidCallback onArchive;
-  final void Function({bool asUnread}) onUnarchive;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final entry = item.entry;
+    final needsAttention = item.needsAttention;
     final isUnread = entry.status == InboxItemStatus.unread;
-    final isArchived = entry.status == InboxItemStatus.archived;
     final isLive = item.isLiveAlert;
+    final isLiveHighlight = isLive && needsAttention;
     final agent = isLive && item.liveAgent != null
         ? item.liveAgent!
         : entry.toSnapshotAgent();
@@ -450,10 +419,19 @@ class _InboxEntryRow extends StatelessWidget {
       theme.brightness,
     );
     final mutedColor = scheme.onSurface.withValues(alpha: 0.56);
-    final iconColor = isLive
-        ? (alertColor ?? mutedColor)
-        : (alertColor?.withValues(alpha: 0.65) ?? mutedColor);
-    final pillColor = isLive ? (alertColor ?? mutedColor) : mutedColor;
+    final Color? iconWellTint;
+    final Color iconColor;
+    if (isLiveHighlight) {
+      iconWellTint = alertColor;
+      iconColor = alertColor ?? mutedColor;
+    } else if (needsAttention && !isLive) {
+      iconWellTint = alertColor?.withValues(alpha: 0.30);
+      iconColor = alertColor?.withValues(alpha: 0.75) ?? mutedColor;
+    } else {
+      iconWellTint = alertColor?.withValues(alpha: 0.14);
+      iconColor = mutedColor;
+    }
+    final pillColor = isLiveHighlight ? (alertColor ?? mutedColor) : mutedColor;
 
     final display = resolveAgentRowDisplay(
       title: agent.title,
@@ -480,12 +458,12 @@ class _InboxEntryRow extends StatelessWidget {
 
     final baseTitleStyle = TunnListRow.titleStyleOf(context);
     final TextStyle? titleStyle;
-    if (!isUnread) {
+    if (!needsAttention) {
       titleStyle = baseTitleStyle?.copyWith(
-        color: scheme.onSurface.withValues(alpha: isArchived ? 0.68 : 0.78),
+        color: scheme.onSurface.withValues(alpha: 0.72),
         fontWeight: FontWeight.w500,
       );
-    } else if (display.primaryIsBlockedFallback && isLive) {
+    } else if (display.primaryIsBlockedFallback && isLiveHighlight) {
       titleStyle = baseTitleStyle?.copyWith(
         color: pillColor,
         fontWeight: FontWeight.w600,
@@ -502,18 +480,18 @@ class _InboxEntryRow extends StatelessWidget {
     final pill = TunnStatusPill(
       label: pillLabel,
       color: pillColor,
-      subtle: !isLive,
-      outlinedDot: !isLive,
+      subtle: !isLiveHighlight,
+      outlinedDot: !isLiveHighlight,
     );
 
     final leading = TunnIconWell(
-      tint: isLive ? alertColor : alertColor?.withValues(alpha: 0.35),
+      tint: iconWellTint,
       child: agent.app.isNotEmpty
           ? AgentHarnessIcon(harness: agent.app, color: iconColor, size: 18)
           : AgentStatusDot(
               color: iconColor,
               size: 10,
-              outlined: !isLive,
+              outlined: !isLiveHighlight,
             ),
     );
 
@@ -575,9 +553,15 @@ class _InboxEntryRow extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: isLive && entry.alertState == AgentState.blocked
+                    color:
+                        isLiveHighlight &&
+                            entry.alertState == AgentState.blocked
                         ? pillColor
-                        : scheme.onSurfaceVariant,
+                        : (needsAttention
+                              ? scheme.onSurfaceVariant
+                              : scheme.onSurfaceVariant.withValues(
+                                  alpha: 0.72,
+                                )),
                   ),
                 ),
               ],
@@ -606,7 +590,7 @@ class _InboxEntryRow extends StatelessWidget {
     final card = Card(
       key: ValueKey('inbox-item:${entry.nodeName}:${entry.tab}'),
       elevation: 0,
-      color: isUnread
+      color: needsAttention
           ? scheme.surfaceContainerHighest
           : scheme.surfaceContainerHigh,
       clipBehavior: Clip.antiAlias,
@@ -634,7 +618,7 @@ class _InboxEntryRow extends StatelessWidget {
                         child: _InboxSnippetShelf(
                           entryId: entry.id,
                           snippet: trimmedSnippet,
-                          isLive: isLive,
+                          isLive: isLiveHighlight,
                           alertColor: alertColor,
                           palette: palette,
                         ),
@@ -646,32 +630,17 @@ class _InboxEntryRow extends StatelessWidget {
       ),
     );
 
-    final allowEndToStart = filter == InboxFilter.archived || item.canArchive;
-    final direction = allowEndToStart
-        ? DismissDirection.horizontal
-        : DismissDirection.startToEnd;
-
-    final startToEndIcon = filter == InboxFilter.archived
-        ? Icons.mark_email_unread_outlined
-        : (isUnread
-              ? Icons.mark_email_read_outlined
-              : Icons.mark_email_unread_outlined);
-    final endToStartIcon = filter == InboxFilter.archived
-        ? Icons.unarchive_outlined
-        : Icons.archive_outlined;
+    final direction = item.canMarkRead
+        ? DismissDirection.endToStart
+        : DismissDirection.none;
+    final swipeIcon = filter == InboxFilter.unread || isUnread
+        ? Icons.mark_email_read_outlined
+        : Icons.mark_email_unread_outlined;
 
     return Dismissible(
       key: ValueKey('inbox-dismiss:${entry.id}'),
       direction: direction,
-      background: Container(
-        alignment: Alignment.centerLeft,
-        padding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-        decoration: BoxDecoration(
-          color: scheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Icon(startToEndIcon, color: scheme.primary),
-      ),
+      background: const SizedBox.shrink(),
       secondaryBackground: Container(
         alignment: Alignment.centerRight,
         padding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
@@ -679,43 +648,28 @@ class _InboxEntryRow extends StatelessWidget {
           color: scheme.surfaceContainerHigh,
           borderRadius: BorderRadius.circular(10),
         ),
-        child: Icon(endToStartIcon, color: scheme.onSurfaceVariant),
+        child: Icon(swipeIcon, color: scheme.primary),
       ),
       confirmDismiss: (dir) async {
-        if (dir == DismissDirection.startToEnd) {
-          if (filter == InboxFilter.inbox) {
-            if (isUnread) {
-              onMarkRead();
-            } else {
-              onMarkUnread();
-            }
-            // Row stays in the Inbox list; return false so Dismissible snaps
-            // back cleanly instead of asserting.
-            return false;
-          }
-          // In Unread (mark read) or Archived (restore as unread), item leaves
-          // the current filtered list.
-          return true;
-        }
-        // endToStart: Archive (in Inbox/Unread) or Unarchive (in Archived)
-        if (filter != InboxFilter.archived && !item.canArchive) {
+        if (!item.canMarkRead || dir != DismissDirection.endToStart) {
           return false;
         }
-        return true;
+        if (filter == InboxFilter.unread) {
+          return true;
+        }
+        if (isUnread) {
+          onMarkRead();
+        } else {
+          onMarkUnread();
+        }
+        // Row stays in the All list; return false so Dismissible snaps back
+        // cleanly instead of asserting.
+        return false;
       },
       onDismissed: (dir) {
-        if (dir == DismissDirection.startToEnd) {
-          if (filter == InboxFilter.unread) {
-            onMarkRead();
-          } else if (filter == InboxFilter.archived) {
-            onUnarchive(asUnread: true);
-          }
-        } else if (dir == DismissDirection.endToStart) {
-          if (filter == InboxFilter.archived) {
-            onUnarchive(asUnread: false);
-          } else {
-            onArchive();
-          }
+        if (dir == DismissDirection.endToStart &&
+            filter == InboxFilter.unread) {
+          onMarkRead();
         }
       },
       child: card,
@@ -723,19 +677,27 @@ class _InboxEntryRow extends StatelessWidget {
   }
 
   static String _resolvedPillLabel(InboxProjectionItem item) {
-    final liveNode = item.liveNode;
-    if (liveNode == null || !liveNode.online) {
-      return 'Offline';
-    }
-    final liveAgent = item.liveAgent;
-    if (liveAgent == null) {
-      return 'Resolved';
-    }
-    return switch (liveAgent.state) {
+    final origin = switch (item.entry.alertState) {
+      AgentState.blocked => 'Blocked',
+      AgentState.error => 'Error',
+      AgentState.done => 'Done',
       AgentState.working => 'Working',
       AgentState.idle => 'Idle',
-      AgentState.done || AgentState.error || AgentState.blocked => 'Resolved',
     };
+    final liveNode = item.liveNode;
+    final String current;
+    if (liveNode == null || !liveNode.online) {
+      current = 'Offline';
+    } else if (item.liveAgent == null) {
+      current = 'Closed';
+    } else {
+      current = switch (item.liveAgent!.state) {
+        AgentState.working => 'Working',
+        AgentState.idle => 'Idle',
+        AgentState.done || AgentState.error || AgentState.blocked => 'Resolved',
+      };
+    }
+    return '$origin · $current';
   }
 }
 
@@ -828,7 +790,6 @@ class _InboxEmptyState extends StatelessWidget {
   final VoidCallback onOpenRoomTab;
 
   String? _roomHint() {
-    if (filter == InboxFilter.archived) return null;
     final parts = <String>[
       if (workingCount > 0) '$workingCount working',
       if (idleCount > 0) '$idleCount idle',
@@ -843,20 +804,15 @@ class _InboxEmptyState extends StatelessWidget {
     final scheme = theme.colorScheme;
     final hint = _roomHint();
     final (icon, title, subtitle) = switch (filter) {
-      InboxFilter.inbox => (
+      InboxFilter.unread => (
         Icons.check_circle_outline_rounded,
-        'All clear',
+        'All caught up',
         'Nothing needs attention',
       ),
-      InboxFilter.unread => (
-        Icons.mark_email_read_outlined,
-        'All caught up',
-        'No unread reminders',
-      ),
-      InboxFilter.archived => (
-        Icons.inventory_2_outlined,
-        'No archived reminders',
-        'Resolved reminders archive automatically after an hour',
+      InboxFilter.all => (
+        Icons.inbox_outlined,
+        'No reminders yet',
+        'Completed, blocked, and error alerts appear here for 7 days',
       ),
     };
     return Center(

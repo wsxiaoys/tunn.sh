@@ -789,11 +789,14 @@ void main() {
         InboxItemStatus.read,
       );
 
-      // Pop back to Inbox -> both remain visible in Inbox (as read), while
-      // Unread filter is empty.
+      // Pop back to Inbox -> Unread filter is empty while All filter shows both
+      // read reminders.
       Navigator.of(tester.element(find.byType(TerminalPage))).pop();
       await settle(tester);
       await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
+      await settle(tester);
+      expect(find.text('All caught up'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
       await settle(tester);
       expect(
         find.byKey(const ValueKey('inbox-item:workstation-a:pane-done')),
@@ -803,9 +806,6 @@ void main() {
         find.byKey(const ValueKey('inbox-item:workstation-a:pane-err')),
         findsOneWidget,
       );
-      await tester.tap(find.byKey(const ValueKey('inbox-filter-unread')));
-      await settle(tester);
-      expect(find.text('All caught up'), findsOneWidget);
     },
   );
 
