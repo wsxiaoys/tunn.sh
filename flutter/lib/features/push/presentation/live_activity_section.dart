@@ -6,8 +6,8 @@ import 'package:conduit/features/push/presentation/live_activity_controller.dart
 import 'package:flutter/material.dart';
 
 /// Embeddable Live Activity (iOS) / Live Status Notification (Android) settings
-/// section for the Appearance sheet, with an Option A preview card, opt-in
-/// toggle, and privacy disclosure.
+/// section for the Appearance sheet, with an Option A preview card and opt-in
+/// toggle.
 class LiveActivitySection extends StatelessWidget {
   const LiveActivitySection({required this.controller, super.key});
 
@@ -23,15 +23,7 @@ class LiveActivitySection extends StatelessWidget {
         final isAndroid = controller.platform == 'android';
         final toggleTitle = isAndroid
             ? 'Live Status Notification'
-            : 'Live Activity & Dynamic Island';
-        final privacyBody = isAndroid
-            ? 'Show aggregate agent counts (working, blocked, error) in an ongoing notification. '
-                  'Privacy note: Only anonymous room-level counts are sent through the relay '
-                  'and FCM — never node names, paths, commands, or terminal text.'
-            : 'Show aggregate agent counts (working, blocked, error) on your Lock Screen and Dynamic Island. '
-                  'Privacy note: Apple\'s Live Activity pushes cannot be end-to-end encrypted. '
-                  'Only anonymous room-level counts are sent through the relay and APNs — '
-                  'never node names, paths, commands, or terminal text.';
+            : 'Live Activity';
         final permissionDenied =
             controller.authorizationStatus == PushAuthorizationStatus.denied;
 
@@ -75,39 +67,6 @@ class LiveActivitySection extends StatelessWidget {
                     color: scheme.onSurfaceVariant,
                   ),
                 ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Container(
-              key: const ValueKey('live-activity-privacy-box'),
-              padding: const EdgeInsets.all(TunnSpace.md),
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHighest.withValues(alpha: 0.65),
-                borderRadius: BorderRadius.circular(TunnRadius.tile),
-                border: Border.all(color: scheme.outlineVariant),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(top: 1),
-                    child: Icon(
-                      Icons.shield_outlined,
-                      size: 18,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(width: TunnSpace.md),
-                  Expanded(
-                    child: Text(
-                      privacyBody,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        height: 1.45,
-                      ),
-                    ),
-                  ),
-                ],
               ),
             ),
             if (permissionDenied) ...[

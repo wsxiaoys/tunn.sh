@@ -41,9 +41,7 @@ RoomIdentity _testIdentity() {
 
 void main() {
   group('LiveActivitySection', () {
-    testWidgets('renders Option A preview, privacy copy, and toggles state', (
-      tester,
-    ) async {
+    testWidgets('renders Option A preview and toggles state', (tester) async {
       final repo = InMemoryRoomRepository(
         identity: _testIdentity(),
         relay: const RelayConfig(host: 'tunn.sh', port: 22),
@@ -102,7 +100,8 @@ void main() {
       );
 
       expect(find.text('LIVE ACTIVITY'), findsOneWidget);
-      expect(find.text('Live Activity & Dynamic Island'), findsOneWidget);
+      expect(find.text('Live Activity'), findsOneWidget);
+      expect(find.textContaining('Dynamic Island'), findsNothing);
       expect(
         find.byKey(const ValueKey('live-activity-preview-card')),
         findsOneWidget,
@@ -112,12 +111,9 @@ void main() {
       expect(find.text('Blocked'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('live-activity-privacy-box')),
-        findsOneWidget,
+        findsNothing,
       );
-      expect(
-        find.textContaining('cannot be end-to-end encrypted'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('Privacy note'), findsNothing);
       expect(
         find.byKey(const ValueKey('live-activity-open-settings')),
         findsNothing,
@@ -293,7 +289,10 @@ void main() {
       expect(find.text('LIVE STATUS'), findsOneWidget);
       expect(find.text('LIVE ACTIVITY'), findsNothing);
       expect(find.text('Live Status Notification'), findsOneWidget);
-      expect(find.textContaining('relay and FCM'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('live-activity-privacy-box')),
+        findsNothing,
+      );
       expect(
         tester.widget<TunnGlyph>(find.byType(TunnGlyph)).color,
         const Color(0xFFAD4B25),
