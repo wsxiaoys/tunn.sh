@@ -48,6 +48,11 @@ class AppTheme {
       onPrimaryContainer: foreground,
       secondary: palette.accentSecondary,
       onSecondary: onAccent,
+      secondaryContainer: Color.alphaBlend(
+        accent.withValues(alpha: 0.14),
+        panel,
+      ),
+      onSecondaryContainer: foreground,
       tertiary: palette.accentSecondary,
       surface: panel,
       onSurface: foreground,
@@ -92,6 +97,36 @@ class AppTheme {
           fontWeight: FontWeight.w600,
           letterSpacing: -0.2,
         ),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        height: 60,
+        backgroundColor: panel,
+        surfaceTintColor: Colors.transparent,
+        shadowColor: Colors.transparent,
+        elevation: 0,
+        indicatorColor: Colors.transparent,
+        indicatorShape: const StadiumBorder(),
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        labelPadding: EdgeInsets.zero,
+        overlayColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.pressed)) {
+            return accent.withValues(alpha: 0.08);
+          }
+          return Colors.transparent;
+        }),
+        iconTheme: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return IconThemeData(color: selected ? accent : muted, size: 22);
+        }),
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final selected = states.contains(WidgetState.selected);
+          return textTheme.labelSmall?.copyWith(
+            color: selected ? accent : muted,
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            letterSpacing: 0.2,
+          );
+        }),
       ),
       cardTheme: CardThemeData(
         color: panel,

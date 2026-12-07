@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
@@ -537,6 +539,83 @@ void main() {
       expect(find.text('beta-task'), findsOneWidget);
       expect(find.text('alpha-task'), findsNothing);
       expect(await inboxRepo.load('room-b'), hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'renders bottom NavigationBar with top hairline border, minimal theme, and cohesive icons',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final lockController = AppLockController(AlwaysAuthenticates());
+      await lockController.unlock();
+
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        FakeRoomClient(
+          info: const RoomInfo(
+            room: 'ab12',
+            self: 'dev',
+            nodes: [RoomNode(name: 'laptop', online: true)],
+          ),
+        ),
+      );
+      final theme = AppTheme.build(
+        brightness: Brightness.dark,
+        palette: AppPalette.tunn,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: theme,
+          home: AppShell(
+            roomController: controller,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: lockController,
+            sftpRepository: NoNetworkSftpRepository(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            inboxRepository: KvInboxRepository(MemoryKvStore()),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      final navBarFinder = find.byKey(const ValueKey('room-shell-nav-bar'));
+      expect(navBarFinder, findsOneWidget);
+      expect(find.byKey(const ValueKey('nav-tab-inbox')), findsOneWidget);
+      expect(find.byKey(const ValueKey('nav-tab-room')), findsOneWidget);
+      expect(find.byKey(const ValueKey('nav-tab-browser')), findsOneWidget);
+      expect(find.byKey(const ValueKey('nav-inbox-badge')), findsOneWidget);
+
+      final navBar = tester.widget<NavigationBar>(navBarFinder);
+      expect(navBar.destinations, hasLength(3));
+      final roomDest = navBar.destinations[1] as NavigationDestination;
+      final browserDest = navBar.destinations[2] as NavigationDestination;
+      expect((roomDest.icon as Icon).icon, Icons.dns_outlined);
+      expect((roomDest.selectedIcon as Icon).icon, Icons.dns_rounded);
+      expect((browserDest.icon as Icon).icon, Icons.explore_outlined);
+      expect((browserDest.selectedIcon as Icon).icon, Icons.explore_rounded);
+
+      final borderBox = tester.widget<DecoratedBox>(
+        find
+            .ancestor(of: navBarFinder, matching: find.byType(DecoratedBox))
+            .first,
+      );
+      expect(borderBox.position, DecorationPosition.foreground);
+      final decoration = borderBox.decoration as BoxDecoration;
+      expect(
+        decoration.border,
+        Border(top: BorderSide(color: theme.colorScheme.outlineVariant)),
+      );
+      expect(tester.getSize(navBarFinder).height, 60);
     },
   );
 }
