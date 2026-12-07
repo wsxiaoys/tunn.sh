@@ -457,6 +457,7 @@ func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, erro
 	}
 	args := signalUpstreamArgs(cfg.Relay, proxyCmd)
 	cmd := exec.Command(sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
+	hideWindow(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, nil, err

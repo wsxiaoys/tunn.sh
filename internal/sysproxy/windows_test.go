@@ -251,3 +251,83 @@ func TestWindowsRestoreMatchingAndChanged(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsEdgeCases(t *testing.T) {
+	t.Run("stale ProxyServer with ProxyEnable 0x0 does not conflict", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		f := &fakeReg{proxyEnable: "0x0", proxyServer: "127.0.0.1:7890"}
+
+		res, err := applyPacWindows(f, testPAC, statePath)
+		if err != nil {
+			t.Fatalf("applyPacWindows: %v", err)
+		}
+		if len(res.Conflicts) != 0 || len(res.Applied) != 1 {
+			t.Fatalf("res = %+v, want applied without conflicts", res)
+		}
+		if *notified != 1 {
+			t.Errorf("notify calls = %d, want 1", *notified)
+		}
+	})
+
+	t.Run("ProxyEnable 0x1 with empty ProxyServer conflicts", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		f := &fakeReg{proxyEnable: "0x1"}
+
+		res, err := applyPacWindows(f, testPAC, statePath)
+		if err != nil {
+			t.Fatalf("applyPacWindows: %v", err)
+		}
+		if len(res.Conflicts) != 1 || res.Conflicts[0].Kind != "manual" || res.Conflicts[0].Detail != "manual proxy already enabled" {
+			t.Fatalf("conflicts = %+v, want manual without server detail", res.Conflicts)
+		}
+		if *notified != 0 {
+			t.Errorf("notify calls = %d, want 0", *notified)
+		}
+	})
+
+	t.Run("ProxyEnable 0x1 and conflicting AutoConfigURL reports both", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		f := &fakeReg{
+			proxyEnable:   "0x1",
+			proxyServer:   "10.0.0.1:8080",
+			autoConfigURL: "http://corp.example/proxy.pac",
+		}
+
+		res, err := applyPacWindows(f, testPAC, statePath)
+		if err != nil {
+			t.Fatalf("applyPacWindows: %v", err)
+		}
+		if len(res.Applied) != 0 || len(res.Conflicts) != 2 {
+			t.Fatalf("res = %+v, want 2 conflicts", res)
+		}
+		if res.Conflicts[0].Kind != "manual" || res.Conflicts[1].Kind != "pac" {
+			t.Fatalf("conflicts = %+v, want [manual, pac]", res.Conflicts)
+		}
+		if *notified != 0 {
+			t.Errorf("notify calls = %d, want 0", *notified)
+		}
+	})
+
+	t.Run("REG_EXPAND_SZ and decimal ProxyEnable", func(t *testing.T) {
+		notified := hookWinNotify(t)
+		statePath := filepath.Join(t.TempDir(), "web-pac.json")
+		f := &fakeReg{
+			proxyEnable: "1",
+			extraLines:  []string{`    AutoConfigURL    REG_EXPAND_SZ    http://other.example/proxy.pac`},
+		}
+
+		res, err := applyPacWindows(f, testPAC, statePath)
+		if err != nil {
+			t.Fatalf("applyPacWindows: %v", err)
+		}
+		if len(res.Conflicts) != 2 || res.Conflicts[0].Kind != "manual" || res.Conflicts[1].Kind != "pac" {
+			t.Fatalf("conflicts = %+v, want [manual, pac]", res.Conflicts)
+		}
+		if *notified != 0 {
+			t.Errorf("notify calls = %d, want 0", *notified)
+		}
+	})
+}

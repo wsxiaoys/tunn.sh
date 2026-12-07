@@ -1,15 +1,16 @@
 // Package sysproxy points the desktop system proxy at tunn's local PAC file and
 // can safely undo exactly what it changed.
 //
-// It covers macOS (/usr/sbin/networksetup, per network service) and Linux
-// GNOME/KDE, with one hard rule from #290: never overwrite a proxy or PAC that
-// another tool configured. An occupied slot in any service is reported as a
-// Conflict and left untouched; the caller falls back to the printed
-// Clash/Surge rules from FormatRules.
+// It covers macOS (/usr/sbin/networksetup, per network service), Linux
+// GNOME/KDE, and Windows (WinInet Internet Settings registry + refresh), with
+// one hard rule from #290: never overwrite a proxy or PAC that another tool
+// configured. An occupied slot in any service is reported as a Conflict and
+// left untouched; the caller falls back to the printed Clash/Surge rules from
+// FormatRules.
 //
-// The package has zero third-party dependencies and takes its process boundary
-// as an interface (Runner), so every backend is unit-testable on any host —
-// including the macOS path, which runs on Linux too.
+// The package takes its process boundary as an interface (Runner), so every
+// backend is unit-testable on any host — including the macOS and Windows paths,
+// which run on Linux too.
 package sysproxy
 
 import (

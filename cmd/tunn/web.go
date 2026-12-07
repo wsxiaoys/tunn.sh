@@ -344,10 +344,11 @@ func serveWeb(ctx context.Context, cfg webDaemonConfig, stderr io.Writer) int {
 // ── service install / uninstall ─────────────────────────────────────────────
 
 // installWebService writes and starts the platform's user service running
-// `<exe> _web --port <port> --relay <relay>`, returning the artifact path and
-// the supervisor mode ("systemd" / "launchd"). It does NOT inject SSH_AUTH_SOCK
-// into the unit: the daemon relies on the standard user environment and
-// ~/.ssh/config, exactly as the node daemon does.
+// `<exe> _web --port <port> --relay <relay>` (plus `--log <path>` on Windows),
+// returning the artifact path and the supervisor mode ("systemd" / "launchd" /
+// "schtasks"). It does NOT inject SSH_AUTH_SOCK into the unit: the daemon
+// relies on the standard user environment and ~/.ssh/config, exactly as the
+// node daemon does.
 //
 // Unlike the node's install there is no detached-restart policy and no
 // unchanged-unit shortcut: re-running `tunn web on` is meant to rewrite the
