@@ -1,42 +1,87 @@
 // The `tunn dial` C-API logic, kept out of the cgo file so it can be
 // unit-tested: a Go test cannot import "C" itself, so the exported shims in
-// export.go are one line each and the JSON contract lives here (mirroring
-// socksapi.go).
+// export.go are thin wrappers and the JSON/session contract lives here
+// (mirroring roomapi.go / socksapi.go).
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/dialbridge"
 )
 
-// dialMu guards dialProxies: a live dial proxy is looked up by the loopback
-// address handed to the caller.
+// dialSession is the minimal interface dialSessions needs from
+// *dialbridge.Session, allowing unit tests to swap dialStartSession.
+type dialSession interface {
+	Write(p []byte) error
+	Close() error
+}
+
+// dialStartSession starts one in-process dialbridge.Session; tests can swap it
+// to exercise the C-API framing and lifecycle without dialing a network.
+var dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+	return dialbridge.Start(cfg)
+}
+
+type dialEntry struct {
+	sess    dialSession
+	stopped atomic.Bool
+	closed  bool
+}
+
+// dialMu guards dialSeq and dialSessions: a live dial session is looked up by
+// the opaque ID ("d1", "d2", ...) handed to the caller.
 var (
-	dialMu      sync.Mutex
-	dialProxies = map[string]*dialbridge.Proxy{}
+	dialMu       sync.Mutex
+	dialSeq      uint64
+	dialSessions = map[string]*dialEntry{}
 )
 
-// errUnknownDialProxy is the reply for an address no live proxy owns.
-var errUnknownDialProxy = errors.New("unknown proxy")
-
-// dialStart starts a loopback dial proxy for one tunn.sh target and renders the
-// reply the C API returns:
+// dialStart starts an in-process dial session for one tunn.sh target and
+// renders the reply the C API returns:
 //
-//	{"addr":"127.0.0.1:54321"}   on success
-//	{"error":"..."}              on failure
+//	{"id":"d1"}       on success
+//	{"error":"..."}   on failure
 //
-// keyPEM is the caller's OpenSSH/PEM Ed25519 private key (from the app's
-// Keychain); hostKeyLine is the relay's public key in authorized_keys form (the
-// pin), or "" to accept any (not for production).
-func dialStart(relay, target, port, user, keyPEM, hostKeyLine string) string {
+// Incoming stream bytes are delivered via postBytes; route/link status updates
+// (`{"event":"status",...}`) and stream termination (`{"event":"closed",...}`)
+// are delivered via postString.
+func dialStart(
+	relay, target, port, user, keyPEM, hostKeyLine string,
+	postBytes func([]byte) bool,
+	postString func(string) bool,
+) string {
 	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
 	if err != nil {
 		return errorJSON(err)
 	}
-	p, err := dialbridge.Start(dialbridge.Config{
+
+	dialMu.Lock()
+	dialSeq++
+	id := fmt.Sprintf("d%d", dialSeq)
+	entry := &dialEntry{}
+	dialMu.Unlock()
+
+	var (
+		statusMu sync.Mutex
+		curRoute dial.Route
+		hasRoute bool
+		curLink  bool
+		hasLink  bool
+	)
+
+	emitStatus := func(msg string) {
+		if postString != nil && !entry.stopped.Load() {
+			postString(msg)
+		}
+	}
+
+	sess, err := dialStartSession(dialbridge.Config{
 		Relay:      cfg.Relay,
 		User:       cfg.User,
 		Target:     target,
@@ -44,64 +89,103 @@ func dialStart(relay, target, port, user, keyPEM, hostKeyLine string) string {
 		Signer:     cfg.Signer,
 		HostKey:    cfg.HostKey,
 		HostKeyPin: cfg.HostKeyPin,
+		OnData: func(chunk []byte) bool {
+			if postBytes == nil {
+				return true
+			}
+			return postBytes(chunk)
+		},
+		OnRoute: func(rt dial.Route) {
+			statusMu.Lock()
+			curRoute = rt
+			hasRoute = true
+			msg := dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink)
+			statusMu.Unlock()
+			emitStatus(msg)
+		},
+		OnLink: func(up bool) {
+			statusMu.Lock()
+			curLink = up
+			hasLink = true
+			msg := dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink)
+			statusMu.Unlock()
+			emitStatus(msg)
+		},
+		OnClose: func(cerr error) {
+			dialMu.Lock()
+			entry.closed = true
+			if dialSessions[id] == entry {
+				delete(dialSessions, id)
+			}
+			dialMu.Unlock()
+			if postString != nil && !entry.stopped.Load() {
+				postString(dialClosedEventJSON(cerr))
+			}
+		},
 	})
 	if err != nil {
 		return errorJSON(err)
 	}
-	addr := p.Addr()
+
 	dialMu.Lock()
-	dialProxies[addr] = p
+	entry.sess = sess
+	if !entry.closed {
+		dialSessions[id] = entry
+	}
 	dialMu.Unlock()
-	return jsonString(map[string]string{"addr": addr})
+	return jsonString(map[string]string{"id": id})
 }
 
-// dialStop closes the proxy whose loopback address dialStart returned and drops
-// it from the registry. It is idempotent.
-func dialStop(addr string) {
+// dialWrite enqueues outbound bytes for the live session identified by id:
+//
+//	 0  on success (including empty data when the session is open)
+//	-1  when id is unknown or the session is closed
+//	-2  when the session's bounded write buffer is full
+func dialWrite(id string, data []byte) int32 {
 	dialMu.Lock()
-	p := dialProxies[addr]
-	delete(dialProxies, addr)
+	entry := dialSessions[id]
+	var sess dialSession
+	if entry != nil && !entry.closed {
+		sess = entry.sess
+	}
 	dialMu.Unlock()
-	if p != nil {
-		_ = p.Close()
+	if sess == nil {
+		return -1
+	}
+	err := sess.Write(data)
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, dialbridge.ErrWriteBufferFull) {
+		return -2
+	}
+	return -1
+}
+
+// dialStop closes the session identified by id and drops it from the registry.
+// It is idempotent.
+func dialStop(id string) {
+	dialMu.Lock()
+	entry := dialSessions[id]
+	if entry != nil {
+		entry.stopped.Store(true)
+		delete(dialSessions, id)
+	}
+	dialMu.Unlock()
+	if entry != nil && entry.sess != nil {
+		_ = entry.sess.Close()
 	}
 }
 
-// dialStatus renders the live state of the proxy whose loopback address
-// dialStart returned, as the JSON object the C API returns:
+// dialStatusEventJSON renders a pushed status event from the latest cached
+// route and link state:
 //
-//	{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}   a route is known
-//	{"state":"ready","route":"direct","rtt_ms":12,"link":"down"} route known, the
-//	                                                            resume link is
-//	                                                            detached and
-//	                                                            redialing
-//	{"state":"pending","link":"up"}                              proxy up, no route yet
-//	{"error":"unknown proxy"}                                    the address is unregistered
-//
-// `link` is present only once the dial engine has reported a link state; it is
-// omitted while the state is unknown, so an older engine's reply is unchanged.
-// It never blocks: the state is read from the proxy's in-process cache, so the
-// caller can poll it on a short timer.
-func dialStatus(addr string) string {
-	dialMu.Lock()
-	p := dialProxies[addr]
-	dialMu.Unlock()
-	if p == nil {
-		return errorJSON(errUnknownDialProxy)
+//	{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up"}
+//	{"event":"status","state":"pending","link":"up"}
+func dialStatusEventJSON(rt dial.Route, hasRoute, linkUp, hasLink bool) string {
+	out := map[string]any{
+		"event": "status",
 	}
-	rt, ok := p.Route()
-	linkUp, hasLink := p.Link()
-	return dialStatusJSON(rt, ok, linkUp, hasLink)
-}
-
-// dialStatusJSON renders the tunn_dial_status contract from a proxy's cached
-// route and link state. `state`/`route`/`rtt_ms` are unchanged by the link
-// state, so a client that only knows those three keys keeps working, and `link`
-// rides alongside them. `route` carries dial.Route.Kind ("direct",
-// "direct-wan", "peer-relay", "relay"), intentionally distinct from
-// tunn_ping's "direct-lan".
-func dialStatusJSON(rt dial.Route, hasRoute, linkUp, hasLink bool) string {
-	out := map[string]any{}
 	if hasRoute {
 		out["state"] = "ready"
 		out["route"] = rt.Kind
@@ -115,6 +199,20 @@ func dialStatusJSON(rt dial.Route, hasRoute, linkUp, hasLink bool) string {
 		} else {
 			out["link"] = "down"
 		}
+	}
+	return jsonString(out)
+}
+
+// dialClosedEventJSON renders a pushed close event when dial.Run terminates:
+//
+//	{"event":"closed"}                 clean close or context cancellation
+//	{"event":"closed","error":"..."}   non-cancellation failure
+func dialClosedEventJSON(err error) string {
+	out := map[string]any{
+		"event": "closed",
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		out["error"] = err.Error()
 	}
 	return jsonString(out)
 }

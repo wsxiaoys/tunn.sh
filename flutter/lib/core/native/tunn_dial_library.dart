@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:conduit/core/native/tunn_dylib_loader.dart';
 import 'package:ffi/ffi.dart';
@@ -7,8 +8,10 @@ import 'package:ffi/ffi.dart';
 /// The native calls the embedded Go bridge exposes. It is an interface so a test
 /// (or a future non-FFI backend) can stand in without the dylib.
 abstract interface class TunnDialBackend {
-  /// Starts a dial proxy and returns the bridge's raw JSON reply
-  /// (`{"addr":...}` or `{"error":...}`).
+  /// Starts an in-process dial session that pushes raw SSH bytes (`Uint8List`)
+  /// and JSON status/closed events (`String`) to [dartPort] via
+  /// `Dart_PostCObject` (after one-time `Dart_InitializeApiDL` with [dartApi]).
+  /// Returns the bridge's raw JSON reply (`{"id":"d1"}` or `{"error":...}`).
   String start({
     required String relay,
     required String target,
@@ -16,15 +19,17 @@ abstract interface class TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    required int dartPort,
+    required Pointer<Void> dartApi,
   });
 
-  /// Stops the proxy whose loopback address [start] returned.
-  void stop(String addr);
+  /// Enqueues outbound bytes for the live session [id] without blocking.
+  /// Returns `0` on success, `-1` if [id] is unknown/closed, or `-2` if the
+  /// session's bounded write buffer is full.
+  int write(String id, Uint8List data);
 
-  /// Returns the bridge's raw JSON route reply for the proxy at [addr]:
-  /// `{"state":"ready","route":...,"rtt_ms":...}`, `{"state":"pending"}`, or
-  /// `{"error":"unknown proxy"}`. Cheap enough to poll.
-  String status(String addr);
+  /// Stops the session whose opaque ID [start] returned. Idempotent.
+  void stop(String id);
 
   /// Runs `tunn netcheck` for [relay] and returns its Result JSON. BLOCKING, up
   /// to ~10s; the caller must run it off the UI thread (a background isolate).
@@ -117,6 +122,8 @@ typedef _StartNative =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
     );
 typedef _StartDart =
     Pointer<Utf8> Function(
@@ -126,11 +133,13 @@ typedef _StartDart =
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
+      int,
+      Pointer<Void>,
     );
+typedef _WriteNative = Int32 Function(Pointer<Utf8>, Pointer<Uint8>, Int32);
+typedef _WriteDart = int Function(Pointer<Utf8>, Pointer<Uint8>, int);
 typedef _StopNative = Void Function(Pointer<Utf8>);
 typedef _StopDart = void Function(Pointer<Utf8>);
-typedef _StatusNative = Pointer<Utf8> Function(Pointer<Utf8>);
-typedef _StatusDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _NetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _NetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _RoomInfoNative =
@@ -206,8 +215,8 @@ const String _emptyDialReplyError =
     '{"error":"the tunn dial bridge returned nothing"}';
 
 /// The embedded Go `tunn dial` engine, exposed to dart:ffi through its C API:
-/// `tunn_dial_start` (returns `127.0.0.1:<port>`), `tunn_dial_stop`,
-/// `tunn_dial_status` (the live route), `tunn_netcheck` (the local NAT/edge
+/// `tunn_dial_start` (returns opaque session id `{"id":"d1"}`),
+/// `tunn_dial_write`, `tunn_dial_stop`, `tunn_netcheck` (the local NAT/edge
 /// check), `tunn_ping` (the four-route RTT diagnostic over the in-process relay
 /// client), `tunn_room_info`, `tunn_room_watch_start`, `tunn_room_watch_stop`,
 /// `tunn_relay_exec`, `tunn_relay_reset`, and `tunn_dial_free`.
@@ -222,8 +231,8 @@ const String _emptyDialReplyError =
 class TunnDialLibrary implements TunnDialBackend {
   TunnDialLibrary._(
     this._start,
+    this._write,
     this._stop,
-    this._status,
     this._netcheck,
     this._ping,
     this._free,
@@ -235,8 +244,8 @@ class TunnDialLibrary implements TunnDialBackend {
   );
 
   final _StartDart _start;
+  final _WriteDart _write;
   final _StopDart _stop;
-  final _StatusDart _status;
   final _NetcheckDart _netcheck;
   final _PingDart _ping;
   final TunnFreeDart _free;
@@ -258,8 +267,8 @@ class TunnDialLibrary implements TunnDialBackend {
     try {
       return TunnDialLibrary._(
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
+        lib.lookupFunction<_WriteNative, _WriteDart>('tunn_dial_write'),
         lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
-        lib.lookupFunction<_StatusNative, _StatusDart>('tunn_dial_status'),
         lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
         lib.lookupFunction<_PingNative, _PingDart>('tunn_ping'),
         free,
@@ -306,6 +315,8 @@ class TunnDialLibrary implements TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    required int dartPort,
+    required Pointer<Void> dartApi,
   }) {
     final relayC = relay.toNativeUtf8();
     final targetC = target.toNativeUtf8();
@@ -315,7 +326,16 @@ class TunnDialLibrary implements TunnDialBackend {
     final hostKeyC = relayHostKey.toNativeUtf8();
     try {
       return consumeNativeUtf8(
-        _start(relayC, targetC, portC, userC, keyC, hostKeyC),
+        _start(
+          relayC,
+          targetC,
+          portC,
+          userC,
+          keyC,
+          hostKeyC,
+          dartPort,
+          dartApi,
+        ),
         _free,
         emptyError: _emptyDialReplyError,
       );
@@ -331,17 +351,32 @@ class TunnDialLibrary implements TunnDialBackend {
   }
 
   @override
-  void stop(String addr) {
-    final addrC = addr.toNativeUtf8();
+  int write(String id, Uint8List data) {
+    final idC = id.toNativeUtf8();
+    Pointer<Uint8> buf = nullptr;
     try {
-      _stop(addrC);
+      if (data.isNotEmpty) {
+        buf = malloc.allocate<Uint8>(data.length);
+        buf.asTypedList(data.length).setAll(0, data);
+      }
+      return _write(idC, buf, data.length);
     } finally {
-      malloc.free(addrC);
+      if (buf != nullptr) {
+        malloc.free(buf);
+      }
+      malloc.free(idC);
     }
   }
 
   @override
-  String status(String addr) => _stringCall(_status, addr);
+  void stop(String id) {
+    final idC = id.toNativeUtf8();
+    try {
+      _stop(idC);
+    } finally {
+      malloc.free(idC);
+    }
+  }
 
   @override
   String netcheck(String relay) => _stringCall(_netcheck, relay);
@@ -477,7 +512,7 @@ class TunnDialLibrary implements TunnDialBackend {
 
   /// Calls a `char* f(char*)` export, copying the returned string and freeing
   /// both it and the argument.
-  String _stringCall(_StatusDart fn, String arg) {
+  String _stringCall(_NetcheckDart fn, String arg) {
     final argC = arg.toNativeUtf8();
     try {
       return consumeNativeUtf8(

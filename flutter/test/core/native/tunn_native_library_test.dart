@@ -1,4 +1,5 @@
 import 'dart:ffi';
+import 'dart:typed_data';
 
 import 'package:conduit/core/native/tunn_native_library.dart';
 import 'package:conduit/core/ssh/ssh_client_factory.dart';
@@ -156,6 +157,23 @@ void main() {
       expect(native.socks, isNotNull);
       expect(processCalls, 0);
       expect(native.dial!.resetRelay(), contains('"ok":true'));
+      expect(
+        native.dial!.write('d-nonexistent', Uint8List.fromList([1, 2, 3])),
+        -1,
+      );
+      expect(
+        native.dial!.start(
+          relay: '127.0.0.1:1',
+          target: 'gpu.tunn',
+          port: '22',
+          user: 'tunn',
+          keyPem: 'bad-key',
+          relayHostKey: '',
+          dartPort: 0,
+          dartApi: NativeApi.initializeApiDLData,
+        ),
+        contains('"error"'),
+      );
       expect(native.socks!.reset('127.0.0.1:0'), contains('"error"'));
     });
   });

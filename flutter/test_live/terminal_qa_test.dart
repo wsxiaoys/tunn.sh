@@ -455,9 +455,9 @@ class _QaSessionHarness {
       }
 
       // Explicitly assert NativeTunnDial was actually selected and used (not a
-      // silent fallback to bastion/ssh transport). NativeTunnDial polls the
-      // bridge's winning route every 1s, so allow up to 5s for the first ready
-      // status before asserting.
+      // silent fallback to bastion/ssh transport). NativeTunnDial receives the
+      // bridge's winning route as a pushed event over its Dart_Port; allow up
+      // to 5s for the first ready status before asserting.
       final routeDeadline = DateTime.now().add(const Duration(seconds: 5));
       while (session.tunnelRoute == null &&
           DateTime.now().isBefore(routeDeadline)) {
@@ -488,6 +488,16 @@ class _QaSessionHarness {
             '[$scenario] TerminalEventSink must observe a structured `link` '
             'event with a valid TunnelRouteKind route',
       );
+
+      // Wait for the attached muxer/shell to paint its initial viewport before
+      // sending commands (with pushed route status, open() otherwise returns
+      // ~50ms after connect before slower muxers like tuios attach stdin).
+      await _waitUntil(
+        () => activeScreenText(session.terminal).trim().isNotEmpty,
+        timeout: const Duration(seconds: 5),
+        description: '[$scenario] initial terminal output on attach',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 300));
 
       final initialTabId = (session.activeTab ?? session.tabs.first).id;
       log.log(

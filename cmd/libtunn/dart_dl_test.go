@@ -6,8 +6,10 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/dialbridge"
 )
 
 // TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI verifies that
@@ -62,10 +64,72 @@ func TestRoomWatchStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 	}
 }
 
-// TestDartCObjectValueSize verifies tunn_dart_cobject_t.value is at least as
-// large as the 64-bit Dart SDK's 40-byte Dart_CObject value union.
-func TestDartCObjectValueSize(t *testing.T) {
-	if got := dartCObjectValueSize(); got < 40 {
-		t.Fatalf("sizeof(tunn_dart_cobject_t.value) = %d, want >= 40", got)
+// TestDialStartDartRejectsBadPortAndUninitializedAPI verifies that
+// tunn_dial_start rejects dartPort == 0 and an uninitialized Dart Native API
+// synchronously with {"error":...} before starting any session.
+func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
+	key, _ := testKeyPEM(t)
+
+	origStart := dialStartSession
+	t.Cleanup(func() { dialStartSession = origStart })
+	var started atomic.Int32
+	dialStartSession = func(dialbridge.Config) (dialSession, error) {
+		started.Add(1)
+		return nil, nil
+	}
+
+	dartAPIMu.Lock()
+	origInit := dartAPIInit
+	dartAPIInit = false
+	dartAPIMu.Unlock()
+	t.Cleanup(func() {
+		dartAPIMu.Lock()
+		dartAPIInit = origInit
+		dartAPIMu.Unlock()
+	})
+
+	// Uninitialized Dart API with a non-zero port must fail synchronously.
+	got := decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", "tunn", key, "", 42, nil))
+	if got["error"] == nil {
+		t.Fatalf("uninitialized dartAPI = %v, want synchronous error", got)
+	}
+
+	// port == 0 must fail synchronously even if the Dart API is initialized.
+	dartAPIMu.Lock()
+	dartAPIInit = true
+	dartAPIMu.Unlock()
+	got = decodeReply(t, dialStartDart("127.0.0.1:22", "gpu.tunn", "22", "tunn", key, "", 0, nil))
+	if got["error"] == nil {
+		t.Fatalf("port == 0 = %v, want synchronous error", got)
+	}
+
+	if started.Load() != 0 {
+		t.Fatalf("dialStartSession was invoked %d times, want 0", started.Load())
+	}
+}
+
+// TestDartCObjectLayout verifies tunn_dart_cobject_t sizes and as_typed_data
+// field offsets match the Dart SDK's dart_native_api.h ABI on 64-bit targets.
+func TestDartCObjectLayout(t *testing.T) {
+	layout := dartCObjectLayout()
+	if layout.valueSize < 40 {
+		t.Fatalf("sizeof(tunn_dart_cobject_t.value) = %d, want >= 40", layout.valueSize)
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if layout.valueOffset != 8 {
+			t.Fatalf("offsetof(value) = %d, want 8", layout.valueOffset)
+		}
+		if layout.tdTypeOffset != 8 {
+			t.Fatalf("offsetof(value.as_typed_data.type) = %d, want 8", layout.tdTypeOffset)
+		}
+		if layout.tdLengthOffset != 16 {
+			t.Fatalf("offsetof(value.as_typed_data.length) = %d, want 16", layout.tdLengthOffset)
+		}
+		if layout.tdValuesOffset != 24 {
+			t.Fatalf("offsetof(value.as_typed_data.values) = %d, want 24", layout.tdValuesOffset)
+		}
+		if layout.cobjectSize < 48 {
+			t.Fatalf("sizeof(tunn_dart_cobject_t) = %d, want >= 48", layout.cobjectSize)
+		}
 	}
 }

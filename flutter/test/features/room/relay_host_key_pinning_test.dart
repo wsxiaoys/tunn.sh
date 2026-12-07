@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:conduit/app/app_shell.dart';
@@ -35,10 +34,11 @@ import 'package:flutter_test/flutter_test.dart';
 import '../../support/test_doubles.dart';
 
 class _RecordingDialBackend implements TunnDialBackend {
-  _RecordingDialBackend(this.listenAddr);
+  _RecordingDialBackend([this.sessionId = 'd1']);
 
-  final String listenAddr;
-  final List<Map<String, String>> starts = <Map<String, String>>[];
+  final String sessionId;
+  final List<Map<String, Object?>> starts = <Map<String, Object?>>[];
+  final List<String> stops = <String>[];
 
   @override
   String start({
@@ -48,6 +48,8 @@ class _RecordingDialBackend implements TunnDialBackend {
     required String user,
     required String keyPem,
     required String relayHostKey,
+    required int dartPort,
+    required Pointer<Void> dartApi,
   }) {
     starts.add({
       'relay': relay,
@@ -56,15 +58,17 @@ class _RecordingDialBackend implements TunnDialBackend {
       'user': user,
       'keyPem': keyPem,
       'relayHostKey': relayHostKey,
+      'dartPort': dartPort,
+      'dartApi': dartApi,
     });
-    return jsonEncode({'addr': listenAddr});
+    return jsonEncode({'id': sessionId});
   }
 
   @override
-  String status(String addr) => '{"state":"pending"}';
+  int write(String id, Uint8List data) => 0;
 
   @override
-  void stop(String addr) {}
+  void stop(String id) => stops.add(id);
 
   @override
   String roomInfo({
@@ -502,12 +506,8 @@ void main() {
 
   group('NativeTunnDial + SshClientFactory host-key pinning', () {
     test('NativeTunnDial forwards target.relayHostKey to backend.start', () async {
-      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(server.close);
-      final backend = _RecordingDialBackend(
-        '${server.address.address}:${server.port}',
-      );
-      final dial = NativeTunnDial(backend);
+      final backend = _RecordingDialBackend('d-pin-1');
+      final dial = NativeTunnDial(backend, dartApi: nullptr);
 
       final socket = await dial.connect(
         const TunnDialTarget(
@@ -523,6 +523,7 @@ void main() {
 
       expect(backend.starts, hasLength(1));
       expect(backend.starts.single['relayHostKey'], pinnedRelayKey);
+      expect(backend.stops, ['d-pin-1']);
     });
 
     test('SshClientFactory forwards relay.hostKey to TunnDialTarget', () async {
