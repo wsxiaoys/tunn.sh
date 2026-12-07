@@ -100,6 +100,7 @@ void main() {
       );
 
       expect(find.text('LIVE ACTIVITY'), findsOneWidget);
+      expect(find.text('Preview'), findsOneWidget);
       expect(find.text('Live Activity'), findsOneWidget);
       expect(find.textContaining('Dynamic Island'), findsNothing);
       expect(
@@ -288,6 +289,7 @@ void main() {
 
       expect(find.text('LIVE STATUS'), findsOneWidget);
       expect(find.text('LIVE ACTIVITY'), findsNothing);
+      expect(find.text('Preview'), findsOneWidget);
       expect(find.text('Live Status Notification'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('live-activity-privacy-box')),
