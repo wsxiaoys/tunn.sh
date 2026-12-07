@@ -28,6 +28,15 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../support/test_doubles.dart';
 
+class _HangingTerminalRepo implements SshTerminalRepository {
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+  }) => Completer<SshTerminalSession>().future;
+}
+
 class _MutableRoomClient implements RoomClient {
   _MutableRoomClient(this.nextRoom);
 
@@ -1649,6 +1658,77 @@ void main() {
         persisted.firstWhere((e) => e.tab == 'pane-done').status,
         InboxItemStatus.unread,
       );
+    },
+  );
+
+  testWidgets(
+    'tapping in-app alert banner and backing out before SSH finishes connecting still marks the tapped alert read via onAgentTargetOpened',
+    (tester) async {
+      final inboxRepo = KvInboxRepository(MemoryKvStore());
+      final client = _MutableRoomClient(_buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      // Terminal repository keeps connect() in flight so SSH is still
+      // connecting (activeTab == null, isSwitchingTab == true) on back-out.
+      final hangingRepo = _HangingTerminalRepo();
+      final workspace = TerminalWorkspaceController(hangingRepo);
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: hangingRepo,
+        lockController: lock,
+        inboxRepository: inboxRepo,
+      );
+
+      // Navigate to Room tab so in-app alert banners are enabled.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+
+      // Deliver a new `error` alert on workstation-a:pane-banner.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-banner',
+              title: 'build-step',
+              status: AgentStatus(
+                state: AgentState.error,
+                msg: 'Compilation failed',
+              ),
+              since: '2026-12-06T09:10:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+
+      // Tap banner -> opens TerminalPage while SSH has not connected yet.
+      await tester.tap(find.byKey(const ValueKey('in-app-alert-card')));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.activeSession?.activeTab, isNull);
+      expect(workspace.activeSession?.isSwitchingTab, isTrue);
+
+      // Back out immediately before SSH finishes connecting.
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsNothing);
+
+      // Alert was marked read immediately via onAgentTargetOpened -> markTabRead.
+      final persisted = await inboxRepo.load('room-a');
+      expect(persisted, hasLength(1));
+      expect(persisted.single.tab, 'pane-banner');
+      expect(persisted.single.status, InboxItemStatus.read);
     },
   );
 }

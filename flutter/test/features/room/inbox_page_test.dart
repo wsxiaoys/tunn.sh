@@ -798,7 +798,9 @@ void main() {
         ),
       ];
 
-      await tester.pumpWidget(wrap(controller, entries: entries));
+      await tester.pumpWidget(
+        wrap(controller, entries: entries, initialFilter: InboxFilter.all),
+      );
       await tester.pumpAndSettle();
 
       // Live card shows 5-line monospace snippet shelf.
@@ -826,6 +828,87 @@ void main() {
       expect(
         find.byKey(const ValueKey('inbox-snippet:$plainId')),
         findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'peeked (read) live blocked item in Unread stays elevated with chromatic pill, no unread dot, and DismissDirection.none',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-blk-read',
+              title: 'approve-deploy',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+              since: '2026-12-05T11:50:00Z',
+            ),
+          ],
+        ),
+      ]);
+
+      final entries = [
+        InboxEntry(
+          id: 'workstation-a:p-blk-read:blocked:2026-12-05T11:50:00Z',
+          nodeName: 'workstation-a',
+          tab: 'p-blk-read',
+          alertState: AgentState.blocked,
+          blockedKind: AgentBlockedKind.permission,
+          title: 'approve-deploy',
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 50),
+          status: InboxItemStatus.read,
+          readAt: DateTime.utc(2026, 12, 5, 11, 52),
+        ),
+      ];
+
+      await tester.pumpWidget(wrap(controller, entries: entries));
+      await tester.pumpAndSettle();
+
+      final rowFinder = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-blk-read'),
+      );
+      expect(rowFinder, findsOneWidget);
+
+      // Card uses elevated surfaceContainerHighest (needsAttention == true).
+      final card = tester.widget<Card>(rowFinder);
+      final scheme = Theme.of(tester.element(rowFinder)).colorScheme;
+      expect(card.color, scheme.surfaceContainerHighest);
+
+      // Unread dot is omitted because status == read.
+      expect(
+        find.byKey(
+          const ValueKey(
+            'inbox-unread-dot:workstation-a:p-blk-read:blocked:2026-12-05T11:50:00Z',
+          ),
+        ),
+        findsNothing,
+      );
+
+      // Status pill keeps chromatic (non-subtle, filled-dot) Needs permission styling.
+      final pill = tester.widget<TunnStatusPill>(
+        find.descendant(of: rowFinder, matching: find.byType(TunnStatusPill)),
+      );
+      expect(pill.label, 'Needs permission');
+      expect(pill.subtle, isFalse);
+      expect(pill.outlinedDot, isFalse);
+
+      // Swipe is disabled while live blocked, and key is filter-scoped.
+      final dismissible = tester.widget<Dismissible>(
+        find.ancestor(of: rowFinder, matching: find.byType(Dismissible)),
+      );
+      expect(dismissible.direction, DismissDirection.none);
+      expect(
+        dismissible.key,
+        const ValueKey(
+          'inbox-dismiss:unread:workstation-a:p-blk-read:blocked:2026-12-05T11:50:00Z',
+        ),
       );
     },
   );

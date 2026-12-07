@@ -33,6 +33,9 @@ class InboxCoordinator extends ChangeNotifier {
   List<InboxEntry> _entries = const <InboxEntry>[];
   String? _loadedForRoom;
   String? _loadingForRoom;
+  String? _pendingTabReadsRoom;
+  final Map<String, DateTime> _pendingTabReads = <String, DateTime>{};
+  Future<void> _saveQueue = Future<void>.value();
   bool _drainingDeliveredAlerts = false;
   bool _disposed = false;
 
@@ -68,6 +71,7 @@ class InboxCoordinator extends ChangeNotifier {
       _entries = const <InboxEntry>[];
       _loadedForRoom = null;
       _loadingForRoom = null;
+      _clearPendingTabReads();
     }
   }
 
@@ -80,6 +84,7 @@ class InboxCoordinator extends ChangeNotifier {
       _entries = const <InboxEntry>[];
       _loadedForRoom = null;
       _loadingForRoom = null;
+      _clearPendingTabReads();
       if (hadEntries) {
         notifyListeners();
       }
@@ -90,6 +95,9 @@ class InboxCoordinator extends ChangeNotifier {
       return;
     }
     final roomId = room.room;
+    if (_pendingTabReadsRoom != null && _pendingTabReadsRoom != roomId) {
+      _clearPendingTabReads();
+    }
     if (_loadedForRoom != roomId) {
       final switchingRooms =
           (_loadedForRoom != null && _loadedForRoom != roomId) ||
@@ -99,6 +107,7 @@ class InboxCoordinator extends ChangeNotifier {
         _entries = const <InboxEntry>[];
         _loadedForRoom = null;
         _loadingForRoom = null;
+        _clearPendingTabReads();
         if (hadEntries) {
           notifyListeners();
         }
@@ -108,14 +117,18 @@ class InboxCoordinator extends ChangeNotifier {
         _loadedForRoom = roomId;
         _loadingForRoom = null;
         final now = _clock();
-        final next = _roomController.status == RoomStatus.ready
+        var next = _roomController.status == RoomStatus.ready
             ? reconcileInboxWithRoom(_entries, room, now: now)
             : applyInboxHousekeeping(_entries, now: now);
+        next = _applyPendingTabReads(next, roomId: roomId, now: now);
+        if (_pushController == null && _pendingTabReadsRoom == roomId) {
+          _clearPendingTabReads();
+        }
+        next = _autoReadViewedTabEntries(next, room: room, now: now);
         if (!_sameEntries(next, _entries)) {
           _entries = next;
           notifyListeners();
         }
-        maybeAutoReadViewedTab();
         unawaited(drainDeliveredAlerts());
         return;
       }
@@ -147,20 +160,26 @@ class InboxCoordinator extends ChangeNotifier {
     };
     final now = _clock();
     final base = mergedById.values.toList();
-    final next = _roomController.status == RoomStatus.ready
+    var next = _roomController.status == RoomStatus.ready
         ? reconcileInboxWithRoom(base, currentRoom, now: now)
         : applyInboxHousekeeping(base, now: now);
-    if (!_sameEntries(next, loaded)) {
-      unawaited(repo.save(roomId, next));
+    next = _applyPendingTabReads(next, roomId: roomId, now: now);
+    if (_pushController == null && _pendingTabReadsRoom == roomId) {
+      _clearPendingTabReads();
     }
+    next = _autoReadViewedTabEntries(next, room: currentRoom, now: now);
     _entries = next;
     notifyListeners();
-    maybeAutoReadViewedTab();
+    if (!_sameEntries(next, loaded)) {
+      _enqueueSave(repo, roomId, next);
+    }
     unawaited(drainDeliveredAlerts());
   }
 
   void _reconcile(RoomInfo room) {
-    final next = reconcileInboxWithRoom(_entries, room, now: _clock());
+    final now = _clock();
+    var next = reconcileInboxWithRoom(_entries, room, now: now);
+    next = _autoReadViewedTabEntries(next, room: room, now: now);
     if (_sameEntries(next, _entries)) return;
     _apply(room.room, next);
   }
@@ -177,9 +196,16 @@ class InboxCoordinator extends ChangeNotifier {
     _drainingDeliveredAlerts = true;
     try {
       final alerts = await push.drainDeliveredAlerts();
-      if (_disposed || alerts.isEmpty) return;
+      if (_disposed) return;
       final currentRoom = _roomController.room;
       if (currentRoom == null || currentRoom.room != room.room) return;
+      final pendingSnapshot = _pendingTabReadsRoom == currentRoom.room
+          ? Map<String, DateTime>.of(_pendingTabReads)
+          : const <String, DateTime>{};
+      if (alerts.isEmpty) {
+        _consumePendingTabReads(currentRoom.room, pendingSnapshot);
+        return;
+      }
       final now = _clock();
       var next = ingestDeliveredPushAlerts(
         _entries,
@@ -190,9 +216,16 @@ class InboxCoordinator extends ChangeNotifier {
       if (_roomController.status == RoomStatus.ready) {
         next = reconcileInboxWithRoom(next, currentRoom, now: now);
       }
+      next = _applyPendingTabReads(
+        next,
+        roomId: currentRoom.room,
+        now: now,
+        snapshot: pendingSnapshot,
+      );
+      _consumePendingTabReads(currentRoom.room, pendingSnapshot);
+      next = _autoReadViewedTabEntries(next, room: currentRoom, now: now);
       if (!_sameEntries(next, _entries)) {
         _apply(currentRoom.room, next);
-        maybeAutoReadViewedTab();
       }
     } finally {
       _drainingDeliveredAlerts = false;
@@ -222,15 +255,33 @@ class InboxCoordinator extends ChangeNotifier {
   }
 
   /// Marks all `unread` entries for `(nodeName, tab)` as `read`.
+  ///
+  /// When initial storage load is still in flight or a push drain may run
+  /// asynchronously, also records a room-scoped pending tab-read timestamp so
+  /// entries hydrated shortly afterward are marked `read` atomically.
   void markTabRead({required String nodeName, required String tab}) {
     if (_disposed || nodeName.isEmpty || tab.isEmpty) return;
     final room = _roomController.room;
     if (room == null || room.room.isEmpty) return;
+    final now = _clock();
+    final nowUtc = now.toUtc();
+    if (_loadedForRoom != room.room || _pushController != null) {
+      if (_pendingTabReadsRoom != room.room) {
+        _pendingTabReads.clear();
+        _pendingTabReadsRoom = room.room;
+      }
+      final key = '$nodeName:$tab';
+      final existing = _pendingTabReads[key];
+      if (existing == null || nowUtc.isAfter(existing)) {
+        _pendingTabReads[key] = nowUtc;
+      }
+    }
+    if (_loadedForRoom != room.room) return;
     final next = markTabInboxEntriesRead(
       _entries,
       nodeName: nodeName,
       tab: tab,
-      now: _clock(),
+      now: now,
     );
     if (_sameEntries(next, _entries)) return;
     _apply(room.room, next);
@@ -268,32 +319,99 @@ class InboxCoordinator extends ChangeNotifier {
   /// Auto-marks `unread` Inbox entries for `(node, tab)` as `read` when the
   /// user is actively viewing that tab in the terminal.
   void maybeAutoReadViewedTab() {
-    if (_disposed || !_isTerminalActivelyViewed()) {
-      return;
-    }
+    if (_disposed) return;
     final room = _roomController.room;
-    if (room == null ||
-        room.room.isEmpty ||
-        _roomController.status != RoomStatus.ready ||
-        _loadedForRoom != room.room) {
+    if (room == null || room.room.isEmpty || _loadedForRoom != room.room) {
       return;
     }
-    final session = _workspaceController.activeSession;
-    if (session == null || session.isSwitchingTab) {
-      return;
-    }
-    final activeTabId = session.activeTab?.id;
-    if (activeTabId == null || activeTabId.isEmpty) {
-      return;
-    }
-    final next = markTabInboxEntriesRead(
+    final next = _autoReadViewedTabEntries(
       _entries,
-      nodeName: session.host.name,
-      tab: activeTabId,
+      room: room,
       now: _clock(),
     );
     if (_sameEntries(next, _entries)) return;
     _apply(room.room, next);
+  }
+
+  List<InboxEntry> _autoReadViewedTabEntries(
+    List<InboxEntry> entries, {
+    required RoomInfo room,
+    required DateTime now,
+  }) {
+    if (_disposed ||
+        !_isTerminalActivelyViewed() ||
+        _roomController.status != RoomStatus.ready ||
+        room.room.isEmpty) {
+      return entries;
+    }
+    final session = _workspaceController.activeSession;
+    if (session == null || session.isSwitchingTab) {
+      return entries;
+    }
+    final activeTabId = session.activeTab?.id;
+    if (activeTabId == null || activeTabId.isEmpty) {
+      return entries;
+    }
+    return markTabInboxEntriesRead(
+      entries,
+      nodeName: session.host.name,
+      tab: activeTabId,
+      now: now,
+    );
+  }
+
+  List<InboxEntry> _applyPendingTabReads(
+    List<InboxEntry> entries, {
+    required String roomId,
+    required DateTime now,
+    Map<String, DateTime>? snapshot,
+  }) {
+    final pending =
+        snapshot ?? (_pendingTabReadsRoom == roomId ? _pendingTabReads : null);
+    if (pending == null || pending.isEmpty) return entries;
+    final nowUtc = now.toUtc();
+    var changed = false;
+    final updated = <InboxEntry>[];
+    for (final entry in entries) {
+      if (entry.status == InboxItemStatus.unread) {
+        final tappedAt = pending['${entry.nodeName}:${entry.tab}'];
+        if (tappedAt != null) {
+          final sinceTime = entry.since.isNotEmpty
+              ? DateTime.tryParse(entry.since)?.toUtc()
+              : null;
+          final isAtOrBeforeTap =
+              !entry.receivedAt.isAfter(tappedAt) ||
+              (sinceTime != null && !sinceTime.isAfter(tappedAt));
+          if (isAtOrBeforeTap) {
+            updated.add(
+              entry.copyWith(status: InboxItemStatus.read, readAt: nowUtc),
+            );
+            changed = true;
+            continue;
+          }
+        }
+      }
+      updated.add(entry);
+    }
+    return changed ? List<InboxEntry>.unmodifiable(updated) : entries;
+  }
+
+  void _consumePendingTabReads(String roomId, Map<String, DateTime> applied) {
+    if (applied.isEmpty || _pendingTabReadsRoom != roomId) return;
+    for (final item in applied.entries) {
+      final current = _pendingTabReads[item.key];
+      if (current != null && !current.isAfter(item.value)) {
+        _pendingTabReads.remove(item.key);
+      }
+    }
+    if (_pendingTabReads.isEmpty) {
+      _pendingTabReadsRoom = null;
+    }
+  }
+
+  void _clearPendingTabReads() {
+    _pendingTabReadsRoom = null;
+    _pendingTabReads.clear();
   }
 
   void _apply(String roomId, List<InboxEntry> next) {
@@ -301,8 +419,16 @@ class InboxCoordinator extends ChangeNotifier {
     notifyListeners();
     final repo = _repository;
     if (repo != null) {
-      unawaited(repo.save(roomId, next));
+      _enqueueSave(repo, roomId, next);
     }
+  }
+
+  void _enqueueSave(InboxRepository repo, String roomId, List<InboxEntry> next) {
+    final snapshot = List<InboxEntry>.unmodifiable(next);
+    _saveQueue = _saveQueue
+        .then((_) => repo.save(roomId, snapshot))
+        .catchError((Object _) {});
+    unawaited(_saveQueue);
   }
 
   static bool _sameEntries(List<InboxEntry> a, List<InboxEntry> b) {
