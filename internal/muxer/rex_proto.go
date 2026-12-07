@@ -103,6 +103,10 @@ func isRexBadRequest(err error) bool {
 var (
 	rexStartMu sync.Mutex
 
+	// rexGOOS is runtime.GOOS, overridden in tests so macOS socket discovery
+	// is exercised deterministically on every platform.
+	rexGOOS = runtime.GOOS
+
 	// rexRunUserDir returns the Linux fallback runtime directory
 	// (/run/user/<uid>) checked by rexSocketPath. Overridden in tests so
 	// cold-start tests never probe a host's live rex server.
@@ -127,7 +131,12 @@ var (
 	}
 )
 
-// rexSocketPath resolves the local rex server Unix socket.
+// rexSocketPath resolves the local rex server Unix socket:
+//  1. $REX_SERVER when non-empty.
+//  2. $XDG_RUNTIME_DIR/rex/server.sock
+//  3. /run/user/<uid>/rex/server.sock
+//  4. $XDG_STATE_HOME/rex/server.sock (or $HOME/.local/state/rex/server.sock)
+//  5. $HOME/Library/Application Support/rex/server.sock (on macOS)
 //
 // Note on remote clients: rex's own remote client address form is
 // `ssh://[USER@]HOST[:PORT][/SOCKET]` with no jump component, so a remote rex
@@ -148,6 +157,11 @@ func rexSocketPath() (string, error) {
 		candidates = append(candidates, filepath.Join(state, "rex", "server.sock"))
 	} else if home := envLookup("HOME"); home != "" {
 		candidates = append(candidates, filepath.Join(home, ".local", "state", "rex", "server.sock"))
+	}
+	if rexGOOS == "darwin" {
+		if home := envLookup("HOME"); home != "" {
+			candidates = append(candidates, filepath.Join(home, "Library", "Application Support", "rex", "server.sock"))
+		}
 	}
 
 	for _, p := range candidates {
