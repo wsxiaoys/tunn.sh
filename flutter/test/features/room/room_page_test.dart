@@ -40,6 +40,7 @@ void main() {
     RoomController controller, {
     OpenTerminalCallback? onTerminal,
     VoidCallback? onAppearance,
+    VoidCallback? onOpenLiveActivity,
     VoidCallback? onRoomInfo,
     VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
@@ -70,6 +71,7 @@ void main() {
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_, {String? initialTabId}) {},
         onOpenAppearance: onAppearance ?? () {},
+        onOpenLiveActivity: onOpenLiveActivity,
         onOpenRoomInfo: onRoomInfo ?? () {},
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
@@ -281,6 +283,55 @@ void main() {
 
     expect(appearanceOpened, 1);
   });
+
+  testWidgets(
+    'the room overflow popup opens below the button with comfortable width',
+    (tester) async {
+      tester.view.devicePixelRatio = 2.0;
+      tester.view.physicalSize = const Size(393 * 2, 852 * 2);
+      tester.view.padding = const FakeViewPadding(top: 59 * 2, bottom: 34 * 2);
+      addTearDown(tester.view.reset);
+
+      final controller = await readyController(const [
+        RoomNode(name: 'laptop', online: true),
+      ]);
+
+      Future<void> verifyPopupGeometry({
+        required VoidCallback? onOpenLiveActivity,
+      }) async {
+        await tester.pumpWidget(
+          wrap(controller, onOpenLiveActivity: onOpenLiveActivity),
+        );
+        await tester.pumpAndSettle();
+
+        final buttonFinder = find.byWidgetPredicate(
+          (widget) => widget is PopupMenuButton,
+        );
+        final buttonRect = tester.getRect(buttonFinder);
+
+        await tester.tap(buttonFinder);
+        await tester.pumpAndSettle();
+
+        final menuFinder = find
+            .ancestor(
+              of: find.text('Appearance'),
+              matching: find.byType(Material),
+            )
+            .first;
+        final menuRect = tester.getRect(menuFinder);
+
+        expect(menuRect.top, greaterThanOrEqualTo(buttonRect.bottom));
+        expect(menuRect.width, greaterThanOrEqualTo(216));
+
+        // Dismiss before the next pass.
+        await tester.tapAt(const Offset(10, 400));
+        await tester.pumpAndSettle();
+      }
+
+      await verifyPopupGeometry(onOpenLiveActivity: null);
+      await verifyPopupGeometry(onOpenLiveActivity: () {});
+    },
+  );
 
   testWidgets('the room header shows the room, your identity and node counts', (
     tester,
