@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/domain/alert_id.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/push/data/method_channel_push_service.dart';
@@ -1110,6 +1111,419 @@ void main() {
         'online_nodes': ['node-a', 'node-b'],
         'active_alert_ids': ['id-a', 'id-z'],
       });
+    });
+
+    test(
+      'registers Android FCM token preserving case, colons, hyphens, and underscores',
+      () async {
+        final identity = _realEd25519Identity();
+        final repo = InMemoryRoomRepository(
+          identity: identity,
+          relay: const RelayConfig(host: 'tunn.sh', port: 22),
+          paired: true,
+        );
+        final room = const RoomInfo(
+          room: 'room-1',
+          self: 'android',
+          nodes: [],
+        );
+        final roomController = RoomController(repo, _StaticRoomClient(room));
+        final pushService = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            platform: 'android',
+            env: 'prod',
+          ),
+        );
+        final execCalls = <String>[];
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String user,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                execCalls.add(cmd);
+                return '{"ok":true,"stdout":""}';
+              },
+        );
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        const fcmToken = 'cX9_aB-12:APA91bF0_XyZ-9876543210_MixedCase';
+        pushService.tokenController.add(
+          const PushTokenEvent(
+            token: fcmToken,
+            env: 'prod',
+            platform: 'android',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(execCalls, [
+          'push register --platform android --env prod --token $fcmToken',
+        ]);
+      },
+    );
+
+    test(
+      'registers Android cached token reported by getStatus and re-registers when platform changes',
+      () async {
+        final identity = _realEd25519Identity();
+        final repo = InMemoryRoomRepository(
+          identity: identity,
+          relay: const RelayConfig(host: 'tunn.sh', port: 22),
+          paired: true,
+        );
+        final room = const RoomInfo(
+          room: 'room-1',
+          self: 'android',
+          nodes: [],
+        );
+        final roomController = RoomController(repo, _StaticRoomClient(room));
+        const sharedHexToken = 'deadbeef01234567';
+        final pushService = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.authorized,
+            platform: 'android',
+            env: 'prod',
+            token: sharedHexToken,
+          ),
+        );
+        final execCalls = <String>[];
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String user,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                execCalls.add(cmd);
+                return '{"ok":true,"stdout":""}';
+              },
+        );
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(execCalls, [
+          'push register --platform android --env prod --token $sharedHexToken',
+        ]);
+
+        // Same token & env but different platform must not be deduplicated.
+        pushService.tokenController.add(
+          const PushTokenEvent(
+            token: sharedHexToken,
+            env: 'prod',
+            platform: 'ios',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(execCalls, [
+          'push register --platform android --env prod --token $sharedHexToken',
+          'push register --platform ios --env prod --token $sharedHexToken',
+        ]);
+      },
+    );
+
+    test(
+      'unknown authorization (e.g. unconfigured Firebase) is a silent no-op without prompting, registering, or showing denied hint',
+      () async {
+        final identity = _realEd25519Identity();
+        final repo = InMemoryRoomRepository(
+          identity: identity,
+          relay: const RelayConfig(host: 'tunn.sh', port: 22),
+          paired: true,
+        );
+        final room = const RoomInfo(
+          room: 'room-1',
+          self: 'android',
+          nodes: [],
+        );
+        final roomController = RoomController(repo, _StaticRoomClient(room));
+        final pushService = FakePushService(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.unknown,
+            platform: 'android',
+            env: 'prod',
+          ),
+        );
+        final execCalls = <String>[];
+        final relayClient = NativePushRelayClient(
+          invoke:
+              ({
+                required String relay,
+                required String user,
+                required String keyPem,
+                required String relayHostKey,
+                required String cmd,
+              }) async {
+                execCalls.add(cmd);
+                return '{"ok":true,"stdout":""}';
+              },
+        );
+        final pushController = PushController(
+          pushService: pushService,
+          relayClient: relayClient,
+          roomController: roomController,
+        );
+        addTearDown(() {
+          pushController.dispose();
+          roomController.dispose();
+          pushService.dispose();
+        });
+
+        pushController.start();
+        await roomController.init();
+        await Future<void>.delayed(Duration.zero);
+
+        // Room ticks and foreground resumes stay silent no-ops.
+        roomController.applyWatchedRoom(room);
+        await Future<void>.delayed(Duration.zero);
+        await pushController.handleForegroundResume();
+
+        expect(pushController.authorizationStatus, PushAuthorizationStatus.unknown);
+        expect(pushController.showDeniedHint, isFalse);
+        expect(pushService.requestPermissionCalls, 0);
+        expect(execCalls, isEmpty);
+      },
+    );
+  });
+
+  group('PushModels wire parsing', () {
+    test('PushStatus.fromWire defaults platform to ios and parses android', () {
+      final missingPlatform = PushStatus.fromWire({
+        'status': 'authorized',
+        'env': 'sandbox',
+        'token': 'deadbeef',
+      });
+      expect(missingPlatform.platform, 'ios');
+      expect(missingPlatform.env, 'sandbox');
+      expect(missingPlatform.token, 'deadbeef');
+
+      final emptyPlatform = PushStatus.fromWire({
+        'status': 'authorized',
+        'platform': '',
+        'env': 'prod',
+      });
+      expect(emptyPlatform.platform, 'ios');
+
+      final android = PushStatus.fromWire({
+        'status': 'authorized',
+        'platform': 'android',
+        'env': 'prod',
+        'token': 'dE1_fG-2:APA91bXYZ',
+      });
+      expect(android.status, PushAuthorizationStatus.authorized);
+      expect(android.platform, 'android');
+      expect(android.env, 'prod');
+      expect(android.token, 'dE1_fG-2:APA91bXYZ');
+
+      final nonMap = PushStatus.fromWire(null);
+      expect(nonMap.status, PushAuthorizationStatus.unknown);
+      expect(nonMap.platform, 'ios');
+    });
+
+    test(
+      'PushTokenEvent.fromWire defaults platform to ios, parses android, and includes platform in equality',
+      () {
+        final missingPlatform = PushTokenEvent.fromWire({
+          'token': 'deadbeef',
+          'env': 'sandbox',
+        });
+        expect(missingPlatform, isNotNull);
+        expect(missingPlatform!.platform, 'ios');
+        expect(missingPlatform.env, 'sandbox');
+        expect(missingPlatform.token, 'deadbeef');
+
+        final emptyPlatform = PushTokenEvent.fromWire({
+          'token': 'deadbeef',
+          'env': 'prod',
+          'platform': '',
+        });
+        expect(emptyPlatform!.platform, 'ios');
+
+        final android = PushTokenEvent.fromWire({
+          'token': 'cX9_aB-12:APA91bMixed',
+          'env': 'prod',
+          'platform': 'android',
+        });
+        expect(android, isNotNull);
+        expect(android!.platform, 'android');
+        expect(android.token, 'cX9_aB-12:APA91bMixed');
+
+        const iosEvent = PushTokenEvent(
+          token: 'deadbeef',
+          env: 'prod',
+          platform: 'ios',
+        );
+        const androidEvent = PushTokenEvent(
+          token: 'deadbeef',
+          env: 'prod',
+          platform: 'android',
+        );
+        const androidEventCopy = PushTokenEvent(
+          token: 'deadbeef',
+          env: 'prod',
+          platform: 'android',
+        );
+        expect(iosEvent, isNot(equals(androidEvent)));
+        expect(androidEvent, equals(androidEventCopy));
+        expect(androidEvent.hashCode, equals(androidEventCopy.hashCode));
+      },
+    );
+  });
+
+  group('NativePushRelayClient validation', () {
+    const relay = RelayConfig(host: 'tunn.sh', port: 22);
+
+    test('builds Android push register command and preserves FCM token case', () async {
+      final identity = _realEd25519Identity();
+      final execCmds = <String>[];
+      final client = NativePushRelayClient(
+        invoke:
+            ({
+              required String relay,
+              required String user,
+              required String keyPem,
+              required String relayHostKey,
+              required String cmd,
+            }) async {
+              execCmds.add(cmd);
+              return '{"ok":true,"stdout":""}';
+            },
+      );
+
+      const fcmToken = 'fCm_Token-01:APA91bAbCdEfGhIjKlMnOpQrStUvWxYz_09-';
+      await client.registerToken(
+        relay: relay,
+        identity: identity,
+        platform: 'android',
+        env: 'prod',
+        token: fcmToken,
+      );
+
+      expect(execCmds, [
+        'push register --platform android --env prod --token $fcmToken',
+      ]);
+
+      // Max length 512 is accepted.
+      final maxToken = 'A' * 512;
+      await client.registerToken(
+        relay: relay,
+        identity: identity,
+        platform: 'android',
+        env: 'prod',
+        token: maxToken,
+      );
+      expect(execCmds.last, 'push register --platform android --env prod --token $maxToken');
+    });
+
+    test('rejects invalid Android tokens, unsupported platforms, and invalid env', () async {
+      final identity = _realEd25519Identity();
+      var invokeCount = 0;
+      final client = NativePushRelayClient(
+        invoke:
+            ({
+              required String relay,
+              required String user,
+              required String keyPem,
+              required String relayHostKey,
+              required String cmd,
+            }) async {
+              invokeCount += 1;
+              return '{"ok":true,"stdout":""}';
+            },
+      );
+
+      final invalidAndroidTokens = [
+        '',
+        '   ',
+        'token with space',
+        'token\twith\ttab',
+        'token\nwith\nnewline',
+        'bad!char@token',
+        'a' * 513,
+      ];
+      for (final badToken in invalidAndroidTokens) {
+        await expectLater(
+          client.registerToken(
+            relay: relay,
+            identity: identity,
+            platform: 'android',
+            env: 'prod',
+            token: badToken,
+          ),
+          throwsA(isA<AppFailure>()),
+          reason: 'Expected Android token "$badToken" to be rejected',
+        );
+      }
+
+      for (final badPlatform in ['', '   ', 'macos', 'web', 'ANDROID']) {
+        await expectLater(
+          client.registerToken(
+            relay: relay,
+            identity: identity,
+            platform: badPlatform,
+            env: 'prod',
+            token: 'deadbeef',
+          ),
+          throwsA(isA<AppFailure>()),
+          reason: 'Expected platform "$badPlatform" to be rejected',
+        );
+      }
+
+      await expectLater(
+        client.registerToken(
+          relay: relay,
+          identity: identity,
+          platform: 'android',
+          env: 'staging',
+          token: 'valid_Token:123',
+        ),
+        throwsA(isA<AppFailure>()),
+      );
+
+      await expectLater(
+        client.registerToken(
+          relay: relay,
+          identity: identity,
+          platform: 'ios',
+          env: 'prod',
+          token: 'not-hex-token:123',
+        ),
+        throwsA(isA<AppFailure>()),
+      );
+
+      expect(invokeCount, 0);
     });
   });
 }

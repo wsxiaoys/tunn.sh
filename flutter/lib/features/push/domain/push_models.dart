@@ -2,7 +2,8 @@ import 'package:flutter/foundation.dart';
 
 export 'package:conduit/core/domain/delivered_push_alert.dart';
 
-/// iOS notification authorization status reported by `sh.tunn/push`.
+/// Notification authorization status reported by `sh.tunn/push` (iOS APNs and
+/// Android FCM).
 enum PushAuthorizationStatus {
   notDetermined,
   denied,
@@ -39,17 +40,23 @@ enum PushAuthorizationStatus {
 class PushStatus {
   const PushStatus({
     required this.status,
+    this.platform = 'ios',
     this.env = 'prod',
     this.token,
   });
 
   final PushAuthorizationStatus status;
 
-  /// APNs environment (`"sandbox"` or `"prod"`), passed straight through to
-  /// `push register --env`.
+  /// Push transport platform (`"ios"` for APNs or `"android"` for FCM), passed
+  /// straight through to `push register --platform`.
+  final String platform;
+
+  /// Push environment (`"sandbox"` or `"prod"`), passed straight through to
+  /// `push register --env` (APNs sandbox/prod on iOS; `"prod"` on Android FCM).
   final String env;
 
-  /// Cached lowercase hex APNs device token, or null if not yet registered.
+  /// Cached push device token (lowercase hex APNs token on iOS, or FCM
+  /// registration token on Android), or null if not yet registered.
   final String? token;
 
   factory PushStatus.fromWire(Object? raw) {
@@ -57,11 +64,19 @@ class PushStatus {
       return const PushStatus(status: PushAuthorizationStatus.unknown);
     }
     final status = PushAuthorizationStatus.fromWire(raw['status']);
+    final rawPlatform = raw['platform'];
+    final platform =
+        rawPlatform is String && rawPlatform.isNotEmpty ? rawPlatform : 'ios';
     final rawEnv = raw['env'];
     final env = rawEnv is String && rawEnv.isNotEmpty ? rawEnv : 'prod';
     final rawToken = raw['token'];
     final token = rawToken is String && rawToken.isNotEmpty ? rawToken : null;
-    return PushStatus(status: status, env: env, token: token);
+    return PushStatus(
+      status: status,
+      platform: platform,
+      env: env,
+      token: token,
+    );
   }
 }
 
@@ -90,32 +105,45 @@ class PushPermissionResult {
   }
 }
 
-/// APNs device token delivery from `sh.tunn/push` `onToken`.
+/// Push device token delivery from `sh.tunn/push` `onToken` (APNs on iOS, FCM
+/// on Android).
 @immutable
 class PushTokenEvent {
   const PushTokenEvent({
     required this.token,
     required this.env,
+    this.platform = 'ios',
   });
 
   final String token;
   final String env;
+  final String platform;
 
   static PushTokenEvent? fromWire(Object? raw) {
     if (raw is! Map) return null;
     final token = raw['token'];
     final env = raw['env'];
+    final platform = raw['platform'];
     if (token is! String || token.isEmpty) return null;
     final resolvedEnv = env is String && env.isNotEmpty ? env : 'prod';
-    return PushTokenEvent(token: token, env: resolvedEnv);
+    final resolvedPlatform =
+        platform is String && platform.isNotEmpty ? platform : 'ios';
+    return PushTokenEvent(
+      token: token,
+      env: resolvedEnv,
+      platform: resolvedPlatform,
+    );
   }
 
   @override
   bool operator ==(Object other) =>
-      other is PushTokenEvent && other.token == token && other.env == env;
+      other is PushTokenEvent &&
+      other.token == token &&
+      other.env == env &&
+      other.platform == platform;
 
   @override
-  int get hashCode => Object.hash(token, env);
+  int get hashCode => Object.hash(token, env, platform);
 }
 
 /// Payload delivered by `getInitialNotification()` or `onNotificationTap`.

@@ -11,15 +11,15 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:flutter/foundation.dart';
 
-/// Coordinates iOS push permission timing, always-on APNs token registration,
-/// shared Keychain syncing for the NotificationService extension, and
-/// notification tap dispatch.
+/// Coordinates push permission timing, always-on device token registration
+/// (APNs on iOS, FCM on Android), shared key material syncing for background
+/// alert decryption, and notification tap dispatch.
 ///
 /// Push registration is always on with no setting or user gate: the only
-/// control surface is the passive, dismissible Inbox hint when iOS permission
-/// is denied ([showDeniedHint]). Foreground suppression is owned entirely by
-/// native `willPresent` returning `[]`; this controller never suppresses
-/// notifications based on app lifecycle state.
+/// control surface is the passive, dismissible Inbox hint when notification
+/// permission is denied ([showDeniedHint]). Foreground suppression is owned
+/// entirely by native handlers; this controller never suppresses notifications
+/// based on app lifecycle state.
 class PushController extends ChangeNotifier {
   PushController({
     required this._pushService,
@@ -43,6 +43,7 @@ class PushController extends ChangeNotifier {
   PushAuthorizationStatus _authorizationStatus =
       PushAuthorizationStatus.unknown;
   String? _token;
+  String _platform = 'ios';
   String _env = 'prod';
   bool _permissionRequested = false;
   bool _permissionInFlight = false;
@@ -218,6 +219,7 @@ class PushController extends ChangeNotifier {
   void _onToken(PushTokenEvent event) {
     if (_disposed) return;
     _token = event.token;
+    _platform = event.platform;
     _env = event.env;
     if (_authorizationStatus == PushAuthorizationStatus.denied) {
       return;
@@ -251,7 +253,8 @@ class PushController extends ChangeNotifier {
         _statusCheckedForPaired = true;
         unawaited(_ensurePermissionAndRegistration());
       } else if (_token != null &&
-          _authorizationStatus != PushAuthorizationStatus.denied) {
+          _authorizationStatus != PushAuthorizationStatus.denied &&
+          _authorizationStatus != PushAuthorizationStatus.unknown) {
         unawaited(_registerCurrentToken());
       }
     }
@@ -274,6 +277,7 @@ class PushController extends ChangeNotifier {
 
     final prevStatus = _authorizationStatus;
     _authorizationStatus = status.status;
+    _platform = status.platform;
     _env = status.env;
     if (status.token != null && status.token!.isNotEmpty) {
       _token = status.token;
@@ -341,13 +345,14 @@ class PushController extends ChangeNotifier {
     if (!relay.isValid) return;
 
     final key =
-        '${relay.endpoint}|${identity.fingerprintSha256}|$_env|$token';
+        '${relay.endpoint}|${identity.fingerprintSha256}|$_platform|$_env|$token';
     if (!force && _lastRegisteredKey == key) return;
 
     try {
       await _relayClient.registerToken(
         relay: relay,
         identity: identity,
+        platform: _platform,
         env: _env,
         token: token,
       );

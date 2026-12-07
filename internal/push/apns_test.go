@@ -614,6 +614,8 @@ func TestNewFromEnvUnsetReturnsRealNilProvider(t *testing.T) {
 	t.Setenv("TUNN_APNS_TEAM_ID", "")
 	t.Setenv("TUNN_APNS_BUNDLE_ID", "")
 	t.Setenv("TUNN_APNS_KEY_P8", "")
+	t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", "")
+	t.Setenv("TUNN_FCM_PROJECT_ID", "")
 
 	prov, err := NewFromEnv()
 	if err != nil {

@@ -11,6 +11,8 @@ import 'package:conduit/features/room/domain/room_identity.dart';
 const _relayUsername = 'tunn.sh';
 
 final RegExp _hexTokenPattern = RegExp(r'^[0-9a-fA-F]+$');
+final RegExp _fcmTokenPattern = RegExp(r'^[A-Za-z0-9:_-]+$');
+const int _maxFcmTokenLength = 512;
 
 /// Runs `tunn_relay_exec` and returns its raw JSON envelope
 /// (`{"ok":true,"stdout":"..."}` / `{"ok":false,"error":"..."}`), or null when
@@ -38,23 +40,36 @@ class NativePushRelayClient implements PushRelayClient {
   Future<void> registerToken({
     required RelayConfig relay,
     required RoomIdentity identity,
+    String platform = 'ios',
     required String env,
     required String token,
   }) async {
+    final normalizedPlatform = platform.trim();
+    if (normalizedPlatform != 'ios' && normalizedPlatform != 'android') {
+      throw AppFailure('Unsupported push platform: $platform');
+    }
     final normalizedEnv = env.trim();
     if (normalizedEnv != 'sandbox' && normalizedEnv != 'prod') {
-      throw AppFailure('Invalid APNs environment: $env');
+      throw AppFailure('Invalid push environment: $env');
     }
     final normalizedToken = token.trim();
-    if (normalizedToken.isEmpty ||
-        !_hexTokenPattern.hasMatch(normalizedToken)) {
-      throw const AppFailure('Invalid APNs device token.');
+    if (normalizedPlatform == 'ios') {
+      if (normalizedToken.isEmpty ||
+          !_hexTokenPattern.hasMatch(normalizedToken)) {
+        throw const AppFailure('Invalid APNs device token.');
+      }
+    } else {
+      if (normalizedToken.isEmpty ||
+          normalizedToken.length > _maxFcmTokenLength ||
+          !_fcmTokenPattern.hasMatch(normalizedToken)) {
+        throw const AppFailure('Invalid FCM device token.');
+      }
     }
     await _exec(
       relay: relay,
       identity: identity,
       cmd:
-          'push register --platform ios --env $normalizedEnv --token $normalizedToken',
+          'push register --platform $normalizedPlatform --env $normalizedEnv --token $normalizedToken',
     );
   }
 

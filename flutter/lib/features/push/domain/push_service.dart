@@ -1,28 +1,31 @@
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 
-/// Platform bridge for APNs registration, shared-keychain sync, and
-/// notification tap routing over the `sh.tunn/push` MethodChannel.
+/// Platform bridge for push registration (iOS APNs and Android FCM),
+/// encrypted-alert key sync, and notification tap routing over the
+/// `sh.tunn/push` MethodChannel.
 ///
 /// Abstracted behind an interface so unit and widget tests run without platform
 /// channels.
 abstract interface class PushService {
-  /// Fires whenever iOS delivers or rotates the APNs device token.
+  /// Fires whenever the platform delivers or rotates the push device token
+  /// (APNs on iOS, FCM on Android).
   Stream<PushTokenEvent> get onToken;
 
   /// Fires when the user taps a delivered notification while the app is alive.
   Stream<PushTapPayload> get onNotificationTap;
 
-  /// Fires when iOS receives a verified silent alert dismissal while the app
-  /// is alive.
+  /// Fires when the platform receives a verified silent alert dismissal while
+  /// the app is alive.
   Stream<PushAlertDismissEvent> get onAlertDismiss;
 
-  /// Prompts the user for alert/sound/badge permission (or immediately calls
-  /// `registerForRemoteNotifications()` when already authorized).
+  /// Prompts the user for notification permission (or immediately triggers
+  /// token delivery when already authorized).
   Future<PushPermissionResult> requestPermission();
 
-  /// Reads the current authorization status, APNs environment (`sandbox` or
-  /// `prod`), and any cached device token without prompting.
+  /// Reads the current authorization status, push platform (`ios` or
+  /// `android`), environment (`sandbox` or `prod`), and any cached device token
+  /// without prompting.
   Future<PushStatus> getStatus();
 
   /// One-shot read of a cold-launch notification tap payload, or null.
@@ -75,6 +78,7 @@ abstract interface class PushRelayClient {
   Future<void> registerToken({
     required RelayConfig relay,
     required RoomIdentity identity,
+    String platform = 'ios',
     required String env,
     required String token,
   });
