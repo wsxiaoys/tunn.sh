@@ -1,5 +1,6 @@
 import ActivityKit
 import SwiftUI
+import UIKit
 import WidgetKit
 
 private let tunnInboxURL = URL(string: "tunn://inbox")!
@@ -17,11 +18,27 @@ private enum TunnLivePalette {
 
   static let textDark = Color(red: 228.0 / 255.0, green: 228.0 / 255.0, blue: 228.0 / 255.0)
   static let subtitleDark = Color(red: 138.0 / 255.0, green: 138.0 / 255.0, blue: 138.0 / 255.0)
-  static let surfaceDark = Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 28.0 / 255.0)
 
   static let textLight = Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0)
   static let subtitleLight = Color(red: 107.0 / 255.0, green: 107.0 / 255.0, blue: 107.0 / 255.0)
-  static let surfaceLight = Color.white
+
+  static let adaptiveBackgroundTint = Color(
+    uiColor: UIColor { traits in
+      if traits.userInterfaceStyle == .dark {
+        return UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 28.0 / 255.0, alpha: 0.92)
+      }
+      return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.94)
+    }
+  )
+
+  static let adaptiveActionForeground = Color(
+    uiColor: UIColor { traits in
+      if traits.userInterfaceStyle == .dark {
+        return UIColor(red: 228.0 / 255.0, green: 228.0 / 255.0, blue: 228.0 / 255.0, alpha: 1.0)
+      }
+      return UIColor(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0, alpha: 1.0)
+    }
+  )
 
   /// Glyph tint inside the dark `#161616` brand plate.
   static func glyphTint(for urgency: TunnLiveActivityUrgency) -> Color {
@@ -182,8 +199,8 @@ struct TunnLiveActivityWidget: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: TunnAgentsAttributes.self) { context in
       TunnLockScreenView(state: context.state)
-        .activityBackgroundTint(TunnLivePalette.surfaceDark.opacity(0.92))
-        .activitySystemActionForegroundColor(TunnLivePalette.textDark)
+        .activityBackgroundTint(TunnLivePalette.adaptiveBackgroundTint)
+        .activitySystemActionForegroundColor(TunnLivePalette.adaptiveActionForeground)
         .widgetURL(tunnInboxURL)
     } dynamicIsland: { context in
       let state = context.state

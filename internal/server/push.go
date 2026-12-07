@@ -105,6 +105,9 @@ func (s *Server) cmdPushRegister(sess ssh.Session, roomID string, mem store.Memb
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
+	if ep.LiveEnabled {
+		s.Mesh.ScheduleLive(roomID)
+	}
 	return 0
 }
 

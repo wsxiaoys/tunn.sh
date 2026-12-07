@@ -36,11 +36,17 @@ import io.flutter.plugin.common.MethodChannel
  * - `reconcileDeliveredNotifications(args)` -> `null`
  * - `clearBadge()` -> `null`
  * - `openSettings()` -> `Bool`
+ * - `isLiveActivitySupported()` -> `Bool`
+ * - `setLiveActivityEnabled(args)` -> `null`
+ * - `syncLiveActivity(args)` -> `null`
+ * - `endLiveActivity(args)` -> `null`
+ * - `getInitialDeepLink()` -> `String?`
  *
  * Native -> Dart callbacks:
  * - `onToken({"token": String, "env": "prod", "platform": "android"})`
  * - `onNotificationTap(payloadMap)`
  * - `onAlertDismiss({"id": String, "room": String, "node": String, "dismissed_at": String})`
+ * - `onDeepLink("tunn://inbox")`
  */
 class TunnPushBridge(private val activity: Activity) {
     private val appContext: Context = activity.applicationContext

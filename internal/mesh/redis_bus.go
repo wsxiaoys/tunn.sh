@@ -39,6 +39,7 @@ type redisBus struct {
 	onKick        func(key string, olderThan epoch)
 	onNodeOnline  func(key string, l nodeLease)
 	onNodeOffline func(key string, e epoch)
+	onLiveChanged func(roomID, fp string)
 	// onResync runs on every (re)subscribe: messages may have been missed,
 	// so the edge re-reads what it depends on (there is no replay).
 	onResync func()
@@ -56,6 +57,18 @@ var (
 
 func newRedisBus(c *redis.Client, edgeID string) *redisBus {
 	return &redisBus{c: c, edgeID: edgeID, pingInterval: pubsubPingInterval, pingTimeout: pubsubPingTimeout}
+}
+
+func (b *redisBus) liveChanged(roomID, fp string) {
+	if roomID == "" {
+		return
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	payload, _ := json.Marshal(meshEvent{Type: eventLive, Edge: b.edgeID, Room: roomID, Key: fp})
+	if err := b.c.Publish(ctx, redisEvents, payload).Err(); err != nil {
+		log.Printf("mesh: redis: publish live event: %v", err)
+	}
 }
 
 // handle reacts to one message from tunn:events.
@@ -90,6 +103,10 @@ func (b *redisBus) handle(payload string) {
 		}
 	case eventAgents:
 		b.publish()
+	case eventLive:
+		if b.onLiveChanged != nil && ev.Room != "" {
+			b.onLiveChanged(ev.Room, ev.Key)
+		}
 	}
 }
 

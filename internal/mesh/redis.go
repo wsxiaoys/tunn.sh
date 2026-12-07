@@ -144,6 +144,7 @@ const (
 	eventNodeOffline = "node.offline"         // a node disconnected from an edge
 	eventNodeKick    = "node.kick"            // a node reconnected: drop its tunnels older than OlderThan
 	eventAgents      = "agents"               // a node's agent snapshot changed (payload-less wake)
+	eventLive        = "live"                 // a room's live-summary opt-in changed: clear optional fp and re-sync keys
 )
 
 // meshEvent is one message on tunn:events. Edge is the sending edge, so an
@@ -266,6 +267,12 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 	bus.onKick = dir.kickOlder
 	bus.onNodeOnline = func(key string, l nodeLease) { dir.nodeOnline(key, l) }
 	bus.onNodeOffline = func(key string, e epoch) { dir.forget(key, e) }
+	bus.onLiveChanged = func(roomID, fp string) {
+		if fp != "" {
+			m.clearLocalLiveSubscriber(roomID, fp)
+		}
+		m.reconcile.schedule(roomID)
+	}
 	bus.onUnsubscribed = func() {
 		st.Unsubscribed()
 		dir.clearPresence()

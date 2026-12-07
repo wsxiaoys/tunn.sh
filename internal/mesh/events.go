@@ -19,6 +19,11 @@ type eventBus interface {
 	// metadata and wakes watchers. The other edges hear of it from the
 	// store: the redis store publishes room.changed in the change's commit.
 	roomChanged(roomID string)
+	// liveChanged announces that roomID's live-summary subscription changed
+	// (e.g. `push live` or `push unregister`), optionally naming an app
+	// fingerprint whose cached live-dispatch state peer edges should clear
+	// before re-syncing TypeKeys{LiveCounts}.
+	liveChanged(roomID, fp string)
 }
 
 // localBus is the in-process event bus: a generation counter and a channel
@@ -41,7 +46,8 @@ func (b *localBus) watch() <-chan struct{} {
 	return b.ch
 }
 
-func (b *localBus) roomChanged(string) { b.publish() }
+func (b *localBus) roomChanged(string)        { b.publish() }
+func (b *localBus) liveChanged(string, string) {}
 
 func (b *localBus) publish() {
 	b.gen.Add(1)

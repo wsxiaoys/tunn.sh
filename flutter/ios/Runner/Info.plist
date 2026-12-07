@@ -45,6 +45,8 @@
 	<string>$(APS_ENVIRONMENT)</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>FlutterDeepLinkingEnabled</key>
+	<false/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

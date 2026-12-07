@@ -176,7 +176,7 @@ func NewSender(provider Provider, reg store.PushRegistry, opts SenderOptions) *S
 // (and returns false) if s is nil or closed, the device token's rate bucket is
 // exhausted, or the bounded queue is full.
 func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
-	if s == nil || s.ctx.Err() != nil {
+	if s == nil || s.ctx.Err() != nil || ep.Token == "" {
 		return false
 	}
 	if !s.allowToken(ep.Token) {
@@ -199,7 +199,7 @@ func (s *Sender) Enqueue(ep Endpoint, env *proto.AlertEnvelope) bool {
 // d is invalid, the device token's dismiss rate bucket is exhausted, or the
 // bounded queue is full.
 func (s *Sender) EnqueueDismiss(ep Endpoint, d *proto.AlertDismiss) bool {
-	if s == nil || s.ctx.Err() != nil || !proto.AlertDismissWithinCap(d) {
+	if s == nil || s.ctx.Err() != nil || ep.Token == "" || !proto.AlertDismissWithinCap(d) {
 		return false
 	}
 	if !s.allowDismissToken(ep.Token) {

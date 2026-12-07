@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -13,8 +14,11 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/push"
 	"tunn.sh/internal/store"
 )
 
@@ -487,5 +491,131 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 		if lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n"); len(lines) != 1 || !strings.Contains(lines[0], "usage:") {
 			t.Errorf("%q stderr = %q; want single-line usage", tc.cmd, stderr)
 		}
+	}
+}
+
+type fakeLivePushProvider struct {
+	liveCh chan struct {
+		ep      push.Endpoint
+		summary push.LiveSummary
+	}
+}
+
+func (f *fakeLivePushProvider) Push(context.Context, push.Endpoint, *proto.AlertEnvelope) error {
+	return nil
+}
+
+func (f *fakeLivePushProvider) Dismiss(context.Context, push.Endpoint, *proto.AlertDismiss) error {
+	return nil
+}
+
+func (f *fakeLivePushProvider) PushLive(_ context.Context, ep push.Endpoint, summary push.LiveSummary) error {
+	f.liveCh <- struct {
+		ep      push.Endpoint
+		summary push.LiveSummary
+	}{ep: ep, summary: summary}
+	return nil
+}
+
+func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
+	mr := miniredis.RunT(t)
+	s, err := New(Config{
+		RedisURL:    "redis://" + mr.Addr(),
+		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+		Public:      "tunn.sh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	prov := &fakeLivePushProvider{
+		liveCh: make(chan struct {
+			ep      push.Endpoint
+			summary push.LiveSummary
+		}, 8),
+	}
+	reg := s.Mesh.Store.(store.PushRegistry)
+	s.Mesh.LiveDebounce = 20 * time.Millisecond
+	s.Mesh.Push = push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.SSH.Serve(ln) }()
+	t.Cleanup(func() { _ = s.SSH.Close() })
+	addr := ln.Addr().String()
+
+	adminSigner := newTestSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSigner := newTestSigner(t)
+	nodeKey := store.KeyString(nodeSigner.PublicKey())
+	if _, err := s.Mesh.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	androidSigner := newTestSigner(t)
+	androidMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(androidSigner.PublicKey())), "pixel")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Connect a node tunnel and publish active counts.
+	c1, c2 := net.Pipe()
+	go func() { _ = s.Mesh.Serve(c2, nodeKey, "") }()
+	ys, err := yamux.Client(c1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ys.Close() })
+	st, err := ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := proto.NewConn(st)
+	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello, Version: proto.Version, HostKey: "ssh-ed25519 AAAA", Platform: "linux/amd64", Streams: []string{proto.StreamSSH}}); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
+		t.Fatalf("welcome = (%+v, %v)", w, err)
+	}
+	if err := ctrl.Send(proto.Msg{
+		Type:   proto.TypeAgents,
+		Seq:    1,
+		Blob:   &proto.AgentsBlob{CT: "ct", Sig: "sig", Keys: map[string]string{androidMem.Fingerprint(): "dek"}},
+		Counts: &proto.AgentCounts{Working: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	androidClient := dialSSH(t, addr, androidSigner)
+
+	// Step 1: Android enables live BEFORE registering its FCM token -> no push yet.
+	if _, stderr, code := runSSH(t, androidClient, "push live --enabled true --platform android --env prod"); code != 0 || stderr != "" {
+		t.Fatalf("android push live before register = code %d, stderr %q", code, stderr)
+	}
+	select {
+	case got := <-prov.liveCh:
+		t.Fatalf("unexpected live push before FCM token registered: %+v", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Step 2: Android registers its FCM token -> preserves LiveEnabled=true AND
+	// schedules an immediate live summary sync.
+	const fcmTok = "fcm_tok:late_register_123"
+	if _, stderr, code := runSSH(t, androidClient, "push register --platform android --env prod --token "+fcmTok); code != 0 || stderr != "" {
+		t.Fatalf("android push register = code %d, stderr %q", code, stderr)
+	}
+	select {
+	case got := <-prov.liveCh:
+		if got.ep.FP != androidMem.Fingerprint() || got.ep.Token != fcmTok ||
+			got.summary.Event != push.LiveEventUpdate || got.summary.Working != 2 {
+			t.Fatalf("unexpected live push after late register: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live push triggered by push register when LiveEnabled is already true")
 	}
 }

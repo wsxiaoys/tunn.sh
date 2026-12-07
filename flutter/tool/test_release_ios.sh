@@ -485,7 +485,8 @@ fi
 p_brand="tunn.sh"
 p_app="App Store"
 p_nse="Notification""Service"
-forbidden_pat="$p_brand $p_app|$p_brand $p_nse"
+p_la="Live""Activity"
+forbidden_pat="$p_brand $p_app|$p_brand $p_nse|$p_brand $p_la"
 if git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 	if git -C "$repo" grep -nE "$forbidden_pat" -- . >/dev/null 2>&1; then
 		bad "committed operator profile name found in tree"
