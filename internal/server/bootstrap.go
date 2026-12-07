@@ -399,6 +399,19 @@ $platform = if ($arch) { "windows/$arch" } else { '' }
 $cache = if ($env:TUNN_CACHE) { $env:TUNN_CACHE } else { Join-Path $env:USERPROFILE '.cache\tunn.sh' }
 $cache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cache)
 $bin = Join-Path $cache 'tunn.exe'
+function Get-TunnSha256([string]$Path) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $s = [IO.File]::OpenRead($Path)
+    try {
+      return ([BitConverter]::ToString($sha.ComputeHash($s)) -replace '-', '').ToLowerInvariant()
+    } finally {
+      $s.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
+}
 $sums = @{
 ` + sums.String() + `}
 $sum = if ($platform -and $sums.ContainsKey($platform)) { $sums[$platform] } else { '' }
@@ -413,7 +426,7 @@ if (-not $sum) {
   $need = $true
   if (Test-Path -LiteralPath $bin) {
     try {
-      $cur = (Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash.ToLowerInvariant()
+      $cur = Get-TunnSha256 $bin
       if ($cur -eq $sum) { $need = $false }
     } catch {}
   }
@@ -445,7 +458,7 @@ if (-not $sum) {
       $proc.WaitForExit()
       $null = $errTask.GetAwaiter().GetResult()
       if ($proc.ExitCode -eq 0) {
-        $got = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+        $got = Get-TunnSha256 $tmp
         if ($got -eq $sum) {
           try {
             Move-Item -LiteralPath $tmp -Destination $bin -Force

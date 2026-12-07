@@ -395,7 +395,7 @@ func TestDialSnippetPS1(t *testing.T) {
 		"$proc.StandardOutput.BaseStream.CopyTo($fs)",
 		"if ($null -ne $proc) { $proc.Dispose() }",
 		"-p 2222 example.com download $platform",
-		"Get-FileHash -LiteralPath $tmp -Algorithm SHA256",
+		"System.Security.Cryptography.SHA256",
 		`"$bin.old"`,
 		"Move-Item -LiteralPath $bak -Destination $bin -Force",
 		"[Environment]::GetEnvironmentVariable('Path', 'User')",

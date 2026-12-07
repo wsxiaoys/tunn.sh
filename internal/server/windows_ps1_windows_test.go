@@ -130,6 +130,14 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			if err := os.MkdirAll(home, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			runtimeDir := t.TempDir()
+			installedBin := filepath.Join(home, ".cache", "tunn.sh", "tunn.exe")
+			// `_signal --warm` spawns a detached background `tunn.exe _signal`
+			// proxy; terminate any process running from installedBin before
+			// TempDir cleanup so Windows releases the image lock.
+			t.Cleanup(func() {
+				stopExeProcesses(installedBin)
+			})
 			// Pre-create .claude so `skill --ps1` exercises the Claude copy path.
 			claudeRoot := filepath.Join(home, ".claude")
 			if err := os.MkdirAll(claudeRoot, 0o755); err != nil {
@@ -137,10 +145,11 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			}
 
 			env := replaceEnv(os.Environ(), map[string]string{
-				"USERPROFILE": home,
-				"HOME":        home,
-				"TUNN_SSH":    sshBase,
-				"TUNN_CACHE":  "",
+				"USERPROFILE":  home,
+				"HOME":         home,
+				"TUNN_SSH":     sshBase,
+				"TUNN_CACHE":   "",
+				"TUNN_RUNTIME": runtimeDir,
 			})
 
 			// 1. Run `ssh-config --ps1 | Out-String | iex` and verify scope isolation,
@@ -168,7 +177,6 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 				}
 			}
 
-			installedBin := filepath.Join(home, ".cache", "tunn.sh", "tunn.exe")
 			gotSHA, err := selfupdate.FileSHA256(installedBin)
 			if err != nil {
 				t.Fatalf("downloaded tunn.exe missing: %v", err)
@@ -345,6 +353,19 @@ func setWindowsUserPath(t *testing.T, val string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("restore User PATH: %v\n%s", err, out)
 	}
+}
+
+func stopExeProcesses(exePath string) {
+	// Resolve 8.3 short names (e.g. RUNNER~1 -> runneradmin) so the path
+	// matches Get-Process.Path, then stop and wait so Windows releases the lock
+	// before t.TempDir() cleanup runs RemoveAll.
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	cmd := exec.Command("pwsh.exe", "-NoProfile", "-NonInteractive", "-Command",
+		`Get-Process -Name tunn -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $env:TUNN_KILL_EXE } | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; try { $_.WaitForExit(5000) | Out-Null } catch {} }`)
+	cmd.Env = append(os.Environ(), "TUNN_KILL_EXE="+exePath)
+	_ = cmd.Run()
 }
 
 func replaceEnv(base []string, overrides map[string]string) []string {
