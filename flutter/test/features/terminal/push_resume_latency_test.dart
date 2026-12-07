@@ -49,6 +49,7 @@ class _ControllableAuxSession
     required this.state,
     this.initialTabAccepted = false,
     this.fetchStateGate,
+    this.selectGate,
     this.route,
   });
 
@@ -56,6 +57,7 @@ class _ControllableAuxSession
   @override
   final bool initialTabAccepted;
   Completer<void>? fetchStateGate;
+  Completer<void>? selectGate;
   Completer<void>? closeGate;
   bool fetchStateReturnsNull = false;
   bool refuseSelectTab = false;
@@ -137,6 +139,10 @@ class _ControllableAuxSession
   }) async {
     if (action == TerminalTabAction.select && id != null) {
       selectedTabs.add(id);
+      final gate = selectGate;
+      if (gate != null) {
+        await gate.future;
+      }
       if (refuseSelectTab) {
         return null;
       }
@@ -1474,6 +1480,135 @@ void main() {
         final resumeEv = events.last;
         expect(resumeEv.fields['since_t0_ms'], isA<int>());
         expect(resumeEv.fields['since_t0_ms']! as int, greaterThanOrEqualTo(0));
+      },
+    );
+
+    test(
+      'silent reconnect interrupting in-flight selectTab on older node (initialTabAccepted=false) re-selects target tab and clears scrim instead of sticking',
+      () async {
+        final stuckSelectGate = Completer<void>();
+        final initialSession = _ControllableAuxSession(
+          state: const TermState(
+            cwd: '/old',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab-1', title: 'shell', active: true),
+              TerminalTab(
+                id: 'tab-7',
+                title: 'claude',
+                status: AgentStatus(state: AgentState.blocked),
+              ),
+            ],
+          ),
+          selectGate: stuckSelectGate,
+        );
+        // Older node: rejects TUNN_INITIAL_TAB (`initialTabAccepted: false`)
+        // and initially lands on tab-1.
+        final reconnectedSession = _ControllableAuxSession(
+          state: const TermState(
+            cwd: '/new',
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab-1', title: 'shell', active: true),
+              TerminalTab(
+                id: 'tab-7',
+                title: 'claude',
+                status: AgentStatus(state: AgentState.blocked),
+              ),
+            ],
+          ),
+          initialTabAccepted: false,
+        );
+        final repo = _CapturingTerminalRepository((_, _, callIndex) async {
+          return callIndex == 0 ? initialSession : reconnectedSession;
+        });
+        final controller = TerminalSessionController(
+          host: buildHost('gpu'),
+          repository: repo,
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        addTearDown(() {
+          if (!stuckSelectGate.isCompleted) stuckSelectGate.complete();
+          controller.dispose();
+        });
+
+        await controller.connect();
+        await pumpEventQueue();
+        expect(controller.activeTab?.id, 'tab-1');
+
+        // Start an optimistic/manual selectTab('tab-7') with expectedBlockedTab
+        // (no ShellNavigationCoordinator._pendingJumpListener attached).
+        controller.expectBlockedTab('tab-7');
+        unawaited(controller.selectTab('tab-7', silentFailure: true));
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.switchingTabId, 'tab-7');
+
+        // Silent reconnect interrupts while selectTab is still in flight.
+        initialSession.alive = false;
+        await controller.handleAppResumed();
+        await pumpEventQueue();
+
+        // Reconnected session automatically drove selectTab('tab-7') on the
+        // older node and armed redraw wait; emitting stdout lifts the scrim!
+        expect(reconnectedSession.selectedTabs, ['tab-7']);
+        expect(controller.activeTab?.id, 'tab-7');
+        expect(controller.isExpectedBlockedTab, isFalse);
+        expect(controller.isActiveTabBlocked, isTrue);
+
+        reconnectedSession.emitStdout('tab-7 live frame\r\n');
+        await pumpEventQueue();
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.cwd, '/new');
+      },
+    );
+
+    test(
+      'silent reconnect interrupting in-flight selectTab clears scrim and expectedBlockedTab when reconnected node lacks ctrl or target tab',
+      () async {
+        final stuckSelectGate = Completer<void>();
+        final initialSession = _ControllableAuxSession(
+          state: const TermState(
+            muxer: 'rex',
+            tabs: [
+              TerminalTab(id: 'tab-1', title: 'shell', active: true),
+              TerminalTab(id: 'tab-7', title: 'claude'),
+            ],
+          ),
+          selectGate: stuckSelectGate,
+        );
+        // Reconnected node has degraded ctrl (fetchState returns null).
+        final degradedSession = _ControllableAuxSession(
+          state: const TermState(muxer: 'rex'),
+          initialTabAccepted: false,
+        )..fetchStateReturnsNull = true;
+        final repo = _CapturingTerminalRepository((_, _, callIndex) async {
+          return callIndex == 0 ? initialSession : degradedSession;
+        });
+        final controller = TerminalSessionController(
+          host: buildHost('gpu'),
+          repository: repo,
+          statePollInterval: const Duration(hours: 1),
+          cpuWarmupDelay: const Duration(hours: 1),
+        );
+        addTearDown(() {
+          if (!stuckSelectGate.isCompleted) stuckSelectGate.complete();
+          controller.dispose();
+        });
+
+        await controller.connect();
+        await pumpEventQueue();
+        controller.expectBlockedTab('tab-7');
+        unawaited(controller.selectTab('tab-7', silentFailure: true));
+        expect(controller.isSwitchingTab, isTrue);
+        expect(controller.isExpectedBlockedTab, isTrue);
+
+        initialSession.alive = false;
+        await controller.handleAppResumed();
+        await pumpEventQueue();
+
+        expect(controller.isSwitchingTab, isFalse);
+        expect(controller.isExpectedBlockedTab, isFalse);
       },
     );
   });

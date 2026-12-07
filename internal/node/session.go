@@ -380,6 +380,9 @@ func (s *session) launch() {
 		case hasPty && s.srv.shell != "":
 			go s.runShellAttach()
 		default:
+			s.mu.Lock()
+			s.selectedUnit = ""
+			s.mu.Unlock()
 			go s.run(loginShell()) // a mux needs a terminal
 		}
 	}

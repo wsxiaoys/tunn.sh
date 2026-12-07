@@ -104,6 +104,7 @@ class TerminalCtrlCoordinator {
   String? _switchingTabTitle;
   bool _awaitingSwitchRedraw = false;
   bool _initialTabRedraw = false;
+  bool _needsReconnectTabSelect = false;
   Stopwatch? _switchStopwatch;
   Timer? _switchRedrawTimer;
   bool _disposed = false;
@@ -426,6 +427,7 @@ class TerminalCtrlCoordinator {
     _switchingTabTitle = resolvedTitle;
     _awaitingSwitchRedraw = false;
     _initialTabRedraw = false;
+    _needsReconnectTabSelect = false;
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = null;
     final dirChanged = _applyOptimisticDirectoryForTab(tabId);
@@ -443,12 +445,31 @@ class TerminalCtrlCoordinator {
     }
     _switchStopwatch ??= Stopwatch()..start();
     _initialTabRedraw = true;
+    _needsReconnectTabSelect = false;
     _awaitingSwitchRedraw = true;
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = Timer(
       switchRedrawGrace,
       () => _clearTabSwitch(notify: true, readyReason: 'grace_timeout'),
     );
+  }
+
+  /// Handles a silent reconnect that preserved a pending tab switch when the
+  /// server did not accept `TUNN_INITIAL_TAB`. Without a control channel,
+  /// clears the preserved navigation immediately so the scrim and blocked
+  /// keypad hint cannot stay stranded; otherwise leaves live-state polling to
+  /// finish or clear the switch in [_applyState].
+  void onReconnectWithoutInitialTab(String tabId) {
+    if (_disposed || !_needsReconnectTabSelect || _switchingTabId != tabId) {
+      return;
+    }
+    if (_getAux() == null) {
+      _needsReconnectTabSelect = false;
+      _clearTabSwitch(notify: false);
+      if (_expectedBlockedTabId == tabId) {
+        _expectedBlockedTabId = null;
+      }
+    }
   }
 
   void cancelTabSwitch() {
@@ -504,6 +525,7 @@ class TerminalCtrlCoordinator {
     _switchingTabTitle = null;
     _awaitingSwitchRedraw = false;
     _initialTabRedraw = false;
+    _needsReconnectTabSelect = false;
     _switchStopwatch = null;
     _switchRedrawTimer?.cancel();
     _switchRedrawTimer = null;
@@ -601,6 +623,7 @@ class TerminalCtrlCoordinator {
     if (preservePendingNavigation) {
       _awaitingSwitchRedraw = false;
       _initialTabRedraw = false;
+      _needsReconnectTabSelect = _switchingTabId != null;
       _switchRedrawTimer?.cancel();
       _switchRedrawTimer = null;
       _clearPreSwitchCwd();
@@ -630,11 +653,23 @@ class TerminalCtrlCoordinator {
     final wasDegraded = _ctrlDegraded;
     final wasUsingSnapshot = isUsingSnapshotTabs;
     final wasShowingNotice = showCtrlDegradedNotice;
+    var clearedPending = false;
+    if (_needsReconnectTabSelect && _switchingTabId != null) {
+      final pendingId = _switchingTabId;
+      _needsReconnectTabSelect = false;
+      _clearTabSwitch(notify: false);
+      if (_expectedBlockedTabId == pendingId) {
+        _expectedBlockedTabId = null;
+      }
+      clearedPending = true;
+    }
     _ctrlDegraded = true;
     if (!wasUsingSnapshot && isUsingSnapshotTabs) {
       _emitStateApplied();
     }
-    if (!wasDegraded || wasShowingNotice != showCtrlDegradedNotice) {
+    if (!wasDegraded ||
+        wasShowingNotice != showCtrlDegradedNotice ||
+        clearedPending) {
       _onNotifyStatus();
     }
   }
@@ -768,6 +803,22 @@ class TerminalCtrlCoordinator {
         _tabCwds[stateActiveTab.id] = state.cwd;
       }
     }
+    String? reconnectSelectTabId;
+    if (applyTabs && _needsReconnectTabSelect && _switchingTabId != null) {
+      final pendingId = _switchingTabId!;
+      _needsReconnectTabSelect = false;
+      final hasPending = state.tabs.any((tab) => tab.id == pendingId);
+      final isPendingActive = stateActiveTab?.id == pendingId;
+      if (!hasPending || isPendingActive) {
+        _clearTabSwitch(
+          notify: false,
+          readyReason: isPendingActive ? 'already_active' : null,
+        );
+        changed = true;
+      } else {
+        reconnectSelectTabId = pendingId;
+      }
+    }
     final switchingToDifferentTab =
         _switchingTabId != null &&
         state.tabs.isNotEmpty &&
@@ -843,6 +894,13 @@ class TerminalCtrlCoordinator {
     if (changed) {
       _onNotifyStatus();
     }
+    if (reconnectSelectTabId != null &&
+        !_disposed &&
+        _isConnected() &&
+        _inFlightTabActions == 0 &&
+        _switchingTabId == reconnectSelectTabId) {
+      unawaited(selectTab(reconnectSelectTabId, silentFailure: true));
+    }
   }
 
   void _setOptimisticTabs(List<TerminalTab> tabs) {
@@ -890,6 +948,7 @@ class TerminalCtrlCoordinator {
       _switchingTabTitle = _tabTitleFor(id) ?? preservedTitle;
       _awaitingSwitchRedraw = false;
       _initialTabRedraw = false;
+      _needsReconnectTabSelect = false;
       _switchRedrawTimer?.cancel();
       _switchRedrawTimer = null;
       _applyOptimisticDirectoryForTab(id);

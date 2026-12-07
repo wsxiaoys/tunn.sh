@@ -517,6 +517,8 @@ class TerminalSessionController extends ChangeNotifier {
           (session as InitialTabAwareSession).initialTabAccepted;
       if (initialTabAccepted) {
         _ctrl.armInitialTabRedraw(requestedInitialTab);
+      } else if (requestedInitialTab != null) {
+        _ctrl.onReconnectWithoutInitialTab(requestedInitialTab);
       }
       latencyTracker?.markSshConnectDone(
         host: host.name,

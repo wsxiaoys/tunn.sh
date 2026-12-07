@@ -347,7 +347,8 @@ class ShellNavigationCoordinator extends ChangeNotifier {
     }
     final shouldReturnToInbox =
         speculativeSession != null &&
-        identical(_workspaceController.activeSession, speculativeSession);
+        identical(_workspaceController.activeSession, speculativeSession) &&
+        _isTerminalOpen();
     if (speculativeSession != null) {
       unawaited(_workspaceController.close(speculativeSession));
     }

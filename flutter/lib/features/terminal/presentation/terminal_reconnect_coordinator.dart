@@ -203,17 +203,33 @@ class TerminalReconnectCoordinator {
     if (existing != null) {
       return existing;
     }
-    late final Future<void> future;
-    future = _runReconnectSilently(() {
-      if (identical(_silentReconnectFuture, future)) {
-        _silentReconnectFuture = null;
-      }
-    });
+    final completer = Completer<void>();
+    final future = completer.future;
     _silentReconnectFuture = future;
+    unawaited(
+      _runReconnectSilently().then<void>(
+        (_) {
+          if (identical(_silentReconnectFuture, future)) {
+            _silentReconnectFuture = null;
+          }
+          if (!completer.isCompleted) {
+            completer.complete();
+          }
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (identical(_silentReconnectFuture, future)) {
+            _silentReconnectFuture = null;
+          }
+          if (!completer.isCompleted) {
+            completer.completeError(error, stackTrace);
+          }
+        },
+      ),
+    );
     return future;
   }
 
-  Future<void> _runReconnectSilently(VoidCallback onDone) async {
+  Future<void> _runReconnectSilently() async {
     _silentReconnect = true;
     try {
       await _closeSessionForReconnect();
@@ -224,7 +240,6 @@ class TerminalReconnectCoordinator {
       await _connect();
     } finally {
       _silentReconnect = false;
-      onDone();
     }
   }
 
