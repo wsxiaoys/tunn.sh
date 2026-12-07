@@ -168,7 +168,8 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       return
     }
 
-    _ = PushInboxQueueStore.remove(id: dismiss.id)
+    // Write the tombstone before deleting from the inbox queue so a concurrent
+    // NotificationService wake cannot re-enqueue the alert between steps.
     let record = DismissedPushAlert(
       id: dismiss.id,
       room: dismiss.room,
@@ -176,12 +177,24 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       dismissedAt: DeliveredPushAlert.formatTimestamp(Date())
     )
     _ = PushDismissedQueueStore.enqueue(record)
+    _ = PushInboxQueueStore.remove(id: dismiss.id, node: dismiss.node, room: dismiss.room)
 
+    // Only deliver live over the MethodChannel (and remove the tombstone on
+    // ack) when the app is actively foregrounded; while backgrounded/inactive,
+    // leave the tombstone in PushDismissedQueueStore so foreground resume
+    // drains and persists it deterministically without suspension loss.
     if let channel = self.channel {
       DispatchQueue.main.async {
+        guard application.applicationState == .active else {
+          return
+        }
         channel.invokeMethod("onAlertDismiss", arguments: record.toWireDictionary()) { result in
           if (result as? Bool) == true {
-            _ = PushDismissedQueueStore.remove(id: record.id)
+            _ = PushDismissedQueueStore.remove(
+              id: record.id,
+              node: record.node,
+              room: record.room
+            )
           }
         }
       }

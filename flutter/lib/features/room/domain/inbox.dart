@@ -723,15 +723,22 @@ List<InboxEntry> markTabInboxEntriesRead(
   ]);
 }
 
+/// Identifies one dismissed alert scoped to its originating node.
+typedef DismissedAlertTarget = ({String id, String node});
+
 /// Returns true when [entry] corresponds to the opaque alert envelope
-/// [alertId] in [roomId].
+/// [alertId] in [roomId] (and [nodeName], when provided).
 bool inboxEntryMatchesAlertId(
   InboxEntry entry, {
   required String roomId,
   required String alertId,
+  String? nodeName,
 }) {
   final trimmedAlertId = alertId.trim();
   if (roomId.isEmpty || trimmedAlertId.isEmpty) return false;
+  if (nodeName != null && nodeName.isNotEmpty && entry.nodeName != nodeName) {
+    return false;
+  }
   final trimmedSince = entry.since.trim();
   if (trimmedSince.isNotEmpty) {
     final computed = computeAlertEnvelopeId(
@@ -747,15 +754,16 @@ bool inboxEntryMatchesAlertId(
       '${entry.nodeName}:${entry.tab}:${entry.alertState.name}:push:$trimmedAlertId';
 }
 
-/// Marks any Inbox entries matching [dismissedIds] in [roomId] as `read` and
+/// Marks any Inbox entries matching [dismissed] in [roomId] as `read` and
 /// `resolved`, then applies history housekeeping.
 List<InboxEntry> dismissInboxAlerts(
   List<InboxEntry> entries, {
   required String roomId,
-  required Set<String> dismissedIds,
+  required Iterable<DismissedAlertTarget> dismissed,
   required DateTime now,
 }) {
-  if (dismissedIds.isEmpty || roomId.isEmpty || entries.isEmpty) {
+  final targets = dismissed.toList(growable: false);
+  if (targets.isEmpty || roomId.isEmpty || entries.isEmpty) {
     return entries;
   }
   final nowUtc = now.toUtc();
@@ -763,11 +771,12 @@ List<InboxEntry> dismissInboxAlerts(
   final updated = <InboxEntry>[];
   for (final entry in entries) {
     var matched = false;
-    for (final alertId in dismissedIds) {
+    for (final target in targets) {
       if (inboxEntryMatchesAlertId(
         entry,
         roomId: roomId,
-        alertId: alertId,
+        alertId: target.id,
+        nodeName: target.node,
       )) {
         matched = true;
         break;

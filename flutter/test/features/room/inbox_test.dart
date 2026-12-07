@@ -1163,8 +1163,18 @@ void main() {
           pushOnly,
           roomId: roomId,
           alertId: 'opaque-alert-id',
+          nodeName: 'workstation-a',
         ),
         isTrue,
+      );
+      expect(
+        inboxEntryMatchesAlertId(
+          pushOnly,
+          roomId: roomId,
+          alertId: 'opaque-alert-id',
+          nodeName: 'workstation-b',
+        ),
+        isFalse,
       );
       expect(
         inboxEntryMatchesAlertId(
@@ -1176,7 +1186,7 @@ void main() {
       );
     });
 
-    test('marks matching entries read and resolved without touching unrelated or newer alerts', () {
+    test('marks matching entries read and resolved without touching unrelated, cross-node, or newer alerts', () {
       const roomId = 'room-1';
       const oldSince = '2026-12-05T11:00:00Z';
       const newSince = '2026-12-05T11:05:00Z';
@@ -1220,10 +1230,26 @@ void main() {
       ];
 
       final dismissAt = DateTime.utc(2026, 12, 5, 11, 10);
+
+      // Cross-node dismissal with matching alert ID must NOT touch workstation-a.
+      final wrongNode = dismissInboxAlerts(
+        entries,
+        roomId: roomId,
+        dismissed: [
+          (id: oldAlertId, node: 'workstation-b'),
+          (id: 'env-push-2', node: 'workstation-b'),
+        ],
+        now: dismissAt,
+      );
+      expect(identical(wrongNode, entries), isTrue);
+
       final next = dismissInboxAlerts(
         entries,
         roomId: roomId,
-        dismissedIds: {oldAlertId, 'env-push-2'},
+        dismissed: [
+          (id: oldAlertId, node: 'workstation-a'),
+          (id: 'env-push-2', node: 'workstation-a'),
+        ],
         now: dismissAt,
       );
 
@@ -1244,11 +1270,14 @@ void main() {
       expect(pushEntry.readAt, existingReadTime);
       expect(pushEntry.resolvedAt, dismissAt);
 
-      // Second call with same IDs is a no-op returning the same list reference.
+      // Second call with same targets is a no-op returning the same list reference.
       final again = dismissInboxAlerts(
         next,
         roomId: roomId,
-        dismissedIds: {oldAlertId, 'env-push-2'},
+        dismissed: [
+          (id: oldAlertId, node: 'workstation-a'),
+          (id: 'env-push-2', node: 'workstation-a'),
+        ],
         now: dismissAt.add(const Duration(seconds: 5)),
       );
       expect(identical(again, next), isTrue);

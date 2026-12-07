@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/features/room/domain/room_agents_codec.dart';
@@ -107,19 +108,26 @@ class RoomInfo {
       nodes: [
         for (final node in nodes)
           if (node.agentsBlob != null)
-            node.withAgents(
-              seed == null
-                  ? const <RoomAgent>[]
-                  : openRoomAgentsBlob(
-                      blob: node.agentsBlob!,
-                      roomId: room,
-                      hostKey: node.hostKey,
-                      recipientSeed: seed,
-                    ),
-            )
+            _decodeNodeAgents(node, seed)
           else
             node,
       ],
+    );
+  }
+
+  RoomNode _decodeNodeAgents(RoomNode node, Uint8List? seed) {
+    if (seed == null) {
+      return node.withAgents(const <RoomAgent>[], verified: false);
+    }
+    final decoded = tryOpenRoomAgentsBlob(
+      blob: node.agentsBlob!,
+      roomId: room,
+      hostKey: node.hostKey,
+      recipientSeed: seed,
+    );
+    return node.withAgents(
+      decoded ?? const <RoomAgent>[],
+      verified: decoded != null,
     );
   }
 
@@ -285,6 +293,7 @@ class RoomNode {
     this.shell = '',
     this.agents = const [],
     this.agentsBlob,
+    this.hasVerifiedAgentsSnapshot = false,
   });
 
   final String name;
@@ -313,6 +322,10 @@ class RoomNode {
   /// omitted from [toJson].
   final RoomAgentsBlob? agentsBlob;
 
+  /// True only when [agents] came from a verified, decrypted live [agentsBlob]
+  /// (as opposed to an absent blob, cached room snapshot, or failed decryption).
+  final bool hasVerifiedAgentsSnapshot;
+
   factory RoomNode.fromJson(Map<String, Object?> json) {
     return RoomNode(
       name: json['name'] as String? ?? '',
@@ -326,7 +339,7 @@ class RoomNode {
   }
 
   /// Returns a copy of this node with [agents] replaced by the decoded list.
-  RoomNode withAgents(List<RoomAgent> agents) => RoomNode(
+  RoomNode withAgents(List<RoomAgent> agents, {bool? verified}) => RoomNode(
     name: name,
     online: online,
     platform: platform,
@@ -335,6 +348,7 @@ class RoomNode {
     shell: shell,
     agents: List<RoomAgent>.unmodifiable(agents),
     agentsBlob: agentsBlob,
+    hasVerifiedAgentsSnapshot: verified ?? hasVerifiedAgentsSnapshot,
   );
 
   /// The inverse of [RoomNode.fromJson], using the relay's own keys.

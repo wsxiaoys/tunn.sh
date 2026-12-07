@@ -22,7 +22,11 @@ final class NotificationService: UNNotificationServiceExtension {
       return
     }
 
-    if !PushDismissedQueueStore.contains(id: envelope.id) {
+    if !PushDismissedQueueStore.contains(
+      id: envelope.id,
+      node: envelope.node,
+      room: envelope.room
+    ) {
       _ = PushInboxQueueStore.enqueue(
         DeliveredPushAlert.from(
           envelope: envelope,

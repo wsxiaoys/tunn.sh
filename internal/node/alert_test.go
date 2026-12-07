@@ -1555,3 +1555,65 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 	}
 	verifyTestDismiss(t, gotDismiss, hostPub, roomID, alertID)
 }
+
+func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, _, recipFP, _ := testEd25519Pair(t)
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.setRoom("room-new", "workstation-a")
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	obs.setControl(proto.NewConn(c1))
+
+	got := make(chan proto.Msg, 4)
+	go func() {
+		srv := proto.NewConn(c2)
+		for {
+			m, err := srv.Recv()
+			if err != nil {
+				return
+			}
+			got <- m
+		}
+	}()
+
+	// Queue one dismiss for an old room and one for the current room.
+	obs.queueDismiss("id-old-room", "room-old")
+	obs.queueDismiss("id-new-room", "room-new")
+	obs.sendDismisses()
+
+	select {
+	case m := <-got:
+		if m.Type != proto.TypeAlertDismiss {
+			t.Fatalf("got %q, want TypeAlertDismiss", m.Type)
+		}
+		verifyTestDismiss(t, m.Dismiss, hostPub, "room-new", "id-new-room")
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for room-new dismiss")
+	}
+	select {
+	case extra := <-got:
+		t.Fatalf("unexpected dismiss for mismatched room: %+v", extra)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if len(obs.pendingDismisses) != 0 {
+		t.Fatalf("pendingDismisses not drained: %+v", obs.pendingDismisses)
+	}
+
+	// When recipients become empty, pending dismisses are cleared without sending.
+	obs.setRecipients(nil)
+	obs.queueDismiss("id-no-recip", "room-new")
+	obs.sendDismisses()
+	if len(obs.pendingDismisses) != 0 {
+		t.Fatalf("pendingDismisses not cleared when len(recipients)==0: %+v", obs.pendingDismisses)
+	}
+	select {
+	case extra := <-got:
+		t.Fatalf("unexpected dismiss when len(recipients)==0: %+v", extra)
+	case <-time.After(30 * time.Millisecond):
+	}
+}
