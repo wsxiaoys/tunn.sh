@@ -1947,5 +1947,228 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(coordinator.entries.single.status, InboxItemStatus.read);
     });
+
+    test('markRoomSnapshotStale defers online-resolution auto-read on drained push alerts until fresh live RoomInfo arrives', () async {
+      final kv = MemoryKvStore();
+      final repo = KvInboxRepository(kv);
+
+      const preBackgroundRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'node-live',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-done',
+                title: 'Deploy',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-err',
+                title: 'Tests',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-recovered',
+                title: 'Linter',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+            ],
+          ),
+          RoomNode(
+            name: 'node-off',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-off',
+                title: 'Migration',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:50:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final roomClient = FakeRoomClient(info: preBackgroundRoom);
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        roomClient,
+      );
+      await roomController.init();
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final pushService = FakePushService();
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: _NoopPushRelayClient(),
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        pushService.dispose();
+      });
+
+      var clockNow = baseNow;
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: () => false,
+        repository: repo,
+        pushController: pushController,
+        clock: () => clockNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      coordinator.sync();
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.entries, isEmpty);
+
+      // App goes to background / locks -> current RoomInfo is marked stale.
+      coordinator.markRoomSnapshotStale();
+
+      // While backgrounded, 4 push alerts arrive in NSE queue.
+      pushService.queuedDeliveredAlerts = [
+        DeliveredPushAlert(
+          id: 'env-done',
+          room: 'room-1',
+          node: 'node-live',
+          tab: 'tab-done',
+          state: 'done',
+          title: 'Deploy',
+          since: '2026-12-06T12:01:00Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 1, 1),
+        ),
+        DeliveredPushAlert(
+          id: 'env-err',
+          room: 'room-1',
+          node: 'node-live',
+          tab: 'tab-err',
+          state: 'error',
+          title: 'Tests',
+          since: '2026-12-06T12:02:00Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 2, 1),
+        ),
+        DeliveredPushAlert(
+          id: 'env-recovered',
+          room: 'room-1',
+          node: 'node-live',
+          tab: 'tab-recovered',
+          state: 'error',
+          title: 'Linter',
+          since: '2026-12-06T12:00:30Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 0, 31),
+        ),
+        DeliveredPushAlert(
+          id: 'env-off',
+          room: 'room-1',
+          node: 'node-off',
+          tab: 'tab-off',
+          state: 'done',
+          title: 'Migration',
+          since: '2026-12-06T12:03:00Z',
+          receivedAt: DateTime.utc(2026, 12, 6, 12, 3, 1),
+        ),
+      ];
+
+      // Warm resume drains Keychain BEFORE fresh RoomInfo arrives.
+      clockNow = baseNow.add(const Duration(minutes: 4));
+      await coordinator.drainDeliveredAlerts();
+
+      // All 4 drained alerts MUST stay unread with resolvedAt == null despite
+      // RoomController still holding the stale pre-background room.
+      expect(coordinator.entries, hasLength(4));
+      expect(
+        coordinator.entries.every(
+          (e) => e.status == InboxItemStatus.unread && e.resolvedAt == null,
+        ),
+        isTrue,
+      );
+      expect(coordinator.badgeCount, 4);
+
+      // Even an extra sync() or a failed refreshSilently() must NOT reconcile
+      // against the stale snapshot.
+      coordinator.sync();
+      roomClient.error = Exception('transient failure');
+      await roomController.refreshSilently();
+      coordinator.sync();
+      expect(
+        coordinator.entries.every(
+          (e) => e.status == InboxItemStatus.unread && e.resolvedAt == null,
+        ),
+        isTrue,
+      );
+
+      // Fresh RoomInfo finally arrives via refreshSilently():
+      // - tab-done & tab-err are still live alerts -> stay unread + live
+      // - node-off is now offline -> tab-off stays unread + resolvedAt == null
+      // - tab-recovered is working on online node-live -> auto-marks read
+      const freshRoom = RoomInfo(
+        room: 'room-1',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'node-live',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-done',
+                title: 'Deploy',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T12:01:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-err',
+                title: 'Tests',
+                status: AgentStatus(state: AgentState.error),
+                since: '2026-12-06T12:02:00Z',
+              ),
+              RoomAgent(
+                tab: 'tab-recovered',
+                title: 'Linter',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T12:03:30Z',
+              ),
+            ],
+          ),
+          RoomNode(name: 'node-off', online: false),
+        ],
+      );
+      clockNow = baseNow.add(const Duration(minutes: 5));
+      roomClient.error = null;
+      roomClient.info = freshRoom;
+      await roomController.refreshSilently();
+      coordinator.sync();
+
+      final byTab = {for (final e in coordinator.entries) e.tab: e};
+      expect(byTab['tab-done']!.status, InboxItemStatus.unread);
+      expect(byTab['tab-done']!.resolvedAt, isNull);
+      expect(byTab['tab-err']!.status, InboxItemStatus.unread);
+      expect(byTab['tab-err']!.resolvedAt, isNull);
+      expect(byTab['tab-off']!.status, InboxItemStatus.unread);
+      expect(byTab['tab-off']!.resolvedAt, isNull);
+      expect(byTab['tab-recovered']!.status, InboxItemStatus.read);
+      expect(byTab['tab-recovered']!.readAt, clockNow);
+      expect(byTab['tab-recovered']!.resolvedAt, clockNow);
+
+      final proj = coordinator.project(freshRoom);
+      expect(proj.badgeCount, 3);
+      expect(
+        proj.unreadItems.firstWhere((i) => i.entry.tab == 'tab-done').isLiveAlert,
+        isTrue,
+      );
+      expect(
+        proj.unreadItems.firstWhere((i) => i.entry.tab == 'tab-err').isLiveAlert,
+        isTrue,
+      );
+    });
   });
 }

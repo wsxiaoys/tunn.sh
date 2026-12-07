@@ -63,6 +63,7 @@ class RoomController extends ChangeNotifier {
   RelayConfig _relay = const RelayConfig();
   RoomIdentity? _identity;
   RoomInfo? _room;
+  int _liveSnapshotVersion = 0;
   RoomStatus _status = RoomStatus.loading;
   RefreshTrigger _refreshTrigger = RefreshTrigger.none;
   Future<void>? _refreshInFlight;
@@ -85,6 +86,12 @@ class RoomController extends ChangeNotifier {
   String? get pairingError => _pairingError;
   RoomIdentity? get identity => _identity;
   RoomInfo? get room => _room;
+
+  /// Monotonic counter incremented whenever a fresh live [RoomInfo] is applied
+  /// (via `init`/refresh, `refreshSilently`, or `applyWatchedRoom`), never on
+  /// cached-room load.
+  int get liveSnapshotVersion => _liveSnapshotVersion;
+
   RoomStatus get status => _status;
   RefreshTrigger get refreshTrigger => _refreshTrigger;
 
@@ -373,6 +380,7 @@ class RoomController extends ChangeNotifier {
   void applyWatchedRoom(RoomInfo room) {
     if (_status == RoomStatus.needsSetup) return;
     _room = _decodeAgents(room);
+    _liveSnapshotVersion += 1;
     _errorMessage = null;
     _status = RoomStatus.ready;
     notifyListeners();
@@ -401,6 +409,7 @@ class RoomController extends ChangeNotifier {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
       await _pinRelayHostKeyIfNeeded(room);
       _room = _decodeAgents(room);
+      _liveSnapshotVersion += 1;
       _errorMessage = null;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
@@ -451,6 +460,7 @@ class RoomController extends ChangeNotifier {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
       await _pinRelayHostKeyIfNeeded(room);
       _room = _decodeAgents(room);
+      _liveSnapshotVersion += 1;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
       await _repository.saveCachedRoom(room);

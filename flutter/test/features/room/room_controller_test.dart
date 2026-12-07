@@ -546,6 +546,68 @@ void main() {
       },
     );
   });
+
+  group('liveSnapshotVersion', () {
+    test(
+      'does not increment on cached room load or failed refresh, and increments monotonically on live fetchRoom / refreshSilently / applyWatchedRoom',
+      () async {
+        final fetchGate = Completer<void>();
+        final repository = InMemoryRoomRepository(
+          paired: true,
+          cachedRoom: _cachedRoom,
+        );
+        final client = FakeRoomClient(info: _freshRoom)..gate = fetchGate;
+        final controller = build(repository, client);
+
+        expect(controller.liveSnapshotVersion, 0);
+
+        // Start init(): loads cached room while live fetch is still pending.
+        final initFuture = controller.init();
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.room, _cachedRoom);
+        expect(controller.status, RoomStatus.connecting);
+        expect(controller.liveSnapshotVersion, 0);
+
+        // Complete live init fetch -> version increments to 1.
+        fetchGate.complete();
+        await initFuture;
+        expect(controller.status, RoomStatus.ready);
+        expect(controller.liveSnapshotVersion, 1);
+
+        // Failed refreshSilently does NOT increment version.
+        client
+          ..gate = null
+          ..error = const AppFailure('network down');
+        await controller.refreshSilently();
+        expect(controller.liveSnapshotVersion, 1);
+
+        // Successful refreshSilently increments version to 2.
+        client
+          ..error = null
+          ..info = _cachedRoom;
+        await controller.refreshSilently();
+        expect(controller.liveSnapshotVersion, 2);
+
+        // Failed refresh() does NOT increment version.
+        client.error = const AppFailure('relay unreachable');
+        await controller.refresh();
+        expect(controller.status, RoomStatus.error);
+        expect(controller.liveSnapshotVersion, 2);
+
+        // Successful refresh() increments version to 3.
+        client
+          ..error = null
+          ..info = _freshRoom;
+        await controller.refresh();
+        expect(controller.status, RoomStatus.ready);
+        expect(controller.liveSnapshotVersion, 3);
+
+        // applyWatchedRoom increments version to 4.
+        controller.applyWatchedRoom(_cachedRoom);
+        expect(controller.liveSnapshotVersion, 4);
+      },
+    );
+  });
 }
 
 const _cachedRoom = RoomInfo(
