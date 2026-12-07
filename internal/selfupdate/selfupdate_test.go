@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -36,7 +37,7 @@ func TestEligible(t *testing.T) {
 	if resolved, err := filepath.EvalSymlinks(cache); err == nil {
 		cache = resolved
 	}
-	bin := filepath.Join(cache, "tunn")
+	bin := filepath.Join(cache, BinaryName())
 	if err := os.WriteFile(bin, []byte("bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -62,10 +63,11 @@ func TestEligible(t *testing.T) {
 	if err := os.WriteFile(target, []byte("bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, filepath.Join(linkCache, "tunn")); err != nil {
+	linkBin := filepath.Join(linkCache, BinaryName())
+	if err := os.Symlink(target, linkBin); err != nil {
 		t.Skipf("symlink: %v", err)
 	}
-	if Eligible(linkCache, func() (string, error) { return filepath.Join(linkCache, "tunn"), nil }) {
+	if Eligible(linkCache, func() (string, error) { return linkBin, nil }) {
 		t.Error("symlinked <cache>/tunn must not be eligible")
 	}
 }
@@ -90,6 +92,9 @@ func TestFileSHA256(t *testing.T) {
 }
 
 func TestPreflight(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX #!/bin/sh scripts; Windows preflight is exercised via live tunn.exe")
+	}
 	dir := t.TempDir()
 	okBin := filepath.Join(dir, "ok")
 	if err := os.WriteFile(okBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -115,7 +120,11 @@ func TestPreflight(t *testing.T) {
 }
 
 func TestReplaceFileFallbackAndRestore(t *testing.T) {
-	for _, fallbackErr := range []syscall.Errno{syscall.EPERM, syscall.EBUSY, syscall.ETXTBSY} {
+	fallbackErrs := []syscall.Errno{syscall.EPERM, syscall.EBUSY, syscall.ETXTBSY}
+	if runtime.GOOS == "windows" {
+		fallbackErrs = []syscall.Errno{syscall.EPERM, syscall.EACCES}
+	}
+	for _, fallbackErr := range fallbackErrs {
 		t.Run("fallback on "+fallbackErr.Error(), func(t *testing.T) {
 			dir := t.TempDir()
 			src := filepath.Join(dir, "tunn.dl.1234")
@@ -215,6 +224,9 @@ func TestReplaceFileFallbackAndRestore(t *testing.T) {
 }
 
 func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
+	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
@@ -245,6 +257,9 @@ func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
 }
 
 func TestDownloadSuccessAndMismatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
+	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
@@ -342,6 +357,9 @@ func TestReplaceFileWithStaleOld(t *testing.T) {
 }
 
 func TestDownloadCleansStaleOld(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
+	}
 	dir := t.TempDir()
 	bin := filepath.Join(dir, BinaryName())
 	bak := bin + ".old"
