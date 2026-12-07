@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:conduit/core/domain/room_target.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -65,6 +68,15 @@ class _AuxTerminalSession extends TrackableTerminalSession
 
   @override
   Future<SftpSession> openSftp() async => _sftp;
+}
+
+class _HangingTerminalRepository implements SshTerminalRepository {
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+  }) => Completer<SshTerminalSession>().future;
 }
 
 SftpEntry _dir(String path, String name) =>
@@ -143,9 +155,10 @@ void main() {
     }
   }
 
-  testWidgets('tapping an OSC 8 file:// link opens confirmation sheet and views file', (
+  testWidgets('OSC 8 file:// opens sheet immediately while stat is pending, then enables Open', (
     tester,
   ) async {
+    final statCompleter = Completer<SftpEntry?>();
     final sftp = FakeSftpSession(
       home: '/home/dev',
       tree: {
@@ -160,6 +173,7 @@ void main() {
           utf8.encode('# Hello Guide\n\nBody text'),
         ),
       },
+      onStat: (path) => statCompleter.future,
     );
     await pumpPage(
       tester,
@@ -168,10 +182,21 @@ void main() {
           '${osc8('file://workstation-a/home/dev/docs/guide.md#L12-L20', 'guide.md')}\r\n',
     );
 
-    await tapCell(tester, const CellOffset(2, 0));
+    await tapCell(tester, const CellOffset(2, 0), settle: false);
+    // Let the bottom-sheet transition finish while stat is still pending.
+    await tester.pump(const Duration(milliseconds: 350));
 
     expect(find.text('guide.md'), findsOneWidget);
     expect(find.text('/home/dev/docs/guide.md:12'), findsOneWidget);
+    expect(find.text('Copy'), findsOneWidget);
+    expect(find.text('Checking…'), findsOneWidget);
+    expect(find.text('Open'), findsNothing);
+
+    statCompleter.complete(_file('/home/dev/docs/guide.md', 'guide.md'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+
+    expect(find.text('Checking…'), findsNothing);
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('Folder'), findsOneWidget);
     expect(find.text('Open'), findsOneWidget);
@@ -288,30 +313,34 @@ void main() {
     expect(find.text('spec.md'), findsOneWidget);
   });
 
-  testWidgets('missing OSC 8 file toasts File not found while missing plain text is silent', (
-    tester,
-  ) async {
-    final sftp = FakeSftpSession(home: '/home/dev', tree: {'/home/dev': []});
-    await pumpPage(
-      tester,
-      sftp: sftp,
-      output:
-          '${osc8('file:///tmp/missing.txt', 'missing')}\r\n'
-          'plain /tmp/also-missing.txt\r\n',
-    );
+  testWidgets(
+    'missing OSC 8 file shows inline File not found on node while plain-text miss is silent',
+    (tester) async {
+      final sftp = FakeSftpSession(home: '/home/dev', tree: {'/home/dev': []});
+      await pumpPage(
+        tester,
+        sftp: sftp,
+        output:
+            '${osc8('file:///tmp/missing.txt', 'missing')}\r\n'
+            'plain /tmp/also-missing.txt\r\n',
+      );
 
-    // Plain-text miss: silent.
-    await tapCell(tester, const CellOffset(10, 1));
-    expect(find.text('File not found'), findsNothing);
-    expect(find.text('Open'), findsNothing);
+      // Plain-text miss: silent.
+      await tapCell(tester, const CellOffset(10, 1));
+      expect(find.text('File not found on node'), findsNothing);
+      expect(find.text('Open'), findsNothing);
 
-    // OSC 8 miss: shows toast.
-    await tapCell(tester, const CellOffset(2, 0));
-    expect(find.text('File not found'), findsOneWidget);
-    expect(find.text('Open'), findsNothing);
-  });
+      // OSC 8 miss: sheet opens with inline status and enabled Copy.
+      await tapCell(tester, const CellOffset(2, 0));
+      expect(find.text('missing.txt'), findsOneWidget);
+      expect(find.text('File not found on node'), findsOneWidget);
+      expect(find.text('Copy'), findsOneWidget);
+      expect(find.text('Unavailable'), findsOneWidget);
+      expect(find.text('Open'), findsNothing);
+    },
+  );
 
-  testWidgets('stat error on OSC 8 file toasts Could not inspect file', (
+  testWidgets('stat error on OSC 8 file shows inline Could not inspect file', (
     tester,
   ) async {
     final sftp = FakeSftpSession(
@@ -327,6 +356,55 @@ void main() {
 
     await tapCell(tester, const CellOffset(1, 0));
     expect(find.text('Could not inspect file'), findsOneWidget);
+    expect(find.text('Copy'), findsOneWidget);
+    expect(find.text('Unavailable'), findsOneWidget);
+  });
+
+  testWidgets('disconnected tap on OSC 8 toasts Not connected while plain text is silent', (
+    tester,
+  ) async {
+    final themeController = ThemeController(InMemoryThemePreferences());
+    await themeController.load();
+    final workspace = TerminalWorkspaceController(
+      _HangingTerminalRepository(),
+    );
+    addTearDown(workspace.dispose);
+    final controller = workspace.open(
+      buildHost('workstation-a').copyWith(name: 'workstation-a'),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(
+          workspace: workspace,
+          themeController: themeController,
+          sftpRepository: NoNetworkSftpRepository(),
+        ),
+      ),
+    );
+    await tester.pump();
+    final oscRow = controller.terminal.buffer.absoluteCursorY;
+    controller.terminal.write(
+      '${osc8('file:///tmp/a.txt', 'osc')}\r\n'
+      '/tmp/a.txt\r\n',
+    );
+    await tester.pump();
+    expect(controller.isConnected, isFalse);
+
+    final toastFinder = find.descendant(
+      of: find.byType(SnackBar),
+      matching: find.text('Not connected'),
+    );
+
+    // Plain-text tap while not connected: silent (no toast, no sheet).
+    await tapCell(tester, CellOffset(2, oscRow + 1));
+    expect(toastFinder, findsNothing);
+    expect(find.text('Open'), findsNothing);
+
+    // OSC 8 tap while not connected: toasts Not connected.
+    await tapCell(tester, CellOffset(1, oscRow));
+    expect(toastFinder, findsOneWidget);
+    expect(find.text('Open'), findsNothing);
   });
 
   testWidgets('stale in-flight stat is discarded when user taps elsewhere', (
@@ -357,47 +435,81 @@ void main() {
     expect(find.text('Open'), findsNothing);
   });
 
-  testWidgets('with mouse reporting enabled, tapping a file link writes no mouse report', (
+  testWidgets('delayed stat does not stack confirmation sheet over an open Files panel', (
     tester,
   ) async {
+    final statCompleter = Completer<SftpEntry?>();
     final sftp = FakeSftpSession(
       home: '/home/dev',
-      tree: {'/tmp': [_file('/tmp/a.txt', 'a.txt')]},
+      tree: {
+        '/home/dev': [_dir('/home/dev/project', 'project')],
+        '/home/dev/project': [_file('/home/dev/project/README.md', 'README.md')],
+        '/tmp': [_file('/tmp/slow.txt', 'slow.txt')],
+      },
+      onStat: (_) => statCompleter.future,
     );
-    final result = await pumpPage(
+    await pumpPage(
       tester,
       sftp: sftp,
-      output:
-          '$enableMouseReporting${osc8('file:///tmp/a.txt', 'file')} /tmp/a.txt plain\r\n',
+      output: '/tmp/slow.txt\r\n',
     );
 
-    List<String> mouseReports() => result.wire.sent
-        .map(utf8.decode)
-        .where((data) => data.contains('\x1b[<'))
-        .toList();
+    // Start slow plain-text stat.
+    await tapCell(tester, const CellOffset(4, 0), settle: false);
 
-    // Tap OSC 8 file link: reserved.
-    await tapCell(tester, const CellOffset(1, 0));
-    expect(mouseReports(), isEmpty);
-    expect(find.text('a.txt'), findsOneWidget);
-
-    // Dismiss sheet.
-    await tester.tapAt(const Offset(10, 10));
+    // Open the Files panel before stat completes.
+    await tester.tap(find.byTooltip('Files'));
     await tester.pumpAndSettle();
+    expect(find.byType(TerminalFilesPanel), findsOneWidget);
 
-    // Tap plain-text file path: reserved.
-    await tapCell(tester, const CellOffset(8, 0));
-    expect(mouseReports(), isEmpty);
-    expect(find.text('a.txt'), findsOneWidget);
-
-    // Dismiss sheet.
-    await tester.tapAt(const Offset(10, 10));
+    // Complete the stale stat while the Files panel is open.
+    statCompleter.complete(_file('/tmp/slow.txt', 'slow.txt'));
     await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
 
-    // Tap plain non-path word: forwarded as SGR mouse click.
-    await tapCell(tester, const CellOffset(18, 0));
-    expect(mouseReports(), isNotEmpty);
+    // Confirmation sheet must NOT stack on top of the Files panel.
+    expect(find.text('slow.txt'), findsNothing);
+    expect(find.byType(TerminalFilesPanel), findsOneWidget);
   });
+
+  testWidgets(
+    'with mouse reporting enabled, OSC 8 file:// is reserved while plain-text slash tokens still forward clicks',
+    (tester) async {
+      final sftp = FakeSftpSession(
+        home: '/home/dev',
+        tree: {'/tmp': [_file('/tmp/a.txt', 'a.txt')]},
+      );
+      final result = await pumpPage(
+        tester,
+        sftp: sftp,
+        output:
+            '$enableMouseReporting${osc8('file:///tmp/a.txt', 'file')} /help y/n\r\n',
+      );
+
+      List<String> mouseReports() => result.wire.sent
+          .map(utf8.decode)
+          .where((data) => data.contains('\x1b[<'))
+          .toList();
+
+      // Tap OSC 8 file link: reserved (no mouse click forwarded).
+      await tapCell(tester, const CellOffset(1, 0));
+      expect(mouseReports(), isEmpty);
+      expect(find.text('a.txt'), findsOneWidget);
+
+      // Dismiss sheet.
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      // Tap plain-text slash command `/help`: NOT reserved (mouse click forwarded).
+      await tapCell(tester, const CellOffset(6, 0));
+      expect(mouseReports(), isNotEmpty);
+
+      // Tap plain-text `y/n`: NOT reserved (mouse click forwarded).
+      final countAfterHelp = mouseReports().length;
+      await tapCell(tester, const CellOffset(12, 0));
+      expect(mouseReports().length, greaterThan(countAfterHelp));
+    },
+  );
 
   testWidgets('file confirmation sheet fits Copy, Folder, and Open on one line at 360dp', (
     tester,
@@ -406,7 +518,10 @@ void main() {
       home: '/home/dev',
       tree: {
         '/home/dev/docs': [
-          _file('/home/dev/docs/very_long_file_name_for_mobile.md', 'very_long_file_name_for_mobile.md'),
+          _file(
+            '/home/dev/docs/very_long_file_name_for_mobile.md',
+            'very_long_file_name_for_mobile.md',
+          ),
         ],
       },
     );

@@ -235,6 +235,32 @@ class TerminalFilesCache {
     return sftp.stat(path);
   }
 
+  /// Returns a fresh cached regular-file or directory entry for [path] from
+  /// its parent directory's browse cache, or null on a miss, stale cache, root
+  /// `/`, symlink, or special file. Never used to prove non-existence.
+  SftpEntry? peekFreshEntry(String path) {
+    final normalized = normalizePosixPath(path);
+    if (normalized.isEmpty || normalized == '/') {
+      return null;
+    }
+    final parent = parentPath(normalized);
+    final cached = _entries[parent];
+    if (cached == null || !_fresh(cached.fetchedAt, browseTtl)) {
+      return null;
+    }
+    final name = baseName(normalized);
+    for (final entry in cached.entries) {
+      if (entry.name == name) {
+        if (entry.kind == SftpEntryKind.file ||
+            entry.kind == SftpEntryKind.directory) {
+          return entry;
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
   /// The cached folder listing for [path], or null when none was fetched.
   CachedEntries? peekEntries(String path) => _entries[path];
 

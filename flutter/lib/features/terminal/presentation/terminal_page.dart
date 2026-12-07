@@ -260,6 +260,7 @@ class _TerminalPageState extends State<TerminalPage> {
   /// a tap in Input line mode is usually meant to dismiss the keyboard, not to
   /// navigate.
   Future<void> _handleTerminalUrlTap(String rawUrl) async {
+    _tapResolutionGeneration += 1;
     final onOpenBrowserUrl = widget.onOpenBrowserUrl;
     if (onOpenBrowserUrl == null) {
       return;
@@ -299,73 +300,145 @@ class _TerminalPageState extends State<TerminalPage> {
     showTunnToast(context, 'URL copied');
   }
 
+  String _bestEffortInitialPath(
+    String rawPath, {
+    required String? cwd,
+    required String? home,
+  }) {
+    final trimmed = rawPath.trim();
+    if (trimmed == '~' || trimmed.startsWith('~/')) {
+      if (home != null && home.isNotEmpty) {
+        final normalized = normalizePosixPath(expandTildePath(trimmed, home));
+        if (normalized.isNotEmpty) {
+          return normalized;
+        }
+      }
+      return trimmed;
+    }
+    if (trimmed.startsWith('/')) {
+      final normalized = normalizePosixPath(trimmed);
+      return normalized.isEmpty ? trimmed : normalized;
+    }
+    if (cwd != null && cwd.startsWith('/')) {
+      final normalized = normalizePosixPath(joinPath(cwd, trimmed));
+      if (normalized.isNotEmpty) {
+        return normalized;
+      }
+    }
+    return trimmed;
+  }
+
   /// A tap landed on an OSC 8 `file://` hyperlink or plain-text POSIX path in
-  /// the terminal. Verifies that the target exists on the remote node via SFTP
-  /// `stat` and presents a confirmation sheet to open it, browse its folder, or
-  /// copy its absolute path.
+  /// the terminal.
+  ///
+  /// - Explicit OSC 8 `file://` links open the confirmation sheet immediately
+  ///   (0 ms) — already resolved on a fresh browse-cache hit, or resolving
+  ///   concurrently with the sheet animation while keeping `Copy` enabled.
+  /// - Plain-text paths confirm existence first (0-RTT positive cache fast-path
+  ///   or parallel `stat`) so non-existent prose tokens stay completely silent.
   Future<void> _handleTerminalFilePathTap(
     TerminalSessionController session,
     TerminalFilePathTarget target,
   ) async {
     final generation = ++_tapResolutionGeneration;
     if (!session.isConnected) {
-      if (target.fromOsc8 && mounted) {
+      if (target.fromOsc8 &&
+          mounted &&
+          ModalRoute.of(context)?.isCurrent == true) {
         showTunnToast(context, 'Not connected');
       }
       return;
     }
-    final ResolvedTerminalFile? resolved;
-    try {
-      resolved = await resolveTerminalFilePath(
+
+    final _TerminalFileSheetResult? result;
+    if (target.fromOsc8) {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      final cached = peekResolvedTerminalFilePath(
         target: target,
         filesCache: session.filesCache,
         cwd: session.cwd,
       );
-    } catch (_) {
-      if (target.fromOsc8 &&
-          mounted &&
-          generation == _tapResolutionGeneration &&
-          widget.workspace.activeSession == session) {
-        showTunnToast(context, 'Could not inspect file');
+      if (cached != null) {
+        result = await showModalBottomSheet<_TerminalFileSheetResult>(
+          context: context,
+          showDragHandle: true,
+          builder: (context) => _TerminalFileSheet(resolved: cached),
+        );
+      } else {
+        final home = session.filesCache.peekHome;
+        final initialPath = _bestEffortInitialPath(
+          target.rawPath,
+          cwd: session.cwd,
+          home: home,
+        );
+        final initialDisplayPath = home != null && home.isNotEmpty
+            ? tildePath(initialPath, home)
+            : initialPath;
+        final resolution = resolveTerminalFilePath(
+          target: target,
+          filesCache: session.filesCache,
+          cwd: session.cwd,
+        ).then<_TerminalFileResolutionOutcome>(
+          (resolved) => (resolved: resolved, error: null),
+          onError: (Object error, StackTrace _) =>
+              (resolved: null, error: error),
+        );
+        result = await showModalBottomSheet<_TerminalFileSheetResult>(
+          context: context,
+          showDragHandle: true,
+          builder: (context) => _TerminalFileSheet(
+            initialTarget: target,
+            initialPath: initialPath,
+            initialDisplayPath: initialDisplayPath,
+            resolution: resolution,
+          ),
+        );
       }
-      return;
-    }
-    if (!mounted ||
-        generation != _tapResolutionGeneration ||
-        widget.workspace.activeSession != session) {
-      return;
-    }
-    if (resolved == null) {
-      if (target.fromOsc8) {
-        showTunnToast(context, 'File not found');
+    } else {
+      final ResolvedTerminalFile? resolved;
+      try {
+        resolved = await resolveTerminalFilePath(
+          target: target,
+          filesCache: session.filesCache,
+          cwd: session.cwd,
+        );
+      } catch (_) {
+        return;
       }
+      if (!mounted ||
+          generation != _tapResolutionGeneration ||
+          widget.workspace.activeSession != session ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          resolved == null) {
+        return;
+      }
+      result = await showModalBottomSheet<_TerminalFileSheetResult>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => _TerminalFileSheet(resolved: resolved!),
+      );
+    }
+
+    if (!mounted || result == null) {
       return;
     }
-    final action = await showModalBottomSheet<_TerminalFileAction>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => _TerminalFileSheet(resolved: resolved!),
-    );
-    if (!mounted || action == null) {
-      return;
-    }
-    switch (action) {
-      case _TerminalFileAction.copy:
-        await Clipboard.setData(ClipboardData(text: resolved.entry.path));
+    switch (result.kind) {
+      case _TerminalFileActionKind.copy:
+        await Clipboard.setData(ClipboardData(text: result.path));
         if (!mounted) {
           return;
         }
         showTunnToast(context, 'Path copied');
-      case _TerminalFileAction.openFolder:
-        final dir = resolved.entry.isDirectory
-            ? resolved.entry.path
-            : dirName(resolved.entry.path);
+      case _TerminalFileActionKind.openFolder:
+        final dir = result.isDirectory ? result.path : dirName(result.path);
         await _openFilesPanel(
           session,
           initialDirectory: dir.isEmpty ? '/' : dir,
         );
-      case _TerminalFileAction.open:
-        await _openFilesPanel(session, initialFile: resolved.entry.path);
+      case _TerminalFileActionKind.open:
+        await _openFilesPanel(session, initialFile: result.path);
     }
   }
 
@@ -459,6 +532,7 @@ class _TerminalPageState extends State<TerminalPage> {
     ValueChanged<String>? onInsert,
     bool focusTerminalAfter = true,
   }) async {
+    _tapResolutionGeneration += 1;
     final List<SftpUploadFile>? files;
     try {
       files = await _pickUploadFiles();
@@ -489,6 +563,7 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   Future<void> _openTabSelector(TerminalSessionController session) async {
+    _tapResolutionGeneration += 1;
     await showTerminalTabSelector(
       context: context,
       session: session,
@@ -547,6 +622,7 @@ class _TerminalPageState extends State<TerminalPage> {
     String? initialDirectory,
     String? initialFile,
   }) async {
+    _tapResolutionGeneration += 1;
     String? openTabDir;
     await showTerminalFilesPanel(
       context: context,
@@ -795,17 +871,86 @@ class _TerminalPageState extends State<TerminalPage> {
 enum _TerminalUrlAction { open, copy }
 
 /// What the user chose in [_TerminalFileSheet].
-enum _TerminalFileAction { open, openFolder, copy }
+enum _TerminalFileActionKind { open, openFolder, copy }
 
-/// Compact confirmation shown when a terminal tap lands on an existing remote
-/// file or directory.
-class _TerminalFileSheet extends StatelessWidget {
-  const _TerminalFileSheet({required this.resolved});
+class _TerminalFileSheetResult {
+  const _TerminalFileSheetResult({
+    required this.kind,
+    required this.path,
+    this.isDirectory = false,
+  });
 
-  final ResolvedTerminalFile resolved;
+  final _TerminalFileActionKind kind;
+  final String path;
+  final bool isDirectory;
+}
 
-  IconData _iconFor(String name) {
-    if (resolved.entry.isDirectory) {
+typedef _TerminalFileResolutionOutcome = ({
+  ResolvedTerminalFile? resolved,
+  Object? error,
+});
+
+/// Compact confirmation shown when a terminal tap lands on a remote file or
+/// directory. Supports both an already-resolved entry and a pending OSC 8
+/// `file://` resolution so the sheet opens immediately while `stat` runs.
+class _TerminalFileSheet extends StatefulWidget {
+  const _TerminalFileSheet({
+    this.resolved,
+    this.initialTarget,
+    this.initialPath,
+    this.initialDisplayPath,
+    this.resolution,
+  }) : assert(
+         resolved != null ||
+             (initialTarget != null &&
+                 initialPath != null &&
+                 initialDisplayPath != null &&
+                 resolution != null),
+       );
+
+  final ResolvedTerminalFile? resolved;
+  final TerminalFilePathTarget? initialTarget;
+  final String? initialPath;
+  final String? initialDisplayPath;
+  final Future<_TerminalFileResolutionOutcome>? resolution;
+
+  @override
+  State<_TerminalFileSheet> createState() => _TerminalFileSheetState();
+}
+
+class _TerminalFileSheetState extends State<_TerminalFileSheet> {
+  ResolvedTerminalFile? _resolved;
+  bool _pending = false;
+  String? _statusMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolved = widget.resolved;
+    final resolution = widget.resolution;
+    if (_resolved == null && resolution != null) {
+      _pending = true;
+      unawaited(
+        resolution.then((outcome) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _pending = false;
+            _resolved = outcome.resolved;
+            if (outcome.error != null) {
+              _statusMessage = 'Could not inspect file';
+            } else if (outcome.resolved == null) {
+              _statusMessage = 'File not found on node';
+            }
+          });
+        }),
+      );
+    }
+  }
+
+  IconData _iconFor(String name, {required bool isDirectory}) {
+    if (isDirectory) {
       return Icons.folder_rounded;
     }
     return switch (terminalFileKind(name)) {
@@ -818,10 +963,16 @@ class _TerminalFileSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final name = baseName(resolved.entry.path);
-    final pathLabel = resolved.line != null
-        ? '${resolved.displayPath}:${resolved.line}'
-        : resolved.displayPath;
+    final resolved = _resolved;
+    final currentPath = resolved?.entry.path ?? widget.initialPath!;
+    final currentDisplayPath =
+        resolved?.displayPath ?? widget.initialDisplayPath!;
+    final currentLine = resolved?.line ?? widget.initialTarget?.line;
+    final isDirectory = resolved?.entry.isDirectory ?? false;
+    final name = baseName(currentPath);
+    final pathLabel = currentLine != null
+        ? '$currentDisplayPath:$currentLine'
+        : currentDisplayPath;
     final compactStyle = OutlinedButton.styleFrom(
       padding: const EdgeInsets.symmetric(horizontal: 10),
       minimumSize: const Size(0, 40),
@@ -839,7 +990,7 @@ class _TerminalFileSheet extends StatelessWidget {
           children: [
             Row(
               children: [
-                Icon(_iconFor(name), size: 20),
+                Icon(_iconFor(name, isDirectory: isDirectory), size: 20),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -860,23 +1011,100 @@ class _TerminalFileSheet extends StatelessWidget {
               maxLines: 3,
               overflow: TextOverflow.ellipsis,
             ),
+            if (_statusMessage != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                _statusMessage!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.hintColor,
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
-            if (resolved.entry.isDirectory)
+            if (_pending)
               Row(
                 children: [
                   OutlinedButton.icon(
-                    onPressed: () =>
-                        Navigator.of(context).pop(_TerminalFileAction.copy),
+                    onPressed: () => Navigator.of(context).pop(
+                      _TerminalFileSheetResult(
+                        kind: _TerminalFileActionKind.copy,
+                        path: currentPath,
+                      ),
+                    ),
                     icon: const Icon(Icons.copy_outlined),
                     label: const Text('Copy'),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () => Navigator.of(
-                        context,
-                      ).pop(_TerminalFileAction.openFolder),
-                      icon: const Icon(Icons.folder_open_rounded),
+                      onPressed: null,
+                      icon: const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      label: const Text(
+                        'Checking…',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else if (resolved == null)
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.of(context).pop(
+                      _TerminalFileSheetResult(
+                        kind: _TerminalFileActionKind.copy,
+                        path: currentPath,
+                      ),
+                    ),
+                    icon: const Icon(Icons.copy_outlined),
+                    label: const Text('Copy'),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: FilledButton(
+                      onPressed: null,
+                      child: Text(
+                        'Unavailable',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else if (isDirectory)
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.of(context).pop(
+                      _TerminalFileSheetResult(
+                        kind: _TerminalFileActionKind.copy,
+                        path: resolved.entry.path,
+                        isDirectory: true,
+                      ),
+                    ),
+                    icon: const Icon(Icons.copy_outlined),
+                    label: const Text('Copy'),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => Navigator.of(context).pop(
+                        _TerminalFileSheetResult(
+                          kind: _TerminalFileActionKind.openFolder,
+                          path: resolved.entry.path,
+                          isDirectory: true,
+                        ),
+                      ),
+                      icon: const Icon(Icons.folder_open_outlined),
                       label: const Text(
                         'Open folder',
                         maxLines: 1,
@@ -892,17 +1120,24 @@ class _TerminalFileSheet extends StatelessWidget {
                 children: [
                   OutlinedButton.icon(
                     style: compactStyle,
-                    onPressed: () =>
-                        Navigator.of(context).pop(_TerminalFileAction.copy),
+                    onPressed: () => Navigator.of(context).pop(
+                      _TerminalFileSheetResult(
+                        kind: _TerminalFileActionKind.copy,
+                        path: resolved.entry.path,
+                      ),
+                    ),
                     icon: const Icon(Icons.copy_outlined, size: 18),
                     label: const Text('Copy'),
                   ),
                   const SizedBox(width: 8),
                   OutlinedButton.icon(
                     style: compactStyle,
-                    onPressed: () => Navigator.of(
-                      context,
-                    ).pop(_TerminalFileAction.openFolder),
+                    onPressed: () => Navigator.of(context).pop(
+                      _TerminalFileSheetResult(
+                        kind: _TerminalFileActionKind.openFolder,
+                        path: resolved.entry.path,
+                      ),
+                    ),
                     icon: const Icon(Icons.folder_open_outlined, size: 18),
                     label: const Text('Folder'),
                   ),
@@ -910,8 +1145,12 @@ class _TerminalFileSheet extends StatelessWidget {
                   Expanded(
                     child: FilledButton.icon(
                       style: compactPrimaryStyle,
-                      onPressed: () =>
-                          Navigator.of(context).pop(_TerminalFileAction.open),
+                      onPressed: () => Navigator.of(context).pop(
+                        _TerminalFileSheetResult(
+                          kind: _TerminalFileActionKind.open,
+                          path: resolved.entry.path,
+                        ),
+                      ),
                       icon: const Icon(Icons.open_in_new, size: 18),
                       label: const Text(
                         'Open',

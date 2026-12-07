@@ -617,15 +617,13 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     }
     final viewing = _viewing;
     final sftp = _sftp;
-    if (viewing != null) {
+    if (viewing != null && _fatalError == null) {
       if (sftp == null) {
         return Material(
           color: palette.panelFor(brightness),
           child: SafeArea(
             top: false,
-            child: _fatalError != null
-                ? _emptyState(Icons.folder_off_rounded, _fatalError!)
-                : _loadingBody(),
+            child: _loadingBody(),
           ),
         );
       }
