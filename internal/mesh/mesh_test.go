@@ -240,26 +240,30 @@ func TestResolvePermissions(t *testing.T) {
 		caller, target string
 		want           error // nil = allowed
 	}{
-		{f.admin, "tunn.sh+mac", nil},
-		{f.admin, "tunn.sh+GPU", nil}, // case-insensitive
-		{f.admin, "node+mac", nil},    // the silent -J form
-		{f.mac, "node+gpu", nil},
-		{f.gpu, "node+mac", nil},
-		{f.mac, "tunn.sh+gpu", nil},
-		{f.cpu, "tunn.sh+gpu", nil}, // offline caller doesn't matter
-		{f.gpu, "tunn.sh+mac", nil},
-		{f.gpu, "tunn.sh+gpu", ErrDenied}, // not itself
-		{f.mac, "tunn.sh+cpu", ErrOffline},
-		{f.mac, "tunn.sh+nope", ErrDenied}, // nodes can't probe names
-		{stranger, "tunn.sh+gpu", ErrDenied},
-		{f.admin, "tunn.sh+cpu", ErrOffline},
+		{f.admin, "mac.tunn", nil},
+		{f.admin, "GPU.TUNN", nil}, // case-insensitive
+		{f.mac, "gpu.tunn", nil},
+		{f.cpu, "gpu.tunn", nil}, // offline caller doesn't matter
+		{f.gpu, "mac.tunn", nil},
+		{f.gpu, "gpu.tunn", ErrDenied}, // not itself
+		{f.mac, "cpu.tunn", ErrOffline},
+		{f.mac, "nope.tunn", ErrDenied}, // nodes can't probe names
+		{stranger, "gpu.tunn", ErrDenied},
+		{f.admin, "cpu.tunn", ErrOffline},
 		// A bare name is the documented `-J` form (ssh -J tunn.sh <name>);
 		// only a name ValidName rejects is refused.
 		{f.admin, "mac", nil},
 		{f.admin, "GPU", nil}, // case-insensitive
 		{f.admin, "nope", ErrUnknownNode},
-		{f.admin, "tunn.sh+nope", ErrUnknownNode},
-		{f.admin, "node+nope", ErrUnknownNode},
+		{f.admin, "nope.tunn", ErrUnknownNode},
+		// Legacy plus-prefixed forms and malformed .tunn targets are rejected.
+		{f.admin, "tunn.sh+mac", ErrBadTarget},
+		{f.admin, "tunn.sh+gpu", ErrBadTarget},
+		{f.admin, "node+mac", ErrBadTarget},
+		{f.admin, "node+gpu", ErrBadTarget},
+		{f.admin, ".tunn", ErrBadTarget},
+		{f.admin, "a.b.tunn", ErrBadTarget},
+		{f.admin, "gpu.tunn.tunn", ErrBadTarget},
 		{f.admin, "agent+mac", ErrBadTarget},
 		{f.admin, "box+gpu", ErrBadTarget},
 		{f.admin, "example.com", ErrBadTarget},
@@ -283,7 +287,7 @@ func TestResolveUnknownNode(t *testing.T) {
 	}{
 		{"gpux", `did you mean "gpu"?`, ""},         // one edit away
 		{"ma", `did you mean "mac"?`, ""},           // unambiguous prefix
-		{"tunn.sh+macc", `did you mean "mac"?`, ""}, // through the short form
+		{"macc.tunn", `did you mean "mac"?`, ""}, // through the .tunn form
 		{"zzzzzz", "run 'ssh tunn.sh info' to list nodes", "did you mean"},
 	} {
 		_, err := f.m.Resolve(f.admin, c.target)
@@ -326,7 +330,7 @@ func TestRelayCountsBytes(t *testing.T) {
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
-	node, err := f.m.Resolve(f.mac, "tunn.sh+gpu")
+	node, err := f.m.Resolve(f.mac, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +382,7 @@ func TestUpdateMember(t *testing.T) {
 	if on := f.m.Online(f.room); len(on) != 1 || on[0].Name != "cpu-1" {
 		t.Fatalf("renamed node: %+v", on)
 	}
-	if _, err := f.m.Resolve(f.admin, "tunn.sh+cpu-1"); err != nil {
+	if _, err := f.m.Resolve(f.admin, "cpu-1.tunn"); err != nil {
 		t.Fatalf("resolve renamed: %v", err)
 	}
 	if _, err := f.m.UpdateMember(f.room, "cpu-1", "cpu-1", store.Access{Kind: store.KindSSH}); err != nil {
@@ -494,7 +498,7 @@ func TestDevices(t *testing.T) {
 	if err != nil || msg.Type != proto.TypeKeys || !sameKeys(msg.AuthorizedKeys, f.admin, f.gpu, f.cpu, dev) {
 		t.Fatalf("keys push: %+v %v", msg, err)
 	}
-	if _, err := f.m.Resolve(dev, "tunn.sh+mac"); err != nil {
+	if _, err := f.m.Resolve(dev, "mac.tunn"); err != nil {
 		t.Fatalf("device resolve: %v", err)
 	}
 	room, _, _ := f.m.Store.Room(f.room)
@@ -612,7 +616,7 @@ func TestResolveReadsNodeCandidates(t *testing.T) {
 			{Type: "host", Host: "127.0.0.1", Port: 2222},
 		}})
 	waitOnline(t, f.m, f.room, 1)
-	tg, err := f.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := f.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +637,7 @@ func TestCandidatesRefreshUpdatesNode(t *testing.T) {
 		Streams:    []string{proto.StreamSSH, proto.StreamPunch},
 		Candidates: []proto.Candidate{{Type: "host", Host: "192.168.1.20", Port: 2222}}})
 	waitOnline(t, f.m, f.room, 1)
-	tg, err := f.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := f.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node == nil {
 		t.Fatalf("resolve: %+v, %v", tg, err)
 	}

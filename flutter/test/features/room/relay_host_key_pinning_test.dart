@@ -513,7 +513,7 @@ void main() {
         const TunnDialTarget(
           relay: 'tunn.sh',
           relayPort: 22,
-          target: 'tunn.sh+gpu',
+          target: 'gpu.tunn',
           relayHostKey: pinnedRelayKey,
         ),
         keyPem: 'TEST-KEY-PEM',
@@ -543,7 +543,7 @@ void main() {
         const RoomTarget(
           id: 'tunn.room.node.gpu',
           name: 'gpu',
-          host: 'tunn.sh+gpu',
+          host: 'gpu.tunn',
           port: 22,
           privateKey: 'TEST-KEY',
           bastionHostId: roomRelayHostId,

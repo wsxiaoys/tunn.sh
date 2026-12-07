@@ -335,7 +335,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now
-		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Host, s.Public.SSH())
+		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.SSH())
 		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
 		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
 		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
@@ -545,7 +545,7 @@ func (s *Server) shell(sess ssh.Session) {
 }
 
 func (s *Server) writeHelp(w io.Writer) {
-	c, h := s.Public.SSH(), s.Public.Host
+	c := s.Public.SSH()
 	fmt.Fprintln(w, "tunn.sh — end-to-end encrypted SSH to your machines, wherever they are.")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
@@ -558,15 +558,15 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
 		{c + " push register --platform ios --env <prod|sandbox> --token <hex>", "register an app's push token"},
 		{c + " push unregister", "remove an app's push token"},
-		{"ssh " + h + "+<name>", "login shell on a node (or its --shell command) (E2EE)"},
-		{"ssh " + h + "+<name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
-		{"ssh -N -L <port>:127.0.0.1:<port> " + h + "+<name>", "forward a node's loopback port to your machine"},
+		{"ssh <name>.tunn", "login shell on a node (or its --shell command) (E2EE)"},
+		{"ssh <name>.tunn '<cmd>'", "run a command; scp/sftp/rsync work too"},
+		{"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn", "forward a node's loopback port to your machine"},
 	} {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}
 	tw.Flush()
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "The "+h+"+<name> target needs the ssh config block once: install it with")
+	fmt.Fprintln(w, "The <name>.tunn target needs the ssh config block once: install it with")
 	fmt.Fprintln(w, "`"+c+" ssh-config | sh` (`connect` installs it on a node). Coding agents read")
 	fmt.Fprintln(w, "the room's agent skill, installed with `"+c+" skill | sh` (`connect` too).")
 	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")

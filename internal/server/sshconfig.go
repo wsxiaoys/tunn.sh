@@ -11,7 +11,7 @@ import (
 
 // cmdSSHConfig prints a self-contained POSIX sh installer for the managed ssh
 // config block. Dial is the default: `ssh tunn.sh ssh-config | sh` prints the
-// `ProxyCommand` mode, whose `Host <relay>+*` runs the tunn `dial` agent (LAN
+// `ProxyCommand` mode, whose `Host *.tunn` runs the tunn `dial` agent (LAN
 // direct, relay fallback). The installer first fetches the client to
 // `$cache/tunn` (reusing the `connect` bootstrapper's download + sha256 path),
 // because a ProxyCommand cannot point at a binary that is not there; it then
@@ -21,7 +21,7 @@ import (
 // `ssh -W`.
 //
 // With --dial=false it prints the `ProxyJump` mode instead: the same block, but
-// `Host tunn.sh+*` → `ProxyJump tunn.sh`, for a machine that must not (or
+// `Host *.tunn` → `ProxyJump tunn.sh`, for a machine that must not (or
 // cannot) run the client. No IdentityFile: the caller is not enrolling a node.
 func (s *Server) cmdSSHConfig(sess ssh.Session, args []string) int {
 	fs := flag.NewFlagSet("ssh-config", flag.ContinueOnError)
@@ -49,7 +49,7 @@ func (s *Server) cmdSSHConfig(sess ssh.Session, args []string) int {
 // effort), link it onto PATH (clientLink), then install the ProxyCommand block.
 // The fetch + sha256 + clientLink + `_signal --warm` block is shared with
 // bootstrapScript (clientInstallScript); a download failure only warns, so the
-// block's missing-binary guard keeps `ssh <relay>+<name>` working.
+// block's missing-binary guard keeps `ssh <name>.tunn` working.
 func dialSnippet(pub Public, clients *clientSet) string {
 	fetch, _ := clientInstallScript(pub, clients, false, `"$cache/tunn"`)
 	return `#!/bin/sh

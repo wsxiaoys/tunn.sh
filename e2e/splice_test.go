@@ -297,10 +297,10 @@ func (h *spliceHarness) runAs(cfg string, stdin io.Reader, args ...string) resul
 	return finish(h.t, cmd, "ssh", args, &out, &errb)
 }
 
-// jump runs cmd on gpu through edge A (`ssh -J tunnsrv node+gpu cmd`).
+// jump runs cmd on gpu through edge A (`ssh -J tunnsrv gpu.tunn cmd`).
 func (h *spliceHarness) jump(stdin io.Reader, cmd string) result {
 	h.t.Helper()
-	return h.run(stdin, "-J", "tunnsrv", "node+gpu", cmd)
+	return h.run(stdin, "-J", "tunnsrv", "gpu.tunn", cmd)
 }
 
 // nodeHostKey is gpu's host key, "ssh-ed25519 AAAA…": the key the inner SSH
@@ -339,7 +339,7 @@ type liveSSH struct {
 	done  chan struct{}
 }
 
-// startLiveSSH runs `ssh -J tunnsrv node+gpu 'echo up; cat'` as the admin
+// startLiveSSH runs `ssh -J tunnsrv gpu.tunn 'echo up; cat'` as the admin
 // with its stdin held open, and waits until the session is up.
 func (h *spliceHarness) startLiveSSH() *liveSSH {
 	h.t.Helper()
@@ -358,7 +358,7 @@ func (h *spliceHarness) startLiveSSHAs(cfg, jump string) *liveSSH {
 	}
 	h.t.Cleanup(func() { w.Close() })
 	l := &liveSSH{out: &syncBuf{}, stdin: w, done: make(chan struct{})}
-	cmd := boundedCmd(ctx, "ssh", "-F", cfg, "-J", jump, "node+gpu", "echo up; cat")
+	cmd := boundedCmd(ctx, "ssh", "-F", cfg, "-J", jump, "gpu.tunn", "echo up; cat")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = r, l.out, l.out
 	if err := cmd.Start(); err != nil {
 		h.t.Fatal(err)
@@ -711,7 +711,7 @@ func TestSpliceGate(t *testing.T) {
 		fctx, fcancel := context.WithCancel(ctx)
 		defer fcancel()
 		fwd := boundedCmd(fctx, "ssh", "-F", h.adminCfg, "-N",
-			"-L", fmt.Sprintf("%d:%s", local, ln.Addr()), "-J", "tunnsrv", "node+gpu")
+			"-L", fmt.Sprintf("%d:%s", local, ln.Addr()), "-J", "tunnsrv", "gpu.tunn")
 		var ferr syncBuf
 		fwd.Stderr = &ferr
 		if err := fwd.Start(); err != nil {
@@ -734,13 +734,13 @@ func TestSpliceGate(t *testing.T) {
 		// against the node's key passes, against any other key fails.
 		pinned := func(hostKey string) result {
 			known := filepath.Join(h.dir, "known_hosts")
-			writeFile(t, known, "node+gpu "+hostKey+"\n")
+			writeFile(t, known, "gpu.tunn "+hostKey+"\n")
 			cfg := filepath.Join(h.dir, "pinned.ssh_config")
 			base, _ := os.ReadFile(h.adminCfg)
-			writeFile(t, cfg, "Host node+gpu\n  StrictHostKeyChecking yes\n  UserKnownHostsFile "+known+"\n"+string(base))
+			writeFile(t, cfg, "Host gpu.tunn\n  StrictHostKeyChecking yes\n  UserKnownHostsFile "+known+"\n"+string(base))
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			cmd := boundedCmd(ctx, "ssh", "-F", cfg, "-J", "tunnsrv", "node+gpu", "echo pinned")
+			cmd := boundedCmd(ctx, "ssh", "-F", cfg, "-J", "tunnsrv", "gpu.tunn", "echo pinned")
 			var out, errb bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &out, &errb
 			return finish(t, cmd, "ssh", nil, &out, &errb)
@@ -802,7 +802,7 @@ func TestSpliceGate(t *testing.T) {
 
 	t.Run("local fast path", func(t *testing.T) {
 		taps, lines := h.splices()
-		r := h.run(nil, "-J", "tunnsrv-b", "node+gpu", "echo local")
+		r := h.run(nil, "-J", "tunnsrv-b", "gpu.tunn", "echo local")
 		if r.code != 0 || r.stdout != "local\n" {
 			t.Fatalf("caller on B: %+v", r)
 		}

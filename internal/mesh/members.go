@@ -131,5 +131,5 @@ func (m *Mesh) syncKeys(roomID string) {
 	}
 }
 
-// JumpCmd is the command logging into node name through the relay host.
-func JumpCmd(relay, name string) string { return "ssh " + relay + "+" + name }
+// JumpCmd is the command logging into node name.
+func JumpCmd(name string) string { return "ssh " + TargetHost(name) }

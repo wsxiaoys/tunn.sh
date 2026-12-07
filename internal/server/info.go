@@ -269,7 +269,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		on[n.Key] = n
 	}
 	jump := s.Public.Jump()
-	relay := s.Public.Host
 	nodes := mesh.Reachable(room, me)
 	onCount := 0
 	for _, m := range nodes {
@@ -306,7 +305,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		if node, ok := on[m.Key]; ok {
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
-			r.cmd = mesh.JumpCmd(relay, m.Name)
+			r.cmd = mesh.JumpCmd(m.Name)
 		} else {
 			r.status = "offline"
 		}

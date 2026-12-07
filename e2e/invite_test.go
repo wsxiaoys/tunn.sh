@@ -205,7 +205,7 @@ func TestInviteApprove(t *testing.T) {
 
 	node := m.roomNode(t, m.pub["stranger"])
 	name := node.Name
-	if r := m.run("admin", "ssh", "", "-J", host, "node+"+name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
+	if r := m.run("admin", "ssh", "", "-J", host, name+".tunn", "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}
 
@@ -250,7 +250,7 @@ func TestInviteWithoutWeb(t *testing.T) {
 
 	node := m.roomNode(t, m.pub["stranger"])
 	name := node.Name
-	if r := m.run("admin", "ssh", "", "-J", host, "node+"+name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
+	if r := m.run("admin", "ssh", "", "-J", host, name+".tunn", "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}
 }

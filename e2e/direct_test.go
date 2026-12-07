@@ -323,7 +323,7 @@ func (m *directMesh) waitRelaySession() {
 }
 
 // callerHome provisions a caller HOME: an ssh config whose `Host tunn.sh`
-// reaches the relay and whose `Host tunn.sh+*` carries proxy (a ProxyCommand
+// reaches the relay and whose `Host *.tunn` carries proxy (a ProxyCommand
 // line, or "" for none), plus an ssh PATH wrapper so nested `ssh` calls (the
 // dial agent's resolve / fallback) read the same config.
 func (m *directMesh) callerHome(proxy string) (home string) {
@@ -345,7 +345,7 @@ func (m *directMesh) callerHome(proxy string) (home string) {
   UserKnownHostsFile /dev/null
   LogLevel ERROR
   BatchMode yes
-Host tunn.sh+*
+Host *.tunn
 `, m.callerPort, m.adminKey)
 	if proxy != "" {
 		base += "  " + proxy + "\n"
@@ -466,7 +466,7 @@ func dialProxy() string {
 
 // ── scenarios ────────────────────────────────────────────────────────────────
 
-// Scenario 1: two nodes on one host (LAN direct) — `ssh tunn.sh+gpu` succeeds
+// Scenario 1: two nodes on one host (LAN direct) — `ssh gpu.tunn` succeeds
 // with the relay carrying no data, across a node restart.
 func TestDirectLAN(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
@@ -474,7 +474,7 @@ func TestDirectLAN(t *testing.T) {
 
 	for i := 0; i < 2; i++ { // before and after a restart
 		home := m.callerHome(dialProxy())
-		r := m.ssh(home, "tunn.sh+gpu", "echo direct-ok")
+		r := m.ssh(home, "gpu.tunn", "echo direct-ok")
 		if r.code != 0 || !strings.Contains(r.stdout, "direct-ok") {
 			t.Fatalf("direct ssh (round %d): %+v", i, r)
 		}
@@ -507,7 +507,7 @@ func TestDirectFallbackUnreachable(t *testing.T) {
 		strings.TrimSpace(string(impostorPub)))
 	writeSignalShimSSH(t, home, signalShimSpec{FakePunchResp: resp}, "")
 
-	r := m.ssh(home, "tunn.sh+gpu", "echo fallback-ok")
+	r := m.ssh(home, "gpu.tunn", "echo fallback-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "fallback-ok") {
 		t.Fatalf("fallback ssh: %+v", r)
 	}
@@ -529,12 +529,12 @@ func TestDirectMissingBinaryGuard(t *testing.T) {
 	cfgPath := filepath.Join(home, ".ssh", "config")
 	guard := dialBlockProxy(t)
 	b, _ := os.ReadFile(cfgPath)
-	b = append(b, []byte("Host tunn.sh+*\n  "+guard+"\n")...)
+	b = append(b, []byte("Host *.tunn\n  "+guard+"\n")...)
 	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	r := m.ssh(home, "tunn.sh+gpu", "echo guard-ok")
+	r := m.ssh(home, "gpu.tunn", "echo guard-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "guard-ok") {
 		t.Fatalf("guard ssh: %+v", r)
 	}
@@ -561,7 +561,7 @@ func TestDirectMultiEdge(t *testing.T) {
 	m.startNode()
 
 	home := m.callerHome(dialProxy())
-	r := m.ssh(home, "tunn.sh+gpu", "echo multiedge-ok")
+	r := m.ssh(home, "gpu.tunn", "echo multiedge-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "multiedge-ok") {
 		t.Fatalf("multi-edge direct ssh: %+v", r)
 	}
@@ -589,7 +589,7 @@ func (m *directMesh) directCallerSymmetricShimHome(t *testing.T) string {
 
 // TestDirectWANCallerSymmetricNodeCone proves end-to-end that a caller behind a
 // symmetric NAT (no advertised srflx, unusable caller candidates) reaches a
-// cone node over the session race's direct-wan path: `ssh tunn.sh+gpu` driven
+// cone node over the session race's direct-wan path: `ssh gpu.tunn` driven
 // through the real `tunn dial` ProxyCommand succeeds with zero relay bytes.
 // Under the old gate (p.wan = !symmetric && srflx != nil && ...), the shim
 // leaves no usable direct candidate and the session falls back to the relay.
@@ -601,7 +601,7 @@ func TestDirectWANCallerSymmetricNodeCone(t *testing.T) {
 	stun2 := fixedSTUNServer(t, netip.AddrPortFrom(netip.MustParseAddr("198.51.100.1"), 40002))
 
 	home := m.directCallerSymmetricShimHome(t)
-	r := m.sshEnv(home, "tunn.sh+gpu", "echo direct-wan-ok", []string{
+	r := m.sshEnv(home, "gpu.tunn", "echo direct-wan-ok", []string{
 		"TUNN_STUN=" + stun1,
 		"TUNN_STUN_SECONDARY=" + stun2,
 		// Exercise the sequential session race (race.go) so direct-wan gets its

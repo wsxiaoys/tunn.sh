@@ -584,7 +584,7 @@ func TestBadGatewayHostKey(t *testing.T) {
 	if !strings.Contains(got, "Host key verification failed") {
 		t.Errorf("page missing host-key hint: %s", got)
 	}
-	if !strings.Contains(got, "ssh tunn.sh+laptop") {
+	if !strings.Contains(got, "ssh laptop.tunn") {
 		t.Errorf("page missing trust instruction: %s", got)
 	}
 }

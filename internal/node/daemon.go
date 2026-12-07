@@ -112,7 +112,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		return InstallResult{}, err
 	}
 	spec := daemonSpec(cfg, bin)
-	opt := daemonInstallOptions(log, RelayHost(cfg.Server))
+	opt := daemonInstallOptions(log)
 	switch goos {
 	case "linux":
 		if usersvc.SystemdReachable(runService) {
@@ -175,14 +175,14 @@ func daemonSpec(cfg Config, bin string) usersvc.Spec {
 // and a changed one is restarted by a detached child after restartDelaySeconds
 // — warned about first, since that child outlives the session `connect` runs in,
 // which is the session the node it restarts serves.
-func daemonInstallOptions(log io.Writer, reconnect string) usersvc.Options {
+func daemonInstallOptions(log io.Writer) usersvc.Options {
 	return usersvc.Options{
 		Run:           runService,
 		Log:           log,
 		KeepUnchanged: true,
 		Detach:        startDetached,
 		RestartDelay:  restartDelaySeconds,
-		Warn:          func() { warnRestart(log, reconnect) },
+		Warn:          func() { warnRestart(log) },
 	}
 }
 
@@ -228,7 +228,7 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 		return InstallResult{}, err
 	}
 	if old > 0 {
-		warnRestart(log, RelayHost(cfg.Server))
+		warnRestart(log)
 	}
 	return InstallResult{Path: pidPath, Fallback: true, Command: persistCommand(cfg, bin)}, nil
 }
@@ -541,7 +541,7 @@ func daemonArgs(cfg Config, bin string) []string {
 
 // warnRestart tells a `| sh` user that the node serving their session is about
 // to go away and how to get back.
-func warnRestart(log io.Writer, reconnect string) {
+func warnRestart(log io.Writer) {
 	fmt.Fprintf(log, "tunn.sh: this session is served by the node I'm about to restart.\n"+
-		"         it will drop in ~%ds — reconnect:  ssh %s+<node>\n", restartDelaySeconds, reconnect)
+		"         it will drop in ~%ds — reconnect:  ssh <node>.tunn\n", restartDelaySeconds)
 }

@@ -34,7 +34,7 @@ func TestLiveDial(t *testing.T) {
 	}
 
 	proxy, err := Start(Config{
-		Relay: relay, User: os.Getenv("USER"), Target: relay + "+" + node, Port: "22",
+		Relay: relay, User: os.Getenv("USER"), Target: node + ".tunn", Port: "22",
 		Signer: signer,
 	})
 	if err != nil {

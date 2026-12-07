@@ -144,15 +144,14 @@ func (m Model) helpView(W int) string {
 	t := m.theme
 	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, 18)) + val }
-	j := m.jump
 	// A rule under the installer, so the one-time setup reads as the preamble.
 	// Exactly bodyH lines: clipHeight drops the tail otherwise.
 	return strings.Join([]string{
 		row("install config", cmd(m.sshCmd+" ssh-config | sh")),
 		t.Border.Render(strings.Repeat("─", W)),
-		row("log in", cmd("ssh "+j+"+<name>")),
-		row("run a command", cmd("ssh "+j+"+<name> '<cmd>'")),
-		row("copy files", cmd("scp file "+j+"+<name>:~/")),
+		row("log in", cmd("ssh <name>.tunn")),
+		row("run a command", cmd("ssh <name>.tunn '<cmd>'")),
+		row("copy files", cmd("scp file <name>.tunn:~/")),
 		row("connect a node", cmd(m.connectCmd())),
 		row("room info", cmd(m.sshCmd+" info")),
 		row("pair an app", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose app")),

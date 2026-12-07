@@ -15,7 +15,7 @@ func TestBlockVariants(t *testing.T) {
 		"Host tunn.sh\n",
 		"  Port 2222\n",
 		"  IdentityFile ~/.ssh/id\n",
-		"Host tunn.sh+*\n",
+		"Host *.tunn\n",
 		"  ProxyJump tunn.sh\n",
 		BlockEnd,
 	} {
@@ -29,7 +29,7 @@ func TestBlockVariants(t *testing.T) {
 	if strings.Contains(plain, "Port") || strings.Contains(plain, "IdentityFile") {
 		t.Errorf("port 22 / no identity should not pin anything:\n%s", plain)
 	}
-	if !strings.Contains(plain, "Host tunn.sh+*\n  ProxyJump tunn.sh\n") {
+	if !strings.Contains(plain, "Host *.tunn\n  ProxyJump tunn.sh\n") {
 		t.Errorf("plain block should jump:\n%s", plain)
 	}
 	if strings.Contains(plain, "Host tunn.sh\n") {
@@ -86,7 +86,7 @@ func TestSnippetIdempotent(t *testing.T) {
 			t.Fatalf("%d %q markers after two runs:\n%s", n, marker, b)
 		}
 	}
-	for _, want := range []string{"Host tunn.sh+*", "ProxyJump tunn.sh", "IdentityFile ~/.ssh/id"} {
+	for _, want := range []string{"Host *.tunn", "ProxyJump tunn.sh", "IdentityFile ~/.ssh/id"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("snippet output missing %q:\n%s", want, b)
 		}
@@ -125,7 +125,7 @@ func TestDialBlock(t *testing.T) {
 	block := DialBlock("tunn.sh", "22", "~/.ssh/id")
 	for _, want := range []string{
 		BlockStart,
-		"Host tunn.sh+*\n",
+		"Host *.tunn\n",
 		"  ProxyCommand sh -c ",
 		`dial --relay tunn.sh "$1" "$2"`,
 		`ssh -W "$1:$2" tunn.sh`,
@@ -209,7 +209,7 @@ func TestRefresh(t *testing.T) {
 }
 
 // Refresh carries an existing IdentityFile and Port from the old managed
-// block into the fresh dial block (a dual-role node+caller machine).
+// block into the fresh dial block (a dual-role node/caller machine).
 func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")

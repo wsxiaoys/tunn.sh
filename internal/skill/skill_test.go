@@ -16,9 +16,9 @@ func TestMarkdown(t *testing.T) {
 		"managed-by: tunn.sh",
 		"(hazy-gecko-59)",
 		"ssh tunn.sh info",
-		"ssh tunn.sh+<name> '<cmd>'",
-		"scp ./file tunn.sh+<name>:~/work/",
-		"ssh -N -L <port>:127.0.0.1:<port> tunn.sh+<name>",
+		"ssh <name>.tunn '<cmd>'",
+		"scp ./file <name>.tunn:~/work/",
+		"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn",
 		"ssh tunn.sh ssh-config | sh",
 		"ssh tunn.sh skill | sh",
 	} {
@@ -29,9 +29,9 @@ func TestMarkdown(t *testing.T) {
 	if strings.Contains(md, "{{room}}") {
 		t.Error("room placeholder left in the skill")
 	}
-	// The documented target is the short form only: neither the -J form nor
-	// its node+ prefix appears anywhere in the skill.
-	for _, banned := range []string{"node+", "-J"} {
+	// The documented target is `<name>.tunn` only: neither `-J` nor the legacy
+	// plus-prefixed forms appear anywhere in the skill.
+	for _, banned := range []string{"tunn.sh+", "node+", "-J"} {
 		if strings.Contains(md, banned) {
 			t.Errorf("skill must not mention %q", banned)
 		}

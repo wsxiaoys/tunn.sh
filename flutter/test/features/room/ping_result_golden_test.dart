@@ -11,7 +11,7 @@ void main() {
     expect(result, isNotNull);
     final ping = result!;
 
-    expect(ping.target, 'tunn.sh+workstation-a');
+    expect(ping.target, 'workstation-a.tunn');
     expect(ping.callerNat, 'endpoint-independent');
     expect(ping.nodeNat, 'symmetric');
     expect(ping.region, 'sjc');

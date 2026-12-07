@@ -43,7 +43,7 @@ func connectNodeHello(t *testing.T, s *Server, key string, hello proto.Msg) {
 }
 
 // An authorized caller resolves a node's candidates as one JSON line, from
-// either a bare name or the tunn.sh+ prefix, and a node reporting none prints
+// either a bare name or the `.tunn` suffix, and a node reporting none prints
 // an empty list (never null).
 func TestCmdResolve(t *testing.T) {
 	st, err := store.Open("")
@@ -83,13 +83,22 @@ func TestCmdResolve(t *testing.T) {
 		t.Fatalf("resolve gpu = %+v", out)
 	}
 
-	// The tunn.sh+ prefixed form answers the same.
+	// The `.tunn` suffixed form answers the same.
 	sess.out.Reset()
-	if code := s.cmdResolve(sess, []string{"tunn.sh+gpu"}); code != 0 {
-		t.Fatalf("cmdResolve tunn.sh+gpu = %d, stderr %s", code, sess.err.String())
+	if code := s.cmdResolve(sess, []string{"gpu.tunn"}); code != 0 {
+		t.Fatalf("cmdResolve gpu.tunn = %d, stderr %s", code, sess.err.String())
 	}
 	if !strings.Contains(sess.out.String(), `"name":"gpu"`) || !strings.Contains(sess.out.String(), `192.168.1.20`) {
-		t.Fatalf("prefixed resolve output = %s", sess.out.String())
+		t.Fatalf("suffixed resolve output = %s", sess.out.String())
+	}
+
+	// Legacy plus-prefixed forms are rejected.
+	for _, bad := range []string{"tunn.sh+gpu", "node+gpu"} {
+		sess.out.Reset()
+		sess.err.Reset()
+		if code := s.cmdResolve(sess, []string{bad}); code == 0 {
+			t.Fatalf("cmdResolve %q succeeded unexpectedly: %s", bad, sess.out.String())
+		}
 	}
 
 	// A node reporting no candidates prints an empty list, not null. Its

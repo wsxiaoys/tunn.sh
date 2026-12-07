@@ -39,8 +39,8 @@ func TestCrossEdgeInfoShowsRegion(t *testing.T) {
 		var out bytes.Buffer
 		s.writeInfo(&out, room, me, s.Mesh.Online(room.ID))
 		want := "room " + room.ID + " · you are " + me.Name + " (2/2 online)\n\n" +
-			"gpu   linux/amd64   sjc · up <1m      ssh tunn.sh+gpu\n\n" +
-			"mac   linux/amd64   up <1m            ssh tunn.sh+mac\n"
+			"gpu   linux/amd64   sjc · up <1m      ssh gpu.tunn\n\n" +
+			"mac   linux/amd64   up <1m            ssh mac.tunn\n"
 		if out.String() != want {
 			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)
 		}

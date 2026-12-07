@@ -52,7 +52,7 @@ Replace `builder` with the name shown by `ssh tunn.sh info`.
 
 ```sh
 ssh tunn.sh ssh-config | sh
-ssh tunn.sh+builder
+ssh builder.tunn
 ```
 
 The dialer starts fast and connects directly over QUIC on your LAN or over the
@@ -72,16 +72,16 @@ this computer as a node.
 ssh -J tunn.sh builder
 ```
 
-This always uses the central relay. Use `ssh -J tunn.sh node+builder` if your
+This always uses the central relay. Use `ssh -J tunn.sh builder.tunn` if your
 local `~/.ssh/config` already defines `Host builder`. If you want the short
 hostname but can't run the dialer, install the relay-only config instead:
 `ssh tunn.sh ssh-config --dial=false | sh`.
 
 ## 3. Use the SSH tools you already know
 
-`tunn.sh+builder` works with standard OpenSSH tools (`scp`, `rsync`, `sftp`,
+`builder.tunn` works with standard OpenSSH tools (`scp`, `rsync`, `sftp`,
 `-L`, `-D`, `-A`) and Remote-SSH editors (VS Code, Cursor, Zed) — just use
-`tunn.sh+builder` as the target host.
+`builder.tunn` as the target host.
 
 A few `tunn.sh`-specific behaviors to know:
 
@@ -96,9 +96,9 @@ A few `tunn.sh`-specific behaviors to know:
   Remote-SSH, Cursor, and Zed work over direct QUIC or relay without extra
   configuration.
 - **Pick up where you left off:** if you chose a multiplexer (**herdr** or
-  **Zellij**) during setup, `ssh tunn.sh+builder` opens or
+  **Zellij**) during setup, `ssh builder.tunn` opens or
   reattaches to its session automatically, so work keeps running if your
-  connection drops. Explicit commands like `ssh tunn.sh+builder 'pwd'` still
+  connection drops. Explicit commands like `ssh builder.tunn 'pwd'` still
   run outside the multiplexer.
 
 ## 4. Open remote web apps in your browser
@@ -127,7 +127,7 @@ Jupyter, Grafana, and Storybook. Only single-label `<node>.tunn` hostnames are
 routed (multi-label names like `a.b.tunn` are rejected).
 
 - **First-time host-key trust:** connect to the node once in a terminal
-  (`ssh tunn.sh+builder`) to trust its host key before opening it in the
+  (`ssh builder.tunn`) to trust its host key before opening it in the
   browser. Otherwise, `tunn web` returns a `502` diagnostic page explaining how
   to trust it.
 - **Using Clash, Mihomo, Surge, or another proxy manager:** `tunn web on` never
@@ -203,7 +203,7 @@ ssh tunn.sh skill | sh
 This writes `~/.agents/skills/tunn/SKILL.md` and automatically symlinks
 `~/.claude/skills/tunn` whenever `~/.claude` exists. The skill teaches coding
 agents to discover room nodes via `ssh tunn.sh info` and work on them over
-`tunn.sh+<node>`.
+`<node>.tunn`.
 
 - **Help agents pick the right machine:** add a short **note** to each node in
   the TUI (**[1] nodes → e**, e.g., `"Linux x86_64 build box"` or
@@ -225,7 +225,7 @@ agents to discover room nodes via `ssh tunn.sh info` and work on them over
 - **Nodes** that aren't also devices can't manage the room. They can reach
   every other node in the room. During `connect`, nodes also receive the
   managed `~/.ssh/config`, so nodes can reach each other directly via
-  `tunn.sh+<node>`.
+  `<node>.tunn`.
 
 Remote commands run as the OS user running the tunn daemon, regardless of the
 SSH username.
@@ -244,9 +244,9 @@ access, run `tunn disconnect` on the node.
 | Missing node or permission denied | Run `ssh -v tunn.sh info` to see which key SSH offers. `ssh tunn.sh info --json` lists the nodes that key can reach. |
 | Invite won't finish | Keep the invite dialog open on the device that created it and approve the claim. Create a fresh code if it expired or was canceled. |
 | Node is listed but offline | On the node, run `tunn status` and `tunn logs -n 100` or `tunn logs -f`. Check whether a container restart stopped a detached daemon. |
-| Short SSH target doesn't work | Try `ssh -J tunn.sh node+builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G tunn.sh+builder`. |
+| Short SSH target doesn't work | Try `ssh -J tunn.sh builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G builder.tunn`. |
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
 | Network blocks outbound TCP `:22` | `tunn` probes `:22` and automatically falls back to SSH over WebSocket on `:443`. Set `TUNN_SSH_443=always` to force `:443` without probing, or `TUNN_SSH_443=off` to disable the fallback. |
-| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh tunn.sh+<node>` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager (Clash, Mihomo, Surge) owns system PAC, add the rules printed by `tunn web on`. |
+| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh <node>.tunn` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager (Clash, Mihomo, Surge) owns system PAC, add the rules printed by `tunn web on`. |
 | `tunn` isn't on `PATH` | Try `~/.cache/tunn.sh/tunn` with the same subcommand. If you installed the dialer and it linked the command into `~/.local/bin`, add that directory to `PATH`. |

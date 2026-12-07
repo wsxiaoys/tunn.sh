@@ -161,7 +161,7 @@ func TestPeerRelaySymmetricNAT(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
 
-	r := m.ssh(home, "tunn.sh+gpu", "echo peer-relay-ok")
+	r := m.ssh(home, "gpu.tunn", "echo peer-relay-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "peer-relay-ok") {
 		t.Fatalf("peer-relay ssh: %+v", r)
 	}
@@ -191,7 +191,7 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "relay-pids")
 	home := m.resumeCallerHome(t, "", pidFile)
 
-	run := m.startSSH(home, "tunn.sh+gpu", "sh -c 'echo A; sleep 30; echo B'")
+	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 30; echo B'")
 	// Confirm the session opened over the in-room relay (no central relay leg)
 	// and its first marker arrived before the relay is killed.
 	waitCond(t, 15*time.Second, "session to open over the peer relay", func() bool {

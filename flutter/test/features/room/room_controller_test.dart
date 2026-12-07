@@ -221,10 +221,10 @@ void main() {
         const RoomNode(name: 'gpu', online: true),
       );
 
-      expect(host.host, 'tunn.sh+gpu');
+      expect(host.host, 'gpu.tunn');
       expect(host.port, 22);
       expect(host.username, isEmpty);
-      expect(host.endpoint, 'tunn.sh+gpu:22');
+      expect(host.endpoint, 'gpu.tunn:22');
       expect(host.bastionHostId, roomRelayHostId);
       expect(host.privateKey, controller.identity!.privateKeyPem);
     });

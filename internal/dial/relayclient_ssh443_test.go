@@ -38,7 +38,7 @@ func TestRelayClientFallsBackToSSH443(t *testing.T) {
 
 	c := NewRelayClient(RelayClientConfig{
 		Relay:   deadPort(t),
-		Target:  "tunn.sh+gpu",
+		Target:  "gpu.tunn",
 		Port:    "22",
 		Signer:  key,
 		HostKey: ssh.FixedHostKey(fr.pub),

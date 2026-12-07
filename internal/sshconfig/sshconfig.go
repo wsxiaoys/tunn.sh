@@ -1,13 +1,13 @@
 // Package sshconfig renders the managed ssh config block tunn.sh installs
-// (~/.ssh/config): the identity a node pins, and the `Host <relay>+*` entry
-// that gives every caller the short `ssh <relay>+<name>` form. Both the node
+// (~/.ssh/config): the identity a node pins, and the `Host *.tunn` entry
+// that gives every caller the short `ssh <name>.tunn` form. Both the node
 // client (via `connect`, which pins the node's identity) and the server
 // (which serves the block to any machine with `ssh tunn.sh ssh-config | sh`)
 // build the same block, so there is one format and one installer. It is the
 // ssh-config half of the room's two served installers; internal/skill serves
 // the agent skill the same way, with `ssh tunn.sh skill | sh`.
 //
-// The `Host <relay>+*` entry has two modes. The default (what `ssh-config`
+// The `Host *.tunn` entry has two modes. The default (what `ssh-config`
 // and `tunn connect` install) writes a `ProxyCommand` that runs the tunn
 // client's `dial` agent (LAN direct with a relay fallback), degrading to a
 // plain `ssh -W` when that binary is absent. The opt-out `--dial=false` mode
@@ -32,13 +32,13 @@ const (
 
 // Block renders the managed block. relay is the ssh host callers reach
 // ("tunn.sh"); port and identity are optional: the outer `Host <relay>` entry
-// is written only when either is set, and `Host <relay>+*` always carries the
+// is written only when either is set, and `Host *.tunn` always carries the
 // ProxyJump that defines the short form.
 func Block(relay, port, identity string) string {
 	return block(relay, port, identity, "  ProxyJump "+relay+"\n")
 }
 
-// DialBlock is the default (dial) mode: `Host <relay>+*` carries a
+// DialBlock is the default (dial) mode: `Host *.tunn` carries a
 // ProxyCommand that runs the tunn `dial` agent (LAN direct with a relay
 // fallback) when `$cache/tunn` is present, and degrades to a plain
 // `ssh -W %h:%p <relay>` when it is not — so the block stays safe even on a
@@ -67,7 +67,7 @@ func block(relay, port, identity, hostLine string) string {
 			fmt.Fprintf(&b, "  IdentityFile %s\n", identity)
 		}
 	}
-	fmt.Fprintf(&b, "Host %s+*\n", relay)
+	b.WriteString("Host *.tunn\n")
 	b.WriteString(hostLine)
 	if identity != "" {
 		fmt.Fprintf(&b, "  IdentityFile %s\n", identity)
@@ -107,7 +107,7 @@ func Replace(existing, block string) string {
 // Refresh rewrites the managed block in the ssh config at path with a fresh
 // DialBlock (dial is the default mode), replacing the old block in place. It
 // preserves any IdentityFile and Port lines found inside the OLD managed
-// block, so a dual-role node+caller machine keeps the identity and port a
+// block, so a dual-role node/caller machine keeps the identity and port a
 // `tunn connect` pinned for it. When the managed block is absent it is a
 // no-op: (false, nil). The file is written through a unique temp file in the
 // same directory and renamed into place (atomic, mode 0600).

@@ -163,7 +163,7 @@ func TestDialFallsBackToSSH443(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	target := "tunn.sh+gpu"
+	target := "gpu.tunn"
 	cmd := boundedCmd(ctx, "ssh", "-F", m.cfg["admin"],
 		"-o", "ProxyCommand="+proxy,
 		"-o", "StrictHostKeyChecking no",

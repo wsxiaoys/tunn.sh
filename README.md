@@ -27,7 +27,7 @@ ssh -J tunn.sh <node>
 
 # or install the dialer (managed ssh config) to punch directly over QUIC
 ssh tunn.sh ssh-config | sh
-ssh tunn.sh+<node>
+ssh <node>.tunn
 ```
 
 For step-by-step setup, container patterns, access control, and troubleshooting,
@@ -37,7 +37,7 @@ see [the tunn.sh guide](docs/guide.md).
 
 - **Standard OpenSSH workflows & Remote-SSH editors** — `ssh`, `scp`, `sftp`,
   `rsync`, `-L`/`-D`/`-A`, and Remote-SSH (VS Code, Cursor, Zed) all work
-  against `tunn.sh+<node>`.
+  against `<node>.tunn`.
 - **Seamless session resume & path upgrades** — connections survive laptop
   sleep/wake and network changes, and upgrade in place to a faster path without
   dropping SSH.

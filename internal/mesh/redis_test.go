@@ -161,14 +161,14 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	if addr, _ := f.mr.Get(redisEdgeKey("a")); addr != "a.internal:7443" {
 		t.Fatalf("a's address = %q", addr)
 	}
-	if tg, err := b.Resolve(f.admin, "tunn.sh+gpu"); err != nil || tg.node != nil || tg.lease.EdgeID != "a" {
+	if tg, err := b.Resolve(f.admin, "gpu.tunn"); err != nil || tg.node != nil || tg.lease.EdgeID != "a" {
 		t.Fatalf("b resolves a's node: %+v, %v; want a remote target held by a", tg, err)
 	}
-	if tg, err := a.Resolve(f.admin, "tunn.sh+gpu"); err != nil || tg.node == nil {
+	if tg, err := a.Resolve(f.admin, "gpu.tunn"); err != nil || tg.node == nil {
 		t.Fatalf("a resolves its own node: %+v, %v; want local", tg, err)
 	}
 	// An edge without an inter-edge address cannot splice: offline there.
-	if _, err := f.edgeAt(t, "c", "").Resolve(f.admin, "tunn.sh+gpu"); !errors.Is(err, ErrOffline) {
+	if _, err := f.edgeAt(t, "c", "").Resolve(f.admin, "gpu.tunn"); !errors.Is(err, ErrOffline) {
 		t.Fatalf("edge without an address: err = %v; want ErrOffline", err)
 	}
 
@@ -203,7 +203,7 @@ func TestRedisLeaseCarriesCandidates(t *testing.T) {
 	}
 
 	// B resolves A's node and reads the candidates off the lease.
-	tg, err := b.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := b.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node != nil || tg.lease == nil || tg.lease.EdgeID != "a" {
 		t.Fatalf("b resolves a's node: %+v, %v", tg, err)
 	}
@@ -211,7 +211,7 @@ func TestRedisLeaseCarriesCandidates(t *testing.T) {
 		t.Fatalf("b resolved candidates = %+v", got)
 	}
 	// A reads the same candidates off the live node.
-	ta, err := a.Resolve(f.admin, "tunn.sh+gpu")
+	ta, err := a.Resolve(f.admin, "gpu.tunn")
 	if err != nil || ta.node == nil {
 		t.Fatalf("a resolves its own node: %+v, %v", ta, err)
 	}
@@ -276,7 +276,7 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 	})
 
 	// B reads the initial set off the lease (a remote resolve).
-	tg, err := b.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := b.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node != nil {
 		t.Fatalf("b resolves a's node: %+v, %v", tg, err)
 	}
@@ -293,11 +293,11 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 	// A reads the refreshed set off the live node; B reads it off the lease.
 	want := proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
 	waitFor(t, "a's node candidates refreshed", func() bool {
-		tg, err := a.Resolve(f.admin, "tunn.sh+gpu")
+		tg, err := a.Resolve(f.admin, "gpu.tunn")
 		return err == nil && tg.node != nil && len(tg.Candidates()) == 1 && tg.Candidates()[0] == want
 	})
 	waitFor(t, "b sees the refreshed candidates", func() bool {
-		tg, err := b.Resolve(f.admin, "tunn.sh+gpu")
+		tg, err := b.Resolve(f.admin, "gpu.tunn")
 		return err == nil && len(tg.Candidates()) == 1 && tg.Candidates()[0] == want
 	})
 }

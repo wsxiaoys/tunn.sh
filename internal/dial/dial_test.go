@@ -105,7 +105,7 @@ func TestRunDirect(t *testing.T) {
 	var out bytes.Buffer
 	start := time.Now()
 	err := Run(context.Background(), Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 3 * time.Second,
@@ -135,7 +135,7 @@ func TestRunFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
@@ -159,7 +159,7 @@ func TestRunNoPath(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		Relay: "relay", Target: "gpu.tunn", Port: "22",
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond,
@@ -196,7 +196,7 @@ func TestOrderCandidates(t *testing.T) {
 // getopt stops parsing flags at the host), whereas the punch remote command
 // must follow the host.
 func TestSSHArgOrder(t *testing.T) {
-	c := &sshCLI{relay: "tunn.sh:2222", target: "tunn.sh+gpu", port: "22"}
+	c := &sshCLI{relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
 
 	rel := c.relayArgs()
 	wIdx, hostIdx := -1, -1
@@ -426,7 +426,7 @@ func TestRaceModeCancelAbortsDetachedRelay(t *testing.T) {
 		ctxDone: make(chan struct{}),
 	}
 	r := &runner{
-		cfg:       Config{Target: "tunn.sh+gpu", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+		cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
 		transport: tr,
 		count:     newCounter(),
 	}

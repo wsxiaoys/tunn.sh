@@ -206,51 +206,64 @@ class FakeSocket implements SSHSocket {
 
 void main() {
   group('tunnTargetForHost', () {
-    test('parses the relay and node from a tunn.sh+node host', () {
-      final target = tunnTargetForHost('tunn.sh+gpu', relayPort: 2222);
+    test('parses a <node>.tunn host with default relay', () {
+      final target = tunnTargetForHost('gpu.tunn', relayPort: 2222);
       expect(target, isNotNull);
       expect(target!.relay, 'tunn.sh');
       expect(target.relayPort, 2222);
-      expect(target.target, 'tunn.sh+gpu');
+      expect(target.target, 'gpu.tunn');
       expect(target.port, 22);
       expect(target.relayAddress, 'tunn.sh:2222');
     });
 
+    test('matches .tunn case-insensitively', () {
+      final target = tunnTargetForHost('GPU.TUNN');
+      expect(target, isNotNull);
+      expect(target!.relay, 'tunn.sh');
+      expect(target.target, 'gpu.tunn');
+    });
+
     test('defaults the relay port to 22', () {
-      final target = tunnTargetForHost('tunn.sh+gpu');
+      final target = tunnTargetForHost('gpu.tunn');
       expect(target!.relayAddress, 'tunn.sh');
     });
 
-    test('returns null for ordinary hosts and malformed names', () {
+    test('returns null for ordinary hosts, legacy plus forms, and malformed names', () {
       expect(tunnTargetForHost('192.168.1.1'), isNull);
       expect(tunnTargetForHost('example.com'), isNull);
+      expect(tunnTargetForHost('tunn.sh+gpu'), isNull);
+      expect(tunnTargetForHost('node+gpu'), isNull);
+      expect(tunnTargetForHost('tunn.sh+gpu.tunn'), isNull);
       expect(tunnTargetForHost('+gpu'), isNull);
-      expect(tunnTargetForHost('tunn.sh+'), isNull);
+      expect(tunnTargetForHost('.tunn'), isNull);
+      expect(tunnTargetForHost('a.b.tunn'), isNull);
+      expect(tunnTargetForHost('gpu.tunn.tunn'), isNull);
+      expect(tunnTargetForHost('my gpu.tunn'), isNull);
       expect(tunnTargetForHost(''), isNull);
     });
 
-    test('explicit relayHost overrides the parsed host+node prefix', () {
+    test('explicit relayHost overrides the default relay', () {
       final target = tunnTargetForHost(
-        'tunn.sh+gpu',
+        'gpu.tunn',
         relayHost: 'relay.custom.internal',
         relayPort: 2222,
       );
       expect(target, isNotNull);
       expect(target!.relay, 'relay.custom.internal');
       expect(target.relayAddress, 'relay.custom.internal:2222');
-      expect(target.target, 'tunn.sh+gpu');
+      expect(target.target, 'gpu.tunn');
     });
 
-    test('blank or whitespace-only relayHost falls back to parsed prefix', () {
-      final empty = tunnTargetForHost('tunn.sh+gpu', relayHost: '');
-      final spaces = tunnTargetForHost('tunn.sh+gpu', relayHost: '   \t\n  ');
+    test('blank or whitespace-only relayHost falls back to tunn.sh', () {
+      final empty = tunnTargetForHost('gpu.tunn', relayHost: '');
+      final spaces = tunnTargetForHost('gpu.tunn', relayHost: '   \t\n  ');
       expect(empty!.relay, 'tunn.sh');
       expect(spaces!.relay, 'tunn.sh');
     });
 
     test('trims leading and trailing whitespace from relayHost', () {
       final target = tunnTargetForHost(
-        'tunn.sh+gpu',
+        'gpu.tunn',
         relayHost: '  relay.example.net  ',
       );
       expect(target, isNotNull);
@@ -378,14 +391,14 @@ void main() {
         const TunnDialTarget(
           relay: 'tunn.sh',
           relayPort: 22,
-          target: 'tunn.sh+gpu',
+          target: 'gpu.tunn',
         ),
         keyPem: 'KEY',
         timeout: const Duration(seconds: 5),
       );
 
       expect(backend.starts.single['relay'], 'tunn.sh');
-      expect(backend.starts.single['target'], 'tunn.sh+gpu');
+      expect(backend.starts.single['target'], 'gpu.tunn');
       expect(backend.starts.single['keyPem'], 'KEY');
 
       final received = <int>[];
@@ -415,7 +428,7 @@ void main() {
         const TunnDialTarget(
           relay: 'tunn.sh',
           relayPort: 22,
-          target: 'tunn.sh+gpu',
+          target: 'gpu.tunn',
         ),
         keyPem: 'KEY',
         timeout: const Duration(seconds: 5),
@@ -455,7 +468,7 @@ void main() {
         const TunnDialTarget(
           relay: 'tunn.sh',
           relayPort: 22,
-          target: 'tunn.sh+gpu',
+          target: 'gpu.tunn',
         ),
         keyPem: 'KEY',
         timeout: const Duration(seconds: 5),
@@ -488,7 +501,7 @@ void main() {
       final dial = NativeTunnDial(backend);
       expect(
         () => dial.connect(
-          const TunnDialTarget(relay: 'tunn.sh', relayPort: 22, target: 'tunn.sh+x'),
+          const TunnDialTarget(relay: 'tunn.sh', relayPort: 22, target: 'x.tunn'),
           keyPem: '  ',
           timeout: const Duration(seconds: 1),
         ),
@@ -519,7 +532,7 @@ void main() {
           const TunnDialTarget(
             relay: 'tunn.sh',
             relayPort: 22,
-            target: 'tunn.sh+gpu',
+            target: 'gpu.tunn',
           ),
           keyPem: 'KEY',
           timeout: const Duration(seconds: 2),
@@ -558,7 +571,7 @@ void main() {
         const TunnDialTarget(
           relay: 'tunn.sh',
           relayPort: 22,
-          target: 'tunn.sh+gpu',
+          target: 'gpu.tunn',
         ),
         keyPem: 'KEY',
         timeout: const Duration(seconds: 5),
@@ -628,7 +641,7 @@ void main() {
     const node = RoomTarget(
       id: 'tunn.room.node.gpu',
       name: 'gpu',
-      host: 'tunn.sh+gpu',
+      host: 'gpu.tunn',
       port: 22,
       privateKey: 'NODE-KEY',
       bastionHostId: 'tunn.room.relay',
@@ -647,7 +660,7 @@ void main() {
       expect(socket, same(dial.socket));
       expect(dial.lastTarget!.relay, 'tunn.sh');
       expect(dial.lastTarget!.relayPort, 2222);
-      expect(dial.lastTarget!.target, 'tunn.sh+gpu');
+      expect(dial.lastTarget!.target, 'gpu.tunn');
       expect(dial.lastTarget!.relayAddress, 'tunn.sh:2222');
       expect(dial.lastKeyPem, 'NODE-KEY');
     });
@@ -672,7 +685,7 @@ void main() {
       const keylessNode = RoomTarget(
         id: 'tunn.room.node.nokey',
         name: 'nokey',
-        host: 'tunn.sh+nokey',
+        host: 'nokey.tunn',
         port: 22,
         bastionHostId: 'tunn.room.relay',
       );
@@ -697,11 +710,11 @@ void main() {
       final backend = FakeTunnDialBackend(
         '{"addr":"127.0.0.1:1"}',
         pingReply:
-            '{"target":"tunn.sh+gpu","routes":[],"verdict":"all routes ok"}',
+            '{"target":"gpu.tunn","routes":[],"verdict":"all routes ok"}',
       );
       final reply = backend.ping(
         relay: 'tunn.sh',
-        target: 'tunn.sh+gpu',
+        target: 'gpu.tunn',
         user: 'tunn.sh',
         keyPem: 'KEY',
         relayHostKey: 'ssh-ed25519 AAAA',
@@ -709,7 +722,7 @@ void main() {
       expect(reply, contains('"verdict":"all routes ok"'));
       expect(backend.pings.single, {
         'relay': 'tunn.sh',
-        'target': 'tunn.sh+gpu',
+        'target': 'gpu.tunn',
         'user': 'tunn.sh',
         'keyPem': 'KEY',
         'relayHostKey': 'ssh-ed25519 AAAA',

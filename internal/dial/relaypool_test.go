@@ -32,7 +32,7 @@ func TestRelayPoolSharesOneConnection(t *testing.T) {
 			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
 		})
 	}
-	a, b := mk("tunn.sh+gpu"), mk("tunn.sh+cpu")
+	a, b := mk("gpu.tunn"), mk("cpu.tunn")
 
 	pa, err := a.StartPunch(context.Background())
 	if err != nil {
@@ -65,7 +65,7 @@ func TestRelayPoolSignalMultiplex(t *testing.T) {
 	fr.answerRelay.Store(true)
 	pool := &RelayPool{}
 	c := NewRelayClient(RelayClientConfig{
-		Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22",
+		Relay: fr.addr, Target: "gpu.tunn", Port: "22",
 		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
 	})
 
@@ -119,7 +119,7 @@ func TestRelayPoolResetDropsConnections(t *testing.T) {
 	proxy := startKillableProxy(t, fr.addr)
 	pool := &RelayPool{}
 	c := NewRelayClient(RelayClientConfig{
-		Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
 		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
 	})
 
@@ -158,7 +158,7 @@ func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
 	pool := &RelayPool{}
 	mk := func(s ssh.Signer, relay string) *RelayClient {
 		return NewRelayClient(RelayClientConfig{
-			Relay: relay, Target: "tunn.sh+gpu", Port: "22",
+			Relay: relay, Target: "gpu.tunn", Port: "22",
 			Signer: s, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
 		})
 	}
@@ -223,7 +223,7 @@ func TestRelayPoolNormalizedConfigsShareOneConnection(t *testing.T) {
 
 	mk := func(relay, user string) *RelayClient {
 		return NewRelayClient(RelayClientConfig{
-			Relay: relay, User: user, Target: "tunn.sh+gpu", Port: "22",
+			Relay: relay, User: user, Target: "gpu.tunn", Port: "22",
 			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
 		})
 	}
@@ -271,7 +271,7 @@ func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			c := NewRelayClient(RelayClientConfig{
-				Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+				Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
 				Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
 			})
 			if _, err := c.connect(context.Background()); err == nil {
@@ -819,7 +819,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 	cfg := RelayClientConfig{
 		Relay:   ln.Addr().String(),
 		User:    "tunn",
-		Target:  "tunn.sh+gpu",
+		Target:  "gpu.tunn",
 		Port:    "22",
 		Signer:  signer,
 		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
@@ -1182,7 +1182,7 @@ func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
 	c := NewRelayClient(RelayClientConfig{
 		Relay:      fr.addr,
 		User:       "tunn",
-		Target:     "tunn.sh+gpu",
+		Target:     "gpu.tunn",
 		Port:       "22",
 		Signer:     testSigner(t),
 		HostKey:    ssh.FixedHostKey(fr.pub),
@@ -1261,13 +1261,13 @@ func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
 
 	cA := NewRelayClient(RelayClientConfig{
 		Relay:  stallLn.Addr().String(),
-		Target: "tunn.sh+a",
+		Target: "a.tunn",
 		Signer: signer,
 		Pool:   pool,
 	})
 	cB := NewRelayClient(RelayClientConfig{
 		Relay:      frB.addr,
-		Target:     "tunn.sh+b",
+		Target:     "b.tunn",
 		Signer:     signer,
 		HostKey:    ssh.FixedHostKey(frB.pub),
 		HostKeyPin: ssh.FingerprintSHA256(frB.pub),
@@ -1346,7 +1346,7 @@ func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
 
 	cC := NewRelayClient(RelayClientConfig{
 		Relay:      gateLn.Addr().String(),
-		Target:     "tunn.sh+c",
+		Target:     "c.tunn",
 		Signer:     signer,
 		HostKey:    ssh.FixedHostKey(frB.pub),
 		HostKeyPin: ssh.FingerprintSHA256(frB.pub),
@@ -1395,7 +1395,7 @@ func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
 	good := NewRelayClient(RelayClientConfig{
 		Relay:      fr.addr,
 		User:       "tunn",
-		Target:     "tunn.sh+gpu",
+		Target:     "gpu.tunn",
 		Port:       "22",
 		Signer:     signer,
 		HostKey:    ssh.FixedHostKey(fr.pub),
@@ -1405,7 +1405,7 @@ func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
 	bad := NewRelayClient(RelayClientConfig{
 		Relay:      fr.addr,
 		User:       "tunn",
-		Target:     "tunn.sh+gpu",
+		Target:     "gpu.tunn",
 		Port:       "22",
 		Signer:     signer,
 		HostKey:    ssh.FixedHostKey(wrongPub),
@@ -1434,7 +1434,7 @@ func TestRelayPoolCloseStopsReaperAndClosesConns(t *testing.T) {
 	c := NewRelayClient(RelayClientConfig{
 		Relay:      fr.addr,
 		User:       "tunn",
-		Target:     "tunn.sh+gpu",
+		Target:     "gpu.tunn",
 		Port:       "22",
 		Signer:     testSigner(t),
 		HostKey:    ssh.FixedHostKey(fr.pub),

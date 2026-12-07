@@ -647,7 +647,7 @@ func TestDialErrorLineNoDoublePrefix(t *testing.T) {
 		want string
 	}{
 		{errors.New(`tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`), `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`},
-		{errors.New("nonexistent: no path to tunn.sh+gpu2"), "tunn.sh: dial: nonexistent: no path to tunn.sh+gpu2"},
+		{errors.New("nonexistent: no path to gpu2.tunn"), "tunn.sh: dial: nonexistent: no path to gpu2.tunn"},
 	}
 	for _, tc := range cases {
 		if got := dialErrorLine(tc.err); got != tc.want {

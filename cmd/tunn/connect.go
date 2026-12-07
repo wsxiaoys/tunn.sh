@@ -36,8 +36,8 @@ func runConnect(args []string, stderr io.Writer) int {
 
 	cfg := nodeConfig(*relay, *shell, !*peerRelay)
 
-	// Pin the identity and define `Host tunn.sh+*` in ~/.ssh/config so the
-	// skill's short `ssh tunn.sh+<name>` form works for a tool (M8).
+	// Pin the identity and define `Host *.tunn` in ~/.ssh/config so the
+	// skill's short `ssh <name>.tunn` form works for a tool (M8).
 	if _, err := node.InstallSSHConfig(cfg); err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
 	}
@@ -78,12 +78,12 @@ func runConnect(args []string, stderr io.Writer) int {
 			"  survives this shell/logout · does NOT survive a container restart\n"+
 			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
 			"    %s\n"+
-			"  `ssh %s+<node>` runs: %s\n"+
+			"  `ssh <node>.tunn` runs: %s\n"+
 			"  re-install without prompts: %s\n",
-			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, node.RelayHost(cfg.Server), what, reinstall)
+			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, reinstall)
 		return 0
 	}
-	fmt.Fprintf(stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh %s+<node>` runs: %s\n  re-install without prompts: %s\n", res.Path, node.RelayHost(cfg.Server), what, reinstall)
+	fmt.Fprintf(stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh <node>.tunn` runs: %s\n  re-install without prompts: %s\n", res.Path, what, reinstall)
 	return 0
 }
 

@@ -254,7 +254,7 @@ func TestRelayClientPunch(t *testing.T) {
 	want := proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test", Candidates: []proto.Candidate{{Type: "host", Host: "10.0.0.2", Port: 22}}}
 	fr := startFakeRelay(t, want, func(net.Conn) {})
 
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
 	pch, err := c.StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch: %v", err)
@@ -274,7 +274,7 @@ func TestRelayClientPunch(t *testing.T) {
 func TestRelayClientDialRelay(t *testing.T) {
 	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
 
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
 	rw, err := c.DialRelay(context.Background())
 	if err != nil {
 		t.Fatalf("DialRelay: %v", err)
@@ -308,7 +308,7 @@ func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(otherSigner.PublicKey())})
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(otherSigner.PublicKey())})
 	pch, err := c.StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch must not wait for the handshake: %v", err)
@@ -375,7 +375,7 @@ func TestRelayClientStartPunchAsyncOverlap(t *testing.T) {
 	const delay = 200 * time.Millisecond
 	proxy := startDelayedProxy(t, fr.addr, delay)
 
-	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
 
 	start := time.Now()
 	pch, err := c.StartPunch(context.Background())
@@ -415,7 +415,7 @@ func TestRelayClientStartPunchAsyncErrorPropagation(t *testing.T) {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 
-	c := NewRelayClient(RelayClientConfig{Relay: addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t)})
+	c := NewRelayClient(RelayClientConfig{Relay: addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t)})
 	pch, err := c.StartPunch(context.Background())
 	if err != nil {
 		t.Fatalf("StartPunch must not wait for the dial: %v", err)
@@ -445,7 +445,7 @@ func TestRelayClientStartPunchEarlyClose(t *testing.T) {
 	fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
 	const delay = 200 * time.Millisecond
 	proxy := startDelayedProxy(t, fr.addr, delay)
-	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
 
 	pch, err := c.StartPunch(context.Background())
 	if err != nil {
@@ -502,7 +502,7 @@ func TestRelayClientStartPunchEarlyClose(t *testing.T) {
 // bytes (here the echo of what it wrote) never come back.
 func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
 	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
 
 	rw, err := c.DialRelay(context.Background())
 	if err != nil {
@@ -563,7 +563,7 @@ func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
 func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	pool := &RelayPool{}
 	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
 	rc, err := c.connect(context.Background())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -598,7 +598,7 @@ func TestRelayClientAbandonedPunchKeepsSharedConnection(t *testing.T) {
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, relayBannerBackend)
 	fr.hangPunch.Store(true)
 	pool := &RelayPool{}
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
 
 	// Warm and pin the shared connection.
 	rc, err := c.connect(context.Background())
@@ -663,13 +663,13 @@ func TestRunInProcessDirectWins(t *testing.T) {
 
 	var out strings.Builder
 	err := Run(context.Background(), Config{
-		Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", StunPrimary: "off",
+		Relay: fr.addr, Target: "gpu.tunn", Port: "22", StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		// Defer the relay fallback far past a loopback direct handshake: the
 		// ordering gate the assertions below rely on.
 		HeadStart: 3 * time.Second,
 		RelayTransport: NewRelayClient(RelayClientConfig{
-			Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22",
+			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
 			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub),
 		}),
 	})
@@ -698,11 +698,11 @@ func TestRunInProcessRelayFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", StunPrimary: "off",
+		Relay: fr.addr, Target: "gpu.tunn", Port: "22", StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
 		RelayTransport: NewRelayClient(RelayClientConfig{
-			Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22",
+			Relay: fr.addr, Target: "gpu.tunn", Port: "22",
 			Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub),
 		}),
 	})
@@ -790,7 +790,7 @@ func TestRelayClientRebuildsDeadConn(t *testing.T) {
 	proxy := startKillableProxy(t, fr.addr)
 
 	c := NewRelayClient(RelayClientConfig{
-		Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
 		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub),
 	})
 
@@ -845,7 +845,7 @@ func TestRelayClientRefusalKeepsConn(t *testing.T) {
 	proxy := startKillableProxy(t, fr.addr)
 
 	c := NewRelayClient(RelayClientConfig{
-		Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
 		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub),
 	})
 
@@ -897,7 +897,7 @@ func (c *trackingCloser) Close() error {
 // leaking it.
 func TestSetupClosesLateCloserOnCancel(t *testing.T) {
 	pool := &RelayPool{}
-	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "tunn.sh+gpu", Port: "22", Pool: pool})
+	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "gpu.tunn", Port: "22", Pool: pool})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
@@ -932,7 +932,7 @@ func TestSetupClosesLateCloserOnCancel(t *testing.T) {
 // caller's deadline expires, setup closes the returned io.Closer immediately.
 func TestSetupClosesLateCloserOnTimeout(t *testing.T) {
 	pool := &RelayPool{}
-	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "tunn.sh+gpu", Port: "22", Pool: pool})
+	c := NewRelayClient(RelayClientConfig{Relay: "127.0.0.1:1", Target: "gpu.tunn", Port: "22", Pool: pool})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()

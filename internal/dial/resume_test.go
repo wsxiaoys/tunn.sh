@@ -121,7 +121,7 @@ func TestRunResumeEcho(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: strings.NewReader("hello-resume\n"), Stdout: out, Log: io.Discard,
 			HeadStart:    3 * time.Second,
@@ -165,7 +165,7 @@ func TestRunResumeReconnect(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:    3 * time.Second,
@@ -221,7 +221,7 @@ func TestRunResumeDisabled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
-		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 		CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("raw\n"), Stdout: &out, Log: io.Discard,
 		HeadStart:    3 * time.Second,
@@ -268,7 +268,7 @@ func TestRunResumeReattachRevoked(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, Config{
-			Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:    3 * time.Second,

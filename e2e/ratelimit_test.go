@@ -29,7 +29,7 @@ func TestSessionRateLimit(t *testing.T) {
 	upload := func(n int) time.Duration {
 		t.Helper()
 		start := time.Now()
-		r := m.run("mac", "ssh", strings.Repeat("x", n), "-J", host, "node+gpu", "wc -c")
+		r := m.run("mac", "ssh", strings.Repeat("x", n), "-J", host, "gpu.tunn", "wc -c")
 		d := time.Since(start)
 		if got, _ := strconv.Atoi(strings.TrimSpace(r.stdout)); r.code != 0 || got != n {
 			t.Fatalf("upload %d bytes: %+v", n, r)
@@ -55,7 +55,7 @@ func TestSessionRateLimit(t *testing.T) {
 	t.Run("download past the burst is shaped", func(t *testing.T) {
 		n := burst + past
 		start := time.Now()
-		r := m.run("mac", "ssh", "", "-J", host, "node+gpu", fmt.Sprintf("head -c %d /dev/zero", n))
+		r := m.run("mac", "ssh", "", "-J", host, "gpu.tunn", fmt.Sprintf("head -c %d /dev/zero", n))
 		d := time.Since(start)
 		if r.code != 0 || len(r.stdout) != n {
 			t.Fatalf("download %d bytes: code %d, got %d bytes, %s", n, r.code, len(r.stdout), r.stderr)

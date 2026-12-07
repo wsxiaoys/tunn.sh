@@ -114,15 +114,15 @@ class RoomController extends ChangeNotifier {
 
   /// The two-hop connection profile for [node]: an inner SSH to the node's
   /// embedded server, tunnelled through the relay bastion via `direct-tcpip`
-  /// to `tunn.sh+<node>`.
+  /// to `<node>.tunn`.
   ///
   /// The SSH username is intentionally left empty (reserved for future use);
   /// tunn.sh authenticates by public key and addresses nodes as
-  /// `tunn.sh+<node>`, not `<node>@tunn.sh+<node>`.
+  /// `<node>.tunn`, not `<node>@<node>.tunn`.
   RoomTarget hostFor(RoomNode node) => RoomTarget(
     id: roomNodeHostId(node.name),
     name: node.name,
-    host: 'tunn.sh+${node.name}',
+    host: '${node.name}.tunn',
     port: 22,
     privateKey: _identity?.privateKeyPem ?? '',
     bastionHostId: roomRelayHostId,

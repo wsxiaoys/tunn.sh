@@ -42,7 +42,7 @@ func newTestModel(t *testing.T, w, h int) (Model, *mesh.Mesh) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	md := New(m, room.ID, room.Members[0].Name, "tunn.sh", "ssh tunn.sh")
+	md := New(m, room.ID, room.Members[0].Name, "ssh tunn.sh")
 	md.phase = phaseMain
 	mm, _ := md.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return mm.(Model), m
@@ -160,8 +160,8 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 			if w > frameMinW+4 {
 				for _, want := range []string{
 					"install config ssh tunn.sh ssh-config | sh",
-					"log in ssh tunn.sh+<name>", "run a command ssh tunn.sh+<name> '<cmd>'",
-					"copy files scp file tunn.sh+<name>:~/",
+					"log in ssh <name>.tunn", "run a command ssh <name>.tunn '<cmd>'",
+					"copy files scp file <name>.tunn:~/",
 					"connect a node ssh tunn.sh connect | sh",
 					"room info ssh tunn.sh info",
 					"pair an app a on the devices tab, choose app", "close room x revokes every key",

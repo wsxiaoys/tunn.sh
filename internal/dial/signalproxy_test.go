@@ -424,7 +424,7 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 	restore := swapSignalSubscribe(fw.subscribe)
 	defer restore()
 
-	relay := "tunn.sh+netchange"
+	relay := "netchange.example"
 	sock := signalSocketPath(relay)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

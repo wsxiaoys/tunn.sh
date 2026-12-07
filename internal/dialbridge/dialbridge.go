@@ -28,7 +28,7 @@ import (
 type Config struct {
 	Relay   string              // relay ssh host (or host:port): "tunn.sh"
 	User    string              // ssh user; the relay authorizes by public key
-	Target  string              // node as named: "tunn.sh+gpu"
+	Target  string              // node as named: "gpu.tunn"
 	Port    string              // inner ssh port ("" => 22)
 	Signer  ssh.Signer          // the app's key
 	HostKey    ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)

@@ -81,7 +81,7 @@ func TestProxyServesRelayPath(t *testing.T) {
 
 	// A loopback relay makes dial derive "no STUN", so the race does not wait
 	// on a gather the fake transport never performs.
-	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22"})
+	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22"})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestProxyCloseStopsListener(t *testing.T) {
 	newTransport = func(Config) dial.RelayTransport { return ft }
 	defer func() { newTransport = old }()
 
-	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22"})
+	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22"})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestProxyLinkReportsState(t *testing.T) {
 
 	var reported []bool
 	p, err := Start(Config{
-		Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22",
+		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
 		OnLink: func(up bool) { reported = append(reported, up) },
 	})
 	if err != nil {
@@ -198,7 +198,7 @@ func TestProxyRouteReportsRelay(t *testing.T) {
 	newTransport = func(Config) dial.RelayTransport { return ft }
 	defer func() { newTransport = old }()
 
-	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22"})
+	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22"})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}

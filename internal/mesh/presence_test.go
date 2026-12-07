@@ -219,7 +219,7 @@ func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
 
 	// b loses the tunnel without a clean disconnect: lease and a's entry stay.
 	b.m.nodes.(*redisDirectory).local.remove(b.m.node(f.room, gpu))
-	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	tg, err := a.m.Resolve(f.admin, "gpu.tunn")
 	if err != nil || tg.node != nil {
 		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
 	}

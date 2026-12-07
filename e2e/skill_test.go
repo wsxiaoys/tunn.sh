@@ -84,14 +84,14 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 		if r.code != 0 || !strings.Contains(r.stdout, "test-room-01") || !strings.Contains(r.stdout, "gpu: training") {
 			t.Errorf("skill %q: %+v", line, r)
 		}
-	case strings.HasPrefix(line, "ssh tunn.sh+") && strings.Contains(line, "<cmd>"):
-		run := strings.ReplaceAll(line, "tunn.sh+<name>", "tunn.sh+gpu")
+	case strings.HasPrefix(line, "ssh <name>.tunn") && strings.Contains(line, "<cmd>"):
+		run := strings.ReplaceAll(line, "<name>.tunn", "gpu.tunn")
 		run = strings.ReplaceAll(run, "<cmd>", "echo tunn-skill-ok")
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-skill-ok") {
 			t.Errorf("skill %q: %+v", line, r)
 		}
-	case strings.HasPrefix(line, "ssh tunn.sh+"):
-		run := strings.ReplaceAll(line, "tunn.sh+<name>", "tunn.sh+gpu") + " -tt"
+	case strings.HasPrefix(line, "ssh <name>.tunn"):
+		run := strings.ReplaceAll(line, "<name>.tunn", "gpu.tunn") + " -tt"
 		if r := m.runHome(id, "sh", "echo tunn-login-ok\nexit\n", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-login-ok") {
 			t.Errorf("skill %q: %+v", line, r)
 		}
@@ -105,7 +105,7 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 			t.Fatal(err)
 		}
 		run := strings.Replace(line, "./file", src, 1)
-		run = strings.Replace(run, "tunn.sh+<name>:~/work/", "tunn.sh+gpu:"+dst+"/", 1)
+		run = strings.Replace(run, "<name>.tunn:~/work/", "gpu.tunn:"+dst+"/", 1)
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 {
 			t.Fatalf("skill %q: %+v", line, r)
 		}
@@ -130,7 +130,7 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 		run := strings.Replace(line, "rsync ",
 			"rsync --timeout=30 -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10' ", 1)
 		run = strings.Replace(run, "./dir/", src+"/", 1)
-		run = strings.Replace(run, "tunn.sh+<name>:~/work/dir/", "tunn.sh+gpu:"+dst+"/", 1)
+		run = strings.Replace(run, "<name>.tunn:~/work/dir/", "gpu.tunn:"+dst+"/", 1)
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 {
 			t.Fatalf("skill %q: %+v", line, r)
 		}
@@ -165,7 +165,7 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 	}()
 	remotePort := ln.Addr().(*net.TCPAddr).Port
 	localPort := freePort(t)
-	run := strings.ReplaceAll(line, "tunn.sh+<name>", "tunn.sh+gpu")
+	run := strings.ReplaceAll(line, "<name>.tunn", "gpu.tunn")
 	// The skill uses the same port on both ends; give the local side its own
 	// so it does not clash with the listener standing in for the node.
 	run = strings.Replace(run, "<port>", strconv.Itoa(localPort), 1)
@@ -201,7 +201,7 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 
 // TestIdentitySSHConfig checks the managed block `tunn connect` writes: it
 // pins the node's identity, backs the file up, is idempotent, and makes the
-// short `ssh tunn.sh+<name>` form work from ~/.ssh/config alone (M8).
+// short `ssh <name>.tunn` form work from ~/.ssh/config alone (M8).
 func TestIdentitySSHConfig(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")
@@ -215,7 +215,7 @@ func TestIdentitySSHConfig(t *testing.T) {
 	cfg := string(b)
 	for _, want := range []string{
 		">>> tunn.sh connect (managed) >>>",
-		"Host tunn.sh+*",
+		"Host *.tunn",
 		"ProxyCommand",
 		"dial --relay tunn.sh",
 		"  IdentityFile " + filepath.Join(m.dir, "mac"),
@@ -228,8 +228,8 @@ func TestIdentitySSHConfig(t *testing.T) {
 		t.Errorf("no backup of the original config: %v", err)
 	}
 	// The short form works with only ~/.ssh/config (no -J, no -F).
-	if r := m.runHome("mac", "sh", "", "-c", "ssh tunn.sh+gpu 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
-		t.Fatalf("ssh tunn.sh+gpu: %+v", r)
+	if r := m.runHome("mac", "sh", "", "-c", "ssh gpu.tunn 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
+		t.Fatalf("ssh gpu.tunn: %+v", r)
 	}
 	// Idempotent, and harmless while the node is up: a reconnect is refused by
 	// the running node's single-instance lock (exit 0, reported on stderr) but
@@ -243,8 +243,8 @@ func TestIdentitySSHConfig(t *testing.T) {
 	if n := strings.Count(string(b2), ">>> tunn.sh connect (managed) >>>"); n != 1 {
 		t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, b2)
 	}
-	if r := m.runHome("mac", "sh", "", "-c", "ssh tunn.sh+gpu 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
-		t.Fatalf("ssh tunn.sh+gpu after a refused reconnect: %+v", r)
+	if r := m.runHome("mac", "sh", "", "-c", "ssh gpu.tunn 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
+		t.Fatalf("ssh gpu.tunn after a refused reconnect: %+v", r)
 	}
 }
 
@@ -291,7 +291,7 @@ Host *
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host tunn.sh+*", "ProxyCommand", "dial --relay tunn.sh"} {
+	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host *.tunn", "ProxyCommand", "dial --relay tunn.sh"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("installer did not write %q:\n%s", want, got)
 		}
@@ -306,9 +306,12 @@ Host *
 	if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "tunn")); err != nil || target != cache {
 		t.Fatalf("installer did not link tunn on PATH: %q, %v; want -> %s", target, err, cache)
 	}
-	// The short form now works from the block alone, with no tunn binary.
-	if r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh+gpu 'echo fresh-ok'"); r.code != 0 || !strings.Contains(r.stdout, "fresh-ok") {
-		t.Fatalf("ssh tunn.sh+gpu after install: %+v", r)
+	// The short form now works from the block alone, including ssh:// URIs.
+	if r := m.runHome("fresh", "sh", "", "-c", "ssh gpu.tunn 'echo fresh-ok'"); r.code != 0 || !strings.Contains(r.stdout, "fresh-ok") {
+		t.Fatalf("ssh gpu.tunn after install: %+v", r)
+	}
+	if r := m.runHome("fresh", "sh", "", "-c", "ssh ssh://gpu.tunn 'echo uri-ok'"); r.code != 0 || !strings.Contains(r.stdout, "uri-ok") {
+		t.Fatalf("ssh ssh://gpu.tunn after install: %+v", r)
 	}
 }
 

@@ -1,6 +1,6 @@
 // Package dial implements `tunn dial`, the caller-side ProxyCommand agent for
 // direct links. OpenSSH execs it as the `ProxyCommand` of the managed
-// `Host <relay>+*` block and talks to its stdin/stdout; everything tunn adds on
+// `Host *.tunn` block and talks to its stdin/stdout; everything tunn adds on
 // the wire is the versioned, UDP/QUIC direct link (proto).
 //
 // It runs in three steps:
@@ -120,7 +120,7 @@ type Route struct {
 // Config configures one `tunn dial` run.
 type Config struct {
 	Relay         string   // relay ssh host (or host:port): "tunn.sh"
-	Target        string   // the node as ProxyCommand named it: "tunn.sh+gpu"
+	Target        string   // the node as ProxyCommand named it: "gpu.tunn"
 	Port          string   // inner ssh port (default "22")
 	SSH           []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 	CacheDir      string   // ControlMaster socket + default cache (TUNN_CACHE)

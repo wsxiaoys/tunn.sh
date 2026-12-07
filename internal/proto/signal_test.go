@@ -16,7 +16,7 @@ func TestSignalLineRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 	payload := json.RawMessage(`{"token":"tok","candidates":[]}`)
 	reqs := []SignalReq{
-		{ID: 1, Op: SignalOpPunch, Target: "tunn.sh+gpu", Payload: payload},
+		{ID: 1, Op: SignalOpPunch, Target: "gpu.tunn", Payload: payload},
 		{ID: 2, Op: SignalOpResolve, Target: "gpu"},
 	}
 	for _, r := range reqs {

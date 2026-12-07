@@ -320,7 +320,7 @@ func TestInstallDaemonChangedUnitSystemd(t *testing.T) {
 		t.Fatalf("detached restart must not use kill: %q", line)
 	}
 	log := h.logString()
-	if !strings.Contains(log, "about to restart") || !strings.Contains(log, "ssh tunn.sh+<node>") {
+	if !strings.Contains(log, "about to restart") || !strings.Contains(log, "ssh <node>.tunn") {
 		t.Fatalf("warning to the | sh user missing:\n%s", log)
 	}
 	// The new unit must be the one on disk.

@@ -50,9 +50,9 @@ TCP. Locally it shares the machine with the edge; the real measurement puts the
 same binary on a second machine, so nothing has to be rewritten to take the
 numbers off this host.
 
-A caller is what `ssh -J tunnsrv node+gpu '<cmd>'` is: an SSH client that
+A caller is what `ssh -J tunnsrv gpu.tunn '<cmd>'` is: an SSH client that
 authenticates to the edge as a room member, opens a `direct-tcpip` channel to
-the pseudo-host `node+<name>`, and runs a nested SSH session on the relayed
+the pseudo-host `<name>.tunn`, and runs a nested SSH session on the relayed
 stream (the node's embedded SSH server is the far end). `--cmd` defaults to
 `cat`, so the payload is echoed and both directions carry traffic.
 
