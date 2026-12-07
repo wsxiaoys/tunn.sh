@@ -426,7 +426,7 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 	r.tr = &quic.Transport{Conn: ep}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh)
 	t.Cleanup(func() {
 		cancel()
 		close(closed)

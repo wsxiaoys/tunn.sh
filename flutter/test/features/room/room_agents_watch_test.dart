@@ -235,6 +235,9 @@ class _WatchOnlyBackend implements TunnDialBackend {
   void stop(String id) => throw UnimplementedError();
 
   @override
+  void probe(String id) => throw UnimplementedError();
+
+  @override
   String netcheck(String relay) => throw UnimplementedError();
 
   @override

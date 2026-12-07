@@ -91,6 +91,7 @@ var newTransport = func(cfg Config) dial.RelayTransport {
 type Session struct {
 	cfg       dial.Config
 	stdin     *byteQueue
+	probeCh   chan struct{}
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -126,8 +127,10 @@ func Start(cfg Config) (*Session, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	q := newByteQueue(maxWriteBuf)
+	probeCh := make(chan struct{}, 1)
 	s := &Session{
 		stdin:   q,
+		probeCh: probeCh,
 		ctx:     ctx,
 		cancel:  cancel,
 		onLink:  cfg.OnLink,
@@ -152,6 +155,7 @@ func Start(cfg Config) (*Session, error) {
 			}
 		},
 		OnLink: s.recordLink,
+		Probe:  probeCh,
 	}
 	s.wg.Add(1)
 	go s.run()
@@ -179,6 +183,16 @@ func (s *Session) Write(p []byte) error {
 // are drained by dial.Run. It is idempotent.
 func (s *Session) CloseWrite() error {
 	return s.stdin.CloseWrite()
+}
+
+// Probe triggers an immediate liveness probe of the live resume transport (if
+// any) and marks the dial runner's UDP socket for rebinding on the next redial.
+// Safe to call concurrently and strictly non-blocking.
+func (s *Session) Probe() {
+	select {
+	case s.probeCh <- struct{}{}:
+	default:
+	}
 }
 
 // Route returns the most recent route the live session settled on and whether a

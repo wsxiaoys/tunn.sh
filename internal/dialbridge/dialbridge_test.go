@@ -668,3 +668,206 @@ func TestSessionCloseUnblocksBlackholedNonResumePipe(t *testing.T) {
 		t.Fatal("Session.Close hung on blackholed non-resume pipe")
 	}
 }
+
+// blackholeablePipeDuplex wraps a net.Conn so it behaves normally until
+// blackhole() is called, after which writes silently succeed and reads block
+// until Close() (no FIN/RST).
+type blackholeablePipeDuplex struct {
+	net.Conn
+	bh     atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newBlackholeablePipeDuplex(c net.Conn) *blackholeablePipeDuplex {
+	return &blackholeablePipeDuplex{Conn: c, closed: make(chan struct{})}
+}
+
+func (b *blackholeablePipeDuplex) blackhole()        { b.bh.Store(true) }
+func (b *blackholeablePipeDuplex) CloseWrite() error { return nil }
+func (b *blackholeablePipeDuplex) Read(p []byte) (int, error) {
+	if b.bh.Load() {
+		<-b.closed
+		return 0, io.EOF
+	}
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := b.Conn.Read(p)
+		ch <- res{n, err}
+	}()
+	select {
+	case r := <-ch:
+		if b.bh.Load() {
+			<-b.closed
+			return 0, io.EOF
+		}
+		return r.n, r.err
+	case <-b.closed:
+		return 0, io.EOF
+	}
+}
+func (b *blackholeablePipeDuplex) Write(p []byte) (int, error) {
+	if b.bh.Load() {
+		return len(p), nil
+	}
+	return b.Conn.Write(p)
+}
+func (b *blackholeablePipeDuplex) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return b.Conn.Close()
+}
+
+type blackholeResumeTransport struct {
+	hostKey string
+	mgr     *resume.Manager
+
+	mu      sync.Mutex
+	dials   int
+	firstBH *blackholeablePipeDuplex
+}
+
+func (t *blackholeResumeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+	return fakeResumePunch{hostKey: t.hostKey}, nil
+}
+
+func (t *blackholeResumeTransport) DialRelay(context.Context) (dial.Duplex, error) {
+	c1, c2 := net.Pipe()
+	go func() { _ = t.mgr.Serve(c2) }()
+	t.mu.Lock()
+	t.dials++
+	n := t.dials
+	var d dial.Duplex = pipeDuplex{c1}
+	if n == 1 {
+		bh := newBlackholeablePipeDuplex(c1)
+		t.firstBH = bh
+		d = bh
+	}
+	t.mu.Unlock()
+	return d, nil
+}
+
+func (t *blackholeResumeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay available"}, nil
+}
+
+// TestSessionProbeRecoversBlackholedTransport (R3) verifies that Session.Probe()
+// is non-blocking and wakes a silently blackholed live resume transport to
+// detach within ProbeTimeout (~2s) and reattach well under DeadTimeout (15s).
+func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	go func() {
+		vc, err := mgr.Accept()
+		if err != nil {
+			return
+		}
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := vc.Read(buf)
+			if n > 0 {
+				_, _ = vc.Write(buf[:n])
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	tr := &blackholeResumeTransport{hostKey: hostKeyLine, mgr: mgr}
+	old := newTransport
+	newTransport = func(Config) dial.RelayTransport { return tr }
+	defer func() { newTransport = old }()
+
+	var (
+		outMu  sync.Mutex
+		outBuf bytes.Buffer
+	)
+	linkCh := make(chan bool, 16)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
+		OnData: func(chunk []byte) bool {
+			outMu.Lock()
+			outBuf.Write(chunk)
+			outMu.Unlock()
+			return true
+		},
+		OnLink: func(up bool) { linkCh <- up },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	waitOutput := func(want string, timeout time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for {
+			outMu.Lock()
+			got := outBuf.String()
+			outMu.Unlock()
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("output = %q, want %q", got, want)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	if err := s.Write([]byte("before-bh\n")); err != nil {
+		t.Fatalf("Write(before-bh): %v", err)
+	}
+	waitOutput("before-bh\n", 5*time.Second)
+
+	// Drain initial link=true.
+	select {
+	case up := <-linkCh:
+		if !up {
+			t.Fatal("initial OnLink = false, want true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial OnLink(true)")
+	}
+
+	tr.mu.Lock()
+	bh := tr.firstBH
+	tr.mu.Unlock()
+	if bh == nil {
+		t.Fatal("first transport not recorded")
+	}
+	bh.blackhole()
+
+	// Without Probe(), silent blackhole does not detach quickly.
+	select {
+	case up := <-linkCh:
+		t.Fatalf("unexpected OnLink(%v) before Probe()", up)
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	if err := s.Write([]byte("after-probe\n")); err != nil {
+		t.Fatalf("Write(after-probe): %v", err)
+	}
+	// Repeated Probe() calls must remain non-blocking.
+	s.Probe()
+	s.Probe()
+
+	waitOutput("before-bh\nafter-probe\n", 5*time.Second)
+	if got := mgr.SessionCount(); got != 1 {
+		t.Fatalf("mgr.SessionCount() = %d, want 1", got)
+	}
+}

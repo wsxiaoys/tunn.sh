@@ -159,6 +159,9 @@ void main() {
       expect(native.socks, isNotNull);
       expect(processCalls, 0);
       expect(native.dial!.resetRelay(), contains('"ok":true'));
+      // Probe is void and strictly non-blocking for both "" (all) and unknown IDs.
+      native.dial!.probe('');
+      native.dial!.probe('d-nonexistent');
       expect(
         native.dial!.write('d-nonexistent', Uint8List.fromList([1, 2, 3])),
         -1,

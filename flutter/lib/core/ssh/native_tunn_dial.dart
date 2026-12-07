@@ -74,6 +74,7 @@ class NativeTunnDial implements TunnDial {
       receivePort: receivePort,
       write: (bytes) => _backend.write(sessionId, bytes),
       stop: () => _backend.stop(sessionId),
+      probe: () => _backend.probe(sessionId),
       route: route,
     );
   }
@@ -95,6 +96,7 @@ class TunnDialSocket implements SSHSocket {
     required this._write,
     required this.stop,
     required this._route,
+    this._probe,
     this.onClose,
   }) {
     _sink = _TunnDialSink(this);
@@ -104,6 +106,7 @@ class TunnDialSocket implements SSHSocket {
   final ReceivePort _receivePort;
   final int Function(Uint8List data) _write;
   final void Function() stop;
+  final void Function()? _probe;
   final ValueNotifier<TunnelRoute?> _route;
 
   /// Called once when the socket is torn down locally via [close] or [destroy].
@@ -129,6 +132,16 @@ class TunnDialSocket implements SSHSocket {
   /// event (or write-buffer overflow) when the session terminated with a
   /// failure.
   String? get closeError => _closeError;
+
+  /// Triggers an immediate liveness probe of the underlying Go resume transport
+  /// (and marks the UDP socket for rebinding on redial). No-op once closed or
+  /// stopped.
+  void probe() {
+    if (_closed || _remoteClosed || _stopped) {
+      return;
+    }
+    _probe?.call();
+  }
 
   void _handlePortMessage(dynamic message) {
     if (_closed || _remoteClosed) {

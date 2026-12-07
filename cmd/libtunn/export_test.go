@@ -171,8 +171,15 @@ type fakeDialSess struct {
 	mu       sync.Mutex
 	written  [][]byte
 	writeErr error
+	probes   int
 	closed   bool
 	cfg      dialbridge.Config
+}
+
+func (f *fakeDialSess) Probe() {
+	f.mu.Lock()
+	f.probes++
+	f.mu.Unlock()
 }
 
 func (f *fakeDialSess) Write(p []byte) error {
@@ -453,6 +460,7 @@ type blockingCloseSess struct {
 }
 
 func (b *blockingCloseSess) Write([]byte) error { return nil }
+func (b *blockingCloseSess) Probe()             {}
 func (b *blockingCloseSess) Close() error {
 	close(b.closeStarted)
 	<-b.releaseClose
@@ -525,6 +533,63 @@ func TestDialStopIsNonBlockingAndAbortsData(t *testing.T) {
 	case <-sess.closeDone:
 	case <-time.After(time.Second):
 		t.Fatal("async Session.Close did not finish after release")
+	}
+}
+
+// TestDialProbeSingleAndAll verifies dialProbe(id) targets one live session,
+// dialProbe("") probes every live session, and unknown/closed/stopped sessions
+// are ignored safely.
+func TestDialProbeSingleAndAll(t *testing.T) {
+	key, _ := testKeyPEM(t)
+
+	origStart := dialStartSession
+	t.Cleanup(func() { dialStartSession = origStart })
+
+	var created []*fakeDialSess
+	dialStartSession = func(cfg dialbridge.Config) (dialSession, error) {
+		s := &fakeDialSess{cfg: cfg}
+		created = append(created, s)
+		return s, nil
+	}
+
+	r1 := decodeReply(t, dialStart("127.0.0.1:2222", "a.tunn", "22", "tunn", key, "", nil, nil))
+	r2 := decodeReply(t, dialStart("127.0.0.1:2222", "b.tunn", "22", "tunn", key, "", nil, nil))
+	id1, _ := r1["id"].(string)
+	id2, _ := r2["id"].(string)
+	defer dialStop(id1)
+	defer dialStop(id2)
+
+	if len(created) != 2 {
+		t.Fatalf("created %d sessions, want 2", len(created))
+	}
+	s1, s2 := created[0], created[1]
+
+	// Single-session probe only wakes id1.
+	dialProbe(id1)
+	if s1.probes != 1 || s2.probes != 0 {
+		t.Fatalf("after dialProbe(id1): probes = (%d, %d), want (1, 0)", s1.probes, s2.probes)
+	}
+
+	// Empty id probes all active sessions.
+	dialProbe("")
+	if s1.probes != 2 || s2.probes != 1 {
+		t.Fatalf("after dialProbe(\"\"): probes = (%d, %d), want (2, 1)", s1.probes, s2.probes)
+	}
+
+	// Unknown id is a safe no-op.
+	dialProbe("d-unknown")
+	if s1.probes != 2 || s2.probes != 1 {
+		t.Fatalf("after dialProbe(unknown): probes = (%d, %d), want (2, 1)", s1.probes, s2.probes)
+	}
+
+	// Stopped/closed sessions are skipped by both dialProbe(id) and dialProbe("").
+	dialStop(id1)
+	s2.cfg.OnClose(nil)
+	dialProbe(id1)
+	dialProbe(id2)
+	dialProbe("")
+	if s1.probes != 2 || s2.probes != 1 {
+		t.Fatalf("probed stopped/closed session: probes = (%d, %d), want (2, 1)", s1.probes, s2.probes)
 	}
 }
 

@@ -452,10 +452,10 @@ else
 	ok "no STRIP_STYLE = all in the Runner project"
 fi
 n_symbols=$(grep -c '^_tunn_' "$exports_list" || true)
-if [ "$n_symbols" = 15 ]; then
-	ok "tunn-exports.txt lists the fifteen engine symbols"
+if [ "$n_symbols" = 16 ]; then
+	ok "tunn-exports.txt lists the sixteen engine symbols"
 else
-	bad "tunn-exports.txt lists $n_symbols tunn_ symbols, expected 15"
+	bad "tunn-exports.txt lists $n_symbols tunn_ symbols, expected 16"
 fi
 
 # --- 5. the macOS-only guard ------------------------------------------------
@@ -529,7 +529,7 @@ chmod +x "$gatebin"/*
 exports_all=$work/exports-all.txt
 exports_short=$work/exports-short.txt
 : > "$exports_all"
-for s in tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_free tunn_netcheck \
+for s in tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_probe tunn_dial_free tunn_netcheck \
 	tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset \
 	tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop; do
 	printf '0x100004000  _%s\n' "$s" >> "$exports_all"

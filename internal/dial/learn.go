@@ -18,28 +18,16 @@ import (
 )
 
 func (r *runner) run(ctx context.Context) error {
-	pc, err := r.bind()
-	if err != nil {
+	if err := r.initUDP(ctx); err != nil {
 		// No local UDP socket: the relay is the only path.
 		_, rerr := r.race(ctx, peer{})
 		return rerr
 	}
-	r.pc = pc
-	// The raw UDP socket goes straight to quic.Transport, so the transport owns
-	// every read: it decodes QUIC packets natively and hands the rest back
-	// through ReadNonQUICPacket (readNonQUIC feeds the STUN client). On exit,
-	// close the transport first (unblocking its reader) and then the socket.
-	r.tr = &quic.Transport{Conn: pc}
-	closed := make(chan struct{})
 	defer func() {
-		close(closed)
-		_ = r.tr.Close()
-		_ = pc.Close()
+		r.raceMu.Lock()
+		r.closeUDP()
+		r.raceMu.Unlock()
 	}()
-
-	r.stunCh = make(chan stun.Datagram, 32)
-	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx)
 
 	r.token = newToken()
 
@@ -145,6 +133,103 @@ func (r *runner) bind() (net.PacketConn, error) {
 	return pc, nil
 }
 
+// initUDP binds a local UDP socket, installs quic.Transport + STUN channel
+// views, and starts readNonQUIC on a child context so rebindUDP can replace the
+// socket cleanly without racing older readers.
+func (r *runner) initUDP(ctx context.Context) error {
+	pc, err := r.bind()
+	if err != nil {
+		return err
+	}
+	// The raw UDP socket goes straight to quic.Transport, so the transport owns
+	// every read: it decodes QUIC packets natively and hands the rest back
+	// through ReadNonQUICPacket (readNonQUIC feeds the STUN client). On close,
+	// close the transport first (unblocking its reader) and then the socket.
+	tr := &quic.Transport{Conn: pc}
+	closed := make(chan struct{})
+	stunCh := make(chan stun.Datagram, 32)
+	stunPC := stun.NewChanConn(tr.WriteTo, tr.Conn.LocalAddr, stunCh, closed)
+	udpCtx, udpCancel := context.WithCancel(ctx)
+
+	r.udpMu.Lock()
+	r.pc = pc
+	r.tr = tr
+	r.stunCh = stunCh
+	r.stunPC = stunPC
+	r.udpClosed = closed
+	r.udpCtx = udpCtx
+	r.udpCancel = udpCancel
+	r.udpMu.Unlock()
+
+	go r.readNonQUIC(udpCtx, tr, stunCh)
+	return nil
+}
+
+// closeUDP tears down the runner's current UDP transport and socket (if any).
+// Safe to call repeatedly or when no socket is bound.
+func (r *runner) closeUDP() {
+	r.udpMu.Lock()
+	closed := r.udpClosed
+	cancel := r.udpCancel
+	tr := r.tr
+	pc := r.pc
+	r.udpClosed = nil
+	r.udpCancel = nil
+	r.udpCtx = nil
+	r.tr = nil
+	r.pc = nil
+	r.stunPC = nil
+	r.stunCh = nil
+	r.udpMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if closed != nil {
+		close(closed)
+	}
+	if tr != nil {
+		_ = tr.Close()
+	}
+	if pc != nil {
+		_ = pc.Close()
+	}
+}
+
+// rebindUDP replaces the runner's UDP socket and QUIC transport so a defunct
+// socket (after mobile suspend, Wi-Fi↔5G handoff, or ENOTCONN) does not wedge
+// resume redials. Caller holds r.raceMu (only called from redial while
+// detached). If bind fails, UDP fields stay nil and rebindNeeded remains set so
+// redial safely falls back to the relay and retries binding next time.
+func (r *runner) rebindUDP(ctx context.Context) {
+	r.closeUDP()
+	if err := r.initUDP(ctx); err != nil {
+		r.dbg("resume: UDP rebind failed (%v); falling back to relay", err)
+		r.rebindNeeded.Store(true)
+	}
+}
+
+func (r *runner) currentPC() net.PacketConn {
+	r.udpMu.RLock()
+	pc := r.pc
+	r.udpMu.RUnlock()
+	return pc
+}
+
+func (r *runner) currentTR() *quic.Transport {
+	r.udpMu.RLock()
+	tr := r.tr
+	r.udpMu.RUnlock()
+	return tr
+}
+
+func (r *runner) currentStunPC() *stun.ChanConn {
+	r.udpMu.RLock()
+	sp := r.stunPC
+	r.udpMu.RUnlock()
+	return sp
+}
+
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
 // leading bits of the first byte clear), forwarding STUN replies to the STUN
 // client view. A punch probe is the node's direct-path proof: it wakes the
@@ -152,10 +237,13 @@ func (r *runner) bind() (net.PacketConn, error) {
 // relay's PunchResp) and, for a Ping, answers with a Pong so the node stops
 // spraying early. An unregistered token is ignored — a probe the caller never
 // asked for must not draw a reply.
-func (r *runner) readNonQUIC(ctx context.Context) {
+func (r *runner) readNonQUIC(ctx context.Context, tr *quic.Transport, stunCh chan stun.Datagram) {
+	if tr == nil {
+		return
+	}
 	buf := make([]byte, 65535)
 	for {
-		n, addr, err := r.tr.ReadNonQUICPacket(ctx, buf)
+		n, addr, err := tr.ReadNonQUICPacket(ctx, buf)
 		if err != nil {
 			return
 		}
@@ -166,7 +254,7 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 				continue
 			}
 			if proto.PunchKind(b) == proto.PunchKindPing {
-				_, _ = r.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+				_, _ = tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
 			}
 			continue
 		}
@@ -176,7 +264,7 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 		cb := make([]byte, n)
 		copy(cb, b)
 		select {
-		case r.stunCh <- stun.Datagram{Data: cb, Addr: addr}:
+		case stunCh <- stun.Datagram{Data: cb, Addr: addr}:
 		default:
 		}
 	}
@@ -551,9 +639,13 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 			return nil, false
 		}
 	}
+	stunPC := r.currentStunPC()
+	if stunPC == nil {
+		return nil, false
+	}
 	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
 	defer cancel()
-	res, err := stun.DetectNAT(sctx, r.stunPC, paddr, saddr)
+	res, err := stun.DetectNAT(sctx, stunPC, paddr, saddr)
 	if err != nil {
 		// Only a canceled or expired context reaches here: no verdict to cache.
 		return nil, false
@@ -612,8 +704,10 @@ func disabledStun(s string) bool { return s == "" || s == "off" }
 // addresses, all on the shared socket's port.
 func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 	port := 0
-	if ua, ok := r.pc.LocalAddr().(*net.UDPAddr); ok {
-		port = ua.Port
+	if pc := r.currentPC(); pc != nil {
+		if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok {
+			port = ua.Port
+		}
 	}
 	var out []proto.Candidate
 	if srflx != nil {

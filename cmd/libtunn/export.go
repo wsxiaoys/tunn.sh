@@ -68,6 +68,19 @@ func tunn_dial_stop(cID *C.char) {
 	dialStop(C.GoString(cID))
 }
 
+// tunn_dial_probe triggers an immediate liveness probe of the live resume
+// transport for the session identified by cID, or for every live dial session
+// when cID is nil or empty (""). Strictly non-blocking.
+//
+//export tunn_dial_probe
+func tunn_dial_probe(cID *C.char) {
+	var id string
+	if cID != nil {
+		id = C.GoString(cID)
+	}
+	dialProbe(id)
+}
+
 // tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and
 // returns its Result marshalled as JSON. It is BLOCKING, up to ~10s: the check
 // gathers the local NAT mapping over STUN and probes the relay edge, so the
