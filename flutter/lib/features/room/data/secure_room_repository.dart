@@ -28,9 +28,11 @@ class SecureRoomRepository implements RoomRepository {
   static const _relayKey = 'tunn.room.relay.v1';
   static const _pairedKey = 'tunn.room.paired.v1';
   static const _roomCacheKey = 'tunn.room.cache.v1';
-  static String get _comment => defaultTargetPlatform == TargetPlatform.iOS
-      ? 'tunn-ios'
-      : 'tunn-macos';
+  static String get _comment => switch (defaultTargetPlatform) {
+    TargetPlatform.iOS => 'tunn-ios',
+    TargetPlatform.android => 'tunn-android',
+    _ => 'tunn-macos',
+  };
 
   final FlutterSecureStorage _secureStorage;
   final KvStore _storage;

@@ -1,17 +1,32 @@
 package sh.tunn.app
 
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.TextView
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterFragmentActivity() {
     private val pushBridge: TunnPushBridge by lazy { TunnPushBridge(this) }
+    private var privacyOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Hide terminal contents in the system Recents switcher without
+            // blocking user screenshots or screen capture.
+            setRecentsScreenshotEnabled(false)
+        }
         pushBridge.handleIntent(intent)
     }
 
@@ -50,9 +65,63 @@ class MainActivity : FlutterFragmentActivity() {
         TunnPushBridge.setAppForeground(true)
     }
 
+    override fun onResume() {
+        super.onResume()
+        hidePrivacyOverlay()
+    }
+
+    override fun onPause() {
+        showPrivacyOverlay()
+        super.onPause()
+    }
+
     override fun onStop() {
         TunnPushBridge.setAppForeground(false)
         super.onStop()
+    }
+
+    /**
+     * Mirrors iOS `SceneDelegate.sceneWillResignActive`: covers the Activity
+     * with a `#161616` canvas and `#E4E4E4` 34sp bold `"tunn.sh"` wordmark
+     * while paused so pre-API 33 app-switcher snapshots never expose terminal
+     * output.
+     */
+    private fun showPrivacyOverlay() {
+        if (privacyOverlay != null) return
+        val decor = window?.decorView as? ViewGroup ?: return
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.rgb(22, 22, 22))
+            isClickable = true
+            isFocusable = true
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "tunn.sh"
+                    setTextColor(Color.rgb(228, 228, 228))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                },
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER,
+                ),
+            )
+        }
+        decor.addView(
+            overlay,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        privacyOverlay = overlay
+    }
+
+    private fun hidePrivacyOverlay() {
+        val overlay = privacyOverlay ?: return
+        (overlay.parent as? ViewGroup)?.removeView(overlay)
+        privacyOverlay = null
     }
 
     private fun registerExternalUrlChannel(flutterEngine: FlutterEngine) {

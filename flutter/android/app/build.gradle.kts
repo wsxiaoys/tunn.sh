@@ -43,6 +43,7 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("com.google.firebase:firebase-messaging:24.1.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
