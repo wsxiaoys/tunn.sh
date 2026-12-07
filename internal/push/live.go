@@ -4,7 +4,6 @@ import (
 	"sync"
 	"time"
 
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -12,10 +11,11 @@ import (
 // count updates coalesce before dispatching when LiveOptions.Debounce is zero.
 const DefaultLiveDebounce = 2500 * time.Millisecond
 
-// RoomCountsFunc returns the aggregated opt-in desensitized AgentCounts across
-// all online member nodes of roomID, along with whether at least one online
-// node has reported a non-nil Counts snapshot.
-type RoomCountsFunc func(roomID string) (counts proto.AgentCounts, reported bool)
+// RoomCountsFunc returns the aggregated opt-in desensitized agent counts across
+// all online member nodes of roomID (using int fields so rooms with 8+ nodes
+// never wrap uint8), along with whether at least one online node has reported
+// a non-nil Counts snapshot.
+type RoomCountsFunc func(roomID string) (counts LiveSummary, reported bool)
 
 // LiveOptions configures a LiveCoordinator. Zero values use defaults.
 type LiveOptions struct {
@@ -275,10 +275,10 @@ func (c *LiveCoordinator) flush(roomID string) {
 
 	rawCounts, reportedCounts := c.counts(roomID)
 	agg := liveCounts{
-		working: int(rawCounts.Working),
-		blocked: int(rawCounts.Blocked),
-		error:   int(rawCounts.Error),
-		done:    int(rawCounts.Done),
+		working: rawCounts.Working,
+		blocked: rawCounts.Blocked,
+		error:   rawCounts.Error,
+		done:    rawCounts.Done,
 	}
 
 	nowActive := agg.active() > 0

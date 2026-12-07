@@ -1,6 +1,6 @@
 package mesh
 
-import "tunn.sh/internal/proto"
+import "tunn.sh/internal/push"
 
 // LiveObserver receives room-level live-status lifecycle events from Mesh.
 // Implementations (such as *push.LiveCoordinator) own debounce timers,
@@ -56,15 +56,16 @@ func (m *Mesh) NotifyLiveChanged(roomID, fp string) {
 }
 
 // RoomAgentCounts aggregates the latest opt-in desensitized AgentCounts across
-// all online member nodes of roomID (held locally and on peer edges). reported
-// is true iff at least one online node has reported a non-nil Counts snapshot.
-func (m *Mesh) RoomAgentCounts(roomID string) (counts proto.AgentCounts, reported bool) {
+// all online member nodes of roomID (held locally and on peer edges) into int
+// fields so rooms with 8+ nodes never wrap uint8. reported is true iff at least
+// one online node has reported a non-nil Counts snapshot.
+func (m *Mesh) RoomAgentCounts(roomID string) (counts push.LiveSummary, reported bool) {
 	if m == nil || roomID == "" {
-		return proto.AgentCounts{}, false
+		return push.LiveSummary{}, false
 	}
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil || !ok {
-		return proto.AgentCounts{}, false
+		return push.LiveSummary{}, false
 	}
 	seenNodes := map[string]bool{}
 	var nodeKeys []string
@@ -87,17 +88,17 @@ func (m *Mesh) RoomAgentCounts(roomID string) (counts proto.AgentCounts, reporte
 		}
 	}
 	if len(nodeKeys) == 0 {
-		return proto.AgentCounts{}, false
+		return push.LiveSummary{}, false
 	}
 	countsByNode := m.nodes.agentCounts(nodeKeys)
 	if len(countsByNode) == 0 {
-		return proto.AgentCounts{}, false
+		return push.LiveSummary{}, false
 	}
 	for _, c := range countsByNode {
-		counts.Working += c.Working
-		counts.Blocked += c.Blocked
-		counts.Error += c.Error
-		counts.Done += c.Done
+		counts.Working += int(c.Working)
+		counts.Blocked += int(c.Blocked)
+		counts.Error += int(c.Error)
+		counts.Done += int(c.Done)
 	}
 	return counts, true
 }

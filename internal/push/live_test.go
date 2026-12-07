@@ -150,15 +150,15 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 
 	var (
 		mu       sync.Mutex
-		cur      proto.AgentCounts
+		cur      LiveSummary
 		reported bool
 	)
-	setCounts := func(c proto.AgentCounts, rep bool) {
+	setCounts := func(c LiveSummary, rep bool) {
 		mu.Lock()
 		cur, reported = c, rep
 		mu.Unlock()
 	}
-	coord := NewLiveCoordinator(st, sender, func(string) (proto.AgentCounts, bool) {
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		return cur, reported
@@ -166,9 +166,9 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 	t.Cleanup(coord.Close)
 
 	// 1. Rapid Schedule calls coalesce into one dispatch per opted-in device.
-	setCounts(proto.AgentCounts{Working: 1}, true)
+	setCounts(LiveSummary{Working: 1}, true)
 	coord.Schedule(roomID)
-	setCounts(proto.AgentCounts{Working: 3}, true)
+	setCounts(LiveSummary{Working: 3}, true)
 	coord.Schedule(roomID)
 
 	iosRec := recvLivePush(t, iosProv.ch)
@@ -188,7 +188,7 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 	expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
 
 	// 2. Update before iOS uploads update_token: iOS does NOT spam start, Android gets normal update.
-	setCounts(proto.AgentCounts{Working: 4}, true)
+	setCounts(LiveSummary{Working: 4}, true)
 	coord.Sync(roomID)
 	andRec = recvLivePush(t, androidProv.ch)
 	if andRec.summary.Event != LiveEventUpdate || andRec.summary.Working != 4 || andRec.summary.HighPriority {
@@ -210,7 +210,7 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 	expectNoLivePush(t, androidProv.ch, 60*time.Millisecond)
 
 	// 4. Transition to blocked & error -> HighPriority=true on both platforms.
-	setCounts(proto.AgentCounts{Working: 2, Blocked: 1, Error: 1}, true)
+	setCounts(LiveSummary{Working: 2, Blocked: 1, Error: 1}, true)
 	coord.Sync(roomID)
 	iosRec = recvLivePush(t, iosProv.ch)
 	andRec = recvLivePush(t, androidProv.ch)
@@ -227,7 +227,7 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 	expectNoLivePush(t, androidProv.ch, 60*time.Millisecond)
 
 	// 6. Drop to 0 active -> both platforms receive end with Done=1, then deduped.
-	setCounts(proto.AgentCounts{Done: 2}, true)
+	setCounts(LiveSummary{Done: 2}, true)
 	coord.Sync(roomID)
 	iosRec = recvLivePush(t, iosProv.ch)
 	andRec = recvLivePush(t, androidProv.ch)
@@ -242,7 +242,7 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 	expectNoLivePush(t, androidProv.ch, 60*time.Millisecond)
 
 	// 7. ClearSubscriber resets cached state so re-syncing active counts starts fresh.
-	setCounts(proto.AgentCounts{Working: 1}, true)
+	setCounts(LiveSummary{Working: 1}, true)
 	coord.ClearSubscriber(roomID, androidOptIn.Fingerprint())
 	coord.Sync(roomID)
 	// iOS has ended its old update_token, so it falls back to LiveStartToken.
@@ -281,8 +281,8 @@ func TestLiveCoordinatorOrphanedIOSUpdateTokenGuardedByReportedCounts(t *testing
 	t.Cleanup(sender.Close)
 
 	reported := false
-	coord := NewLiveCoordinator(st, sender, func(string) (proto.AgentCounts, bool) {
-		return proto.AgentCounts{}, reported
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		return LiveSummary{}, reported
 	}, LiveOptions{Debounce: 20 * time.Millisecond})
 	t.Cleanup(coord.Close)
 
@@ -311,15 +311,15 @@ func TestLiveCoordinatorNilAndCloseSafety(t *testing.T) {
 	nilCoord.Close()
 
 	st, roomID := newTestRedisStore(t)
-	if c := NewLiveCoordinator(st, nil, func(string) (proto.AgentCounts, bool) { return proto.AgentCounts{}, false }, LiveOptions{}); c != nil {
+	if c := NewLiveCoordinator(st, nil, func(string) (LiveSummary, bool) { return LiveSummary{}, false }, LiveOptions{}); c != nil {
 		t.Fatalf("NewLiveCoordinator with nil sender = %v, want nil", c)
 	}
 
 	iosProv := newFakeLiveProvider()
 	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 8, LiveBurst: 10})
 	t.Cleanup(sender.Close)
-	coord := NewLiveCoordinator(st, sender, func(string) (proto.AgentCounts, bool) {
-		return proto.AgentCounts{Working: 1}, true
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		return LiveSummary{Working: 1}, true
 	}, LiveOptions{Debounce: 50 * time.Millisecond})
 
 	coord.Schedule(roomID)

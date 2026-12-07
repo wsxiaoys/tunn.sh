@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -521,5 +522,41 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for edgeB node to receive TypeKeys{LiveCounts: false}")
+	}
+}
+
+func TestRoomAgentCountsNoUint8Wraparound(t *testing.T) {
+	f := newRedisFleet(t)
+	m := f.edge(t, "edge-a")
+
+	const numNodes = 9
+	const perNodeWorking = proto.MaxAgentsPerNode // 32; 9 * 32 = 288 > 255
+	for i := 0; i < numNodes; i++ {
+		k := newKey(t)
+		if _, err := m.AddMember(f.room, k, fmt.Sprintf("node-%d", i), store.Access{Node: true}); err != nil {
+			t.Fatal(err)
+		}
+		fn := connectNode(t, m, k)
+		counts := proto.AgentCounts{Working: perNodeWorking}
+		if err := fn.ctrl.Send(proto.Msg{
+			Type:   proto.TypeAgents,
+			Seq:    1,
+			Blob:   testBlob(fmt.Sprintf("ct-%d", i), fmt.Sprintf("sig-%d", i)),
+			Counts: &counts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got, reported := m.RoomAgentCounts(f.room)
+		if reported && got.Working == numNodes*perNodeWorking {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("RoomAgentCounts = (%+v, reported=%v), want Working=%d", got, reported, numNodes*perNodeWorking)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }
