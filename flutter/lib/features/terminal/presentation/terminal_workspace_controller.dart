@@ -5,24 +5,34 @@ import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
+import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/foundation.dart';
 
 class TerminalWorkspaceController extends ChangeNotifier {
   TerminalWorkspaceController(
-    this._repository, [
+    this._repository, {
     this._connectivity,
-  ]);
+    this._inactiveResumeHeadStart = const Duration(milliseconds: 150),
+    this._eventSink,
+    this._latencyTracker,
+  });
 
   final SshTerminalRepository _repository;
   final NetworkConnectivity? _connectivity;
+  final Duration _inactiveResumeHeadStart;
+  final TerminalEventSink? _eventSink;
+  final ResumeLatencyTracker? _latencyTracker;
 
   final List<TerminalSessionController> _sessions = [];
   final Map<String, List<RoomAgent>> _snapshotAgentsByHostId = {};
   final Map<String, List<RoomAgent>> _snapshotAgentsByName = {};
+  final Set<VoidCallback> _cancelResumeGates = {};
   int _activeIndex = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
+  bool _disposed = false;
 
   List<TerminalSessionController> get sessions => List.unmodifiable(_sessions);
 
@@ -80,13 +90,61 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
   }
 
-  /// Foreground-resume hook: ask every open session to verify/reconnect, and
-  /// re-assert focus on the active session.
+  /// Foreground-resume hook: resume the active session immediately so it never
+  /// waits behind inactive sessions, give it a brief head start
+  /// ([_inactiveResumeHeadStart]), and then resume all remaining sessions
+  /// concurrently.
   Future<void> handleAppResumed() async {
-    final active = activeSession;
-    for (final session in List<TerminalSessionController>.of(_sessions)) {
-      await session.handleAppResumed(isActive: identical(session, active));
+    if (_disposed || _sessions.isEmpty) {
+      return;
     }
+    final active = activeSession;
+    final others = [
+      for (final session in List<TerminalSessionController>.of(_sessions))
+        if (!identical(session, active)) session,
+    ];
+
+    final activeFuture = active != null
+        ? active.handleAppResumed()
+        : Future<void>.value();
+
+    if (others.isEmpty) {
+      await activeFuture;
+      return;
+    }
+
+    final gate = Completer<void>();
+    Timer? timer;
+    late final VoidCallback openGate;
+    openGate = () {
+      timer?.cancel();
+      timer = null;
+      _cancelResumeGates.remove(openGate);
+      if (!gate.isCompleted) {
+        gate.complete();
+      }
+    };
+
+    if (_inactiveResumeHeadStart <= Duration.zero) {
+      openGate();
+    } else {
+      _cancelResumeGates.add(openGate);
+      timer = Timer(_inactiveResumeHeadStart, openGate);
+    }
+    unawaited(activeFuture.whenComplete(openGate));
+
+    await gate.future;
+    if (_disposed) {
+      return;
+    }
+
+    final othersFuture = Future.wait<void>([
+      for (final session in others)
+        if (_sessions.contains(session))
+          session.handleAppResumed(isActive: identical(session, activeSession)),
+    ]);
+
+    await Future.wait<void>([activeFuture, othersFuture]);
   }
 
   TerminalSessionController open(
@@ -122,6 +180,8 @@ class TerminalWorkspaceController extends ChangeNotifier {
       connectivity: _connectivity,
       enterSequence: _enterSequence,
       snapshotAgents: resolvedAgents,
+      eventSink: _eventSink,
+      latencyTracker: _latencyTracker,
     );
     session.addListener(notifyListeners);
     _sessions.add(session);
@@ -197,6 +257,11 @@ class TerminalWorkspaceController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    for (final cancelGate in List<VoidCallback>.of(_cancelResumeGates)) {
+      cancelGate();
+    }
+    _cancelResumeGates.clear();
     for (final session in _sessions) {
       session.removeListener(notifyListeners);
       session.dispose();

@@ -115,6 +115,7 @@ class NoNetworkTerminalRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) {
     throw StateError('This test does not open network connections.');
   }
@@ -126,6 +127,7 @@ class CompletingTerminalRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async {
     return FakeTerminalSession();
   }
@@ -140,6 +142,7 @@ class PendingTerminalRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) {
     return _completer.future;
   }
@@ -250,6 +253,7 @@ class ImmediateTerminalRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async {
     return _session;
   }
@@ -268,6 +272,7 @@ class CountingTerminalRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async {
     final session = _sessionForCount(connectCount);
     connectCount += 1;

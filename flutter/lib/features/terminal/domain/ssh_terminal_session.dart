@@ -26,3 +26,12 @@ abstract interface class SshTerminalSession {
 
   Future<void> close();
 }
+
+/// Optional capability implemented by SSH sessions that know whether the
+/// remote server accepted a requested `TUNN_INITIAL_TAB` environment variable
+/// during shell startup.
+abstract interface class InitialTabAwareSession {
+  /// Whether the remote server accepted the `TUNN_INITIAL_TAB` env request on
+  /// this connection and attached directly to the requested tab.
+  bool get initialTabAccepted;
+}

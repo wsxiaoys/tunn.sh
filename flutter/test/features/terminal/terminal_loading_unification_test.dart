@@ -213,6 +213,7 @@ class _FnTerminalRepo implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) => _fn(host);
 }
 

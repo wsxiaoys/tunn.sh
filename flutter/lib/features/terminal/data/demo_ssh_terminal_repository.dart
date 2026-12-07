@@ -35,6 +35,7 @@ class DemoSshTerminalRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) {
     if (host.id == demoRoomTarget.id) {
       return Future<SshTerminalSession>.value(DemoTerminalSession());
@@ -43,6 +44,11 @@ class DemoSshTerminalRepository implements SshTerminalRepository {
     if (fallback == null) {
       throw const AppFailure('The demo only reaches its own local session.');
     }
-    return fallback.connect(host, columns: columns, rows: rows);
+    return fallback.connect(
+      host,
+      columns: columns,
+      rows: rows,
+      initialTabId: initialTabId,
+    );
   }
 }

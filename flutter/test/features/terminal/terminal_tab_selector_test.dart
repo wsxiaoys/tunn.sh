@@ -2151,7 +2151,7 @@ class _TabsController extends TerminalSessionController {
   }
 
   @override
-  Future<bool> selectTab(String id) async {
+  Future<bool> selectTab(String id, {bool silentFailure = false}) async {
     calls.add((TerminalTabAction.select, id, null, null));
     _tabsValue = [
       for (final tab in _tabsValue) tab.copyWith(active: tab.id == id),

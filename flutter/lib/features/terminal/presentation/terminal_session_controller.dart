@@ -9,6 +9,7 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -47,6 +48,7 @@ class TerminalSessionController extends ChangeNotifier {
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
     List<RoomAgent> snapshotAgents = const [],
     this.eventSink,
+    this.latencyTracker,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
     _enterSequence = enterSequence;
@@ -61,6 +63,7 @@ class TerminalSessionController extends ChangeNotifier {
       onNotifyStatus: _notifyStatus,
       onCwdChanged: _schedulePrefetch,
       emitEvent: _emit,
+      onTabSwitchReady: _handleTabSwitchReady,
       snapshotAgents: snapshotAgents,
     );
     _reconnect = TerminalReconnectCoordinator(
@@ -87,6 +90,7 @@ class TerminalSessionController extends ChangeNotifier {
   final SshTerminalRepository repository;
   final NetworkConnectivity? connectivity;
   final TerminalEventSink? eventSink;
+  final ResumeLatencyTracker? latencyTracker;
 
   /// How often the terminal's state (cwd, node stats, muxer tabs) is refreshed
   /// over `tunn.ctrl:0` while connected — one request carries all three.
@@ -157,6 +161,8 @@ class TerminalSessionController extends ChangeNotifier {
   bool _pendingSilentReconnectReset = false;
   bool _resetOnFirstStdout = false;
   bool _wrotePreambleChunk = false;
+  bool _firstStdoutRecordedForConnection = false;
+  Stopwatch? _sinceConnectedStopwatch;
   int _snapToBottomRevision = 0;
 
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
@@ -169,6 +175,12 @@ class TerminalSessionController extends ChangeNotifier {
   /// winner. It updates in place on a background path upgrade.
   TunnelRoute? get tunnelRoute => _tunnelRoute;
   bool get isConnected => _status == TerminalConnectionStatus.connected;
+
+  /// Whether the underlying SSH transport/shell is still open and usable.
+  bool get isSessionAlive => _session?.isAlive ?? false;
+
+  /// Whether the active connection exposes `tunn.ctrl:0` auxiliary controls.
+  bool get hasCtrl => _aux != null;
 
   /// Whether the embedded dial bridge reports the resume link detached and
   /// redialing while the session itself is still up. The SSH socket over the
@@ -265,6 +277,19 @@ class TerminalSessionController extends ChangeNotifier {
       (activeTab?.status?.isBlocked ?? false) ||
       _ctrl.expectedBlockedTabId != null;
 
+  /// Whether [isActiveTabBlocked] is currently satisfied by a pre-connect /
+  /// pre-state expected blocked-tab hint rather than live `TermState`.
+  bool get isExpectedBlockedTab => _ctrl.expectedBlockedTabId != null;
+
+  /// Records that the blocked quick-reply keypad became ready for this session.
+  void notifyBlockedKeypadReady({required String source}) {
+    latencyTracker?.markBlockedKeypadReady(
+      host: host.name,
+      tab: effectiveActiveTabId,
+      source: source,
+    );
+  }
+
   /// The focused tab id, falling back to a pending blocked-tab jump while the
   /// first TermState snapshot or tab switch is still in flight.
   String? get effectiveActiveTabId =>
@@ -284,6 +309,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// Whether a tab switch is in progress (in-flight `selectTab` or awaiting
   /// the target tab's redraw bytes).
   bool get isSwitchingTab => _ctrl.isSwitchingTab;
+
+  /// Whether the controller is currently waiting on target-tab redraw bytes to
+  /// lift the switching scrim (either after `selectTab` or after an accepted
+  /// `TUNN_INITIAL_TAB` connect).
+  bool get isAwaitingSwitchRedraw => _ctrl.isAwaitingSwitchRedraw;
 
   /// The target tab id of the in-progress switch, or null when idle.
   String? get switchingTabId => _ctrl.switchingTabId;
@@ -386,14 +416,17 @@ class TerminalSessionController extends ChangeNotifier {
     _reconnect.onManualConnectStart();
 
     final generation = ++_connectionGeneration;
+    final silentReconnect = _reconnect.isSilentReconnect;
+    final requestedInitialTab = _ctrl.switchingTabId;
+    final connectStopwatch = Stopwatch()..start();
     _outputFilter.reset();
     terminal.resetParser();
     _disarmSilentReconnectReset();
     _setStatus(
       TerminalConnectionStatus.connecting,
-      reason: _reconnect.isSilentReconnect ? 'reconnect' : 'connect',
+      reason: silentReconnect ? 'reconnect' : 'connect',
     );
-    if (!_reconnect.isSilentReconnect) {
+    if (!silentReconnect) {
       terminal.write('Connecting to ${host.endpoint}...\r\n');
     }
     notifyListeners();
@@ -403,12 +436,16 @@ class TerminalSessionController extends ChangeNotifier {
         host,
         columns: terminal.viewWidth,
         rows: terminal.viewHeight,
+        initialTabId: requestedInitialTab,
       );
       if (_disposed || generation != _connectionGeneration || _disconnecting) {
         unawaited(session.close());
         return;
       }
+      connectStopwatch.stop();
       _session = session;
+      _firstStdoutRecordedForConnection = false;
+      _sinceConnectedStopwatch = Stopwatch()..start();
       _warnedNoLiveSession = false;
       _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
       _tunnelRouteListenable = session.tunnelRoute;
@@ -421,7 +458,7 @@ class TerminalSessionController extends ChangeNotifier {
       }
       _tunnelRouteListenable?.addListener(_handleTunnelRouteChanged);
 
-      if (!_reconnect.isSilentReconnect) {
+      if (!silentReconnect) {
         _disarmSilentReconnectReset();
         terminal.fullReset();
       } else {
@@ -469,11 +506,26 @@ class TerminalSessionController extends ChangeNotifier {
 
       _setStatus(
         TerminalConnectionStatus.connected,
-        reason: _reconnect.isSilentReconnect ? 'reconnect' : 'connect',
+        reason: silentReconnect ? 'reconnect' : 'connect',
       );
       _focusSentForConnection = false;
       _reconnect.onConnected();
       _ctrl.prepareForConnected();
+      final initialTabAccepted =
+          requestedInitialTab != null &&
+          session is InitialTabAwareSession &&
+          (session as InitialTabAwareSession).initialTabAccepted;
+      if (initialTabAccepted) {
+        _ctrl.armInitialTabRedraw(requestedInitialTab);
+      }
+      latencyTracker?.markSshConnectDone(
+        host: host.name,
+        connectMs: connectStopwatch.elapsedMilliseconds,
+        silentReconnect: silentReconnect,
+        initialTabId: requestedInitialTab,
+        initialTabAccepted: initialTabAccepted,
+        route: _tunnelRoute?.kind,
+      );
       notifyListeners();
       _ctrl.startPolling();
       if (_focused) {
@@ -564,7 +616,12 @@ class TerminalSessionController extends ChangeNotifier {
     _notifyStatus();
 
     _ctrl.stopPolling();
-    _ctrl.clearStatus();
+    _ctrl.clearStatus(
+      preservePendingNavigation:
+          reason == 'reconnect' && _reconnect.isSilentReconnect,
+    );
+    _firstStdoutRecordedForConnection = false;
+    _sinceConnectedStopwatch = null;
     try {
       await _resetFilesCache();
     } on Object {
@@ -791,6 +848,14 @@ class TerminalSessionController extends ChangeNotifier {
     if (filtered.isEmpty) {
       return;
     }
+    if (!_firstStdoutRecordedForConnection) {
+      _firstStdoutRecordedForConnection = true;
+      latencyTracker?.markFirstStdout(
+        host: host.name,
+        tab: effectiveActiveTabId ?? _ctrl.switchingTabId,
+        sinceConnectMs: _sinceConnectedStopwatch?.elapsedMilliseconds ?? 0,
+      );
+    }
     if (_pendingSilentReconnectReset) {
       if (!_wrotePreambleChunk && (_resetOnFirstStdout || _ctrl.hadMuxer)) {
         _disarmSilentReconnectReset();
@@ -881,6 +946,8 @@ class TerminalSessionController extends ChangeNotifier {
     _disarmSilentReconnectReset();
     _ctrl.stopPolling();
     _ctrl.clearStatus();
+    _firstStdoutRecordedForConnection = false;
+    _sinceConnectedStopwatch = null;
     unawaited(_resetFilesCache());
     _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
     if (_reconnect.userDisconnected) {
@@ -923,7 +990,8 @@ class TerminalSessionController extends ChangeNotifier {
       TerminalCtrlCoordinator.isPendingTabId(id);
 
   /// Focuses tab [id] on the attached muxer.
-  Future<bool> selectTab(String id) => _ctrl.selectTab(id);
+  Future<bool> selectTab(String id, {bool silentFailure = false}) =>
+      _ctrl.selectTab(id, silentFailure: silentFailure);
 
   /// Opens a new tab; [cwd] sets the starting directory, and [harness] starts a
   /// coding agent in it (`claude` / `codex` / `opencode` / `pi` /
@@ -937,6 +1005,15 @@ class TerminalSessionController extends ChangeNotifier {
   /// Focuses the tab [offset] places from the active one (−1 previous, +1
   /// next), clamped to the ends: a header swipe past the last tab is a no-op.
   Future<bool> selectAdjacentTab(int offset) => _ctrl.selectAdjacentTab(offset);
+
+  void _handleTabSwitchReady(String tabId, String reason, int elapsedMs) {
+    latencyTracker?.markTabSwitchReady(
+      host: host.name,
+      tab: tabId,
+      reason: reason,
+      switchMs: elapsedMs,
+    );
+  }
 
   void _notifyStatus() {
     if (_disposed) {

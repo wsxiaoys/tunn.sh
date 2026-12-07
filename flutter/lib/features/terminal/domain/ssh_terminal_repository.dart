@@ -6,5 +6,6 @@ abstract interface class SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   });
 }

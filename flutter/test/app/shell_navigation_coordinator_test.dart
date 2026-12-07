@@ -34,7 +34,7 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () => popToRootCalls += 1,
       popToTerminalRoute: () {},
-      openTerminal: (_, {String? initialTabId}) async {},
+      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {},
       onTerminalTargetPrepared: () {},
     );
     addTearDown(coordinator.dispose);
@@ -84,7 +84,7 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () {},
       popToTerminalRoute: () {},
-      openTerminal: (node, {String? initialTabId}) async {
+      openTerminal: (node, {String? initialTabId, bool expectBlocked = false}) async {
         opened.add((node.name, initialTabId));
       },
       onTerminalTargetPrepared: () {},
@@ -133,7 +133,7 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () => popToRootCalls += 1,
       popToTerminalRoute: () {},
-      openTerminal: (_, {String? initialTabId}) async {
+      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {
         openedTerminal = true;
       },
       onTerminalTargetPrepared: () {},
@@ -198,7 +198,7 @@ void main() {
       isTerminalOpen: () => true,
       popToRoot: () => popToRootCalls += 1,
       popToTerminalRoute: () => popToTerminalCalls += 1,
-      openTerminal: (_, {String? initialTabId}) async {
+      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {
         openTerminalCalls += 1;
       },
       onTerminalTargetPrepared: () => preparedCallbacks += 1,
@@ -253,7 +253,7 @@ void main() {
       isTerminalOpen: () => false,
       popToRoot: () {},
       popToTerminalRoute: () {},
-      openTerminal: (_, {String? initialTabId}) async {},
+      openTerminal: (_, {String? initialTabId, bool expectBlocked = false}) async {},
       onTerminalTargetPrepared: () {},
       tabJumpTimeout: const Duration(milliseconds: 25),
     );

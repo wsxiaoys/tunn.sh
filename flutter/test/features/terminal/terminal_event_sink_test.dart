@@ -496,6 +496,7 @@ class _SingleSessionRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async => session;
 }
 
@@ -505,6 +506,7 @@ class _FailingRepository implements SshTerminalRepository {
     RoomTarget host, {
     required int columns,
     required int rows,
+    String? initialTabId,
   }) async {
     throw const AppFailure('Connection refused');
   }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:conduit/app/app_resume_coordinator.dart';
 import 'package:conduit/app/app_shell.dart';
@@ -38,13 +39,19 @@ import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/terminal_event.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
+
+void _logDiagEvent(TerminalEvent event) {
+  debugPrint('[diag] ${jsonEncode(event.toJson())}');
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -63,6 +70,9 @@ void main() {
   final kvStore = FileKvStore();
   final themeController = ThemeController(ThemePreferencesRepository(kvStore));
   final lockController = AppLockController(LocalAppAuthenticator());
+
+  const TerminalEventSink? diagEventSink = kDebugMode ? _logDiagEvent : null;
+  final latencyTracker = ResumeLatencyTracker(eventSink: diagEventSink);
 
   // The room-first client: an app-generated key in the Keychain, a live node
   // list from `ssh tunn.sh info --json`, and a two-hop terminal for each
@@ -88,6 +98,7 @@ void main() {
     pushService: MethodChannelPushService(),
     relayClient: NativePushRelayClient(),
     roomController: roomController,
+    latencyTracker: latencyTracker,
   );
   roomController.setOnUnpair(pushController.handleClearIdentity);
 
@@ -114,10 +125,13 @@ void main() {
 
   final terminalRepository = DartSshTerminalRepository(
     resolveBastionHost: resolveBastionHost,
+    eventSink: diagEventSink,
   );
   final workspaceController = TerminalWorkspaceController(
     terminalRepository,
-    ConnectivityPlusNetwork(),
+    connectivity: ConnectivityPlusNetwork(),
+    eventSink: diagEventSink,
+    latencyTracker: latencyTracker,
   );
   final sftpRepository = DartSshSftpRepository(
     resolveBastionHost: resolveBastionHost,
@@ -164,6 +178,7 @@ void main() {
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
       pushController: pushController,
+      latencyTracker: latencyTracker,
       netcheckProbe: netcheckProbe,
       pingProbe: pingProbe,
     ),
@@ -188,6 +203,7 @@ class TunnApp extends StatefulWidget {
     this.resetRelay,
     this.roomWatch,
     this.pushController,
+    this.latencyTracker,
     this.netcheckProbe,
     this.pingProbe,
     super.key,
@@ -234,6 +250,9 @@ class TunnApp extends StatefulWidget {
   /// Push registration, shared Keychain sync, and notification tap coordinator.
   final PushController? pushController;
 
+  /// Optional structured latency diagnostics tracker (`t0`–`t4`).
+  final ResumeLatencyTracker? latencyTracker;
+
   /// The local NAT/edge probe the Room info page runs.
   final NetcheckProbe? netcheckProbe;
 
@@ -257,6 +276,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       dialLibrary: widget.dialLibrary,
       resetRelay: widget.resetRelay,
       pushController: widget.pushController,
+      latencyTracker: widget.latencyTracker,
     );
     WidgetsBinding.instance.addObserver(this);
     widget.themeController.addListener(_syncTerminalPreferences);
@@ -278,6 +298,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       dialLibrary: widget.dialLibrary,
       resetRelay: widget.resetRelay,
       pushController: widget.pushController,
+      latencyTracker: widget.latencyTracker,
     );
   }
 
@@ -358,6 +379,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 roomWatch: widget.roomWatch,
                 resumeCoordinator: _resumeCoordinator,
                 pushController: widget.pushController,
+                latencyTracker: widget.latencyTracker,
                 netcheckProbe: widget.netcheckProbe,
                 pingProbe: widget.pingProbe,
                 relayHostKey: widget.roomController.relay.hostKey,
