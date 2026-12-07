@@ -11,6 +11,7 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
+import 'package:conduit/features/terminal/domain/compose_draft_store.dart';
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -79,6 +80,7 @@ class TerminalPage extends StatefulWidget {
     required this.workspace,
     required this.themeController,
     required this.sftpRepository,
+    this.draftStore,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
     super.key,
@@ -87,6 +89,7 @@ class TerminalPage extends StatefulWidget {
   final TerminalWorkspaceController workspace;
   final ThemeController themeController;
   final SftpRepository sftpRepository;
+  final ComposeDraftStore? draftStore;
   final TerminalUploadFilePicker? uploadFilePicker;
 
   /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
@@ -97,13 +100,21 @@ class TerminalPage extends StatefulWidget {
   State<TerminalPage> createState() => _TerminalPageState();
 }
 
-class _TerminalPageState extends State<TerminalPage> {
+class _TerminalPageState extends State<TerminalPage>
+    with WidgetsBindingObserver {
   final _focusNode = FocusNode();
   final _composeController = TextEditingController();
   final ScrollController _terminalScrollController = ScrollController();
   final ValueNotifier<int> _scrollToBottomSignal = ValueNotifier<int>(0);
+  late ComposeDraftStore _draftStore;
+  late bool _ownsDraftStore;
   TerminalSessionController? _focusedSession;
   String? _lastScopeKey;
+  String? _lastHostId;
+  String? _lastTabId;
+  String _lastComposeText = '';
+  bool _applyingDraft = false;
+  bool _hasEditedCurrentScope = false;
   TerminalSessionController? _lastSnapSession;
   int _lastSnapToBottomRevision = 0;
   // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
@@ -124,18 +135,92 @@ class _TerminalPageState extends State<TerminalPage> {
   // so stale in-flight SFTP stat lookups are discarded.
   int _tapResolutionGeneration = 0;
 
+  void _initDraftStore() {
+    final provided = widget.draftStore;
+    _ownsDraftStore = provided == null;
+    _draftStore = provided ?? ComposeDraftStore();
+  }
+
+  void _applyDraftText(String text) {
+    _applyingDraft = true;
+    try {
+      _lastComposeText = text;
+      _composeController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    } finally {
+      _applyingDraft = false;
+    }
+  }
+
+  Future<void> _hydrateInitialDrafts() async {
+    final store = _draftStore;
+    await store.load();
+    if (!mounted || !identical(store, _draftStore)) {
+      return;
+    }
+    final scopeKey = _lastScopeKey;
+    if (scopeKey == null || _hasEditedCurrentScope) {
+      return;
+    }
+    final saved = store.draftFor(scopeKey);
+    if (saved != null && saved != _composeController.text) {
+      _applyDraftText(saved);
+    }
+  }
+
+  void _handleComposeTextChanged() {
+    if (_applyingDraft) {
+      return;
+    }
+    final text = _composeController.text;
+    if (text == _lastComposeText) {
+      return;
+    }
+    _lastComposeText = text;
+    _hasEditedCurrentScope = true;
+    final scopeKey = _lastScopeKey;
+    if (scopeKey != null) {
+      _draftStore.setDraft(scopeKey, text);
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initDraftStore();
     unawaited(WakelockPlus.enable());
+    _composeController.addListener(_handleComposeTextChanged);
     _focusNode.addListener(_handleFocusNodeChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
+    final initial = widget.workspace.activeSession;
+    if (initial != null) {
+      _lastHostId = initial.host.id;
+      _lastTabId = initial.effectiveActiveTabId ?? '';
+      _lastScopeKey = _scopeKeyOf(initial);
+      if (_draftStore.isLoaded) {
+        final saved = _draftStore.draftFor(_lastScopeKey!);
+        if (saved != null) {
+          _applyDraftText(saved);
+        }
+      } else {
+        unawaited(_hydrateInitialDrafts());
+      }
+    } else if (!_draftStore.isLoaded) {
+      unawaited(_draftStore.load());
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final active = widget.workspace.activeSession;
       _focusedSession = active;
       _focusedSession?.notifyFocus();
-      _lastScopeKey = active == null ? null : _scopeKeyOf(active);
+      if (_lastScopeKey == null && active != null) {
+        _lastHostId = active.host.id;
+        _lastTabId = active.effectiveActiveTabId ?? '';
+        _lastScopeKey = _scopeKeyOf(active);
+      }
       if (active != null && _takePendingSnapToBottom(active)) {
         _snapTerminalToBottom();
       }
@@ -144,10 +229,57 @@ class _TerminalPageState extends State<TerminalPage> {
   }
 
   @override
+  void didUpdateWidget(covariant TerminalPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.workspace != widget.workspace) {
+      oldWidget.workspace.removeListener(_handleWorkspaceChanged);
+      widget.workspace.addListener(_handleWorkspaceChanged);
+      _handleWorkspaceChanged();
+    }
+    if (oldWidget.draftStore != widget.draftStore) {
+      _draftStore.flush().ignore();
+      if (_ownsDraftStore) {
+        _draftStore.dispose();
+      }
+      _initDraftStore();
+      _hasEditedCurrentScope = false;
+      final scopeKey = _lastScopeKey;
+      if (scopeKey != null) {
+        if (_draftStore.isLoaded) {
+          _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
+        } else {
+          unawaited(_hydrateInitialDrafts());
+        }
+      } else if (!_draftStore.isLoaded) {
+        unawaited(_draftStore.load());
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _draftStore.flush().ignore();
+      case AppLifecycleState.resumed:
+        break;
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(WakelockPlus.disable());
+    _composeController.removeListener(_handleComposeTextChanged);
     _focusNode.removeListener(_handleFocusNodeChanged);
     widget.workspace.removeListener(_handleWorkspaceChanged);
+    _draftStore.flush().ignore();
+    if (_ownsDraftStore) {
+      _draftStore.dispose();
+    }
     _focusedSession?.notifyBlur();
     _scrollToBottomSignal.dispose();
     _terminalScrollController.dispose();
@@ -191,7 +323,17 @@ class _TerminalPageState extends State<TerminalPage> {
 
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
-    if (active == null) return;
+    if (active == null) {
+      if (_lastScopeKey != null) {
+        _draftStore.flush().ignore();
+        _lastScopeKey = null;
+        _lastHostId = null;
+        _lastTabId = null;
+        _hasEditedCurrentScope = false;
+        _applyDraftText('');
+      }
+      return;
+    }
     final cwd = active.cwd;
     if (cwd != null && cwd.startsWith('/')) {
       final folderKey = '${active.host.id}:$cwd';
@@ -206,6 +348,8 @@ class _TerminalPageState extends State<TerminalPage> {
       }
     }
     final blocked = active.isActiveTabBlocked;
+    final nextHostId = active.host.id;
+    final nextTabId = active.effectiveActiveTabId ?? '';
     final scopeKey = _scopeKeyOf(active);
     if (_allowInputLineWhileBlocked &&
         (!blocked || scopeKey != _blockedScopeKey)) {
@@ -214,8 +358,49 @@ class _TerminalPageState extends State<TerminalPage> {
         _blockedScopeKey = null;
       });
     }
-    final scopeChanged = _lastScopeKey != null && scopeKey != _lastScopeKey;
-    _lastScopeKey = scopeKey;
+    final prevScopeKey = _lastScopeKey;
+    final prevHostId = _lastHostId;
+    final prevTabId = _lastTabId ?? '';
+    final scopeChanged = prevScopeKey != null && scopeKey != prevScopeKey;
+    if (prevScopeKey == null) {
+      _lastScopeKey = scopeKey;
+      _lastHostId = nextHostId;
+      _lastTabId = nextTabId;
+      _hasEditedCurrentScope = false;
+      if (_draftStore.isLoaded) {
+        _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
+      } else {
+        unawaited(_hydrateInitialDrafts());
+      }
+    } else if (scopeChanged) {
+      final isInitialHydration =
+          prevHostId == nextHostId && prevTabId.isEmpty && nextTabId.isNotEmpty;
+      _lastScopeKey = scopeKey;
+      _lastHostId = nextHostId;
+      _lastTabId = nextTabId;
+      if (isInitialHydration && _composeController.text.trim().isNotEmpty) {
+        final migrated = _draftStore.migrateDraft(
+          fromScopeKey: prevScopeKey,
+          toScopeKey: scopeKey,
+          liveText: _composeController.text,
+        );
+        if (migrated) {
+          _hasEditedCurrentScope = true;
+        } else {
+          _draftStore.setDraft(prevScopeKey, _composeController.text);
+          _hasEditedCurrentScope = false;
+          _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
+        }
+      } else {
+        if (isInitialHydration) {
+          _draftStore.removeDraft(prevScopeKey);
+        } else {
+          _draftStore.setDraft(prevScopeKey, _composeController.text);
+        }
+        _hasEditedCurrentScope = false;
+        _applyDraftText(_draftStore.draftFor(scopeKey) ?? '');
+      }
+    }
     if (scopeChanged || active != _focusedSession) {
       _tapResolutionGeneration += 1;
     }
@@ -777,6 +962,7 @@ class _TerminalPageState extends State<TerminalPage> {
           brightness: brightness,
           controller: _composeController,
           onSend: (line) {
+            _draftStore.deleteImmediately(_scopeKeyOf(activeSession)).ignore();
             // Send the line, then deliver Enter as a SEPARATE write a
             // short moment later. Some remote TUIs (e.g. Claude Code
             // and other Ink/readline apps) classify a single terminal
@@ -792,7 +978,10 @@ class _TerminalPageState extends State<TerminalPage> {
           },
           // Insert without Enter: raw text, no trailing CR, so it can
           // be completed before submitting (Web mobile's button).
-          onInsert: activeSession.sendText,
+          onInsert: (text) {
+            _draftStore.deleteImmediately(_scopeKeyOf(activeSession)).ignore();
+            activeSession.sendText(text);
+          },
           modifiersArmed: () =>
               activeSession.keyboard.ctrl ||
               activeSession.keyboard.alt,
