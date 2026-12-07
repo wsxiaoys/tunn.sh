@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:conduit/app/app_resume_coordinator.dart';
 import 'package:conduit/core/ssh/tunn_dial.dart';
@@ -13,9 +14,12 @@ import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:conduit/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
@@ -34,9 +38,10 @@ class _NoopWakelock extends WakelockPlusPlatformInterface {
 }
 
 class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
-  _ControllableAuxSession({this.state});
+  _ControllableAuxSession({this.state, this.route});
 
   TermState? state;
+  final ValueListenable<TunnelRoute?>? route;
   bool failTabActions = false;
   bool alive = true;
   int fetchCalls = 0;
@@ -45,15 +50,23 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
   int blurCalls = 0;
   final List<(TerminalTabAction, String?, String?, String?)> tabCalls = [];
   final Completer<void> _done = Completer<void>();
+  final StreamController<List<int>> _stdout =
+      StreamController<List<int>>.broadcast();
+
+  void emitStdout(String text) {
+    if (!_stdout.isClosed) {
+      _stdout.add(utf8.encode(text));
+    }
+  }
 
   @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
 
   @override
   bool get isAlive => alive && !_done.isCompleted;
 
   @override
-  Stream<List<int>> get stdout => const Stream.empty();
+  Stream<List<int>> get stdout => _stdout.stream;
 
   @override
   Stream<List<int>> get stderr => const Stream.empty();
@@ -70,6 +83,9 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
   @override
   Future<void> close() async {
     alive = false;
+    if (!_stdout.isClosed) {
+      await _stdout.close();
+    }
     if (!_done.isCompleted) {
       _done.complete();
     }
@@ -182,8 +198,10 @@ void main() {
 
         // Control channel returned null, so controller falls back to
         // deduplicated snapshot agents (2 unique tabs, active: false) and
-        // writes a one-shot degraded notice to the terminal buffer.
+        // surfaces the degraded state via overlay notice — NEVER writing into
+        // the live terminal VT buffer.
         expect(controller.isCtrlDegraded, isTrue);
+        expect(controller.showCtrlDegradedNotice, isTrue);
         expect(controller.isUsingSnapshotTabs, isTrue);
         expect(controller.hasMuxer, isTrue);
         expect(controller.tabs, hasLength(2));
@@ -192,7 +210,7 @@ void main() {
         expect(controller.activeTab, isNull);
         expect(
           _terminalText(controller.terminal),
-          contains('control channel unavailable'),
+          isNot(contains('control channel unavailable')),
         );
 
         final focusNode = FocusNode();
@@ -248,7 +266,7 @@ void main() {
         expect(find.byKey(terminalTabRowKey('pane-2')), findsOneWidget);
 
         // 1) Tap close while ctrl is down -> retries ctrl (resets backoff),
-        // stays in list, shows inline failure banner & terminal notice.
+        // stays in list, shows inline failure banner without writing to VT buffer.
         await tester.tap(find.byKey(terminalTabCloseKey('pane-2')));
         await tester.pumpAndSettle();
         expect(auxSession.resetBackoffCalls, greaterThanOrEqualTo(1));
@@ -264,11 +282,11 @@ void main() {
         expect(find.byKey(terminalTabRowKey('pane-2')), findsOneWidget);
         expect(
           _terminalText(controller.terminal),
-          contains('[close tab failed: control channel unavailable]'),
+          isNot(contains('[close tab failed')),
         );
 
         // 2) Tap select while ctrl is down -> closes sheet, retries ctrl,
-        // reports visible SnackBar & terminal notice.
+        // reports visible SnackBar without writing to VT buffer.
         await tester.tap(find.byKey(terminalTabRowKey('pane-1')));
         await tester.pumpAndSettle();
         expect(
@@ -281,7 +299,7 @@ void main() {
         );
         expect(
           _terminalText(controller.terminal),
-          contains('[tab switch failed: control channel unavailable]'),
+          isNot(contains('[tab switch failed')),
         );
 
         // Dismiss the SnackBar and reopen sheet to test New tab.
@@ -312,7 +330,11 @@ void main() {
         );
         expect(
           _terminalText(controller.terminal),
-          contains('[new tab failed: control channel unavailable]'),
+          isNot(contains('[new tab failed')),
+        );
+        expect(
+          _terminalText(controller.terminal),
+          isNot(contains('control channel unavailable')),
         );
       },
     );
@@ -374,6 +396,7 @@ void main() {
         await controller.connect();
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(controller.isUsingSnapshotTabs, isTrue);
+        expect(controller.showCtrlDegradedNotice, isTrue);
         expect(controller.tabs, hasLength(2));
 
         // Control channel recovers with live TermState -> authoritative.
@@ -391,6 +414,7 @@ void main() {
 
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.isCtrlDegraded, isFalse);
+        expect(controller.showCtrlDegradedNotice, isFalse);
         expect(controller.muxer, 'herdr');
         expect(controller.tabs, hasLength(3));
         expect(controller.activeTab?.id, 'pane-1');
@@ -405,7 +429,12 @@ void main() {
         expect(controller.tabs.map((t) => t.id), ['pane-1', 'pane-2', 'pane-3']);
         expect(controller.activeTab?.id, 'pane-1');
         expect(controller.isCtrlDegraded, isTrue);
+        expect(controller.showCtrlDegradedNotice, isTrue);
         expect(controller.tabActionFailure, isNotNull);
+        expect(
+          _terminalText(controller.terminal),
+          isNot(contains('control channel unavailable')),
+        );
       },
     );
 
@@ -447,6 +476,312 @@ void main() {
       expect(session.tabs, hasLength(1));
       expect(session.tabs.single.id, 'pane-1');
     });
+
+    testWidgets(
+      'ctrl degrade on live TUI shows TerminalCtrlDegradedNotice without touching VT buffer and clears on recovery',
+      (tester) async {
+        final previousWakelock = WakelockPlusPlatformInterface.instance;
+        WakelockPlusPlatformInterface.instance = _NoopWakelock();
+        addTearDown(
+          () => WakelockPlusPlatformInterface.instance = previousWakelock,
+        );
+
+        const liveState = TermState(
+          cwd: '/repo/app',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'claude', active: true),
+            TerminalTab(id: 'pane-2', title: 'shell'),
+          ],
+        );
+        final aux = _ControllableAuxSession(state: liveState);
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(aux),
+        );
+        addTearDown(workspace.dispose);
+        final session = workspace.open(buildHost('workstation-a'));
+
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+        addTearDown(theme.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: theme,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        // Simulate a full-screen TUI on the alternate screen buffer.
+        aux.emitStdout('\x1b[?1049h\x1b[2J\x1b[1;1HClaude Code TUI Screen');
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        final bufferBefore = _terminalText(session.terminal);
+        expect(bufferBefore, 'Claude Code TUI Screen');
+        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
+        expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
+
+        // Control channel degrades -> banner appears, VT buffer stays intact.
+        aux.state = null;
+        session.refreshState();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(
+          resolveTerminalOverlayState(session),
+          isA<TerminalOverlayCtrlDegradedBanner>().having(
+            (s) => s.usingSnapshotTabs,
+            'usingSnapshotTabs',
+            isFalse,
+          ),
+        );
+        expect(find.byType(TerminalCtrlDegradedNotice), findsOneWidget);
+        expect(find.text('Control channel unavailable'), findsOneWidget);
+        expect(
+          find.text(
+            'The shell keeps running; tab controls and status are retrying.',
+          ),
+          findsOneWidget,
+        );
+        expect(_terminalText(session.terminal), bufferBefore);
+
+        // Control channel recovers -> banner disappears automatically without switching tabs.
+        aux.state = liveState;
+        session.refreshState();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
+        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
+        expect(_terminalText(session.terminal), bufferBefore);
+      },
+    );
+
+    testWidgets(
+      'opening tab selector modal sheet hides TerminalCtrlDegradedNotice via TunnTransientBanner',
+      (tester) async {
+        final previousWakelock = WakelockPlusPlatformInterface.instance;
+        WakelockPlusPlatformInterface.instance = _NoopWakelock();
+        addTearDown(
+          () => WakelockPlusPlatformInterface.instance = previousWakelock,
+        );
+
+        final aux = _ControllableAuxSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(aux),
+        );
+        addTearDown(workspace.dispose);
+        workspace.syncRoomNodes(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: _sampleAgents,
+          ),
+        ]);
+        workspace.open(
+          buildHost('workstation-a').copyWith(
+            id: roomNodeHostId('workstation-a'),
+            name: 'workstation-a',
+          ),
+        );
+
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+        addTearDown(theme.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: theme,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(find.byType(TerminalCtrlDegradedNotice), findsOneWidget);
+        expect(
+          find.text(
+            'The shell keeps running; showing room snapshot for tabs while retrying.',
+          ),
+          findsOneWidget,
+        );
+
+        // Opening the tab selector modal sheet yields the background banner so
+        // only the sheet's own degraded banner is shown.
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
+        expect(find.byKey(terminalTabDegradedNoticeKey), findsOneWidget);
+        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'TerminalReconnectingNotice takes priority over TerminalCtrlDegradedNotice when linkReconnecting is true',
+      (tester) async {
+        final previousWakelock = WakelockPlusPlatformInterface.instance;
+        WakelockPlusPlatformInterface.instance = _NoopWakelock();
+        addTearDown(
+          () => WakelockPlusPlatformInterface.instance = previousWakelock,
+        );
+
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.relay,
+            rtt: Duration(milliseconds: 120),
+            link: TunnelLink.down,
+          ),
+        );
+        addTearDown(route.dispose);
+        final aux = _ControllableAuxSession(route: route);
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(aux),
+        );
+        addTearDown(workspace.dispose);
+        workspace.syncRoomNodes(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: _sampleAgents,
+          ),
+        ]);
+        final session = workspace.open(
+          buildHost('workstation-a').copyWith(
+            id: roomNodeHostId('workstation-a'),
+            name: 'workstation-a',
+          ),
+        );
+
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+        addTearDown(theme.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: theme,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(session.linkReconnecting, isTrue);
+        expect(session.showCtrlDegradedNotice, isTrue);
+        expect(
+          resolveTerminalOverlayState(session),
+          isA<TerminalOverlayReconnectingBanner>(),
+        );
+        expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
+        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'swiping TerminalTabSwipeDetector when ctrl is down shows SnackBar toast without writing to terminal buffer',
+      (tester) async {
+        final previousWakelock = WakelockPlusPlatformInterface.instance;
+        WakelockPlusPlatformInterface.instance = _NoopWakelock();
+        addTearDown(
+          () => WakelockPlusPlatformInterface.instance = previousWakelock,
+        );
+
+        final aux = _ControllableAuxSession(
+          state: const TermState(
+            cwd: '/repo/app',
+            muxer: 'herdr',
+            tabs: [
+              TerminalTab(id: 'pane-1', title: 'claude', active: true),
+              TerminalTab(id: 'pane-2', title: 'shell'),
+            ],
+          ),
+        );
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(aux),
+        );
+        addTearDown(workspace.dispose);
+        final session = workspace.open(buildHost('workstation-a'));
+
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+        addTearDown(theme.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: theme,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        aux.emitStdout('\x1b[?1049h\x1b[2J\x1b[1;1HTUI Intact');
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        // Degrade ctrl so swiping to the next tab fails.
+        aux.state = null;
+        aux.failTabActions = true;
+        session.refreshState();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        expect(session.isCtrlDegraded, isTrue);
+
+        await tester.fling(
+          find.byType(TerminalTabSwipeDetector),
+          const Offset(-200, 0),
+          1000,
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          aux.tabCalls.last,
+          (TerminalTabAction.select, 'pane-2', null, null),
+        );
+        expect(
+          find.text('Could not switch tab: control channel unavailable'),
+          findsOneWidget,
+        );
+        expect(_terminalText(session.terminal), 'TUI Intact');
+      },
+    );
   });
 
   group('Dynamic focus / blur signaling', () {
