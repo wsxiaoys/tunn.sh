@@ -151,17 +151,20 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 	// CAS rejects stale seq <= 2 on same epoch, and size cap rejects oversized blobs.
 	dirA := edgeA.nodes.(*redisDirectory)
 	heldNode := edgeA.node(f.room, nodeKey)
-	if dirA.setAgents(heldNode, 2, testBlob("stale2", "sig")) {
+	if dirA.setAgents(heldNode, 2, testBlob("stale2", "sig"), nil) {
 		t.Fatal("setAgents(seq=2) committed, want CAS reject")
 	}
-	if dirA.setAgents(heldNode, 1, testBlob("stale1", "sig")) {
+	if dirA.setAgents(heldNode, 1, testBlob("stale1", "sig"), nil) {
 		t.Fatal("setAgents(seq=1) committed, want CAS reject")
 	}
-	if dirA.setAgents(heldNode, 3, testBlob(strings.Repeat("X", proto.MaxAgentsBlobBytes+1), "sig")) {
+	if dirA.setAgents(heldNode, 3, testBlob(strings.Repeat("X", proto.MaxAgentsBlobBytes+1), "sig"), nil) {
 		t.Fatal("setAgents(oversized) committed, want size cap reject")
 	}
-	if dirA.setAgents(heldNode, 3, nil) {
+	if dirA.setAgents(heldNode, 3, nil, nil) {
 		t.Fatal("setAgents(nil) committed, want reject")
+	}
+	if dirA.setAgents(heldNode, 3, testBlob("bad-counts", "sig"), &proto.AgentCounts{Working: proto.MaxAgentsPerNode + 1}) {
+		t.Fatal("setAgents(invalid counts) committed, want reject")
 	}
 
 	// Refresh extends TTL (EXPIRE only, value untouched).
@@ -319,7 +322,7 @@ func TestRedisAgentsNoResurrectionAfterRemove(t *testing.T) {
 	// Simulate remove() having deleted tunn:node:<key> while an in-flight
 	// setAgents already passed the in-memory d.held check.
 	f.mr.Del(redisNodeKey(nodeKey))
-	if dirA.setAgents(heldNode, 5, blob) {
+	if dirA.setAgents(heldNode, 5, blob, nil) {
 		t.Fatal("setAgents committed after node lease was deleted (resurrected agents key)")
 	}
 	if f.mr.Exists(rkey) {
@@ -331,7 +334,7 @@ func TestRedisAgentsNoResurrectionAfterRemove(t *testing.T) {
 	if err := f.mr.Set(redisNodeKey(nodeKey), string(newerLease)); err != nil {
 		t.Fatal(err)
 	}
-	if dirA.setAgents(heldNode, 6, blob) {
+	if dirA.setAgents(heldNode, 6, blob, nil) {
 		t.Fatal("setAgents committed against a strictly newer lease epoch")
 	}
 	if f.mr.Exists(rkey) {

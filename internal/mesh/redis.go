@@ -285,6 +285,7 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		m.peers = interedge.NewPool(edgeID)
 		context.AfterFunc(ctx, m.peers.Close)
 	}
+	context.AfterFunc(ctx, m.Close)
 	go dir.run(ctx)
 	go dir.runPresenceResync(ctx)
 	go bus.run(ctx)

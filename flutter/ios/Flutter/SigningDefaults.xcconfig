@@ -11,10 +11,13 @@ TUNN_BUNDLE_ID = sh.tunn.ios-app
 // archive — required on a Mac with no Xcode account once the app carries a
 // capability (Push Notifications) the cached Xcode-managed profile does not
 // match. The defaults keep dev builds on Xcode automatic signing.
-// TUNN_NSE_CODE_SIGN_STYLE governs only the NotificationService extension: the
-// release script sets it to Manual only when it also supplies an NSE profile, so
+// TUNN_NSE_CODE_SIGN_STYLE governs only the NotificationService extension and
+// TUNN_LA_CODE_SIGN_STYLE governs only the TunnLiveActivity extension: the
+// release script sets each to Manual only when it also supplies its profile, so
 // an app-only release never forces Manual signing with an empty specifier.
 TUNN_CODE_SIGN_STYLE = Automatic
 TUNN_NSE_CODE_SIGN_STYLE = Automatic
+TUNN_LA_CODE_SIGN_STYLE = Automatic
 TUNN_APP_PROFILE_SPECIFIER =
 TUNN_NSE_PROFILE_SPECIFIER =
+TUNN_LA_PROFILE_SPECIFIER =

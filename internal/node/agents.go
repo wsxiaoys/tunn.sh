@@ -56,6 +56,7 @@ type agentObserver struct {
 	roomID     string
 	nodeName   string
 	recipients map[string]ed25519.PublicKey
+	liveCounts bool
 
 	connectCh chan struct{}
 
@@ -148,6 +149,24 @@ func (o *agentObserver) setRecipients(recipients map[string]ed25519.PublicKey) {
 	}
 }
 
+// setLiveCounts toggles whether outgoing TypeAgents messages include
+// desensitized AgentCounts. When toggled while a control stream is attached,
+// it nudges the publish loop so the relay immediately receives counts (or nil
+// counts when disabled).
+func (o *agentObserver) setLiveCounts(enabled bool) {
+	if o == nil {
+		return
+	}
+	o.ctrlMu.Lock()
+	changed := o.liveCounts != enabled
+	o.liveCounts = enabled
+	connected := o.ctrl != nil
+	o.ctrlMu.Unlock()
+	if changed && connected {
+		o.nudge()
+	}
+}
+
 func (o *agentObserver) nudge() {
 	select {
 	case o.connectCh <- struct{}{}:
@@ -175,15 +194,15 @@ func (o *agentObserver) control() *proto.Conn {
 	return o.ctrl
 }
 
-func (o *agentObserver) snapshotMeta() (*proto.Conn, string, string, map[string]ed25519.PublicKey) {
+func (o *agentObserver) snapshotMeta() (*proto.Conn, string, string, map[string]ed25519.PublicKey, bool) {
 	o.ctrlMu.Lock()
 	defer o.ctrlMu.Unlock()
 	if o.ctrl == nil {
-		return nil, "", "", nil
+		return nil, "", "", nil, false
 	}
 	cp := make(map[string]ed25519.PublicKey, len(o.recipients))
 	maps.Copy(cp, o.recipients)
-	return o.ctrl, o.roomID, o.nodeName, cp
+	return o.ctrl, o.roomID, o.nodeName, cp, o.liveCounts
 }
 
 // ed25519PubToX25519 delegates to proto.Ed25519PubToX25519.
@@ -382,14 +401,18 @@ func (o *agentObserver) serve(ctx context.Context) {
 	}
 
 	send := func(snap []proto.Agent) {
-		ctrl, roomID, _, recipients := o.snapshotMeta()
+		ctrl, roomID, _, recipients, liveCounts := o.snapshotMeta()
 		if ctrl == nil || len(o.hostPriv) != ed25519.PrivateKeySize {
 			return
 		}
 		if snap == nil {
 			snap = []proto.Agent{}
 		}
-		blob, ok, err := sealAgentsBlob(snap, o.hostPriv, roomID, recipients)
+		sanitized, ok := proto.SanitizeAgents(snap)
+		if !ok {
+			return
+		}
+		blob, ok, err := sealAgentsBlob(sanitized, o.hostPriv, roomID, recipients)
 		if err != nil {
 			if o.log != nil {
 				fmt.Fprintf(o.log, "tunn.sh: agents seal: %v\n", err)
@@ -399,11 +422,17 @@ func (o *agentObserver) serve(ctx context.Context) {
 		if !ok {
 			return
 		}
+		var counts *proto.AgentCounts
+		if liveCounts {
+			c := proto.CountAgents(sanitized)
+			counts = &c
+		}
 		o.seq++
 		if err := ctrl.Send(proto.Msg{
-			Type: proto.TypeAgents,
-			Seq:  o.seq,
-			Blob: blob,
+			Type:   proto.TypeAgents,
+			Seq:    o.seq,
+			Blob:   blob,
+			Counts: counts,
 		}); err != nil {
 			if o.log != nil {
 				fmt.Fprintf(o.log, "tunn.sh: agents publish: %v\n", err)

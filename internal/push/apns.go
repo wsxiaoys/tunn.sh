@@ -43,6 +43,63 @@ const (
 // its token has not changed.
 var ErrBadToken = errors.New("push: invalid or unregistered device token")
 
+// Live Activity / Live Status event kinds.
+const (
+	LiveEventStart  = "start"
+	LiveEventUpdate = "update"
+	LiveEventEnd    = "end"
+)
+
+// Endpoint token kinds, used by Sender to prune only the specific token field
+// that APNs/FCM rejected with ErrBadToken.
+const (
+	TokenKindDevice     = ""
+	TokenKindLiveStart  = "live_start"
+	TokenKindLiveUpdate = "live_update"
+)
+
+// LiveSummary is a desensitized room-level agent count update delivered via
+// APNs Live Activity pushes (iOS) or data-only FCM messages (Android).
+type LiveSummary struct {
+	Event        string
+	Working      int
+	Blocked      int
+	Error        int
+	Done         int
+	HighPriority bool
+	Timestamp    time.Time
+}
+
+func validLiveEvent(event string) bool {
+	switch event {
+	case LiveEventStart, LiveEventUpdate, LiveEventEnd:
+		return true
+	}
+	return false
+}
+
+// formatLiveSummaryBody renders desensitized count text for an APNs
+// liveactivity start alert banner (never includes tab titles, paths, or msgs).
+func formatLiveSummaryBody(s LiveSummary) string {
+	var parts []string
+	if s.Blocked > 0 {
+		parts = append(parts, fmt.Sprintf("%d blocked", s.Blocked))
+	}
+	if s.Error > 0 {
+		parts = append(parts, fmt.Sprintf("%d error", s.Error))
+	}
+	if s.Working > 0 {
+		parts = append(parts, fmt.Sprintf("%d working", s.Working))
+	}
+	if len(parts) == 0 {
+		if s.Done > 0 {
+			return "All done"
+		}
+		return "Agents active"
+	}
+	return strings.Join(parts, " · ")
+}
+
 // Endpoint identifies a target device and the node context needed to build the
 // push payload.
 type Endpoint struct {
@@ -50,16 +107,19 @@ type Endpoint struct {
 	Platform    string
 	Env         string
 	Token       string
+	TokenKind   string
 	Room        string
 	Node        string
 	HostEd25519 string
 }
 
-// Provider delivers one sealed alert envelope (already trimmed to ep.FP) or
-// host-signed alert dismissal to a single push endpoint.
+// Provider delivers one sealed alert envelope (already trimmed to ep.FP),
+// host-signed alert dismissal, or desensitized live summary to a single push
+// endpoint.
 type Provider interface {
 	Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error
 	Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) error
+	PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error
 }
 
 // Config configures the APNs HTTP/2 provider.
@@ -231,6 +291,30 @@ type apnsErrorResp struct {
 	Reason string `json:"reason"`
 }
 
+type apnsLivePayload struct {
+	APS apsLiveBody `json:"aps"`
+}
+
+type apsLiveBody struct {
+	Timestamp      int64               `json:"timestamp"`
+	Event          string              `json:"event"`
+	ContentState   apnsLiveContent     `json:"content-state"`
+	AttributesType string              `json:"attributes-type,omitempty"`
+	Attributes     *apnsLiveAttributes `json:"attributes,omitempty"`
+	StaleDate      int64               `json:"stale-date,omitempty"`
+	DismissalDate  int64               `json:"dismissal-date,omitempty"`
+	Alert          *apsAlert           `json:"alert,omitempty"`
+}
+
+type apnsLiveAttributes struct{}
+
+type apnsLiveContent struct {
+	Working int `json:"working"`
+	Blocked int `json:"blocked"`
+	Error   int `json:"error"`
+	Done    int `json:"done"`
+}
+
 // Push sends one sealed alert envelope to ep via APNs. The caller must have
 // already trimmed env.Keys to contain only ep.FP.
 func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
@@ -272,7 +356,7 @@ func (a *APNs) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) 
 	if err != nil {
 		return fmt.Errorf("push: marshal payload: %w", err)
 	}
-	return a.sendRequest(ctx, ep, "alert", "10", env.ID, body)
+	return a.sendRequest(ctx, ep, a.bundleID, "alert", "10", env.ID, body)
 }
 
 // Dismiss sends a silent background APNs push instructing the paired app to
@@ -305,10 +389,61 @@ func (a *APNs) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) 
 	if err != nil {
 		return fmt.Errorf("push: marshal dismiss payload: %w", err)
 	}
-	return a.sendRequest(ctx, ep, "background", "5", collapseID, body)
+	return a.sendRequest(ctx, ep, a.bundleID, "background", "5", collapseID, body)
 }
 
-func (a *APNs) sendRequest(ctx context.Context, ep Endpoint, pushType, priority, collapseID string, body []byte) error {
+// PushLive sends a desensitized Live Activity start, update, or end push to ep
+// via APNs HTTP/2 using the `.push-type.liveactivity` topic.
+func (a *APNs) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error {
+	if ep.FP == "" || ep.Token == "" {
+		return errors.New("push: endpoint missing fingerprint or token")
+	}
+	if !validLiveEvent(summary.Event) {
+		return fmt.Errorf("push: unsupported live event %q", summary.Event)
+	}
+	ts := summary.Timestamp
+	if ts.IsZero() {
+		ts = a.now()
+	}
+	ts = ts.UTC()
+
+	aps := apsLiveBody{
+		Timestamp: ts.Unix(),
+		Event:     summary.Event,
+		ContentState: apnsLiveContent{
+			Working: summary.Working,
+			Blocked: summary.Blocked,
+			Error:   summary.Error,
+			Done:    summary.Done,
+		},
+	}
+	switch summary.Event {
+	case LiveEventStart:
+		aps.AttributesType = "TunnAgentsAttributes"
+		aps.Attributes = &apnsLiveAttributes{}
+		aps.StaleDate = ts.Add(15 * time.Minute).Unix()
+		aps.Alert = &apsAlert{
+			Title: "tunn.sh",
+			Body:  formatLiveSummaryBody(summary),
+		}
+	case LiveEventUpdate:
+		aps.StaleDate = ts.Add(15 * time.Minute).Unix()
+	case LiveEventEnd:
+		aps.DismissalDate = ts.Add(90 * time.Second).Unix()
+	}
+
+	body, err := json.Marshal(apnsLivePayload{APS: aps})
+	if err != nil {
+		return fmt.Errorf("push: marshal live payload: %w", err)
+	}
+	priority := "5"
+	if summary.HighPriority || summary.Event == LiveEventStart || summary.Event == LiveEventEnd {
+		priority = "10"
+	}
+	return a.sendRequest(ctx, ep, a.bundleID+".push-type.liveactivity", "liveactivity", priority, "", body)
+}
+
+func (a *APNs) sendRequest(ctx context.Context, ep Endpoint, topic, pushType, priority, collapseID string, body []byte) error {
 	base, err := a.endpointBaseURL(ep.Env)
 	if err != nil {
 		return err
@@ -323,10 +458,12 @@ func (a *APNs) sendRequest(ctx context.Context, ep Endpoint, pushType, priority,
 		return fmt.Errorf("push: build request: %w", err)
 	}
 	req.Header.Set("authorization", "bearer "+jwt)
-	req.Header.Set("apns-topic", a.bundleID)
+	req.Header.Set("apns-topic", topic)
 	req.Header.Set("apns-push-type", pushType)
 	req.Header.Set("apns-priority", priority)
-	req.Header.Set("apns-collapse-id", collapseID)
+	if collapseID != "" {
+		req.Header.Set("apns-collapse-id", collapseID)
+	}
 	req.Header.Set("content-type", "application/json")
 
 	resp, err := a.client.Do(req)

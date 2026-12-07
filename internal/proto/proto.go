@@ -136,10 +136,15 @@ type Msg struct {
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.
 	AuthorizedKeys []string `json:"authorized_keys,omitempty"`
+	// LiveCounts is true when at least one paired app in the room has opted
+	// into Live Activity / Live Status summaries, instructing the node to
+	// attach desensitized AgentCounts on TypeAgents.
+	LiveCounts bool `json:"live_counts,omitempty"`
 
 	// agents (node → server live sealed agent snapshot and one-shot alerts)
 	Seq     uint64         `json:"seq,omitempty"`
 	Blob    *AgentsBlob    `json:"blob,omitempty"`
+	Counts  *AgentCounts   `json:"counts,omitempty"`
 	Alert   *AlertEnvelope `json:"alert,omitempty"`
 	Dismiss *AlertDismiss  `json:"dismiss,omitempty"`
 

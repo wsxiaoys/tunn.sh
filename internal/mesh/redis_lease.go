@@ -94,10 +94,11 @@ return 1
 
 // nodeAgentsRecord is the JSON value stored at tunn:node:<key>:agents.
 type nodeAgentsRecord struct {
-	Epoch     epoch             `json:"epoch"`
-	Seq       uint64            `json:"seq"`
-	UpdatedAt string            `json:"updated_at"`
-	Blob      *proto.AgentsBlob `json:"blob"`
+	Epoch     epoch              `json:"epoch"`
+	Seq       uint64             `json:"seq"`
+	UpdatedAt string             `json:"updated_at"`
+	Blob      *proto.AgentsBlob  `json:"blob"`
+	Counts    *proto.AgentCounts `json:"counts,omitempty"`
 }
 
 // heldNode is a node this edge holds and the epoch of its registration.
@@ -432,12 +433,13 @@ func (d *redisDirectory) run(ctx context.Context) {
 	}
 }
 
-// setAgents writes n's sealed agent blob to tunn:node:<key>:agents using a Lua
-// CAS on (epoch, seq) with EX 30. Blobs exceeding proto.MaxAgentsBlobBytes are
-// rejected. When the write commits it schedules a debounced payload-less
-// `agents` wake event on tunn:events.
-func (d *redisDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob) bool {
-	if !agentsBlobWithinCap(blob) {
+// setAgents writes n's sealed agent blob (and optional opt-in counts) to
+// tunn:node:<key>:agents using a Lua CAS on (epoch, seq) with EX 30. Blobs
+// exceeding proto.MaxAgentsBlobBytes or invalid counts are rejected. When the
+// write commits it schedules a debounced payload-less `agents` wake event on
+// tunn:events.
+func (d *redisDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, counts *proto.AgentCounts) bool {
+	if !agentsBlobWithinCap(blob) || (counts != nil && !counts.Valid()) {
 		return false
 	}
 	d.mu.Lock()
@@ -452,6 +454,7 @@ func (d *redisDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob) 
 		Seq:       seq,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 		Blob:      blob,
+		Counts:    counts.Clone(),
 	}
 	val, err := json.Marshal(rec)
 	if err != nil {
@@ -561,6 +564,48 @@ func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
 		}
 		if rec.Blob != nil {
 			out[keys[i]] = rec.Blob
+		}
+	}
+	return out
+}
+
+// agentCounts batch-reads opt-in desensitized AgentCounts from
+// tunn:node:<key>:agents for keys in one MGET round trip.
+func (d *redisDirectory) agentCounts(keys []string) map[string]proto.AgentCounts {
+	if len(keys) == 0 {
+		return nil
+	}
+	rkeys := make([]string, len(keys))
+	for i, k := range keys {
+		rkeys[i] = redisNodeAgentsKey(k)
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	vals, err := d.c.MGet(ctx, rkeys...).Result()
+	if err != nil {
+		log.Printf("mesh: redis: mget node agent counts: %v", err)
+		return nil
+	}
+	out := make(map[string]proto.AgentCounts, len(keys))
+	for i, v := range vals {
+		if v == nil {
+			continue
+		}
+		var raw []byte
+		switch s := v.(type) {
+		case string:
+			raw = []byte(s)
+		case []byte:
+			raw = s
+		default:
+			continue
+		}
+		var rec nodeAgentsRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			continue
+		}
+		if rec.Counts != nil && rec.Counts.Valid() {
+			out[keys[i]] = *rec.Counts
 		}
 	}
 	return out

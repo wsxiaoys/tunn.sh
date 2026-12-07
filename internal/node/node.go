@@ -565,9 +565,11 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	// on this stream; clear it when the connection ends.
 	direct.setControl(ctrl)
 	defer direct.setControl(nil)
-	// Inject room ID and authorized recipients BEFORE attaching the control
-	// stream so the initial sealed agent snapshot has both populated.
+	// Inject room ID, live-counts opt-in, and authorized recipients BEFORE
+	// attaching the control stream so the initial sealed agent snapshot has
+	// them populated.
 	srv.agents.setRoom(w.Room, w.Name)
+	srv.agents.setLiveCounts(w.LiveCounts)
 	srv.setKeys(w.AuthorizedKeys)
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
@@ -626,6 +628,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 			}
 			switch m.Type {
 			case proto.TypeKeys:
+				srv.agents.setLiveCounts(m.LiveCounts)
 				srv.setKeys(m.AuthorizedKeys)
 			case proto.TypeError:
 				fatal <- &FatalError{m.Error}

@@ -21,6 +21,7 @@ import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/push/data/method_channel_push_service.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
+import 'package:conduit/features/push/presentation/live_activity_controller.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/inbox_repository.dart';
@@ -85,6 +86,7 @@ void main() {
   // node. The relay is addressed as a bastion, so the existing bastion
   // machinery drives both hops.
   late final PushController pushController;
+  late final LiveActivityController liveActivityController;
   Future<void> handleClearIdentity(
     RoomIdentity? identity,
     RelayConfig relay,
@@ -92,7 +94,11 @@ void main() {
     try {
       await composeDraftStore.clear();
     } finally {
-      await pushController.handleClearIdentity(identity, relay);
+      try {
+        await liveActivityController.handleClearIdentity(identity, relay);
+      } finally {
+        await pushController.handleClearIdentity(identity, relay);
+      }
     }
   }
 
@@ -110,11 +116,19 @@ void main() {
     NativeRoomClient(),
     pairingClient: SocketPairingClient(),
   );
+  final pushService = MethodChannelPushService();
+  final pushRelayClient = NativePushRelayClient();
   pushController = PushController(
-    pushService: MethodChannelPushService(),
-    relayClient: NativePushRelayClient(),
+    pushService: pushService,
+    relayClient: pushRelayClient,
     roomController: roomController,
     latencyTracker: latencyTracker,
+  );
+  liveActivityController = LiveActivityController(
+    pushService: pushService,
+    relayClient: pushRelayClient,
+    roomController: roomController,
+    kvStore: kvStore,
   );
   roomController.setOnUnpair(handleClearIdentity);
 
@@ -174,6 +188,7 @@ void main() {
 
   unawaited(themeController.load());
   unawaited(composeDraftStore.load());
+  unawaited(liveActivityController.load());
   // Load the TeX math font and prime the Mermaid registry off the UI thread,
   // so the first reply with math or a diagram does not render cold.
   unawaited(MarkdownBuiltInRenderers.warmUp());
@@ -196,6 +211,7 @@ void main() {
       dialLibrary: dialLibrary,
       roomWatch: roomWatch,
       pushController: pushController,
+      liveActivityController: liveActivityController,
       latencyTracker: latencyTracker,
       netcheckProbe: netcheckProbe,
       pingProbe: pingProbe,
@@ -222,6 +238,7 @@ class TunnApp extends StatefulWidget {
     this.resetRelay,
     this.roomWatch,
     this.pushController,
+    this.liveActivityController,
     this.latencyTracker,
     this.netcheckProbe,
     this.pingProbe,
@@ -272,6 +289,9 @@ class TunnApp extends StatefulWidget {
   /// Push registration, shared Keychain sync, and notification tap coordinator.
   final PushController? pushController;
 
+  /// Opt-in Live Activity (iOS) / Live Status (Android) coordinator.
+  final LiveActivityController? liveActivityController;
+
   /// Optional structured latency diagnostics tracker (`t0`–`t4`).
   final ResumeLatencyTracker? latencyTracker;
 
@@ -298,6 +318,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       dialLibrary: widget.dialLibrary,
       resetRelay: widget.resetRelay,
       pushController: widget.pushController,
+      liveActivityController: widget.liveActivityController,
       latencyTracker: widget.latencyTracker,
     );
     WidgetsBinding.instance.addObserver(this);
@@ -320,6 +341,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
       dialLibrary: widget.dialLibrary,
       resetRelay: widget.resetRelay,
       pushController: widget.pushController,
+      liveActivityController: widget.liveActivityController,
       latencyTracker: widget.latencyTracker,
     );
   }
@@ -402,6 +424,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 roomWatch: widget.roomWatch,
                 resumeCoordinator: _resumeCoordinator,
                 pushController: widget.pushController,
+                liveActivityController: widget.liveActivityController,
                 latencyTracker: widget.latencyTracker,
                 netcheckProbe: widget.netcheckProbe,
                 pingProbe: widget.pingProbe,

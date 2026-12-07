@@ -27,6 +27,7 @@ class RoomPage extends StatelessWidget {
     required this.palette,
     required this.onOpenTerminal,
     required this.onOpenAppearance,
+    this.onOpenLiveActivity,
     required this.onOpenRoomInfo,
     required this.onLock,
     required this.onDisconnect,
@@ -55,6 +56,7 @@ class RoomPage extends StatelessWidget {
   final AppPalette palette;
   final OpenTerminalCallback onOpenTerminal;
   final VoidCallback onOpenAppearance;
+  final VoidCallback? onOpenLiveActivity;
 
   /// Opens the Room info page (netcheck + per-node ping). The room header
   /// card is its only entry.
@@ -81,6 +83,7 @@ class RoomPage extends StatelessWidget {
           controller: controller,
           hasOpenWork: hasOpenWork,
           onOpenAppearance: onOpenAppearance,
+          onOpenLiveActivity: onOpenLiveActivity,
           onLock: onLock,
           onDisconnect: onDisconnect,
           bodyOwnsInitialLoading: true,

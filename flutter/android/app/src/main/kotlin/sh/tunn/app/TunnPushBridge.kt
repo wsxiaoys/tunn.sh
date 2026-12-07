@@ -53,10 +53,13 @@ class TunnPushBridge(private val activity: Activity) {
     private var channel: MethodChannel? = null
     private var pendingInitialNotification: Map<String, Any>? = null
     private var initialNotificationConsumed = false
+    private var pendingInitialDeepLink: String? = null
+    private var initialDeepLinkConsumed = false
     private var pendingPermissionResult: MethodChannel.Result? = null
 
     fun register(flutterEngine: FlutterEngine) {
         TunnNotificationHelper.ensureChannel(appContext)
+        TunnNotificationHelper.ensureLiveChannel(appContext)
         val methodChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             CHANNEL_NAME,
@@ -78,6 +81,20 @@ class TunnPushBridge(private val activity: Activity) {
     }
 
     fun handleIntent(intent: Intent?) {
+        val deepLink = TunnNotificationHelper.extractDeepLink(intent)
+        if (deepLink != null) {
+            TunnNotificationHelper.clearDeepLinkExtras(intent)
+            val ch = channel
+            if (initialDeepLinkConsumed && ch != null) {
+                mainHandler.post {
+                    ch.invokeMethod("onDeepLink", deepLink)
+                }
+            } else {
+                pendingInitialDeepLink = deepLink
+            }
+            return
+        }
+
         val payload = TunnNotificationHelper.extractTapPayload(intent) ?: return
         TunnNotificationHelper.clearTapExtras(intent)
 
@@ -152,8 +169,67 @@ class TunnPushBridge(private val activity: Activity) {
             "reconcileDeliveredNotifications" -> reconcileDeliveredNotifications(call.arguments, result)
             "clearBadge" -> result.success(null)
             "openSettings" -> openSettings(result)
+            "isLiveActivitySupported" -> result.success(true)
+            "setLiveActivityEnabled" -> setLiveActivityEnabled(call.arguments, result)
+            "syncLiveActivity" -> syncLiveActivity(call.arguments, result)
+            "endLiveActivity" -> endLiveActivity(call.arguments, result)
+            "getInitialDeepLink" -> {
+                initialDeepLinkConsumed = true
+                val deepLink = pendingInitialDeepLink
+                pendingInitialDeepLink = null
+                result.success(deepLink)
+            }
             else -> result.notImplemented()
         }
+    }
+
+    private fun setLiveActivityEnabled(arguments: Any?, result: MethodChannel.Result) {
+        val args = arguments as? Map<*, *>
+        val enabled = args?.get("enabled") == true
+        pushKeyStore.setLiveActivityEnabled(enabled)
+        if (!enabled) {
+            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
+        }
+        result.success(null)
+    }
+
+    private fun syncLiveActivity(arguments: Any?, result: MethodChannel.Result) {
+        if (!pushKeyStore.isLiveActivityEnabled()) {
+            result.success(null)
+            return
+        }
+        val args = arguments as? Map<*, *>
+        val working = (args?.get("working") as? Number)?.toInt() ?: 0
+        val blocked = (args?.get("blocked") as? Number)?.toInt() ?: 0
+        val error = (args?.get("error") as? Number)?.toInt() ?: 0
+        val done = (args?.get("done") as? Number)?.toInt() ?: 0
+        TunnNotificationHelper.showLiveSummaryNotification(
+            context = appContext,
+            working = working,
+            blocked = blocked,
+            error = error,
+            done = done,
+            isEnd = false,
+        )
+        result.success(null)
+    }
+
+    private fun endLiveActivity(arguments: Any?, result: MethodChannel.Result) {
+        val args = arguments as? Map<*, *>
+        val dismissImmediately = args?.get("dismiss_immediately") == true
+        if (dismissImmediately || !pushKeyStore.isLiveActivityEnabled()) {
+            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
+        } else {
+            TunnNotificationHelper.showLiveSummaryNotification(
+                context = appContext,
+                working = 0,
+                blocked = 0,
+                error = 0,
+                done = 1,
+                isEnd = true,
+            )
+        }
+        result.success(null)
     }
 
     private fun requestPermission(result: MethodChannel.Result) {

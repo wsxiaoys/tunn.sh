@@ -18,7 +18,8 @@ set -eu
 # every case sets what it needs explicitly.
 for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_APP_ID \
 	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID \
-	TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID TUNN_IOS_UPLOADER \
+	TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID \
+	TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID TUNN_IOS_UPLOADER \
 	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL DRY_RUN \
 	FLUTTER XCRUN MAKE GIT UNAME PYTHON; do
 	unset "$v"
@@ -100,6 +101,7 @@ for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER
 	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID \
 	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID \
 	TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID \
+	TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID \
 	DRY_RUN altool itms; do
 	if grep -q "$v" "$work/help.out"; then ok "help documents $v"; else bad "help omits $v"; fi
 done
@@ -275,6 +277,11 @@ if grep -q "TUNN_NSE_CODE_SIGN_STYLE = Automatic" "$work/manual.out"; then
 else
 	bad "app-only DRY_RUN did not keep the NotificationService on automatic signing"
 fi
+if grep -q "TUNN_LA_CODE_SIGN_STYLE = Automatic" "$work/manual.out"; then
+	ok "app-only DRY_RUN keeps TunnLiveActivity on automatic signing"
+else
+	bad "app-only DRY_RUN did not keep TunnLiveActivity on automatic signing"
+fi
 want "--export-options-plist=$manual_plist" "passes the generated manual plist to flutter build ipa"
 if [ -f "$manual_plist" ]; then
 	ok "the manual ExportOptions.plist is generated at run time"
@@ -342,6 +349,57 @@ if grep -q "TUNN_NSE_CODE_SIGN_STYLE = Manual" "$work/manual-nse.out"; then
 else
 	bad "DRY_RUN did not set TUNN_NSE_CODE_SIGN_STYLE = Manual"
 fi
+if grep -q "TUNN_LA_CODE_SIGN_STYLE = Automatic" "$work/manual-nse.out"; then
+	ok "app+NSE DRY_RUN keeps TunnLiveActivity on automatic signing"
+else
+	bad "app+NSE DRY_RUN did not keep TunnLiveActivity on automatic signing"
+fi
+rm -f "$manual_plist"
+
+# --- 4e2b. triple-profile manual signing with TUNN_IOS_LA_PROFILE_NAME ------
+
+test_la_profile=test-la-app-store-profile
+if TUNN_TEST_LOG="$log" HOME="$home" \
+	TUNN_ASC_KEY_FILE="$keyfile" TUNN_ASC_KEY_ID="$keyid" TUNN_ASC_KEY_ISSUER="$issuer" \
+	TUNN_IOS_PROFILE_NAME="$test_profile" \
+	TUNN_IOS_NSE_PROFILE_NAME="$test_nse_profile" \
+	TUNN_IOS_LA_PROFILE_NAME="$test_la_profile" \
+	DRY_RUN=1 PATH="$bins:$PATH" \
+	sh "$script" > "$work/manual-triple.out" 2>&1; then
+	ok "DRY_RUN with TUNN_IOS_LA_PROFILE_NAME set exits 0"
+else
+	bad "DRY_RUN with TUNN_IOS_LA_PROFILE_NAME set exited non-zero"
+fi
+if python3 - "$manual_plist" "$bundle_id" "$test_profile" "$test_nse_profile" "$test_la_profile" <<'PY'
+import plistlib, sys
+path, bundle, app_profile, nse_profile, la_profile = sys.argv[1:6]
+doc = plistlib.load(open(path, "rb"))
+key = "provisioning" + "Profiles"
+want = {
+    bundle: app_profile,
+    bundle + ".NotificationService": nse_profile,
+    bundle + ".LiveActivity": la_profile,
+}
+if doc.get("signingStyle") != "manual":
+    raise SystemExit("signingStyle is %r" % doc.get("signingStyle"))
+if doc.get(key) != want:
+    raise SystemExit("mapping is %r, want %r" % (doc.get(key), want))
+PY
+then
+	ok "the triple-profile manual plist maps Runner, NotificationService, and LiveActivity"
+else
+	bad "the triple-profile manual plist does not carry all three profile mappings"
+fi
+if grep -q "TUNN_LA_PROFILE_SPECIFIER = $test_la_profile" "$work/manual-triple.out"; then
+	ok "DRY_RUN sets TUNN_LA_PROFILE_SPECIFIER when LiveActivity profile is given"
+else
+	bad "DRY_RUN did not set TUNN_LA_PROFILE_SPECIFIER"
+fi
+if grep -q "TUNN_LA_CODE_SIGN_STYLE = Manual" "$work/manual-triple.out"; then
+	ok "DRY_RUN sets TUNN_LA_CODE_SIGN_STYLE = Manual when LiveActivity profile is given"
+else
+	bad "DRY_RUN did not set TUNN_LA_CODE_SIGN_STYLE = Manual"
+fi
 rm -f "$manual_plist"
 
 # --- 4e3. automatic path leaves ReleaseSigning.xcconfig untouched -----------
@@ -376,6 +434,13 @@ else
 	bad "expected 2 CODE_SIGN_STYLE = \"\$(TUNN_NSE_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_nse_style"
 fi
 # shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_la_style=$(grep -cF 'CODE_SIGN_STYLE = "$(TUNN_LA_CODE_SIGN_STYLE)";' "$pbxproj" || true)
+if [ "$n_la_style" = 2 ]; then
+	ok "project.pbxproj has 2 CODE_SIGN_STYLE = \"\$(TUNN_LA_CODE_SIGN_STYLE)\" configs (TunnLiveActivity Release/Profile)"
+else
+	bad "expected 2 CODE_SIGN_STYLE = \"\$(TUNN_LA_CODE_SIGN_STYLE)\" entries in project.pbxproj, found $n_la_style"
+fi
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
 n_app_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_APP_PROFILE_SPECIFIER)";' "$pbxproj" || true)
 if [ "$n_app_spec" = 2 ]; then
 	ok "project.pbxproj has 2 PROVISIONING_PROFILE_SPECIFIER = \"\$(TUNN_APP_PROFILE_SPECIFIER)\" configs"
@@ -389,7 +454,15 @@ if [ "$n_nse_spec" = 2 ]; then
 else
 	bad "expected 2 TUNN_NSE_PROFILE_SPECIFIER entries in project.pbxproj, found $n_nse_spec"
 fi
-for k in TUNN_CODE_SIGN_STYLE TUNN_NSE_CODE_SIGN_STYLE TUNN_APP_PROFILE_SPECIFIER TUNN_NSE_PROFILE_SPECIFIER; do
+# shellcheck disable=SC2016 # $(TUNN_*) are Xcode build-setting references, not shell
+n_la_spec=$(grep -cF 'PROVISIONING_PROFILE_SPECIFIER = "$(TUNN_LA_PROFILE_SPECIFIER)";' "$pbxproj" || true)
+if [ "$n_la_spec" = 2 ]; then
+	ok "project.pbxproj has 2 PROVISIONING_PROFILE_SPECIFIER = \"\$(TUNN_LA_PROFILE_SPECIFIER)\" configs"
+else
+	bad "expected 2 TUNN_LA_PROFILE_SPECIFIER entries in project.pbxproj, found $n_la_spec"
+fi
+for k in TUNN_CODE_SIGN_STYLE TUNN_NSE_CODE_SIGN_STYLE TUNN_LA_CODE_SIGN_STYLE \
+	TUNN_APP_PROFILE_SPECIFIER TUNN_NSE_PROFILE_SPECIFIER TUNN_LA_PROFILE_SPECIFIER; do
 	if grep -qE "^[[:space:]]*${k}[[:space:]]*=" "$xcconfig_dir/SigningDefaults.xcconfig"; then
 		ok "SigningDefaults.xcconfig declares $k"
 	else

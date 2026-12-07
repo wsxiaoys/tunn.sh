@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/core/native/tunn_dial_library.dart';
 import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
+import 'package:conduit/features/push/presentation/live_activity_controller.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/resume_latency_tracker.dart';
@@ -38,6 +39,7 @@ class AppResumeCoordinator {
     this.dialLibrary,
     this.resetRelay,
     this.pushController,
+    this.liveActivityController,
     this.latencyTracker,
     AppLifecycleState? initialState,
   }) {
@@ -54,6 +56,7 @@ class AppResumeCoordinator {
   TunnDialBackend? dialLibrary;
   Future<void> Function()? resetRelay;
   PushController? pushController;
+  LiveActivityController? liveActivityController;
   ResumeLatencyTracker? latencyTracker;
 
   bool _wasBackgrounded = false;
@@ -77,6 +80,7 @@ class AppResumeCoordinator {
     TunnDialBackend? dialLibrary,
     Future<void> Function()? resetRelay,
     PushController? pushController,
+    LiveActivityController? liveActivityController,
     ResumeLatencyTracker? latencyTracker,
   }) {
     this.roomController = roomController;
@@ -85,6 +89,7 @@ class AppResumeCoordinator {
     this.dialLibrary = dialLibrary;
     this.resetRelay = resetRelay;
     this.pushController = pushController;
+    this.liveActivityController = liveActivityController;
     this.latencyTracker = latencyTracker;
   }
 
@@ -211,6 +216,10 @@ class AppResumeCoordinator {
     final push = pushController;
     if (push != null) {
       unawaited(push.handleForegroundResume());
+    }
+    final liveActivity = liveActivityController;
+    if (liveActivity != null) {
+      unawaited(liveActivity.handleForegroundResume());
     }
     _onResumedAfterReset?.call();
   }

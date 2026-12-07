@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -213,6 +214,7 @@ type fcmMessage struct {
 type fcmAndroidConfig struct {
 	Priority    string `json:"priority"`
 	CollapseKey string `json:"collapse_key,omitempty"`
+	TTL         string `json:"ttl,omitempty"`
 }
 
 type fcmData struct {
@@ -233,6 +235,17 @@ type fcmDismissData struct {
 	Room   string `json:"room"`
 	Node   string `json:"node"`
 	Sig    string `json:"sig"`
+}
+
+type fcmLiveData struct {
+	TunnV       string `json:"tunn_v"`
+	TunnKind    string `json:"tunn_kind"`
+	TunnEvent   string `json:"tunn_event"`
+	TunnWorking string `json:"tunn_working"`
+	TunnBlocked string `json:"tunn_blocked"`
+	TunnError   string `json:"tunn_error"`
+	TunnDone    string `json:"tunn_done"`
+	TunnTS      string `json:"tunn_ts"`
 }
 
 type fcmOAuthResp struct {
@@ -321,6 +334,61 @@ func (f *FCM) Dismiss(ctx context.Context, ep Endpoint, d *proto.AlertDismiss) e
 	})
 	if err != nil {
 		return fmt.Errorf("push: marshal FCM dismiss payload: %w", err)
+	}
+	return f.sendMessage(ctx, body)
+}
+
+// PushLive sends a desensitized data-only live summary update to ep via FCM
+// HTTP v1 so the paired Android app can render or clear its ongoing status
+// notification.
+func (f *FCM) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error {
+	if ep.FP == "" || ep.Token == "" {
+		return errors.New("push: endpoint missing fingerprint or token")
+	}
+	if !validLiveEvent(summary.Event) {
+		return fmt.Errorf("push: unsupported live event %q", summary.Event)
+	}
+	ts := summary.Timestamp
+	if ts.IsZero() {
+		ts = f.now()
+	}
+	ts = ts.UTC()
+
+	priority := "normal"
+	if summary.HighPriority || summary.Event == LiveEventEnd {
+		priority = "high"
+	}
+	event := LiveEventUpdate
+	if summary.Event == LiveEventEnd {
+		event = LiveEventEnd
+	}
+	collapseKey := ""
+	if ep.Room != "" {
+		collapseKey = "tunn_live_" + ep.Room
+	}
+
+	body, err := json.Marshal(fcmRequest{
+		Message: fcmMessage{
+			Token: ep.Token,
+			Android: fcmAndroidConfig{
+				Priority:    priority,
+				CollapseKey: collapseKey,
+				TTL:         "120s",
+			},
+			Data: fcmLiveData{
+				TunnV:       "1",
+				TunnKind:    "live_summary",
+				TunnEvent:   event,
+				TunnWorking: strconv.Itoa(summary.Working),
+				TunnBlocked: strconv.Itoa(summary.Blocked),
+				TunnError:   strconv.Itoa(summary.Error),
+				TunnDone:    strconv.Itoa(summary.Done),
+				TunnTS:      strconv.FormatInt(ts.Unix(), 10),
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("push: marshal FCM live payload: %w", err)
 	}
 	return f.sendMessage(ctx, body)
 }

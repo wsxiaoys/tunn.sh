@@ -25,6 +25,10 @@ class MethodChannelPushService implements PushService {
       StreamController<PushTapPayload>.broadcast();
   final StreamController<PushAlertDismissEvent> _dismissController =
       StreamController<PushAlertDismissEvent>.broadcast();
+  final StreamController<LiveActivityTokenEvent> _liveActivityTokenController =
+      StreamController<LiveActivityTokenEvent>.broadcast();
+  final StreamController<String> _deepLinkController =
+      StreamController<String>.broadcast();
   bool _disposed = false;
 
   @override
@@ -35,6 +39,13 @@ class MethodChannelPushService implements PushService {
 
   @override
   Stream<PushAlertDismissEvent> get onAlertDismiss => _dismissController.stream;
+
+  @override
+  Stream<LiveActivityTokenEvent> get onLiveActivityToken =>
+      _liveActivityTokenController.stream;
+
+  @override
+  Stream<String> get onDeepLink => _deepLinkController.stream;
 
   Future<Object?> _handleNativeCall(MethodCall call) async {
     if (_disposed) return null;
@@ -58,6 +69,21 @@ class MethodChannelPushService implements PushService {
           return true;
         }
         return false;
+      case 'onLiveActivityToken':
+        final event = LiveActivityTokenEvent.fromWire(call.arguments);
+        if (event != null && !_liveActivityTokenController.isClosed) {
+          _liveActivityTokenController.add(event);
+        }
+      case 'onDeepLink':
+        final raw = call.arguments;
+        final uri = raw is String
+            ? raw.trim()
+            : raw is Map && raw['url'] is String
+            ? (raw['url'] as String).trim()
+            : '';
+        if (uri.isNotEmpty && !_deepLinkController.isClosed) {
+          _deepLinkController.add(uri);
+        }
     }
     return null;
   }
@@ -249,6 +275,70 @@ class MethodChannelPushService implements PushService {
   }
 
   @override
+  Future<bool> isLiveActivitySupported() async {
+    try {
+      final supported = await _channel.invokeMethod<bool>(
+        'isLiveActivitySupported',
+      );
+      return supported == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> setLiveActivityEnabled(bool enabled) async {
+    try {
+      await _channel.invokeMethod<void>('setLiveActivityEnabled', {
+        'enabled': enabled,
+      });
+    } on MissingPluginException {
+      // No-op on unsupported platforms.
+    } on PlatformException {
+      // Non-fatal.
+    }
+  }
+
+  @override
+  Future<void> syncLiveActivity(LiveActivityCounts counts) async {
+    try {
+      await _channel.invokeMethod<void>('syncLiveActivity', counts.toWire());
+    } on MissingPluginException {
+      // No-op on unsupported platforms.
+    } on PlatformException {
+      // Non-fatal.
+    }
+  }
+
+  @override
+  Future<void> endLiveActivity({bool dismissImmediately = false}) async {
+    try {
+      await _channel.invokeMethod<void>('endLiveActivity', {
+        'dismiss_immediately': dismissImmediately,
+      });
+    } on MissingPluginException {
+      // No-op on unsupported platforms.
+    } on PlatformException {
+      // Non-fatal.
+    }
+  }
+
+  @override
+  Future<String?> getInitialDeepLink() async {
+    try {
+      final raw = await _channel.invokeMethod<String>('getInitialDeepLink');
+      final trimmed = raw?.trim();
+      return trimmed != null && trimmed.isNotEmpty ? trimmed : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
@@ -256,5 +346,7 @@ class MethodChannelPushService implements PushService {
     unawaited(_tokenController.close());
     unawaited(_tapController.close());
     unawaited(_dismissController.close());
+    unawaited(_liveActivityTokenController.close());
+    unawaited(_deepLinkController.close());
   }
 }

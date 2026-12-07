@@ -14,7 +14,23 @@ import UserNotifications
     // cold-launch notification taps are never dropped under SceneDelegate +
     // FlutterImplicitEngineDelegate.
     UNUserNotificationCenter.current().delegate = pushBridge
+    pushBridge.startLiveActivityObservers()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    if pushBridge.handleDeepLink(url) {
+      return true
+    }
+    return super.application(app, open: url, options: options)
+  }
+
+  func handleDeepLink(_ url: URL) {
+    _ = pushBridge.handleDeepLink(url)
   }
 
   override func application(
@@ -101,16 +117,71 @@ import UserNotifications
 /// - `drainDismissedAlerts()` -> `[[String: Any]]` (drains shared keychain dismissed queue)
 /// - `clearBadge()` -> `nil`
 /// - `openSettings()` -> `Bool`
+/// - `isLiveActivitySupported()` -> `Bool`
+/// - `setLiveActivityEnabled(args)` -> `nil`
+/// - `syncLiveActivity(args)` -> `nil`
+/// - `endLiveActivity(args)` -> `nil`
+/// - `getInitialDeepLink()` -> `String?`
 ///
 /// Native -> Dart callbacks:
 /// - `onToken({"token": String, "env": "sandbox"|"prod"})`
 /// - `onNotificationTap(payload)`
 /// - `onAlertDismiss({"id": String, "room": String, "node": String, "dismissed_at": String})`
+/// - `onLiveActivityToken({"kind": "start"|"update"|"clear_update", "token"?: String, "env": "sandbox"|"prod"})`
+/// - `onDeepLink("tunn://inbox")`
 private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
   private var channel: FlutterMethodChannel?
   private var cachedToken: String?
   private var pendingInitialNotification: [String: Any]?
   private var initialNotificationConsumed = false
+  private var pendingInitialDeepLink: String?
+  private var initialDeepLinkConsumed = false
+  private let liveActivityManager = TunnLiveActivityManager()
+
+  override init() {
+    super.init()
+    liveActivityManager.onTokenEvent = { [weak self] kind, token in
+      self?.emitLiveActivityToken(kind: kind, token: token)
+    }
+  }
+
+  func startLiveActivityObservers() {
+    liveActivityManager.startObserving()
+  }
+
+  @discardableResult
+  func handleDeepLink(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased(),
+          scheme == "tunn",
+          let host = url.host?.lowercased(),
+          host == "inbox"
+    else {
+      return false
+    }
+    let normalized = "tunn://inbox"
+    if initialDeepLinkConsumed, let channel = channel {
+      DispatchQueue.main.async {
+        channel.invokeMethod("onDeepLink", arguments: normalized)
+      }
+    } else {
+      pendingInitialDeepLink = normalized
+    }
+    return true
+  }
+
+  private func emitLiveActivityToken(kind: String, token: String?) {
+    guard let channel = channel else { return }
+    var payload: [String: Any] = [
+      "kind": kind,
+      "env": apnsEnvironment,
+    ]
+    if let token = token, !token.isEmpty {
+      payload["token"] = token
+    }
+    DispatchQueue.main.async {
+      channel.invokeMethod("onLiveActivityToken", arguments: payload)
+    }
+  }
 
   /// The APNs environment reported to Dart must always agree with the
   /// `aps-environment` entitlement Xcode signs: a sandbox token sent to the
@@ -313,6 +384,36 @@ private final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       clearBadge(result: result)
     case "openSettings":
       openSettings(result: result)
+    case "isLiveActivitySupported":
+      result(liveActivityManager.isSupported)
+    case "setLiveActivityEnabled":
+      let args = call.arguments as? [String: Any]
+      let enabled = (args?["enabled"] as? Bool) ?? false
+      liveActivityManager.setEnabled(enabled)
+      result(nil)
+    case "syncLiveActivity":
+      let args = call.arguments as? [String: Any]
+      let working = (args?["working"] as? NSNumber)?.intValue ?? 0
+      let blocked = (args?["blocked"] as? NSNumber)?.intValue ?? 0
+      let error = (args?["error"] as? NSNumber)?.intValue ?? 0
+      let done = (args?["done"] as? NSNumber)?.intValue ?? 0
+      liveActivityManager.sync(
+        working: working,
+        blocked: blocked,
+        error: error,
+        done: done
+      )
+      result(nil)
+    case "endLiveActivity":
+      let args = call.arguments as? [String: Any]
+      let dismissImmediately = (args?["dismiss_immediately"] as? Bool) ?? false
+      liveActivityManager.end(dismissImmediately: dismissImmediately)
+      result(nil)
+    case "getInitialDeepLink":
+      initialDeepLinkConsumed = true
+      let deepLink = pendingInitialDeepLink
+      pendingInitialDeepLink = nil
+      result(deepLink)
     default:
       result(FlutterMethodNotImplemented)
     }

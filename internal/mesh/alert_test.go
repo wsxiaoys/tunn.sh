@@ -22,18 +22,26 @@ type recordedDismiss struct {
 	dismiss *proto.AlertDismiss
 }
 
+type recordedLive struct {
+	ep      push.Endpoint
+	summary push.LiveSummary
+}
+
 type fakePushProvider struct {
 	mu           sync.Mutex
 	calls        []recordedPush
 	dismissCalls []recordedDismiss
+	liveCalls    []recordedLive
 	ch           chan recordedPush
 	dismissCh    chan recordedDismiss
+	liveCh       chan recordedLive
 }
 
 func newFakePushProvider() *fakePushProvider {
 	return &fakePushProvider{
 		ch:        make(chan recordedPush, 16),
 		dismissCh: make(chan recordedDismiss, 16),
+		liveCh:    make(chan recordedLive, 32),
 	}
 }
 
@@ -52,6 +60,15 @@ func (f *fakePushProvider) Dismiss(_ context.Context, ep push.Endpoint, d *proto
 	f.dismissCalls = append(f.dismissCalls, rec)
 	f.mu.Unlock()
 	f.dismissCh <- rec
+	return nil
+}
+
+func (f *fakePushProvider) PushLive(_ context.Context, ep push.Endpoint, summary push.LiveSummary) error {
+	rec := recordedLive{ep: ep, summary: summary}
+	f.mu.Lock()
+	f.liveCalls = append(f.liveCalls, rec)
+	f.mu.Unlock()
+	f.liveCh <- rec
 	return nil
 }
 

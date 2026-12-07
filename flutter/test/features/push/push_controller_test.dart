@@ -38,6 +38,8 @@ class FakePushService implements PushService {
       status: PushAuthorizationStatus.authorized,
     ),
     this.initialNotification,
+    this.initialDeepLink,
+    this.liveActivitySupported = true,
     List<DeliveredPushAlert>? deliveredAlerts,
     List<PushAlertDismissEvent>? dismissedAlerts,
   }) : queuedDeliveredAlerts = List<DeliveredPushAlert>.from(
@@ -50,6 +52,8 @@ class FakePushService implements PushService {
   PushStatus status;
   PushPermissionResult permissionResult;
   PushTapPayload? initialNotification;
+  String? initialDeepLink;
+  bool liveActivitySupported;
   List<DeliveredPushAlert> queuedDeliveredAlerts;
   List<PushAlertDismissEvent> queuedDismissedAlerts;
   bool syncShouldSucceed = true;
@@ -61,15 +65,23 @@ class FakePushService implements PushService {
       StreamController<PushTapPayload>.broadcast();
   final StreamController<PushAlertDismissEvent> dismissController =
       StreamController<PushAlertDismissEvent>.broadcast();
+  final StreamController<LiveActivityTokenEvent> liveActivityTokenController =
+      StreamController<LiveActivityTokenEvent>.broadcast();
+  final StreamController<String> deepLinkController =
+      StreamController<String>.broadcast();
 
   int requestPermissionCalls = 0;
   int getStatusCalls = 0;
   int getInitialNotificationCalls = 0;
+  int getInitialDeepLinkCalls = 0;
   int clearSharedKeychainCalls = 0;
   int clearBadgeCalls = 0;
   int openSettingsCalls = 0;
   int drainDeliveredAlertsCalls = 0;
   int drainDismissedAlertsCalls = 0;
+  final List<bool> liveActivityEnabledCalls = [];
+  final List<LiveActivityCounts> syncedLiveActivityCounts = [];
+  final List<bool> endedLiveActivities = [];
   final List<Map<String, Object?>> keychainSyncs = [];
   final List<Map<String, String?>> clearedDeliveries = [];
   final List<Map<String, Object?>> reconciledDeliveries = [];
@@ -82,6 +94,13 @@ class FakePushService implements PushService {
 
   @override
   Stream<PushAlertDismissEvent> get onAlertDismiss => dismissController.stream;
+
+  @override
+  Stream<LiveActivityTokenEvent> get onLiveActivityToken =>
+      liveActivityTokenController.stream;
+
+  @override
+  Stream<String> get onDeepLink => deepLinkController.stream;
 
   @override
   Future<PushPermissionResult> requestPermission() async {
@@ -177,10 +196,38 @@ class FakePushService implements PushService {
   }
 
   @override
+  Future<bool> isLiveActivitySupported() async => liveActivitySupported;
+
+  @override
+  Future<void> setLiveActivityEnabled(bool enabled) async {
+    liveActivityEnabledCalls.add(enabled);
+  }
+
+  @override
+  Future<void> syncLiveActivity(LiveActivityCounts counts) async {
+    syncedLiveActivityCounts.add(counts);
+  }
+
+  @override
+  Future<void> endLiveActivity({bool dismissImmediately = false}) async {
+    endedLiveActivities.add(dismissImmediately);
+  }
+
+  @override
+  Future<String?> getInitialDeepLink() async {
+    getInitialDeepLinkCalls += 1;
+    final pending = initialDeepLink;
+    initialDeepLink = null;
+    return pending;
+  }
+
+  @override
   void dispose() {
     unawaited(tokenController.close());
     unawaited(tapController.close());
     unawaited(dismissController.close());
+    unawaited(liveActivityTokenController.close());
+    unawaited(deepLinkController.close());
   }
 }
 

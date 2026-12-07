@@ -25,6 +25,7 @@ class BrowserHubPage extends StatefulWidget {
     required this.palette,
     required this.onOpenBrowser,
     required this.onOpenAppearance,
+    this.onOpenLiveActivity,
     required this.onLock,
     required this.onDisconnect,
     this.quickPorts = defaultBrowserPorts,
@@ -39,6 +40,7 @@ class BrowserHubPage extends StatefulWidget {
   final AppPalette palette;
   final VoidCallback onOpenBrowser;
   final VoidCallback onOpenAppearance;
+  final VoidCallback? onOpenLiveActivity;
   final VoidCallback onLock;
   final VoidCallback onDisconnect;
   final List<int> quickPorts;
@@ -145,6 +147,7 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
           controller: widget.roomController,
           hasOpenWork: widget.hasOpenWork,
           onOpenAppearance: widget.onOpenAppearance,
+          onOpenLiveActivity: widget.onOpenLiveActivity,
           onLock: widget.onLock,
           onDisconnect: widget.onDisconnect,
         ),

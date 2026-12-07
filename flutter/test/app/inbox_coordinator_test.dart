@@ -139,6 +139,18 @@ class _NoopPushRelayClient implements PushRelayClient {
     required RelayConfig relay,
     required RoomIdentity identity,
   }) async {}
+
+  @override
+  Future<void> registerLiveActivity({
+    required RoomIdentity identity,
+    required RelayConfig relay,
+    required bool enabled,
+    String? platform,
+    String? env,
+    String? startToken,
+    String? updateToken,
+    bool clearUpdateToken = false,
+  }) async {}
 }
 
 void main() {
