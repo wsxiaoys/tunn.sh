@@ -120,7 +120,9 @@ SSH session to the node's embedded SSH server; tunn.sh only ever carries bytes
 and never parses them. The node's QUIC certificate is pinned to the host key
 learned over authenticated signaling, and the direct link requires a one-time
 punch token, so neither a peer relay nor the central relay can decrypt the
-traffic or impersonate a node.
+traffic or impersonate a node. See the
+[Security & Threat Model](docs/security-model.md) for the full cryptographic
+design, metadata boundaries, and code map.
 
 ## License
 

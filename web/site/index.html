@@ -52,8 +52,6 @@ code { font: inherit; }
 .cmd span:last-child { user-select: all; -webkit-user-select: all; }
 footer { margin-top: 1.5rem; }
 footer .note + .note { margin-top: 0.25rem; }
-a { color: var(--muted); text-decoration: underline; text-underline-offset: 2px; }
-a:hover { color: var(--text); }
 @media (min-width: 50rem) {
   main { max-width: calc(80ch + 6rem); padding: 4rem 3rem; }
   footer { margin-top: 2rem; }
@@ -71,10 +69,7 @@ a:hover { color: var(--text); }
 <div class="row"><span class="note"># end-to-end encrypted — tunn.sh never sees your traffic</span><code class="cmd"><span class="ps">$ </span><span>ssh -J tunn.sh &lt;node&gt;</span></code></div>
 <div class="row"><span class="note"># or install ssh config + direct QUIC dialer</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh install | sh</span></code><code class="cmd"><span class="ps">$ </span><span>ssh &lt;node&gt;.tunn</span></code></div>
 </div>
-<footer>
-<p class="note"># no account, no signup — your SSH key is the identity</p>
-<p class="note"># <a href="https://github.com/wsxiaoys/tunn.sh">github.com/wsxiaoys/tunn.sh</a> · <a href="https://github.com/wsxiaoys/tunn.sh/blob/master/docs/guide.md">docs</a></p>
-</footer>
+<footer><p class="note"># no account, no signup — your SSH key is the identity</p></footer>
 </main>
 </body>
 </html>
