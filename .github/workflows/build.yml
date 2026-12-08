@@ -145,7 +145,7 @@ jobs:
         run: go vet ./...
       - name: go test -race (macos)
         if: needs.changes.outputs.go == 'true'
-        run: go test -race ./... -count=1
+        run: go test -race -p 2 ./... -count=1
       - name: build libtunn.dylib (cgo)
         if: needs.changes.outputs.go == 'true'
         run: CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libtunn.dylib ./cmd/libtunn

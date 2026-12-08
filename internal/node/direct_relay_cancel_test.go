@@ -342,7 +342,7 @@ func TestDialRelayAbortsFallbackConnOnCancel(t *testing.T) {
 	earlyTLS.ClientSessionCache = cache
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	conn, err := tr.DialEarly(ctx, addr, earlyTLS, &quic.Config{})
+	conn, err := tr.DialEarly(ctx, addr, earlyTLS, testQUICConfig())
 	if err != nil {
 		t.Fatalf("0-RTT dial: %v", err)
 	}

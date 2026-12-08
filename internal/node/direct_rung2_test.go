@@ -89,9 +89,9 @@ func quicDialErr(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, toke
 			return nil
 		},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tlsConf, &quic.Config{})
+	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tlsConf, testQUICConfig())
 	if err != nil {
 		_ = tr.Close()
 		_ = pc.Close()

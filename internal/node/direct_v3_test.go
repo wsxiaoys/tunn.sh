@@ -73,15 +73,22 @@ func loopbackPacketConn(t *testing.T) net.PacketConn {
 	return pc
 }
 
+// testQUICConfig returns a client QUIC config whose HandshakeIdleTimeout won't
+// preempt the test's context deadline (quic-go defaults to 5s when unset, which
+// can flake under -race + parallel package load on macOS CI runners).
+func testQUICConfig() *quic.Config {
+	return &quic.Config{HandshakeIdleTimeout: 15 * time.Second}
+}
+
 // dialDirect dials the node's QUIC listener over pc with the given TLS config.
 // It fails the test on a dial error and cleans the connection up; the caller
 // owns closing pc and tr.
 func dialDirect(t *testing.T, pc net.PacketConn, dl *directLink, tlsConf *tls.Config) (*quic.Conn, *quic.Transport) {
 	t.Helper()
 	tr := &quic.Transport{Conn: pc}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tlsConf, &quic.Config{})
+	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tlsConf, testQUICConfig())
 	if err != nil {
 		_ = tr.Close()
 		t.Fatalf("quic dial: %v", err)
@@ -98,9 +105,9 @@ func dialErr(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token st
 	t.Helper()
 	pc := loopbackPacketConn(t)
 	tr := &quic.Transport{Conn: pc}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, pinClientTLS(hostPriv, true, token, flags), &quic.Config{})
+	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, pinClientTLS(hostPriv, true, token, flags), testQUICConfig())
 	if err != nil {
 		_ = tr.Close()
 		_ = pc.Close()
@@ -257,9 +264,9 @@ func TestDirectV3ResumeDispatch(t *testing.T) {
 		mu.Unlock()
 		pc := loopbackPacketConn(t)
 		tr := &quic.Transport{Conn: pc}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, pinClientTLS(srv.hostPriv, true, tokens[i], proto.DirectFlagResume), &quic.Config{})
+		conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, pinClientTLS(srv.hostPriv, true, tokens[i], proto.DirectFlagResume), testQUICConfig())
 		if err != nil {
 			_ = tr.Close()
 			_ = pc.Close()
@@ -389,7 +396,7 @@ func TestDirectV3RejectsV2Caller(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
-	if _, err := tr.Dial(ctx, addr, pinClientTLS(srv.hostPriv, false, "", 0), &quic.Config{}); err == nil {
+	if _, err := tr.Dial(ctx, addr, pinClientTLS(srv.hostPriv, false, "", 0), testQUICConfig()); err == nil {
 		t.Fatal("legacy tunn-direct/2 caller was accepted")
 	}
 }
@@ -457,7 +464,7 @@ func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer dcancel()
 	t3 := time.Now()
-	conn3, err := tr.Dial(dctx, addr, clientTLS3(t, srv.hostPriv, "rtt-v3", 0), &quic.Config{})
+	conn3, err := tr.Dial(dctx, addr, clientTLS3(t, srv.hostPriv, "rtt-v3", 0), testQUICConfig())
 	if err != nil {
 		t.Fatalf("rung-3 dial: %v", err)
 	}
@@ -546,7 +553,7 @@ func TestDirectV30RTT(t *testing.T) {
 	// Warm: a plain 1-RTT rung-3 connect that receives the session ticket.
 	warmTLS := clientTLS3(t, srv.hostPriv, tokens[0], proto.DirectFlagDiag)
 	warmTLS.ClientSessionCache = cache
-	warm, err := tr.Dial(dctx, addr, warmTLS, &quic.Config{})
+	warm, err := tr.Dial(dctx, addr, warmTLS, testQUICConfig())
 	if err != nil {
 		t.Fatalf("warm dial: %v", err)
 	}
@@ -560,7 +567,7 @@ func TestDirectV30RTT(t *testing.T) {
 	earlyTLS := clientTLS3(t, srv.hostPriv, tokens[1], proto.DirectFlagDiag)
 	earlyTLS.ClientSessionCache = cache
 	t0 := time.Now()
-	conn, err := tr.DialEarly(dctx, addr, earlyTLS, &quic.Config{})
+	conn, err := tr.DialEarly(dctx, addr, earlyTLS, testQUICConfig())
 	if err != nil {
 		t.Fatalf("0-RTT dial: %v", err)
 	}
@@ -622,9 +629,9 @@ func warmTicket(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, srv *innerS
 	t.Helper()
 	tlsWarm := pinClientTLS(srv.hostPriv, true, token, proto.DirectFlagDiag)
 	tlsWarm.ClientSessionCache = cache
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := tr.Dial(ctx, addr, tlsWarm, &quic.Config{})
+	conn, err := tr.Dial(ctx, addr, tlsWarm, testQUICConfig())
 	if err != nil {
 		t.Fatalf("warm dial: %v", err)
 	}
@@ -648,16 +655,18 @@ func warmTicket(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, srv *innerS
 // stream was actually served (a dial + ping both succeed).
 func servedDiag(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, tlsConf *tls.Config, early bool) bool {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var (
 		conn *quic.Conn
 		err  error
 	)
 	if early {
-		conn, err = tr.DialEarly(ctx, addr, tlsConf, &quic.Config{Allow0RTT: true})
+		qconf := testQUICConfig()
+		qconf.Allow0RTT = true
+		conn, err = tr.DialEarly(ctx, addr, tlsConf, qconf)
 	} else {
-		conn, err = tr.Dial(ctx, addr, tlsConf, &quic.Config{})
+		conn, err = tr.Dial(ctx, addr, tlsConf, testQUICConfig())
 	}
 	if err != nil {
 		return false
@@ -764,9 +773,9 @@ func quicDial3(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token 
 	t.Helper()
 	pc := loopbackPacketConn(t)
 	tr := &quic.Transport{Conn: pc}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, clientTLS3(t, hostPriv, token, flags), &quic.Config{})
+	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, clientTLS3(t, hostPriv, token, flags), testQUICConfig())
 	if err != nil {
 		_ = tr.Close()
 		_ = pc.Close()
@@ -861,7 +870,7 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 	// Warm: a plain 1-RTT rung-3 relay leg that receives the session ticket.
 	warmTLS := clientTLS3(t, srv.hostPriv, "rl0warm", proto.DirectFlagResume)
 	warmTLS.ClientSessionCache = cache
-	warm, err := tr.Dial(ctx, addr, warmTLS, &quic.Config{})
+	warm, err := tr.Dial(ctx, addr, warmTLS, testQUICConfig())
 	if err != nil {
 		t.Fatalf("warm relay leg: %v", err)
 	}
@@ -877,7 +886,7 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 	// 0-RTT: a NEW relay token (new SNI) resumed from the cached ticket.
 	earlyTLS := clientTLS3(t, srv.hostPriv, "rl0early", proto.DirectFlagDiag)
 	earlyTLS.ClientSessionCache = cache
-	conn, err := tr.DialEarly(ctx, addr, earlyTLS, &quic.Config{})
+	conn, err := tr.DialEarly(ctx, addr, earlyTLS, testQUICConfig())
 	if err != nil {
 		t.Fatalf("0-RTT relay leg: %v", err)
 	}
