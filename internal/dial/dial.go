@@ -109,6 +109,10 @@ const (
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
 	stunGatherTimeout = 700 * time.Millisecond
+	// v6StunGrace caps how much longer IPv6 STUN may run after IPv4 STUN
+	// finishes on the caller connect path, so a blackholed IPv6 path never
+	// stalls IPv4 dials.
+	v6StunGrace = 150 * time.Millisecond
 	// punchSprayInterval paces the caller's punch probes at the node's WAN
 	// candidates while it tries to open its own NAT pinhole.
 	punchSprayInterval = 150 * time.Millisecond
@@ -229,6 +233,7 @@ type Config struct {
 	newSocket    func() (net.PacketConn, error)
 	learnPeer    func(ctx context.Context) (peer, error)
 	startRelayFn func(ctx context.Context, ch chan<- *winner)
+	hasPublicV6  func() bool
 	signal       *signalClient
 }
 
@@ -373,10 +378,11 @@ type runner struct {
 	// but drops QUIC handshake datagrams), so redial does not repeat the false
 	// win.
 	no0RTT atomic.Bool
-	// srflx is the caller's own server-reflexive mapping (nil when absent or
-	// symmetric), learned with the punch, so the peer-relay signaling can offer
-	// it to the server for ranking and to R for its punch spray.
-	srflx *proto.Candidate
+	// srflx and srflx6 are the caller's own server-reflexive mappings (IPv4 and
+	// IPv6), learned with the punch, so punch signaling and peer-relay signaling
+	// can offer them to the node / R for bidirectional punch spray.
+	srflx  *proto.Candidate
+	srflx6 *proto.Candidate
 }
 
 // directFlags is the flags byte this caller writes in a direct-link hello:

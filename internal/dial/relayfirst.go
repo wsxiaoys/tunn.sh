@@ -154,7 +154,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 	var prCh chan peerRelayResp
 	if peerRelay {
 		prCh = make(chan peerRelayResp, 1)
-		go r.signalPeerRelay(raceCtx, prCh, r.callerCandidates(r.srflx))
+		go r.signalPeerRelay(raceCtx, prCh, r.callerCandidates(r.srflx, r.srflx6))
 	}
 
 	if wantWan {

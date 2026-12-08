@@ -611,3 +611,115 @@ func TestValidNAT(t *testing.T) {
 		}
 	}
 }
+
+func startServeV6(t *testing.T, ctx context.Context) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() { _ = Serve(ctx, pc) }()
+	return pc.LocalAddr().(*net.UDPAddr)
+}
+
+func TestDetectNATDualLoopback(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	v4Primary := startServe(t, ctx)
+	v4Secondary := startServe(t, ctx)
+	v6Server := startServeV6(t, ctx)
+
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("listen dual-stack: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+
+	res, err := DetectNATDual(ctx, pc, v4Primary, v4Secondary, v6Server, 0)
+	if err != nil {
+		t.Fatalf("DetectNATDual: %v", err)
+	}
+	if res.V4.Class != NATCone {
+		t.Errorf("V4.Class = %q, want %q", res.V4.Class, NATCone)
+	}
+	if wantV4 := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port); res.V4.Mapped != wantV4 {
+		t.Errorf("V4.Mapped = %v, want %v", res.V4.Mapped, wantV4)
+	}
+	if wantV6 := netip.AddrPortFrom(netip.MustParseAddr("::1"), port); res.V6 != wantV6 {
+		t.Errorf("V6 = %v, want %v", res.V6, wantV6)
+	}
+	if res.V6RTT <= 0 {
+		t.Errorf("V6RTT = %v, want > 0", res.V6RTT)
+	}
+}
+
+func TestDetectNATDualBlackholedV6Grace(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	v4Primary := startServe(t, ctx)
+	v4Secondary := startServe(t, ctx)
+
+	v6BlackholePC, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = v6BlackholePC.Close() })
+	v6Blackhole := v6BlackholePC.LocalAddr().(*net.UDPAddr)
+
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("listen dual-stack: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	// Client retry budget is 3 * 1s = 3s, while v6Grace is 80ms: DetectNATDual
+	// must return shortly after IPv4 finishes + 80ms grace, never waiting 3s.
+	c := client{timeout: time.Second, retries: 3}
+	start := time.Now()
+	res, err := c.detectNATDual(ctx, pc, v4Primary, v4Secondary, v6Blackhole, 80*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("detectNATDual: %v", err)
+	}
+	if res.V4.Class != NATCone {
+		t.Errorf("V4.Class = %q, want %q", res.V4.Class, NATCone)
+	}
+	if res.V6.IsValid() {
+		t.Errorf("V6 = %v, want invalid for blackholed IPv6 server", res.V6)
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Errorf("detectNATDual took %v, want well under 600ms (v6Grace=80ms)", elapsed)
+	}
+}
+
+func TestResolveDual(t *testing.T) {
+	t.Parallel()
+	v4p, v4s, v6, err := ResolveDual("192.0.2.10:3478", "[2001:db8::10]:3478", true)
+	if err != nil {
+		t.Fatalf("ResolveDual: %v", err)
+	}
+	if v4p == nil || v4p.String() != "192.0.2.10:3478" {
+		t.Errorf("v4p = %v, want 192.0.2.10:3478", v4p)
+	}
+	if v4s != nil {
+		t.Errorf("v4s = %v, want nil for IPv6-only secondary", v4s)
+	}
+	if v6 == nil || v6.String() != "[2001:db8::10]:3478" {
+		t.Errorf("v6 = %v, want [2001:db8::10]:3478 (fallback to secondary)", v6)
+	}
+
+	// When wantV6 is false, IPv6 is never resolved.
+	v4p2, _, v62, err := ResolveDual("192.0.2.10:3478", "[2001:db8::10]:3478", false)
+	if err != nil {
+		t.Fatalf("ResolveDual(wantV6=false): %v", err)
+	}
+	if v4p2 == nil || v62 != nil {
+		t.Errorf("got v4p=%v v6=%v, want v4p non-nil and v6 nil", v4p2, v62)
+	}
+}

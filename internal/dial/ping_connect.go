@@ -71,30 +71,41 @@ func (p *pinger) readNonQUIC(ctx context.Context) {
 	}
 }
 
-// gatherNAT classifies the caller's NAT and, when its mapping is usable, returns
-// its srflx candidate. A disabled or failing STUN returns a best-effort class
-// and no srflx (the LAN route is unaffected).
-func (p *pinger) gatherNAT(ctx context.Context) (string, *proto.Candidate) {
+func (p *pinger) hasPublicIPv6() bool {
+	if p.cfg.hasPublicV6 != nil {
+		return p.cfg.hasPublicV6()
+	}
+	return netiface.HasPublicIPv6(netiface.List())
+}
+
+// gatherNAT classifies the caller's IPv4 NAT and, when usable mappings are
+// learned, returns its IPv4 and IPv6 srflx candidates. A disabled or failing
+// STUN returns a best-effort class and no srflx (the LAN route is unaffected).
+func (p *pinger) gatherNAT(ctx context.Context) (string, *proto.Candidate, *proto.Candidate) {
 	primary := p.stunServer(p.cfg.StunPrimary, "TUNN_STUN")
 	if disabledStun(primary) {
-		return stun.NATDisabled, nil
+		return stun.NATDisabled, nil, nil
 	}
 	secondary := p.stunServer(p.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
-	paddr, saddr, err := resolveUDPPair(primary, secondary)
+	v4p, v4s, v6s, err := stun.ResolveDual(primary, secondary, p.hasPublicIPv6())
 	if err != nil {
-		return stun.NATUnknown, nil
+		return stun.NATUnknown, nil, nil
 	}
 	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
 	defer cancel()
-	nat, err := stun.DetectNAT(sctx, p.stunPC, paddr, saddr)
+	dual, err := stun.DetectNATDual(sctx, p.stunPC, v4p, v4s, v6s, v6StunGrace)
 	if err != nil {
-		return stun.NATStunTimeout, nil
+		return stun.NATStunTimeout, nil, nil
 	}
 	var srflx *proto.Candidate
-	if nat.Mapped.IsValid() && nat.Class != stun.NATSymmetric {
-		srflx = &proto.Candidate{Type: "srflx", Host: nat.Mapped.Addr().String(), Port: int(nat.Mapped.Port())}
+	if dual.V4.Mapped.IsValid() && dual.V4.Class != stun.NATSymmetric {
+		srflx = &proto.Candidate{Type: "srflx", Host: dual.V4.Mapped.Addr().String(), Port: int(dual.V4.Mapped.Port())}
 	}
-	return nat.Class, srflx
+	class := dual.V4.Class
+	if class == "" {
+		class = stun.NATUnknown
+	}
+	return class, srflx, v6Candidate(dual.V6)
 }
 
 // stunServer resolves one STUN server: the explicit value, else the environment
@@ -107,7 +118,8 @@ func (p *pinger) stunServer(explicit, env string) string {
 }
 
 // callerCandidates is the set the caller offers the node and the relay: its
-// srflx (when known) and its host addresses, all on the shared socket's port.
+// srflx mappings (IPv4 and IPv6, when known) and its host addresses, all on
+// the shared socket's port, deduplicated by (Host, Port).
 func (p *pinger) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 	port := 0
 	if ua, ok := p.pc.LocalAddr().(*net.UDPAddr); ok {
@@ -117,10 +129,13 @@ func (p *pinger) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 	if srflx != nil {
 		out = append(out, *srflx)
 	}
+	if p.srflx6 != nil {
+		out = append(out, *p.srflx6)
+	}
 	for _, a := range netiface.List() {
 		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
 	}
-	return out
+	return dedupeCandidates(out)
 }
 
 // punched is one punch exchange's result: the node's candidates, the one-time

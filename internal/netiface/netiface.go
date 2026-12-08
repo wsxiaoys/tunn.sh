@@ -111,6 +111,19 @@ func IsPublic(ip netip.Addr) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgNat(ip)
 }
 
+// HasPublicIPv6 reports whether addrs contains at least one globally routable
+// public unicast IPv6 address (excluding ULA, link-local, loopback, and
+// 4-in-6 mapped IPv4 addresses).
+func HasPublicIPv6(addrs []Addr) bool {
+	for _, a := range addrs {
+		ip := a.IP.Unmap()
+		if ip.Is6() && IsPublic(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func usableAddr(ip netip.Addr, allowCGNAT bool) bool {
 	if !ip.IsValid() {
 		return false

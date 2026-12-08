@@ -590,6 +590,99 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 	}
 }
 
+// TestDualStackIPv6STUNAndBidirectionalFirewallPunch proves dual-stack IPv6
+// STUN discovery and bidirectional IPv6 punch spray across two strict IPv6
+// stateful firewalls: both caller and node sit behind IPv4 symmetric NAT AND
+// drop unsolicited inbound IPv6 datagrams. The caller discovers its IPv6 srflx
+// via gatherStunDual, includes it in callerCandidates, and both ends punch
+// through their IPv6 stateful firewalls to complete a direct-wan QUIC session.
+func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(44)
+	v4Stun := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
+	v6Stun := w.STUN(netip.MustParseAddr("2001:db8:ffff::1"))
+
+	key := testHostKey(t)
+	callerEP := w.Add("caller-fw6", natlab.Symmetric)
+	callerV6 := callerEP.EnableIPv6(true) // strict IPv6 stateful firewall
+	defer callerEP.Close()
+
+	nodeEP := w.Add("node-fw6", natlab.Symmetric)
+	nodeV6 := nodeEP.EnableIPv6(true) // strict IPv6 stateful firewall
+	defer nodeEP.Close()
+
+	// Verify gatherStunDual discovers the caller's IPv6 srflx and includes it
+	// in callerCandidates (for PunchReq).
+	probeEP := w.Add("caller-probe", natlab.Symmetric)
+	probeV6 := probeEP.EnableIPv6(true)
+	defer probeEP.Close()
+	r := stunRunnerOn(t, probeEP, v4Stun.String(), v6Stun.String())
+	r.cfg.hasPublicV6 = func() bool { return true }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, srflx6, _ := r.gatherStunDual(ctx)
+	if srflx6 == nil || srflx6.Type != "srflx" || srflx6.Host != probeV6.Addr().String() || srflx6.Port != int(probeV6.Port()) {
+		t.Fatalf("gatherStunDual srflx6 = %+v, want srflx %s", srflx6, probeV6)
+	}
+	foundV6 := false
+	for _, c := range r.callerCandidates(nil, srflx6) {
+		if c == *srflx6 {
+			foundV6 = true
+			break
+		}
+	}
+	if !foundV6 {
+		t.Fatalf("callerCandidates did not include srflx6 %+v", srflx6)
+	}
+
+	// Bidirectional IPv6 firewall punch: node sprays at caller's IPv6 srflx
+	// (learned from PunchReq.Candidates), while caller sprays + dials node's
+	// IPv6 srflx. Neither side admits unsolicited IPv6, so both must open
+	// pinholes for the QUIC handshake to succeed.
+	_ = startSim(t, key, "", nodeEP, []*net.UDPAddr{natAddr(callerV6)}, echoBackend)
+
+	var (
+		mu         sync.Mutex
+		routeKinds []string
+		out        strings.Builder
+	)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel2()
+	err := Run(ctx2, Config{
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		CacheDir:    t.TempDir(),
+		StunPrimary: v4Stun.String(), StunSecondary: v6Stun.String(),
+		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
+		Stdin: strings.NewReader("fw6\n"), Stdout: &out, Log: io.Discard,
+		hasPublicV6: func() bool { return true },
+		OnRoute: func(rt Route) {
+			mu.Lock()
+			routeKinds = append(routeKinds, rt.Kind)
+			mu.Unlock()
+		},
+		newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				wan:     false,
+				hostPub: key.Public().(ed25519.PublicKey),
+				cands:   []proto.Candidate{candOf("srflx", nodeV6)},
+			}, nil
+		},
+		startRelayFn: func(context.Context, chan<- *winner) {},
+	})
+	if err != nil {
+		t.Fatalf("Run over dual IPv6 stateful firewalls: %v", err)
+	}
+	if out.String() != "fw6\n" {
+		t.Fatalf("echo = %q, want %q", out.String(), "fw6\n")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(routeKinds) == 0 || routeKinds[0] != "direct-wan" {
+		t.Fatalf("route kinds = %v, want first kind %q", routeKinds, "direct-wan")
+	}
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 // stunRunnerOn wires a runner's STUN client onto a natlab endpoint, so
