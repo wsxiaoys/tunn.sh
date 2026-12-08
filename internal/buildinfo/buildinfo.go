@@ -1,0 +1,80 @@
+// Package buildinfo formats the binary identification line reported by
+// `tunn version` and `tunn.sh --version`.
+package buildinfo
+
+import (
+	"fmt"
+	"runtime"
+	"runtime/debug"
+	"strings"
+)
+
+// Revision optionally overrides the VCS revision stamped by the Go toolchain.
+// Set via -ldflags "-X tunn.sh/internal/buildinfo.Revision=<rev>" for builds
+// run outside a git checkout (for example, source tarballs).
+var Revision string
+
+// shortRevLen matches the 12-character hex prefix used by Go pseudo-versions
+// and elsewhere in the repo.
+const shortRevLen = 12
+
+// String returns "<name> <goos>/<goarch>" or, when build revision metadata is
+// available, "<name> <goos>/<goarch> (<rev>[-dirty])".
+func String(name string) string {
+	bi, _ := debug.ReadBuildInfo()
+	return format(name, runtime.GOOS, runtime.GOARCH, Revision, bi)
+}
+
+func format(name, goos, goarch, override string, bi *debug.BuildInfo) string {
+	base := fmt.Sprintf("%s %s/%s", name, goos, goarch)
+	rev := revision(override, bi)
+	if rev == "" {
+		return base
+	}
+	return fmt.Sprintf("%s (%s)", base, rev)
+}
+
+func revision(override string, bi *debug.BuildInfo) string {
+	if s := shortRev(override); s != "" {
+		return s
+	}
+	if bi == nil {
+		return ""
+	}
+	var vcsRev string
+	var dirty bool
+	for _, setting := range bi.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			vcsRev = setting.Value
+		case "vcs.modified":
+			dirty = setting.Value == "true"
+		}
+	}
+	rev := shortRev(vcsRev)
+	if rev == "" {
+		return ""
+	}
+	if dirty {
+		return rev + "-dirty"
+	}
+	return rev
+}
+
+func shortRev(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > shortRevLen && isHex(s) {
+		return s[:shortRevLen]
+	}
+	return s
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}

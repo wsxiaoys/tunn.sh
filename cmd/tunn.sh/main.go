@@ -18,11 +18,15 @@ import (
 	"strings"
 	"syscall"
 
+	"tunn.sh/internal/buildinfo"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/server"
 )
 
-var errUsage = errors.New("usage")
+var (
+	errUsage   = errors.New("usage")
+	errVersion = errors.New("version")
+)
 
 func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (server.Config, error) {
 	fs := flag.NewFlagSet("tunn.sh", flag.ContinueOnError)
@@ -40,8 +44,8 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		appURL      = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
 		appUpstream = fs.String("app-upstream", "", `HTTP(S) upstream origin for /app, /pair, and /.well-known app links on tunn.sh ("" = off)`)
 		relayURL    = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
-		webOrigins = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
-		webIP      = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
+		webOrigins  = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
+		webIP       = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
 
 		edgeAddr   = fs.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = fs.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)
@@ -49,14 +53,20 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		stunAddr = fs.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "203.0.113.7:3478" ("" = off)`)
 
 		sessionRate = fs.Int("session-rate", mesh.DefaultSessionRate, fmt.Sprintf("bytes per second each session to a node (ssh -J) may move, both directions together, after its first %d bytes (0 = no limit)", mesh.DefaultSessionBurst))
+		showVersion = fs.Bool("version", false, "print build version and exit")
 	)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: tunn.sh (--rooms DIR | TUNN_REDIS_URL) (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
+		fmt.Fprintln(stderr, "       tunn.sh --version")
 		fmt.Fprintln(stderr)
 		fs.VisitAll(func(f *flag.Flag) {
 			name, usage := flag.UnquoteUsage(f)
-			fmt.Fprintf(stderr, "  --%s %s\n    \t%s", f.Name, name, usage)
-			if f.DefValue != "" {
+			fmt.Fprintf(stderr, "  --%s", f.Name)
+			if name != "" {
+				fmt.Fprintf(stderr, " %s", name)
+			}
+			fmt.Fprintf(stderr, "\n    \t%s", usage)
+			if f.DefValue != "" && f.DefValue != "false" {
 				fmt.Fprintf(stderr, " (default %q)", f.DefValue)
 			}
 			fmt.Fprintln(stderr)
@@ -67,6 +77,9 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 			return server.Config{}, err
 		}
 		return server.Config{}, fmt.Errorf("%w: %v", errUsage, err)
+	}
+	if *showVersion {
+		return server.Config{}, errVersion
 	}
 
 	// The host key is either a file on disk (--key, generated on first run) or
@@ -161,25 +174,38 @@ func newLogger(getenv func(string) string, w io.Writer) (*slog.Logger, error) {
 	return slog.New(handler), nil
 }
 
+func runVersion(w io.Writer) {
+	fmt.Fprintln(w, buildinfo.String("tunn.sh"))
+}
+
 func main() {
+	cfg, err := parseConfig(os.Args[1:], os.Getenv, os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		if errors.Is(err, errVersion) {
+			runVersion(os.Stdout)
+			os.Exit(0)
+		}
+		if errors.Is(err, errUsage) {
+			os.Exit(2)
+		}
+		logger, logErr := newLogger(os.Getenv, os.Stderr)
+		if logErr != nil {
+			fmt.Fprintf(os.Stderr, "tunn.sh: %v\n", logErr)
+			os.Exit(2)
+		}
+		logger.Error("invalid config", "err", err)
+		os.Exit(1)
+	}
+
 	logger, err := newLogger(os.Getenv, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tunn.sh: %v\n", err)
 		os.Exit(2)
 	}
 	slog.SetDefault(logger)
-
-	cfg, err := parseConfig(os.Args[1:], os.Getenv, os.Stderr)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
-		}
-		if errors.Is(err, errUsage) {
-			os.Exit(2)
-		}
-		slog.Error("invalid config", "err", err)
-		os.Exit(1)
-	}
 
 	// filepath.Dir("") is ".", so only make room for a key file we will write.
 	var dirs []string
