@@ -218,13 +218,14 @@ String _fallbackCwdBasename({
   return '';
 }
 
-/// Resolves the location label shown beside a node tag in Room / Inbox rows.
+/// Resolves the location label shown after `host:` in Room, Inbox, and Alert
+/// Banner rows (`host:path` or `host:path · workspace`).
 ///
 /// When [cwd] is present, displays the Fish-shortened tilde path (optionally
-/// prefixed by a distinct non-numeric [workspaceLabel]) unless it exactly
-/// duplicates [primaryText]. Otherwise falls back to combining
-/// [workspaceLabel] and [cwdLabel] without duplicating either or repeating
-/// [primaryText].
+/// suffixed by a distinct non-numeric [workspaceLabel] as `path · workspace`
+/// so `host:` binds directly to the path) unless it exactly duplicates
+/// [primaryText]. Otherwise falls back to combining [workspaceLabel] and
+/// [cwdLabel] without duplicating either or repeating [primaryText].
 String resolveAgentLocationLabel({
   required String workspaceLabel,
   required String cwdLabel,
@@ -242,7 +243,7 @@ String resolveAgentLocationLabel({
         ws != cwdBase &&
         ws != pathDisplay &&
         ws != primaryText) {
-      raw = '$ws · $pathDisplay';
+      raw = '$pathDisplay · $ws';
     } else {
       raw = pathDisplay;
     }

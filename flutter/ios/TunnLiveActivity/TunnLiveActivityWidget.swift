@@ -204,6 +204,7 @@ private struct TunnLockScreenView: View {
         Circle()
           .fill(TunnLivePalette.dotColor(for: display.urgency, scheme: colorScheme))
           .frame(width: 8, height: 8)
+          .accessibilityHidden(true)
       }
     }
     .padding(.horizontal, 16)

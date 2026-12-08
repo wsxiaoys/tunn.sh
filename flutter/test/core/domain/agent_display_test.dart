@@ -177,7 +177,7 @@ void main() {
           cwd: '~/Projects/services/worker',
           primaryText: 'Review PR',
         ),
-        'backend · ~/P/s/worker',
+        '~/P/s/worker · backend',
       );
 
       // Numeric workspaceLabel is omitted.
