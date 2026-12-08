@@ -118,7 +118,6 @@ QA_NETS        ?= clean,slow
 QA_SCENARIOS   ?=
 QA_SEED        ?=
 QA_CHAOS_STEPS ?=
-QA_INCLUDE_KNOWN_BUGS ?=
 QA_OUT_ROOT    ?= /tmp/tunn-qa
 FLUTTER        ?= flutter
 DART           ?= dart
@@ -152,7 +151,6 @@ qa: build dial-lib-linux
 				export QA_SCENARIOS="$(QA_SCENARIOS)"; \
 				if [ -n "$(QA_SEED)" ]; then export QA_SEED="$(QA_SEED)"; fi; \
 				if [ -n "$(QA_CHAOS_STEPS)" ]; then export QA_CHAOS_STEPS="$(QA_CHAOS_STEPS)"; fi; \
-				if [ -n "$(QA_INCLUDE_KNOWN_BUGS)" ]; then export QA_INCLUDE_KNOWN_BUGS="$(QA_INCLUDE_KNOWN_BUGS)"; fi; \
 				if [ -n "$(PUB_CACHE)" ]; then export PUB_CACHE="$(PUB_CACHE)"; fi; \
 				exec ./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --out "$$out" \
 					--workdir "$(CURDIR)/flutter" -- \

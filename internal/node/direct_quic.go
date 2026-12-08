@@ -180,6 +180,14 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 		d.srv.serveDiag(qc)
 	case flags&proto.DirectFlagResume != 0:
 		d.srv.serveResume(qc, d.srv.resume)
+		// Allow quic-go to flush any buffered frameInvalid + FIN to the peer
+		// before defer conn.CloseWithError(0, "") sends CONNECTION_CLOSE and
+		// drops undelivered stream bytes (which would otherwise mask
+		// ErrInvalidSession as a transient EOF after a node daemon restart).
+		select {
+		case <-conn.Context().Done():
+		case <-time.After(250 * time.Millisecond):
+		}
 	default:
 		d.srv.serveConn(qc)
 	}

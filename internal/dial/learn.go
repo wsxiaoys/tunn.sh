@@ -104,7 +104,18 @@ func (r *runner) learn(ctx context.Context) (peer, error) {
 	if r.cfg.learnPeer != nil {
 		return r.cfg.learnPeer(ctx)
 	}
-	return r.learnPeer(ctx)
+	return r.learnPeerOpts(ctx, true)
+}
+
+// learnNoEarly resolves the peer via a fresh relay punch without launching the
+// warm ticket-only or cold early-punch fast paths. Used by probeUpgrade, which
+// never consumes r.earlyW and needs the fresh r.token registered on the node
+// for a true 1-RTT handshake measurement.
+func (r *runner) learnNoEarly(ctx context.Context) (peer, error) {
+	if r.cfg.learnPeer != nil {
+		return r.cfg.learnPeer(ctx)
+	}
+	return r.learnPeerOpts(ctx, false)
 }
 
 // definitiveRefusal reports whether err is a server refusal the relay fallback
@@ -340,6 +351,10 @@ func wanDirectUsable(nodeCands []proto.Candidate, srflx *proto.Candidate, symmet
 // cached candidate or rotated host key degrades harmlessly to the fresh
 // PunchResp.
 func (r *runner) learnPeer(ctx context.Context) (peer, error) {
+	return r.learnPeerOpts(ctx, true)
+}
+
+func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, error) {
 	cache := r.peerCache()
 	key := r.peerCacheKey()
 
@@ -364,7 +379,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	var warmCh chan *winner
 	var warmPeer peer
 	warmLocal := false
-	if cache != nil {
+	if allowEarly && cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
 				if host := lanHostCandidates(e.Candidates); len(host) > 0 {
@@ -426,7 +441,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	// still drops the caller's first punch).
 	var cached peer
 	hit := false
-	if cache != nil {
+	if allowEarly && cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
 				lan := lanHostCandidates(e.Candidates)

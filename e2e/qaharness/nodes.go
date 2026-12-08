@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/server"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
@@ -580,7 +581,7 @@ func (a *auxController) handleWANNodeStart(w http.ResponseWriter, r *http.Reques
 			TunnBin:      a.tunnBin,
 			RelayAddr:    a.relayAddr,
 			ShellCmd:     a.mux.ShellCmd,
-			PeerRelay:    false,
+			PeerRelay:    true,
 			DirectPrefix: "srflx:",
 			UDPProxy:     udpProxy,
 			Relay:        a.relay,
@@ -675,22 +676,29 @@ func (a *auxController) handlePeerRelayStart(w http.ResponseWriter, r *http.Requ
 	}
 	a.mu.Lock()
 	if a.peerNode == nil {
-		udpProxy, err := StartUDPFaultProxy("", a.logFn)
+		// Bind qa-peer-relay's UDP proxy on a real non-loopback LAN IPv4
+		// address (when available) and advertise it as a host candidate so the
+		// relay server's cleanCandidates keeps it (loopback is stripped).
+		bindIP := net.IPv4(127, 0, 0, 1)
+		for _, a := range netiface.List() {
+			if a.IP.Is4() {
+				bindIP = net.IP(a.IP.AsSlice())
+				break
+			}
+		}
+		udpProxy, err := StartUDPFaultProxyOn(bindIP, "", a.logFn)
 		if err != nil {
 			a.mu.Unlock()
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		// Advertise qa-peer-relay as srflx immediately on hello so pickRelays
-		// matches it deterministically with qa-node-wan and the local-STUN
-		// caller without waiting for an async STUN gather.
 		mn, err := newManagedNode(managedNodeConfig{
 			Name:         "qa-peer-relay",
 			TunnBin:      a.tunnBin,
 			RelayAddr:    a.relayAddr,
 			ShellCmd:     "",
 			PeerRelay:    true,
-			DirectPrefix: "srflx:",
+			DirectPrefix: "host:",
 			UDPProxy:     udpProxy,
 			Relay:        a.relay,
 			RoomID:       a.roomID,

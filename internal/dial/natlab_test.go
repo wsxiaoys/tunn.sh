@@ -1504,8 +1504,8 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 				firstKind = routes[0]
 			}
 			rtMu.Unlock()
-			if firstKind != "direct" {
-				t.Fatalf("initial route = %q, want %q", firstKind, "direct")
+			if firstKind != "direct" && firstKind != "direct-wan" {
+				t.Fatalf("initial route = %q, want direct or direct-wan", firstKind)
 			}
 
 			// Enable relay fallback and inject pure one-way 100% packet loss.

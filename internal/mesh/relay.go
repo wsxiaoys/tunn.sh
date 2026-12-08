@@ -135,6 +135,9 @@ func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors,
 		if !slices.Contains(p.Kinds, proto.StreamRelay) {
 			continue
 		}
+		if len(p.Candidates) == 0 {
+			continue
+		}
 		addrs := hostAddrs(p.PublicIP, p.Candidates)
 		samePubA := an.aPublic != "" && p.PublicIP == an.aPublic
 		samePubB := an.bPublic != "" && p.PublicIP == an.bPublic
