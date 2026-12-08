@@ -3,7 +3,7 @@ package push
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -294,7 +294,7 @@ func (s *Sender) allowTokenWith(limiters map[string]*tokenLimiter, rLim rate.Lim
 func (s *Sender) logDrops() {
 	if s.logLim.Allow() {
 		q, r := s.Dropped()
-		log.Printf("push: dropped %d alert(s) (queue=%d rate=%d)", q+r, q, r)
+		slog.Warn("push alerts dropped", "total_dropped", q+r, "queue_dropped", q, "rate_dropped", r)
 	}
 }
 
@@ -329,7 +329,7 @@ func (s *Sender) deliver(job sendJob) {
 	if errors.Is(err, ErrBadToken) && s.registry != nil {
 		s.pruneIfUnchanged(job.ep)
 	}
-	log.Printf("push: %s: %v", job.ep.FP, err)
+	slog.Warn("push delivery failed", "fp", job.ep.FP, "platform", job.ep.Platform, "err", err)
 }
 
 // pruneIfUnchanged clears or deletes the rejected token in tunn:push:<fp> only

@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"sort"
@@ -48,7 +48,7 @@ var (
 // error a caller is told: the detail (it names the Redis address) stays in
 // the log.
 func unreadable(err error) error {
-	log.Printf("mesh: %v", err)
+	slog.Warn("mesh store read failed", "err", err)
 	return store.ErrUnavailable
 }
 

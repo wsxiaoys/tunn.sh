@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -324,7 +324,7 @@ func (m *Mesh) peerRoomChanged(st *store.Cache, roomID string, rev uint64, close
 func (m *Mesh) reconcileRoom(roomID string) {
 	room, ok, err := m.Store.Room(roomID)
 	if err != nil {
-		log.Printf("mesh: reconcile room %s: %v", roomID, err)
+		slog.Warn("mesh reconcile room failed", "room", roomID, "err", err)
 		return
 	}
 	for _, n := range m.nodes.inRoom(roomID) {

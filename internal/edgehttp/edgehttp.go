@@ -13,7 +13,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -51,7 +51,7 @@ type Config struct {
 	// SSHAddr is the local SSH service an authenticated root upgrade dials
 	// (M-ssh-443), e.g. "127.0.0.1:2222"; empty disables the :443 SSH path.
 	SSHAddr string
-	Log     *log.Logger
+	Log     *slog.Logger
 }
 
 // Server is the relay's HTTP handler.
@@ -62,10 +62,14 @@ type Server struct {
 
 // New returns the relay.
 func New(cfg Config) *Server {
-	if cfg.Log == nil {
-		cfg.Log = log.Default()
-	}
 	return &Server{cfg: cfg, limiter: newLimiter(10, time.Minute)}
+}
+
+func (s *Server) log() *slog.Logger {
+	if s.cfg.Log != nil {
+		return s.cfg.Log
+	}
+	return slog.Default()
 }
 
 // Handler serves /healthz, the WebSocket endpoints and the root page.
@@ -247,7 +251,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if !ok || room.ID != roomID || mem.Kind != store.KindApp {
 		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodePairing, errors.New("pairing failed")}
 	}
-	s.cfg.Log.Printf("web: room %s paired app %s (%s)", room.ID, mem.Name, fp)
+	s.log().Info("web app paired", "room", room.ID, "app", mem.Name, "fp", fp)
 	return room, mem, nil
 }
 
@@ -288,7 +292,7 @@ func cleanLabel(s string) string {
 // unavailable logs a store read failure and is the sign-in error the
 // device is told: retryable, and no answer about its key.
 func (s *Server) unavailable(err error) error {
-	s.cfg.Log.Printf("web: %v", err)
+	s.log().Warn("web store unavailable", "err", err)
 	return &errSignIn{relayproto.CodeUnavailable, store.ErrUnavailable}
 }
 
@@ -437,7 +441,7 @@ func (s *Server) serveSSH(w http.ResponseWriter, r *http.Request) {
 	defer c.CloseNow()
 	back, err := net.Dial("tcp", s.cfg.SSHAddr)
 	if err != nil {
-		s.cfg.Log.Printf("web: ssh-443: dial %s: %v", s.cfg.SSHAddr, err)
+		s.log().Error("web ssh-443 dial failed", "addr", s.cfg.SSHAddr, "err", err)
 		_ = c.Close(websocket.StatusInternalError, "ssh service unavailable")
 		return
 	}

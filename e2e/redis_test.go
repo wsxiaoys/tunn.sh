@@ -36,16 +36,16 @@ func TestRedisTwoServers(t *testing.T) {
 		args := []string{"--addr", fmt.Sprintf("127.0.0.1:%d", port),
 			"--key", filepath.Join(dir, fmt.Sprintf("host-%d", i)),
 			"--public", "tunn.sh"}
-		wantEdge := "inter-edge: off"
+		wantEdge := "inter_edge=off"
 		if edgeAddrs[i] != "" {
 			args = append(args, "--edge-addr", edgeAddrs[i])
-			wantEdge = "inter-edge: " + edgeAddrs[i]
+			wantEdge = "inter_edge=" + edgeAddrs[i]
 		}
 		startServer(t, logs[i], port, []string{"TUNN_REDIS_URL=" + redisURL}, args...)
-		if !strings.Contains(logs[i].String(), "rooms: redis (TUNN_REDIS_URL)") {
+		if !strings.Contains(logs[i].String(), `rooms="redis (TUNN_REDIS_URL)"`) {
 			t.Fatalf("server %d did not report the redis store:\n%s", i, logs[i])
 		}
-		if !strings.Contains(logs[i].String(), wantEdge+"\n") {
+		if !strings.Contains(logs[i].String(), wantEdge+"\n") && !strings.Contains(logs[i].String(), wantEdge+" ") {
 			t.Fatalf("server %d did not log %q:\n%s", i, wantEdge, logs[i])
 		}
 		if strings.Contains(logs[i].String(), mr.Addr()) {
@@ -77,7 +77,7 @@ func TestRedisTwoServers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tui.Process.Kill(); tui.Wait() })
-	created := regexp.MustCompile(`room (\S+) created by`)
+	created := regexp.MustCompile(`msg="room created" room=(\S+)`)
 	var roomID string
 	for deadline := time.Now().Add(15 * time.Second); roomID == ""; {
 		if m := created.FindStringSubmatch(logs[0].String()); m != nil {

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -201,7 +201,7 @@ func (s *redisLinks) add(l *Link) {
 	if err := s.c.Set(ctx, redisPairKey(l.Secret), b, l.Kind.ttl()).Err(); err != nil {
 		// The link is unusable; a claim finds nothing and is told it is
 		// invalid.
-		log.Printf("pair: redis: create link: %v", err)
+		slog.Warn("pair redis create link failed", "room", l.Room, "kind", l.Kind, "err", err)
 	}
 }
 
@@ -219,7 +219,7 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 	cancel()
 	if err != nil {
 		if !errors.Is(err, ErrInvalid) {
-			log.Printf("pair: redis: claim link: %v", err)
+			slog.Warn("pair redis claim link failed", "kind", c.Kind, "err", err)
 		}
 		return "", "", ErrInvalid
 	}
@@ -245,7 +245,7 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 		cancel()
 		switch {
 		case err != nil:
-			log.Printf("pair: redis: read link: %v", err) // retried with backoff
+			slog.Warn("pair redis read link failed", "room", rl.Room, "err", err) // retried with backoff
 		case !ok:
 			return "", "", ErrInvalid // expired
 		case cur.Result != nil:
@@ -286,7 +286,7 @@ func (s *redisLinks) pending(l *Link) (Claim, bool) {
 	defer cancel()
 	rl, ok, err := getLink(ctx, s.c, l.Secret)
 	if err != nil {
-		log.Printf("pair: redis: read link: %v", err)
+		slog.Warn("pair redis read link failed", "room", l.Room, "err", err)
 		return Claim{}, false
 	}
 	if !ok || rl.Claim == nil || rl.Result != nil {
@@ -300,7 +300,7 @@ func (s *redisLinks) done(l *Link) bool {
 	defer cancel()
 	rl, ok, err := getLink(ctx, s.c, l.Secret)
 	if err != nil {
-		log.Printf("pair: redis: read link: %v", err)
+		slog.Warn("pair redis read link failed", "room", l.Room, "err", err)
 		return false
 	}
 	return !ok || rl.Result != nil || (rl.Claim == nil && s.now().After(rl.Expires))
@@ -317,6 +317,6 @@ func (s *redisLinks) finish(l *Link, res Result) {
 		return cur, decidedTTL, true, nil
 	})
 	if err != nil {
-		log.Printf("pair: redis: decide link: %v", err)
+		slog.Warn("pair redis decide link failed", "room", l.Room, "err", err)
 	}
 }

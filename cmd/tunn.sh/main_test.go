@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"reflect"
@@ -235,6 +236,109 @@ func TestParseConfigErrors(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "--addr:") {
 			t.Errorf("error = %q, want --addr: prefix", err.Error())
+		}
+	})
+}
+
+func TestNewLogger(t *testing.T) {
+	t.Run("defaults_text_info", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger, err := newLogger(mapEnv(nil), &buf)
+		if err != nil {
+			t.Fatalf("newLogger() unexpected error: %v", err)
+		}
+		logger.Debug("hidden debug")
+		logger.Info("hello", "k", "v")
+		out := buf.String()
+		if strings.Contains(out, "hidden debug") {
+			t.Errorf("default level logged debug: %q", out)
+		}
+		if !strings.Contains(out, "level=INFO") || !strings.Contains(out, "msg=hello") || !strings.Contains(out, "k=v") {
+			t.Errorf("text output = %q, want level=INFO msg=hello k=v", out)
+		}
+	})
+
+	t.Run("json_debug_case_insensitive_trimmed", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger, err := newLogger(mapEnv(map[string]string{
+			"TUNN_LOG_FORMAT": "  JSON ",
+			"TUNN_LOG_LEVEL":  " DeBuG\t",
+		}), &buf)
+		if err != nil {
+			t.Fatalf("newLogger() unexpected error: %v", err)
+		}
+		logger.Debug("trace", "count", 3)
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+			t.Fatalf("json.Unmarshal(%q): %v", buf.String(), err)
+		}
+		if rec["level"] != "DEBUG" || rec["msg"] != "trace" || rec["count"] != float64(3) {
+			t.Errorf("json record = %#v, want level=DEBUG msg=trace count=3", rec)
+		}
+	})
+
+	t.Run("levels_filter", func(t *testing.T) {
+		cases := []struct {
+			level    string
+			wantInfo bool
+			wantWarn bool
+			wantErr  bool
+		}{
+			{level: "text_info_default", wantInfo: true, wantWarn: true, wantErr: true},
+			{level: "warn", wantInfo: false, wantWarn: true, wantErr: true},
+			{level: "ERROR", wantInfo: false, wantWarn: false, wantErr: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.level, func(t *testing.T) {
+				env := map[string]string{"TUNN_LOG_FORMAT": " TEXT "}
+				if tc.level != "text_info_default" {
+					env["TUNN_LOG_LEVEL"] = tc.level
+				}
+				var buf bytes.Buffer
+				logger, err := newLogger(mapEnv(env), &buf)
+				if err != nil {
+					t.Fatalf("newLogger() unexpected error: %v", err)
+				}
+				logger.Info("i-msg")
+				logger.Warn("w-msg")
+				logger.Error("e-msg")
+				out := buf.String()
+				if got := strings.Contains(out, "i-msg"); got != tc.wantInfo {
+					t.Errorf("info present=%v, want %v (out=%q)", got, tc.wantInfo, out)
+				}
+				if got := strings.Contains(out, "w-msg"); got != tc.wantWarn {
+					t.Errorf("warn present=%v, want %v (out=%q)", got, tc.wantWarn, out)
+				}
+				if got := strings.Contains(out, "e-msg"); got != tc.wantErr {
+					t.Errorf("error present=%v, want %v (out=%q)", got, tc.wantErr, out)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid_format", func(t *testing.T) {
+		var buf bytes.Buffer
+		_, err := newLogger(mapEnv(map[string]string{"TUNN_LOG_FORMAT": "yaml"}), &buf)
+		if err == nil || !strings.Contains(err.Error(), "TUNN_LOG_FORMAT") {
+			t.Fatalf("newLogger(yaml) err = %v, want TUNN_LOG_FORMAT error", err)
+		}
+	})
+
+	t.Run("invalid_level", func(t *testing.T) {
+		var buf bytes.Buffer
+		_, err := newLogger(mapEnv(map[string]string{"TUNN_LOG_LEVEL": "verbose"}), &buf)
+		if err == nil || !strings.Contains(err.Error(), "TUNN_LOG_LEVEL") {
+			t.Fatalf("newLogger(verbose) err = %v, want TUNN_LOG_LEVEL error", err)
+		}
+	})
+
+	t.Run("valid_slog_levels", func(t *testing.T) {
+		for _, lvl := range []string{"debug", "info", "warn", "error"} {
+			var buf bytes.Buffer
+			l, err := newLogger(mapEnv(map[string]string{"TUNN_LOG_LEVEL": lvl}), &buf)
+			if err != nil || l == nil {
+				t.Fatalf("newLogger(level=%q) = (%v, %v), want non-nil logger and nil error", lvl, l, err)
+			}
 		}
 	})
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -67,7 +67,7 @@ func (b *redisBus) liveChanged(roomID, fp string) {
 	defer cancel()
 	payload, _ := json.Marshal(meshEvent{Type: eventLive, Edge: b.edgeID, Room: roomID, Key: fp})
 	if err := b.c.Publish(ctx, redisEvents, payload).Err(); err != nil {
-		log.Printf("mesh: redis: publish live event: %v", err)
+		slog.Warn("mesh redis publish live event failed", "room", roomID, "err", err)
 	}
 }
 
@@ -75,7 +75,7 @@ func (b *redisBus) liveChanged(roomID, fp string) {
 func (b *redisBus) handle(payload string) {
 	var ev meshEvent
 	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-		log.Printf("mesh: redis: bad event: %v", err)
+		slog.Warn("mesh redis bad event", "err", err)
 		return
 	}
 	if ev.Edge == b.edgeID {
@@ -125,13 +125,13 @@ func (b *redisBus) run(ctx context.Context) {
 				b.onUnsubscribed()
 			}
 			if ctx.Err() == nil {
-				log.Printf("mesh: redis: events: %v", err)
+				slog.Warn("mesh redis events subscription failed", "err", err)
 			}
 		}
 		_ = ps.Close()
 		wait, ok := bo.Next()
 		if !ok {
-			log.Printf("mesh: redis: events: no subscription for %v: this edge is off the mesh", resubscribePolicy.Window)
+			slog.Error("mesh redis edge off mesh", "window", resubscribePolicy.Window)
 			bo.Reset()
 			wait, _ = bo.Next()
 		}

@@ -16,7 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -292,10 +292,10 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("push: %w", err)
 	}
 	if pushProv == nil {
-		log.Printf("push: disabled (APNs/FCM env not configured)")
+		slog.Info("push disabled", "reason", "APNs/FCM env not configured")
 	} else {
 		if r, ok := pushProv.(*push.Router); ok {
-			log.Printf("push: enabled (%s)", strings.Join(r.Platforms(), ", "))
+			slog.Info("push enabled", "platforms", strings.Join(r.Platforms(), ","))
 		}
 		reg, _ := s.Mesh.Store.(store.PushRegistry)
 		sender := push.NewSender(pushProv, reg, push.SenderOptions{})
@@ -338,7 +338,7 @@ func New(cfg Config) (*Server, error) {
 		s.stunPC, s.stunStop, s.StunAddr = pc, stop, pc.LocalAddr().String()
 		go func() {
 			if err := stun.Serve(ctx, pc); err != nil {
-				log.Printf("stun: %v", err)
+				slog.Error("stun serve failed", "addr", s.StunAddr, "err", err)
 			}
 		}()
 	}
@@ -430,7 +430,7 @@ func (s *Server) PairLink(secret string) string {
 func (s *Server) refusedAtDoor(sess ssh.Session) (mem store.Member, ok, refused bool) {
 	_, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
-		log.Printf("ssh %s: %v", fingerprint(sess.PublicKey()), err)
+		slog.Warn("ssh door lookup failed", "fp", fingerprint(sess.PublicKey()), "err", err)
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		_ = sess.Exit(1)
 		return store.Member{}, false, true
@@ -532,7 +532,7 @@ func (s *Server) shell(sess ssh.Session) {
 			_ = sess.Exit(1)
 			return
 		}
-		log.Printf("room %s created by %s", room.ID, fingerprint(sess.PublicKey()))
+		slog.Info("room created", "room", room.ID, "fp", fingerprint(sess.PublicKey()))
 		mem = room.Members[0]
 	}
 	if mem.Kind == "" {
@@ -783,12 +783,12 @@ func (s *Server) handleNode(sess ssh.Session) {
 	}
 	key := sessionKey(sess)
 	fp := fingerprint(sess.PublicKey())
-	log.Printf("node %s: tunnel up", fp)
+	slog.Info("node tunnel up", "fp", fp)
 	err := s.Mesh.Serve(sess, key, clientIP(sess.RemoteAddr()))
 	if err != nil {
-		log.Printf("node %s: %v", fp, err)
+		slog.Warn("node tunnel error", "fp", fp, "err", err)
 	}
-	log.Printf("node %s: tunnel down", fp)
+	slog.Info("node tunnel down", "fp", fp)
 }
 
 // ── ProxyJump (direct-tcpip) ───────────────────────────────────────────────
@@ -808,7 +808,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	}
 	key := contextKey(ctx)
 	if _, _, _, err := s.Mesh.Store.Lookup(key); err != nil {
-		log.Printf("ssh -J: %v", err)
+		slog.Warn("ssh -J lookup failed", "err", err)
 		_ = nc.Reject(gossh.ConnectionFailed, store.ErrUnavailable.Error())
 		return
 	}

@@ -3,7 +3,7 @@ package interedge
 import (
 	"bufio"
 	"errors"
-	"log"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
@@ -90,7 +90,7 @@ func (l *Listener) acceptLoop() {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			log.Printf("inter-edge: accept: %v", err)
+			slog.Warn("inter-edge accept failed", "err", err)
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
@@ -107,7 +107,7 @@ func (l *Listener) serveConn(c net.Conn) {
 	r := bufio.NewReaderSize(c, maxHello)
 	peer, err := readHello(r)
 	if err != nil {
-		log.Printf("inter-edge: %s: %v", c.RemoteAddr(), err)
+		slog.Warn("inter-edge hello failed", "addr", c.RemoteAddr().String(), "err", err)
 		_ = c.Close()
 		return
 	}
@@ -132,7 +132,7 @@ func (l *Listener) serveConn(c net.Conn) {
 	l.accepted++
 	l.mu.Unlock()
 	if err := writeHello(c, hello{Version: Version, Edge: l.edgeID}); err != nil {
-		log.Printf("inter-edge: %s (edge %s): %v", c.RemoteAddr(), peer.Edge, err)
+		slog.Warn("inter-edge hello reply failed", "addr", c.RemoteAddr().String(), "peer", peer.Edge, "err", err)
 		l.mu.Lock()
 		delete(l.sessions, sess)
 		l.accepted--
@@ -140,7 +140,7 @@ func (l *Listener) serveConn(c net.Conn) {
 		_ = sess.Close()
 		return
 	}
-	log.Printf("inter-edge: edge %s connected from %s", peer.Edge, c.RemoteAddr())
+	slog.Info("inter-edge peer connected", "peer", peer.Edge, "addr", c.RemoteAddr().String())
 	defer func() {
 		l.mu.Lock()
 		delete(l.sessions, sess)

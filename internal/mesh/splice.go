@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -132,7 +132,7 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 	for retried := false; ; retried = true {
 		st, result, err := m.splice(l, t, kind, payload)
 		if err != nil {
-			log.Printf("inter-edge: splice to edge %s at %s: %v", l.EdgeID, l.EdgeAddr, err)
+			slog.Warn("inter-edge splice dial failed", "edge", l.EdgeID, "addr", l.EdgeAddr, "err", err)
 			return nil, t.offline()
 		}
 		switch result {
@@ -235,7 +235,7 @@ func (m *Mesh) splice(l nodeLease, t *Target, kind string, payload []byte) (*yam
 		abort(st)
 		return nil, "", err
 	}
-	log.Printf("inter-edge: splice to edge %s: %s %s: %s", sess.Edge, kind, t.host, result)
+	slog.Info("inter-edge splice out", "edge", sess.Edge, "kind", kind, "node", t.host, "result", result)
 	if result != interedge.ResultOK {
 		abort(st)
 		return nil, result, nil
@@ -258,7 +258,7 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
 	open, err := interedge.ReadOpen(st)
 	if err != nil {
-		log.Printf("inter-edge: splice from edge %s: %v", peer, err)
+		slog.Warn("inter-edge splice read failed", "peer", peer, "err", err)
 		abort(st)
 		return
 	}
@@ -269,7 +269,7 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 			result = interedge.ResultOffline
 		}
 	}
-	log.Printf("inter-edge: splice from edge %s: %s %s: %s", peer, open.Kind, name, result)
+	slog.Info("inter-edge splice in", "peer", peer, "kind", open.Kind, "node", name, "result", result)
 	if err := interedge.WriteResult(st, result); err != nil || result != interedge.ResultOK {
 		if ns != nil {
 			abort(ns)
@@ -289,7 +289,7 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
 	room, caller, ok, err := m.Store.Lookup(o.Caller)
 	if err != nil {
-		log.Printf("inter-edge: splice check: %v", err)
+		slog.Warn("inter-edge splice check failed", "err", err)
 		return nil, "?", interedge.ResultUnavailable
 	}
 	if !ok || room.ID != o.Room {
