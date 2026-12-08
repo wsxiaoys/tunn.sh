@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -525,4 +526,186 @@ func TestResumeDirectSlowFirstByte(t *testing.T) {
 	if got := mustOutput(t, client, "echo late-quic"); !strings.Contains(got, "late-quic") {
 		t.Fatalf("slow-first-byte direct-QUIC session output = %q", got)
 	}
+}
+
+// openLoopbackQUICStreamPair creates a loopback QUIC connection pair with a
+// tight receive window on the client side so flow-control backpressure is easy
+// to trigger deterministically in unit tests.
+func openLoopbackQUICStreamPair(t *testing.T) (server *quicStreamConn, client *quic.Stream) {
+	t.Helper()
+	cert, err := selfSignedCert(hostKey(t))
+	if err != nil {
+		t.Fatalf("selfSignedCert: %v", err)
+	}
+	srvPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen server udp: %v", err)
+	}
+	srvTr := &quic.Transport{Conn: srvPC}
+	t.Cleanup(func() {
+		_ = srvTr.Close()
+		_ = srvPC.Close()
+	})
+	ln, err := srvTr.Listen(
+		&tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"tunn-test"}},
+		&quic.Config{MaxIdleTimeout: 30 * time.Second},
+	)
+	if err != nil {
+		t.Fatalf("quic listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	cliPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen client udp: %v", err)
+	}
+	cliTr := &quic.Transport{Conn: cliPC}
+	t.Cleanup(func() {
+		_ = cliTr.Close()
+		_ = cliPC.Close()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type accepted struct {
+		conn *quic.Conn
+		st   *quic.Stream
+		err  error
+	}
+	accCh := make(chan accepted, 1)
+	go func() {
+		c, aerr := ln.Accept(ctx)
+		if aerr != nil {
+			accCh <- accepted{err: aerr}
+			return
+		}
+		st, serr := c.AcceptStream(ctx)
+		accCh <- accepted{conn: c, st: st, err: serr}
+	}()
+
+	cliConn, err := cliTr.Dial(
+		ctx,
+		srvPC.LocalAddr(),
+		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"tunn-test"}},
+		&quic.Config{
+			MaxIdleTimeout:             30 * time.Second,
+			InitialStreamReceiveWindow: 16 << 10,
+			MaxStreamReceiveWindow:     16 << 10,
+		},
+	)
+	if err != nil {
+		t.Fatalf("quic dial: %v", err)
+	}
+	t.Cleanup(func() { _ = cliConn.CloseWithError(0, "") })
+
+	cliStream, err := cliConn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	// Write one byte so the server observes the stream via AcceptStream.
+	if _, err := cliStream.Write([]byte{1}); err != nil {
+		t.Fatalf("client prime write: %v", err)
+	}
+
+	acc := <-accCh
+	if acc.err != nil {
+		t.Fatalf("server accept: %v", acc.err)
+	}
+	t.Cleanup(func() { _ = acc.conn.CloseWithError(0, "") })
+
+	var prime [1]byte
+	if _, err := io.ReadFull(acc.st, prime[:]); err != nil {
+		t.Fatalf("server prime read: %v", err)
+	}
+	return &quicStreamConn{Stream: acc.st, conn: acc.conn}, cliStream
+}
+
+// TestQUICStreamConnCloseUnblocksFlowControlledWrite verifies both invariants
+// of quicStreamConn.Close:
+//  1. A concurrent Write blocked on QUIC flow control unblocks promptly on
+//     Close (instead of waiting for MaxIdleTimeout).
+//  2. On a live stream, bytes written just before Close are still delivered
+//     cleanly with FIN (no RESET_STREAM), preserving frameInvalid delivery.
+func TestQUICStreamConnCloseUnblocksFlowControlledWrite(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unblocks_flow_controlled_write", func(t *testing.T) {
+		t.Parallel()
+		srvQC, _ := openLoopbackQUICStreamPair(t)
+
+		wrote := make(chan int, 64)
+		writeErr := make(chan error, 1)
+		go func() {
+			chunk := bytes.Repeat([]byte("a"), 4096)
+			for {
+				n, err := srvQC.Write(chunk)
+				if err != nil {
+					writeErr <- err
+					return
+				}
+				select {
+				case wrote <- n:
+				default:
+				}
+			}
+		}()
+
+		// Wait until the stream receive window is saturated and Write blocks.
+		quiet := time.NewTimer(100 * time.Millisecond)
+		defer quiet.Stop()
+		deadline := time.After(5 * time.Second)
+	waitBlocked:
+		for {
+			select {
+			case err := <-writeErr:
+				t.Fatalf("Write failed unexpectedly before Close: %v", err)
+			case <-wrote:
+				if !quiet.Stop() {
+					select {
+					case <-quiet.C:
+					default:
+					}
+				}
+				quiet.Reset(100 * time.Millisecond)
+			case <-quiet.C:
+				break waitBlocked
+			case <-deadline:
+				t.Fatal("Write never blocked on QUIC flow control")
+			}
+		}
+
+		// Close must wake the blocked Write promptly.
+		_ = srvQC.Close()
+		select {
+		case err := <-writeErr:
+			if err == nil {
+				t.Fatal("blocked Write returned nil error after Close")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("quicStreamConn.Close did not unblock flow-controlled Write promptly")
+		}
+	})
+
+	t.Run("delivers_buffered_bytes_and_fin", func(t *testing.T) {
+		t.Parallel()
+		srvQC, cliStream := openLoopbackQUICStreamPair(t)
+
+		const payload = "frame-invalid-graceful-close"
+		if _, err := srvQC.Write([]byte(payload)); err != nil {
+			t.Fatalf("server Write: %v", err)
+		}
+		if err := srvQC.Close(); err != nil {
+			t.Fatalf("server Close: %v", err)
+		}
+
+		_ = cliStream.SetReadDeadline(time.Now().Add(3 * time.Second))
+		got, err := io.ReadAll(cliStream)
+		if err != nil {
+			t.Fatalf("client ReadAll after server Close: %v (got=%q)", err, string(got))
+		}
+		if string(got) != payload {
+			t.Fatalf("client read = %q, want %q", string(got), payload)
+		}
+	})
 }

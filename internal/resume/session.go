@@ -251,7 +251,6 @@ type session struct {
 	readDeadline  time.Time
 	writeDeadline time.Time
 
-	wmu  sync.Mutex
 	done chan struct{}
 
 	onClose func(*session)

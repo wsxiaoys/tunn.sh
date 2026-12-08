@@ -98,7 +98,7 @@ func New(cfg Config) *Watcher {
 	return &Watcher{
 		interval:      cfg.Interval,
 		wakeThreshold: cfg.WakeThreshold,
-		snapFn:        func() string { return fingerprint(netiface.List()) },
+		snapFn:        func() string { return fingerprint(netiface.ListMonitor()) },
 		changes:       make(chan Change, 1),
 		stopCh:        make(chan struct{}),
 		done:          make(chan struct{}),
@@ -301,11 +301,15 @@ func (w *Watcher) emit(c Change) {
 }
 
 // fingerprint is a canonical, order-stable string for a set of local addresses:
-// each usable address with its interface prefix length. It is pure so the
-// change detector can be tested without a real host.
+// each monitored address with its interface name (when present) and prefix
+// length. It is pure so the change detector can be tested without a real host.
 func fingerprint(addrs []netiface.Addr) string {
 	var b strings.Builder
 	for _, a := range addrs {
+		if a.Iface != "" {
+			b.WriteString(a.Iface)
+			b.WriteByte(':')
+		}
 		b.WriteString(a.IP.String())
 		b.WriteByte('/')
 		b.WriteString(strconv.Itoa(a.Prefix.Bits()))

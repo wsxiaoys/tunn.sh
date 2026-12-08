@@ -14,6 +14,7 @@ import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -135,6 +136,18 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
 
   @override
   Future<SftpSession> openSftp() async => throw UnimplementedError();
+}
+
+class _RoamingControllableAuxSession extends _ControllableAuxSession
+    implements RoamingTerminalSession {
+  _RoamingControllableAuxSession({super.state});
+
+  int rehomeCalls = 0;
+
+  @override
+  Future<void> rehome() async {
+    rehomeCalls += 1;
+  }
 }
 
 String _terminalText(Terminal terminal) {
@@ -1014,6 +1027,153 @@ void main() {
         expect(controller.showCtrlDegradedNotice, isFalse);
         expect(controller.cwd, '/repo/recovered');
         expect(controller.muxer, 'rex');
+      },
+    );
+
+    test(
+      'ctrl degradation probes roaming link once per transition and stays quiet on plain hosts',
+      () async {
+        const liveState = TermState(
+          cwd: '/repo/app',
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'pane-1', title: 'claude', active: true)],
+        );
+        final roaming = _RoamingControllableAuxSession(state: liveState);
+        final controller = TerminalSessionController(
+          host: buildHost('workstation-a'),
+          repository: ImmediateTerminalRepository(roaming),
+          statePollInterval: const Duration(minutes: 5),
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(roaming.rehomeCalls, 0);
+
+        // Transition non-degraded -> degraded triggers exactly one rehome probe.
+        roaming.state = null;
+        controller.refreshState();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(roaming.rehomeCalls, 1);
+
+        // Subsequent polls while already degraded do not spam rehome().
+        controller.refreshState();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(roaming.rehomeCalls, 1);
+
+        // Recover then degrade again -> probes once on the new transition.
+        roaming.state = liveState;
+        controller.refreshState();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(roaming.rehomeCalls, 1);
+
+        roaming.state = null;
+        controller.refreshState();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(roaming.rehomeCalls, 2);
+
+        // Plain SSH host without live state, muxer, or snapshot tabs does not
+        // probe when ctrl is unavailable.
+        final plainRoaming = _RoamingControllableAuxSession();
+        final plainController = TerminalSessionController(
+          host: buildHost('plain-ssh'),
+          repository: ImmediateTerminalRepository(plainRoaming),
+          statePollInterval: const Duration(minutes: 5),
+        );
+        addTearDown(plainController.dispose);
+
+        await plainController.connect();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(plainController.isCtrlDegraded, isTrue);
+        expect(plainRoaming.rehomeCalls, 0);
+      },
+    );
+
+    testWidgets(
+      'TerminalCtrlDegradedNotice renders Reconnect button and tapping it triggers session.reconnect()',
+      (tester) async {
+        final previousWakelock = WakelockPlusPlatformInterface.instance;
+        WakelockPlusPlatformInterface.instance = _NoopWakelock();
+        addTearDown(
+          () => WakelockPlusPlatformInterface.instance = previousWakelock,
+        );
+
+        const liveState = TermState(
+          cwd: '/repo/app',
+          muxer: 'herdr',
+          tabs: [TerminalTab(id: 'pane-1', title: 'claude', active: true)],
+        );
+        final first = _ControllableAuxSession(state: liveState);
+        final second = _ControllableAuxSession(state: liveState);
+        var connectCount = 0;
+        final repo = CountingTerminalRepository((_) {
+          connectCount += 1;
+          return connectCount == 1 ? first : second;
+        });
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+        final session = workspace.open(buildHost('workstation-a'));
+
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+        addTearDown(theme.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: theme,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(connectCount, 1);
+        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
+
+        // Degrade ctrl -> banner with Reconnect button appears.
+        first.state = null;
+        session.refreshState();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(find.byType(TerminalCtrlDegradedNotice), findsOneWidget);
+        final reconnectButton = find.byKey(
+          const ValueKey('ctrl_degraded_notice_reconnect'),
+        );
+        expect(reconnectButton, findsOneWidget);
+        expect(
+          find.descendant(
+            of: reconnectButton,
+            matching: find.text('Reconnect'),
+          ),
+          findsOneWidget,
+        );
+
+        // Tapping Reconnect tears down the degraded session and connects fresh.
+        await tester.tap(reconnectButton);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 40)),
+        );
+        await tester.pump();
+
+        expect(connectCount, 2);
+        expect(first.alive, isFalse);
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
       },
     );
   });

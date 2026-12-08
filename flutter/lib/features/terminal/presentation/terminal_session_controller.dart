@@ -62,6 +62,7 @@ class TerminalSessionController extends ChangeNotifier {
       onCwdChanged: (cwd) => _transport.schedulePrefetch(cwd),
       emitEvent: _emit,
       onTabSwitchReady: _handleTabSwitchReady,
+      onCtrlDegraded: () => _transport.rehome(),
       snapshotAgents: snapshotAgents,
     );
     _focus = TerminalSessionFocusTracker(

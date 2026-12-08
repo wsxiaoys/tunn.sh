@@ -769,6 +769,7 @@ func TestRedialEarlyWinnerReportsRoute(t *testing.T) {
 		count:       newCounter(),
 		upgradeKick: make(chan struct{}, 1),
 	}
+	defer r.shutdownUDP()
 
 	conn, err := r.redial(context.Background())
 	if err != nil {
@@ -781,5 +782,94 @@ func TestRedialEarlyWinnerReportsRoute(t *testing.T) {
 	mu.Unlock()
 	if len(got) != 1 || got[0].Kind != "direct-wan" || got[0].RTT != 14*time.Millisecond {
 		t.Fatalf("OnRoute reports = %+v, want [{Kind:direct-wan RTT:14ms}]", got)
+	}
+}
+
+// TestRedialAlwaysRebindsUDPAndResetsRelayPool proves that runner.redial always
+// rebinds the UDP socket even when no Probe/netmon signal preceded it, and
+// retires stale pooled relay connections via RelayClient.ResetPool (closing
+// idle entries while keeping active streams on other sessions alive).
+func TestRedialAlwaysRebindsUDPAndResetsRelayPool(t *testing.T) {
+	t.Parallel()
+	pool := &RelayPool{}
+	defer pool.Close()
+
+	rcTransport := NewRelayClient(RelayClientConfig{
+		Relay:  "relay.example:22",
+		Target: "gpu.tunn",
+		Pool:   pool,
+	})
+	idleRC := &relayConn{pool: pool, key: rcTransport.key}
+	activeRC := &relayConn{pool: pool, key: "other-key", activeRefs: 1}
+	pool.mu.Lock()
+	pool.conns()[idleRC.key] = idleRC
+	pool.conns()[activeRC.key] = activeRC
+	pool.mu.Unlock()
+
+	var sockCount atomic.Int32
+	newSocket := func() (net.PacketConn, error) {
+		sockCount.Add(1)
+		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var r *runner
+	r = &runner{
+		cfg: Config{
+			Log:       io.Discard,
+			newSocket: newSocket,
+			learnPeer: func(ctx context.Context) (peer, error) {
+				r.earlyW = &winner{
+					kind: "direct",
+					rw:   pipeDuplexResume{c1},
+					rtt:  8 * time.Millisecond,
+				}
+				return peer{resume: true}, nil
+			},
+		},
+		transport:   rcTransport,
+		count:       newCounter(),
+		upgradeKick: make(chan struct{}, 1),
+	}
+	defer r.shutdownUDP()
+
+	ctx := context.Background()
+	if err := r.initUDP(ctx); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+	if sockCount.Load() != 1 {
+		t.Fatalf("initial sockCount = %d, want 1", sockCount.Load())
+	}
+	// Confirm rebindNeeded is false (no Probe / netmon signal fired).
+	if r.rebindNeeded.Load() {
+		t.Fatal("rebindNeeded unexpectedly true before redial")
+	}
+
+	conn, err := r.redial(ctx)
+	if err != nil {
+		t.Fatalf("redial: %v", err)
+	}
+	defer conn.Close()
+
+	if got := sockCount.Load(); got != 2 {
+		t.Fatalf("sockCount after redial without Probe = %d, want 2 (UDP must always rebind)", got)
+	}
+	if pool.cached(idleRC.key) != nil || pool.cached(activeRC.key) != nil {
+		t.Fatal("expected RelayPool entries to be cleared on redial")
+	}
+	idleRC.mu.Lock()
+	idleRetired, idleClosed := idleRC.retired, idleRC.closed
+	idleRC.mu.Unlock()
+	if !idleRetired || !idleClosed {
+		t.Fatalf("idle pooled conn state: retired=%v closed=%v, want true/true", idleRetired, idleClosed)
+	}
+	activeRC.mu.Lock()
+	activeRetired, activeClosed := activeRC.retired, activeRC.closed
+	activeRC.mu.Unlock()
+	if !activeRetired || activeClosed {
+		t.Fatalf("active pooled conn state: retired=%v closed=%v, want true/false (must not disrupt active streams)", activeRetired, activeClosed)
 	}
 }

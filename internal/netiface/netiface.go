@@ -43,6 +43,27 @@ const (
 // List returns the machine's usable local unicast addresses, highest priority
 // first. It never returns an address a peer could not dial (see Usable).
 func List() []Addr {
+	raw := enumerateRaw()
+	if raw == nil {
+		return nil
+	}
+	return build(raw, defaultIfaceName())
+}
+
+// ListMonitor returns the machine's local unicast addresses for network-change
+// monitoring (internal/netmon). Unlike List, it retains CGNAT (100.64.0.0/10)
+// addresses used by cellular carriers and VPN/Tailscale/proxy TUN interfaces so
+// switches involving those links are visible to change detection. Loopback,
+// link-local, unspecified, and multicast addresses are still excluded.
+func ListMonitor() []Addr {
+	raw := enumerateRaw()
+	if raw == nil {
+		return nil
+	}
+	return buildMonitor(raw, defaultIfaceName())
+}
+
+func enumerateRaw() []rawIface {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
@@ -69,13 +90,17 @@ func List() []Addr {
 			Addrs: prefixes,
 		})
 	}
-	return build(raw, defaultIfaceName())
+	return raw
 }
 
 // Usable reports whether ip is an address a peer could dial: not loopback,
 // link-local unicast, multicast or unspecified, and not CGNAT (100.64/10).
 // RFC1918, ULA and global unicast are all kept.
 func Usable(ip netip.Addr) bool {
+	return usableAddr(ip, false)
+}
+
+func usableAddr(ip netip.Addr, allowCGNAT bool) bool {
 	if !ip.IsValid() {
 		return false
 	}
@@ -83,7 +108,10 @@ func Usable(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
 		return false
 	}
-	return !cgNat(ip)
+	if !allowCGNAT && cgNat(ip) {
+		return false
+	}
+	return true
 }
 
 // SameSubnet reports the prefix shared between ip and one of addrs, so a dialer
@@ -113,6 +141,16 @@ type rawIface struct {
 
 // build filters and orders raw interfaces into the candidate list. It is pure.
 func build(ifaces []rawIface, defaultName string) []Addr {
+	return buildWithFilter(ifaces, defaultName, false)
+}
+
+// buildMonitor filters and orders raw interfaces for network-change monitoring,
+// retaining CGNAT (100.64.0.0/10) unicast addresses. It is pure.
+func buildMonitor(ifaces []rawIface, defaultName string) []Addr {
+	return buildWithFilter(ifaces, defaultName, true)
+}
+
+func buildWithFilter(ifaces []rawIface, defaultName string, allowCGNAT bool) []Addr {
 	var out []Addr
 	for _, ifc := range ifaces {
 		if !ifc.Up {
@@ -120,7 +158,7 @@ func build(ifaces []rawIface, defaultName string) []Addr {
 		}
 		for _, p := range ifc.Addrs {
 			ip := p.Addr().Unmap()
-			if !Usable(ip) {
+			if !usableAddr(ip, allowCGNAT) {
 				continue
 			}
 			out = append(out, Addr{

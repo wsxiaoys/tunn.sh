@@ -9,6 +9,7 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -191,14 +192,29 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 	w := natlab.New(5)
 	key := testHostKey(t)
 
-	callerEP := w.Add("caller", natlab.Cone)
-	nodeEP := w.Add("node", natlab.Public)
-	defer callerEP.Close()
-	defer nodeEP.Close()
-
 	imp := natlab.Impairment{Latency: 25 * time.Millisecond, LossRate: 0.02}
-	callerEP.SetImpairment(imp)
+	nodeEP := w.Add("node", natlab.Public)
+	defer nodeEP.Close()
 	nodeEP.SetImpairment(imp)
+
+	var (
+		epMu        sync.Mutex
+		epSeq       int
+		curCallerEP *natlab.Endpoint
+	)
+	newCallerSocket := func() (net.PacketConn, error) {
+		epMu.Lock()
+		epSeq++
+		name := fmt.Sprintf("caller-%d", epSeq)
+		epMu.Unlock()
+		ep := w.Add(name, natlab.Cone)
+		ep.SetImpairment(imp)
+		t.Cleanup(func() { _ = ep.Close() })
+		epMu.Lock()
+		curCallerEP = ep
+		epMu.Unlock()
+		return ep, nil
+	}
 
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
@@ -224,7 +240,7 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart: 3 * time.Second,
-			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			newSocket: newCallerSocket,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
 					resume:  true,
@@ -274,7 +290,13 @@ func TestResumeOverImpairedWAN(t *testing.T) {
 	// Roam the caller's NAT mid-session (a fresh external address, all pinholes
 	// dropped). The session must survive: either QUIC migrates or resume
 	// reattaches over the new mapping — either way the echo keeps flowing.
-	callerEP.Rebind()
+	epMu.Lock()
+	activeEP := curCallerEP
+	epMu.Unlock()
+	if activeEP == nil {
+		t.Fatal("no active caller endpoint recorded")
+	}
+	activeEP.Rebind()
 	select {
 	case err := <-done:
 		t.Fatalf("Run exited after a mid-session NAT rebind: %v (got %q)", err, out.String())

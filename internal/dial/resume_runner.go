@@ -47,16 +47,20 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	}
 }
 
-// redial acquires a fresh transport for a resume reconnect: rebinding the UDP
-// socket first if a wake/network change or prior redial failure invalidated it,
-// then a new punch (so the node issues a new one-time token and current
-// candidates) and a fresh race.
+// redial acquires a fresh transport for a resume reconnect: always rebinding
+// the UDP socket (cheap, and ensures recovery even when a network switch was
+// missed by netmon/Probe), retiring stale pooled relay connections so
+// StartPunch/DialRelay do not stall on a half-open TCP socket, then a new
+// punch (so the node issues a new one-time token and current candidates) and a
+// fresh race.
 func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	r.dbg("resume: transport dropped; reconnecting")
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
-	if r.rebindNeeded.Swap(false) {
-		r.rebindUDP(ctx)
+	r.rebindNeeded.Store(false)
+	r.rebindUDP(ctx)
+	if pr, ok := r.transport.(poolResetter); ok {
+		pr.ResetPool()
 	}
 	r.token = newToken()
 	r.resetRace()
