@@ -66,7 +66,7 @@ final class TunnLiveActivityManager {
       let existingActive = existing.filter {
         $0.activityState == .active || $0.activityState == .stale
       }
-      if let preferred = existingActive.last {
+      if let preferred = selectPrimaryActivity(from: existingActive, preferredID: nil) {
         withLock {
           primaryActivityID = preferred.id
         }
@@ -204,25 +204,41 @@ final class TunnLiveActivityManager {
 
   #if canImport(ActivityKit)
   @available(iOS 16.2, *)
+  private func selectPrimaryActivity(
+    from activities: [Activity<TunnAgentsAttributes>],
+    preferredID: String?
+  ) -> Activity<TunnAgentsAttributes>? {
+    let candidates = activities.map { activity in
+      TunnLiveActivityCandidate(
+        id: activity.id,
+        isStale: activity.activityState == .stale,
+        isContentActive: activity.content.state.isActive
+      )
+    }
+    guard let selectedID = TunnLiveActivitySelection.selectPrimaryID(
+      from: candidates,
+      preferredID: preferredID
+    ) else {
+      return nil
+    }
+    return activities.first(where: { $0.id == selectedID })
+  }
+
+  @available(iOS 16.2, *)
   @discardableResult
   private func deduplicateActiveActivities() async -> Activity<TunnAgentsAttributes>? {
     let activeList = Activity<TunnAgentsAttributes>.activities.filter {
       $0.activityState == .active || $0.activityState == .stale
     }
-    guard !activeList.isEmpty else {
+    let currentPrimaryID = withLock { primaryActivityID }
+    guard let primary = selectPrimaryActivity(
+      from: activeList,
+      preferredID: currentPrimaryID
+    ) else {
       withLock {
         primaryActivityID = nil
       }
       return nil
-    }
-
-    let currentPrimaryID = withLock { primaryActivityID }
-    let primary: Activity<TunnAgentsAttributes>
-    if let currentPrimaryID = currentPrimaryID,
-       let matched = activeList.first(where: { $0.id == currentPrimaryID }) {
-      primary = matched
-    } else {
-      primary = activeList.last!
     }
 
     withLock {
@@ -340,6 +356,11 @@ final class TunnLiveActivityManager {
 
   @available(iOS 16.2, *)
   private func performLingerEnd() async {
+    guard withLock({ enabled }) else {
+      await performImmediateEnd()
+      return
+    }
+
     guard let primary = await deduplicateActiveActivities() else {
       cancelLingerEndTask()
       clearUpdateTokenAndNotify()
@@ -347,9 +368,6 @@ final class TunnLiveActivityManager {
     }
 
     if !primary.content.state.isActive {
-      if hasActiveLingerTask {
-        return
-      }
       guard let remaining = TunnLiveActivityLinger.remainingDelay(
         staleDate: primary.content.staleDate,
         now: Date(),
@@ -357,6 +375,9 @@ final class TunnLiveActivityManager {
         maxInterval: endLingerInterval
       ) else {
         await performImmediateEnd()
+        return
+      }
+      if primary.content.staleDate == nil && hasActiveLingerTask {
         return
       }
       scheduleLingerEnd(delay: remaining)
@@ -434,9 +455,11 @@ final class TunnLiveActivityManager {
     let remaining = Activity<TunnAgentsAttributes>.activities.filter {
       $0.id != id && ($0.activityState == .active || $0.activityState == .stale)
     }
-    if let replacement = remaining.last {
+    let currentPrimaryID = withLock { primaryActivityID }
+    let preferredID = currentPrimaryID == id ? nil : currentPrimaryID
+    if let replacement = selectPrimaryActivity(from: remaining, preferredID: preferredID) {
       let promoted: Bool = withLock {
-        if primaryActivityID == id || primaryActivityID == nil {
+        if primaryActivityID != replacement.id {
           primaryActivityID = replacement.id
           return true
         }

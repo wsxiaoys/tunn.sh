@@ -59,6 +59,7 @@ type liveDispatchState struct {
 	error       int
 	active      bool
 	lingering   bool
+	lingerGen   uint64
 	startSent   bool
 	startToken  string
 	updateToken string
@@ -80,6 +81,7 @@ type LiveCoordinator struct {
 
 	mu        sync.Mutex
 	closed    bool
+	lingerGen uint64
 	timers    map[string]*time.Timer
 	endTimers map[string]*time.Timer
 	state     map[string]map[string]liveDispatchState
@@ -264,7 +266,14 @@ func (c *LiveCoordinator) stopRoomEndTimersLocked(roomID string) {
 	}
 }
 
-func (c *LiveCoordinator) startEndTimer(roomID, fp, expectedToken string) {
+func (c *LiveCoordinator) nextLingerGen() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lingerGen++
+	return c.lingerGen
+}
+
+func (c *LiveCoordinator) startEndTimer(roomID, fp, expectedToken string, gen uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.endLinger <= 0 {
@@ -285,7 +294,7 @@ func (c *LiveCoordinator) startEndTimer(roomID, fp, expectedToken string) {
 		if closed {
 			return
 		}
-		c.finishLinger(roomID, fp, expectedToken)
+		c.finishLinger(roomID, fp, expectedToken, gen)
 	})
 	c.endTimers[key] = timer
 }
@@ -305,7 +314,7 @@ func (c *LiveCoordinator) clearUpdateTokenAndReleaseClaim(fp, expectedToken stri
 	c.releaseStartClaim(fp)
 }
 
-func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string) {
+func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string, gen uint64) {
 	if c == nil || roomID == "" || fp == "" || expectedToken == "" {
 		return
 	}
@@ -323,19 +332,36 @@ func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string) {
 		return
 	}
 
-	rawCounts, _ := c.counts(roomID)
-	if rawCounts.Working+rawCounts.Blocked+rawCounts.Error > 0 {
+	st, ok := c.getState(roomID, fp)
+	if !ok || !st.lingering || st.updateToken != expectedToken || st.lingerGen != gen {
 		return
 	}
 
-	st, ok := c.getState(roomID, fp)
-	if !ok || !st.lingering || st.updateToken != expectedToken {
+	rawCounts, _ := c.counts(roomID)
+	if rawCounts.Working+rawCounts.Blocked+rawCounts.Error > 0 {
+		st.lingering = false
+		st.updateToken = ""
+		st.lingerGen = 0
+		c.setState(roomID, fp, st)
+		c.Schedule(roomID)
 		return
 	}
 
 	ep, found, err := c.reg.GetPushEndpoint(fp)
-	if err != nil || !found || !ep.LiveEnabled || ep.LiveUpdateToken != expectedToken {
+	if err != nil {
 		st.lingering = false
+		st.updateToken = ""
+		st.lingerGen = 0
+		c.setState(roomID, fp, st)
+		return
+	}
+	if !found || !ep.LiveEnabled {
+		c.ClearSubscriber(roomID, fp)
+		return
+	}
+	if ep.LiveUpdateToken != expectedToken {
+		st.lingering = false
+		st.lingerGen = 0
 		c.setState(roomID, fp, st)
 		return
 	}
@@ -359,6 +385,11 @@ func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string) {
 			updateToken: expectedToken,
 			ended:       true,
 		})
+	} else {
+		st.lingering = false
+		st.updateToken = ""
+		st.lingerGen = 0
+		c.setState(roomID, fp, st)
 	}
 }
 
@@ -497,8 +528,8 @@ func (c *LiveCoordinator) flush(roomID string) {
 		switch platform {
 		case "ios":
 			if nowActive {
-				c.stopEndTimer(roomID, fp)
-				usableUpdate := ep.LiveUpdateToken != "" && !(hasPrev && prev.ended && prev.updateToken == ep.LiveUpdateToken)
+				deadUpdate := hasPrev && prev.ended && ep.LiveUpdateToken != "" && prev.updateToken == ep.LiveUpdateToken
+				usableUpdate := ep.LiveUpdateToken != "" && !deadUpdate
 				if usableUpdate {
 					newUpdateToken := !hasPrev || prev.updateToken != ep.LiveUpdateToken
 					if !newUpdateToken && prevActive &&
@@ -520,6 +551,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 						Done:         agg.done,
 						HighPriority: highPriority,
 					}) {
+						c.stopEndTimer(roomID, fp)
 						c.setState(roomID, fp, liveDispatchState{
 							working:     agg.working,
 							blocked:     agg.blocked,
@@ -540,14 +572,19 @@ func (c *LiveCoordinator) flush(roomID string) {
 							continue
 						}
 						if !ok {
-							c.setState(roomID, fp, liveDispatchState{
+							next := liveDispatchState{
 								working:    agg.working,
 								blocked:    agg.blocked,
 								error:      agg.error,
 								active:     true,
 								startSent:  true,
 								startToken: ep.LiveStartToken,
-							})
+							}
+							if deadUpdate {
+								next.updateToken = ep.LiveUpdateToken
+								next.ended = true
+							}
+							c.setState(roomID, fp, next)
 							continue
 						}
 						claimed = true
@@ -567,6 +604,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 						Done:         agg.done,
 						HighPriority: true,
 					}) {
+						c.stopEndTimer(roomID, fp)
 						c.setState(roomID, fp, liveDispatchState{
 							working:     agg.working,
 							blocked:     agg.blocked,
@@ -575,6 +613,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 							startSent:   true,
 							startToken:  ep.LiveStartToken,
 							updateToken: ep.LiveUpdateToken,
+							ended:       deadUpdate,
 						})
 					} else if claimed {
 						c.releaseStartClaim(fp)
@@ -599,12 +638,14 @@ func (c *LiveCoordinator) flush(roomID string) {
 							HighPriority: true,
 							StaleAfter:   c.endLinger,
 						}) {
+							gen := c.nextLingerGen()
 							c.setState(roomID, fp, liveDispatchState{
 								active:      false,
 								lingering:   true,
+								lingerGen:   gen,
 								updateToken: ep.LiveUpdateToken,
 							})
-							c.startEndTimer(roomID, fp, ep.LiveUpdateToken)
+							c.startEndTimer(roomID, fp, ep.LiveUpdateToken, gen)
 						}
 					} else if (hasPrev && prev.active) ||
 						(reportedCounts && (!hasPrev || ep.LiveUpdateToken != prev.updateToken)) {

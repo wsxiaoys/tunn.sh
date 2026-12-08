@@ -439,12 +439,13 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 		t.Fatal("same start-token unexpectedly released live-start claim")
 	}
 
-	// Upload update-token without repeating platform/env or start-token -> preserves start-token and releases live-start claim.
+	// Upload update-token without repeating platform/env or start-token -> preserves start-token and keeps live-start claim
+	// so a concurrent edge that read empty LiveUpdateToken cannot win ClaimLiveStart and send a duplicate push-to-start.
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --update-token CAFEBABE02"); code != 0 || stderr != "" {
 		t.Fatalf("ios push live update-token = code %d, stderr %q; want 0", code, stderr)
 	}
-	if mr.Exists(claimKey) {
-		t.Fatal("update-token upload did not release live-start claim")
+	if !mr.Exists(claimKey) {
+		t.Fatal("update-token upload unexpectedly released live-start claim")
 	}
 	ep = readEP(iosMem.Fingerprint())
 	if !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "cafebabe02" || ep.Platform != "ios" || ep.Env != "sandbox" {
@@ -461,7 +462,6 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	}
 
 	// Clear update-token while preserving start-token and LiveEnabled, and releases live-start claim.
-	seedClaim()
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --clear-update-token"); code != 0 || stderr != "" {
 		t.Fatalf("ios clear-update-token = code %d, stderr %q; want 0", code, stderr)
 	}

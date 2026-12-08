@@ -67,6 +67,8 @@ class LiveActivityController extends ChangeNotifier {
   String? _startToken;
   String? _updateToken;
   bool _wasActive = false;
+  int? _staleSnapshotVersion;
+  bool _pendingIdleCleanup = false;
   LiveActivityCounts? _lastSyncedCounts;
   String? _lastRelaySyncKey;
   Future<void>? _syncRelayInFlight;
@@ -142,6 +144,9 @@ class LiveActivityController extends ChangeNotifier {
       unawaited(_checkInitialDeepLink());
 
       if (_isSupported && loadEpoch == _mutationEpoch) {
+        if (_enabled) {
+          _pendingIdleCleanup = true;
+        }
         try {
           await _pushService.setLiveActivityEnabled(_enabled);
         } catch (error) {
@@ -210,6 +215,7 @@ class LiveActivityController extends ChangeNotifier {
 
     if (!enabled) {
       _wasActive = false;
+      _pendingIdleCleanup = false;
       _lastSyncedCounts = null;
       _lastRelaySyncKey = null;
       _updateToken = null;
@@ -260,6 +266,25 @@ class LiveActivityController extends ChangeNotifier {
     }
   }
 
+  /// Marks the currently held [RoomController.room] snapshot as stale (e.g.
+  /// when the app enters the background or locks) so foreground resume waits
+  /// for a fresh live [RoomInfo] before deciding whether an iOS Live Activity
+  /// should be cleaned up as idle.
+  void markRoomSnapshotStale() {
+    if (_disposed) return;
+    _staleSnapshotVersion = _roomController.liveSnapshotVersion;
+  }
+
+  bool get _isRoomSnapshotStale {
+    final staleVersion = _staleSnapshotVersion;
+    if (staleVersion == null) return false;
+    if (_roomController.liveSnapshotVersion != staleVersion) {
+      _staleSnapshotVersion = null;
+      return false;
+    }
+    return true;
+  }
+
   /// Called on foreground resume to refresh notification status, re-sync relay
   /// registration, and push the latest room counts to native.
   Future<void> handleForegroundResume() async {
@@ -271,6 +296,7 @@ class LiveActivityController extends ChangeNotifier {
       _notify();
     }
     if (_isSupported && _enabled && _isPaired) {
+      _pendingIdleCleanup = true;
       await _syncRelay(
         force: true,
         clearUpdateToken: _platform == 'ios' && _updateToken == null,
@@ -291,6 +317,8 @@ class LiveActivityController extends ChangeNotifier {
     _enabled = false;
     _updating = false;
     _wasActive = false;
+    _staleSnapshotVersion = null;
+    _pendingIdleCleanup = false;
     _lastSyncedCounts = null;
     _lastRelaySyncKey = null;
     _startToken = null;
@@ -393,6 +421,8 @@ class LiveActivityController extends ChangeNotifier {
       _lastRelaySyncKey = null;
       _lastSyncedCounts = null;
       _wasActive = false;
+      _staleSnapshotVersion = null;
+      _pendingIdleCleanup = false;
       return;
     }
     if (!_loaded || !_isSupported || !_enabled || !_isPaired) {
@@ -404,19 +434,27 @@ class LiveActivityController extends ChangeNotifier {
 
   void _syncRoomCounts({bool force = false}) {
     if (_disposed || !_isSupported || !_enabled || !_isPaired) return;
+    if (_isRoomSnapshotStale) return;
     final room = _roomController.room;
     if (room == null) return;
     final counts = LiveActivityCounts.fromRoom(room);
     if (counts.isActive) {
+      _pendingIdleCleanup = false;
       if (!force && _lastSyncedCounts == counts) return;
       _lastSyncedCounts = counts;
       _wasActive = true;
       unawaited(_safeSyncLiveActivity(counts));
-    } else if (_wasActive ||
-        (_platform == 'ios' && force && _updateToken != null)) {
+    } else if (_wasActive) {
       _wasActive = false;
+      _pendingIdleCleanup = false;
       _lastSyncedCounts = counts;
       unawaited(_safeEndLiveActivity(dismissImmediately: false));
+    } else if (_pendingIdleCleanup && _roomController.liveSnapshotVersion > 0) {
+      _pendingIdleCleanup = false;
+      if (_platform == 'ios' && _updateToken != null) {
+        _lastSyncedCounts = counts;
+        unawaited(_safeEndLiveActivity(dismissImmediately: false));
+      }
     }
   }
 

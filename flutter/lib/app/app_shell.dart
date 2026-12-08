@@ -564,6 +564,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _composeDraftStore.flush().ignore();
     _alertController.suspendForBackground(widget.roomController.room);
     _inboxCoordinator.markRoomSnapshotStale();
+    widget.liveActivityController?.markRoomSnapshotStale();
     _watchCoordinator.sync();
   }
 
@@ -576,6 +577,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (!widget.lockController.isUnlocked) {
       _alertController.suspendForBackground(widget.roomController.room);
       _inboxCoordinator.markRoomSnapshotStale();
+      widget.liveActivityController?.markRoomSnapshotStale();
       _navigationCoordinator.resetInboxFilter();
     } else {
       unawaited(_inboxCoordinator.drainDeliveredAlerts());
