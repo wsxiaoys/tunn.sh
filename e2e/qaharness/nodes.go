@@ -72,10 +72,11 @@ func (s *localSTUN) serve() {
 // relayServer wraps the in-process tunn.sh relay so qaharness can stop and
 // restart it on the same Addr/HostKeyPath/RoomsDir via POST /relay/restart.
 type relayServer struct {
-	mu   sync.Mutex
-	cfg  server.Config
-	srv  *server.Server
-	done chan error
+	restartMu sync.Mutex
+	mu        sync.Mutex
+	cfg       server.Config
+	srv       *server.Server
+	done      chan error
 }
 
 func startRelayServer(cfg server.Config) (*relayServer, error) {
@@ -96,7 +97,7 @@ func (r *relayServer) startLocked() error {
 		done <- srv.SSH.ListenAndServe()
 	}()
 	if err := waitTCP(r.cfg.Addr, 10*time.Second); err != nil {
-		_ = srv.SSH.Close()
+		_ = srv.Close()
 		return fmt.Errorf("relay did not start: %w", err)
 	}
 	r.srv = srv
@@ -118,7 +119,7 @@ func (r *relayServer) Close() {
 	r.done = nil
 	r.mu.Unlock()
 	if srv != nil {
-		_ = srv.SSH.Close()
+		_ = srv.Close()
 		if done != nil {
 			select {
 			case <-done:
@@ -129,15 +130,18 @@ func (r *relayServer) Close() {
 }
 
 func (r *relayServer) Restart(roomID, nodeName string, waitTimeout time.Duration) error {
+	r.restartMu.Lock()
+	defer r.restartMu.Unlock()
+
 	r.mu.Lock()
 	oldSrv := r.srv
 	oldDone := r.done
 	r.srv = nil
 	r.done = nil
-	if oldSrv != nil {
-		_ = oldSrv.SSH.Close()
-	}
 	r.mu.Unlock()
+	if oldSrv != nil {
+		_ = oldSrv.Close()
+	}
 
 	if oldDone != nil {
 		select {
