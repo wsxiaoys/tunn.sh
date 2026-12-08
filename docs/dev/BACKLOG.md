@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-07
+Last updated: 2026-12-08
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -9,413 +9,179 @@ scope and phases, and is removed once shipped (git history keeps the record).
 
 ---
 
-## Local HTTP access to any room node (connect daemon)
+## Transport & NAT traversal candidates (2026-12-08)
 
-Reaching a node's HTTP app today is a per-port `ssh -L` (`tunn open`) and then
-`http://localhost:<port>`. Generalize *one `-L`
-per port* into **one loopback listener for the whole room**, owned by the
-connect daemon already on the machine.
+High-ROI techniques from Tailscale and NetBird not yet in `tunn.sh`, kept with
+concrete triggers (skipping items already shipped: single-socket
+`quic.Transport` demux, relay-first + zero-drop `SwapTransport`, 0-RTT
+`earlyLink`, `natcache`/`peercache`, lateral peer-relay RTT dual-gate
+hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`):
 
-**Shape.** The daemon listens on a fixed high loopback port and routes by
-hostname:
+- **Dual-stack IPv4/IPv6 sockets + IPv6 STUN / Happy Eyeballs** (Tailscale
+  `magicsock` `pconn4`/`pconn6`): `internal/node/direct_stun.go` resolves STUN
+  with `"udp"` (single family). Separating IPv4 and IPv6 UDP sockets + STUN
+  lets CGNAT / mobile callers punch over globally routable IPv6 (stateful
+  firewall only, no NAT port remapping). *Trigger:* measured CGNAT / mobile
+  direct-rate gap where both ends have IPv6.
+- **Captive portal + NAT hairpinning detection** (Tailscale `netcheck`):
+  add a plaintext HTTP `:80` `GET /generate_204` handler to `internal/edgehttp`
+  echoing a challenge header (`X-Tunn-Challenge` → `X-Tunn-Response`, exempt
+  from `:80 → :443` force-HTTPS redirects) and probe it in `internal/netcheck`
+  with redirects disabled (`http.ErrUseLastResponse`) so hotel/airport Wi-Fi
+  walls surface an actionable sign-in hint + portal URL instead of opaque
+  TLS/WS timeouts (and resist spoofed `204` middleboxes). Separately, test NAT
+  hairpinning client-side by sending a small nonce from a temp UDP socket to
+  our own STUN `srflx` and caching `hairpin` in `natcache` so same-public-IP
+  dials skip futile WAN punches when AP isolation blocks LAN. *Trigger:*
+  public-Wi-Fi UX complaints or same-NAT hairpin blackholes.
+- **Native OS path monitors: Apple `NWPathMonitor` + Android
+  `registerDefaultNetworkCallback`**: `connectivity_plus` collapses paths to
+  coarse enums (`wifi`/`mobile`) and misses same-type roams (Wi-Fi A→B, VPN
+  toggle, DHCP/gateway change), while Go's `net.Interfaces()` poll in
+  `internal/netmon` hits Android 11+ SELinux `RTM_GETLINK` restrictions
+  (`golang/go#40569`). Replace/augment `ConnectivityPlusNetwork` with ~40-line
+  native monitors feeding the existing `r.cfg.Probe` hook: Swift
+  `NWPathMonitor` on iOS/macOS (`status`, ordered interfaces, gateways) and
+  Kotlin `ConnectivityManager.registerDefaultNetworkCallback` on Android
+  (`minSdk = 24` and `ACCESS_NETWORK_STATE` are already in place; fingerprint
+  `networkHandle`, `LinkProperties` iface/addresses/routes, and capabilities —
+  including free OS `NET_CAPABILITY_CAPTIVE_PORTAL`, with 50–100 ms debounce
+  against Android's triple-callback burst). *Trigger:* mobile roaming latency
+  or Android background/roam reconnect misses.
+- **QUIC active connection migration (`quic-go` `AddPath`)**: `quic-go v0.66.0`
+  already ships `(*quic.Conn).AddPath(*quic.Transport)` + `Path.Probe(ctx)` +
+  `Path.Switch()`. On a path-change event while riding `pathDirect`, bind a
+  fresh UDP socket on the new default route (optionally explicit
+  `android_setsocknetwork` via `networkHandle` for true make-before-break on
+  Android) and run a bounded 500–800 ms `AddPath` + `Probe` **before** tearing
+  down the old transport. Against public-IP or full-cone/port-mapped targets
+  this achieves **1-RTT zero-signaling roaming** without touching the central
+  relay or `resume` reattach; on port-restricted cone targets `Probe` times out
+  harmlessly and falls through to existing `cl.ProbeNow()` → `redial()` +
+  `SwapTransport`. When `Switch()` wins, promote the new `quic.Transport` (and
+  its `readNonQUIC` loop) to `runner.tr`. *Trigger:* mobile Wi-Fi↔5G roaming
+  polish against cloud/direct nodes.
+- **One-sided symmetric NAT port-stride prediction**: today a symmetric caller
+  against a port-restricted cone node fails `direct-wan` because the node's
+  spray misses the caller's newly allocated port. Dual-STUN already yields two
+  mapped ports `(p1, p2)`, so spraying a small window around `p2 + Δ` is nearly
+  free for linear NAT444 allocators. *Trigger:* telemetry showing frequent
+  symmetric-caller → cone-node fallback to relay.
+- **Signed Room Manifest (lightweight Tailnet Lock / TKA)**: today the node's
+  QUIC cert is pinned to the host key learned over authenticated signaling, so
+  a compromised control plane could still MITM a first-time TOFU dial or inject
+  a rogue member key. Signing the room membership + node host-key manifest with
+  an admin SSH key and monotonic revision lets nodes and dialers verify offline
+  without trusting the central server. *Trigger:* security hardening milestone
+  or enterprise/self-host threat-model demand.
 
-```
-http://<port>.<node>.tunn.localhost:<daemon-port>/
-```
+**Consciously excluded from this layer** (so they are not re-derived):
+- **TUN / gVisor `netstack` / L3 routing / eBPF interception** — violates the
+  zero-root, no-`/dev/net/tun`, single-static-binary contract.
+- **UPnP IGD / NAT-PMP / PCP port mapping** — low ROI: residential networks
+  that fail STUN are overwhelmingly behind carrier CGNAT (where router port
+  mapping still yields a private/100.64 address), while public-IP routers are
+  usually cone NATs that STUN already punches, without maintaining quirky
+  router XML/SSDP parsers.
+- **256-port birthday probing** — fits always-on VPN daemons, not on-demand
+  `tunn dial` sessions that already have peer-relay and central-relay fallback,
+  and risks tripping enterprise IDS/UDP rate limits.
+- **Central relay QUIC:443 race** — central relay is a last-resort fallback
+  behind direct + peer-relay; maintaining a separate server-side `443/udp`
+  stack across L7 proxies/PaaS adds disproportionate ops cost.
+- **NetBird-style lazy connections** — solves $O(N^2)$ idle WireGuard mesh
+  keepalives; `tunn dial` is already on-demand.
+- **Custom WireGuard-style GSO/GRO `net/batching`** — handing the raw
+  `*net.UDPConn` straight to `quic.Transport` already inherits `quic-go`'s
+  offloads.
+- **External post-quantum daemon (Rosenpass)** — unnecessary because Go 1.24+
+  TLS 1.3 and OpenSSH 9.9+ already negotiate hybrid ML-KEM-768 + X25519
+  natively.
 
-`<port>` is the target's loopback port, `<node>` its room name; the daemon
-parses `Host` (or SNI) → opens the **existing** session to that node → the node
-dials `127.0.0.1:<port>` (its `forward`, already there). Upstream is the
-existing `ssh -J` / `direct-tcpip` path, so the only new code is the listener +
-a `Host`/SNI parser + dispatch — no relay or node change.
+Related: `internal/node/direct_stun.go`, `internal/dial/race.go`,
+`internal/dial/resume_runner.go`, `internal/netcheck/netcheck.go`,
+`internal/edgehttp/edgehttp.go`, `internal/netmon/netmon.go`,
+`internal/ssh443/ssh443.go`,
+`flutter/lib/features/terminal/data/connectivity_plus_network.dart`.
 
-**No WG, no mesh, no TUN/netstack/netfilter.** It is a session-plane feature:
-the daemon already holds a relay session to every node it may reach. Mesh stays
-the L3 story (arbitrary protocols, subnets); this covers HTTP/HTTPS/WS for
-every node, peer or not.
+---
 
-**Why `*.localhost`.** Browsers are not the only resolver that maps it: on
-macOS the system resolver returns `::1` **and** `127.0.0.1` for
-`9090.nonpeer.tunn.localhost` (`getaddrinfo`), so `curl`, Go and agents work
-too. `*.localhost` and `127.0.0.0/8` are both "potentially trustworthy" (W3C
-Secure Contexts §3.1), so plain HTTP is already a secure context — no cert, no
-CA. The fixed high port avoids taking `:80`/`:443`, which collide with local
-services and need privilege.
+## Transparent UDP peer relay (Geneve / VNI forwarding)
 
-**Bind both stacks.** `*.localhost` resolves to `::1` and `127.0.0.1`; the
-listener must bind both, since Happy Eyeballs picks either.
+Today's in-room peer relay (`internal/node/direct_relay.go`) terminates two
+separate QUIC+TLS connections on relay node `R` (`A ↔ R` and `R ↔ B`) and
+splices their streams with `io.Copy`. That works well for low-concurrency
+interactive traffic, but `R` pays double TLS/QUIC CPU + receive-window memory
+and introduces split congestion control (bufferbloat on `R` when one leg stalls
+while the other pushes bulk data).
+
+**Shape (mirrors Tailscale Peer Relays `net/udprelay`, RFC 8926 Geneve).** Turn
+`R` into a stateless-crypto UDP packet forwarder that never terminates QUIC:
+
+- **Wire header (8 B fixed, `OptLen=0`).** Bytes `0..1` = `0x00 0x00`, bytes
+  `2..3` = custom EtherType (control vs QUIC), bytes `4..6` = 24-bit `VNI`,
+  byte `7` = `0x00`. On the existing shared UDP socket this is **byte-level
+  orthogonal** to all three current protocols: QUIC (`b[0]&0x40 != 0`), STUN
+  (`0x0001`/`0x0101` + `0x2112A442` at bytes `4..7`), and `PunchMagic`
+  (`\x00tunnpnc`, byte 1 = `'t'`). `quic.Transport` routes Geneve packets
+  straight to `ReadNonQUICPacket`, so `A`, `B`, and `R` all reuse their single
+  NAT-mapped UDP socket with no new port or STUN mapping.
+- **Anti-amplification 3-way bind.** Signaling allocates `(vni, tokenA, tokenB)`
+  with short `BindLifetime` and idle `SteadyStateLifetime`. Each peer binds its
+  live UDP `AddrPort` via `BindReq(vni, token)` → `BindChallenge(vni, nonce)` →
+  `BindAnswer(vni, nonce)` before `R` forwards any data to that address
+  (prevents spoofed-source UDP reflection/amplification). This folds cleanly
+  into the existing punch spray: `BindReq` opens `R`'s pinhole, and the peer
+  can send QUIC `ClientHello` right behind `BindAnswer` (~1 RTT to `R`).
+- **Hot path on `R`.** In `readNonQUIC`, look up `vni`, verify `src == addrA`
+  (or `addrB`), and `WriteTo(rawPkt, partnerAddr)` **in place** without even
+  rewriting the 8-byte header (both legs share the same `VNI`). Re-binding with
+  a fresh challenge updates `addrA`/`addrB` on NAT port changes or roams.
+- **Dual `quic.Transport` on `A` and `B`.** Keep `directTr` bound directly to
+  the raw `*net.UDPConn` so LAN/WAN direct paths retain full GSO/ECN/DF. Bridge
+  stripped Geneve packets from `readNonQUIC` into a lightweight virtual
+  `genevePacketConn` (`net.PacketConn` using `geneveAddr{relay, vni}`) owned by
+  a second `relayTr`. `A` then handshakes `tunn-direct/3` **end-to-end with
+  `B`** — directly pinning `B`'s host key, reusing `B`'s 0-RTT session tickets,
+  and running a single end-to-end QUIC congestion loop.
 
 **Caveats.**
+- MTU shrinks by 8 B: `QUICInitialPacketSize = 1200` still fits inside 1280 B
+  IPv6 (`1200 + 8 + 8 + 40 = 1256`), but the virtual `PacketConn` cannot set DF
+  or run kernel PMTUD, so `relayTr` must disable PMTUD and cap payload size
+  conservatively (~1200–1232 B).
+- `A`/`B` lose GSO/ECN offload on the relayed leg (direct paths are untouched);
+  acceptable for WAN peer-relay speeds while eliminating `R`'s bottleneck.
+- UDP-only; UDP-blocked networks still fall back to central relay (`:22`/`443`).
 
-- HTTPS: plain HTTP is already a secure context, so prefer it; `https://<name>`
-  would need a certificate valid for `9090.nonpeer.tunn.localhost` (a local
-  CA) — don't unless forced.
-- Linux: `*.localhost` via the OS resolver depends on
-  `nss-myhostname`/`systemd-resolved`; browsers handle `.localhost` themselves,
-  so the browser path is the guarantee.
-- Security: this is the daemon's **first listener** (it is outbound-only
-  today). Once open, any local page can `fetch()` any node in the room — the
-  `daemon-local-forward` boundary. Gate with a per-node open action, or a
-  one-time token in the name.
+**Trigger:** low-spec peer-relay hosts hitting CPU/memory pressure under splice
+load, interactive latency spikes during concurrent bulk transfers over a peer
+relay, or wanting end-to-end 0-RTT and unified `tunn-direct/3` handling on
+relayed legs.
 
-Related: `internal/node/daemon.go`; loopback resolution measured 2026-11-28.
-
-**Update 2026-12-03 — named access vs Tailscale; https only if forced.** Re-derived
-and widened in the `laptop.tunn`-vs-Tailscale discussion. Design of record for the
-https branch: card `t_5f961d7f` (blocked; do not start).
-
-- **Named access is equivalent to Tailscale's named access** on every axis that
-  matters here: a stable name per node; the port in the name is the service's own
-  port (no mapping); plain http by default; end-to-end encryption with the relay
-  seeing metadata only; automatic reconnect. **Three structural differences:**
-  (a) the *scope* of the name — Tailscale's resolves OS-wide (any app, Safari,
-  curl), ours only inside our own client and proxy; (b) reach — it is L3 (any
-  protocol, subnet routes, exit nodes), we are loopback plus an allow-list;
-  (c) it has an https switch (`serve` plus certs, which publishes machine names to
-  Certificate Transparency), and we have none.
-- **So local web apps are a wash, not an opportunity.** The only case with real
-  volume is the **dev server** ("see it from my phone while I work on that
-  machine"), and there we neither gain nor lose against Tailscale. **Investment
-  level: maintenance only.** The one structural edge is the one Tailscale cannot
-  have — we own the terminal, so "the dev server printed a URL, one tap in our
-  browser" — and that edge **already ships**: the terminal extracts a printed URL,
-  rewrites a loopback host to the node's name (`http://localhost:5173` ->
-  `http://box.tunn:5173`) and offers open-in-room-Browser / external / copy
-  (`flutter/lib/features/terminal/domain/terminal_url_extractor.dart` + the tap
-  handler in `terminal_page.dart`; OSC 8 links win, wrapped rows are rejoined,
-  trailing punctuation is trimmed). One gap: an `https://localhost:*` URL is
-  rewritten to `https://<node>.tunn:*`, which has no server today (the name is
-  http-only — see the https branch below). `ssh -L` stays the universal fallback: we are
-  "`ssh -L` automated".
-- **Measured 2026-12-03** (evidence, not guesswork): iOS `WKWebView` has no
-  service workers at all (Apple, 2025-02: no supported way to enable them);
-  `app.ovis.sh/sw.js` is a real service worker (network-first navigation,
-  cache-first content-addressed assets, so losing it costs offline, not
-  correctness); `app.t3.codes/sw.js` serves `index.html` (no service worker), and
-  its bundle branches on `window.isSecureContext` before using the Clipboard API,
-  falling back to a "press Ctrl+C" hint. So the secure-context loss is graceful in
-  both. The one hard friction is the **host check** in modern dev servers (Vite
-  `server.allowedHosts`, Next `allowedDevOrigins`), which bites the same way under
-  Tailscale.
-- **https stays "only if forced"**, now with the price spelled out: our own CA, a
-  node-generated key pair and CSR, a short-lived leaf pushed over the existing
-  control channel, TLS terminated inside the node daemon on a channel it already
-  accepts (no new listener, no new port), a dumb client that only forwards bytes,
-  and a web view whose trust is limited to `*.tunn` and our CA. It buys a real
-  secure context and host normalization for free; it buys **no** reach, **no**
-  third-party OAuth and **no** passkeys. Excluded: wildcard private keys,
-  termination at the edge, system-wide trust.
+Related: `internal/node/direct_relay.go`, `internal/node/direct_quic.go`,
+`internal/proto/direct.go`, `internal/netwin/netwin.go`.
 
 ---
 
-## Spawn a node into a room
+## Multi-edge placement & drain polish (Phase 4)
 
-Stand up compute on demand and have it join the room as a node — a GPU box, a
-beefy builder, a throwaway test host — then let it go.
+- **Target-aware edge selection / Home Edge probing**: BGP anycast knows
+  neither edge load nor which edge already holds the target node, so callers
+  can land on an edge that has to inter-edge splice. Once running a larger
+  multi-region fleet, consider client-side latency probing with hysteresis
+  (Tailscale Home DERP pattern) or a placement policy that prefers the edge
+  holding the target, then the least-loaded edge in the caller's region.
+  *Trigger:* multi-region edge scale where inter-edge splice overhead becomes
+  measurable.
+- **Fail health checks at drain start**: during a busy deploy, a draining edge
+  keeps receiving new connections from the LB until the drain finishes (up to
+  8 s) and refuses them fast. Measure whether failing `/healthz` at drain start
+  pulls the instance out of routing sooner. *Trigger:* user-visible refused
+  connects during deploys.
 
-**Why.** The star-mesh shape: a cheap always-on box runs the long-lived lead
-agent, while the powerful nodes are bursty and come and go. Today a node
-must already exist and be enrolled by hand; this is the missing "make me a
-node" step.
-
-**It is not a new concept.** A spawned node is an ordinary node: it runs
-`ssh tunn.sh connect | sh` (the existing bootstrapper), appears in
-`ssh tunn.sh info`, is reached per `Allowed`, and is dispatched to like any
-other. Nothing downstream — agent skill, `-J`, port forwards, web terminal —
-changes. The node note ("gpu: training") is how it advertises what it is for.
-
-**One spawn group, one LAN.** Because we control placement, a spawn group for
-one room/task lands in one private network (one provider, region, VPC/subnet).
-That keeps the *workload's* node-to-node traffic on the LAN — NCCL/MPI,
-dataset shuffling — instead of crossing the tunn.sh relay, which is the
-concrete recovery of the relay-only bandwidth cost for spawned nodes. Scope
-note: this is the *workload's* data plane (e.g. `AllReduce` between workers);
-tunn's own reach is a separate path and can also take the direct route — see
-"Direct is caller-agnostic" below. Cross-provider groups can't share a LAN
-without peering/VPN, so the guarantee implies one provider + region per group.
-
-**Skill consistency — bounded LAN-direct.** The agent skill must stay
-one interface: `ssh <name>.tunn` for every node, spawned or not. So the
-same-LAN advantage is not exposed by giving the skill a second mechanism (e.g.
-ssh the spawn group's private IP); it goes into the transport, transparently:
-`Host *.tunn` → `ProxyCommand tunn dial`, which races the LAN candidate against
-the warm relay and falls back. LAN-direct here means exactly three pieces — a
-node-side TCP listener, the candidate report, and the host-key pin — with **no
-mDNS, no STUN, no punch, no QUIC**, used only where spawn
-*guarantees* the same LAN. The agent's artifact/dataset traffic to a spawned
-group then stays on the LAN instead of the relay, with no change to how the
-agent addresses nodes.
-
-**Direct is caller-agnostic.** The dialer lives wherever an ssh caller lives,
-and `Allowed(caller, target)` does not care what kind of caller it is — so
-node→node and admin→node use the identical path. A node installs the same
-`*.tunn` block on `tunn connect` (`sshconfig.go`), so `ssh <peer>.tunn` from a
-node goes through the same `tunn dial`.
-
-**Enrollment is the crux.** Nodes enroll by having their key added as a node
-member *before* they connect; there is no self-service join. Two shapes:
-
-1. **Spawner pre-authorizes (MVP).** The operator generates a fresh keypair,
-   adds its public key as a node member via the existing store API, injects
-   the private key with cloud-init, and the box runs the normal bootstrapper.
-   No new server primitive.
-2. **Enrollment token (shipped).**
-   This is the browser *pairing* flow, for a node: an admin mints a
-   room-scoped, single-use, short-TTL code; the box runs `connect --code …`,
-   files a pending join and waits; the admin approves the key in the TUI.
-   Node-only, so a leaked code can't take over a room. It shipped as a
-   standalone milestone (useful without spawning); this section keeps only the
-   spawn-specific parts.
-
-**Where the control lives.** Start client-side: the operator's TUI/web calls
-the provider API with their own credentials (the server holds no cloud
-secrets) and only *enrolls* the result. A server-side spawner is a product
-decision, not a protocol one.
-
-**Lifecycle is the hard part.** Ephemeral by default: a TTL and idle timeout,
-with teardown that still fires when the control plane is down (a
-self-destruct timer inside the box, in addition to the spawner reaping
-provider-tagged instances). Orphans are the failure mode to design against.
-
-**Safety.** Admin-only. Spend caps, provider tags carrying the room, and no
-way for an ordinary member — or the agent — to spawn. An agent *requesting* a
-spawn (a note/request the operator approves) is a much later step; auto-spawn
-by an agent is not this idea.
-
-**Open questions.** Provider abstraction (other cloud VM providers); instance
-types incl. GPUs; ephemeral-only or also persistent; cost visibility; whether
-the room records the spawn as an event.
-
----
-
-## Inter-edge stream window tuning
-
-The inter-edge yamux session uses a 4 MB stream window,
-against yamux's 256 KB default. A stream's throughput is bounded at
-window/RTT, so 4 MB allows about 27 MB/s at 150 ms. This is a **constant,
-not a design decision**: tune it once Phase 4 puts edges in different regions
-and cross-region throughput can be measured. The node ↔ edge leg keeps the
-default window, so it can still cap a spliced stream before the inter-edge
-hop does. Raising that one is a node-client change.
-
-Related: `internal/interedge/interedge.go` (`streamWindow`).
-
----
-
-## Single-session bulk throughput over `ssh -J` (if we ever care)
-
-Measured end to end: 3 MiB through `ssh <node>.tunn` took
-6–8 s, about 0.4–0.5 MB/s. The splice is **not** the cause: runs classified
-from the `splice to`/`splice from` log lines took the same time spliced and on
-the local fast path. The figure is RTT × the nested SSH channel window — the
-node was also the measuring host, so each byte crossed the Pacific twice. If
-bulk copies through tunn.sh ever matter, the levers are the node ↔ edge and
-nested-SSH windows, not the inter-edge hop. Trigger: a user complaint about
-`scp`/`rsync` speed through a node.
-
-Related: `docs/dev/loadtest.md`.
-
----
-
-## Placement policy: prefer the edge that already holds the target (Phase 4)
-
-LiveKit's nodes report stats to Redis and a node selector picks where a room
-lives: `utilization < sysload_limit`, then the region nearest the signaling
-instance, then random — the region itself chosen by geo/latency-aware DNS. Ours
-is decided by BGP anycast, which knows neither load nor where the target already
-is, so a caller can land on an edge that does not hold their node. Worth a
-placement policy once there is a choice: prefer an edge that already holds the
-target, then the least loaded edge in the caller's region. Trigger: Phase 4,
-when there is more than one edge to choose between.
-
-Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
-distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
-
----
-
-## A draining edge refuses new connections instead of rerouting them (Phase 4 follow-up)
-
-Measured: about 5 s into a machine's drain,
-two new `ssh -J` connects both failed in about 0.25 s with `Connection closed
-by …`, and the edge proxy logged `instance refused connection … 0.0.0.0:2222`
-twice for that machine. The load balancer keeps sending new connections to a
-machine that is still `started`, and it did not retry them on the sibling.
-(A connect about 1 s into the same drain succeeded; it logged no splice line,
-so it most likely landed on the other machine — inferred, not shown.)
-
-A fast refusal is the better of the two failure modes: the client retries and
-lands on the healthy machine, instead of being handed a session that dies at
-the bound. The window is only as long as the drain — 152 ms when idle — so the
-common deploy case is invisible; it shows only when live sessions hold the
-drain toward its 8 s bound.
-
-Possible improvement, **to be measured, not assumed**: fail the health check
-at drain start and see whether the proxy takes the machine out of routing
-sooner. Today's checks run every 15 s, and we do not know how quickly the proxy
-acts on check state. Trigger: a user-visible complaint about refused connects
-during deploys, or a deploy cadence that makes drains with live sessions
-common.
-
-Related: `internal/server/drain.go`.
-
----
-
-## Ports and firewall reference
-
-Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
-operator runbook, the SSH-over-443 path in `internal/edgehttp`, and the
-inter-edge `:7443` in `internal/interedge`. There is no single list, and the runbook
-says nothing about firewall rules. LiveKit keeps a dedicated page of required
-ports and suggested firewall rules. Worth one table once the inter-edge listener
-is real.
-
-Probing pitfall for that table: the edge completes the TCP handshake
-on **any** port of the app's IP, so a bare `connect()` success does not mean a
-port is exposed. Send data and read a line. Measured: off-platform,
-`:22` answers `SSH-2.0-tunn.sh` while `:7443` gives no reply in 4 s; from the
-private mesh, `:7443` is reachable.
-
-Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
-ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewall/>.
-
----
-
-## Boot Redis budget (Phase 4 follow-up)
-
-An edge once exited at boot twice in a row with `startup: redis: read
-tcp […]: i/o timeout`, on an image whose
-`store.ConnectRedis` already retries its `Ping` through `readWithRetry`; the
-platform restarted it and it was healthy about 4 s later. The suspicion was that a
-connection-level stall escaped the 1/2/3 s attempt budgets and hit the 5 s
-socket timeout. Measured, it does not: a proxy that accepts and never sends a
-byte (`TestConnectRedisSilentConns`, `internal/store`) shows the handshake
-read is bounded by each attempt's budget. Redis silent on the first fresh
-connection → connected at ~1.1 s (2 connections); on the first two → ~3.1 s
-(3); on all three → exit at ~6.6 s (3) with the production error string. go-redis
-sets the socket deadline to the earlier of the context's and `ReadTimeout`, so
-an attempt budget's expiry reads as a `net` `i/o timeout` too. So that edge saw
-Redis silent for ~6.5 s on three fresh connections, on each of two boots.
-Suspected cause: a rolling deploy reconnecting every edge at once.
-
-Option: give the boot its own, longer budget (its own constant, not
-`redisTimeout`), e.g. per-attempt 1/2/3/4/5 s, ≈ 16 s worst case, so a boot
-rides out a longer silence. Declined for now: exiting fast and letting the
-platform restart the machine already recovered it in seconds, and a wider
-window only makes the exit on a real outage slower. Trigger: boots failing
-often enough that the restart loop itself costs more than a longer wait.
-
-Related: `internal/store/redis.go` (`ConnectRedis`, `readWithRetry`), `internal/redisretry`.
-
----
-
-## Splice write path: flush interval and per-kind buffers
-
-LiveKit's config names two bounds we leave implicit: a write-coalescing window
-(`batch_io` — flush when the queue reaches `batch_size` or `max_flush_interval`
-elapses) and a per-stream packet buffer (`packet_buffer_size_video` /
-`packet_buffer_size_audio`), i.e. video and audio do not share one number. Our
-equivalents are a single `4 MB` inter-edge window constant
-and whatever the copy path does per write. Absorb: size the window per stream
-kind — a terminal stream and a bulk stream do not want the same buffer — and
-consider an explicit small flush/coalescing window if the splice turns out to
-trade syscalls for latency. Trigger: once the splice exists and can be
-measured.
-
-Related: `internal/interedge/interedge.go` (`streamWindow`).
-Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
-server config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>.
-
----
-
-## Presence phantoms after an edge dies
-
-Every edge keeps a presence view of the nodes the other edges
-hold, rebuilt from the leases on every
-(re)subscribe. An edge that dies without publishing `node.offline` leaves its
-nodes "online" in `info` and room snapshots on the other edges until
-they reconnect, the next resync, or a splice to them is answered `offline`
-The phantom is accepted: a grant reads the view for the holder
-(`redisDirectory.holder`) while it is live, so a phantom splice is attempted
-and answered `offline`, which forgets the entry and falls back to the lease.
-Each edge also rebuilds the
-view from the live leases on a timer (`presenceResyncInterval`, default 60 s),
-so a dead edge's nodes stop being shown once their leases expire — the timer,
-not a heartbeat.
-
-Related: `internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Online`.
-
----
-
-## Per-machine env does not survive a deploy (operational pitfall)
-
-A machine-level env override (set on a single machine rather than in the app
-config) is **wiped by the next deploy**: a deploy re-applies the app config to
-every machine. Measured: `TUNN_EDGE_ADDR` set that way was gone after the
-deploy, and the process booted with `inter-edge: off`. The earlier
-"deploy keeps it" observation predated the setting and never tested
-this. Rule: anything machine-specific must be either **derivable at boot**
-from one fleet-wide value, or **re-applied after every deploy** — never set
-once per machine and assumed to stick. Today's resolution for the inter-edge
-address is the former: `TUNN_EDGE_ADDR=auto` resolves the host's single ULA
-(`fc00::/7`) on `:7443` and refuses when ambiguous. Trigger: the next
-per-machine setting anyone proposes.
-
-Related: `internal/interedge` `ResolveAddr`.
-
----
-
-## Open questions: server-API muxers (`herdr-core` / `rex`), ADE/ACP, self-hosting
-
-Recorded 2026-12-04 from a design discussion. **Nothing in this section is settled** — it
-records the open questions with the current leaning and the evidence behind it, so a later
-pass starts from the argument rather than re-deriving it.
-
-Leaning (mzh, 2026-12-04; a leaning, not a decision): tunn.sh goes **TUI-first** — it owns
-reach/resume (`<node>.tunn`), the attach loop, and node-side agent metadata (`OSC 7501` +
-local harness/transcript resolution), while process persistence and layout stay with the
-host's session manager. Two things stay explicitly **open**: (a) whether tunn.sh should ever
-own sessions itself (a session supervisor holding the process, vs. renting a muxer), and
-(b) how much of the ADE/ACP world is a backend to integrate versus a competitor to sit
-beside. "Don't build a full muxer" (panes, split layout, terminal emulation/reflow) is a
-hypothesis to test, not a settled rule.
-
-Newer runtimes split the server/API from the UI, which separates listing from interactive
-attach — that split is the concrete thing to reason about:
-
-- **`herdr-core` (`hc`):** A separate runtime from the `herdr` TUI (agents/sessions are not
-  shared, by design; whether the TUI moves onto core is still *open upstream*). Its model is
-  flat (`machine/terminal`; no workspaces/tabs/panes) and status is `OSC 7501` only. Unlike
-  `rex`, `hc` already ships an interactive PTY attach command (`hc attach <id>`, with
-  `--history` / `--observe`), so a first cut needs no new protocol client — `hc ls --json` +
-  `hc attach` fits the existing `herdrAttach` loop (cost: `ctrl+\` detach, a fork per tab
-  switch, polling for status). A `protoSource` over `hc connect` OpenRPC
-  (`terminal.attach` framed stream + `events.subscribe`) would remove those, at the price of
-  a pinned, probed (`hc schema`) dependency while the API is `0.x` preview.
-- **`rex` (Superlogical):** Keeps a `session → window → block` hierarchy (its core does have
-  the levels; `hc` does not), but CLI `rex attach` is print-only (`attachable: false` in
-  `internal/node/muxer.go`). Listing works via CLI (`--json`); interactive attach needs a
-  `protoSource` speaking its revision-negotiated server API and `data.connect` WebSocket
-  (`rex.data.terminal.v1`) — unless upstream adds an interactive CLI attach.
-- **ADE / ACP-first tools** (Paseo, T3 Code, Orca, and the vendors' own apps): they spawn and
-  own agent threads rather than attachable terminals, and mostly expose CLI list commands
-  (`paseo agent ls`, `t3 thread list`, `orca worktree list`) but no terminal to attach. If
-  surfaced at all, treat them as read-only list/attention sources, not muxer providers — but
-  whether that is the right call is **open**.
-
-Candidate boundaries **if** integration happens (proposed, not decided):
-
-- **`Tab` stays the sole client-visible unit** (one attachable unit: tmux/zellij tab, herdr
-  pane, hc terminal, rex block); vendor layout trees and split geometries are not mirrored.
-- **Agent conversation/status stays independent of the muxer provider** (node-side `OSC 7501`
-  / protocol status + local transcript resolution); neither `hc` nor `rex` exposes ACP-level
-  structured turns, so that layer has to be a node-side concern either way.
-
-Trigger: revisit when `herdr-core` adoption or an ADE's API warrants it; `hc` can go in as
-`hc ls` + `hc attach` on the existing loop, a `protoSource` only if `rex` (or `hc connect`
-streaming) needs it.
-
-Related: `internal/node/muxer.go`, `internal/node/herdr_attach.go`,
-`internal/node/session.go`, `internal/node/state.go`, `internal/node/osc7501.go`.
+Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
+`internal/edgehttp/edgehttp.go`.
 
 ---
 
@@ -423,13 +189,13 @@ Related: `internal/node/muxer.go`, `internal/node/herdr_attach.go`,
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing, not urgent:
 
-- **Split monolithic high-churn packages and Flutter god widgets**: `internal/node` (10.5k+ LOC; `session.go`, `node.go`) and `internal/dial` (9.3k LOC; `race.go` vs `relayfirst.go`, dual CLI/embedded relay & signal stacks); Flutter `browser_page.dart` (3.3k LOC), `terminal_keyboard_bar.dart` (1.5k), `terminal_session_controller.dart` (1.2k), `theme_sheet.dart` (1.1k), `terminal_files_panel.dart` (1.1k), `room_shell.dart` (800).
+- **Split monolithic high-churn packages and remaining Flutter god widgets**: `internal/node` (10.5k+ LOC; `session.go`, `node.go`) and `internal/dial` (9.3k LOC; `race.go` vs `relayfirst.go`, dual CLI/embedded relay & signal stacks); remaining large Flutter files (`browser_page.dart` 3.3k LOC, `theme_sheet.dart` 1.1k, `room_shell.dart` 800; terminal widgets/controllers were split in `fd471ae`).
 - **Dart DL ABI verification / `ffigen` for `cmd/libtunn`**: FFI symbol exports are now derived from `cmd/libtunn/export.go` as the single source of truth (`make ffi-exports` + `TestFFIExportsSSOT` drift tests), and the dylib-loading boilerplate was extracted into `flutter/lib/core/native/tunn_dylib_loader.dart`; remaining deferred work is evaluating `ffigen` / Dart DL ABI verification for `cmd/libtunn/dart_dl.go`.
-- **Unify Go/Dart protocol codecs & agent crypto**: Move `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `room_agents_codec.dart` and the `pinenacl` dependency) or add shared cross-language golden JSON contract tests for `RoomInfo`, `TermState`, `NetcheckResult`, and `PingResult`.
-- **Replace timing-coupled Go tests and package-global seams**: Reduce the ~150 `time.Sleep` calls across Go tests in favor of condition-polling / channel signals, inject dependencies via struct options instead of mutating package globals in `internal/node/node.go` and `internal/dial/signalproxy.go`, and enable `t.Parallel()`.
+- **Move `RoomAgentsBlob` unsealing into `cmd/libtunn`**: Shared Go/Dart golden JSON contract tests shipped in `a84a21f`; remaining optional cleanup is moving `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `room_agents_codec.dart` and the `pinenacl` dependency).
+- **Replace timing-coupled Go tests and package-global seams**: Reduce the ~210 `time.Sleep` calls across Go tests in favor of condition-polling / channel signals, inject dependencies via struct options instead of mutating package globals in `internal/node/node.go` and `internal/dial/signalproxy.go`, and enable `t.Parallel()`.
 - **Fix macOS-local Go unit test portability**: Resolve the 5 macOS-only test failures (`internal/dial/sync_test.go` `/var` vs `/private/var` symlink, `internal/node` `TestStartDetachedRunsInItsOwnSession` and `TestPtySSHTTY`).
-- **Structured server logging & basic metrics**: Migrate `cmd/tunn.sh`, `internal/server`, `internal/mesh`, and `internal/edgehttp` from `log.Printf` to stdlib `log/slog`, and expose basic runtime/splice/cache metrics via `expvar` or `/metrics`.
-- **Flutter package metadata & third-party fork hygiene**: Rename `pubspec.yaml` package from `conduit` and update its description, document/upstream `dartssh2_conduit` and `conduit_vt` fork deltas, remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream, and parameterize `GOARCH` in `flutter/tool/build_tunn_dial.sh`.
+- **Basic server metrics**: Server logging moved to `log/slog` in `aaea7c9`; remaining deferred work is exposing basic runtime/splice/cache metrics via `expvar` or `/metrics`.
+- **Flutter package metadata & third-party fork hygiene**: Rename `pubspec.yaml` package from `conduit` and update its description (still says `"tunn.sh macOS client"` despite iOS/Android support), document/upstream `dartssh2_conduit` and `conduit_vt` fork deltas, remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream, and parameterize `GOARCH` in `flutter/tool/build_tunn_dial.sh`.
 - **Theme palette file & Flutter `material_ui` migration**: Split `flutter/lib/core/theme/app_palette.dart` (1.5k LOC) if palette churn grows, and migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 
 ---
@@ -438,6 +204,25 @@ Deferred items from the December 2026 codebase-wide technical debt review — wo
 
 Considered and consciously not done. Kept so they are not re-derived — each
 carries why it was dropped and what would revive it.
+
+### Cloud VM spawning & orchestration — dropped 2026-12-08
+
+Building multi-cloud VM provisioning, GPU placement, spend caps, and
+anti-orphan lifecycle management inside tunn.sh is out of scope — it rebuilds
+an infrastructure orchestrator on top of a zero-account SSH transport tool. Any
+cloud VM or container can already join a room in one line via
+`ssh tunn.sh connect --code … | sh` (or a pre-authorized key). If ephemeral
+compute ever needs first-class support, keep it scoped to a node-side
+`--idle-exit` / TTL flag rather than cloud-provider APIs.
+
+### ADE/ACP integration & owning a session supervisor — dropped 2026-12-08
+
+Server-API muxers (`herdr-core` / `hc` and `rex`) already shipped in
+`internal/muxer`. The remaining open questions from the 2026-12-04 discussion —
+integrating ADE/ACP-first tools (Paseo, T3 Code, Orca) and having tunn.sh own a
+session supervisor/muxer itself — are dropped: tunn.sh stays focused on
+reach/resume, attaching to the host's muxer, and node-side agent metadata
+(`OSC 7501` + local transcripts).
 
 ### Tell a revoked caller why its session closed (node client) — dropped 2026-11-28
 
