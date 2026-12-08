@@ -740,7 +740,16 @@ fi
 # is unavailable" and the Terminal silently falls back to the relay bastion.
 # Refuse to upload such a binary.
 engine_bin=$flutter_dir/build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app/Runner
-exported_symbols="tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_probe tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+exports_src=$root/cmd/libtunn/export.go
+if [ ! -f "$exports_src" ]; then
+	echo "release-ios: $exports_src: missing (cannot determine expected FFI exports)" >&2
+	exit 1
+fi
+exported_symbols=$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)
+if [ -z "$exported_symbols" ]; then
+	echo "release-ios: no //export symbols found in $exports_src" >&2
+	exit 1
+fi
 dyld_info_cmd="$xcrun dyld_info -exports $engine_bin"
 
 if [ "$dry_run" = 1 ]; then

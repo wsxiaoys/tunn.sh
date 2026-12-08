@@ -7,8 +7,16 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -979,4 +987,425 @@ func TestRelayExec(t *testing.T) {
 	if fail["ok"] != false || fail["error"] != "unknown command" {
 		t.Fatalf("unknown cmd relayExec = %v, want ok:false unknown command", fail)
 	}
+}
+
+// TestFFIExportsSSOT verifies that cmd/libtunn/export.go is the single source
+// of truth for every exported tunn_* C symbol and that all derived iOS linker
+// files, Xcode build wiring, and Dart FFI bindings match it strictly without
+// drift. Runs under both CGO_ENABLED=0 and CGO_ENABLED=1.
+func TestFFIExportsSSOT(t *testing.T) {
+	goSyms := parseGoFFIExports(t, ".")
+	repoRoot := filepath.Join("..", "..")
+
+	t.Run("tunn-exports.txt", func(t *testing.T) {
+		path := filepath.Join(repoRoot, "flutter", "ios", "Runner", "tunn-exports.txt")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var got []string
+		seen := make(map[string]bool)
+		for lineNo, raw := range strings.Split(string(data), "\n") {
+			line := strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if !strings.HasPrefix(line, "_") {
+				t.Errorf("%s:%d: expected leading underscore, got %q (run `make ffi-exports`)", path, lineNo+1, line)
+				continue
+			}
+			sym := strings.TrimPrefix(line, "_")
+			if seen[sym] {
+				t.Errorf("%s:%d: duplicate symbol %q (run `make ffi-exports`)", path, lineNo+1, sym)
+				continue
+			}
+			seen[sym] = true
+			got = append(got, sym)
+		}
+		assertExactSortedSymbols(t, "flutter/ios/Runner/tunn-exports.txt", goSyms, got, "run `make ffi-exports`")
+	})
+
+	t.Run("TunnExports.xcconfig", func(t *testing.T) {
+		path := filepath.Join(repoRoot, "flutter", "ios", "Flutter", "TunnExports.xcconfig")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v (run `make ffi-exports`)", path, err)
+		}
+		var ldflagsLine string
+		for lineNo, raw := range strings.Split(string(data), "\n") {
+			line := strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "//") {
+				continue
+			}
+			if strings.Contains(line, "OTHER_LDFLAGS") {
+				t.Fatalf("%s:%d: must not define OTHER_LDFLAGS directly (would leak into app extensions): %q", path, lineNo+1, line)
+			}
+			if strings.HasPrefix(line, "TUNN_EXPORT_LDFLAGS") {
+				if ldflagsLine != "" {
+					t.Fatalf("%s:%d: duplicate TUNN_EXPORT_LDFLAGS definition (run `make ffi-exports`)", path, lineNo+1)
+				}
+				ldflagsLine = line
+				continue
+			}
+			t.Errorf("%s:%d: unexpected directive %q (run `make ffi-exports`)", path, lineNo+1, line)
+		}
+		if ldflagsLine == "" {
+			t.Fatalf("%s: missing TUNN_EXPORT_LDFLAGS assignment (run `make ffi-exports`)", path)
+		}
+		key, val, ok := strings.Cut(ldflagsLine, "=")
+		if !ok || strings.TrimSpace(key) != "TUNN_EXPORT_LDFLAGS" {
+			t.Fatalf("%s: malformed assignment %q (run `make ffi-exports`)", path, ldflagsLine)
+		}
+		var got []string
+		seen := make(map[string]bool)
+		for _, tok := range strings.Fields(val) {
+			if !strings.HasPrefix(tok, "-Wl,-u,_") {
+				t.Errorf("%s: unexpected linker flag %q, want -Wl,-u,_<sym> (run `make ffi-exports`)", path, tok)
+				continue
+			}
+			sym := strings.TrimPrefix(tok, "-Wl,-u,_")
+			if seen[sym] {
+				t.Errorf("%s: duplicate flag for symbol %q (run `make ffi-exports`)", path, sym)
+				continue
+			}
+			seen[sym] = true
+			got = append(got, sym)
+		}
+		assertExactSortedSymbols(t, "flutter/ios/Flutter/TunnExports.xcconfig", goSyms, got, "run `make ffi-exports`")
+	})
+
+	t.Run("DebugAndReleaseXcconfig", func(t *testing.T) {
+		const wantInclude = `#include "TunnExports.xcconfig"`
+		for _, name := range []string{"Debug.xcconfig", "Release.xcconfig"} {
+			path := filepath.Join(repoRoot, "flutter", "ios", "Flutter", name)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			found := false
+			for _, raw := range strings.Split(string(data), "\n") {
+				if strings.TrimSpace(raw) == wantInclude {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("%s: missing %s", path, wantInclude)
+			}
+		}
+	})
+
+	t.Run("project.pbxproj", func(t *testing.T) {
+		path := filepath.Join(repoRoot, "flutter", "ios", "Runner.xcodeproj", "project.pbxproj")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		src := string(data)
+		if n := strings.Count(src, "-Wl,-u,_tunn_"); n != 0 {
+			t.Errorf("%s: found %d hardcoded -Wl,-u,_tunn_ entries; use $(TUNN_EXPORT_LDFLAGS) from TunnExports.xcconfig instead", path, n)
+		}
+		if n := strings.Count(src, `"$(TUNN_EXPORT_LDFLAGS)"`); n != 6 {
+			t.Errorf("%s: found %d \"$(TUNN_EXPORT_LDFLAGS)\" references, want 6 (Runner Debug/Release/Profile x iphoneos/iphonesimulator)", path, n)
+		}
+		if n := strings.Count(src, `exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt`); n != 6 {
+			t.Errorf("%s: found %d exported_symbols_list references, want 6", path, n)
+		}
+	})
+
+	t.Run("DartFFIBindings", func(t *testing.T) {
+		nativeDir := filepath.Join(repoRoot, "flutter", "lib", "core", "native")
+		knownBindings := map[string]bool{
+			"tunn_dial_library.dart":  true,
+			"tunn_socks_library.dart": true,
+			"tunn_dylib_loader.dart":  true,
+		}
+		lookupRe := regexp.MustCompile(`lookup(?:Function)?\s*<[^>]+>\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]`)
+		anyLookupRe := regexp.MustCompile(`\blookup(?:Function\b|\s*<)`)
+
+		entries, err := os.ReadDir(nativeDir)
+		if err != nil {
+			t.Fatalf("read %s: %v", nativeDir, err)
+		}
+		seenFiles := make(map[string]bool)
+		seenSyms := make(map[string]string)
+		var dartSyms []string
+
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".dart") {
+				continue
+			}
+			name := entry.Name()
+			path := filepath.Join(nativeDir, name)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			stripped := stripDartComments(string(data))
+			if !knownBindings[name] {
+				if anyLookupRe.MatchString(stripped) {
+					t.Errorf("%s: unexpected FFI lookupFunction/lookup< outside known binding files; register it in TestFFIExportsSSOT", path)
+				}
+				continue
+			}
+			seenFiles[name] = true
+			matches := lookupRe.FindAllStringSubmatch(stripped, -1)
+			if len(matches) == 0 {
+				t.Errorf("%s: expected at least one FFI symbol lookup, found 0", path)
+			}
+			for _, m := range matches {
+				sym := m[1]
+				if prevFile, dup := seenSyms[sym]; dup {
+					t.Errorf("duplicate Dart FFI lookup for %q in %s (already bound in %s)", sym, name, prevFile)
+					continue
+				}
+				seenSyms[sym] = name
+				dartSyms = append(dartSyms, sym)
+			}
+		}
+
+		for name := range knownBindings {
+			if !seenFiles[name] {
+				t.Errorf("expected Dart FFI binding file %s is missing under %s", name, nativeDir)
+			}
+		}
+
+		slices.Sort(dartSyms)
+		assertExactSortedSymbols(
+			t,
+			"Dart FFI bindings (flutter/lib/core/native/)",
+			goSyms,
+			dartSyms,
+			"keep Dart bindings and cmd/libtunn/export.go in sync (and run `make ffi-exports`)",
+		)
+	})
+}
+
+func parseGoFFIExports(t *testing.T, dir string) []string {
+	t.Helper()
+	exportPath := filepath.Join(dir, "export.go")
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, exportPath, nil, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse %s: %v", exportPath, err)
+	}
+
+	funcDocs := make(map[*ast.CommentGroup]*ast.FuncDecl)
+	for _, decl := range f.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Doc != nil {
+			funcDocs[fn.Doc] = fn
+		}
+	}
+
+	seen := make(map[string]token.Pos)
+	var syms []string
+	for _, cg := range f.Comments {
+		for _, c := range cg.List {
+			sym, isDir, err := parseTestExportComment(c.Text)
+			if !isDir {
+				continue
+			}
+			pos := fset.Position(c.Pos())
+			if err != nil {
+				t.Fatalf("%s: %v", pos, err)
+			}
+			fn, ok := funcDocs[cg]
+			if !ok {
+				t.Fatalf("%s: //export %s must be attached to a function declaration", pos, sym)
+			}
+			if fn.Recv != nil {
+				t.Fatalf("%s: //export %s cannot be attached to a method", pos, sym)
+			}
+			if fn.Name.Name != sym {
+				t.Fatalf("%s: //export %s does not match function name %s", pos, sym, fn.Name.Name)
+			}
+			if prev, dup := seen[sym]; dup {
+				t.Fatalf("%s: duplicate //export %s (previous at %s)", pos, sym, fset.Position(prev))
+			}
+			seen[sym] = c.Pos()
+			syms = append(syms, sym)
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if name == "export.go" || name == "gen_exports.go" {
+			continue
+		}
+		otherFset := token.NewFileSet()
+		otherPath := filepath.Join(dir, name)
+		other, err := parser.ParseFile(otherFset, otherPath, nil, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", otherPath, err)
+		}
+		for _, cg := range other.Comments {
+			for _, c := range cg.List {
+				if _, isDir, _ := parseTestExportComment(c.Text); isDir {
+					t.Errorf("%s: unexpected //export directive outside export.go", otherFset.Position(c.Pos()))
+				}
+			}
+		}
+	}
+
+	if len(syms) == 0 {
+		t.Fatalf("no //export symbols found in %s", exportPath)
+	}
+	slices.Sort(syms)
+	return syms
+}
+
+func parseTestExportComment(text string) (sym string, isDirective bool, err error) {
+	if text == "//export" {
+		return "", true, fmt.Errorf("empty //export directive")
+	}
+	if !strings.HasPrefix(text, "//export ") && !strings.HasPrefix(text, "//export\t") {
+		return "", false, nil
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(text, "//export"))
+	if rest == "" {
+		return "", true, fmt.Errorf("empty //export directive")
+	}
+	fields := strings.Fields(rest)
+	if len(fields) != 1 {
+		return "", true, fmt.Errorf("malformed //export directive %q: expected a single symbol name", text)
+	}
+	sym = fields[0]
+	if !strings.HasPrefix(sym, "tunn_") || len(sym) <= len("tunn_") {
+		return "", true, fmt.Errorf("invalid //export symbol %q: must start with tunn_", sym)
+	}
+	for i := 0; i < len(sym); i++ {
+		c := sym[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return "", true, fmt.Errorf("invalid //export symbol %q: non-identifier character %q", sym, c)
+		}
+	}
+	return sym, true, nil
+}
+
+func assertExactSortedSymbols(t *testing.T, target string, want, got []string, hint string) {
+	t.Helper()
+	wantSet := make(map[string]bool, len(want))
+	for _, s := range want {
+		wantSet[s] = true
+	}
+	gotSet := make(map[string]bool, len(got))
+	for _, s := range got {
+		gotSet[s] = true
+	}
+	var missing, extra []string
+	for _, s := range want {
+		if !gotSet[s] {
+			missing = append(missing, s)
+		}
+	}
+	for _, s := range got {
+		if !wantSet[s] {
+			extra = append(extra, s)
+		}
+	}
+	if len(missing) > 0 || len(extra) > 0 {
+		t.Fatalf("%s drifted from cmd/libtunn/export.go: missing=%v extra=%v (%s)", target, missing, extra, hint)
+	}
+	if !slices.Equal(want, got) {
+		t.Fatalf("%s symbols are not in sorted order:\n got: %v\nwant: %v\n(%s)", target, got, want, hint)
+	}
+}
+
+// stripDartComments removes Dart // line comments and /* ... */ (including
+// nested) block comments while preserving string literals.
+func stripDartComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	n := len(src)
+	for i := 0; i < n; {
+		// Raw string literal: r'...', r"...", r'''...''', r"""..."""
+		// Ensure 'r' is not the tail of an identifier (e.g. foo_r).
+		if src[i] == 'r' && (i == 0 || !isDartIdentChar(src[i-1])) && i+1 < n && (src[i+1] == '\'' || src[i+1] == '"') {
+			q := src[i+1]
+			triple := i+3 < n && src[i+2] == q && src[i+3] == q
+			b.WriteByte(src[i])
+			i++
+			i = copyDartString(&b, src, i, q, triple, true)
+			continue
+		}
+		// Regular string literal: '...', "...", '''...''', """..."""
+		if src[i] == '\'' || src[i] == '"' {
+			q := src[i]
+			triple := i+2 < n && src[i+1] == q && src[i+2] == q
+			i = copyDartString(&b, src, i, q, triple, false)
+			continue
+		}
+		// Line comment: // ... \n
+		if src[i] == '/' && i+1 < n && src[i+1] == '/' {
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment (Dart allows nesting): /* ... */
+		if src[i] == '/' && i+1 < n && src[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if src[i] == '/' && i+1 < n && src[i+1] == '*' {
+					depth++
+					i += 2
+				} else if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(src[i])
+		i++
+	}
+	return b.String()
+}
+
+func isDartIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+func copyDartString(b *strings.Builder, src string, i int, quote byte, triple, raw bool) int {
+	n := len(src)
+	delimLen := 1
+	if triple {
+		delimLen = 3
+	}
+	b.WriteString(src[i : i+delimLen])
+	i += delimLen
+	for i < n {
+		if !raw && src[i] == '\\' && i+1 < n {
+			b.WriteString(src[i : i+2])
+			i += 2
+			continue
+		}
+		if triple {
+			if i+2 < n && src[i] == quote && src[i+1] == quote && src[i+2] == quote {
+				b.WriteString(src[i : i+3])
+				return i + 3
+			}
+		} else if src[i] == quote {
+			b.WriteByte(src[i])
+			return i + 1
+		}
+		b.WriteByte(src[i])
+		i++
+	}
+	return n
 }
