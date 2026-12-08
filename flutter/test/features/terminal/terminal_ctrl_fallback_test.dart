@@ -1031,6 +1031,66 @@ void main() {
     );
 
     test(
+      'relay -> direct route upgrade while ctrl is degraded resets ctrl backoff and immediately polls to recover',
+      () async {
+        final route = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.relay,
+            rtt: Duration(milliseconds: 80),
+            link: TunnelLink.up,
+          ),
+        );
+        addTearDown(route.dispose);
+        final aux = _ControllableAuxSession(route: route);
+        final controller = TerminalSessionController(
+          host: buildHost('workstation-a'),
+          repository: ImmediateTerminalRepository(aux),
+          statePollInterval: const Duration(minutes: 5),
+          snapshotAgents: _sampleAgents,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(controller.showCtrlDegradedNotice, isTrue);
+        final resetsBefore = aux.resetBackoffCalls;
+        final fetchesBefore = aux.fetchCalls;
+
+        // Control channel is healthy once traffic moves onto the upgraded
+        // direct path (link stayed up throughout, only route kind changed).
+        aux.state = const TermState(
+          cwd: '/repo/upgraded',
+          muxer: 'rex',
+          tabs: [TerminalTab(id: '1', title: 'main', active: true)],
+        );
+        route.value = const TunnelRoute(
+          kind: TunnelRouteKind.direct,
+          rtt: Duration(milliseconds: 12),
+          link: TunnelLink.up,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(aux.resetBackoffCalls, resetsBefore + 1);
+        expect(aux.fetchCalls, greaterThan(fetchesBefore));
+        expect(controller.isCtrlDegraded, isFalse);
+        expect(controller.showCtrlDegradedNotice, isFalse);
+        expect(controller.cwd, '/repo/upgraded');
+        expect(controller.muxer, 'rex');
+
+        // An RTT-only update on the same route kind must not spuriously reset
+        // ctrl backoff again.
+        route.value = const TunnelRoute(
+          kind: TunnelRouteKind.direct,
+          rtt: Duration(milliseconds: 15),
+          link: TunnelLink.up,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(aux.resetBackoffCalls, resetsBefore + 1);
+      },
+    );
+
+    test(
       'ctrl degradation probes roaming link once per transition and stays quiet on plain hosts',
       () async {
         const liveState = TermState(

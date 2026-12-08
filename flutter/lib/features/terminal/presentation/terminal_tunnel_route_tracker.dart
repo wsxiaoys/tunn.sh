@@ -98,12 +98,16 @@ class TerminalTunnelRouteTracker {
       return;
     }
     final wasLinkDown = _route?.linkDown ?? false;
+    final prevKind = _route?.kind;
     _route = next;
     if (next != null) {
       _emitLink(next);
     }
     syncNotice();
-    if (next != null && wasLinkDown && !next.linkDown && _isConnected()) {
+    if (next != null &&
+        !next.linkDown &&
+        _isConnected() &&
+        (wasLinkDown || (prevKind != null && next.kind != prevKind))) {
       _onLinkRestored();
     }
     _onNotifyStatus();
