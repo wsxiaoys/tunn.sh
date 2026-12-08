@@ -667,3 +667,152 @@ func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
 		t.Fatal("timed out waiting for live push triggered by push register when LiveEnabled is already true")
 	}
 }
+
+func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	s, err := New(Config{
+		RedisURL:    "redis://" + mr.Addr(),
+		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
+		Public:      "tunn.sh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	prov := &fakeLivePushProvider{
+		liveCh: make(chan struct {
+			ep      push.Endpoint
+			summary push.LiveSummary
+		}, 8),
+	}
+	reg := s.Mesh.Store.(store.PushRegistry)
+	sender := push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	s.Mesh.Push = sender
+	s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{
+		Debounce: 20 * time.Millisecond,
+	})
+	s.Mesh.SetLiveObserver(s.LivePush)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.SSH.Serve(ln) }()
+	t.Cleanup(func() { _ = s.SSH.Close() })
+	addr := ln.Addr().String()
+
+	adminSigner := newTestSigner(t)
+	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSigner := newTestSigner(t)
+	nodeKey := store.KeyString(nodeSigner.PublicKey())
+	if _, err := s.Mesh.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	iosSigner := newTestSigner(t)
+	iosMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(iosSigner.PublicKey())), "iphone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	iosFP := iosMem.Fingerprint()
+
+	c1, c2 := net.Pipe()
+	go func() { _ = s.Mesh.Serve(c2, nodeKey, "") }()
+	ys, err := yamux.Client(c1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ys.Close() })
+	st, err := ys.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := proto.NewConn(st)
+	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello, Version: proto.Version, HostKey: "ssh-ed25519 AAAA", Platform: "linux/amd64", Streams: []string{proto.StreamSSH}}); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
+		t.Fatalf("welcome = (%+v, %v)", w, err)
+	}
+
+	var seq uint64
+	sendCounts := func(counts *proto.AgentCounts) {
+		t.Helper()
+		seq++
+		if err := ctrl.Send(proto.Msg{
+			Type:   proto.TypeAgents,
+			Seq:    seq,
+			Blob:   &proto.AgentsBlob{CT: "ct", Sig: "sig", Keys: map[string]string{iosFP: "dek"}},
+			Counts: counts,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	iosClient := dialSSH(t, addr, iosSigner)
+
+	// 1. Enable iOS live with start-token (no update-token) while an agent is working.
+	sendCounts(&proto.AgentCounts{Working: 1})
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01"); code != 0 || stderr != "" {
+		t.Fatalf("ios push live enable = code %d, stderr %q", code, stderr)
+	}
+	select {
+	case got := <-prov.liveCh:
+		if got.ep.FP != iosFP || got.ep.Token != "deadbeef01" ||
+			got.ep.TokenKind != push.TokenKindLiveStart ||
+			got.summary.Event != push.LiveEventStart || got.summary.Working != 1 {
+			t.Fatalf("unexpected initial live start: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial LiveEventStart")
+	}
+
+	claimKey := "tunn:push:live-start:" + iosFP
+	if !mr.Exists(claimKey) {
+		t.Fatalf("expected live-start claim key %q to exist after LiveEventStart", claimKey)
+	}
+
+	// 2. Idle -> active cycle without uploading LiveUpdateToken must NOT send a duplicate LiveEventStart.
+	sendCounts(&proto.AgentCounts{Done: 1})
+	time.Sleep(60 * time.Millisecond)
+	sendCounts(&proto.AgentCounts{Working: 1})
+	select {
+	case extra := <-prov.liveCh:
+		t.Fatalf("unexpected duplicate live push across idle->active cycle: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 3. Drop to idle, then run `push live --enabled=true --clear-update-token`.
+	// This must release the Redis start claim and clear local subscriber state.
+	sendCounts(&proto.AgentCounts{Done: 1})
+	time.Sleep(60 * time.Millisecond)
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --clear-update-token"); code != 0 || stderr != "" {
+		t.Fatalf("ios clear-update-token = code %d, stderr %q", code, stderr)
+	}
+	if mr.Exists(claimKey) {
+		t.Fatalf("expected live-start claim key %q to be released by --clear-update-token", claimKey)
+	}
+	// Wait past the debounce from --clear-update-token while still idle (no push).
+	select {
+	case extra := <-prov.liveCh:
+		t.Fatalf("unexpected live push while idle after --clear-update-token: %+v", extra)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 4. Next active cycle must now send a fresh LiveEventStart.
+	sendCounts(&proto.AgentCounts{Working: 1})
+	select {
+	case got := <-prov.liveCh:
+		if got.ep.FP != iosFP || got.ep.Token != "deadbeef01" ||
+			got.ep.TokenKind != push.TokenKindLiveStart ||
+			got.summary.Event != push.LiveEventStart || got.summary.Working != 1 {
+			t.Fatalf("unexpected live start after --clear-update-token: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LiveEventStart after --clear-update-token")
+	}
+}

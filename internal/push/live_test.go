@@ -792,9 +792,28 @@ func TestLiveCoordinatorCrossEdgeStartDedup(t *testing.T) {
 	expectNoLivePush(t, prov.ch, 80*time.Millisecond)
 }
 
+func TestDefaultLiveStartCooldown(t *testing.T) {
+	t.Parallel()
+	if DefaultLiveStartCooldown != 8*time.Hour {
+		t.Fatalf("DefaultLiveStartCooldown = %v, want %v", DefaultLiveStartCooldown, 8*time.Hour)
+	}
+}
+
 func TestLiveCoordinatorSingleEdgeNoUpdateTokenCycleDedup(t *testing.T) {
 	t.Parallel()
-	st, roomID := newTestRedisStore(t)
+	mr := miniredis.RunT(t)
+	c, err := store.ConnectRedis("redis://" + mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	st := store.NewRedis(c, "test-edge")
+	room, err := st.CreateRoom(newTestPubKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roomID := room.ID
+
 	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-cycle")
 	if err != nil {
 		t.Fatal(err)
@@ -818,6 +837,22 @@ func TestLiveCoordinatorSingleEdgeNoUpdateTokenCycleDedup(t *testing.T) {
 	t.Cleanup(sender.Close)
 
 	var (
+		tmu     sync.Mutex
+		curTime = time.Unix(1770000000, 0)
+	)
+	nowFn := func() time.Time {
+		tmu.Lock()
+		defer tmu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		tmu.Lock()
+		curTime = curTime.Add(d)
+		tmu.Unlock()
+		mr.FastForward(d)
+	}
+
+	var (
 		mu  sync.Mutex
 		cur LiveSummary
 	)
@@ -826,13 +861,15 @@ func TestLiveCoordinatorSingleEdgeNoUpdateTokenCycleDedup(t *testing.T) {
 		cur = c
 		mu.Unlock()
 	}
+	const cooldown = 8 * time.Hour
 	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		return cur, true
 	}, LiveOptions{
 		Debounce:      20 * time.Millisecond,
-		StartCooldown: time.Minute,
+		StartCooldown: cooldown,
+		Now:           nowFn,
 	})
 	t.Cleanup(coord.Close)
 
@@ -844,26 +881,150 @@ func TestLiveCoordinatorSingleEdgeNoUpdateTokenCycleDedup(t *testing.T) {
 		t.Fatalf("unexpected first start: %+v", rec)
 	}
 
-	// 2. Drops to idle without ever uploading LiveUpdateToken, then goes active
-	// again within StartCooldown -> must NOT send a duplicate LiveEventStart.
-	setCounts(LiveSummary{Done: 1})
-	coord.Sync(roomID)
-	setCounts(LiveSummary{Working: 1})
-	coord.Sync(roomID)
-	expectNoLivePush(t, iosProv.ch, 80*time.Millisecond)
-
-	// 3. Releasing the claim (e.g. device ran clear-update-token or rotated start token)
-	// and transitioning idle->active allows a new LiveEventStart.
-	if err := st.ReleaseLiveStart(fp); err != nil {
-		t.Fatal(err)
+	// 2. Repeated idle -> active cycles without ever uploading LiveUpdateToken
+	// within StartCooldown must NOT send a duplicate LiveEventStart.
+	for i := 0; i < 3; i++ {
+		advance(30 * time.Minute)
+		setCounts(LiveSummary{Done: 1})
+		coord.Sync(roomID)
+		setCounts(LiveSummary{Working: 1})
+		coord.Sync(roomID)
+		expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
 	}
+
+	// 3. After StartCooldown expires, a new LiveEventStart IS allowed.
+	advance(cooldown)
 	setCounts(LiveSummary{Done: 1})
 	coord.Sync(roomID)
 	setCounts(LiveSummary{Working: 1})
 	coord.Sync(roomID)
 	rec = recvLivePush(t, iosProv.ch)
 	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-cycle" {
-		t.Fatalf("unexpected start after ReleaseLiveStart: %+v", rec)
+		t.Fatalf("unexpected start after cooldown expiry: %+v", rec)
+	}
+
+	// 4. Calling ClearSubscriber + ReleaseLiveStart allows an immediate new
+	// LiveEventStart before cooldown expiry.
+	advance(5 * time.Minute)
+	if err := st.ReleaseLiveStart(fp); err != nil {
+		t.Fatal(err)
+	}
+	coord.ClearSubscriber(roomID, fp)
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-cycle" {
+		t.Fatalf("unexpected start after ClearSubscriber + ReleaseLiveStart: %+v", rec)
+	}
+}
+
+type nonClaimerStore struct {
+	store.Store
+	store.PushRegistry
+}
+
+func TestLiveCoordinatorNoClaimerNoUpdateTokenCycleDedup(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	wrapped := &nonClaimerStore{Store: st, PushRegistry: st}
+	if _, ok := any(wrapped).(store.LiveStartClaimer); ok {
+		t.Fatal("nonClaimerStore must not implement store.LiveStartClaimer")
+	}
+
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-noclaimer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:             fp,
+		RoomID:         roomID,
+		Platform:       "ios",
+		Env:            "prod",
+		Token:          "dev-noclaimer",
+		LiveEnabled:    true,
+		LiveStartToken: "start-noclaimer",
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		tmu     sync.Mutex
+		curTime = time.Unix(1770000000, 0)
+	)
+	nowFn := func() time.Time {
+		tmu.Lock()
+		defer tmu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		tmu.Lock()
+		curTime = curTime.Add(d)
+		tmu.Unlock()
+	}
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	const cooldown = 8 * time.Hour
+	coord := NewLiveCoordinator(wrapped, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:      20 * time.Millisecond,
+		StartCooldown: cooldown,
+		Now:           nowFn,
+	})
+	t.Cleanup(coord.Close)
+
+	// 1. First active -> sends LiveEventStart.
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-noclaimer" {
+		t.Fatalf("unexpected first start: %+v", rec)
+	}
+
+	// 2. Repeated idle -> active cycles without a claimer and with empty
+	// LiveUpdateToken must NOT send duplicate LiveEventStart before cooldown.
+	for i := 0; i < 3; i++ {
+		advance(2 * time.Hour)
+		setCounts(LiveSummary{Done: 1})
+		coord.Sync(roomID)
+		setCounts(LiveSummary{Working: 1})
+		coord.Sync(roomID)
+		expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
+	}
+
+	// 3. After StartCooldown expires, a new LiveEventStart IS allowed.
+	advance(2 * time.Hour) // total 8h elapsed
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-noclaimer" {
+		t.Fatalf("unexpected start after cooldown expiry: %+v", rec)
+	}
+
+	// 4. ClearSubscriber allows immediate new LiveEventStart before cooldown expiry.
+	advance(10 * time.Minute)
+	coord.ClearSubscriber(roomID, fp)
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-noclaimer" {
+		t.Fatalf("unexpected start after ClearSubscriber: %+v", rec)
 	}
 }
 

@@ -17,9 +17,12 @@ const (
 	// starting within that window reuses the existing activity via `update`
 	// instead of stacking a second Live Activity card.
 	DefaultLiveEndLinger = 90 * time.Second
-	// DefaultLiveStartCooldown bounds the cross-edge push-to-start claim TTL
-	// while waiting for the device to upload its per-activity LiveUpdateToken.
-	DefaultLiveStartCooldown = 2 * time.Minute
+	// DefaultLiveStartCooldown bounds how long push-to-start is suppressed for
+	// the same LiveStartToken while waiting for the device to upload its
+	// per-activity LiveUpdateToken (matching iOS ActivityKit's 8-hour active
+	// Live Activity lifetime). This applies both to the cross-edge Redis claim
+	// TTL and to per-edge in-memory dedup across idle -> active cycles.
+	DefaultLiveStartCooldown = 8 * time.Hour
 )
 
 // RoomCountsFunc returns the aggregated opt-in desensitized agent counts across
@@ -37,9 +40,12 @@ type LiveOptions struct {
 	// "All done" state before an immediate-dismissal `end` push is sent.
 	// Zero uses DefaultLiveEndLinger (90s); negative disables lingering.
 	EndLinger time.Duration
-	// StartCooldown bounds the cross-edge push-to-start dedup claim TTL.
-	// Zero uses DefaultLiveStartCooldown (2m); negative disables claiming.
+	// StartCooldown bounds the push-to-start dedup cooldown (both the
+	// cross-edge claim TTL and per-edge in-memory suppression).
+	// Zero uses DefaultLiveStartCooldown (8h); negative disables claiming.
 	StartCooldown time.Duration
+	// Now returns the current time. Zero uses time.Now.
+	Now func() time.Time
 }
 
 type liveCounts struct {
@@ -62,6 +68,7 @@ type liveDispatchState struct {
 	lingerGen   uint64
 	startSent   bool
 	startToken  string
+	startSentAt time.Time
 	updateToken string
 	ended       bool
 }
@@ -78,6 +85,7 @@ type LiveCoordinator struct {
 	debounce      time.Duration
 	endLinger     time.Duration
 	startCooldown time.Duration
+	now           func() time.Time
 
 	mu        sync.Mutex
 	closed    bool
@@ -117,6 +125,10 @@ func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc,
 	} else if startCooldown < 0 {
 		startCooldown = 0
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &LiveCoordinator{
 		store:         st,
 		reg:           reg,
@@ -126,6 +138,7 @@ func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc,
 		debounce:      debounce,
 		endLinger:     endLinger,
 		startCooldown: startCooldown,
+		now:           nowFn,
 		timers:        map[string]*time.Timer{},
 		endTimers:     map[string]*time.Timer{},
 		state:         map[string]map[string]liveDispatchState{},
@@ -563,7 +576,9 @@ func (c *LiveCoordinator) flush(roomID string) {
 					}
 				} else if ep.LiveStartToken != "" {
 					if hasPrev && prev.startSent && prev.startToken == ep.LiveStartToken {
-						continue
+						if c.startCooldown <= 0 || prev.startSentAt.IsZero() || c.now().Before(prev.startSentAt.Add(c.startCooldown)) {
+							continue
+						}
 					}
 					claimed := false
 					if c.claimer != nil && c.startCooldown > 0 {
@@ -573,12 +588,13 @@ func (c *LiveCoordinator) flush(roomID string) {
 						}
 						if !ok {
 							next := liveDispatchState{
-								working:    agg.working,
-								blocked:    agg.blocked,
-								error:      agg.error,
-								active:     true,
-								startSent:  true,
-								startToken: ep.LiveStartToken,
+								working:     agg.working,
+								blocked:     agg.blocked,
+								error:       agg.error,
+								active:      true,
+								startSent:   true,
+								startToken:  ep.LiveStartToken,
+								startSentAt: c.now(),
 							}
 							if deadUpdate {
 								next.updateToken = ep.LiveUpdateToken
@@ -612,6 +628,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 							active:      true,
 							startSent:   true,
 							startToken:  ep.LiveStartToken,
+							startSentAt: c.now(),
 							updateToken: ep.LiveUpdateToken,
 							ended:       deadUpdate,
 						})
@@ -676,7 +693,14 @@ func (c *LiveCoordinator) flush(roomID string) {
 					}
 				} else {
 					c.stopEndTimer(roomID, fp)
-					if hasPrev && (prev.active || prev.startSent || prev.lingering) {
+					if hasPrev && prev.startSent {
+						c.setState(roomID, fp, liveDispatchState{
+							active:      false,
+							startSent:   true,
+							startToken:  prev.startToken,
+							startSentAt: prev.startSentAt,
+						})
+					} else if hasPrev && (prev.active || prev.lingering) {
 						c.setState(roomID, fp, liveDispatchState{active: false})
 					}
 				}
