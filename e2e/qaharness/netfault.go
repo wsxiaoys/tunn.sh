@@ -66,6 +66,7 @@ type NetFaultProxy struct {
 	mu             sync.Mutex
 	profile        NetProfile
 	blackholeUntil time.Time
+	rateBPS        int64
 	wakeCh         chan struct{}
 	conns          map[int64]*proxiedConn
 	udp            *UDPFaultProxy
@@ -91,12 +92,26 @@ type proxiedConn struct {
 	blackholeUntil time.Time
 }
 
-func (pc *proxiedConn) closeBoth() {
+func setLingerZero(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+	}
+}
+
+func (pc *proxiedConn) closeBothWithRST(rst bool) {
 	pc.closeMu.Do(func() {
 		close(pc.closedCh)
+		if rst {
+			setLingerZero(pc.client)
+			setLingerZero(pc.upstream)
+		}
 		_ = pc.client.Close()
 		_ = pc.upstream.Close()
 	})
+}
+
+func (pc *proxiedConn) closeBoth() {
+	pc.closeBothWithRST(false)
 }
 
 // StartNetFaultProxy starts the TCP proxy and its HTTP control endpoint.
@@ -136,6 +151,7 @@ func StartNetFaultProxy(upstream string, initial NetProfile, logPath string) (*N
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", p.handleStatus)
 	mux.HandleFunc("/profile", p.handleProfile)
+	mux.HandleFunc("/impair", p.handleImpair)
 	mux.HandleFunc("/drop", p.handleDrop)
 	mux.HandleFunc("/tcp/blackhole", p.handleTCPBlackhole)
 	mux.HandleFunc("/udp/status", p.handleUDPStatus)
@@ -226,7 +242,7 @@ func (p *NetFaultProxy) signalWakeLocked() {
 	p.wakeCh = make(chan struct{})
 }
 
-func (p *NetFaultProxy) connFaultState(pc *proxiedConn) (prof NetProfile, bhUntil time.Time, connBH bool, connUntil time.Time, wake <-chan struct{}) {
+func (p *NetFaultProxy) connFaultState(pc *proxiedConn) (prof NetProfile, bhUntil time.Time, connBH bool, connUntil time.Time, rateBPS int64, wake <-chan struct{}) {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -238,7 +254,24 @@ func (p *NetFaultProxy) connFaultState(pc *proxiedConn) (prof NetProfile, bhUnti
 		pc.blackholed = false
 		pc.blackholeUntil = time.Time{}
 	}
-	return p.profile, p.blackholeUntil, pc.blackholed, pc.blackholeUntil, p.wakeCh
+	return p.profile, p.blackholeUntil, pc.blackholed, pc.blackholeUntil, p.rateBPS, p.wakeCh
+}
+
+// SetRateBPS sets a per-direction TCP byte-rate cap in bytes per second
+// (<= 0 disables throttling). Cleared automatically on SetProfile(clean|slow).
+func (p *NetFaultProxy) SetRateBPS(rateBPS int64) {
+	if rateBPS < 0 {
+		rateBPS = 0
+	}
+	p.mu.Lock()
+	p.rateBPS = rateBPS
+	p.signalWakeLocked()
+	p.mu.Unlock()
+
+	p.logEvent(netfaultEvent{
+		Event: "tcp_impair",
+		Note:  fmt.Sprintf("rate_bps=%d", rateBPS),
+	})
 }
 
 // BlackholeExistingConns marks all currently active TCP connections as
@@ -280,6 +313,7 @@ func (p *NetFaultProxy) SetProfile(next NetProfile, duration time.Duration) {
 		p.blackholeUntil = time.Time{}
 	}
 	if next == ProfileClean || next == ProfileSlow {
+		p.rateBPS = 0
 		for _, pc := range p.conns {
 			pc.blackholed = false
 			pc.blackholeUntil = time.Time{}
@@ -301,6 +335,10 @@ func (p *NetFaultProxy) SetProfile(next NetProfile, duration time.Duration) {
 }
 
 func (p *NetFaultProxy) dropAllConns(reason string) int {
+	return p.dropAllConnsWithRST(reason, false)
+}
+
+func (p *NetFaultProxy) dropAllConnsWithRST(reason string, rst bool) int {
 	p.mu.Lock()
 	list := make([]*proxiedConn, 0, len(p.conns))
 	for _, pc := range p.conns {
@@ -313,7 +351,7 @@ func (p *NetFaultProxy) dropAllConns(reason string) int {
 			ConnID: pc.id,
 			Note:   reason,
 		})
-		pc.closeBoth()
+		pc.closeBothWithRST(rst)
 	}
 	return len(list)
 }
@@ -323,6 +361,7 @@ func (p *NetFaultProxy) handleStatus(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	p.mu.Lock()
 	active := len(p.conns)
+	rateBPS := p.rateBPS
 	blackholed := 0
 	for _, pc := range p.conns {
 		if pc.blackholed && (pc.blackholeUntil.IsZero() || now.Before(pc.blackholeUntil)) {
@@ -340,6 +379,7 @@ func (p *NetFaultProxy) handleStatus(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"profile":                string(prof),
 		"blackhole_remaining_ms": bhRemMS,
+		"rate_bps":               rateBPS,
 		"active_conns":           active,
 		"blackholed_conns":       blackholed,
 		"total_conns":            p.totalConns.Load(),
@@ -370,14 +410,47 @@ func (p *NetFaultProxy) handleProfile(w http.ResponseWriter, r *http.Request) {
 	p.handleStatus(w, r)
 }
 
+func (p *NetFaultProxy) handleImpair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		RateBPS int64 `json:"rate_bps"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.RateBPS < 0 {
+		http.Error(w, "rate_bps must be >= 0", http.StatusBadRequest)
+		return
+	}
+	p.SetRateBPS(req.RateBPS)
+	p.handleStatus(w, r)
+}
+
 func (p *NetFaultProxy) handleDrop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
 		return
 	}
-	dropped := p.dropAllConns("http_drop")
+	var req struct {
+		RST bool `json:"rst"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	reason := "http_drop"
+	if req.RST {
+		reason = "http_drop_rst"
+	}
+	dropped := p.dropAllConnsWithRST(reason, req.RST)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"dropped": dropped})
+	_ = json.NewEncoder(w).Encode(map[string]any{"dropped": dropped, "rst": req.RST})
 }
 
 func (p *NetFaultProxy) handleTCPBlackhole(w http.ResponseWriter, r *http.Request) {
@@ -577,20 +650,76 @@ func (p *NetFaultProxy) pipeDir(pc *proxiedConn, dst, src net.Conn, total *atomi
 
 	go func() {
 		defer close(done)
+		var paceNext time.Time
 		for item := range ch {
-			for {
-				prof, bhUntil, connBH, connUntil, wake := p.connFaultState(pc)
-				if prof == ProfileDrop {
-					return
+			remaining := item.data
+			firstChunk := true
+			for len(remaining) > 0 {
+				var rateBPS int64
+				var wake <-chan struct{}
+				for {
+					var prof NetProfile
+					var bhUntil time.Time
+					var connBH bool
+					var connUntil time.Time
+					prof, bhUntil, connBH, connUntil, rateBPS, wake = p.connFaultState(pc)
+					if prof == ProfileDrop {
+						return
+					}
+					if prof == ProfileBlackhole && !bhUntil.IsZero() {
+						wait := time.Until(bhUntil)
+						if wait > 0 {
+							timer := time.NewTimer(wait)
+							select {
+							case <-timer.C:
+							case <-wake:
+								timer.Stop()
+							case <-pc.closedCh:
+								timer.Stop()
+								return
+							case <-p.ctx.Done():
+								timer.Stop()
+								return
+							}
+							continue
+						}
+					}
+					if connBH {
+						if connUntil.IsZero() {
+							select {
+							case <-wake:
+							case <-pc.closedCh:
+								return
+							case <-p.ctx.Done():
+								return
+							}
+							continue
+						}
+						wait := time.Until(connUntil)
+						if wait > 0 {
+							timer := time.NewTimer(wait)
+							select {
+							case <-timer.C:
+							case <-wake:
+								timer.Stop()
+							case <-pc.closedCh:
+								timer.Stop()
+								return
+							case <-p.ctx.Done():
+								timer.Stop()
+								return
+							}
+							continue
+						}
+					}
+					break
 				}
-				if prof == ProfileBlackhole && !bhUntil.IsZero() {
-					wait := time.Until(bhUntil)
-					if wait > 0 {
+				if firstChunk {
+					firstChunk = false
+					if wait := time.Until(item.deliverAt); wait > 0 {
 						timer := time.NewTimer(wait)
 						select {
 						case <-timer.C:
-						case <-wake:
-							timer.Stop()
 						case <-pc.closedCh:
 							timer.Stop()
 							return
@@ -598,53 +727,68 @@ func (p *NetFaultProxy) pipeDir(pc *proxiedConn, dst, src net.Conn, total *atomi
 							timer.Stop()
 							return
 						}
-						continue
 					}
 				}
-				if connBH {
-					if connUntil.IsZero() {
-						select {
-						case <-wake:
-						case <-pc.closedCh:
-							return
-						case <-p.ctx.Done():
-							return
-						}
-						continue
+				if rateBPS <= 0 {
+					paceNext = time.Time{}
+					n, err := dst.Write(remaining)
+					if n > 0 {
+						written += int64(n)
+						total.Add(int64(n))
 					}
-					wait := time.Until(connUntil)
-					if wait > 0 {
-						timer := time.NewTimer(wait)
-						select {
-						case <-timer.C:
-						case <-wake:
-							timer.Stop()
-						case <-pc.closedCh:
-							timer.Stop()
-							return
-						case <-p.ctx.Done():
-							timer.Stop()
-							return
-						}
+					if err != nil {
+						return
+					}
+					break
+				}
+
+				chunkSize := int(rateBPS / 16)
+				if chunkSize < 256 {
+					chunkSize = 256
+				}
+				if chunkSize > 2048 {
+					chunkSize = 2048
+				}
+				if chunkSize > len(remaining) {
+					chunkSize = len(remaining)
+				}
+
+				now := time.Now()
+				if paceNext.Before(now) {
+					paceNext = now
+				}
+				if wait := paceNext.Sub(now); wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-timer.C:
+					case <-wake:
+						timer.Stop()
+						// Re-evaluate state (rate_bps may have been cleared or changed).
 						continue
+					case <-pc.closedCh:
+						timer.Stop()
+						return
+					case <-p.ctx.Done():
+						timer.Stop()
+						return
 					}
 				}
-				break
-			}
-			if wait := time.Until(item.deliverAt); wait > 0 {
-				select {
-				case <-time.After(wait):
-				case <-p.ctx.Done():
+
+				n, err := dst.Write(remaining[:chunkSize])
+				if n > 0 {
+					written += int64(n)
+					total.Add(int64(n))
+					remaining = remaining[n:]
+					dur := time.Duration(float64(n) / float64(rateBPS) * float64(time.Second))
+					if now := time.Now(); paceNext.Before(now) {
+						paceNext = now.Add(dur)
+					} else {
+						paceNext = paceNext.Add(dur)
+					}
+				}
+				if err != nil {
 					return
 				}
-			}
-			n, err := dst.Write(item.data)
-			if n > 0 {
-				written += int64(n)
-				total.Add(int64(n))
-			}
-			if err != nil {
-				return
 			}
 		}
 	}()

@@ -69,6 +69,101 @@ func (s *localSTUN) serve() {
 	}
 }
 
+// relayServer wraps the in-process tunn.sh relay so qaharness can stop and
+// restart it on the same Addr/HostKeyPath/RoomsDir via POST /relay/restart.
+type relayServer struct {
+	mu   sync.Mutex
+	cfg  server.Config
+	srv  *server.Server
+	done chan error
+}
+
+func startRelayServer(cfg server.Config) (*relayServer, error) {
+	r := &relayServer{cfg: cfg}
+	if err := r.startLocked(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *relayServer) startLocked() error {
+	srv, err := server.New(r.cfg)
+	if err != nil {
+		return fmt.Errorf("server.New: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.SSH.ListenAndServe()
+	}()
+	if err := waitTCP(r.cfg.Addr, 10*time.Second); err != nil {
+		_ = srv.SSH.Close()
+		return fmt.Errorf("relay did not start: %w", err)
+	}
+	r.srv = srv
+	r.done = done
+	return nil
+}
+
+func (r *relayServer) Current() *server.Server {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.srv
+}
+
+func (r *relayServer) Close() {
+	r.mu.Lock()
+	srv := r.srv
+	done := r.done
+	r.srv = nil
+	r.done = nil
+	r.mu.Unlock()
+	if srv != nil {
+		_ = srv.SSH.Close()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}
+}
+
+func (r *relayServer) Restart(roomID, nodeName string, waitTimeout time.Duration) error {
+	r.mu.Lock()
+	oldSrv := r.srv
+	oldDone := r.done
+	r.srv = nil
+	r.done = nil
+	if oldSrv != nil {
+		_ = oldSrv.SSH.Close()
+	}
+	r.mu.Unlock()
+
+	if oldDone != nil {
+		select {
+		case <-oldDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	time.Sleep(250 * time.Millisecond)
+
+	r.mu.Lock()
+	if err := r.startLocked(); err != nil {
+		r.mu.Unlock()
+		return err
+	}
+	newSrv := r.srv
+	r.mu.Unlock()
+
+	if roomID != "" && nodeName != "" {
+		if err := waitNodeOnline(newSrv, roomID, nodeName, waitTimeout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // managedNode wraps a `tunn daemon` subprocess so qaharness can restart the
 // primary node or lazily spawn auxiliary nodes (WAN srflx node, peer-relay
 // helper node) over the FaultCtrlURL HTTP API.
@@ -82,7 +177,7 @@ type managedNode struct {
 	stunAddr     string
 	directPrefix string // "" or "srflx:"
 	udpProxy     *UDPFaultProxy
-	srv          *server.Server
+	relay        *relayServer
 	roomID       string
 	scratchDir   string
 	logPath      string
@@ -107,7 +202,7 @@ type managedNodeConfig struct {
 	StunAddr     string
 	DirectPrefix string
 	UDPProxy     *UDPFaultProxy
-	Server       *server.Server
+	Relay        *relayServer
 	RoomID       string
 	ScratchDir   string
 	LogPath      string
@@ -127,7 +222,7 @@ func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read node pub %s: %w", cfg.Name, err)
 	}
-	if _, err := cfg.Server.Mesh.AddMember(cfg.RoomID, string(trimBytes(nodePub)), cfg.Name, store.Access{Node: true}); err != nil {
+	if _, err := cfg.Relay.Current().Mesh.AddMember(cfg.RoomID, string(trimBytes(nodePub)), cfg.Name, store.Access{Node: true}); err != nil {
 		return nil, fmt.Errorf("AddMember %s: %w", cfg.Name, err)
 	}
 
@@ -163,7 +258,7 @@ func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
 		stunAddr:     cfg.StunAddr,
 		directPrefix: cfg.DirectPrefix,
 		udpProxy:     cfg.UDPProxy,
-		srv:          cfg.Server,
+		relay:        cfg.Relay,
 		roomID:       cfg.RoomID,
 		scratchDir:   nodeDir,
 		logPath:      cfg.LogPath,
@@ -247,7 +342,7 @@ func (m *managedNode) startLocked() error {
 	m.stopped = false
 	m.exitDesc = ""
 
-	if err := waitNodeOnline(m.srv, m.roomID, m.name, 20*time.Second); err != nil {
+	if err := waitNodeOnline(m.relay.Current(), m.roomID, m.name, 20*time.Second); err != nil {
 		return err
 	}
 	if m.udpProxy != nil {
@@ -296,10 +391,12 @@ func (m *managedNode) Restart() error {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		online := false
-		for _, n := range m.srv.Mesh.Online(m.roomID) {
-			if n.Name == m.name {
-				online = true
-				break
+		if srv := m.relay.Current(); srv != nil {
+			for _, n := range srv.Mesh.Online(m.roomID) {
+				if n.Name == m.name {
+					online = true
+					break
+				}
 			}
 		}
 		if !online {
@@ -357,7 +454,7 @@ type auxController struct {
 	nodeProxy   *NetFaultProxy
 	tunnBin     string
 	relayAddr   string
-	srv         *server.Server
+	relay       *relayServer
 	roomID      string
 	scratchDir  string
 	outDir      string
@@ -399,6 +496,7 @@ func (a *auxController) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/node/profile", a.handleNodeProfile)
 	mux.HandleFunc("/node/drop", a.handleNodeDrop)
 	mux.HandleFunc("/node/restart", a.handleNodeRestart)
+	mux.HandleFunc("/relay/restart", a.handleRelayRestart)
 	mux.HandleFunc("/wan_node/start", a.handleWANNodeStart)
 	mux.HandleFunc("/wan_udp/status", a.handleWANUDPStatus)
 	mux.HandleFunc("/wan_udp/blackhole", a.handleWANUDPBlackhole)
@@ -434,6 +532,32 @@ func (a *auxController) handleNodeRestart(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(map[string]any{"restarted": true, "node_name": a.primary.name})
 }
 
+func (a *auxController) handleRelayRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.relay == nil {
+		http.Error(w, "relay server not configured", http.StatusServiceUnavailable)
+		return
+	}
+	if a.logFn != nil {
+		a.logFn(netfaultEvent{Event: "relay_restart_start"})
+	}
+	if err := a.relay.Restart(a.roomID, a.primary.name, 20*time.Second); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if a.logFn != nil {
+		a.logFn(netfaultEvent{Event: "relay_restart_done", Note: "node=" + a.primary.name})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"restarted": true,
+		"node_name": a.primary.name,
+	})
+}
+
 func (a *auxController) handleWANNodeStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -455,7 +579,7 @@ func (a *auxController) handleWANNodeStart(w http.ResponseWriter, r *http.Reques
 			PeerRelay:    false,
 			DirectPrefix: "srflx:",
 			UDPProxy:     udpProxy,
-			Server:       a.srv,
+			Relay:        a.relay,
 			RoomID:       a.roomID,
 			ScratchDir:   a.scratchDir,
 			LogPath:      filepath.Join(a.outDir, "node-wan.log"),
@@ -564,7 +688,7 @@ func (a *auxController) handlePeerRelayStart(w http.ResponseWriter, r *http.Requ
 			PeerRelay:    true,
 			DirectPrefix: "srflx:",
 			UDPProxy:     udpProxy,
-			Server:       a.srv,
+			Relay:        a.relay,
 			RoomID:       a.roomID,
 			ScratchDir:   a.scratchDir,
 			LogPath:      filepath.Join(a.outDir, "node-peer-relay.log"),

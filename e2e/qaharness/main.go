@@ -125,28 +125,30 @@ func runMain(args []string) int {
 	}
 	defer os.RemoveAll(scratchDir)
 
-	// 1. Start isolated local tunn.sh relay.
+	// 1. Start isolated local tunn.sh relay with on-disk RoomsDir so
+	// POST /relay/restart preserves room & member state across restarts.
 	relayPort, err := freePort()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: freePort:", err)
 		return 1
 	}
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
-	srv, err := server.New(server.Config{
+	roomsDir := filepath.Join(scratchDir, "rooms")
+	if err := os.MkdirAll(roomsDir, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: mkdir rooms:", err)
+		return 1
+	}
+	relaySrv, err := startRelayServer(server.Config{
 		Addr:        relayAddr,
 		HostKeyPath: filepath.Join(scratchDir, "relay_host_ed25519"),
+		RoomsDir:    roomsDir,
 		Public:      "tunn.sh",
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: server.New:", err)
+		fmt.Fprintln(os.Stderr, "qaharness: startRelayServer:", err)
 		return 1
 	}
-	go func() { _ = srv.SSH.ListenAndServe() }()
-	defer srv.SSH.Close()
-	if err := waitTCP(relayAddr, 10*time.Second); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: relay did not start:", err)
-		return 1
-	}
+	defer relaySrv.Close()
 
 	// 2. Generate caller ed25519 key and create an isolated room.
 	adminKey := filepath.Join(absOutDir, "caller_ed25519")
@@ -159,7 +161,7 @@ func runMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "qaharness: read admin pub:", err)
 		return 1
 	}
-	room, err := srv.Mesh.Store.CreateRoom(strings.TrimSpace(string(adminPub)))
+	room, err := relaySrv.Current().Mesh.Store.CreateRoom(strings.TrimSpace(string(adminPub)))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: CreateRoom:", err)
 		return 1
@@ -225,7 +227,7 @@ func runMain(args []string) int {
 		ShellCmd:   mux.ShellCmd,
 		PeerRelay:  false,
 		UDPProxy:   udpProxy,
-		Server:     srv,
+		Relay:      relaySrv,
 		RoomID:     room.ID,
 		ScratchDir: scratchDir,
 		LogPath:    nodeLogPath,
@@ -248,7 +250,7 @@ func runMain(args []string) int {
 		nodeProxy:  nodeProxy,
 		tunnBin:    absTunnBin,
 		relayAddr:  relayAddr,
-		srv:        srv,
+		relay:      relaySrv,
 		roomID:     room.ID,
 		scratchDir: scratchDir,
 		outDir:     absOutDir,
@@ -327,12 +329,14 @@ func runMain(args []string) int {
 	muxSummary := mux.PostRunSummary()
 	var relayBytesIn, relayBytesOut int64
 	nodeOnlineAtEnd := false
-	for _, n := range srv.Mesh.Online(room.ID) {
-		if n.Name == *nodeName {
-			nodeOnlineAtEnd = true
-			relayBytesIn = n.BytesIn
-			relayBytesOut = n.BytesOut
-			break
+	if srv := relaySrv.Current(); srv != nil {
+		for _, n := range srv.Mesh.Online(room.ID) {
+			if n.Name == *nodeName {
+				nodeOnlineAtEnd = true
+				relayBytesIn = n.BytesIn
+				relayBytesOut = n.BytesOut
+				break
+			}
 		}
 	}
 
