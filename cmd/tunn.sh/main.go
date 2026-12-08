@@ -36,9 +36,10 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		clients = fs.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
 		public  = fs.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
 
-		webAddr    = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
-		appURL     = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
-		relayURL   = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
+		webAddr     = fs.String("web-addr", "", `tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = off)`)
+		appURL      = fs.String("app-url", server.DefaultAppURL, "the mobile app URL pairing links point to")
+		appUpstream = fs.String("app-upstream", "", `HTTP(S) upstream origin for /app, /pair, and /.well-known app links on tunn.sh ("" = off)`)
+		relayURL    = fs.String("relay-url", server.DefaultRelayURL, "how the mobile app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins = fs.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP      = fs.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
 
@@ -116,6 +117,7 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		Public:      *public,
 		WebAddr:     *webAddr,
 		AppURL:      *appURL,
+		AppUpstream: *appUpstream,
 		RelayURL:    *relayURL,
 		WebOrigins:  splitList(*webOrigins),
 		WebIPHeader: *webIP,

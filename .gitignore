@@ -18,5 +18,6 @@
 
 # local Cloudflare / web app caches
 /.cloudflare/
-/web/app/
+/web/app/node_modules/
+/web/app/.wrangler/
 

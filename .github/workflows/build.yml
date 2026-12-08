@@ -67,7 +67,7 @@ jobs:
           flutter_changed=false
           win_changed=false
 
-          if echo "$files" | grep -qEv '^flutter/' || echo "$files" | grep -qE '^flutter/tool/test_release_ios\.sh$'; then
+          if echo "$files" | grep -qEv '^(flutter|web/app)/' || echo "$files" | grep -qE '^flutter/tool/test_release_ios\.sh$'; then
             go_changed=true
           fi
           if echo "$files" | grep -qE '^(flutter/|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)'; then

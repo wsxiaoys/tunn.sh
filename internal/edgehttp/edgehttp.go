@@ -16,6 +16,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,7 +53,11 @@ type Config struct {
 	// SSHAddr is the local SSH service an authenticated root upgrade dials
 	// (M-ssh-443), e.g. "127.0.0.1:2222"; empty disables the :443 SSH path.
 	SSHAddr string
-	Log     *slog.Logger
+	// AppUpstream, when non-nil, is the origin (e.g. a Cloudflare Worker) that
+	// serves /app, /app/*, /pair, and the Universal Links / App Links
+	// /.well-known files on siteHost. Nil disables those routes (404).
+	AppUpstream *url.URL
+	Log         *slog.Logger
 }
 
 // Server is the relay's HTTP handler.
@@ -83,7 +89,47 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET "+relayproto.PathPair, s.pair)
 	mux.HandleFunc("GET /{$}", s.root)
+	if s.cfg.AppUpstream != nil {
+		appHandler := s.appProxy(s.cfg.AppUpstream)
+		mux.Handle("GET /app", appHandler)
+		mux.Handle("GET /app/{path...}", appHandler)
+		mux.Handle("GET /pair", appHandler)
+		mux.Handle("GET /.well-known/apple-app-site-association", appHandler)
+		mux.Handle("GET /.well-known/assetlinks.json", appHandler)
+	}
 	return mux
+}
+
+func (s *Server) appProxy(upstream *url.URL) http.Handler {
+	target := *upstream
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(&target)
+			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Del("Authorization")
+		},
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			s.log().Warn("app upstream error", "path", r.URL.Path, "err", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requestHost(r) != siteHost {
+			http.NotFound(w, r)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	})
 }
 
 // root serves the console root. An authenticated WebSocket upgrade is spliced

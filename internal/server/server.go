@@ -71,6 +71,10 @@ type Config struct {
 	// ingress preserves the client source IP and port, bind that address so
 	// the mapping survives.
 	STUNAddr string
+	// AppUpstream, when non-empty, is the HTTP(S) origin that serves /app,
+	// /app/*, /pair, and Universal Links / App Links /.well-known files on
+	// tunn.sh via edgehttp's reverse proxy ("" = off).
+	AppUpstream string
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -320,9 +324,17 @@ func New(cfg Config) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bad addr %q: %w", cfg.Addr, err)
 		}
+		var appUpstream *url.URL
+		if cfg.AppUpstream != "" {
+			u, err := url.Parse(cfg.AppUpstream)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Fragment != "" {
+				return nil, fmt.Errorf("bad app upstream %q", cfg.AppUpstream)
+			}
+			appUpstream = u
+		}
 		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-			SSHAddr: net.JoinHostPort("127.0.0.1", port)})
+			SSHAddr: net.JoinHostPort("127.0.0.1", port), AppUpstream: appUpstream})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}
 	// The optional STUN server for the direct (rung 2) path. It binds here, at
