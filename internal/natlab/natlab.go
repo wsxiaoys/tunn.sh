@@ -64,6 +64,7 @@ type WAN struct {
 
 	nextHost   uint32 // index for private/public host addressing
 	nextNatIP  uint32 // index for NAT external addressing
+	nextV6     uint32 // index for RFC 3849 global IPv6 addressing
 	nextMapped uint16 // monotonic base for NAT mapped ports
 
 	seed int64
@@ -174,6 +175,11 @@ type Endpoint struct {
 
 	nat *natRouter
 
+	v6Mu       sync.Mutex
+	v6IP       netip.Addr
+	v6Firewall bool
+	v6Pinholes map[netip.AddrPort]bool
+
 	imp atomic.Pointer[Impairment]
 
 	inbox  chan dgram
@@ -214,6 +220,57 @@ func (e *Endpoint) PublicAddr() netip.AddrPort {
 	e.nat.mu.Lock()
 	defer e.nat.mu.Unlock()
 	return netip.AddrPortFrom(e.nat.extIP, e.nat.conePort)
+}
+
+// PrivateAddr returns the endpoint's private IPv4 address:port (unreachable
+// from other endpoints across the WAN).
+func (e *Endpoint) PrivateAddr() netip.AddrPort {
+	return netip.AddrPortFrom(e.privateIP, e.privatePort)
+}
+
+// EnableIPv6 gives the endpoint a global unicast IPv6 address (RFC 3849
+// 2001:db8::/32) on its existing socket port, modelling a dual-stack host. When
+// statefulFirewall is true, unsolicited inbound IPv6 datagrams are dropped
+// until the endpoint sends to that peer (an IPv6 stateful firewall); when
+// false, inbound IPv6 datagrams are admitted directly.
+func (e *Endpoint) EnableIPv6(statefulFirewall bool) netip.AddrPort {
+	e.wan.mu.Lock()
+	e.wan.nextV6++
+	id := e.wan.nextV6
+	var b [16]byte
+	// 2001:0db8::/32 (RFC 3849 documentation prefix).
+	b[0] = 0x20
+	b[1] = 0x01
+	b[2] = 0x0d
+	b[3] = 0xb8
+	b[14] = byte(id >> 8)
+	b[15] = byte(id)
+	ip := netip.AddrFrom16(b)
+	ap := netip.AddrPortFrom(ip, e.privatePort)
+	e.v6Mu.Lock()
+	e.v6IP = ip
+	e.v6Firewall = statefulFirewall
+	if statefulFirewall {
+		e.v6Pinholes = map[netip.AddrPort]bool{}
+	} else {
+		e.v6Pinholes = nil
+	}
+	e.v6Mu.Unlock()
+	e.wan.registerLocked(ap, e)
+	e.wan.mu.Unlock()
+	return ap
+}
+
+// V6Addr returns the endpoint's global IPv6 address:port, or an invalid
+// AddrPort when IPv6 is not enabled.
+func (e *Endpoint) V6Addr() netip.AddrPort {
+	e.v6Mu.Lock()
+	ip := e.v6IP
+	e.v6Mu.Unlock()
+	if !ip.IsValid() {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ip, e.privatePort)
 }
 
 // SetImpairment installs the link model applied to outbound datagrams.
@@ -304,6 +361,9 @@ func (e *Endpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	src := e.mapOut(dst) // registers routes and opens pinholes as a side effect
+	if !src.IsValid() {
+		return len(p), nil // endpoint has no address in dst's family (e.g. IPv4-only → IPv6)
+	}
 
 	// Seeded loss on the outbound link.
 	if e.loss() {
@@ -385,6 +445,17 @@ func (e *Endpoint) Close() error {
 // mapOut translates the endpoint's private source to its WAN-facing source for
 // destination dst, registering the routing entry and opening a pinhole.
 func (e *Endpoint) mapOut(dst netip.AddrPort) netip.AddrPort {
+	if dst.Addr().Is6() {
+		e.v6Mu.Lock()
+		defer e.v6Mu.Unlock()
+		if !e.v6IP.IsValid() {
+			return netip.AddrPort{}
+		}
+		if e.v6Firewall {
+			e.v6Pinholes[dst] = true
+		}
+		return netip.AddrPortFrom(e.v6IP, e.privatePort)
+	}
 	if e.nat == nil {
 		return netip.AddrPortFrom(e.publicIP, e.privatePort)
 	}
@@ -416,6 +487,17 @@ func (e *Endpoint) mapOut(dst netip.AddrPort) netip.AddrPort {
 // admitInbound reports whether the endpoint's NAT filter accepts a datagram
 // arriving from src.
 func (e *Endpoint) admitInbound(src netip.AddrPort) bool {
+	if src.Addr().Is6() {
+		e.v6Mu.Lock()
+		defer e.v6Mu.Unlock()
+		if !e.v6IP.IsValid() {
+			return false
+		}
+		if !e.v6Firewall {
+			return true
+		}
+		return e.v6Pinholes[src]
+	}
 	if e.nat == nil {
 		return true
 	}

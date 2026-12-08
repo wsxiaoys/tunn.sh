@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
@@ -373,7 +375,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 				mu.Lock()
 				kinds = append(kinds, rt.Kind)
 				mu.Unlock()
-				if rt.Kind == "direct" {
+				if rt.Kind == "direct" || rt.Kind == "direct-wan" {
 					select {
 					case upgradedCh <- struct{}{}:
 					default:
@@ -435,6 +437,157 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// ── dual-stack IPv6 (5G symmetric IPv4 + global IPv6) ───────────────────────
+
+// TestDualStackIPv6PingClassifiesAsWAN simulates a 5G dual-stack caller behind
+// IPv4 symmetric NAT with global IPv6 reaching a dual-stack node (also IPv4
+// symmetric NAT, advertising an unreachable private IPv4 host candidate plus a
+// global IPv6 host candidate). Public IPv6 must NOT be probed or reported as
+// direct-lan; it must succeed under direct-wan even when both ends have IPv4
+// symmetric NAT.
+func TestDualStackIPv6PingClassifiesAsWAN(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(42)
+	primary, secondary := natStunServers(w)
+
+	key := testHostKey(t)
+	sshPub, err := ssh.NewPublicKey(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	callerEP := w.Add("caller-5g", natlab.Symmetric)
+	callerEP.EnableIPv6(false)
+	defer callerEP.Close()
+
+	nodeEP := w.Add("node-dualstack", natlab.Symmetric)
+	nodeV6 := nodeEP.EnableIPv6(false)
+	defer nodeEP.Close()
+
+	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+		_ = diag.Serve(c)
+	})
+
+	cands := []proto.Candidate{
+		candOf("host", nodeEP.PrivateAddr()),
+		candOf("host", nodeV6),
+	}
+	tr := &fakePingTransport{
+		hostKey: hostKeyLine,
+		resolve: proto.ResolveInfo{
+			NAT:        stun.NATSymmetric,
+			Region:     "test",
+			Streams:    []string{proto.StreamDiag},
+			HostKey:    hostKeyLine,
+			Candidates: cands,
+		},
+		punchCands: cands,
+		diagErr:    fmt.Errorf("no relay in test"),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := Ping(ctx, PingConfig{
+		Relay:           "relay",
+		Target:          "gpu",
+		Count:           2,
+		CacheDir:        t.TempDir(),
+		TicketCachePath: t.TempDir() + "/ticket.json",
+		StunPrimary:     primary,
+		StunSecondary:   secondary,
+		Log:             io.Discard,
+		Transport:       tr,
+		newSocket:       func() (net.PacketConn, error) { return callerEP, nil },
+	})
+	if err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+
+	byRoute := map[string]RouteResult{}
+	for _, rt := range res.Routes {
+		byRoute[rt.Route] = rt
+	}
+	lan := byRoute[RouteLAN]
+	if lan.Status == StatusOK {
+		t.Fatalf("direct-lan unexpectedly succeeded (%+v); global IPv6 must not be classified as LAN", lan)
+	}
+	wan := byRoute[RouteWAN]
+	if wan.Status != StatusOK {
+		t.Fatalf("direct-wan status = %q (detail=%q), want ok via global IPv6 %s", wan.Status, wan.Detail, nodeV6)
+	}
+	if wan.Detail != nodeV6.String() {
+		t.Fatalf("direct-wan detail = %q, want %q", wan.Detail, nodeV6.String())
+	}
+}
+
+// TestDualStackIPv6DialRunWANKindAndRTT simulates a 5G dual-stack caller behind
+// IPv4 symmetric NAT reaching a dual-stack node over a global IPv6 host
+// candidate with ~200ms RTT (100ms one-way each side). Run must report route
+// kind "direct-wan" (not "direct") and succeed without hitting short LAN
+// timeouts.
+func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(43)
+	primary, secondary := natStunServers(w)
+
+	key := testHostKey(t)
+	callerEP := w.Add("caller-5g", natlab.Symmetric)
+	callerEP.EnableIPv6(false)
+	callerEP.SetImpairment(natlab.Impairment{Latency: 100 * time.Millisecond})
+	defer callerEP.Close()
+
+	nodeEP := w.Add("node-dualstack", natlab.Symmetric)
+	nodeV6 := nodeEP.EnableIPv6(false)
+	nodeEP.SetImpairment(natlab.Impairment{Latency: 100 * time.Millisecond})
+	defer nodeEP.Close()
+
+	_ = startSim(t, key, "", nodeEP, nil, echoBackend)
+
+	var (
+		mu         sync.Mutex
+		routeKinds []string
+		out        strings.Builder
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	err := Run(ctx, Config{
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		CacheDir:    t.TempDir(),
+		StunPrimary: primary, StunSecondary: secondary,
+		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
+		Stdin: strings.NewReader("v6wan\n"), Stdout: &out, Log: io.Discard,
+		OnRoute: func(rt Route) {
+			mu.Lock()
+			routeKinds = append(routeKinds, rt.Kind)
+			mu.Unlock()
+		},
+		newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching
+				hostPub: key.Public().(ed25519.PublicKey),
+				cands: []proto.Candidate{
+					candOf("host", nodeEP.PrivateAddr()),
+					candOf("host", nodeV6),
+				},
+			}, nil
+		},
+		startRelayFn: func(context.Context, chan<- *winner) {},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "v6wan\n" {
+		t.Fatalf("echo = %q, want %q", out.String(), "v6wan\n")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(routeKinds) == 0 || routeKinds[0] != "direct-wan" {
+		t.Fatalf("route kinds = %v, want first kind %q (not \"direct\")", routeKinds, "direct-wan")
+	}
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────

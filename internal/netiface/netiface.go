@@ -100,6 +100,17 @@ func Usable(ip netip.Addr) bool {
 	return usableAddr(ip, false)
 }
 
+// IsPublic reports whether ip is a globally routable public unicast address
+// (not RFC1918, ULA fc00::/7, CGNAT 100.64/10, loopback, link-local,
+// multicast, or unspecified). 4-in-6 addresses are unmapped first.
+func IsPublic(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgNat(ip)
+}
+
 func usableAddr(ip netip.Addr, allowCGNAT bool) bool {
 	if !ip.IsValid() {
 		return false
