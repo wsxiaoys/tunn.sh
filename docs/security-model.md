@@ -2,7 +2,7 @@
 
 This document describes the security architecture, cryptographic primitives, trust
 boundaries, and known limitations of `tunn.sh`. Every claim below maps directly
-to the implementation in this repository; see [Verify It Yourself](#5-verify-it-yourself-code-map)
+to the implementation in this repository; see [Verify It Yourself](#6-verify-it-yourself-code-map)
 at the end for exact file paths.
 
 ---
@@ -236,7 +236,40 @@ We prefer to be explicit about where trust still exists today:
 
 ---
 
-## 5. Verify It Yourself (Code Map)
+## 5. Post-Quantum Readiness & Migration Path
+
+`tunn.sh` separates **session confidentiality** (which is exposed to
+harvest-now-decrypt-later attacks today) from **identity signatures** (which
+only face quantum risk if a cryptographically relevant quantum computer exists
+live during handshake):
+
+- **Key exchange (already hybrid PQ on the wire):**
+  - Outer **QUIC / `:443` TLS 1.3** links (Go `crypto/tls`) negotiate hybrid
+    **`X25519MLKEM768`** by default.
+  - Inner **SSH** sessions negotiate hybrid **`mlkem768x25519-sha256`** when
+    connecting from OpenSSH 9.9+ to the node's embedded `sshd`
+    (`golang.org/x/crypto/ssh`).
+  - **E2EE push alerts** (`tunn-alert-v1`) currently wrap DEKs with classical
+    X25519; because envelopes are explicitly versioned, they can migrate
+    cleanly to a hybrid `X25519 + ML-KEM-768` envelope (`tunn-alert-v2`) once
+    mobile crypto toolchains standardize it.
+- **Identity & signatures (tracking OpenSSH + TLS 1.3 / QUIC):**
+  - CLI SSH authentication accepts standard OpenSSH `authorized_keys` rather
+    than locking callers to a custom format.
+  - Today, node host keys (`host_ed25519`), QUIC leaf-certificate pinning
+    (`pinTLS`), app device pairing, and push alert signatures reuse Ed25519 so
+    a single host identity covers both inner SSH and outer QUIC.
+  - `tunn.sh` intentionally does not roll proprietary post-quantum signature
+    schemes. As upstream OpenSSH and Go `crypto/ssh` / `crypto/tls` standardize
+    post-quantum and hybrid key algorithms (such as **ML-DSA** / hybrid
+    **Ed25519 + ML-DSA**, which work across both SSH and TLS 1.3 / QUIC X.509
+    certificates), `tunn.sh` will adopt a shared standard algorithm that
+    preserves unified SSH + QUIC node identity and roll it out via multi-key
+    room membership and host-key rotation.
+
+---
+
+## 6. Verify It Yourself (Code Map)
 
 | Security Property | Source Files |
 | --- | --- |
