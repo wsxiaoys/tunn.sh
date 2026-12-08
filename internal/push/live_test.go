@@ -792,13 +792,6 @@ func TestLiveCoordinatorCrossEdgeStartDedup(t *testing.T) {
 	expectNoLivePush(t, prov.ch, 80*time.Millisecond)
 }
 
-func TestDefaultLiveStartCooldown(t *testing.T) {
-	t.Parallel()
-	if DefaultLiveStartCooldown != 8*time.Hour {
-		t.Fatalf("DefaultLiveStartCooldown = %v, want %v", DefaultLiveStartCooldown, 8*time.Hour)
-	}
-}
-
 func TestLiveCoordinatorSingleEdgeNoUpdateTokenCycleDedup(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)

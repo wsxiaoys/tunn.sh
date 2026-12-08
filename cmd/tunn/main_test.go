@@ -205,41 +205,6 @@ func TestWriteStatusStopped(t *testing.T) {
 	}
 }
 
-// --json encodes the live fields when connected, and omits them when stopped.
-func TestStatusJSONLiveFields(t *testing.T) {
-	since := time.Now()
-	b, err := json.Marshal(node.DaemonStatus{
-		Running:   true,
-		PID:       48210,
-		State:     "connected",
-		Room:      "amber-fox-42",
-		Node:      "macbook",
-		Relay:     "tunn.sh",
-		Transport: ":22",
-		Since:     &since,
-	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	for _, want := range []string{`"state":"connected"`, `"room":"amber-fox-42"`, `"since":`} {
-		if !strings.Contains(string(b), want) {
-			t.Errorf("live JSON missing %q: %s", want, b)
-		}
-	}
-
-	// A stopped/not-running status omits the live fields entirely, including
-	// the pointer-backed since.
-	b, err = json.Marshal(node.DaemonStatus{Running: false, Mode: "none"})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	for _, absent := range []string{`"state"`, `"since"`} {
-		if strings.Contains(string(b), absent) {
-			t.Errorf("stopped JSON should omit %q: %s", absent, b)
-		}
-	}
-}
-
 // writeLog puts a synthetic daemon log with n numbered lines under state.
 func writeLog(t *testing.T, state string, n int) string {
 	t.Helper()

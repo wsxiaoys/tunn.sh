@@ -4,13 +4,47 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 )
 
-// deps lists the packages a command links.
+var (
+	hostDepsOnce sync.Once
+	hostDepsMap  map[string][]string
+	hostDepsErr  error
+)
+
+// deps lists the packages a command links on the host platform, cached from a
+// single `go list` across `./...`.
 func deps(t *testing.T, pkg string) []string {
 	t.Helper()
-	return depsWithEnv(t, pkg)
+	hostDepsOnce.Do(func() {
+		out, err := exec.Command("go", "list", "-f", `{{.ImportPath}} {{join .Deps " "}}`, "./...").Output()
+		if err != nil {
+			hostDepsErr = err
+			return
+		}
+		hostDepsMap = make(map[string][]string)
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			hostDepsMap[fields[0]] = fields
+		}
+	})
+	if hostDepsErr != nil {
+		t.Fatal(hostDepsErr)
+	}
+	importPath := "tunn.sh/" + strings.TrimPrefix(pkg, "./")
+	if pkg == "." {
+		importPath = "tunn.sh"
+	}
+	got, ok := hostDepsMap[importPath]
+	if !ok {
+		t.Fatalf("package %q (%q) not found in go list ./...", pkg, importPath)
+	}
+	return got
 }
 
 // depsWithEnv lists the packages a target links under extra environment variables.

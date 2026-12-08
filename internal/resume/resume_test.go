@@ -950,6 +950,7 @@ func TestIncomingBackpressureBounded(t *testing.T) {
 // falsely severed by the client's silence watchdog while the local reader is
 // paused longer than DeadTimeout, and that it then resumes cleanly.
 func TestBackpressureKeepsSessionAlive(t *testing.T) {
+	t.Parallel()
 	ccfg := ClientDefaults()
 	ccfg.MaxInbuf = 64 << 10
 	ccfg.PingInterval = 20 * time.Millisecond

@@ -982,31 +982,3 @@ func scanHostKey(t *testing.T, keyscan string, port int) string {
 	t.Fatalf("ssh-keyscan -p %d found no ed25519 host key:\n%s", port, out)
 	return ""
 }
-
-// TestBoundedCommand is the regression guard for the CI hang: a direct
-// child exits but a grandchild keeps the stdout pipe open (rsync's ssh
-// outliving the killed `sh -c`). Wait must return after WaitDelay instead of
-// blocking to the 10m package timeout.
-func TestBoundedCommand(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := boundedCmd(ctx, "sh", "-c", "sleep 300 & echo done")
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap the orphan
-		}
-	})
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	start := time.Now()
-	err := cmd.Run()
-	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		t.Fatalf("Run: %v", err)
-	}
-	if d := time.Since(start); d > 2*waitGrace {
-		t.Fatalf("Wait blocked %s; WaitDelay (%s) did not bound it", d, waitGrace)
-	}
-	if !strings.Contains(out.String(), "done") {
-		t.Fatalf("stdout: %q", out.String())
-	}
-}

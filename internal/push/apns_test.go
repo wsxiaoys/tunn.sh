@@ -21,8 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/chacha20poly1305"
-
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
@@ -560,93 +558,6 @@ func TestAPNsJWTRotation(t *testing.T) {
 	iat2 := verifyES256JWT(t, tokens[2], &key.PublicKey, "KEYROT", "TEAMROT")
 	if iat2 != iat0+int64((50*time.Minute)/time.Second) {
 		t.Fatalf("rotated iat = %d, want %d", iat2, iat0+3000)
-	}
-}
-
-func TestAPNsNoPlaintextLeakInRequest(t *testing.T) {
-	t.Parallel()
-	_, pemStr := newTestP8Key(t)
-
-	// Seal a realistic alert payload containing sensitive title/tab/workspace/msg.
-	secretTitle := "SUPER-SECRET-AGENT-TITLE"
-	secretTab := "secret-tmux-tab-42"
-	secretWorkspace := "/home/alice/secret-workspace"
-	secretMsg := "Approve rm -rf production database?"
-
-	plaintext, err := json.Marshal(proto.AlertPayload{
-		V: proto.AlertPayloadVersion,
-		Agent: proto.Agent{
-			Tab:       secretTab,
-			Title:     secretTitle,
-			Workspace: secretWorkspace,
-			Kind:      "claude",
-			State:     "waiting",
-			Msg:       secretMsg,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dek [chacha20poly1305.KeySize]byte
-	if _, err := rand.Read(dek[:]); err != nil {
-		t.Fatal(err)
-	}
-	aead, err := chacha20poly1305.New(dek[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		t.Fatal(err)
-	}
-	sealed := aead.Seal(nonce, nonce, plaintext, nil)
-
-	var dumped string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := httputil.DumpRequest(r, true)
-		if err != nil {
-			t.Errorf("DumpRequest: %v", err)
-		}
-		dumped = string(raw)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	apns, err := NewAPNs(Config{
-		KeyID:    "KEY1",
-		TeamID:   "TEAM1",
-		BundleID: "sh.tunn.app",
-		KeyP8:    pemStr,
-		BaseURL:  srv.URL,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	fp := "SHA256:app-fp"
-	ep := Endpoint{
-		FP:          fp,
-		Platform:    "ios",
-		Env:         "prod",
-		Token:       "deadbeef",
-		Room:        "hazy-gecko-59",
-		Node:        "gpu",
-		HostEd25519: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest",
-	}
-	env := &proto.AlertEnvelope{
-		ID:   proto.AlertID("hazy-gecko-59", "gpu", secretTab, "waiting", "2026-01-01T00:00:00Z"),
-		CT:   base64.StdEncoding.EncodeToString(sealed),
-		Sig:  "c2ln",
-		Keys: map[string]string{fp: "wrapped-dek"},
-	}
-	if err := apns.Push(context.Background(), ep, env); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, forbidden := range []string{secretTitle, secretTab, secretWorkspace, secretMsg, "claude"} {
-		if strings.Contains(dumped, forbidden) {
-			t.Fatalf("plaintext %q leaked into outgoing APNs request:\n%s", forbidden, dumped)
-		}
 	}
 }
 

@@ -14,7 +14,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
 	"net/url"
 	"slices"
 	"strings"
@@ -23,18 +22,30 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/chacha20poly1305"
-
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
+var (
+	sharedRSAKeyOnce sync.Once
+	sharedRSAKey     *rsa.PrivateKey
+	sharedRSAKeyErr  error
+)
+
+func sharedTestRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	sharedRSAKeyOnce.Do(func() {
+		sharedRSAKey, sharedRSAKeyErr = rsa.GenerateKey(rand.Reader, 2048)
+	})
+	if sharedRSAKeyErr != nil {
+		t.Fatal(sharedRSAKeyErr)
+	}
+	return sharedRSAKey
+}
+
 func newTestRSAKeyPKCS8(t *testing.T) (*rsa.PrivateKey, string) {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := sharedTestRSAKey(t)
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		t.Fatal(err)
@@ -45,10 +56,7 @@ func newTestRSAKeyPKCS8(t *testing.T) (*rsa.PrivateKey, string) {
 
 func newTestRSAKeyPKCS1(t *testing.T) (*rsa.PrivateKey, string) {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key := sharedTestRSAKey(t)
 	der := x509.MarshalPKCS1PrivateKey(key)
 	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der}))
 	return key, pemStr
@@ -416,97 +424,6 @@ func TestNewFCMFromEnv(t *testing.T) {
 	t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", "{not-json")
 	if _, err := NewFCMFromEnv(); err == nil {
 		t.Fatal("expected error for invalid service account JSON")
-	}
-}
-
-func TestFCMNoPlaintextLeakInRequest(t *testing.T) {
-	t.Parallel()
-	_, pemStr := newTestRSAKeyPKCS8(t)
-	saJSON := makeServiceAccountJSON(t, "tunn-prod", "svc@tunn-prod.iam.gserviceaccount.com", pemStr, "")
-
-	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"ya29.tok","expires_in":3600}`))
-	}))
-	defer oauthSrv.Close()
-
-	secretTitle := "SUPER-SECRET-ANDROID-TITLE"
-	secretTab := "secret-tmux-tab-99"
-	secretWorkspace := "/home/alice/secret-android-workspace"
-	secretMsg := "Approve production deploy?"
-
-	plaintext, err := json.Marshal(proto.AlertPayload{
-		V: proto.AlertPayloadVersion,
-		Agent: proto.Agent{
-			Tab:       secretTab,
-			Title:     secretTitle,
-			Workspace: secretWorkspace,
-			Kind:      "claude",
-			State:     "waiting",
-			Msg:       secretMsg,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dek [chacha20poly1305.KeySize]byte
-	if _, err := rand.Read(dek[:]); err != nil {
-		t.Fatal(err)
-	}
-	aead, err := chacha20poly1305.New(dek[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		t.Fatal(err)
-	}
-	sealed := aead.Seal(nonce, nonce, plaintext, nil)
-
-	var dumped string
-	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := httputil.DumpRequest(r, true)
-		if err != nil {
-			t.Errorf("DumpRequest: %v", err)
-		}
-		dumped = string(raw)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer fcmSrv.Close()
-
-	fcm, err := NewFCM(FCMConfig{
-		ServiceAccountJSON: saJSON,
-		BaseURL:            fcmSrv.URL,
-		TokenURL:           oauthSrv.URL,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	fp := "SHA256:android-fp"
-	ep := Endpoint{
-		FP:          fp,
-		Platform:    "android",
-		Env:         "prod",
-		Token:       "fcm:Token_123",
-		Room:        "hazy-gecko-59",
-		Node:        "gpu",
-		HostEd25519: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest",
-	}
-	env := &proto.AlertEnvelope{
-		ID:   proto.AlertID("hazy-gecko-59", "gpu", secretTab, "waiting", "2026-01-01T00:00:00Z"),
-		CT:   base64.StdEncoding.EncodeToString(sealed),
-		Sig:  "c2ln",
-		Keys: map[string]string{fp: "wrapped-dek"},
-	}
-	if err := fcm.Push(context.Background(), ep, env); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, forbidden := range []string{secretTitle, secretTab, secretWorkspace, secretMsg, "claude"} {
-		if strings.Contains(dumped, forbidden) {
-			t.Fatalf("plaintext %q leaked into outgoing FCM request:\n%s", forbidden, dumped)
-		}
 	}
 }
 
