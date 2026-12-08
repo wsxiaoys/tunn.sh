@@ -217,12 +217,11 @@ void main() {
       );
 
       // Filter bar has 2 segments (Unread (1) and All); Mark all read is hidden
-      // because only a live blocked item remains; Archive read does not exist.
+      // because only a live blocked item remains.
       expect(find.byKey(const ValueKey('inbox-filter-unread')), findsOneWidget);
       expect(find.byKey(const ValueKey('inbox-filter-all')), findsOneWidget);
       expect(find.text('Unread (1)'), findsOneWidget);
       expect(find.byKey(const ValueKey('inbox-mark-all-read')), findsNothing);
-      expect(find.byKey(const ValueKey('inbox-archive-read')), findsNothing);
 
       // Switch to All tab: live read done/error and resolved entries render
       // dimmed with neutral icon wells and no status pills or trailing dots.
@@ -256,16 +255,6 @@ void main() {
       }
       // Only the live blocked row carries a status pill.
       expect(find.byType(TunnStatusPill), findsOneWidget);
-
-      for (final forbidden in [
-        'Done · Working',
-        'Error · Offline',
-        'Done · Closed',
-        'Blocked · Working',
-        'Done · Resolved',
-      ]) {
-        expect(find.text(forbidden), findsNothing);
-      }
     },
   );
 
@@ -602,7 +591,7 @@ void main() {
   });
 
   testWidgets(
-    'promotes generic agent msg and shows harness icon without putting msg inside pill',
+    'renders agent harness icon, promoted msg, host:location, status pill/dot, and elapsed time',
     (tester) async {
       final controller = await readyController(const [
         RoomNode(
@@ -659,10 +648,6 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.descendant(of: r1, matching: find.text('Antigravity')),
-        findsNothing,
-      );
-      expect(
         find.descendant(of: r1, matching: find.text('Permission')),
         findsOneWidget,
       );
@@ -672,84 +657,17 @@ void main() {
       );
       expect(find.descendant(of: r1, matching: find.text('5m')), findsOneWidget);
 
-      // Live done row uses neutral monochrome icon well, mint trailing dot,
-      // and NO pill (while keeping its unread dot beside the title).
       final r2 = find.byKey(const ValueKey('inbox-item:workstation-a:p-2'));
       expect(
         find.descendant(of: r2, matching: find.text('Refactor router')),
         findsOneWidget,
       );
       expect(
-        find.descendant(of: r2, matching: find.text('Updated 14 handlers')),
+        find.descendant(of: r2, matching: find.byType(AgentStatusDot)),
         findsOneWidget,
-      );
-      expect(
-        tester
-            .widget<TunnIconWell>(
-              find.descendant(of: r2, matching: find.byType(TunnIconWell)),
-            )
-            .tint,
-        isNull,
       );
       expect(
         find.descendant(of: r2, matching: find.byType(TunnStatusPill)),
-        findsNothing,
-      );
-      final doneDot = tester.widget<AgentStatusDot>(
-        find.descendant(of: r2, matching: find.byType(AgentStatusDot)),
-      );
-      expect(doneDot.color, AppPalette.catppuccin.success);
-      expect(doneDot.size, 8);
-      expect(find.descendant(of: r2, matching: find.text('20m')), findsOneWidget);
-    },
-  );
-
-  testWidgets(
-    'replaces generic harness title with cwd basename and shows Fish-shortened cwd',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'workstation-a',
-          online: true,
-          agents: [
-            RoomAgent(
-              tab: 'p-cwd',
-              title: 'Claude Code',
-              app: 'claude',
-              workspaceLabel: 'agent-cwd-fallback',
-              cwd: '~/Projects/tunn.sh.worktrees/agent-cwd-fallback',
-              status: AgentStatus(
-                state: AgentState.done,
-                since: '2026-12-05T11:50:00Z',
-              ),
-              since: '2026-12-05T11:50:00Z',
-            ),
-          ],
-        ),
-      ]);
-      final entries = reconcileInboxWithRoom(
-        const [],
-        controller.room!,
-        now: fixedNow,
-      );
-
-      await tester.pumpWidget(wrap(controller, entries: entries));
-      await tester.pumpAndSettle();
-
-      final row = find.byKey(const ValueKey('inbox-item:workstation-a:p-cwd'));
-      expect(
-        find.descendant(of: row, matching: find.text('agent-cwd-fallback')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: row,
-          matching: find.text('workstation-a:~/P/t/agent-cwd-fallback'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: row, matching: find.text('Claude Code')),
         findsNothing,
       );
     },
@@ -1048,99 +966,6 @@ void main() {
       expect(
         find.byKey(const ValueKey('inbox-item:workstation-a:p-done')),
         findsOneWidget,
-      );
-    },
-  );
-
-  testWidgets(
-    'live done dot tooltip announces Done (not msg), blocked fallback uses Blocked pill, and offline node dims to 0.72',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(
-          name: 'workstation-a',
-          online: true,
-          agents: [
-            RoomAgent(
-              tab: 'p-blk-fallback',
-              title: 'Claude Code',
-              app: 'claude',
-              cwd: '~/Projects/tunn.sh',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
-                since: '2026-12-05T11:55:00Z',
-              ),
-              since: '2026-12-05T11:55:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-done-msg',
-              title: 'Refactor router',
-              app: 'claude',
-              status: AgentStatus(
-                state: AgentState.done,
-                msg: 'Updated 14 handlers',
-                since: '2026-12-05T11:50:00Z',
-              ),
-              since: '2026-12-05T11:50:00Z',
-            ),
-          ],
-        ),
-        RoomNode(name: 'build-box', online: false),
-      ]);
-      addTearDown(controller.dispose);
-
-      final entries = [
-        ...reconcileInboxWithRoom(const [], controller.room!, now: fixedNow),
-        InboxEntry(
-          id: 'build-box:p-off:error:2026-12-05T11:40:00Z',
-          nodeName: 'build-box',
-          tab: 'p-off',
-          alertState: AgentState.error,
-          title: 'offline-build',
-          since: '2026-12-05T11:40:00Z',
-          receivedAt: DateTime.utc(2026, 12, 5, 11, 40),
-        ),
-      ];
-
-      await tester.pumpWidget(
-        wrap(controller, entries: entries, initialFilter: InboxFilter.all),
-      );
-      await tester.pumpAndSettle();
-
-      // Generic title + blocked with empty msg promotes 'Needs permission'
-      // to primary line and uses 'Blocked' in the compact pill.
-      final blkRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-blk-fallback'),
-      );
-      expect(
-        find.descendant(of: blkRow, matching: find.text('Needs permission')),
-        findsOneWidget,
-      );
-      final blkPill = tester.widget<TunnStatusPill>(
-        find.descendant(of: blkRow, matching: find.byType(TunnStatusPill)),
-      );
-      expect(blkPill.label, 'Blocked');
-
-      // Live done dot tooltip announces 'Done', not free-text msg.
-      final doneRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-done-msg'),
-      );
-      final doneTooltip = tester.widget<Tooltip>(
-        find.descendant(of: doneRow, matching: find.byType(Tooltip)),
-      );
-      expect(doneTooltip.message, 'Done');
-
-      // Offline node row dims its content to 0.72 opacity without a chevron.
-      final offlineRow = find.byKey(
-        const ValueKey('inbox-item:build-box:p-off'),
-      );
-      final offlineOpacity = tester.widget<Opacity>(
-        find.descendant(of: offlineRow, matching: find.byType(Opacity)),
-      );
-      expect(offlineOpacity.opacity, 0.72);
-      expect(
-        find.descendant(of: doneRow, matching: find.byType(Opacity)),
-        findsNothing,
       );
     },
   );

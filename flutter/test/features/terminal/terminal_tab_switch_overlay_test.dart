@@ -1,12 +1,7 @@
-import 'dart:async';
-import 'dart:convert';
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
@@ -14,11 +9,7 @@ import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
@@ -29,140 +20,12 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switchi
 
 import '../../support/test_doubles.dart';
 
-class _SwitchableAuxSession implements SshTerminalSession, SshSessionAux {
-  _SwitchableAuxSession({required this.state});
-
-  TermState state;
-  bool holdTabActions = false;
-  bool refuseTabActions = false;
-  final List<Completer<TermState?>> pendingTabActions = [];
-  final List<String> selectedTabs = [];
-  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
-  final List<String> commands = <String>[];
-
-  final _stdout = StreamController<Uint8List>.broadcast();
-  final _stderr = StreamController<Uint8List>.broadcast();
-  final _done = Completer<void>();
-
-  void emitStdout(String text) {
-    if (!_stdout.isClosed) {
-      _stdout.add(Uint8List.fromList(utf8.encode(text)));
-    }
-  }
-
-  void releaseNextTabAction({TermState? overrideState, bool refuse = false}) {
-    final completer = pendingTabActions.removeAt(0);
-    if (refuse) {
-      completer.complete(null);
-      return;
-    }
-    if (overrideState != null) {
-      state = overrideState;
-    }
-    completer.complete(state);
-  }
-
-  @override
-  Stream<Uint8List> get stdout => _stdout.stream;
-
-  @override
-  Stream<Uint8List> get stderr => _stderr.stream;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, [int pixelWidth = 0, int pixelHeight = 0]) {}
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    await _stdout.close();
-    await _stderr.close();
-  }
-
-  @override
-  Future<TermState?> fetchState() async => state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) {
-    if (action == TerminalTabAction.select && id != null) {
-      selectedTabs.add(id);
-    }
-    if (holdTabActions) {
-      final completer = Completer<TermState?>();
-      pendingTabActions.add(completer);
-      return completer.future;
-    }
-    if (refuseTabActions) {
-      return Future<TermState?>.value();
-    }
-    if (action == TerminalTabAction.select && id != null) {
-      state = TermState(
-        cwd: '/repo/$id',
-        muxer: state.muxer,
-        tabs: [
-          for (final tab in state.tabs) tab.copyWith(active: tab.id == id),
-        ],
-      );
-    }
-    return Future<TermState?>.value(state);
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async {
-    commands.add(command);
-    return execResults[command] ??
-        const ExecOutput(exitCode: 1, stdout: '', stderr: '');
-  }
-
-  @override
-  Future<SftpSession> openSftp() =>
-      Future.error(UnsupportedError('no sftp in test'));
-}
-
-class _SingleSessionRepo implements SshTerminalRepository {
-  _SingleSessionRepo(this.session);
-
-  final SshTerminalSession session;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-  }) async => session;
-}
+ControllableAuxSession _switchableSession({required TermState state}) =>
+    ControllableAuxSession(
+      state: state,
+      cwdForSelectedTab: (id) => '/repo/$id',
+      defaultExecOutput: const ExecOutput(exitCode: 1, stdout: '', stderr: ''),
+    );
 
 void main() {
   Future<void> settle(WidgetTester tester) async {
@@ -173,7 +36,7 @@ void main() {
 
   group('TerminalSessionController tab-switch state', () {
     test('holds switching state until selectTab completes and stdout redraws', () async {
-      final session = _SwitchableAuxSession(
+      final session = _switchableSession(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -185,7 +48,7 @@ void main() {
       );
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: _SingleSessionRepo(session),
+        repository: ImmediateTerminalRepository(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         switchRedrawGrace: const Duration(milliseconds: 200),
@@ -233,7 +96,7 @@ void main() {
     });
 
     test('clears switching state after switchRedrawGrace for a quiet tab', () async {
-      final session = _SwitchableAuxSession(
+      final session = _switchableSession(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'zellij',
@@ -245,7 +108,7 @@ void main() {
       );
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: _SingleSessionRepo(session),
+        repository: ImmediateTerminalRepository(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         switchRedrawGrace: const Duration(milliseconds: 60),
@@ -263,7 +126,7 @@ void main() {
     });
 
     test('clears switching state immediately when selectTab is refused', () async {
-      final session = _SwitchableAuxSession(
+      final session = _switchableSession(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -275,7 +138,7 @@ void main() {
       );
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: _SingleSessionRepo(session),
+        repository: ImmediateTerminalRepository(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
       );
@@ -290,7 +153,7 @@ void main() {
     });
 
     test('rapid double switch keeps scrim until the final switch finishes', () async {
-      final session = _SwitchableAuxSession(
+      final session = _switchableSession(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -303,7 +166,7 @@ void main() {
       );
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: _SingleSessionRepo(session),
+        repository: ImmediateTerminalRepository(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         switchRedrawGrace: const Duration(milliseconds: 200),
@@ -358,7 +221,7 @@ void main() {
     });
 
     test('beginTabSwitch while connecting preserves target dir across wrong-tab initial poll and resolves branch after connect', () async {
-      final session = _SwitchableAuxSession(
+      final session = _switchableSession(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -382,7 +245,7 @@ void main() {
 
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: _SingleSessionRepo(session),
+        repository: ImmediateTerminalRepository(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         snapshotAgents: const [
@@ -450,7 +313,7 @@ void main() {
     });
 
     test('beginTabSwitch when initial poll already has target tab active keeps cwd on cancelTabSwitch', () async {
-      final session = _SwitchableAuxSession(
+      final session = _switchableSession(
         state: const TermState(
           cwd: '/repo/tab3',
           muxer: 'herdr',
@@ -470,7 +333,7 @@ void main() {
 
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: _SingleSessionRepo(session),
+        repository: ImmediateTerminalRepository(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
         snapshotAgents: const [
@@ -500,7 +363,7 @@ void main() {
     });
 
     test('cancelTabSwitch restores previous cwd and branch when switch never completed', () async {
-      final session = _SwitchableAuxSession(
+      final session = _switchableSession(
         state: const TermState(
           cwd: '/repo/tab1',
           muxer: 'herdr',
@@ -524,7 +387,7 @@ void main() {
 
       final controller = TerminalSessionController(
         host: buildHost('box'),
-        repository: _SingleSessionRepo(session),
+        repository: ImmediateTerminalRepository(session),
         statePollInterval: const Duration(hours: 1),
         cpuWarmupDelay: const Duration(hours: 1),
       );
@@ -610,7 +473,7 @@ void main() {
           ),
         );
         final controller = RoomController(repository, client);
-        final fakeSession = _SwitchableAuxSession(
+        final fakeSession = _switchableSession(
           state: const TermState(
             cwd: '/workspace/tab1-dir',
             muxer: 'herdr',
@@ -620,7 +483,7 @@ void main() {
             ],
           ),
         );
-        final repo = _SingleSessionRepo(fakeSession);
+        final repo = ImmediateTerminalRepository(fakeSession);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
 
@@ -761,7 +624,7 @@ void main() {
           ),
         );
         final controller = RoomController(repository, client);
-        final fakeSession = _SwitchableAuxSession(
+        final fakeSession = _switchableSession(
           state: const TermState(
             cwd: '/workspace/tab1-dir',
             muxer: 'herdr',
@@ -780,7 +643,7 @@ void main() {
             ],
           ),
         );
-        final repo = _SingleSessionRepo(fakeSession);
+        final repo = ImmediateTerminalRepository(fakeSession);
         final workspace = TerminalWorkspaceController(repo);
         addTearDown(workspace.dispose);
 
@@ -942,7 +805,7 @@ void main() {
     testWidgets(
       'previewSnippet survives beginTabSwitch -> selectTab and clears when switch finishes',
       (tester) async {
-        final fakeSession = _SwitchableAuxSession(
+        final fakeSession = _switchableSession(
           state: const TermState(
             cwd: '/repo/tab1',
             muxer: 'herdr',
@@ -952,7 +815,7 @@ void main() {
             ],
           ),
         );
-        final repo = _SingleSessionRepo(fakeSession);
+        final repo = ImmediateTerminalRepository(fakeSession);
         final controller = TerminalSessionController(
           host: const RoomTarget(
             id: 'workstation',

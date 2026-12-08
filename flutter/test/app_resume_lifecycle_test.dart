@@ -5,100 +5,19 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/native/tunn_dial_library.dart';
-import 'package:tunn_app/core/native/tunn_socks_library.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
-import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/main.dart';
 
 import 'support/test_doubles.dart';
-
-class _RecordingRoomClient implements RoomClient {
-  _RecordingRoomClient(this.events, this.info);
-
-  final List<String> events;
-  final RoomInfo info;
-  int fetchCount = 0;
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async {
-    fetchCount += 1;
-    events.add('room_refresh');
-    return info;
-  }
-}
-
-class _FakeWatchHandle implements RoomWatchHandle {
-  final StreamController<String> _controller = StreamController<String>();
-  int stopCount = 0;
-
-  @override
-  Stream<String> get lines => _controller.stream;
-
-  @override
-  void stop() {
-    stopCount += 1;
-    if (!_controller.isClosed) {
-      unawaited(_controller.close());
-    }
-  }
-}
-
-class _RecordingRoomWatchSource implements RoomWatchSource {
-  _RecordingRoomWatchSource(this.events);
-
-  final List<String> events;
-  final List<_FakeWatchHandle> handles = <_FakeWatchHandle>[];
-
-  @override
-  RoomWatchHandle start({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-    String relayHostKey = '',
-  }) {
-    events.add('room_watch_start');
-    final handle = _FakeWatchHandle();
-    handles.add(handle);
-    return handle;
-  }
-}
-
-class _FakeSocksBackend implements TunnSocksBackend {
-  final List<String> resets = <String>[];
-
-  @override
-  String start({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String nodesJson,
-  }) => '{"addr":"127.0.0.1:54321","user":"u","pass":"p"}';
-
-  @override
-  String updateNodes(String addr, String nodesJson) => '{"ok":true}';
-
-  @override
-  String reset(String addr) {
-    resets.add(addr);
-    return '{"ok":true}';
-  }
-
-  @override
-  void stop(String addr) {}
-}
 
 class _RecordingDialProbeBackend implements TunnDialBackend {
   _RecordingDialProbeBackend(this.events);
@@ -195,317 +114,248 @@ void main() {
     }
   }
 
+  Future<
+    ({
+      List<String> events,
+      FakeRoomClient roomClient,
+      FakeRoomWatchSource watchSource,
+      CountingTerminalRepository? terminalRepo,
+      AppLockController lockController,
+    })
+  >
+  pumpTunnApp(
+    WidgetTester tester, {
+    bool openDeadTerminal = false,
+    bool unlock = true,
+    AppAuthenticator? authenticator,
+    Future<String> Function(List<String> events, String addr)?
+    socksResetInvoker,
+    Future<void> Function(List<String> events)? resetRelay,
+    TunnDialBackend? dialLibrary,
+  }) async {
+    final events = <String>[];
+    final roomClient = FakeRoomClient(
+      info: testRoom,
+      onFetch: () => events.add('room_refresh'),
+    );
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      roomClient,
+    );
+
+    CountingTerminalRepository? countingRepo;
+    final SshTerminalRepository terminalRepo;
+    TrackableTerminalSession? initialSession;
+    if (openDeadTerminal) {
+      initialSession = TrackableTerminalSession();
+      countingRepo = CountingTerminalRepository((count) {
+        if (count > 0) events.add('terminal_reconnect');
+        return count == 0 ? initialSession! : TrackableTerminalSession();
+      });
+      terminalRepo = countingRepo;
+    } else {
+      terminalRepo = NoNetworkTerminalRepository();
+    }
+
+    final workspaceController = TerminalWorkspaceController(terminalRepo);
+    addTearDown(workspaceController.dispose);
+    if (openDeadTerminal) {
+      final sessionCtrl = workspaceController.open(buildHost('laptop'));
+      await sessionCtrl.connect();
+      initialSession!.alive = false;
+    }
+
+    TunnSocksProxy? socksProxy;
+    if (socksResetInvoker != null) {
+      socksProxy = TunnSocksProxy(
+        FakeSocksBackend(),
+        resetInvoker: (addr) => socksResetInvoker(events, addr),
+      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
+    }
+
+    final watchSource = FakeRoomWatchSource(
+      onStart: () => events.add('room_watch_start'),
+    );
+    final lockController = AppLockController(
+      authenticator ?? AlwaysAuthenticates(),
+    );
+    if (unlock) {
+      await lockController.unlock();
+    }
+
+    await tester.pumpWidget(
+      TunnApp(
+        themeController: ThemeController(InMemoryThemePreferences()),
+        lockController: lockController,
+        roomController: roomController,
+        terminalRepository: terminalRepo,
+        workspaceController: workspaceController,
+        sftpRepository: NoNetworkSftpRepository(),
+        browserStorage: BrowserStorageRepository(MemoryKvStore()),
+        socksProxy: socksProxy,
+        resetRelay: resetRelay == null ? null : () => resetRelay(events),
+        dialLibrary: dialLibrary,
+        roomWatch: watchSource,
+      ),
+    );
+    await settle(tester);
+
+    return (
+      events: events,
+      roomClient: roomClient,
+      watchSource: watchSource,
+      terminalRepo: countingRepo,
+      lockController: lockController,
+    );
+  }
+
   testWidgets(
     'transient inactive -> resumed does NOT reset relay/socks or restart RoomWatch',
     (tester) async {
-      final events = <String>[];
-      final roomClient = _RecordingRoomClient(events, testRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
-      );
-
-      final initialSession = TrackableTerminalSession();
-      final terminalRepo = CountingTerminalRepository((count) {
-        if (count > 0) events.add('terminal_reconnect');
-        return count == 0 ? initialSession : TrackableTerminalSession();
-      });
-      final workspaceController = TerminalWorkspaceController(terminalRepo);
-      addTearDown(workspaceController.dispose);
-
-      // Open a terminal session and mark it dead so handleAppResumed() would
-      // reconnect it if triggered.
-      final sessionCtrl = workspaceController.open(buildHost('laptop'));
-      await sessionCtrl.connect();
-      initialSession.alive = false;
-
-      final socksBackend = _FakeSocksBackend();
-      final socksProxy = TunnSocksProxy(
-        socksBackend,
-        resetInvoker: (addr) async {
+      final h = await pumpTunnApp(
+        tester,
+        openDeadTerminal: true,
+        socksResetInvoker: (events, _) async {
           events.add('socks_reset');
           return '{"ok":true}';
         },
-      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
-
-      final watchSource = _RecordingRoomWatchSource(events);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
-          roomController: roomController,
-          terminalRepository: terminalRepo,
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          socksProxy: socksProxy,
-          resetRelay: () async {
-            events.add('relay_reset');
-          },
-          roomWatch: watchSource,
-        ),
+        resetRelay: (events) async => events.add('relay_reset'),
       );
-      await settle(tester);
 
-      // Baseline after initial mount: 1 room fetch, 1 watch handle, 0 stops.
-      expect(roomClient.fetchCount, 1);
-      expect(watchSource.handles, hasLength(1));
-      expect(watchSource.handles.single.stopCount, 0);
-      events.clear();
+      expect(h.roomClient.fetchCount, 1);
+      expect(h.watchSource.handles, hasLength(1));
+      expect(h.watchSource.handles.single.stopCount, 0);
+      h.events.clear();
 
       // Transient overlay (Control Center, Face ID, Notification Center):
       // inactive -> resumed without paused/hidden/detached.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
-      expect(watchSource.handles.single.stopCount, 0);
+      expect(h.watchSource.handles.single.stopCount, 0);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
 
-      expect(events, isEmpty);
-      expect(roomClient.fetchCount, 1);
-      expect(terminalRepo.connectCount, 1);
-      expect(watchSource.handles, hasLength(1));
-      expect(watchSource.handles.single.stopCount, 0);
+      expect(h.events, isEmpty);
+      expect(h.roomClient.fetchCount, 1);
+      expect(h.terminalRepo!.connectCount, 1);
+      expect(h.watchSource.handles, hasLength(1));
+      expect(h.watchSource.handles.single.stopCount, 0);
     },
   );
 
   testWidgets(
-    'paused -> inactive -> resumed awaits relay reset BEFORE Phase 2 while SOCKS reset runs in parallel in background',
+    'paused/hidden -> resumed awaits relay reset BEFORE Phase 2 while SOCKS reset runs in background',
     (tester) async {
-      final events = <String>[];
-      final roomClient = _RecordingRoomClient(events, testRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
-      );
-
-      final initialSession = TrackableTerminalSession();
-      final terminalRepo = CountingTerminalRepository((count) {
-        if (count > 0) events.add('terminal_reconnect');
-        return count == 0 ? initialSession : TrackableTerminalSession();
-      });
-      final workspaceController = TerminalWorkspaceController(terminalRepo);
-      addTearDown(workspaceController.dispose);
-
-      final sessionCtrl = workspaceController.open(buildHost('laptop'));
-      await sessionCtrl.connect();
-      initialSession.alive = false;
-
-      final relayResetGate = Completer<void>();
-      final socksResetGate = Completer<String>();
-
-      final socksProxy = TunnSocksProxy(
-        _FakeSocksBackend(),
-        resetInvoker: (addr) async {
+      var relayResetGate = Completer<void>();
+      var socksResetGate = Completer<String>();
+      final h = await pumpTunnApp(
+        tester,
+        openDeadTerminal: true,
+        socksResetInvoker: (events, _) async {
           events.add('socks_reset_start');
           final reply = await socksResetGate.future;
           events.add('socks_reset_done');
           return reply;
         },
-      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
-
-      final watchSource = _RecordingRoomWatchSource(events);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
-          roomController: roomController,
-          terminalRepository: terminalRepo,
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          socksProxy: socksProxy,
-          resetRelay: () async {
-            events.add('relay_reset_start');
-            await relayResetGate.future;
-            events.add('relay_reset_done');
-          },
-          roomWatch: watchSource,
-        ),
+        resetRelay: (events) async {
+          events.add('relay_reset_start');
+          await relayResetGate.future;
+          events.add('relay_reset_done');
+        },
       );
-      await settle(tester);
+      h.events.clear();
 
-      expect(roomClient.fetchCount, 1);
-      expect(watchSource.handles, hasLength(1));
-      events.clear();
-
-      // iOS background -> foreground sequence: paused -> inactive -> resumed.
+      // 1. iOS background -> foreground sequence: paused -> inactive -> resumed.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
-      expect(watchSource.handles.single.stopCount, 1);
+      expect(h.watchSource.handles.single.stopCount, 1);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
-
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
 
-      // Phase 1 relay reset and background SOCKS reset have started, but
-      // Phase 2 MUST NOT have started yet while relay reset is pending.
-      expect(events, containsAll(['relay_reset_start', 'socks_reset_start']));
-      expect(events, isNot(contains('room_refresh')));
-      expect(events, isNot(contains('terminal_reconnect')));
-      expect(events, isNot(contains('room_watch_start')));
-      expect(watchSource.handles, hasLength(1));
+      // Phase 2 MUST NOT start while relay reset is pending.
+      expect(h.events, containsAll(['relay_reset_start', 'socks_reset_start']));
+      expect(h.events, isNot(contains('room_refresh')));
+      expect(h.events, isNot(contains('terminal_reconnect')));
+      expect(h.events, isNot(contains('room_watch_start')));
+      expect(h.watchSource.handles, hasLength(1));
 
-      // Completing relay reset IMMEDIATELY unblocks Phase 2 even while SOCKS
-      // reset is still pending in the background.
+      // Completing relay reset unblocks Phase 2 even while SOCKS reset is pending.
       relayResetGate.complete();
       await settle(tester);
 
-      expect(events, contains('relay_reset_done'));
-      expect(events, contains('room_refresh'));
-      expect(events, contains('terminal_reconnect'));
-      expect(events, contains('room_watch_start'));
-      expect(events, isNot(contains('socks_reset_done')));
-      expect(roomClient.fetchCount, 2);
-      expect(terminalRepo.connectCount, 2);
-      expect(watchSource.handles, hasLength(2));
-      expect(watchSource.handles[1].stopCount, 0);
+      expect(
+        h.events,
+        containsAll([
+          'relay_reset_done',
+          'room_refresh',
+          'terminal_reconnect',
+          'room_watch_start',
+        ]),
+      );
+      expect(h.events, isNot(contains('socks_reset_done')));
+      expect(h.roomClient.fetchCount, 2);
+      expect(h.terminalRepo!.connectCount, 2);
+      expect(h.watchSource.handles, hasLength(2));
+      expect(h.watchSource.handles[1].stopCount, 0);
 
-      // Background SOCKS reset still completes cleanly afterwards.
       socksResetGate.complete('{"ok":true}');
       await settle(tester);
 
-      final relayDoneIdx = events.indexOf('relay_reset_done');
-      final socksDoneIdx = events.indexOf('socks_reset_done');
-      final refreshIdx = events.indexOf('room_refresh');
-      final reconnectIdx = events.indexOf('terminal_reconnect');
-      final watchIdx = events.indexOf('room_watch_start');
+      final relayDoneIdx = h.events.indexOf('relay_reset_done');
+      final socksDoneIdx = h.events.indexOf('socks_reset_done');
+      for (final phase2 in [
+        'room_refresh',
+        'terminal_reconnect',
+        'room_watch_start',
+      ]) {
+        final idx = h.events.indexOf(phase2);
+        expect(idx, greaterThan(relayDoneIdx));
+        expect(idx, lessThan(socksDoneIdx));
+      }
 
-      expect(relayDoneIdx, greaterThanOrEqualTo(0));
-      expect(socksDoneIdx, greaterThanOrEqualTo(0));
-      expect(refreshIdx, greaterThan(relayDoneIdx));
-      expect(reconnectIdx, greaterThan(relayDoneIdx));
-      expect(watchIdx, greaterThan(relayDoneIdx));
-      expect(refreshIdx, lessThan(socksDoneIdx));
-      expect(reconnectIdx, lessThan(socksDoneIdx));
-      expect(watchIdx, lessThan(socksDoneIdx));
-    },
-  );
-
-  testWidgets(
-    'hidden -> resumed awaits relay reset before Phase 2 and runs SOCKS reset in background',
-    (tester) async {
-      final events = <String>[];
-      final roomClient = _RecordingRoomClient(events, testRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
-      );
-
-      final initialSession = TrackableTerminalSession();
-      final terminalRepo = CountingTerminalRepository((count) {
-        if (count > 0) events.add('terminal_reconnect');
-        return count == 0 ? initialSession : TrackableTerminalSession();
-      });
-      final workspaceController = TerminalWorkspaceController(terminalRepo);
-      addTearDown(workspaceController.dispose);
-
-      final sessionCtrl = workspaceController.open(buildHost('laptop'));
-      await sessionCtrl.connect();
-      initialSession.alive = false;
-
-      final socksProxy = TunnSocksProxy(
-        _FakeSocksBackend(),
-        resetInvoker: (_) async {
-          events.add('socks_reset');
-          return '{"ok":true}';
-        },
-      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
-
-      final watchSource = _RecordingRoomWatchSource(events);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
-          roomController: roomController,
-          terminalRepository: terminalRepo,
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          socksProxy: socksProxy,
-          resetRelay: () async {
-            events.add('relay_reset');
-          },
-          roomWatch: watchSource,
-        ),
-      );
-      await settle(tester);
-      events.clear();
+      // 2. hidden -> resumed also triggers Phase 1 -> Phase 2 cleanly.
+      h.events.clear();
+      relayResetGate = Completer<void>()..complete();
+      socksResetGate = Completer<String>()..complete('{"ok":true}');
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
       await tester.pump();
-      expect(watchSource.handles.single.stopCount, 1);
+      expect(h.watchSource.handles[1].stopCount, 1);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
 
-      final relayIdx = events.indexOf('relay_reset');
-      final socksIdx = events.indexOf('socks_reset');
-
-      expect(relayIdx, greaterThanOrEqualTo(0));
-      expect(socksIdx, greaterThanOrEqualTo(0));
-      expect(events.indexOf('room_refresh'), greaterThan(relayIdx));
-      expect(events.indexOf('terminal_reconnect'), greaterThan(relayIdx));
-      expect(events.indexOf('room_watch_start'), greaterThan(relayIdx));
+      expect(
+        h.events.indexOf('room_refresh'),
+        greaterThan(h.events.indexOf('relay_reset_done')),
+      );
+      expect(
+        h.events.indexOf('room_watch_start'),
+        greaterThan(h.events.indexOf('relay_reset_done')),
+      );
+      expect(h.watchSource.handles, hasLength(3));
     },
   );
 
   testWidgets(
     're-backgrounding while Phase 1 resets are in flight cancels stale Phase 2',
     (tester) async {
-      final events = <String>[];
-      final roomClient = _RecordingRoomClient(events, testRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
-      );
-      final workspaceController = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspaceController.dispose);
-
       var resetCount = 0;
       final firstResetGate = Completer<void>();
       final secondResetGate = Completer<void>();
 
-      final watchSource = _RecordingRoomWatchSource(events);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
-          roomController: roomController,
-          terminalRepository: NoNetworkTerminalRepository(),
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          resetRelay: () async {
-            resetCount += 1;
-            if (resetCount == 1) {
-              await firstResetGate.future;
-            } else {
-              await secondResetGate.future;
-            }
-          },
-          roomWatch: watchSource,
-        ),
+      final h = await pumpTunnApp(
+        tester,
+        resetRelay: (_) async {
+          resetCount += 1;
+          await (resetCount == 1 ? firstResetGate : secondResetGate).future;
+        },
       );
-      await settle(tester);
-      events.clear();
+      h.events.clear();
 
       // First resume starts Phase 1.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -521,8 +371,8 @@ void main() {
       await settle(tester);
 
       // Stale Phase 2 MUST NOT run while backgrounded.
-      expect(events, isEmpty);
-      expect(watchSource.handles, hasLength(1));
+      expect(h.events, isEmpty);
+      expect(h.watchSource.handles, hasLength(1));
 
       // Second resume runs Phase 1 + Phase 2 cleanly.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -531,100 +381,43 @@ void main() {
       secondResetGate.complete();
       await settle(tester);
 
-      expect(events, containsAll(['room_refresh', 'room_watch_start']));
-      expect(watchSource.handles, hasLength(2));
+      expect(h.events, containsAll(['room_refresh', 'room_watch_start']));
+      expect(h.watchSource.handles, hasLength(2));
     },
   );
 
   testWidgets(
     'reset errors are non-fatal and still proceed to refresh, reconnect, and RoomWatch',
     (tester) async {
-      final events = <String>[];
-      final roomClient = _RecordingRoomClient(events, testRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
+      final h = await pumpTunnApp(
+        tester,
+        socksResetInvoker: (_, _) async => '{"error":"reset failed"}',
+        resetRelay: (_) async => throw StateError('relay reset failed'),
       );
-      final workspaceController = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspaceController.dispose);
-
-      final socksProxy = TunnSocksProxy(
-        _FakeSocksBackend(),
-        resetInvoker: (_) async => '{"error":"reset failed"}',
-      )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
-
-      final watchSource = _RecordingRoomWatchSource(events);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
-          roomController: roomController,
-          terminalRepository: NoNetworkTerminalRepository(),
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          socksProxy: socksProxy,
-          resetRelay: () async => throw StateError('relay reset failed'),
-          roomWatch: watchSource,
-        ),
-      );
-      await settle(tester);
-      events.clear();
+      h.events.clear();
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
 
-      expect(events, containsAll(['room_refresh', 'room_watch_start']));
-      expect(watchSource.handles, hasLength(2));
+      expect(h.events, containsAll(['room_refresh', 'room_watch_start']));
+      expect(h.watchSource.handles, hasLength(2));
     },
   );
 
   testWidgets(
     'locked app preserves LockPage and ignores transient inactive -> resumed',
     (tester) async {
-      final events = <String>[];
-      final roomClient = _RecordingRoomClient(events, testRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
+      final h = await pumpTunnApp(
+        tester,
+        unlock: false,
+        authenticator: ScriptedAuthenticator(AppAuthenticationResult.cancelled),
+        resetRelay: (events) async => events.add('relay_reset'),
       );
-      final workspaceController = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspaceController.dispose);
 
-      // Authenticator that stays locked (cancelled).
-      final lockController = AppLockController(
-        ScriptedAuthenticator(AppAuthenticationResult.cancelled),
-      );
-      final watchSource = _RecordingRoomWatchSource(events);
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
-          roomController: roomController,
-          terminalRepository: NoNetworkTerminalRepository(),
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          resetRelay: () async {
-            events.add('relay_reset');
-          },
-          roomWatch: watchSource,
-        ),
-      );
-      await settle(tester);
-
-      expect(lockController.isUnlocked, isFalse);
-      expect(events, isEmpty);
+      expect(h.lockController.isUnlocked, isFalse);
+      expect(h.events, isEmpty);
 
       // Face ID / biometric prompt causes inactive -> resumed.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
@@ -632,45 +425,20 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
 
-      expect(lockController.isUnlocked, isFalse);
-      expect(events, isEmpty);
-      expect(watchSource.handles, isEmpty);
+      expect(h.lockController.isUnlocked, isFalse);
+      expect(h.events, isEmpty);
+      expect(h.watchSource.handles, isEmpty);
     },
   );
 
   testWidgets(
     'foreground resume invokes dialLibrary.probe("") after resetRelay, while transient inactive -> resumed does not',
     (tester) async {
-      final events = <String>[];
-      final dialBackend = _RecordingDialProbeBackend(events);
-      final roomClient = _RecordingRoomClient(events, testRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
-      );
-      final workspaceController = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspaceController.dispose);
-      final watchSource = _RecordingRoomWatchSource(events);
-      final lockController = AppLockController(AlwaysAuthenticates());
-      await lockController.unlock();
-
-      await tester.pumpWidget(
-        TunnApp(
-          themeController: ThemeController(InMemoryThemePreferences()),
-          lockController: lockController,
-          roomController: roomController,
-          terminalRepository: NoNetworkTerminalRepository(),
-          workspaceController: workspaceController,
-          sftpRepository: NoNetworkSftpRepository(),
-          browserStorage: BrowserStorageRepository(MemoryKvStore()),
-          dialLibrary: dialBackend,
-          roomWatch: watchSource,
-        ),
-      );
-      await settle(tester);
-      events.clear();
+      final dialEvents = <String>[];
+      final dialBackend = _RecordingDialProbeBackend(dialEvents);
+      final h = await pumpTunnApp(tester, dialLibrary: dialBackend);
+      h.events.clear();
+      dialEvents.clear();
       dialBackend.probedIds.clear();
 
       // Transient inactive -> resumed must NOT probe dial sessions.
@@ -680,7 +448,8 @@ void main() {
       await settle(tester);
 
       expect(dialBackend.probedIds, isEmpty);
-      expect(events, isEmpty);
+      expect(h.events, isEmpty);
+      expect(dialEvents, isEmpty);
 
       // Real background (paused -> inactive -> resumed) must run resetRelay
       // first, then invoke dialLibrary.probe('').
@@ -692,8 +461,8 @@ void main() {
       await settle(tester);
 
       expect(dialBackend.probedIds, ['']);
-      final resetIdx = events.indexOf('relay_reset');
-      final probeIdx = events.indexOf('dial_probe:');
+      final resetIdx = dialEvents.indexOf('relay_reset');
+      final probeIdx = dialEvents.indexOf('dial_probe:');
       expect(resetIdx, greaterThanOrEqualTo(0));
       expect(probeIdx, greaterThan(resetIdx));
     },

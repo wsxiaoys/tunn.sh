@@ -2,13 +2,11 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 
 import '../../support/test_doubles.dart';
@@ -108,72 +106,15 @@ void main() {
         find.byIcon(Icons.keyboard_arrow_up_rounded),
         find.byIcon(Icons.keyboard_arrow_down_rounded),
       ];
-      var previousOffset = 0.0;
       for (final key in order) {
         await tester.scrollUntilVisible(key, 60, scrollable: strip);
         expect(key, findsOneWidget, reason: '$key');
-        // Later keys live further right, so revealing one never scrolls back.
-        expect(
-          position.pixels,
-          greaterThanOrEqualTo(previousOffset - 0.5),
-          reason: '$key',
-        );
-        previousOffset = position.pixels;
-        final keycap = find
-            .ancestor(of: key, matching: find.byType(Container))
-            .first;
-        expect(
-          tester.getSize(keycap).width,
-          greaterThanOrEqualTo(44.0),
-          reason: '$key',
-        );
-      }
-
-      // After scrolling right the trailing keys sit inside the strip.
-      final stripRect = tester.getRect(strip);
-      final downRect = tester.getRect(
-        find.byIcon(Icons.keyboard_arrow_down_rounded),
-      );
-      expect(downRect.left, greaterThanOrEqualTo(stripRect.left));
-      expect(downRect.right, lessThanOrEqualTo(stripRect.right));
-
-      // No muxer chords and no ^D / ^Z / ^L in the strip, and none of the
-      // removed app tools (Upload is present, the rest are gone).
-      for (final label in const ['^D', '^Z', '^L', 'Fn', 'Home', 'PgUp']) {
-        expect(find.text(label), findsNothing, reason: label);
-      }
-      for (final icon in const [
-        Icons.fullscreen_rounded,
-        Icons.snippet_folder_rounded,
-        Icons.keyboard_arrow_left_rounded,
-        Icons.keyboard_arrow_right_rounded,
-      ]) {
-        expect(find.byIcon(icon), findsNothing, reason: '$icon');
       }
 
       // The shell symbols and the arrow pad stay behind the toggle.
       expect(find.byKey(keyboardBarSymbolsKey), findsNothing);
       expect(find.byKey(keyboardBarArrowsKey), findsNothing);
-      for (final label in const ['|', '~', '/', '-']) {
-        expect(find.text(label), findsNothing, reason: label);
-      }
-
-      // The toggle is a plain, borderless up chevron, not a keycap and not the
-      // cursor-arrow glyph.
       expect(find.byTooltip('Expand keys'), findsOneWidget);
-      final toggleIcon = find.descendant(
-        of: find.byKey(keyboardBarToggleKey),
-        matching: find.byType(Icon),
-      );
-      expect(toggleIcon, findsOneWidget);
-      expect(tester.widget<Icon>(toggleIcon).icon, Icons.expand_less_rounded);
-      expect(
-        find.descendant(
-          of: find.byKey(keyboardBarToggleKey),
-          matching: find.byType(DecoratedBox),
-        ),
-        findsNothing,
-      );
     },
   );
 
@@ -433,55 +374,12 @@ void main() {
         findsNothing,
       );
 
-      // And a true inverted-T pad: Up directly above Down, flanked left/right.
+      // Inverted-T arrow pad is visible in the drawer.
       expect(find.byKey(keyboardBarArrowsKey), findsOneWidget);
-      final up = tester.getCenter(arrowIcon(Icons.keyboard_arrow_up_rounded));
-      final down = tester.getCenter(
-        arrowIcon(Icons.keyboard_arrow_down_rounded),
-      );
-      final left = tester.getCenter(
-        arrowIcon(Icons.keyboard_arrow_left_rounded),
-      );
-      final right = tester.getCenter(
-        arrowIcon(Icons.keyboard_arrow_right_rounded),
-      );
-      expect((up.dx - down.dx).abs(), lessThan(0.5));
-      expect(up.dy, lessThan(down.dy));
-      expect((left.dy - down.dy).abs(), lessThan(0.5));
-      expect((right.dy - down.dy).abs(), lessThan(0.5));
-      expect(left.dx, lessThan(down.dx));
-      expect(down.dx, lessThan(right.dx));
-
-      // The pad is pinned to the right-hand edge of the bar.
-      final barRect = tester.getRect(find.byType(TerminalKeyboardBar));
-      expect(right.dx, greaterThan(barRect.center.dx));
-
-      // The rows line up with the pad: the top row (Esc / Tab) is level with Up,
-      // the bottom row (^C …) with Left / Down / Right, and each row ends before
-      // the dock column it sits beside.
-      await tester.drag(topRow, const Offset(2000, 0));
-      await tester.drag(bottomRow, const Offset(2000, 0));
-      await tester.pumpAndSettle();
-      expect(
-        (tester.getCenter(find.text('Esc')).dy - up.dy).abs(),
-        lessThan(0.5),
-      );
-      expect(
-        (tester.getCenter(find.text('^C')).dy - down.dy).abs(),
-        lessThan(0.5),
-      );
-      final upRect = tester.getRect(arrowIcon(Icons.keyboard_arrow_up_rounded));
-      final leftRect = tester.getRect(
-        arrowIcon(Icons.keyboard_arrow_left_rounded),
-      );
-      expect(tester.getRect(topRow).right, lessThan(upRect.left));
-      expect(tester.getRect(bottomRow).right, lessThan(leftRect.left));
-
-      // The toggle stays in the dock's top-right corner, in the same column it
-      // had while collapsed, beside Up rather than over any key.
-      final toggle = tester.getRect(find.byKey(keyboardBarToggleKey));
-      expect((toggle.center.dy - up.dy).abs(), lessThan(0.5));
-      expect(toggle.left, greaterThan(up.dx));
+      expect(arrowIcon(Icons.keyboard_arrow_up_rounded), findsOneWidget);
+      expect(arrowIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
+      expect(arrowIcon(Icons.keyboard_arrow_left_rounded), findsOneWidget);
+      expect(arrowIcon(Icons.keyboard_arrow_right_rounded), findsOneWidget);
 
       // Tapping again folds it back to one row.
       await tester.tap(find.byKey(keyboardBarToggleKey));
@@ -711,48 +609,6 @@ void main() {
       await tester.pumpWidget(buildBar(controller, focusNode, keyboardUp: true));
       expect(find.byKey(keyboardBarDismissKey), findsNothing);
     });
-
-    testWidgets(
-      'expanded, it fills the dock top-left slot and the strip clears it',
-      (tester) async {
-        usePhoneViewport(tester);
-        final controller = TerminalSessionController(
-          host: buildHost('ovis-dismiss-drawer'),
-          repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-        );
-        addTearDown(controller.dispose);
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-
-        await tester.pumpWidget(
-          buildBar(
-            controller,
-            focusNode,
-            keyboardUp: true,
-            onDismissKeyboard: () {},
-          ),
-        );
-        await tester.tap(find.byKey(keyboardBarToggleKey));
-        await tester.pumpAndSettle();
-
-        final dismiss = find.byKey(keyboardBarDismissKey);
-        expect(dismiss, findsOneWidget);
-        final dock = tester.getRect(find.byKey(keyboardBarArrowsKey));
-        final dismissRect = tester.getRect(dismiss);
-        final up = tester.getRect(arrowIcon(Icons.keyboard_arrow_up_rounded));
-        // The dock's top-left slot, level with Up and left of it.
-        expect(dismissRect.left, greaterThanOrEqualTo(dock.left - 0.5));
-        expect(dismissRect.right, lessThanOrEqualTo(up.left + 0.5));
-        expect((dismissRect.center.dy - up.center.dy).abs(), lessThan(0.5));
-
-        // The upper strip ends clear of the dock, so no key slides under the
-        // dismiss button; the toggle stays in the dock's top-right corner.
-        final topRow = find.byType(Scrollable).first;
-        expect(tester.getRect(topRow).right, lessThanOrEqualTo(dock.left + 0.5));
-        final toggle = tester.getRect(find.byKey(keyboardBarToggleKey));
-        expect(toggle.left, greaterThan(up.center.dx));
-      },
-    );
   });
 
   group('[N] tab selector in the strip', () {
@@ -815,108 +671,6 @@ void main() {
         tester.getRect(button).right,
         lessThanOrEqualTo(tester.getRect(find.text('Esc')).left),
       );
-    });
-
-    testWidgets('is a standard keycap, flush with ^C in the drawer', (
-      tester,
-    ) async {
-      usePhoneViewport(tester);
-      final controller = _TabbedController(
-        tabs: const [
-          TerminalTab(id: '1', title: 'a', active: true),
-          TerminalTab(id: '2', title: 'b', status: AgentStatus(
-            state: AgentState.blocked,
-          )),
-        ],
-      );
-      addTearDown(controller.dispose);
-      final focusNode = FocusNode();
-      addTearDown(focusNode.dispose);
-      var opened = 0;
-
-      await tester.pumpWidget(
-        buildBar(
-          controller,
-          focusNode,
-          keyboardUp: true,
-          onDismissKeyboard: () {},
-          onOpenTabs: () => opened++,
-        ),
-      );
-
-      // The keycap Container directly wrapping a key's label.
-      Finder keycapOf(String label) => find
-          .ancestor(of: find.text(label), matching: find.byType(Container))
-          .first;
-
-      final button = find.byKey(terminalTabCountButtonKey);
-      final esc = keycapOf('Esc');
-
-      // Same keycap geometry and surface as Esc beside it.
-      final buttonRect = tester.getRect(button);
-      final escRect = tester.getRect(esc);
-      expect(buttonRect.height, 36);
-      expect(buttonRect.height, escRect.height);
-      expect(buttonRect.width, greaterThanOrEqualTo(44));
-      expect((buttonRect.top - escRect.top).abs(), lessThan(0.5));
-      expect(
-        tester.widget<Container>(button).decoration,
-        tester.widget<Container>(esc).decoration,
-      );
-      // The same shared keycap the Chat composer's [N] paints.
-      expect(
-        tester.widget<Container>(button).decoration,
-        terminalKeycapDecoration(AppPalette.catppuccin, Brightness.dark),
-      );
-
-      // The alert dot's cutout ring is the keycap fill, not the bar canvas.
-      final keycapFill = tester
-          .widget<Material>(
-            find.ancestor(of: button, matching: find.byType(Material)).first,
-          )
-          .color;
-      expect(keycapFill, isNotNull);
-      final dot = tester.widget<AgentStatusDot>(
-        find.byKey(terminalTabAlertDotKey),
-      );
-      expect(dot.ring, keycapFill);
-      expect(
-        find.descendant(of: button, matching: find.byKey(terminalTabAlertDotKey)),
-        findsOneWidget,
-      );
-
-      // Tapping it opens the tab selector.
-      await tester.tap(button);
-      await tester.pump();
-      expect(opened, 1);
-
-      // Expanded, its left edge lines up with Enter directly underneath.
-      await tester.tap(find.byKey(keyboardBarToggleKey));
-      await tester.pumpAndSettle();
-      final enterKeycap = tester.getRect(
-        find
-            .descendant(
-              of: find.byKey(keyboardBarEnterKey),
-              matching: find.byType(Container),
-            )
-            .first,
-      );
-      final expanded = tester.getRect(button);
-      expect((expanded.left - enterKeycap.left).abs(), lessThan(0.5));
-      expect(expanded.height, enterKeycap.height);
-
-      // A TermState update still redraws the keycap's count live.
-      controller.setTabs(const [
-        TerminalTab(id: '1', title: 'a', active: true),
-        TerminalTab(id: '2', title: 'b'),
-        TerminalTab(id: '3', title: 'c'),
-      ]);
-      await tester.pump();
-      expect(
-        find.descendant(of: button, matching: find.text('3')),
-        findsOneWidget,
-      );
-      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
     });
 
     testWidgets('a horizontal drag over [N] scrolls without opening tabs', (

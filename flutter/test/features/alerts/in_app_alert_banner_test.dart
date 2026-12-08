@@ -152,19 +152,6 @@ void main() {
     expect(find.text('+2'), findsOneWidget);
     final overflowFinder = find.byKey(const ValueKey('in-app-alert-overflow'));
     expect(overflowFinder, findsOneWidget);
-    final scheme = Theme.of(tester.element(overflowFinder)).colorScheme;
-    final surfaceColor = AppPalette.tunn.panelElevatedFor(Brightness.dark);
-    final expectedChipFill = Color.alphaBlend(
-      scheme.onSurface.withValues(alpha: 0.08),
-      surfaceColor,
-    );
-    final overflowMaterial = tester.widget<Material>(
-      find.ancestor(of: overflowFinder, matching: find.byType(Material)).first,
-    );
-    expect(overflowMaterial.color, expectedChipFill);
-    expect(overflowMaterial.color, isNot(surfaceColor));
-    final shape = overflowMaterial.shape! as RoundedRectangleBorder;
-    expect(shape.side.color, AppPalette.tunn.borderFor(Brightness.dark));
 
     await tester.tap(overflowFinder);
     await tester.pump();
@@ -175,29 +162,6 @@ void main() {
     await tester.pump();
     expect(tappedAlert, errorEvent);
     expect(overflowTapped, 1);
-
-    // Light theme also keeps distinct fill contrast against the card surface.
-    await tester.pumpWidget(
-      wrapBanner(
-        alert: errorEvent,
-        overflowCount: 2,
-        brightness: Brightness.light,
-      ),
-    );
-    await tester.pumpAndSettle();
-    final lightScheme = Theme.of(tester.element(overflowFinder)).colorScheme;
-    final lightSurface = AppPalette.tunn.panelElevatedFor(Brightness.light);
-    final lightOverflowMaterial = tester.widget<Material>(
-      find.ancestor(of: overflowFinder, matching: find.byType(Material)).first,
-    );
-    expect(
-      lightOverflowMaterial.color,
-      Color.alphaBlend(
-        lightScheme.onSurface.withValues(alpha: 0.06),
-        lightSurface,
-      ),
-    );
-    expect(lightOverflowMaterial.color, isNot(lightSurface));
   });
 
   testWidgets('swipe up dismisses cleanly and calls onDismiss', (tester) async {

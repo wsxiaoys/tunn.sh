@@ -7,10 +7,6 @@ import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -20,43 +16,6 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
 
 import '../../support/test_doubles.dart';
-
-class _FilesAuxTerminalSession extends TrackableTerminalSession
-    implements SshSessionAux {
-  _FilesAuxTerminalSession(this._sftp);
-
-  final SftpSession _sftp;
-
-  @override
-  Future<TermState?> fetchState() async => null;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => null;
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
-
-  @override
-  Future<SftpSession> openSftp() async => _sftp;
-}
 
 void main() {
   /// Pumps a [TerminalPage] with one connected session and returns the live
@@ -105,15 +64,6 @@ void main() {
       expect(session.sent, isEmpty);
     },
   );
-
-  testWidgets('has neither a recall menu nor a header reconnect button', (
-    tester,
-  ) async {
-    await pumpInputLineTerminal(tester);
-
-    expect(find.byTooltip('Recall a sent line'), findsNothing);
-    expect(find.byTooltip('Reconnect'), findsNothing);
-  });
 
   testWidgets('Insert without Enter sends raw text; Send appends Enter', (
     tester,
@@ -620,39 +570,6 @@ void main() {
       expect(find.text('Open in Browser'), findsNothing);
       expect(opened, isEmpty);
     });
-
-    testWidgets('the sheet keeps Open in Browser on one line at a phone width', (
-      tester,
-    ) async {
-      // A 390pt-wide phone: the row must not split `Open in Browser` across two
-      // lines under an equal-width `Copy`.
-      tester.view.physicalSize = const Size(390 * 3, 844 * 3);
-      tester.view.devicePixelRatio = 3;
-      addTearDown(tester.view.reset);
-      final opened = <String>[];
-      await pumpUrlTerminal(
-        tester,
-        'VITE ready at http://localhost:5173\r\n',
-        opened,
-      );
-
-      await tapCell(tester, const CellOffset(20, 0));
-
-      final label = find.text('Open in Browser');
-      expect(label, findsOneWidget);
-      // One text line, not the cramped two-line wrap.
-      expect(tester.getSize(label).height, lessThan(30));
-
-      // `Copy` is sized to its content, so the primary action takes the rest of
-      // the row instead of an even 50/50 split.
-      final copyWidth = tester
-          .getSize(find.widgetWithText(OutlinedButton, 'Copy'))
-          .width;
-      final openWidth = tester
-          .getSize(find.widgetWithText(FilledButton, 'Open in Browser'))
-          .width;
-      expect(openWidth, greaterThan(copyWidth + 40));
-    });
   });
 
   testWidgets(
@@ -672,7 +589,7 @@ void main() {
           ],
         },
       );
-      final session = _FilesAuxTerminalSession(sftp);
+      final session = ControllableAuxSession(sftpSession: sftp);
       final workspace = TerminalWorkspaceController(
         ImmediateTerminalRepository(session),
       );

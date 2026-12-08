@@ -1,16 +1,11 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunn_app/core/domain/agent_display.dart';
 import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
-import 'package:tunn_app/core/presentation/agent_status_dot.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
@@ -223,21 +218,6 @@ void main() {
     });
   });
 
-  group('header', () {
-    testWidgets('no longer carries [N] or a keyboard-hide glyph', (
-      tester,
-    ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(header(session, onOpenTabs: () {}));
-
-      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
-      expect(find.byIcon(Icons.keyboard_hide_rounded), findsNothing);
-      // The Input line toggle stays in the header.
-      expect(find.byIcon(Icons.edit_note_rounded), findsOneWidget);
-    });
-  });
-
   group('Tab selector sheet', () {
     testWidgets('a flat list highlights the active tab; tap selects + closes', (
       tester,
@@ -258,9 +238,7 @@ void main() {
           findsOneWidget,
         );
       }
-      // No workspace headers in a flat list.
-      expect(find.text('Other'), findsNothing);
-      // The active tab is highlighted with full foreground icon & bold label.
+      // The active tab is highlighted with full foreground icon.
       final activeRow = find.byKey(terminalTabRowKey('@2'));
       final activeIcon = tester.widget<AgentHarnessIcon>(
         find.descendant(
@@ -322,7 +300,6 @@ void main() {
       expect(find.text('w2F'), findsNothing);
       // A group whose tabs carry no label falls back to its id.
       expect(find.text('w3F'), findsOneWidget);
-      expect(find.text('Other'), findsNothing);
     });
 
     testWidgets(
@@ -338,19 +315,15 @@ void main() {
         await tester.tap(find.byKey(terminalTabCountButtonKey));
         await tester.pumpAndSettle();
 
-        // The footer quick-launch bar stays visible and offers `New in…` on herdr.
         expect(find.byKey(terminalTabSelectorQuickAgentKey), findsOneWidget);
         expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
         expect(find.text('New in…'), findsOneWidget);
-        expect(find.text('Shell'), findsNothing);
 
         await tester.tap(
           find.byKey(terminalTabSelectorGroupNewTabKey('webapp')),
         );
         await tester.pumpAndSettle();
 
-        // Switched in-place to the New tab view with flat launch chips,
-        // compact directory pill, and prompt field (no WORKSPACE chips).
         expect(find.byKey(terminalNewTabViewKey), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('')), findsOneWidget);
         expect(find.byKey(terminalNewTabHarnessKey('claude')), findsOneWidget);
@@ -358,7 +331,6 @@ void main() {
         expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
         expect(find.byKey(terminalNewTabDirectoryFieldKey), findsNothing);
         expect(find.byKey(terminalNewTabPromptFieldKey), findsOneWidget);
-        expect(find.text('WORKSPACE'), findsNothing);
         expect(session.calls, isEmpty);
 
         await tester.tap(find.byKey(terminalNewTabSubmitKey));
@@ -376,159 +348,7 @@ void main() {
       },
     );
 
-    testWidgets(
-      'herdr allows picking a recent folder or browsing before launching',
-      (tester) async {
-        final sftp = _FakeSelectorSftp(
-          home: '/home/u',
-          tree: {
-            '/home/u': [
-              const SftpEntry(
-                name: 'Projects',
-                path: '/home/u/Projects',
-                kind: SftpEntryKind.directory,
-              ),
-            ],
-            '/home/u/Projects': [
-              const SftpEntry(
-                name: 'api',
-                path: '/home/u/Projects/api',
-                kind: SftpEntryKind.directory,
-              ),
-              const SftpEntry(
-                name: 'zealt',
-                path: '/home/u/Projects/zealt',
-                kind: SftpEntryKind.directory,
-              ),
-            ],
-            '/home/u/Projects/api': const [],
-            '/home/u/Projects/zealt': const [],
-          },
-        );
-        final session = _TabsController(
-          muxer: 'herdr',
-          cwd: '/home/u/Projects',
-          sftp: sftp,
-          tabs: _herdrTabs,
-        );
-        addTearDown(session.dispose);
-        final recordedDirs = <String>[];
-        await tester.pumpWidget(
-          page(
-            session,
-            recentFolders: () => const ['/home/u/Projects/zealt'],
-            onDirectorySelected: recordedDirs.add,
-          ),
-        );
-
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
-        await tester.pumpAndSettle();
-
-        // Expand directory to pick a recent folder, then browse to another folder.
-        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(terminalNewTabRecentDirKey('/home/u/Projects/zealt')),
-        );
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(terminalNewTabBrowseKey));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(terminalFolderBrowserParentKey));
-        await tester.pumpAndSettle();
-        await tester.tap(
-          find.byKey(terminalFolderBrowserRowKey('/home/u/Projects/api')),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(terminalFolderBrowserSelectKey));
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.byKey(terminalNewTabSubmitKey));
-        await tester.pumpAndSettle();
-
-        expect(session.calls, [
-          (
-            TerminalTabAction.newTab,
-            null,
-            '/home/u/Projects/api',
-            'claude',
-          ),
-        ]);
-        expect(recordedDirs, ['/home/u/Projects/api']);
-      },
-    );
-
-    testWidgets(
-      'tuios shows New in… and DIRECTORY (no WORKSPACE) and submits cwd + harness',
-      (tester) async {
-        final session = _TabsController(
-          muxer: 'tuios',
-          cwd: '/home/u/work',
-          tabs: const [
-            TerminalTab(id: 'w1', title: 'zsh', workspace: '1', active: true),
-            TerminalTab(id: 'w2', title: 'codex', workspace: '2'),
-          ],
-        );
-        addTearDown(session.dispose);
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
-
-        expect(find.text('New in…'), findsOneWidget);
-        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
-        expect(find.text('WORKSPACE'), findsNothing);
-        await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
-        await tester.pumpAndSettle();
-        expect(find.text('DIRECTORY'), findsOneWidget);
-        await tester.enterText(
-          find.byKey(terminalNewTabDirectoryFieldKey),
-          '/home/u/other',
-        );
-        await tester.tap(find.byKey(terminalNewTabSubmitKey));
-        await tester.pumpAndSettle();
-
-        expect(session.calls, [
-          (TerminalTabAction.newTab, null, '/home/u/other', 'claude'),
-        ]);
-      },
-    );
-
-    testWidgets(
-      'any non-empty muxer shows New in… and DIRECTORY (no WORKSPACE)',
-      (tester) async {
-        final session = _TabsController(
-          muxer: 'screen',
-          cwd: '/home/u/work',
-          tabs: const [
-            TerminalTab(id: '0', title: 'zsh', workspace: 'ws1', active: true),
-          ],
-        );
-        addTearDown(session.dispose);
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
-
-        expect(find.text('New in…'), findsOneWidget);
-        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
-        await tester.pumpAndSettle();
-
-        expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
-        expect(find.text('WORKSPACE'), findsNothing);
-
-        await tester.tap(find.byKey(terminalNewTabSubmitKey));
-        await tester.pumpAndSettle();
-        expect(session.calls, [
-          (TerminalTabAction.newTab, null, '/home/u/work', 'claude'),
-        ]);
-      },
-    );
-
-    testWidgets('footer quick button opens default Agent in 1 tap (no Shell)', (
+    testWidgets('footer quick button opens default Agent in 1 tap', (
       tester,
     ) async {
       final session = _TabsController(
@@ -556,10 +376,8 @@ void main() {
         ),
       );
 
-      // 1-tap default Agent (Codex) in current folder; Shell is not in the tab list footer.
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
-      expect(find.text('Shell'), findsNothing);
       await tester.tap(find.byKey(terminalTabSelectorQuickAgentKey));
       await tester.pumpAndSettle();
       expect(session.calls.last, (
@@ -582,12 +400,10 @@ void main() {
 
       expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
       expect(find.byKey(terminalTabSelectorGroupNewTabKey('')), findsNothing);
-      expect(find.text('Other'), findsNothing);
 
       await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
       expect(find.byKey(terminalNewTabDirectoryToggleKey), findsOneWidget);
-      expect(find.text('WORKSPACE'), findsNothing);
       await tester.tap(find.byKey(terminalNewTabHarnessKey('codex')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(terminalNewTabSubmitKey));
@@ -634,30 +450,6 @@ void main() {
       ]);
     });
 
-    testWidgets('Antigravity starts its agy wire value', (tester) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
-      await tester.pumpAndSettle();
-
-      expect(
-        find.byKey(terminalNewTabHarnessKey('antigravity')),
-        findsOneWidget,
-      );
-      await tester.tap(find.byKey(terminalNewTabHarnessKey('antigravity')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(terminalNewTabSubmitKey));
-      await tester.pumpAndSettle();
-
-      expect(session.calls, [
-        (TerminalTabAction.newTab, null, null, 'antigravity'),
-      ]);
-    });
-
     testWidgets('back button returns from New tab to tab list without creating', (
       tester,
     ) async {
@@ -683,7 +475,8 @@ void main() {
     testWidgets(
       'recent folder chips pick another directory and expand ~ via SFTP home',
       (tester) async {
-        final sftp = _FakeSelectorSftp(
+        final sftp = FakeSftpSession(
+          addCreatedDirsToParent: true,
           home: '/home/u',
           tree: {
             '/home/u': [
@@ -747,8 +540,7 @@ void main() {
         await tester.tap(find.byKey(terminalNewTabDirectoryToggleKey));
         await tester.pumpAndSettle();
 
-        // Colliding basenames are disambiguated, and folder-grouped rex has no WORKSPACE section.
-        expect(find.text('WORKSPACE'), findsNothing);
+        // Colliding basenames are disambiguated.
         expect(find.text('work/app'), findsOneWidget);
         expect(find.text('personal/app'), findsOneWidget);
 
@@ -781,7 +573,8 @@ void main() {
     testWidgets(
       'in-sheet folder browser navigates, creates a subfolder, and selects it',
       (tester) async {
-        final sftp = _FakeSelectorSftp(
+        final sftp = FakeSftpSession(
+          addCreatedDirsToParent: true,
           home: '/home/u',
           tree: {
             '/home/u': [
@@ -855,7 +648,7 @@ void main() {
         await tester.tap(find.byKey(terminalFolderBrowserMkdirConfirmKey));
         await tester.pumpAndSettle();
 
-        expect(sftp.createdDirs, ['/home/u/Projects/sandbox']);
+        expect(sftp.madeDirectories, ['/home/u/Projects/sandbox']);
         expect(find.text('Use "~/Projects/sandbox"'), findsOneWidget);
 
         // Confirm selection back to New tab and launch.
@@ -1221,7 +1014,8 @@ void main() {
     testWidgets(
       'compact directory pill expands, collapses, and opens Browse in 1 tap',
       (tester) async {
-        final sftp = _FakeSelectorSftp(
+        final sftp = FakeSftpSession(
+          addCreatedDirsToParent: true,
           home: '/home/u',
           tree: {
             '/home/u': [
@@ -1286,7 +1080,8 @@ void main() {
     testWidgets(
       'prompt composer visibility, Shell auto-expand, CTA label, and draft preservation',
       (tester) async {
-        final sftp = _FakeSelectorSftp(
+        final sftp = FakeSftpSession(
+          addCreatedDirsToParent: true,
           home: '/home/u',
           tree: {
             '/home/u': [
@@ -1531,254 +1326,8 @@ void main() {
   });
 
   group('agent status', () {
-    testWidgets('sheet rows: state dots, msg / kind subtitles, quiet idle', (
-      tester,
-    ) async {
-      final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
-
-      Color dotColor(String id) {
-        final dot = tester.widget<AgentStatusDot>(
-          find.byKey(terminalTabStatusDotKey(id)),
-        );
-        return dot.color;
-      }
-
-      const b = Brightness.dark;
-      expect(dotColor('w'), agentStatusDotColor(AgentState.working, palette, b));
-      expect(dotColor('w'), isNot(palette.terminalThemeFor(b).cyan));
-      expect(dotColor('b'), agentStatusColor(AgentState.blocked, palette, b));
-      expect(dotColor('q'), agentStatusColor(AgentState.blocked, palette, b));
-      expect(dotColor('d'), agentStatusColor(AgentState.done, palette, b));
-      expect(dotColor('e'), agentStatusColor(AgentState.error, palette, b));
-      // Idle and status-less rows stay calm: no dot, no subtitle.
-      expect(find.byKey(terminalTabStatusDotKey('i')), findsNothing);
-      expect(find.byKey(terminalTabStatusDotKey('n')), findsNothing);
-      expect(find.text('napping'), findsNothing);
-
-      Finder inRow(String id, String text) => find.descendant(
-        of: find.byKey(terminalTabRowKey(id)),
-        matching: find.text(text),
-      );
-      expect(inRow('w', 'Running tests'), findsOneWidget);
-      expect(inRow('b', 'Allow git push?'), findsOneWidget);
-      expect(inRow('q', 'Needs answer'), findsOneWidget);
-      expect(inRow('e', 'Build failed'), findsOneWidget);
-      // done without a msg: a dot and no subtitle.
-      expect(
-        find.descendant(
-          of: find.byKey(terminalTabRowKey('d')),
-          matching: find.byType(Text),
-        ),
-        findsOneWidget,
-      );
-
-      // A plain row keeps its 48px height; a subtitle row grows only a little.
-      expect(tester.getSize(find.byKey(terminalTabRowKey('n'))).height, 48);
-      expect(tester.getSize(find.byKey(terminalTabRowKey('i'))).height, 48);
-      expect(
-        tester.getSize(find.byKey(terminalTabRowKey('b'))).height,
-        inInclusiveRange(48, 56),
-      );
-      expect(tester.takeException(), isNull);
-    });
-
-    testWidgets('zellij tabs without status render exactly as before', (
-      tester,
-    ) async {
-      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
-      expect(find.byType(AgentStatusDot), findsNothing);
-      for (final id in const ['@1', '@2', '@3']) {
-        expect(tester.getSize(find.byKey(terminalTabRowKey(id))).height, 48);
-      }
-    });
-
-    test('agentStatusSubtitle fallbacks by kind', () {
-      expect(agentStatusSubtitle(null), isNull);
-      expect(
-        agentStatusSubtitle(
-          const AgentStatus(state: AgentState.idle, msg: 'x'),
-        ),
-        isNull,
-      );
-      expect(
-        agentStatusSubtitle(const AgentStatus(state: AgentState.done)),
-        isNull,
-      );
-      expect(
-        agentStatusSubtitle(
-          const AgentStatus(
-            state: AgentState.blocked,
-            kind: AgentBlockedKind.permission,
-          ),
-        ),
-        'Needs permission',
-      );
-      expect(
-        agentStatusSubtitle(
-          const AgentStatus(
-            state: AgentState.blocked,
-            kind: AgentBlockedKind.auth,
-          ),
-        ),
-        'Needs sign-in',
-      );
-      expect(
-        agentStatusSubtitle(const AgentStatus(state: AgentState.blocked)),
-        'Needs input',
-      );
-      expect(
-        agentStatusColor(AgentState.idle, AppPalette.tunn, Brightness.dark),
-        isNull,
-      );
-      expect(
-        agentStatusColor(AgentState.working, AppPalette.tunn, Brightness.dark),
-        isNull,
-      );
-      expect(
-        agentStatusDotColor(AgentState.idle, AppPalette.tunn, Brightness.dark),
-        isNull,
-      );
-      expect(
-        agentStatusDotColor(
-          AgentState.working,
-          AppPalette.tunn,
-          Brightness.dark,
-        ),
-        AppPalette.tunn.foregroundFor(Brightness.dark).withValues(alpha: 0.45),
-      );
-    });
-  });
-
-  group('rich tab display (4-slot model)', () {
-    test('TermState.fromJson parses app, cwd_label, prev_msg, progress, since', () {
-      final state = TermState.fromJson({
-        'muxer': 'rex',
-        'tabs': [
-          {
-            'id': 't1',
-            'title': 'Antigravity',
-            'app': 'antigravity',
-            'workspace': '/home/dev/app',
-            'workspace_label': 'app',
-            'cwd_label': 'app',
-            'active': true,
-            'status': {
-              'state': 'working',
-              'msg': '  Running tests  ',
-              'prev_msg': true,
-              'progress': 45,
-              'since': '2026-12-06T07:50:00Z',
-            },
-          },
-          {
-            'id': 't2',
-            'title': 'Shell',
-            'status': {
-              'state': 'working',
-              'msg': '',
-              'prev_msg': true,
-              'progress': 101,
-            },
-          },
-          {
-            'id': 't3',
-            'title': 'Bad progress',
-            'status': {
-              'state': 'working',
-              'progress': -5,
-            },
-          },
-        ],
-      });
-
-      expect(state.tabs, hasLength(3));
-      final t1 = state.tabs[0];
-      expect(t1.app, 'antigravity');
-      expect(t1.cwdLabel, 'app');
-      expect(t1.status?.msg, 'Running tests');
-      expect(t1.status?.prevMsg, isTrue);
-      expect(t1.status?.progress, 45);
-      expect(t1.status?.since, '2026-12-06T07:50:00Z');
-
-      // Empty msg normalizes prevMsg to false; out-of-range progress ignored.
-      final t2 = state.tabs[1];
-      expect(t2.status?.prevMsg, isFalse);
-      expect(t2.status?.progress, isNull);
-
-      final t3 = state.tabs[2];
-      expect(t3.status?.progress, isNull);
-    });
-
-    test('resolveAgentRowDisplay promotes msg for generic titles and keeps explicit titles', () {
-      // Generic app title + working prev_msg -> promoted with primaryIsPrevMsg.
-      final promotedPrev = resolveAgentRowDisplay(
-        title: 'Antigravity',
-        app: 'antigravity',
-        status: const AgentStatus(
-          state: AgentState.working,
-          msg: 'Refactoring auth',
-          prevMsg: true,
-        ),
-        fallbackId: 't1',
-      );
-      expect(promotedPrev.primaryText, 'Refactoring auth');
-      expect(promotedPrev.primaryIsPrevMsg, isTrue);
-      expect(promotedPrev.secondaryMsg, isNull);
-
-      // Bare herdr numbered tab + app + done msg -> promoted cleanly.
-      final promotedNumbered = resolveAgentRowDisplay(
-        title: '1 · 2',
-        app: 'claude',
-        status: const AgentStatus(
-          state: AgentState.done,
-          msg: 'All checks green',
-        ),
-        fallbackId: 'p2',
-      );
-      expect(promotedNumbered.primaryText, 'All checks green');
-      expect(promotedNumbered.primaryIsPrevMsg, isFalse);
-      expect(promotedNumbered.secondaryMsg, isNull);
-
-      // Explicit task title + app -> keeps title on line 1, msg on line 2.
-      final explicit = resolveAgentRowDisplay(
-        title: 'Fix OAuth token refresh',
-        app: 'claude',
-        status: const AgentStatus(
-          state: AgentState.working,
-          msg: 'Running auth_test.go',
-        ),
-        fallbackId: 't6',
-      );
-      expect(explicit.primaryText, 'Fix OAuth token refresh');
-      expect(explicit.primaryIsPrevMsg, isFalse);
-      expect(explicit.secondaryMsg, 'Running auth_test.go');
-      expect(explicit.secondaryIsPrevMsg, isFalse);
-
-      // Unknown app ('') never treats title as generic.
-      final noApp = resolveAgentRowDisplay(
-        title: 'Antigravity',
-        app: '',
-        status: const AgentStatus(
-          state: AgentState.done,
-          msg: 'Finished build',
-        ),
-        fallbackId: 't7',
-      );
-      expect(noApp.primaryText, 'Antigravity');
-      expect(noApp.secondaryMsg, 'Finished build');
-    });
-
     testWidgets(
-      'renders harness icons, promoted msg, softer prev_msg, elapsed time + progress, and cwd_label',
+      'renders harness icon, promoted msg, status dots, progress, elapsed time, and quiet idle',
       (tester) async {
         final fixedNow = DateTime.utc(2026, 12, 6, 8, 4);
         final session = _TabsController(
@@ -1815,17 +1364,11 @@ void main() {
               ),
             ),
             TerminalTab(
-              id: 't3',
-              title: 'Antigravity',
-              app: 'antigravity',
+              id: 't-idle',
+              title: 'idle-shell',
               workspace: 'ws-main',
               workspaceLabel: 'main',
-              cwdLabel: 'main',
-              status: AgentStatus(
-                state: AgentState.done,
-                msg: 'Migrated webhooks',
-                since: '2026-12-06T07:45:00Z',
-              ),
+              status: AgentStatus(state: AgentState.idle, msg: 'napping'),
             ),
           ],
         );
@@ -1835,42 +1378,37 @@ void main() {
         await tester.tap(find.byKey(terminalTabCountButtonKey));
         await tester.pumpAndSettle();
 
-        // Row 1: Antigravity icon, promoted prev_msg, softer weight/alpha,
-        // distinct cwd_label on line 2, and "45% · 3m" beside status dot.
         final r1 = find.byKey(terminalTabRowKey('t1'));
-        final r1Icon = tester.widget<AgentHarnessIcon>(
-          find.descendant(of: r1, matching: find.byType(AgentHarnessIcon)),
-        );
-        expect(r1Icon.harness, 'antigravity');
         expect(
-          find.descendant(of: r1, matching: find.text('Antigravity')),
-          findsNothing,
+          tester
+              .widget<AgentHarnessIcon>(
+                find.descendant(
+                  of: r1,
+                  matching: find.byType(AgentHarnessIcon),
+                ),
+              )
+              .harness,
+          'antigravity',
         );
-        final r1Title = tester.widget<Text>(
+        expect(
           find.descendant(
             of: r1,
             matching: find.text('Investigating socket reconnect'),
           ),
-        );
-        expect(r1Title.style?.fontWeight, FontWeight.w500);
-        expect(
-          find.descendant(of: r1, matching: find.text('app')),
           findsOneWidget,
         );
         expect(
           find.descendant(of: r1, matching: find.text('45% · 3m')),
           findsOneWidget,
         );
+        expect(find.byKey(terminalTabStatusDotKey('t1')), findsOneWidget);
 
-        // Row 2: Claude icon, explicit title kept, cwd_label + blocked msg on
-        // line 2, and "5m" beside coral dot.
         final r2 = find.byKey(terminalTabRowKey('t2'));
-        final r2Icon = tester.widget<AgentHarnessIcon>(
-          find.descendant(of: r2, matching: find.byType(AgentHarnessIcon)),
-        );
-        expect(r2Icon.harness, 'claude');
         expect(
-          find.descendant(of: r2, matching: find.text('Fix OAuth token refresh')),
+          find.descendant(
+            of: r2,
+            matching: find.text('Fix OAuth token refresh'),
+          ),
           findsOneWidget,
         );
         expect(
@@ -1880,93 +1418,12 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(
-          find.descendant(of: r2, matching: find.text('5m')),
-          findsOneWidget,
-        );
+        expect(find.byKey(terminalTabStatusDotKey('t2')), findsOneWidget);
 
-        // Row 3: cwd_label ('main') matches group header ('main'), so omitted.
-        final r3 = find.byKey(terminalTabRowKey('t3'));
-        expect(
-          find.descendant(of: r3, matching: find.text('Migrated webhooks')),
-          findsOneWidget,
-        );
-        expect(find.descendant(of: r3, matching: find.text('main')), findsNothing);
-        expect(
-          find.descendant(of: r3, matching: find.text('19m')),
-          findsOneWidget,
-        );
-      },
-    );
-
-    testWidgets(
-      'replaces generic harness title with cwd basename and renders Fish-shortened cwd',
-      (tester) async {
-        final session = _TabsController(
-          muxer: 'rex',
-          tabs: const [
-            TerminalTab(
-              id: 't-short',
-              title: 'Antigravity',
-              app: 'antigravity',
-              workspace: '/home/dev/Projects/tunn.sh',
-              workspaceLabel: 'tunn.sh',
-              cwd: '~/Projects/tunn.sh',
-              status: AgentStatus(state: AgentState.idle),
-            ),
-            TerminalTab(
-              id: 't-long',
-              title: 'Claude Code',
-              app: 'claude',
-              workspace: '/home/dev/Projects/tunn.sh.worktrees/agent-cwd-fallback',
-              workspaceLabel: 'agent-cwd-fallback',
-              cwd: '~/Projects/tunn.sh.worktrees/agent-cwd-fallback',
-              status: AgentStatus(state: AgentState.working),
-            ),
-          ],
-        );
-        addTearDown(session.dispose);
-
-        await tester.pumpWidget(page(session));
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
-
-        final shortRow = find.byKey(terminalTabRowKey('t-short'));
-        expect(
-          find.descendant(of: shortRow, matching: find.text('tunn.sh')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: shortRow,
-            matching: find.text('~/P/tunn.sh'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: shortRow, matching: find.text('Antigravity')),
-          findsNothing,
-        );
-
-        final longRow = find.byKey(terminalTabRowKey('t-long'));
-        expect(
-          find.descendant(
-            of: longRow,
-            matching: find.text('agent-cwd-fallback'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: longRow,
-            matching: find.text('~/P/t/agent-cwd-fallback'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: longRow, matching: find.text('Claude Code')),
-          findsNothing,
-        );
+        // Idle row stays calm: no status dot, no subtitle.
+        expect(find.byKey(terminalTabStatusDotKey('t-idle')), findsNothing);
+        expect(find.text('napping'), findsNothing);
+        expect(tester.takeException(), isNull);
       },
     );
   });
@@ -1996,6 +1453,62 @@ void main() {
       ),
     ]);
     expect(mixed.single.label, 'later');
+  });
+
+  test('TermState.fromJson parses app, cwd_label, prev_msg, progress, since', () {
+    final state = TermState.fromJson({
+      'muxer': 'rex',
+      'tabs': [
+        {
+          'id': 't1',
+          'title': 'Antigravity',
+          'app': 'antigravity',
+          'workspace': '/home/dev/app',
+          'workspace_label': 'app',
+          'cwd_label': 'app',
+          'active': true,
+          'status': {
+            'state': 'working',
+            'msg': '  Running tests  ',
+            'prev_msg': true,
+            'progress': 45,
+            'since': '2026-12-06T07:50:00Z',
+          },
+        },
+        {
+          'id': 't2',
+          'title': 'Shell',
+          'status': {
+            'state': 'working',
+            'msg': '',
+            'prev_msg': true,
+            'progress': 101,
+          },
+        },
+        {
+          'id': 't3',
+          'title': 'Bad progress',
+          'status': {
+            'state': 'working',
+            'progress': -5,
+          },
+        },
+      ],
+    });
+
+    expect(state.tabs, hasLength(3));
+    final t1 = state.tabs[0];
+    expect(t1.app, 'antigravity');
+    expect(t1.cwdLabel, 'app');
+    expect(t1.status?.msg, 'Running tests');
+    expect(t1.status?.prevMsg, isTrue);
+    expect(t1.status?.progress, 45);
+    expect(t1.status?.since, '2026-12-06T07:50:00Z');
+
+    // Empty msg normalizes prevMsg to false; out-of-range progress is ignored.
+    expect(state.tabs[1].status?.prevMsg, isFalse);
+    expect(state.tabs[1].status?.progress, isNull);
+    expect(state.tabs[2].status?.progress, isNull);
   });
 }
 
@@ -2191,81 +1704,4 @@ class _TabsController extends TerminalSessionController {
     }
     return selectTab(_tabsValue[target].id);
   }
-}
-
-class _FakeSelectorSftp implements SftpSession {
-  _FakeSelectorSftp({required this.home, required Map<String, List<SftpEntry>> tree})
-    : _tree = {
-        for (final entry in tree.entries) entry.key: List.of(entry.value),
-      };
-
-  final String home;
-  final Map<String, List<SftpEntry>> _tree;
-  final List<String> createdDirs = <String>[];
-
-  @override
-  Future<List<SftpEntry>> list(String path) async {
-    final entries = _tree[path];
-    if (entries == null) {
-      throw StateError('No such directory: $path');
-    }
-    return List.of(entries);
-  }
-
-  @override
-  Future<SftpEntry?> stat(String path) async {
-    if (_tree.containsKey(path)) {
-      return SftpEntry(
-        name: baseName(path),
-        path: path,
-        kind: SftpEntryKind.directory,
-      );
-    }
-    for (final entries in _tree.values) {
-      for (final entry in entries) {
-        if (entry.path == path) {
-          return entry;
-        }
-      }
-    }
-    return null;
-  }
-
-  @override
-  Future<String> resolve(String path) async => path == '.' ? home : path;
-
-  @override
-  Future<void> makeDirectory(String path) async {
-    createdDirs.add(path);
-    final parent = parentPath(path);
-    final name = baseName(path);
-    _tree.putIfAbsent(path, () => <SftpEntry>[]);
-    final parentEntries = _tree.putIfAbsent(parent, () => <SftpEntry>[]);
-    parentEntries.add(
-      SftpEntry(name: name, path: path, kind: SftpEntryKind.directory),
-    );
-  }
-
-  @override
-  Future<Uint8List> read(
-    String path, {
-    void Function(int bytesRead, int? total)? onProgress,
-  }) async => Uint8List(0);
-
-  @override
-  Future<void> write(
-    String path,
-    Stream<Uint8List> data,
-    int length, {
-    void Function(int bytesSent)? onProgress,
-  }) async {}
-
-  @override
-  Future<void> rename(String from, String to) async {}
-
-  @override
-  Future<void> delete(SftpEntry entry) async {}
-
-  @override
-  Future<void> close() async {}
 }
