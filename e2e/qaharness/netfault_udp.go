@@ -452,6 +452,24 @@ func (u *UDPFaultProxy) scheduleDelayed(d time.Duration, fn func()) {
 	}()
 }
 
+func (u *UDPFaultProxy) writeC2S(flow *udpFlow, payload []byte) {
+	// Increment before writing so a caller that observes the forwarded
+	// packet and immediately queries Status() always sees the update.
+	u.packetsC2S.Add(1)
+	if _, err := flow.upstream.Write(payload); err != nil {
+		u.packetsC2S.Add(-1)
+	}
+}
+
+func (u *UDPFaultProxy) writeS2C(flow *udpFlow, payload []byte) {
+	// Increment before writing so a client that receives the datagram and
+	// immediately queries Status() always sees the updated S2C count.
+	u.packetsS2C.Add(1)
+	if _, err := u.pc.WriteToUDPAddrPort(payload, flow.clientAddr); err != nil {
+		u.packetsS2C.Add(-1)
+	}
+}
+
 func (u *UDPFaultProxy) forwardC2S(flow *udpFlow, payload []byte) {
 	delayMS, jitterMS, lossPct := u.impairment()
 	if lossPct > 0 && rand.Float64()*100 < lossPct {
@@ -460,17 +478,13 @@ func (u *UDPFaultProxy) forwardC2S(flow *udpFlow, payload []byte) {
 	}
 	d := sampleUDPDelay(delayMS, jitterMS)
 	if d <= 0 {
-		if _, err := flow.upstream.Write(payload); err == nil {
-			u.packetsC2S.Add(1)
-		}
+		u.writeC2S(flow, payload)
 		return
 	}
 	pkt := make([]byte, len(payload))
 	copy(pkt, payload)
 	u.scheduleDelayed(d, func() {
-		if _, err := flow.upstream.Write(pkt); err == nil {
-			u.packetsC2S.Add(1)
-		}
+		u.writeC2S(flow, pkt)
 	})
 }
 
@@ -482,17 +496,13 @@ func (u *UDPFaultProxy) forwardS2C(flow *udpFlow, payload []byte) {
 	}
 	d := sampleUDPDelay(delayMS, jitterMS)
 	if d <= 0 {
-		if _, err := u.pc.WriteToUDPAddrPort(payload, flow.clientAddr); err == nil {
-			u.packetsS2C.Add(1)
-		}
+		u.writeS2C(flow, payload)
 		return
 	}
 	pkt := make([]byte, len(payload))
 	copy(pkt, payload)
 	u.scheduleDelayed(d, func() {
-		if _, err := u.pc.WriteToUDPAddrPort(pkt, flow.clientAddr); err == nil {
-			u.packetsS2C.Add(1)
-		}
+		u.writeS2C(flow, pkt)
 	})
 }
 

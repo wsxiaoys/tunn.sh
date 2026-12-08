@@ -208,9 +208,9 @@ func TestPingRacesUnreachableCandidates(t *testing.T) {
 	m.startRoomNode(t, rn)
 
 	home := m.pingShimHomeCands(t, `[`+
-		`{"type":"host","host":"192.0.2.1","port":9},`+
-		`{"type":"host","host":"192.0.2.2","port":9},`+
-		`{"type":"host","host":"192.0.2.3","port":9}]`)
+		`{"type":"host","host":"10.255.254.1","port":9},`+
+		`{"type":"host","host":"10.255.254.2","port":9},`+
+		`{"type":"host","host":"10.255.254.3","port":9}]`)
 
 	start := time.Now()
 	pj, res := m.ping(home, "--count", "2")
