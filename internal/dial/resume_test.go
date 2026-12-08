@@ -1166,14 +1166,16 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 		}
 
 		// Race 2's DialRelay fails first with "target offline" while its probe is
-		// still in flight; wait briefly for recordRelayErrIfSeq to store it.
+		// still in flight; wait for recordRelayErrIfSeq to store it.
 		close(call2.release)
 		select {
 		case <-call2.exited:
 		case <-time.After(2 * time.Second):
 			t.Fatal("race 2 DialRelay did not exit")
 		}
-		time.Sleep(20 * time.Millisecond)
+		eventually(t, 2*time.Second, "race 2 relayErr recorded", func() bool {
+			return r.relayFailure() != nil
+		})
 
 		// Now Race 1's delayed DialRelay exits with context.Canceled: it must not
 		// clobber Race 2's "target offline" error.

@@ -22,7 +22,16 @@ import (
 // link drop) deterministically.
 type cuttableConn struct {
 	net.Conn
-	once sync.Once
+	once      sync.Once
+	wireBytes *atomic.Int64
+}
+
+func (c *cuttableConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.wireBytes != nil {
+		c.wireBytes.Add(int64(n))
+	}
+	return n, err
 }
 
 func (c *cuttableConn) cut() { c.once.Do(func() { c.Conn.Close() }) }
@@ -32,9 +41,10 @@ func (c *cuttableConn) cut() { c.once.Do(func() { c.Conn.Close() }) }
 // (no EOF/RST), which is what exercises the heartbeat.
 type stallConn struct {
 	net.Conn
-	mu      sync.Mutex
-	stalled bool
-	release chan struct{}
+	mu        sync.Mutex
+	stalled   bool
+	release   chan struct{}
+	wireBytes *atomic.Int64
 }
 
 func (c *stallConn) stall() {
@@ -62,7 +72,11 @@ func (c *stallConn) Write(p []byte) (int, error) {
 	if s {
 		return len(p), nil
 	}
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.wireBytes != nil {
+		c.wireBytes.Add(int64(n))
+	}
+	return n, err
 }
 
 type harness struct {
@@ -71,7 +85,8 @@ type harness struct {
 	connCh  chan *VirtualConn
 	release chan struct{}
 
-	dials atomic.Int64
+	dials     atomic.Int64
+	wireBytes atomic.Int64
 
 	mu         sync.Mutex
 	offline    bool
@@ -120,8 +135,8 @@ func (h *harness) dial() (net.Conn, error) {
 		return nil, errors.New("harness: offline")
 	}
 	cc, sc := net.Pipe()
-	client := &cuttableConn{Conn: cc}
-	server := &stallConn{Conn: sc, release: h.release}
+	client := &cuttableConn{Conn: cc, wireBytes: &h.wireBytes}
+	server := &stallConn{Conn: sc, release: h.release, wireBytes: &h.wireBytes}
 	h.mu.Lock()
 	h.lastClient = client
 	h.lastServer = server
@@ -201,14 +216,23 @@ func readN(t *testing.T, r net.Conn, n int) []byte {
 }
 
 func waitFor(d time.Duration, cond func() bool) bool {
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
+	if cond() {
+		return true
 	}
-	return cond()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return true
+			}
+		case <-timer.C:
+			return cond()
+		}
+	}
 }
 
 // connect wires a harness, a Client and a running Run loop, and waits for the
@@ -415,12 +439,15 @@ func TestDropResumeByteExact(t *testing.T) {
 		readS2 <- buf
 	}()
 
+	beforeWire := h.wireBytes.Load()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	var cerr, serr error
 	go func() { defer wg.Done(); _, cerr = cc.Write(b) }()
 	go func() { defer wg.Done(); _, serr = sc.Write(s2) }()
-	time.Sleep(5 * time.Millisecond) // let some bytes reach the wire
+	if !waitFor(2*time.Second, func() bool { return h.wireBytes.Load() > beforeWire }) {
+		t.Fatal("timed out waiting for bytes to reach the wire before cut")
+	}
 	h.cut()
 	wg.Wait()
 	if cerr != nil {
@@ -822,12 +849,15 @@ func TestSwapTransportByteExact(t *testing.T) {
 	go func() { x, _ := readNErr(sc, len(cData)); gotC <- x }()
 	go func() { x, _ := readNErr(cc, len(sData)); gotS <- x }()
 
+	beforeWire := h.wireBytes.Load()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); _, _ = cc.Write(cData) }()
 	go func() { defer wg.Done(); _, _ = sc.Write(sData) }()
 
-	time.Sleep(5 * time.Millisecond) // let bytes reach the wire before the swap
+	if !waitFor(2*time.Second, func() bool { return h.wireBytes.Load() > beforeWire }) {
+		t.Fatal("timed out waiting for bytes to reach the wire before swap")
+	}
 	if err := cl.SwapTransport(context.Background(), ntr); err != nil {
 		t.Fatalf("SwapTransport: %v", err)
 	}
@@ -1331,8 +1361,11 @@ func TestOnTransportSerializedOrderingAndUnregisterFence(t *testing.T) {
 		}
 		close(reattachDone)
 	}()
-	// Give setReattach time to mutate s.connected=true and contend on onConnMu.
-	time.Sleep(25 * time.Millisecond)
+	// Wait for setReattach to mutate s.connected=true while detach is paused
+	// inside the callback under onConnMu.
+	if !waitFor(2*time.Second, s.isConnected) {
+		t.Fatal("timed out waiting for setReattach to mark session connected")
+	}
 	close(release)
 
 	<-detachDone

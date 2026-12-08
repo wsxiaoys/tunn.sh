@@ -285,40 +285,26 @@ func TestPairRoomRevoke(t *testing.T) {
 
 	// Denied by the admin: pending is sent, then CodePairing.
 	denyLink := f.reg.Create(f.room, pair.KindDevice)
-	go func() {
-		for !denyLink.Done() {
-			if _, ok := denyLink.Pending(); ok {
-				denyLink.Deny()
-				return
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	}()
 	cDeny := dialAndHello(t, ctx, f, dev, helloOpts{token: denyLink.Secret, label: "x"})
 	pend := readMsg(t, ctx, cDeny)
 	if pend.Type != relayproto.TypePending || pend.Fingerprint != dev.fp {
 		t.Fatalf("pending on deny: %+v", pend)
 	}
+	denyLink.Deny()
 	expectErrorCode(t, ctx, cDeny, relayproto.CodePairing)
 
 	// Approved pairing: creates a store.KindApp member, sends welcome with jump, and closes.
 	link := f.reg.Create(f.room, pair.KindDevice)
-	go func() {
-		for !link.Done() {
-			if _, ok := link.Pending(); ok {
-				_ = link.Approve(func(c pair.Claim) (string, error) {
-					mem, err := f.m.AddDevice(f.room, c.Key, c.Label)
-					return mem.Name, err
-				})
-				return
-			}
-			time.Sleep(2 * time.Millisecond)
-		}
-	}()
 	cPair := dialAndHello(t, ctx, f, dev, helloOpts{token: link.Secret, label: "iPhone 16"})
 	pend = readMsg(t, ctx, cPair)
 	if pend.Type != relayproto.TypePending || pend.Fingerprint != dev.fp {
 		t.Fatalf("pending: %+v", pend)
+	}
+	if err := link.Approve(func(c pair.Claim) (string, error) {
+		mem, err := f.m.AddDevice(f.room, c.Key, c.Label)
+		return mem.Name, err
+	}); err != nil {
+		t.Fatalf("approve: %v", err)
 	}
 	welcome := readMsg(t, ctx, cPair)
 	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone-16" || welcome.Jump != "tunn.sh" {

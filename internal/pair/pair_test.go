@@ -13,20 +13,21 @@ func TestApprove(t *testing.T) {
 	r := New()
 	l := r.Create("room-1", KindDevice)
 	got := make(chan error, 1)
+	pending := make(chan struct{})
 	var name string
 	go func() {
 		var err error
-		_, name, err = r.Claim(context.Background(), l.Secret, Claim{Kind: KindDevice, Key: "k", Label: "chrome-macos"}, nil)
+		_, name, err = r.Claim(context.Background(), l.Secret, Claim{Kind: KindDevice, Key: "k", Label: "chrome-macos"}, func(string) { close(pending) })
 		got <- err
 	}()
-	for {
-		if c, ok := l.Pending(); ok {
-			if c.Label != "chrome-macos" {
-				t.Fatal(c)
-			}
-			break
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-pending:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pending claim")
+	}
+	c, ok := l.Pending()
+	if !ok || c.Label != "chrome-macos" {
+		t.Fatalf("pending = (%+v, %v), want chrome-macos", c, ok)
 	}
 	// Single use: a second claim fails while the first waits.
 	if _, _, err := r.Claim(context.Background(), l.Secret, Claim{Kind: KindDevice, Key: "k2"}, nil); !errors.Is(err, ErrInvalid) {
@@ -81,8 +82,7 @@ func TestDenyCancelExpire(t *testing.T) {
 	r.now = time.Now
 	l = r.Create("room-1", KindDevice)
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(10 * time.Millisecond); cancel() }()
-	if _, _, err := r.Claim(ctx, l.Secret, Claim{Kind: KindDevice}, nil); !errors.Is(err, context.Canceled) {
+	if _, _, err := r.Claim(ctx, l.Secret, Claim{Kind: KindDevice}, func(string) { cancel() }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ctx: %v", err)
 	}
 	if !l.Done() {
@@ -103,21 +103,22 @@ func TestNodeInvite(t *testing.T) {
 		t.Fatalf("node link TTL %v, want ~%v", left, NodeTTL)
 	}
 	got := make(chan error, 1)
+	pending := make(chan struct{})
 	var name string
 	typed := strings.ToLower(GroupCode(l.Secret)) // as typed: lower case, dashed
 	go func() {
 		var err error
-		_, name, err = r.Claim(context.Background(), typed, Claim{Kind: KindNode, Key: "node-key"}, nil)
+		_, name, err = r.Claim(context.Background(), typed, Claim{Kind: KindNode, Key: "node-key"}, func(string) { close(pending) })
 		got <- err
 	}()
-	for {
-		if c, ok := l.Pending(); ok {
-			if c.Key != "node-key" {
-				t.Fatal(c)
-			}
-			break
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-pending:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pending node claim")
+	}
+	c, ok := l.Pending()
+	if !ok || c.Key != "node-key" {
+		t.Fatalf("pending = (%+v, %v), want node-key", c, ok)
 	}
 	if err := l.Approve(func(c Claim) (string, error) { return "gpu-1", nil }); err != nil {
 		t.Fatal(err)

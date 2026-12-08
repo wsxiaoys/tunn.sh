@@ -270,16 +270,10 @@ func (m *directMesh) stopNode() {
 // waitOnline polls until the node is (online==true) or gone.
 func (m *directMesh) waitOnline(online bool) {
 	m.t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		if _, ok := m.node(); ok == online {
-			return
-		}
-		if time.Now().After(deadline) {
-			m.t.Fatalf("node online=%v not reached", online)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitCond(m.t, 20*time.Second, fmt.Sprintf("node online=%v", online), func() bool {
+		_, ok := m.node()
+		return ok == online
+	})
 }
 
 func (m *directMesh) node() (tunnmesh.NodeInfo, bool) {
@@ -308,17 +302,30 @@ func (m *directMesh) node() (tunnmesh.NodeInfo, bool) {
 // proves the relay, not the punch, carried the session.
 func (m *directMesh) waitRelaySession() {
 	m.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	check := func() (tunnmesh.NodeInfo, bool) {
 		n, _ := m.node()
-		if n.BytesIn > directPunchBudget || n.BytesOut > directPunchBudget {
+		return n, n.BytesIn > directPunchBudget || n.BytesOut > directPunchBudget
+	}
+	if _, ok := check(); ok {
+		return
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if _, ok := check(); ok {
+				return
+			}
+		case <-timer.C:
+			if n, ok := check(); !ok {
+				m.t.Fatalf("the relay never carried the session (>%d bytes) before the deadline: in=%d out=%d",
+					directPunchBudget, n.BytesIn, n.BytesOut)
+			}
 			return
 		}
-		if time.Now().After(deadline) {
-			m.t.Fatalf("the relay never carried the session (>%d bytes) before the deadline: in=%d out=%d",
-				directPunchBudget, n.BytesIn, n.BytesOut)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -647,16 +654,34 @@ func (m *directMesh) assertRelayIdle(stderr string) {
 
 func waitDial(t *testing.T, host string, port int) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	var lastErr error
+	tryDial := func() bool {
 		c, err := net.Dial("tcp", net.JoinHostPort(host, fmt.Sprint(port)))
 		if err == nil {
 			_ = c.Close()
+			return true
+		}
+		lastErr = err
+		return false
+	}
+	if tryDial() {
+		return
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if tryDial() {
+				return
+			}
+		case <-timer.C:
+			if !tryDial() {
+				t.Fatalf("relay did not start: %v", lastErr)
+			}
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("relay did not start: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }

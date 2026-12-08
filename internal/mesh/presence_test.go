@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -34,13 +35,9 @@ func onlineNames(m *Mesh, room string) []string {
 
 func waitOnlineNames(t *testing.T, m *Mesh, room string, want ...string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !slices.Equal(onlineNames(m, room), want) {
-		if time.Now().After(deadline) {
-			t.Fatalf("online = %v, want %v", onlineNames(m, room), want)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitFor(t, fmt.Sprintf("online = %v", want), func() bool {
+		return slices.Equal(onlineNames(m, room), want)
+	})
 }
 
 // A node registered on edge B is online on edge A with what its hello said —

@@ -21,6 +21,7 @@ import (
 
 // usage() must advertise both new verbs.
 func TestUsageListsStatusAndDisconnect(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	usageTo(&b)
 	out := b.String()
@@ -80,6 +81,7 @@ func TestStatusJSON(t *testing.T) {
 // daemon or one still connecting) names the pid, mode (with its unit path), log
 // and binary.
 func TestWriteStatusRunningFallback(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{
 		Running:  true,
@@ -105,6 +107,7 @@ func TestWriteStatusRunningFallback(t *testing.T) {
 // A connected node renders the live identity, relay, direct path, shell, mode
 // (with unit path) and uptime.
 func TestWriteStatusConnected(t *testing.T) {
+	t.Parallel()
 	since := time.Now().Add(-(3*24*time.Hour + 4*time.Hour))
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{
@@ -143,6 +146,7 @@ func TestWriteStatusConnected(t *testing.T) {
 // An empty shell omits the shell line entirely, and empty NAT/direct port omit
 // the direct line.
 func TestWriteStatusConnectedNoShell(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{
 		Running:   true,
@@ -170,6 +174,7 @@ func TestWriteStatusConnectedNoShell(t *testing.T) {
 // A reconnecting node renders the last error, the transport it is retrying and
 // the retry delay.
 func TestWriteStatusReconnecting(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{
 		Running:   true,
@@ -198,6 +203,7 @@ func TestWriteStatusReconnecting(t *testing.T) {
 
 // A stopped node reads "stopped".
 func TestWriteStatusStopped(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{Running: false, Mode: "none"})
 	if got := b.String(); !strings.Contains(got, "tunn node: stopped") {
@@ -444,6 +450,7 @@ func TestLogsFollowAcrossRotation(t *testing.T) {
 // usageTo advertises --relay as optional (bracketed) for every subcommand that
 // defaults it, matching netcheck and ping.
 func TestUsageRelayOptional(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	usageTo(&b)
 	out := b.String()
@@ -538,6 +545,7 @@ func TestSubcommandHelpAndBadFlag(t *testing.T) {
 // `tunn help` / `-h` / `--help` print usage to stdout and exit 0; no args or an
 // unknown verb is a usage error on stderr (matching the old `usage()`).
 func TestTopLevelHelp(t *testing.T) {
+	t.Parallel()
 	for _, arg := range []string{"help", "-h", "--help"} {
 		var out, errb strings.Builder
 		if code := run([]string{arg}, &out, &errb); code != 0 {
@@ -567,6 +575,7 @@ func TestTopLevelHelp(t *testing.T) {
 
 // `tunn version` prints one identification line to stdout and exits 0.
 func TestTopLevelVersion(t *testing.T) {
+	t.Parallel()
 	var out, errb strings.Builder
 	if code := run([]string{"version"}, &out, &errb); code != 0 {
 		t.Fatalf("version exit = %d, want 0", code)
@@ -580,6 +589,7 @@ func TestTopLevelVersion(t *testing.T) {
 // "tunn.sh:" (a refusal surfaced through the punch or the relay), while a local
 // failure keeps the "tunn.sh: dial:" tag.
 func TestDialErrorLineNoDoublePrefix(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		err  error
 		want string

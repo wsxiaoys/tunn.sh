@@ -51,6 +51,7 @@ func testChoices() []shellChoice {
 }
 
 func TestChooseModelStartsOnFirstInstalled(t *testing.T) {
+	t.Parallel()
 	m := newChooseModel(testChoices(), "")
 	if m.cursor != 0 {
 		t.Fatalf("cursor = %d, want 0 (first installed)", m.cursor)
@@ -58,6 +59,7 @@ func TestChooseModelStartsOnFirstInstalled(t *testing.T) {
 }
 
 func TestChooseModelPreselectsConfiguredShell(t *testing.T) {
+	t.Parallel()
 	m := newChooseModel(testChoices(), "herdr")
 	if m.cursor != 1 {
 		t.Fatalf("cursor = %d, want 1 (preselected herdr)", m.cursor)
@@ -65,6 +67,7 @@ func TestChooseModelPreselectsConfiguredShell(t *testing.T) {
 }
 
 func TestChooseModelNavigationWraps(t *testing.T) {
+	t.Parallel()
 	m, _ := press(t, newChooseModel(testChoices(), ""), "up")
 	if m.cursor != 3 {
 		t.Fatalf("up from 0 = %d, want wrap to 3", m.cursor)
@@ -76,6 +79,7 @@ func TestChooseModelNavigationWraps(t *testing.T) {
 }
 
 func TestChooseModelSelectFurnishesACommand(t *testing.T) {
+	t.Parallel()
 	m := newChooseModel(testChoices(), "herdr")
 	m, cmd := press(t, m, "enter")
 	if cmd == nil || m.other {
@@ -87,6 +91,7 @@ func TestChooseModelSelectFurnishesACommand(t *testing.T) {
 }
 
 func TestChooseModelCancelKeepsLoginShell(t *testing.T) {
+	t.Parallel()
 	m, cmd := press(t, newChooseModel(testChoices(), ""), "esc")
 	if cmd == nil || !m.cancelled {
 		t.Fatalf("esc should quit cancelled: cmd=%v cancelled=%v", cmd, m.cancelled)
@@ -94,6 +99,7 @@ func TestChooseModelCancelKeepsLoginShell(t *testing.T) {
 }
 
 func TestChooseModelOtherCommand(t *testing.T) {
+	t.Parallel()
 	m := newChooseModel(testChoices(), "")
 	m, _ = press(t, m, "down", "down", "down") // other…
 	if m.cursor != 3 {
@@ -113,6 +119,7 @@ func TestChooseModelOtherCommand(t *testing.T) {
 }
 
 func TestChooseModelOtherIgnoresEmpty(t *testing.T) {
+	t.Parallel()
 	model := newChooseModel(testChoices(), "")
 	model.other = true
 	model, cmd := press(t, model, "enter")
@@ -165,6 +172,7 @@ func TestLoginShellName(t *testing.T) {
 // TestRexIncludedInShellPicker verifies rex is offered as a --shell row in the
 // install picker alongside hc.
 func TestRexIncludedInShellPicker(t *testing.T) {
+	t.Parallel()
 	choices := shellChoices()
 	sawRex, sawHC := false, false
 	for _, c := range choices {
@@ -189,6 +197,7 @@ func TestRexIncludedInShellPicker(t *testing.T) {
 // TestTuiosIncludedInShellPicker verifies tuios is offered as a --shell row in
 // the install picker.
 func TestTuiosIncludedInShellPicker(t *testing.T) {
+	t.Parallel()
 	for _, c := range shellChoices() {
 		if c.label == "tuios" {
 			if c.value != "tuios attach" {

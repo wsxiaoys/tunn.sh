@@ -130,17 +130,33 @@ func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...str
 			t.Logf("server log:\n%s", log)
 		}
 	})
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	tryDial := func() bool {
 		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
 			c.Close()
-			return srv
+			return true
 		}
-		if time.Now().After(deadline) {
+		return false
+	}
+	if tryDial() {
+		return srv
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if tryDial() {
+				return srv
+			}
+		case <-timer.C:
+			if tryDial() {
+				return srv
+			}
 			t.Fatalf("server did not start:\n%s", log)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -332,13 +348,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 			m.t.Logf("%s log:\n%s", id, log)
 		}
 	})
-	deadline := time.Now().Add(20 * time.Second)
-	for !strings.Contains(log.String(), "✔") {
-		if time.Now().After(deadline) {
-			m.t.Fatalf("%s did not connect:\n%s", id, log)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitLog(m.t, log, "✔", 20*time.Second)
 	return cmd
 }
 
@@ -896,20 +906,33 @@ func TestLoopbackForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { cancel(); cmd.Wait() }()
-	deadline := time.Now().Add(15 * time.Second)
-	for {
+	var lastErr error
+	tryForward := func() bool {
 		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
+		lastErr = err
 		if err == nil {
 			b, _ := io.ReadAll(c)
 			c.Close()
 			if strings.Contains(string(b), "hello-loopback") {
-				break
+				return true
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("ssh -L never worked: %v\n%s", err, errb.String())
+		return false
+	}
+	if !tryForward() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		for !tryForward() {
+			select {
+			case <-ticker.C:
+			case <-timer.C:
+				if !tryForward() {
+					t.Fatalf("ssh -L never worked: %v\n%s", lastErr, errb.String())
+				}
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 

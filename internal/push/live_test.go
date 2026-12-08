@@ -60,19 +60,45 @@ func expectNoLivePush(t *testing.T, ch <-chan recordedLivePush, wait time.Durati
 	}
 }
 
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, onTimeout func()) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if cond() {
+				return
+			}
+			onTimeout()
+			return
+		}
+	}
+}
+
 func waitForPushEndpoint(t *testing.T, reg store.PushRegistry, fp string, pred func(store.PushEndpoint, bool) bool) store.PushEndpoint {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for {
-		ep, found, err := reg.GetPushEndpoint(fp)
-		if err == nil && pred(ep, found) {
-			return ep
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for push endpoint %s condition (last=%+v found=%v err=%v)", fp, ep, found, err)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	var (
+		ep    store.PushEndpoint
+		found bool
+		err   error
+	)
+	waitUntil(t, time.Second, func() bool {
+		ep, found, err = reg.GetPushEndpoint(fp)
+		return err == nil && pred(ep, found)
+	}, func() {
+		t.Fatalf("timed out waiting for push endpoint %s condition (last=%+v found=%v err=%v)", fp, ep, found, err)
+	})
+	return ep
 }
 
 func newTestPubKey(t *testing.T) string {
@@ -1329,17 +1355,16 @@ func TestLiveCoordinatorFinishLingerRateLimitedRecovers(t *testing.T) {
 	}
 
 	// Wait for finishLinger to fire and hit rate limit (EnqueueLive == false).
-	deadline := time.Now().Add(time.Second)
-	for {
-		stSnap, ok := coord.getState(roomID, fp)
-		if ok && !stSnap.lingering && stSnap.updateToken == "" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for rate-limited finishLinger to clear lingering state (got %+v, ok=%v)", stSnap, ok)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	var (
+		stSnap liveDispatchState
+		ok     bool
+	)
+	waitUntil(t, time.Second, func() bool {
+		stSnap, ok = coord.getState(roomID, fp)
+		return ok && !stSnap.lingering && stSnap.updateToken == ""
+	}, func() {
+		t.Fatalf("timed out waiting for rate-limited finishLinger to clear lingering state (got %+v, ok=%v)", stSnap, ok)
+	})
 	expectNoLivePush(t, iosProv.ch, 40*time.Millisecond)
 
 	// Refill rate bucket and re-sync idle -> must recover and send LiveEventEnd.
@@ -1426,17 +1451,16 @@ func TestLiveCoordinatorFinishLingerTransientGetErrorRecovers(t *testing.T) {
 
 	// Inject transient GetPushEndpoint error while finishLinger fires.
 	wrapped.failGet.Store(true)
-	deadline := time.Now().Add(time.Second)
-	for {
-		stSnap, ok := coord.getState(roomID, fp)
-		if ok && !stSnap.lingering && stSnap.updateToken == "" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for transient-error finishLinger to clear lingering state (got %+v, ok=%v)", stSnap, ok)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	var (
+		stSnap liveDispatchState
+		ok     bool
+	)
+	waitUntil(t, time.Second, func() bool {
+		stSnap, ok = coord.getState(roomID, fp)
+		return ok && !stSnap.lingering && stSnap.updateToken == ""
+	}, func() {
+		t.Fatalf("timed out waiting for transient-error finishLinger to clear lingering state (got %+v, ok=%v)", stSnap, ok)
+	})
 	expectNoLivePush(t, iosProv.ch, 40*time.Millisecond)
 
 	// Clear error and re-sync idle -> must send LiveEventEnd and clear token.

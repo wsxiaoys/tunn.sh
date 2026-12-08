@@ -104,6 +104,7 @@ func TestSocksStartReplyShape(t *testing.T) {
 // TestDialStartBadInputs: dialStart rejects a malformed private key or relay
 // host key with an {"error":"..."} reply via relayConfig.
 func TestDialStartBadInputs(t *testing.T) {
+	t.Parallel()
 	key, _ := testKeyPEM(t)
 	if got := decodeReply(t, dialStart("127.0.0.1:2222", "workstation-a", "22", "dev", "not-a-key", "", nil, nil)); got["error"] == nil {
 		t.Fatalf("dialStart(bad key) = %v, want an error", got)
@@ -117,6 +118,7 @@ func TestDialStartBadInputs(t *testing.T) {
 // the route and resume link state, and closed events carry event:"closed" with
 // an optional error.
 func TestDialStatusEventJSON(t *testing.T) {
+	t.Parallel()
 	rt := dial.Route{Kind: "direct", RTT: 12 * time.Millisecond}
 
 	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true, dial.ReconnectStatus{}))
@@ -694,6 +696,7 @@ func TestRelayResetReply(t *testing.T) {
 // TestSocksStartRejectsBadInput: every failure is a JSON {"error":...}, never a
 // nil string and never a panic.
 func TestSocksStartRejectsBadInput(t *testing.T) {
+	t.Parallel()
 	key, _ := testKeyPEM(t)
 
 	cases := map[string]string{
@@ -1022,10 +1025,12 @@ func TestRelayExec(t *testing.T) {
 // of truth for every exported tunn_* C symbol and that all derived iOS linker
 // files and Xcode configs match it without drift.
 func TestFFIExportsSSOT(t *testing.T) {
+	t.Parallel()
 	goSyms := scanGoFFIExports(t, "export.go")
 	repoRoot := filepath.Join("..", "..")
 
 	t.Run("tunn-exports.txt", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(repoRoot, "flutter", "ios", "Runner", "tunn-exports.txt")
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -1049,6 +1054,7 @@ func TestFFIExportsSSOT(t *testing.T) {
 	})
 
 	t.Run("TunnExports.xcconfig", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(repoRoot, "flutter", "ios", "Flutter", "TunnExports.xcconfig")
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -1091,6 +1097,7 @@ func TestFFIExportsSSOT(t *testing.T) {
 	})
 
 	t.Run("DebugAndReleaseXcconfig", func(t *testing.T) {
+		t.Parallel()
 		const wantInclude = `#include "TunnExports.xcconfig"`
 		for _, name := range []string{"Debug.xcconfig", "Release.xcconfig"} {
 			path := filepath.Join(repoRoot, "flutter", "ios", "Flutter", name)
@@ -1112,6 +1119,7 @@ func TestFFIExportsSSOT(t *testing.T) {
 	})
 
 	t.Run("project.pbxproj", func(t *testing.T) {
+		t.Parallel()
 		path := filepath.Join(repoRoot, "flutter", "ios", "Runner.xcodeproj", "project.pbxproj")
 		data, err := os.ReadFile(path)
 		if err != nil {

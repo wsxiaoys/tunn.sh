@@ -253,14 +253,26 @@ func portOf(t *testing.T, rawURL string) int {
 
 func waitFor(t *testing.T, d time.Duration, fn func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		if fn() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	if fn() {
+		return
 	}
-	t.Fatalf("condition not met within %s", d)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if fn() {
+				return
+			}
+		case <-timer.C:
+			if fn() {
+				return
+			}
+			t.Fatalf("condition not met within %s", d)
+		}
+	}
 }
 
 func (s *Server) poolNodeCount() int {

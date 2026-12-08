@@ -45,14 +45,25 @@ func claimAsync(ctx context.Context, r *Registry, secret string, c Claim) <-chan
 
 func waitPending(t *testing.T, l *Link) Claim {
 	t.Helper()
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		if c, ok := l.Pending(); ok {
-			return c
-		}
-		if time.Now().After(deadline) {
+	if c, ok := l.Pending(); ok {
+		return c
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if c, ok := l.Pending(); ok {
+				return c
+			}
+		case <-timer.C:
+			if c, ok := l.Pending(); ok {
+				return c
+			}
 			t.Fatal("no pending claim")
 		}
-		time.Sleep(time.Millisecond)
 	}
 }
 

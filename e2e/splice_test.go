@@ -271,13 +271,7 @@ func (h *spliceHarness) stopNode() {
 
 func pollUntil(t *testing.T, what string, d time.Duration, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(d)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitCond(t, d, what, cond)
 }
 
 // run runs stock ssh as the admin with the given stdin.
@@ -427,27 +421,29 @@ func (h *spliceHarness) openTUI(alias string) *edgeTUI {
 }
 
 func (u *edgeTUI) shows(sub string, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for !strings.Contains(ansi.Strip(u.out.String()), sub) {
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return true
+	return u.showsSince(0, sub, d)
 }
 
 // showsSince reports whether the TUI output after offset off shows sub
 // within d.
 func (u *edgeTUI) showsSince(off int, sub string, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for !strings.Contains(ansi.Strip(u.out.String()[off:]), sub) {
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
+	if strings.Contains(ansi.Strip(u.out.String()[off:]), sub) {
+		return true
 	}
-	return true
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if strings.Contains(ansi.Strip(u.out.String()[off:]), sub) {
+				return true
+			}
+		case <-timer.C:
+			return strings.Contains(ansi.Strip(u.out.String()[off:]), sub)
+		}
+	}
 }
 
 func (u *edgeTUI) wait(sub string, d time.Duration) {

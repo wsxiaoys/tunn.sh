@@ -79,14 +79,13 @@ func TestRedisTwoServers(t *testing.T) {
 	t.Cleanup(func() { tui.Process.Kill(); tui.Wait() })
 	created := regexp.MustCompile(`msg="room created" room=(\S+)`)
 	var roomID string
-	for deadline := time.Now().Add(15 * time.Second); roomID == ""; {
+	waitCond(t, 15*time.Second, "A created a room", func() bool {
 		if m := created.FindStringSubmatch(logs[0].String()); m != nil {
 			roomID = m[1]
-		} else if time.Now().After(deadline) {
-			t.Fatalf("A created no room:\n%s", logs[0])
+			return true
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return false
+	})
 
 	info := func(port int) (string, error) {
 		var out, errb bytes.Buffer
