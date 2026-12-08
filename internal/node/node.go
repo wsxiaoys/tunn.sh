@@ -58,6 +58,10 @@ type Config struct {
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
 	hooks *nodeHooks
+
+	// sshFallback records whether the current relay connection is riding the
+	// :443 WebSocket bridge so self-upgrade downloads take the same fallback.
+	sshFallback bool
 }
 
 const (
@@ -463,21 +467,35 @@ func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon
 	}
 }
 
-// sshArgs builds the stock ssh invocation opening the node subsystem. When
-// fallback is set, ssh reaches the relay through the :443 WebSocket bridge
-// (a ProxyCommand) instead of a direct TCP :22 connection.
-func sshArgs(cfg Config, fallback bool) []string {
+// sshDialArgs builds the ssh argument vector (excluding argv[0]) for dialing
+// the relay, sharing identity flags, fallback ProxyCommand, port, and host
+// between the long-lived tunnel and one-shot client downloads.
+func sshDialArgs(cfg Config, fallback bool, opts, remote []string) []string {
 	host, port := splitServer(cfg.Server)
-	args := append([]string(nil), cfg.SSH[1:]...)
-	args = append(args, "-T", "-s",
-		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
+	var args []string
+	if len(cfg.SSH) > 1 {
+		args = append(args, cfg.SSH[1:]...)
+	}
+	args = append(args, "-T")
+	args = append(args, opts...)
 	if fallback {
 		args = append(args, "-o", "ProxyCommand="+ssh443ProxyCommand(cfg))
 	}
 	if port != "" {
 		args = append(args, "-p", port)
 	}
-	return append(args, host, proto.Subsystem)
+	args = append(args, host)
+	return append(args, remote...)
+}
+
+// sshArgs builds the stock ssh invocation opening the node subsystem. When
+// fallback is set, ssh reaches the relay through the :443 WebSocket bridge
+// (a ProxyCommand) instead of a direct TCP :22 connection.
+func sshArgs(cfg Config, fallback bool) []string {
+	return sshDialArgs(cfg, fallback,
+		[]string{"-s", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"},
+		[]string{proto.Subsystem},
+	)
 }
 
 // RelayHost is the relay's ssh host (no port) from a "host[:port]" server
@@ -701,6 +719,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s\n", verb, w.Room, w.Name, detail)
 
 	if upgradeAvailable(cfg, w.Build) {
+		cfg.sshFallback = fallback
 		srv.upgradeOnWelcome(cfg, w.Build)
 	} else if isUpgradeLeft(cfg, w.Build) {
 		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
@@ -988,21 +1007,26 @@ func replaceClientFile(h *nodeHooks, src, dst string) error {
 	return selfupdate.ReplaceFileWith(src, dst, h.rename())
 }
 
+func downloadCommand(cfg Config) []string {
+	bin := "ssh"
+	if len(cfg.SSH) > 0 {
+		bin = cfg.SSH[0]
+	}
+	fallback := cfg.sshFallback || (cfg.hooks.ssh443Policy() == "always" && ssh443Applies(cfg))
+	return append([]string{bin}, sshDialArgs(cfg, fallback,
+		[]string{"-o", "ConnectTimeout=10", "-o", "BatchMode=yes"},
+		[]string{"download", runtime.GOOS + "/" + runtime.GOARCH},
+	)...)
+}
+
 // downloadSelf fetches `ssh <server> download <platform>` into a unique temp
 // file in cfg.CacheDir, verifies its sha256 equals want, chmods it 0755, runs
 // the `tmp version` pre-flight check, and only then replaces <cache>/tunn. On
 // any failure it removes the temp file and leaves the existing binary
 // untouched.
 func downloadSelf(ctx context.Context, cfg Config, want string) error {
-	host, port := splitServer(cfg.Server)
-	cmd := append([]string(nil), cfg.SSH...)
-	cmd = append(cmd, "-T", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes")
-	if port != "" {
-		cmd = append(cmd, "-p", port)
-	}
-	cmd = append(cmd, host, "download", runtime.GOOS+"/"+runtime.GOARCH)
 	return selfupdate.Download(ctx, selfupdate.DownloadConfig{
-		Command:   cmd,
+		Command:   downloadCommand(cfg),
 		CacheDir:  cfg.CacheDir,
 		WantSHA:   want,
 		Preflight: cfg.hooks.preflight(),

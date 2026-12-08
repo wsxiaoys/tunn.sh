@@ -272,7 +272,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if tr == nil {
 		tr = newSSHCLI(cfg, port)
 	}
-	r := &runner{cfg: cfg, transport: tr, port: port, count: newCounter(), upgradeKick: make(chan struct{}, 1)}
+	r := &runner{cfg: cfg, transport: tr, port: port, upgradeKick: make(chan struct{}, 1)}
 	return r.run(ctx)
 }
 
@@ -317,7 +317,6 @@ type runner struct {
 	attempts []*attempt
 	aborted  bool
 	chosen   atomic.Pointer[winner]
-	count    counter
 	// relayErr is the relay fallback's own failure for the current race, so a
 	// race that ends with no winner can surface the server's real message
 	// (unknown/offline/denied target) instead of a generic "no path" line.
@@ -328,9 +327,10 @@ type runner struct {
 	// background path upgrade) so they never share the one-shot race state.
 	raceMu sync.Mutex
 	// raceSeq is bumped every time the per-race state is reset (resetRace, on a
-	// reconnect). The Relay-First direct track deliberately outlives its race
-	// when the relay wins, so it captures its seq and refuses to claim r.chosen
-	// or publish a carryover winner once a later race has reset the state.
+	// reconnect). Any goroutine from an earlier race (including the Relay-First
+	// direct track or a late-exiting probe/relay attempt) captures its seq and
+	// refuses to claim r.chosen or publish a carryover winner once a later race
+	// has reset the state.
 	raceSeq atomic.Uint64
 	// logMu serializes writes to cfg.Log: several probe/relay goroutines call
 	// dbg concurrently, and cfg.Log may be a non-thread-safe writer (a test's
@@ -401,7 +401,7 @@ type counter struct {
 	done      chan struct{}
 }
 
-func newCounter() counter { return counter{done: make(chan struct{})} }
+func newCounter() *counter { return &counter{done: make(chan struct{})} }
 
 func (c *counter) launch() {
 	c.mu.Lock()
@@ -420,20 +420,6 @@ func (c *counter) relayStarted() {
 	c.mu.Lock()
 	c.relayDone = true
 	c.maybeDone()
-	c.mu.Unlock()
-}
-
-// reset returns the counter to its zero state for a new race (a resume
-// reconnect), under the same lock every accessor uses, so the field itself is
-// never swapped while a late goroutine from the previous race is still
-// finishing.
-func (c *counter) reset() {
-	c.mu.Lock()
-	c.launched = 0
-	c.finished = 0
-	c.relayDone = false
-	c.closed = false
-	c.done = make(chan struct{})
 	c.mu.Unlock()
 }
 
@@ -523,6 +509,17 @@ func (r *runner) warnPunchDenied(err error) {
 func (r *runner) recordRelayErr(err error) {
 	r.mu.Lock()
 	r.relayErr = err
+	r.mu.Unlock()
+}
+
+// recordRelayErrIfSeq records the relay fallback's failure only if the runner
+// is still on seq, preventing a late-exiting relay goroutine from an earlier
+// race from clobbering the new race's relayErr.
+func (r *runner) recordRelayErrIfSeq(seq uint64, err error) {
+	r.mu.Lock()
+	if r.raceSeq.Load() == seq {
+		r.relayErr = err
+	}
 	r.mu.Unlock()
 }
 

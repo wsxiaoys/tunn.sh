@@ -141,6 +141,7 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 	t.Parallel()
 	mr, s := newRedis(t)
 	reg := s.(PushRegistry)
+	claimer := s.(LiveStartClaimer)
 
 	room, err := s.CreateRoom(newKey(t))
 	if err != nil {
@@ -166,8 +167,11 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !mr.Exists("tunn:push:" + fp) {
-			t.Fatalf("expected tunn:push:%s to exist before CloseRoom", fp)
+		if ok, err := claimer.ClaimLiveStart(fp, "start-"+mem.Name, time.Minute); err != nil || !ok {
+			t.Fatalf("ClaimLiveStart(%s) = (%v, %v)", fp, ok, err)
+		}
+		if !mr.Exists(redisPushKey(fp)) || !mr.Exists(redisLiveStartKey(fp)) {
+			t.Fatalf("expected push and live-start keys for %s before CloseRoom", fp)
 		}
 	}
 
@@ -175,9 +179,12 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 		t.Fatalf("CloseRoom: %v", err)
 	}
 	for _, mem := range []Member{app1, app2} {
-		rawKey := "tunn:push:" + mem.Fingerprint()
-		if mr.Exists(rawKey) {
-			t.Fatalf("key %q still exists after CloseRoom", rawKey)
+		fp := mem.Fingerprint()
+		if mr.Exists(redisPushKey(fp)) {
+			t.Fatalf("key %q still exists after CloseRoom", redisPushKey(fp))
+		}
+		if mr.Exists(redisLiveStartKey(fp)) {
+			t.Fatalf("key %q still exists after CloseRoom", redisLiveStartKey(fp))
 		}
 	}
 }

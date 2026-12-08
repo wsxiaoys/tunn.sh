@@ -16,13 +16,11 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/dial"
-	"tunn.sh/internal/env"
 )
 
 // maxWriteBuf caps the in-memory Dart → Go write queue per session so an
@@ -124,9 +122,7 @@ type Session struct {
 // the kernel's rmem_max can force even on a plain *net.UDPConn) is silenced
 // unless TUNN_DEBUG is true, so the embedding GUI's stderr stays clean.
 func Start(cfg Config) (*Session, error) {
-	if !env.Bool("TUNN_DEBUG", false) {
-		log.SetOutput(io.Discard)
-	}
+	dial.QuietStdLog()
 	logw := cfg.Log
 	if logw == nil {
 		logw = io.Discard

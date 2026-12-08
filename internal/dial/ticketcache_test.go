@@ -143,7 +143,7 @@ func earlyRunner(t *testing.T, d time.Duration, cachePath string) *runner {
 	if d > 0 {
 		pc = newDelayPC(real, d)
 	}
-	r := &runner{cfg: Config{Log: io.Discard, TicketCachePath: cachePath}, count: newCounter(), pc: pc}
+	r := &runner{cfg: Config{Log: io.Discard, TicketCachePath: cachePath}, pc: pc}
 	r.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = r.tr.Close()

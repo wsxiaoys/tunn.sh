@@ -921,7 +921,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 		t.Fatal("watch2 did not return promptly after ctx cancel")
 	}
 
-	// Release the held channel-open and confirm openWatchSession closes the
+	// Release the held channel-open and confirm openPooledSession closes the
 	// late-arriving abandoned session cleanly.
 	close(releaseSecond)
 	select {
@@ -1997,31 +1997,33 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 //     still live retires rc from the pool without killing the active DialRelay
 //     stream, dials a fresh connection for the retry, and closes rc only once
 //     the active stream itself closes.
+func assertStreamEcho(t *testing.T, rw duplex, msg string) {
+	t.Helper()
+	if _, err := rw.Write([]byte(msg)); err != nil {
+		t.Fatalf("stream.Write(%q): %v", msg, err)
+	}
+	buf := make([]byte, len(msg))
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(rw, buf)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stream.Read(%q): %v", msg, err)
+		}
+		if string(buf) != msg {
+			t.Fatalf("stream echoed %q, want %q", buf, msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out reading echo for %q", msg)
+	}
+}
+
 func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 	t.Parallel()
-	echoCheck := func(t *testing.T, rw duplex, msg string) {
-		t.Helper()
-		if _, err := rw.Write([]byte(msg)); err != nil {
-			t.Fatalf("stream.Write(%q): %v", msg, err)
-		}
-		buf := make([]byte, len(msg))
-		done := make(chan error, 1)
-		go func() {
-			_, err := io.ReadFull(rw, buf)
-			done <- err
-		}()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("stream.Read(%q): %v", msg, err)
-			}
-			if string(buf) != msg {
-				t.Fatalf("stream echoed %q, want %q", buf, msg)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out reading echo for %q", msg)
-		}
-	}
+	echoCheck := assertStreamEcho
 
 	t.Run("caller-deadline-during-ensureMux-keeps-stream", func(t *testing.T) {
 		t.Parallel()
@@ -2412,4 +2414,719 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		// The live DialRelay stream on retired rc1 must still be alive.
 		echoCheck(t, rw, "after-concurrent-timeout\n")
 	})
+}
+
+// TestRelayExecCancelDuringNewSessionKeepsPoolAlive verifies that cancelling ctx
+// while NewSession is blocked inside RelayExec returns context.Canceled
+// promptly, closes any late-arriving session, and keeps the shared pooled
+// connection (and any concurrent DialRelay stream on it) alive.
+func TestRelayExecCancelDuringNewSessionKeepsPoolAlive(t *testing.T) {
+	t.Parallel()
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	chanOpened := make(chan struct{})
+	releaseSess := make(chan struct{})
+	lateClosed := make(chan struct{})
+	testDone := make(chan struct{})
+	t.Cleanup(func() { close(testDone) })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					switch nc.ChannelType() {
+					case "direct-tcpip":
+						ch, creqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						go ssh.DiscardRequests(creqs)
+						go func() {
+							defer ch.Close()
+							_, _ = io.Copy(ch, ch)
+						}()
+					case "session":
+						close(chanOpened)
+						go func(nc ssh.NewChannel) {
+							select {
+							case <-releaseSess:
+							case <-testDone:
+								return
+							}
+							ch, creqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							go ssh.DiscardRequests(creqs)
+							_, _ = io.Copy(io.Discard, ch)
+							_ = ch.Close()
+							close(lateClosed)
+						}(nc)
+					default:
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+					}
+				}
+			}(c)
+		}
+	}()
+
+	pool := newTestPool(t)
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Target:  "gpu.tunn",
+		Port:    "22",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+	key := relayPoolKey(cfg)
+
+	rw, err := NewRelayClient(cfg).DialRelay(t.Context())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer rw.Close()
+	assertStreamEcho(t, rw, "before-cancel\n")
+	initialRC := pool.cached(key)
+	if initialRC == nil {
+		t.Fatal("expected pooled connection")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RelayExec(ctx, cfg, "info --json")
+		done <- err
+	}()
+
+	select {
+	case <-chanOpened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for channel-open")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RelayExec err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RelayExec did not return promptly after ctx cancel during NewSession")
+	}
+
+	close(releaseSess)
+	select {
+	case <-lateClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late-arriving abandoned session was not closed")
+	}
+
+	if gotRC := pool.cached(key); gotRC != initialRC {
+		t.Fatalf("pool.cached(key) = %p, want %p", gotRC, initialRC)
+	}
+	if _, _, err := initialRC.client.SendRequest("keepalive@test", true, nil); err != nil {
+		t.Fatalf("shared pooled connection died after cancel: %v", err)
+	}
+	assertStreamEcho(t, rw, "after-cancel\n")
+}
+
+// TestRelayExecCancelDuringExecKeepsPoolAlive verifies that cancelling ctx while
+// sess.Start or output reading is blocked returns context.Canceled promptly
+// without retrying or dropping the shared pooled connection.
+func TestRelayExecCancelDuringExecKeepsPoolAlive(t *testing.T) {
+	t.Parallel()
+
+	for _, phase := range []string{"start", "output"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			hostSigner := testSigner(t)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+
+			srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+			srvCfg.AddHostKey(hostSigner)
+
+			execSeen := make(chan struct{})
+			var execCount atomic.Int32
+			testDone := make(chan struct{})
+			t.Cleanup(func() { close(testDone) })
+
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+						if err != nil {
+							return
+						}
+						defer sc.Close()
+						go ssh.DiscardRequests(reqs)
+						for nc := range chans {
+							switch nc.ChannelType() {
+							case "direct-tcpip":
+								ch, creqs, err := nc.Accept()
+								if err != nil {
+									return
+								}
+								go ssh.DiscardRequests(creqs)
+								go func() {
+									defer ch.Close()
+									_, _ = io.Copy(ch, ch)
+								}()
+							case "session":
+								ch, creqs, err := nc.Accept()
+								if err != nil {
+									return
+								}
+								go func() {
+									defer ch.Close()
+									for r := range creqs {
+										if r.Type != "exec" {
+											_ = r.Reply(false, nil)
+											continue
+										}
+										if execCount.Add(1) == 1 {
+											close(execSeen)
+										}
+										if phase == "start" {
+											<-testDone
+											return
+										}
+										_ = r.Reply(true, nil)
+										_, _ = ch.Write([]byte(`{"partial":`))
+										<-testDone
+										return
+									}
+								}()
+							default:
+								_ = nc.Reject(ssh.UnknownChannelType, "")
+							}
+						}
+					}(c)
+				}
+			}()
+
+			pool := newTestPool(t)
+			cfg := RelayClientConfig{
+				Relay:   ln.Addr().String(),
+				User:    "tunn",
+				Target:  "gpu.tunn",
+				Port:    "22",
+				Signer:  testSigner(t),
+				HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+				Pool:    pool,
+			}
+			key := relayPoolKey(cfg)
+
+			rw, err := NewRelayClient(cfg).DialRelay(t.Context())
+			if err != nil {
+				t.Fatalf("DialRelay: %v", err)
+			}
+			defer rw.Close()
+			assertStreamEcho(t, rw, "before-exec-cancel\n")
+			initialRC := pool.cached(key)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := RelayExec(ctx, cfg, "info --json")
+				done <- err
+			}()
+
+			select {
+			case <-execSeen:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for exec request")
+			}
+			if phase == "output" {
+				// Let RelayExec enter io.ReadAll(stdout) after Start returns.
+				time.Sleep(30 * time.Millisecond)
+			}
+			cancel()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("RelayExec err = %v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("RelayExec did not return promptly after ctx cancel")
+			}
+
+			if n := execCount.Load(); n != 1 {
+				t.Fatalf("execCount = %d, want 1 (must not retry after ctx cancel)", n)
+			}
+			if gotRC := pool.cached(key); gotRC != initialRC {
+				t.Fatalf("pool.cached(key) = %p, want %p", gotRC, initialRC)
+			}
+			if _, _, err := initialRC.client.SendRequest("keepalive@test", true, nil); err != nil {
+				t.Fatalf("shared pooled connection died after cancel: %v", err)
+			}
+			assertStreamEcho(t, rw, "after-exec-cancel\n")
+		})
+	}
+}
+
+// TestRelayExecSetupTimeoutDropsStalledConnAndRetries verifies that when
+// NewSession or sess.Start stalls past watchSetupTimeout with a live ctx,
+// relayExecWithHostKey drops the stalled connection, retries once on a fresh
+// connection and succeeds (and leaves pool.cached(key) == nil if both stall).
+func TestRelayExecSetupTimeoutDropsStalledConnAndRetries(t *testing.T) {
+	t.Parallel()
+
+	for _, stallAt := range []string{"new_session", "start"} {
+		t.Run(stallAt, func(t *testing.T) {
+			t.Parallel()
+			hostSigner := testSigner(t)
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ln.Close() })
+
+			srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+			srvCfg.AddHostKey(hostSigner)
+
+			testDone := make(chan struct{})
+			t.Cleanup(func() { close(testDone) })
+
+			var connNum atomic.Int32
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					n := connNum.Add(1)
+					go func(c net.Conn, n int32) {
+						defer c.Close()
+						sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+						if err != nil {
+							return
+						}
+						defer sc.Close()
+						go ssh.DiscardRequests(reqs)
+						for nc := range chans {
+							if n != 2 && stallAt == "new_session" {
+								// Stall NewSession forever on connections 1, 3, 4.
+								continue
+							}
+							ch, creqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							go func() {
+								defer ch.Close()
+								for r := range creqs {
+									if r.Type != "exec" {
+										_ = r.Reply(false, nil)
+										continue
+									}
+									if n != 2 && stallAt == "start" {
+										// Stall sess.Start forever on connections 1, 3, 4.
+										<-testDone
+										return
+									}
+									_ = r.Reply(true, nil)
+									_, _ = ch.Write([]byte(`{"ok":true}` + "\n"))
+									_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+									return
+								}
+							}()
+						}
+					}(c, n)
+				}
+			}()
+
+			pool := &RelayPool{watchSetupTimeout: 80 * time.Millisecond}
+			t.Cleanup(func() { _ = pool.Close() })
+			cfg := RelayClientConfig{
+				Relay:   ln.Addr().String(),
+				User:    "tunn",
+				Signer:  testSigner(t),
+				HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+				Pool:    pool,
+			}
+			key := relayPoolKey(cfg)
+
+			// Conn 1 stalls -> dropped -> retry dials conn 2 and succeeds.
+			out, _, err := RoomInfoWithHostKey(t.Context(), cfg)
+			if err != nil {
+				t.Fatalf("RoomInfoWithHostKey err = %v, want success after retry", err)
+			}
+			if strings.TrimSpace(string(out)) != `{"ok":true}` {
+				t.Fatalf("RoomInfoWithHostKey out = %q", out)
+			}
+			if connNum.Load() != 2 {
+				t.Fatalf("connNum = %d, want 2", connNum.Load())
+			}
+
+			// Drop good conn 2; conns 3 and 4 both stall -> error and no poisoned entry left.
+			pool.Reset()
+			_, _, err = RoomInfoWithHostKey(t.Context(), cfg)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("RoomInfoWithHostKey err = %v, want context.DeadlineExceeded", err)
+			}
+			if rc := pool.cached(key); rc != nil {
+				t.Fatalf("pool.cached(key) = %p after double stall, want nil", rc)
+			}
+		})
+	}
+}
+
+// TestRelayExecSurvivesIdleReap verifies that an in-flight RelayExec /
+// RoomInfoWithHostKey pins its pooled relay connection so an idleTimeout
+// shorter than the exec duration cannot reap or close rc mid-execution.
+func TestRelayExecSurvivesIdleReap(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	execInFlight := make(chan struct{})
+	releaseExec := make(chan struct{})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							close(execInFlight)
+							<-releaseExec
+							_, _ = ch.Write([]byte(`{"room":"pinned"}` + "\n"))
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{
+		idleTimeout:   20 * time.Millisecond,
+		sweepInterval: 5 * time.Millisecond,
+		now:           clock.Now,
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+	key := relayPoolKey(cfg)
+
+	type execRes struct {
+		out []byte
+		err error
+	}
+	resCh := make(chan execRes, 1)
+	go func() {
+		out, _, err := RoomInfoWithHostKey(t.Context(), cfg)
+		resCh <- execRes{out: out, err: err}
+	}()
+
+	select {
+	case <-execInFlight:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for exec to start")
+	}
+
+	// Advance past idleTimeout and run both periodic and explicit sweeps while
+	// RoomInfoWithHostKey is executing.
+	clock.Advance(1 * time.Minute)
+	pool.sweep()
+	time.Sleep(25 * time.Millisecond)
+
+	if rc := pool.cached(key); rc == nil {
+		t.Fatal("pooled connection was reaped while RoomInfoWithHostKey was in flight")
+	}
+
+	close(releaseExec)
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			t.Fatalf("RoomInfoWithHostKey err = %v", res.err)
+		}
+		if strings.TrimSpace(string(res.out)) != `{"room":"pinned"}` {
+			t.Fatalf("RoomInfoWithHostKey out = %q", res.out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RoomInfoWithHostKey result")
+	}
+
+	// Once exec finishes and releases its pin, advancing past idleTimeout reaps it.
+	clock.Advance(1 * time.Minute)
+	pool.sweep()
+	if rc := pool.cached(key); rc != nil {
+		t.Fatal("pooled connection was not reaped after RoomInfoWithHostKey completed")
+	}
+}
+
+type halfOpenProxy struct {
+	addr   string
+	ln     net.Listener
+	bh     atomic.Bool
+	closed chan struct{}
+	mu     sync.Mutex
+	conns  []net.Conn
+}
+
+func startHalfOpenProxy(t *testing.T, upstream string) *halfOpenProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &halfOpenProxy{
+		addr:   ln.Addr().String(),
+		ln:     ln,
+		closed: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		close(p.closed)
+		_ = ln.Close()
+		p.mu.Lock()
+		for _, c := range p.conns {
+			_ = c.Close()
+		}
+		p.mu.Unlock()
+	})
+	pump := func(dst, src net.Conn) {
+		buf := make([]byte, 4096)
+		for {
+			n, err := src.Read(buf)
+			if err != nil {
+				return
+			}
+			if p.bh.Load() {
+				// Stall without closing TCP (simulating a half-open / blackholed socket).
+				<-p.closed
+				return
+			}
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			u, err := net.Dial("tcp", upstream)
+			if err != nil {
+				_ = c.Close()
+				continue
+			}
+			p.mu.Lock()
+			p.conns = append(p.conns, c, u)
+			p.mu.Unlock()
+			go pump(u, c)
+			go pump(c, u)
+		}
+	}()
+	return p
+}
+
+func (p *halfOpenProxy) blackhole() { p.bh.Store(true) }
+
+// TestRelayExecCancelOnHalfOpenSocketUnblocksResetAndReturns proves that
+// cancelling ctx while RelayExec is reading/waiting over a half-open socket
+// returns context.Canceled immediately without blocking on SSH_MSG_CHANNEL_CLOSE
+// or ch.pending, keeps the pooled entry on cancel, and releases activeRefs so
+// RelayPool.Reset() can close the underlying connection promptly.
+func TestRelayExecCancelOnHalfOpenSocketUnblocksResetAndReturns(t *testing.T) {
+	t.Parallel()
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	execStarted := make(chan struct{})
+	var startOnce sync.Once
+	testDone := make(chan struct{})
+	t.Cleanup(func() { close(testDone) })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							_, _ = ch.Write([]byte(`{"partial":`))
+							startOnce.Do(func() { close(execStarted) })
+							<-testDone
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	proxy := startHalfOpenProxy(t, ln.Addr().String())
+	pool := newTestPool(t)
+	cfg := RelayClientConfig{
+		Relay:   proxy.addr,
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+	key := relayPoolKey(cfg)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := RelayExec(ctx, cfg, "info --json")
+		done <- err
+	}()
+
+	select {
+	case <-execStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for exec to start")
+	}
+	// Let the exec reply + partial stdout cross the proxy into io.ReadAll(stdout).
+	time.Sleep(30 * time.Millisecond)
+
+	initialRC := pool.cached(key)
+	if initialRC == nil {
+		t.Fatal("expected pooled connection before cancel")
+	}
+
+	// Blackhole all traffic (no TCP FIN/RST) so SSH_MSG_CHANNEL_CLOSE cannot
+	// complete or receive a peer reply, then cancel ctx.
+	proxy.blackhole()
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RelayExec err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RelayExec hung on ctx cancel over half-open socket")
+	}
+
+	if gotRC := pool.cached(key); gotRC != initialRC {
+		t.Fatalf("pool.cached(key) = %p after caller cancel, want %p", gotRC, initialRC)
+	}
+
+	// Because rc.release() ran promptly, Reset() must retire and immediately
+	// close initialRC instead of keeping it open with activeRefs > 0.
+	pool.Reset()
+	if got := pool.cached(key); got != nil {
+		t.Fatalf("pool.cached(key) = %p after Reset, want nil", got)
+	}
+	initialRC.mu.Lock()
+	closed := initialRC.closed
+	initialRC.mu.Unlock()
+	if !closed {
+		t.Fatal("initialRC was not closed by Reset() (activeRefs leaked > 0)")
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		_, _, err := initialRC.client.SendRequest("keepalive@test", true, nil)
+		sendDone <- err
+	}()
+	select {
+	case err := <-sendDone:
+		if err == nil {
+			t.Fatal("SendRequest on Reset-closed client succeeded, want error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("initialRC.client remained open after Reset()")
+	}
 }

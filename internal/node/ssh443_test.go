@@ -1,6 +1,7 @@
 package node
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -90,5 +91,47 @@ func TestSSHArgsFallback(t *testing.T) {
 	// The direct identity options and the subsystem request are still present.
 	if !strings.Contains(strings.Join(fb, " "), "-i /keys/node") || fb[len(fb)-1] != "tunn.sh" {
 		t.Fatalf("fallback ssh args lost identity/subsystem: %v", fb)
+	}
+}
+
+// downloadCommand shares the :443 ProxyCommand fallback with sshArgs when the
+// connection is riding :443 or TUNN_SSH_443=always, and omits it when direct.
+func TestDownloadCommandFallback(t *testing.T) {
+	t.Setenv(ssh443URLEnv, "")
+	base := Config{Server: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/node"}}
+
+	t.Setenv(ssh443Env, "auto")
+	direct := downloadCommand(base)
+	if slices.ContainsFunc(direct, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") }) {
+		t.Fatalf("direct downloadCommand carries a ProxyCommand: %v", direct)
+	}
+	wantTail := []string{"tunn.sh", "download", runtime.GOOS + "/" + runtime.GOARCH}
+	if !slices.Equal(direct[len(direct)-3:], wantTail) {
+		t.Fatalf("direct downloadCommand tail = %v, want %v", direct[len(direct)-3:], wantTail)
+	}
+
+	assertFallback := func(t *testing.T, cmd []string) {
+		t.Helper()
+		i := slices.IndexFunc(cmd, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
+		if i <= 0 || cmd[i-1] != "-o" {
+			t.Fatalf("downloadCommand missing -o ProxyCommand=...: %v", cmd)
+		}
+		pc := strings.TrimPrefix(cmd[i], "ProxyCommand=")
+		if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "-i /keys/node") ||
+			!strings.Contains(pc, "wss://tunn.sh:443") {
+			t.Fatalf("ProxyCommand = %q; want _ssh443, identity, and :443 URL", pc)
+		}
+	}
+
+	fbCfg := base
+	fbCfg.sshFallback = true
+	assertFallback(t, downloadCommand(fbCfg))
+
+	t.Setenv(ssh443Env, "always")
+	assertFallback(t, downloadCommand(base))
+
+	custom := Config{Server: "127.0.0.1:2222", SSH: []string{"ssh"}}
+	if got := downloadCommand(custom); slices.ContainsFunc(got, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") }) {
+		t.Fatalf("custom-port relay under always unexpectedly added ProxyCommand: %v", got)
 	}
 }

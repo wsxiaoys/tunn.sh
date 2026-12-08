@@ -1470,3 +1470,16 @@ func copyDartString(b *strings.Builder, src string, i int, quote byte, triple, r
 	}
 	return n
 }
+
+// TestExportUsesCGoString ensures export.go routes C string conversions
+// through cGoString rather than calling C.GoString directly at export sites.
+func TestExportUsesCGoString(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile("export.go")
+	if err != nil {
+		t.Fatalf("read export.go: %v", err)
+	}
+	if n := strings.Count(string(src), "C.GoString("); n != 1 {
+		t.Fatalf("export.go has %d C.GoString( calls, want 1 (inside cGoString)", n)
+	}
+}

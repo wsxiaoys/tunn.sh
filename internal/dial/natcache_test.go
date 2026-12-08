@@ -123,7 +123,7 @@ func newCacheRunner(t *testing.T, cachePath, primary, secondary string) *runner 
 	}
 	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary, NATCachePath: cachePath}, count: newCounter(), pc: pc}
+	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary, NATCachePath: cachePath}, pc: pc}
 	r.tr = &quic.Transport{Conn: pc}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)

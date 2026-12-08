@@ -959,3 +959,45 @@ func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
 	disarm(t, srv)
 	_ = sc
 }
+
+// TestStartQuietWatchStopsOnContextCancel verifies that cancelling srv.ctx
+// stops the quiet-watch ticker goroutine promptly, resets s.quietWatch to
+// false, leaves pendingBuild armed, and never fires download/exec.
+func TestStartQuietWatchStopsOnContextCancel(t *testing.T) {
+	t.Parallel()
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv.ctx = ctx
+	srv.quietCheck = 10 * time.Millisecond
+	trackBusy(srv)
+
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
+
+	srv.mu.Lock()
+	watching := srv.quietWatch
+	srv.mu.Unlock()
+	if !watching {
+		t.Fatal("srv.quietWatch = false while session is busy, want true")
+	}
+
+	cancel()
+
+	waitFor(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return !srv.quietWatch
+	}, "srv.quietWatch remained true after ctx cancel")
+
+	if got := pending(srv); got != "bbbb" {
+		t.Fatalf("pendingBuild = %q after ctx cancel, want %q still armed", got, "bbbb")
+	}
+	if got := p.downloaded(); len(got) != 0 {
+		t.Fatalf("unexpected downloads after ctx cancel: %v", got)
+	}
+	if n := p.execCount(); n != 0 {
+		t.Fatalf("unexpected execs after ctx cancel: %d", n)
+	}
+}

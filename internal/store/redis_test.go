@@ -392,3 +392,83 @@ func TestConnectRedisSetsConnMaxIdleTime(t *testing.T) {
 		t.Fatalf("ConnMaxIdleTime = %v, want in (0, 5m]", got)
 	}
 }
+
+func TestRedisUpdateMemberPushEndpointCleanup(t *testing.T) {
+	t.Parallel()
+
+	setupAppWithPush := func(t *testing.T) (*miniredis.Miniredis, Store, PushRegistry, Room, Member, string) {
+		t.Helper()
+		mr, s := newRedis(t)
+		reg := s.(PushRegistry)
+		claimer := s.(LiveStartClaimer)
+
+		room, err := s.CreateRoom(newKey(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mem, err := s.AddDevice(room.ID, newKey(t), "iphone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp := mem.Fingerprint()
+		if err := reg.PutPushEndpoint(PushEndpoint{
+			FP: fp, RoomID: room.ID, Platform: "ios", Env: "prod",
+			Token: "deadbeef", UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := claimer.ClaimLiveStart(fp, "start-tok", time.Minute); err != nil || !ok {
+			t.Fatalf("ClaimLiveStart = (%v, %v)", ok, err)
+		}
+		return mr, s, reg, room, mem, fp
+	}
+
+	t.Run("rename preserving KindApp keeps push endpoint", func(t *testing.T) {
+		t.Parallel()
+		mr, s, reg, room, mem, fp := setupAppWithPush(t)
+
+		updated, err := s.UpdateMember(room.ID, mem.Name, "iphone-renamed", Access{Kind: KindApp})
+		if err != nil {
+			t.Fatalf("UpdateMember rename: %v", err)
+		}
+		if updated.Kind != KindApp || updated.Name != "iphone-renamed" {
+			t.Fatalf("updated = %+v, want KindApp iphone-renamed", updated)
+		}
+		if !mr.Exists(redisPushKey(fp)) || !mr.Exists(redisLiveStartKey(fp)) {
+			t.Fatal("rename of KindApp member removed push/live-start keys")
+		}
+		if _, ok, err := reg.GetPushEndpoint(fp); err != nil || !ok {
+			t.Fatalf("GetPushEndpoint after rename = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		access Access
+	}{
+		{name: "KindApp to KindSSH", access: Access{Kind: KindSSH}},
+		{name: "KindApp to node-only", access: Access{Node: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mr, s, reg, room, mem, fp := setupAppWithPush(t)
+
+			updated, err := s.UpdateMember(room.ID, mem.Name, mem.Name, tc.access)
+			if err != nil {
+				t.Fatalf("UpdateMember(%+v): %v", tc.access, err)
+			}
+			if updated.Kind == KindApp {
+				t.Fatalf("updated.Kind = %q, expected non-app", updated.Kind)
+			}
+			if mr.Exists(redisPushKey(fp)) {
+				t.Fatalf("%s still exists after UpdateMember", redisPushKey(fp))
+			}
+			if mr.Exists(redisLiveStartKey(fp)) {
+				t.Fatalf("%s still exists after UpdateMember", redisLiveStartKey(fp))
+			}
+			if _, ok, err := reg.GetPushEndpoint(fp); err != nil || ok {
+				t.Fatalf("GetPushEndpoint after retype = (%v, %v), want (false, nil)", ok, err)
+			}
+		})
+	}
+}

@@ -251,7 +251,7 @@ func TestStunServer(t *testing.T) {
 // probing the srflx.
 func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
 	t.Parallel()
-	r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond, WanWindow: 700 * time.Millisecond}, count: newCounter()}
+	r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond, WanWindow: 700 * time.Millisecond}}
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
@@ -275,7 +275,7 @@ func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
 // gets its chance).
 func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 	t.Parallel()
-	r := &runner{cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond}, count: newCounter()}
+	r := &runner{cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond}}
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
@@ -300,7 +300,7 @@ func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 // so the race must not spend the head start before escalating to the relay.
 func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
 	t.Parallel()
-	r := &runner{cfg: Config{Target: "x", HeadStart: 600 * time.Millisecond}, count: newCounter()}
+	r := &runner{cfg: Config{Target: "x", HeadStart: 600 * time.Millisecond}}
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
@@ -332,7 +332,7 @@ func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
 	for _, host := range hosts {
 		t.Run(host, func(t *testing.T) {
 			t.Parallel()
-			r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}, count: newCounter()}
+			r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}}
 			relayCh := make(chan struct{}, 1)
 			r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
@@ -443,7 +443,6 @@ func TestRaceModeCancelAbortsDetachedRelay(t *testing.T) {
 	r := &runner{
 		cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
 		transport: tr,
-		count:     newCounter(),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)

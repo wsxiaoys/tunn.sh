@@ -16,6 +16,15 @@ import (
 	"tunn.sh/internal/netcheck"
 )
 
+// cGoString converts a C string pointer to a Go string, returning "" when p is
+// nil so C/FFI callers passing NULL never cause a nil-pointer dereference.
+func cGoString(p *C.char) string {
+	if p == nil {
+		return ""
+	}
+	return C.GoString(p)
+}
+
 // tunn_dial_start starts an in-process dial session for one tunn.sh target and
 // streams its SSH bytes (`Uint8List`) and JSON control events (`status`,
 // `closed`) to the Dart SendPort identified by cPortID (via Dart_PostCObject
@@ -32,8 +41,8 @@ import (
 //export tunn_dial_start
 func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey *C.char, cPortID C.int64_t, cDartAPI unsafe.Pointer) *C.char {
 	return C.CString(dialStartDart(
-		C.GoString(cRelay), C.GoString(cTarget), C.GoString(cPort),
-		C.GoString(cUser), C.GoString(cKey), C.GoString(cHostKey),
+		cGoString(cRelay), cGoString(cTarget), cGoString(cPort),
+		cGoString(cUser), cGoString(cKey), cGoString(cHostKey),
 		int64(cPortID), cDartAPI,
 	))
 }
@@ -57,7 +66,7 @@ func tunn_dial_write(cID *C.char, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
 		}
 		data = unsafe.Slice((*byte)(unsafe.Pointer(cData)), int(cLen))
 	}
-	return C.int32_t(dialWrite(C.GoString(cID), data))
+	return C.int32_t(dialWrite(cGoString(cID), data))
 }
 
 // tunn_dial_stop closes the dial session whose id tunn_dial_start returned and
@@ -65,7 +74,7 @@ func tunn_dial_write(cID *C.char, cData *C.uint8_t, cLen C.int32_t) C.int32_t {
 //
 //export tunn_dial_stop
 func tunn_dial_stop(cID *C.char) {
-	dialStop(C.GoString(cID))
+	dialStop(cGoString(cID))
 }
 
 // tunn_dial_probe triggers an immediate liveness probe of the live resume
@@ -74,11 +83,7 @@ func tunn_dial_stop(cID *C.char) {
 //
 //export tunn_dial_probe
 func tunn_dial_probe(cID *C.char) {
-	var id string
-	if cID != nil {
-		id = C.GoString(cID)
-	}
-	dialProbe(id)
+	dialProbe(cGoString(cID))
 }
 
 // tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and
@@ -92,7 +97,7 @@ func tunn_dial_probe(cID *C.char) {
 func tunn_netcheck(cRelay *C.char) *C.char {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	res := netcheck.Run(ctx, netcheck.Config{Relay: C.GoString(cRelay)})
+	res := netcheck.Run(ctx, netcheck.Config{Relay: cGoString(cRelay)})
 	return C.CString(jsonString(res))
 }
 
@@ -115,8 +120,8 @@ func tunn_netcheck(cRelay *C.char) *C.char {
 //export tunn_ping
 func tunn_ping(cRelay, cTarget, cUser, cKey, cHostKey *C.char) *C.char {
 	return C.CString(pingNode(
-		C.GoString(cRelay), C.GoString(cTarget), C.GoString(cUser),
-		C.GoString(cKey), C.GoString(cHostKey),
+		cGoString(cRelay), cGoString(cTarget), cGoString(cUser),
+		cGoString(cKey), cGoString(cHostKey),
 	))
 }
 
@@ -141,8 +146,8 @@ func tunn_ping(cRelay, cTarget, cUser, cKey, cHostKey *C.char) *C.char {
 //export tunn_socks_start
 func tunn_socks_start(cRelay, cUser, cKey, cHostKey, cNodesJSON *C.char) *C.char {
 	return C.CString(socksStart(
-		C.GoString(cRelay), C.GoString(cUser), C.GoString(cKey),
-		C.GoString(cHostKey), C.GoString(cNodesJSON),
+		cGoString(cRelay), cGoString(cUser), cGoString(cKey),
+		cGoString(cHostKey), cGoString(cNodesJSON),
 	))
 }
 
@@ -154,7 +159,7 @@ func tunn_socks_start(cRelay, cUser, cKey, cHostKey, cNodesJSON *C.char) *C.char
 //
 //export tunn_socks_update_nodes
 func tunn_socks_update_nodes(cAddr, cNodesJSON *C.char) *C.char {
-	return C.CString(socksUpdateNodes(C.GoString(cAddr), C.GoString(cNodesJSON)))
+	return C.CString(socksUpdateNodes(cGoString(cAddr), cGoString(cNodesJSON)))
 }
 
 // tunn_socks_reset drops the proxy's pooled node connections, closes its stale
@@ -171,7 +176,7 @@ func tunn_socks_update_nodes(cAddr, cNodesJSON *C.char) *C.char {
 //
 //export tunn_socks_reset
 func tunn_socks_reset(cAddr *C.char) *C.char {
-	return C.CString(socksReset(C.GoString(cAddr)))
+	return C.CString(socksReset(cGoString(cAddr)))
 }
 
 // tunn_socks_stop closes the proxy whose address tunn_socks_start returned and
@@ -179,7 +184,7 @@ func tunn_socks_reset(cAddr *C.char) *C.char {
 //
 //export tunn_socks_stop
 func tunn_socks_stop(cAddr *C.char) {
-	socksStop(C.GoString(cAddr))
+	socksStop(cGoString(cAddr))
 }
 
 // tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
@@ -208,8 +213,8 @@ func tunn_dial_free(c *C.char) {
 //export tunn_room_info
 func tunn_room_info(cRelay, cUser, cKey, cHostKey *C.char) *C.char {
 	return C.CString(roomInfo(
-		C.GoString(cRelay), C.GoString(cUser),
-		C.GoString(cKey), C.GoString(cHostKey),
+		cGoString(cRelay), cGoString(cUser),
+		cGoString(cKey), cGoString(cHostKey),
 	))
 }
 
@@ -222,8 +227,8 @@ func tunn_room_info(cRelay, cUser, cKey, cHostKey *C.char) *C.char {
 //export tunn_room_watch_start
 func tunn_room_watch_start(cRelay, cUser, cKey, cHostKey *C.char, port C.int64_t, dartAPI unsafe.Pointer) *C.char {
 	return C.CString(roomWatchStartDart(
-		C.GoString(cRelay), C.GoString(cUser),
-		C.GoString(cKey), C.GoString(cHostKey),
+		cGoString(cRelay), cGoString(cUser),
+		cGoString(cKey), cGoString(cHostKey),
 		int64(port), dartAPI,
 	))
 }
@@ -233,7 +238,7 @@ func tunn_room_watch_start(cRelay, cUser, cKey, cHostKey *C.char, port C.int64_t
 //
 //export tunn_room_watch_stop
 func tunn_room_watch_stop(cID *C.char) {
-	roomWatchStop(C.GoString(cID))
+	roomWatchStop(cGoString(cID))
 }
 
 // tunn_relay_exec runs a single command (such as `push register ...` or
@@ -250,9 +255,9 @@ func tunn_room_watch_stop(cID *C.char) {
 //export tunn_relay_exec
 func tunn_relay_exec(cRelay, cUser, cKey, cHostKey, cCmd *C.char) *C.char {
 	return C.CString(relayExec(
-		C.GoString(cRelay), C.GoString(cUser),
-		C.GoString(cKey), C.GoString(cHostKey),
-		C.GoString(cCmd),
+		cGoString(cRelay), cGoString(cUser),
+		cGoString(cKey), cGoString(cHostKey),
+		cGoString(cCmd),
 	))
 }
 

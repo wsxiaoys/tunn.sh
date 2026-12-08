@@ -378,10 +378,14 @@ func roundDur(d time.Duration) string {
 }
 
 // startQuietWatch re-checks an armed-but-deferred upgrade every quietCheck
-// until the build clears (or the process re-execs). A node that keeps a session
-// open forever produces no teardown event, so this is what lets an armed build
-// fire once the session finally falls silent.
+// until the build clears, the daemon ctx cancels, or the process re-execs. A
+// node that keeps a session open forever produces no teardown event, so this is
+// what lets an armed build fire once the session finally falls silent.
 func (s *innerServer) startQuietWatch() {
+	ctx := s.upgradeCtx()
+	if ctx.Err() != nil {
+		return
+	}
 	s.mu.Lock()
 	interval := s.quietCheck
 	if s.quietWatch || interval <= 0 {
@@ -393,16 +397,23 @@ func (s *innerServer) startQuietWatch() {
 	go func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
-		for range t.C {
-			s.mu.Lock()
-			pending := s.pendingBuild
-			if pending == "" {
+		for {
+			select {
+			case <-ctx.Done():
+				s.mu.Lock()
 				s.quietWatch = false
 				s.mu.Unlock()
 				return
+			case <-t.C:
+				s.mu.Lock()
+				if ctx.Err() != nil || s.pendingBuild == "" {
+					s.quietWatch = false
+					s.mu.Unlock()
+					return
+				}
+				s.mu.Unlock()
+				s.upgradeIfIdle()
 			}
-			s.mu.Unlock()
-			s.upgradeIfIdle()
 		}
 	}()
 }

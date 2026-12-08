@@ -166,9 +166,8 @@ func probeOnce(t *testing.T, r *runner, cand proto.Candidate, kind, token string
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	a := r.register(cancel)
-	r.count.launch()
 	t0 := time.Now()
-	go r.probeQUIC(ctx, a, cand, kind, ch, token, tlsx, false)
+	go r.probeQUIC(ctx, a, cand, kind, ch, token, tlsx, false, nil, r.raceSeq.Load())
 	select {
 	case w := <-ch:
 		return w, time.Since(t0)
@@ -183,7 +182,7 @@ func probeOnce(t *testing.T, r *runner, cand proto.Candidate, kind, token string
 func newProbeRunner(t *testing.T, d time.Duration) *runner {
 	t.Helper()
 	pc := newDelayPC(mustLoopback(t), d)
-	r := &runner{cfg: Config{Log: io.Discard}, count: newCounter(), pc: pc}
+	r := &runner{cfg: Config{Log: io.Discard}, pc: pc}
 	r.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = r.tr.Close()
@@ -257,8 +256,7 @@ func TestProbeQUICRung3RejectsBadToken(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	a := r.register(cancel)
-	r.count.launch()
-	go r.probeQUIC(ctx, a, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0), false)
+	go r.probeQUIC(ctx, a, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0), false, nil, r.raceSeq.Load())
 	select {
 	case w := <-ch:
 		_ = w.rw.Close()
