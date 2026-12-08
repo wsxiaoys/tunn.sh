@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "contract": "node_stats",
+  "cases": [
+    {
+      "name": "typical_sample",
+      "description": "Typical healthy node resource percentages",
+      "wire": {
+        "cpu": 24,
+        "mem": 61,
+        "disk": 48
+      }
+    },
+    {
+      "name": "all_unavailable",
+      "description": "All metrics unavailable (-1 sentinel)",
+      "wire": {
+        "cpu": -1,
+        "mem": -1,
+        "disk": -1
+      }
+    },
+    {
+      "name": "partial_metrics",
+      "description": "Only memory reported while cpu and disk are unavailable",
+      "wire": {
+        "cpu": -1,
+        "mem": 42,
+        "disk": -1
+      }
+    },
+    {
+      "name": "zero_boundaries",
+      "description": "Lower boundary 0% for all metrics (hasAny is still true)",
+      "wire": {
+        "cpu": 0,
+        "mem": 0,
+        "disk": 0
+      }
+    },
+    {
+      "name": "max_boundaries",
+      "description": "Upper boundary 100% for all metrics",
+      "wire": {
+        "cpu": 100,
+        "mem": 100,
+        "disk": 100
+      }
+    }
+  ],
+  "edge_cases": [
+    {
+      "name": "missing_all_fields",
+      "description": "Empty object defaults all metrics to -1",
+      "wire": {}
+    },
+    {
+      "name": "null_and_wrong_types",
+      "description": "Null, string, and floating-point values fall back to -1",
+      "wire": {
+        "cpu": null,
+        "disk": 48.5,
+        "mem": "61"
+      }
+    },
+    {
+      "name": "partial_missing_fields",
+      "description": "Valid zero cpu kept while null mem and missing disk default to -1",
+      "wire": {
+        "cpu": 0,
+        "mem": null
+      }
+    }
+  ]
+}

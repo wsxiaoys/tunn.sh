@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "contract": "ping_result",
+  "cases": [
+    {
+      "name": "full_four_routes_with_bw",
+      "description": "All four routes measured with bandwidth, skipped WAN, failed peer-relay, and packet loss on relay",
+      "wire": {
+        "target": "workstation-a.tunn",
+        "caller_nat": "cone",
+        "node_nat": "symmetric",
+        "region": "sjc",
+        "routes": [
+          {
+            "route": "direct-lan",
+            "status": "ok",
+            "detail": "192.0.2.10:42420",
+            "count": 5,
+            "min_ms": 1.2,
+            "avg_ms": 1.5,
+            "p95_ms": 1.9,
+            "up_mbs": 142.5,
+            "down_mbs": 188.2,
+            "connect_ms": 8.4
+          },
+          {
+            "route": "direct-wan",
+            "status": "skipped",
+            "detail": "node behind symmetric NAT"
+          },
+          {
+            "route": "peer-relay",
+            "status": "failed",
+            "detail": "via build-box: timeout",
+            "connect_ms": 600.5,
+            "error": "dial timeout"
+          },
+          {
+            "route": "relay",
+            "status": "ok",
+            "detail": "tunn.sh",
+            "count": 4,
+            "lost": 1,
+            "min_ms": 28.4,
+            "avg_ms": 31.2,
+            "p95_ms": 36.8,
+            "connect_ms": 42.5
+          }
+        ],
+        "verdict": "fastest: direct-lan (1.2ms vs relay 28.4ms, 23.7x faster)"
+      }
+    },
+    {
+      "name": "old_node_all_skipped",
+      "description": "Old node without diagnostic stream marks all four routes skipped with omitted NAT and region",
+      "wire": {
+        "target": "workstation-a.tunn",
+        "routes": [
+          {
+            "route": "direct-lan",
+            "status": "skipped",
+            "detail": "unsupported (old node)"
+          },
+          {
+            "route": "direct-wan",
+            "status": "skipped",
+            "detail": "unsupported (old node)"
+          },
+          {
+            "route": "peer-relay",
+            "status": "skipped",
+            "detail": "unsupported (old node)"
+          },
+          {
+            "route": "relay",
+            "status": "skipped",
+            "detail": "unsupported (old node)"
+          }
+        ],
+        "verdict": "no route: unsupported (old node)"
+      }
+    },
+    {
+      "name": "empty_routes_no_answer",
+      "description": "Empty routes slice with no-answer verdict",
+      "wire": {
+        "target": "workstation-a.tunn",
+        "routes": [],
+        "verdict": "no route: nothing answered"
+      }
+    },
+    {
+      "name": "relay_only_with_integer_rtts_and_unknown_status",
+      "description": "Integer-valued float RTTs and an unknown future route status alongside an ok relay route",
+      "wire": {
+        "target": "workstation-a.tunn",
+        "region": "fra",
+        "routes": [
+          {
+            "route": "direct-lan",
+            "status": "degraded",
+            "detail": "high jitter",
+            "connect_ms": 12
+          },
+          {
+            "route": "relay",
+            "status": "ok",
+            "detail": "tunn.sh",
+            "count": 5,
+            "min_ms": 30,
+            "avg_ms": 35.5,
+            "p95_ms": 40,
+            "connect_ms": 50
+          }
+        ],
+        "verdict": "fastest: relay (30.0ms)"
+      }
+    }
+  ],
+  "edge_cases": [
+    {
+      "name": "bridge_error_object",
+      "description": "Bridge error envelope rejected by PingResult.fromJson/tryParse and surfaced by errorOf",
+      "wire": {
+        "error": "tunn.sh: ping needs a target node"
+      }
+    },
+    {
+      "name": "null_routes_rejected",
+      "description": "Null routes field is rejected as malformed",
+      "wire": {
+        "routes": null,
+        "target": "workstation-a.tunn",
+        "verdict": "no route: nothing answered"
+      }
+    },
+    {
+      "name": "malformed_route_entries_dropped",
+      "description": "Malformed route entries are dropped, non-numeric metrics default to 0, and non-string verdict defaults to empty",
+      "wire": {
+        "routes": [
+          "not-a-map",
+          {
+            "status": "ok"
+          },
+          {
+            "avg_ms": 25,
+            "count": "five",
+            "detail": "tunn.sh",
+            "min_ms": "bad",
+            "p95_ms": 30.5,
+            "route": "relay",
+            "status": "ok"
+          }
+        ],
+        "target": "workstation-a.tunn",
+        "verdict": 7
+      }
+    }
+  ]
+}

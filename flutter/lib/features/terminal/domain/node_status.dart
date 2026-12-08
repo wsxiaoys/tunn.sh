@@ -14,7 +14,7 @@ class NodeStats {
   /// has nothing to show and stays hidden.
   bool get hasAny => cpu >= 0 || mem >= 0 || disk >= 0;
 
-  factory NodeStats.fromJson(Map<String, dynamic> json) {
+  factory NodeStats.fromJson(Map<String, Object?> json) {
     int read(String key) {
       final value = json[key];
       return value is int ? value : -1;

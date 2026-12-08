@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "contract": "room_info",
+  "cases": [
+    {
+      "name": "full_online_and_offline_nodes",
+      "description": "Room with an offline node, an online legacy plain-shell node, and a full online node with sealed agent blob",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "dev",
+        "nodes": [
+          {
+            "name": "build-box",
+            "online": false,
+            "note": ""
+          },
+          {
+            "name": "legacy-box",
+            "online": true,
+            "platform": "darwin/arm64",
+            "note": "plain shell"
+          },
+          {
+            "name": "workstation-a",
+            "online": true,
+            "platform": "linux/amd64",
+            "note": "primary dev box",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X",
+            "nat": "cone",
+            "shell": "herdr",
+            "region": "sjc",
+            "since": "2026-12-06T09:30:00Z",
+            "blob": {
+              "ct": "dGVzdC1jaXBoZXJ0ZXh0",
+              "sig": "dGVzdC1zaWduYXR1cmU=",
+              "keys": {
+                "SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns": "dGVzdC1zZWFsZWQtZGVr"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty_nodes_list",
+      "description": "Room with no reachable nodes serializes an explicit empty array, never null",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "dev",
+        "nodes": []
+      }
+    },
+    {
+      "name": "online_node_with_empty_blob_keys",
+      "description": "Online node carrying a sealed blob whose recipient keys map is empty",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "dev",
+        "nodes": [
+          {
+            "name": "workstation-a",
+            "online": true,
+            "platform": "linux/amd64",
+            "note": "",
+            "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X",
+            "nat": "symmetric",
+            "shell": "zellij attach -c tunn",
+            "region": "fra",
+            "blob": {
+              "ct": "dGVzdC1jaXBoZXJ0ZXh0",
+              "sig": "dGVzdC1zaWduYXR1cmU=",
+              "keys": {}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "minimal_room_empty_self",
+      "description": "Minimal room with empty self and one offline node carrying a note",
+      "wire": {
+        "room": "calm-otter-42",
+        "self": "",
+        "nodes": [
+          {
+            "name": "edge-node",
+            "online": false,
+            "note": "standby edge"
+          }
+        ]
+      }
+    }
+  ],
+  "edge_cases": [
+    {
+      "name": "null_nodes_and_cached_relay_host_key",
+      "description": "Null nodes array falls back to empty list and cached relay_host_key is trimmed",
+      "wire": {
+        "nodes": null,
+        "relay_host_key": "  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIuwThwbg93fMR9bzd98UO3jwIAvR+x5bioTHPQSmNnz \n",
+        "room": "calm-otter-42",
+        "self": "dev"
+      }
+    },
+    {
+      "name": "malformed_blob_and_legacy_agents_ignored",
+      "description": "Legacy plaintext agents array is ignored, malformed blob drops cleanly, and wrong-typed fields fall back safely without TypeError",
+      "wire": {
+        "nodes": [
+          {
+            "agents": [
+              {
+                "state": "working",
+                "tab": "pane-1",
+                "title": "spoof"
+              }
+            ],
+            "blob": {
+              "ct": 123,
+              "keys": {},
+              "sig": "dGVzdC1zaWduYXR1cmU="
+            },
+            "name": "workstation-a",
+            "note": "legacy fields",
+            "online": true
+          },
+          {
+            "host_key": [
+              "bad"
+            ],
+            "name": 123,
+            "note": false,
+            "online": "true",
+            "platform": 456,
+            "shell": {
+              "cmd": "herdr"
+            }
+          }
+        ],
+        "relay_host_key": 99,
+        "room": "calm-otter-42",
+        "self": 42
+      }
+    },
+    {
+      "name": "watch_error_envelope",
+      "description": "Watch error object is rejected by RoomInfo parsing",
+      "wire": {
+        "error": "unexpected EOF"
+      }
+    },
+    {
+      "name": "missing_room_field",
+      "description": "Payload missing required room field is rejected with FormatException",
+      "wire": {
+        "nodes": [],
+        "self": "dev"
+      }
+    }
+  ]
+}

@@ -70,7 +70,7 @@ jobs:
           if echo "$files" | grep -qEv '^flutter/' || echo "$files" | grep -qE '^flutter/tool/test_release_ios\.sh$'; then
             go_changed=true
           fi
-          if echo "$files" | grep -qE '^(flutter/|testdata/envelopes/|\.github/workflows/build\.yml$)'; then
+          if echo "$files" | grep -qE '^(flutter/|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)'; then
             flutter_changed=true
           fi
           if echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill|usersvc|sysproxy|webproxy)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then

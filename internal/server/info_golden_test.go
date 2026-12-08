@@ -1,78 +1,379 @@
 package server
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
+	"flag"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
+	"tunn.sh/internal/stun"
 )
 
+// updateContractVectors rewrites testdata/contracts/room_info.json;
+// run `go test ./internal/server -run TestRoomInfoGolden -update`.
+var updateContractVectors = flag.Bool("update", false, "rewrite testdata/contracts/room_info.json")
+
+const roomInfoContractPath = "../../testdata/contracts/room_info.json"
+
+type roomInfoContractDoc struct {
+	Version   int                    `json:"version"`
+	Contract  string                 `json:"contract"`
+	Cases     []roomInfoContractCase `json:"cases"`
+	EdgeCases []roomInfoEdgeCase     `json:"edge_cases"`
+}
+
+type roomInfoContractCase struct {
+	Name        string     `json:"name"`
+	Description string     `json:"description"`
+	Wire        infoOutput `json:"wire"`
+}
+
+type roomInfoEdgeCase struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Wire        map[string]any `json:"wire"`
+}
+
+func syntheticSSHKey(t *testing.T, seedStart byte) (authKey string, fingerprint string) {
+	t.Helper()
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = seedStart + byte(i)
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub, err := gossh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatalf("gossh.NewPublicKey: %v", err)
+	}
+	return strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pub))), gossh.FingerprintSHA256(pub)
+}
+
+func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
+	t.Helper()
+
+	devKey, devFP := syntheticSSHKey(t, 0x10)
+	wsHostKey, _ := syntheticSSHKey(t, 0x20)
+	relayHostKey, _ := syntheticSSHKey(t, 0x30)
+
+	since := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
+
+	doc := roomInfoContractDoc{
+		Version:  1,
+		Contract: "room_info",
+		Cases: []roomInfoContractCase{
+			{
+				Name:        "full_online_and_offline_nodes",
+				Description: "Room with an offline node, an online legacy plain-shell node, and a full online node with sealed agent blob",
+				Wire: infoOutput{
+					Room: "calm-otter-42",
+					Self: "dev",
+					Nodes: []infoNode{
+						{
+							Name:   "build-box",
+							Online: false,
+							Note:   "",
+						},
+						{
+							Name:     "legacy-box",
+							Online:   true,
+							Platform: "darwin/arm64",
+							Note:     "plain shell",
+						},
+						{
+							Name:     "workstation-a",
+							Online:   true,
+							Platform: "linux/amd64",
+							Note:     "primary dev box",
+							HostKey:  wsHostKey,
+							NAT:      stun.NATCone,
+							Shell:    "herdr",
+							Region:   "sjc",
+							Since:    &since,
+							Blob: &proto.AgentsBlob{
+								CT:  "dGVzdC1jaXBoZXJ0ZXh0",
+								Sig: "dGVzdC1zaWduYXR1cmU=",
+								Keys: map[string]string{
+									devFP: "dGVzdC1zZWFsZWQtZGVr",
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				Name:        "empty_nodes_list",
+				Description: "Room with no reachable nodes serializes an explicit empty array, never null",
+				Wire: infoOutput{
+					Room:  "calm-otter-42",
+					Self:  "dev",
+					Nodes: []infoNode{},
+				},
+			},
+			{
+				Name:        "online_node_with_empty_blob_keys",
+				Description: "Online node carrying a sealed blob whose recipient keys map is empty",
+				Wire: infoOutput{
+					Room: "calm-otter-42",
+					Self: "dev",
+					Nodes: []infoNode{
+						{
+							Name:     "workstation-a",
+							Online:   true,
+							Platform: "linux/amd64",
+							Note:     "",
+							HostKey:  wsHostKey,
+							NAT:      stun.NATSymmetric,
+							Shell:    "zellij attach -c tunn",
+							Region:   "fra",
+							Blob: &proto.AgentsBlob{
+								CT:   "dGVzdC1jaXBoZXJ0ZXh0",
+								Sig:  "dGVzdC1zaWduYXR1cmU=",
+								Keys: map[string]string{},
+							},
+						},
+					},
+				},
+			},
+			{
+				Name:        "minimal_room_empty_self",
+				Description: "Minimal room with empty self and one offline node carrying a note",
+				Wire: infoOutput{
+					Room: "calm-otter-42",
+					Self: "",
+					Nodes: []infoNode{
+						{
+							Name:   "edge-node",
+							Online: false,
+							Note:   "standby edge",
+						},
+					},
+				},
+			},
+		},
+		EdgeCases: []roomInfoEdgeCase{
+			{
+				Name:        "null_nodes_and_cached_relay_host_key",
+				Description: "Null nodes array falls back to empty list and cached relay_host_key is trimmed",
+				Wire: map[string]any{
+					"room":           "calm-otter-42",
+					"self":           "dev",
+					"nodes":          nil,
+					"relay_host_key": "  " + relayHostKey + " \n",
+				},
+			},
+			{
+				Name:        "malformed_blob_and_legacy_agents_ignored",
+				Description: "Legacy plaintext agents array is ignored, malformed blob drops cleanly, and wrong-typed fields fall back safely without TypeError",
+				Wire: map[string]any{
+					"room":           "calm-otter-42",
+					"self":           42,
+					"relay_host_key": 99,
+					"nodes": []any{
+						map[string]any{
+							"name":   "workstation-a",
+							"online": true,
+							"note":   "legacy fields",
+							"agents": []any{
+								map[string]any{
+									"tab":   "pane-1",
+									"title": "spoof",
+									"state": "working",
+								},
+							},
+							"blob": map[string]any{
+								"ct":   123,
+								"sig":  "dGVzdC1zaWduYXR1cmU=",
+								"keys": map[string]any{},
+							},
+						},
+						map[string]any{
+							"name":     123,
+							"online":   "true",
+							"platform": 456,
+							"note":     false,
+							"host_key": []any{"bad"},
+							"shell":    map[string]any{"cmd": "herdr"},
+						},
+					},
+				},
+			},
+			{
+				Name:        "watch_error_envelope",
+				Description: "Watch error object is rejected by RoomInfo parsing",
+				Wire: map[string]any{
+					"error": "unexpected EOF",
+				},
+			},
+			{
+				Name:        "missing_room_field",
+				Description: "Payload missing required room field is rejected with FormatException",
+				Wire: map[string]any{
+					"self":  "dev",
+					"nodes": []any{},
+				},
+			},
+		},
+	}
+
+	return doc, devKey, wsHostKey
+}
+
 func TestRoomInfoGolden(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "proto", "testdata", "room_info.json"))
+	doc, devKey, wsHostKey := buildRoomInfoContract(t)
+	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
-		t.Fatalf("read golden fixture: %v", err)
+		t.Fatalf("marshal contract doc: %v", err)
+	}
+	got = append(got, '\n')
+
+	if *updateContractVectors {
+		if err := os.MkdirAll(filepath.Dir(roomInfoContractPath), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(roomInfoContractPath), err)
+		}
+		if err := os.WriteFile(roomInfoContractPath, got, 0o644); err != nil {
+			t.Fatalf("write %s: %v", roomInfoContractPath, err)
+		}
+		return
 	}
 
-	var got infoOutput
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("unmarshal golden fixture: %v", err)
-	}
-
-	if got.Room != "calm-otter-42" {
-		t.Errorf("Room = %q, want calm-otter-42", got.Room)
-	}
-	if got.Self != "dev" {
-		t.Errorf("Self = %q, want dev", got.Self)
-	}
-	if len(got.Nodes) != 2 {
-		t.Fatalf("len(Nodes) = %d, want 2", len(got.Nodes))
-	}
-
-	n0 := got.Nodes[0]
-	if n0.Name != "workstation-a" || !n0.Online || n0.Platform != "linux/amd64" ||
-		n0.Note != "primary dev box" ||
-		n0.HostKey != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" ||
-		n0.NAT != "endpoint-independent" || n0.Shell != "herdr" || n0.Region != "sjc" {
-		t.Errorf("Nodes[0] = %+v, unexpected fields", n0)
-	}
-	wantSince := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
-	if n0.Since == nil || !n0.Since.Equal(wantSince) {
-		t.Errorf("Nodes[0].Since = %v, want %v", n0.Since, wantSince)
-	}
-	if n0.Blob == nil {
-		t.Fatal("Nodes[0].Blob is nil, want populated blob")
-	}
-	if n0.Blob.CT != "dGVzdC1jaXBoZXJ0ZXh0" || n0.Blob.Sig != "dGVzdC1zaWduYXR1cmU=" {
-		t.Errorf("Nodes[0].Blob = %+v, unexpected ct/sig", n0.Blob)
-	}
-	wantKeys := map[string]string{
-		"SHA256:testfingerprint0000000000000000000000000000": "dGVzdC1zZWFsZWQtZGVr",
-	}
-	if !reflect.DeepEqual(n0.Blob.Keys, wantKeys) {
-		t.Errorf("Nodes[0].Blob.Keys = %+v, want %+v", n0.Blob.Keys, wantKeys)
-	}
-
-	n1 := got.Nodes[1]
-	if n1.Name != "build-box" || n1.Online || n1.Platform != "" || n1.Note != "" ||
-		n1.HostKey != "" || n1.NAT != "" || n1.Shell != "" || n1.Region != "" ||
-		n1.Since != nil || n1.Blob != nil {
-		t.Errorf("Nodes[1] = %+v, want minimal offline node", n1)
-	}
-
-	marshaled, err := json.Marshal(got)
+	want, err := os.ReadFile(roomInfoContractPath)
 	if err != nil {
-		t.Fatalf("marshal infoOutput: %v", err)
+		t.Fatalf("read %s: %v (run `go test ./internal/server -run TestRoomInfoGolden -update`)", roomInfoContractPath, err)
 	}
-	var wantDoc, gotDoc any
-	if err := json.Unmarshal(raw, &wantDoc); err != nil {
-		t.Fatalf("unmarshal fixture as generic JSON: %v", err)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("contract vectors drifted from %s; if intended, run `go test ./internal/server -run TestRoomInfoGolden -update` and update Dart tests", roomInfoContractPath)
 	}
-	if err := json.Unmarshal(marshaled, &gotDoc); err != nil {
-		t.Fatalf("unmarshal marshaled infoOutput as generic JSON: %v", err)
+
+	// Unmarshal committed golden file and verify every case round-trips through infoOutput.
+	var parsed struct {
+		Version  int    `json:"version"`
+		Contract string `json:"contract"`
+		Cases    []struct {
+			Name string          `json:"name"`
+			Wire json.RawMessage `json:"wire"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(want, &parsed); err != nil {
+		t.Fatalf("unmarshal committed contract doc: %v", err)
+	}
+	if parsed.Version != 1 || parsed.Contract != "room_info" {
+		t.Fatalf("unexpected contract header: version=%d contract=%q", parsed.Version, parsed.Contract)
+	}
+	if len(parsed.Cases) != len(doc.Cases) {
+		t.Fatalf("case count = %d, want %d", len(parsed.Cases), len(doc.Cases))
+	}
+
+	for i, c := range parsed.Cases {
+		var decoded infoOutput
+		if err := json.Unmarshal(c.Wire, &decoded); err != nil {
+			t.Fatalf("case %q: unmarshal infoOutput: %v", c.Name, err)
+		}
+		if !reflect.DeepEqual(decoded, doc.Cases[i].Wire) {
+			t.Errorf("case %q: decoded struct mismatch:\ngot:  %+v\nwant: %+v", c.Name, decoded, doc.Cases[i].Wire)
+		}
+		remarshaled, err := json.Marshal(decoded)
+		if err != nil {
+			t.Fatalf("case %q: remarshal: %v", c.Name, err)
+		}
+		assertJSONSemanticallyEqual(t, c.Name, remarshaled, c.Wire)
+
+		for _, n := range decoded.Nodes {
+			if n.NAT != "" && !stun.ValidNAT(n.NAT) {
+				t.Errorf("case %q node %q: invalid NAT %q", c.Name, n.Name, n.NAT)
+			}
+		}
+	}
+
+	// Verify empty_nodes_list explicitly encodes [] rather than null.
+	if !bytes.Contains(parsed.Cases[1].Wire, []byte(`"nodes": []`)) {
+		t.Errorf("empty_nodes_list wire must encode empty array []: %s", parsed.Cases[1].Wire)
+	}
+
+	// Verify marshalInfoJSONWithAgents produces the exact wire JSON for
+	// full_online_and_offline_nodes and empty_nodes_list.
+	dev := store.Member{Name: "dev", Key: devKey, Access: store.Access{Kind: store.KindSSH}}
+	_, otherFP := syntheticSSHKey(t, 0x40)
+	since := time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC)
+
+	fullRoom := store.Room{
+		ID: "calm-otter-42",
+		Members: []store.Member{
+			dev,
+			{Name: "workstation-a", Key: "k-ws", Access: store.Access{Node: true}, Note: "primary dev box"},
+			{Name: "build-box", Key: "k-build", Access: store.Access{Node: true}},
+			{Name: "legacy-box", Key: "k-legacy", Access: store.Access{Node: true}, Note: "plain shell"},
+		},
+	}
+	fullOnline := []mesh.NodeInfo{
+		{
+			Name:     "workstation-a",
+			Key:      "k-ws",
+			Platform: "linux/amd64",
+			HostKey:  wsHostKey,
+			NAT:      stun.NATCone,
+			Shell:    "herdr",
+			Region:   "sjc",
+			Since:    since,
+		},
+		{
+			Name:     "legacy-box",
+			Key:      "k-legacy",
+			Platform: "darwin/arm64",
+		},
+	}
+	fullBlobs := map[string]*proto.AgentsBlob{
+		"k-ws": {
+			CT:  "dGVzdC1jaXBoZXJ0ZXh0",
+			Sig: "dGVzdC1zaWduYXR1cmU=",
+			Keys: map[string]string{
+				dev.Fingerprint(): "dGVzdC1zZWFsZWQtZGVr",
+				otherFP:           "dGVzdC1vdGhlci1kZWs=",
+			},
+		},
+		"k-build": {
+			CT:   "c3RhbGUtY3Q=",
+			Sig:  "c3RhbGUtc2ln",
+			Keys: map[string]string{dev.Fingerprint(): "c3RhbGUtZGVr"},
+		},
+	}
+	fullWire, err := marshalInfoJSONWithAgents(fullRoom, dev, fullOnline, fullBlobs)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(full): %v", err)
+	}
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/full_online_and_offline_nodes", fullWire, parsed.Cases[0].Wire)
+
+	emptyRoom := store.Room{
+		ID:      "calm-otter-42",
+		Members: []store.Member{dev},
+	}
+	emptyWire, err := marshalInfoJSONWithAgents(emptyRoom, dev, nil, nil)
+	if err != nil {
+		t.Fatalf("marshalInfoJSONWithAgents(empty): %v", err)
+	}
+	assertJSONSemanticallyEqual(t, "marshalInfoJSONWithAgents/empty_nodes_list", emptyWire, parsed.Cases[1].Wire)
+}
+
+func assertJSONSemanticallyEqual(t *testing.T, label string, got, want []byte) {
+	t.Helper()
+	var gotDoc, wantDoc any
+	if err := json.Unmarshal(got, &gotDoc); err != nil {
+		t.Fatalf("%s: unmarshal got JSON: %v", label, err)
+	}
+	if err := json.Unmarshal(want, &wantDoc); err != nil {
+		t.Fatalf("%s: unmarshal want JSON: %v", label, err)
 	}
 	if !reflect.DeepEqual(gotDoc, wantDoc) {
-		t.Errorf("round-trip JSON mismatch:\ngot:  %s\nwant: %s", marshaled, raw)
+		t.Errorf("%s: JSON mismatch:\ngot:  %s\nwant: %s", label, got, want)
 	}
 }

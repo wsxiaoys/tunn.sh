@@ -1,0 +1,280 @@
+{
+  "version": 1,
+  "contract": "term_state",
+  "cases": [
+    {
+      "name": "full_muxer_state",
+      "description": "Active herdr session with blocked permission tab, plain shell tab, stats, and all 5 canonical harnesses",
+      "wire": {
+        "cwd": "/home/dev/workspace/app",
+        "stats": {
+          "cpu": 24,
+          "mem": 61,
+          "disk": 48
+        },
+        "muxer": "herdr",
+        "tabs": [
+          {
+            "id": "pane-1",
+            "title": "Review PR",
+            "app": "claude",
+            "workspace": "ws-1",
+            "workspace_label": "backend",
+            "cwd": "~/workspace/app",
+            "cwd_label": "app",
+            "active": true,
+            "status": {
+              "state": "blocked",
+              "kind": "permission",
+              "msg": "Waiting for approval",
+              "prev_msg": true,
+              "progress": 60,
+              "since": "2026-12-06T10:00:00Z"
+            }
+          },
+          {
+            "id": "pane-2",
+            "title": "zsh",
+            "active": false
+          }
+        ],
+        "harnesses": [
+          {
+            "id": "claude",
+            "label": "Claude Code"
+          },
+          {
+            "id": "antigravity",
+            "label": "Antigravity"
+          },
+          {
+            "id": "codex",
+            "label": "Codex"
+          },
+          {
+            "id": "opencode",
+            "label": "OpenCode"
+          },
+          {
+            "id": "pi",
+            "label": "Pi"
+          }
+        ]
+      }
+    },
+    {
+      "name": "plain_shell_minimal",
+      "description": "Plain shell with unavailable stats (-1) and omitted muxer, tabs, and harnesses",
+      "wire": {
+        "cwd": "/home/dev",
+        "stats": {
+          "cpu": -1,
+          "mem": -1,
+          "disk": -1
+        }
+      }
+    },
+    {
+      "name": "all_agent_states_and_blocked_kinds",
+      "description": "Tabs covering all 5 valid AgentState values, all 3 AgentBlockedKind values, progress 0/100, and omitted progress",
+      "wire": {
+        "cwd": "/home/dev/workspace/app",
+        "stats": {
+          "cpu": 12,
+          "mem": 45,
+          "disk": 70
+        },
+        "muxer": "herdr",
+        "tabs": [
+          {
+            "id": "t-idle",
+            "title": "Idle shell",
+            "active": false,
+            "status": {
+              "state": "idle"
+            }
+          },
+          {
+            "id": "t-working",
+            "title": "Index repo",
+            "app": "codex",
+            "active": true,
+            "status": {
+              "state": "working",
+              "msg": "Indexing repository",
+              "progress": 0,
+              "since": "2026-12-06T10:01:00Z"
+            }
+          },
+          {
+            "id": "t-blocked-perm",
+            "title": "Run command",
+            "app": "claude",
+            "active": false,
+            "status": {
+              "state": "blocked",
+              "kind": "permission",
+              "msg": "Allow bash command?",
+              "since": "2026-12-06T10:02:00Z"
+            }
+          },
+          {
+            "id": "t-blocked-question",
+            "title": "Schema migration",
+            "app": "antigravity",
+            "active": false,
+            "status": {
+              "state": "blocked",
+              "kind": "question",
+              "msg": "Pick migration strategy",
+              "since": "2026-12-06T10:03:00Z"
+            }
+          },
+          {
+            "id": "t-blocked-auth",
+            "title": "Deploy staging",
+            "app": "opencode",
+            "active": false,
+            "status": {
+              "state": "blocked",
+              "kind": "auth",
+              "msg": "Re-authenticate SSO",
+              "since": "2026-12-06T10:04:00Z"
+            }
+          },
+          {
+            "id": "t-done",
+            "title": "Run tests",
+            "app": "pi",
+            "active": false,
+            "status": {
+              "state": "done",
+              "msg": "All checks passed",
+              "progress": 100,
+              "since": "2026-12-06T10:05:00Z"
+            }
+          },
+          {
+            "id": "t-error",
+            "title": "Build image",
+            "app": "codex",
+            "active": false,
+            "status": {
+              "state": "error",
+              "msg": "Command exited with status 1",
+              "since": "2026-12-06T10:06:00Z"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown_enum_and_edge_status_values",
+      "description": "Forward-compatibility and boundary checks: unknown state/kind, non-blocked kind, empty msg with prev_msg, progress over 100, and empty harness label",
+      "wire": {
+        "cwd": "/home/dev/workspace/app",
+        "stats": {
+          "cpu": 5,
+          "mem": 30,
+          "disk": 50
+        },
+        "muxer": "zellij",
+        "tabs": [
+          {
+            "id": "t-unknown-state",
+            "title": "Future state",
+            "active": false,
+            "status": {
+              "state": "paused",
+              "msg": "Paused by user"
+            }
+          },
+          {
+            "id": "t-unknown-kind",
+            "title": "Future kind",
+            "active": false,
+            "status": {
+              "state": "blocked",
+              "kind": "captcha",
+              "msg": "Verify challenge"
+            }
+          },
+          {
+            "id": "t-nonblocked-edge",
+            "title": "Working edge",
+            "active": true,
+            "status": {
+              "state": "working",
+              "kind": "permission",
+              "prev_msg": true,
+              "progress": 101
+            }
+          }
+        ],
+        "harnesses": [
+          {
+            "id": "pi",
+            "label": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty_zero_term_state",
+      "description": "Zero-value TermState serializes only stats with 0 values",
+      "wire": {
+        "stats": {
+          "cpu": 0,
+          "mem": 0,
+          "disk": 0
+        }
+      }
+    }
+  ],
+  "edge_cases": [
+    {
+      "name": "null_optional_fields_and_malformed_entries",
+      "description": "Null optional fields and malformed tab/harness entries are skipped cleanly while valid entries survive",
+      "wire": {
+        "cwd": null,
+        "harnesses": [
+          null,
+          {
+            "id": "",
+            "label": "Empty"
+          },
+          {
+            "id": "codex"
+          }
+        ],
+        "muxer": null,
+        "stats": null,
+        "tabs": [
+          null,
+          {
+            "title": "missing-id"
+          },
+          {
+            "id": "",
+            "title": "empty-id"
+          },
+          {
+            "active": "yes",
+            "app": " claude ",
+            "cwd": " ~/workspace/app ",
+            "cwd_label": " app ",
+            "id": "pane-valid",
+            "title": "shell"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ctrl_error_response",
+      "description": "Control channel error response envelope",
+      "wire": {
+        "error": "no active shell"
+      }
+    }
+  ]
+}

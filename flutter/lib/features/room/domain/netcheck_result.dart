@@ -31,6 +31,34 @@ class NetcheckResult {
   /// partial.
   final List<String> notes;
 
+  /// Parses one already-isolated JSON object. Throws [FormatException] when
+  /// the object is an error envelope (`{"error": ...}`); use [tryParse] for
+  /// the tolerant string path.
+  factory NetcheckResult.fromJson(Map<String, Object?> json) {
+    if (json['error'] != null) {
+      throw const FormatException('netcheck result: error object');
+    }
+    final relay = json['relay'];
+    final relayMap = relay is Map ? relay : const <Object?, Object?>{};
+    final rttMs = relayMap['rtt_ms'];
+    final rawNotes = json['notes'];
+    final notes = rawNotes is List
+        ? rawNotes.whereType<String>().toList(growable: false)
+        : const <String>[];
+    final nat = json['nat'];
+    final external = json['external'];
+    final region = relayMap['region'];
+    return NetcheckResult(
+      nat: nat is String ? nat : '',
+      external: external is String ? external : '',
+      relayRtt: rttMs is num && rttMs > 0
+          ? Duration(milliseconds: rttMs.round())
+          : null,
+      relayRegion: region is String ? region : '',
+      notes: notes,
+    );
+  }
+
   /// Parses the JSON `tunn_netcheck` returns. Returns null on a malformed reply
   /// or an error object (so the caller can surface a failure instead of an empty
   /// row).
@@ -41,23 +69,13 @@ class NetcheckResult {
     } on FormatException {
       return null;
     }
-    if (decoded is! Map || decoded['error'] != null) {
+    if (decoded is! Map) {
       return null;
     }
-    final relay = decoded['relay'];
-    final relayMap = relay is Map ? relay : const <String, Object?>{};
-    final rttMs = relayMap['rtt_ms'];
-    final notes = (decoded['notes'] as List? ?? const [])
-        .whereType<String>()
-        .toList(growable: false);
-    return NetcheckResult(
-      nat: decoded['nat'] as String? ?? '',
-      external: decoded['external'] as String? ?? '',
-      relayRtt: rttMs is num && rttMs > 0
-          ? Duration(milliseconds: rttMs.round())
-          : null,
-      relayRegion: relayMap['region'] as String? ?? '',
-      notes: notes,
-    );
+    try {
+      return NetcheckResult.fromJson(decoded.cast<String, Object?>());
+    } on FormatException {
+      return null;
+    }
   }
 }
