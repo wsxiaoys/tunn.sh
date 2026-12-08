@@ -1,15 +1,26 @@
 package push
 
 import (
+	"strings"
 	"sync"
 	"time"
 
 	"tunn.sh/internal/store"
 )
 
-// DefaultLiveDebounce bounds how long room-level Live Activity / Live Status
-// count updates coalesce before dispatching when LiveOptions.Debounce is zero.
-const DefaultLiveDebounce = 2500 * time.Millisecond
+const (
+	// DefaultLiveDebounce bounds how long room-level Live Activity / Live Status
+	// count updates coalesce before dispatching when LiveOptions.Debounce is zero.
+	DefaultLiveDebounce = 2500 * time.Millisecond
+	// DefaultLiveEndLinger keeps an iOS Live Activity active in its "All done"
+	// state before sending an immediate-dismissal APNs `end`, so a new agent
+	// starting within that window reuses the existing activity via `update`
+	// instead of stacking a second Live Activity card.
+	DefaultLiveEndLinger = 90 * time.Second
+	// DefaultLiveStartCooldown bounds the cross-edge push-to-start claim TTL
+	// while waiting for the device to upload its per-activity LiveUpdateToken.
+	DefaultLiveStartCooldown = 2 * time.Minute
+)
 
 // RoomCountsFunc returns the aggregated opt-in desensitized agent counts across
 // all online member nodes of roomID (using int fields so rooms with 8+ nodes
@@ -22,6 +33,13 @@ type LiveOptions struct {
 	// Debounce bounds how long room-level count updates coalesce before
 	// dispatching. Zero uses DefaultLiveDebounce (2500ms).
 	Debounce time.Duration
+	// EndLinger bounds how long an iOS Live Activity stays active in its
+	// "All done" state before an immediate-dismissal `end` push is sent.
+	// Zero uses DefaultLiveEndLinger (90s); negative disables lingering.
+	EndLinger time.Duration
+	// StartCooldown bounds the cross-edge push-to-start dedup claim TTL.
+	// Zero uses DefaultLiveStartCooldown (2m); negative disables claiming.
+	StartCooldown time.Duration
 }
 
 type liveCounts struct {
@@ -40,6 +58,7 @@ type liveDispatchState struct {
 	blocked     int
 	error       int
 	active      bool
+	lingering   bool
 	startSent   bool
 	startToken  string
 	updateToken string
@@ -50,17 +69,21 @@ type liveDispatchState struct {
 // platform-specific (iOS ActivityKit vs Android FCM) Live Activity / Live
 // Status summary dispatch. A nil *LiveCoordinator is a no-op.
 type LiveCoordinator struct {
-	store    store.Store
-	reg      store.PushRegistry
-	sender   *Sender
-	counts   RoomCountsFunc
-	debounce time.Duration
+	store         store.Store
+	reg           store.PushRegistry
+	claimer       store.LiveStartClaimer
+	sender        *Sender
+	counts        RoomCountsFunc
+	debounce      time.Duration
+	endLinger     time.Duration
+	startCooldown time.Duration
 
-	mu     sync.Mutex
-	closed bool
-	timers map[string]*time.Timer
-	state  map[string]map[string]liveDispatchState
-	roomMu map[string]*sync.Mutex
+	mu        sync.Mutex
+	closed    bool
+	timers    map[string]*time.Timer
+	endTimers map[string]*time.Timer
+	state     map[string]map[string]liveDispatchState
+	roomMu    map[string]*sync.Mutex
 }
 
 // NewLiveCoordinator constructs a LiveCoordinator backed by st, sender, and
@@ -75,25 +98,42 @@ func NewLiveCoordinator(st store.Store, sender *Sender, countsFn RoomCountsFunc,
 	if !ok {
 		return nil
 	}
+	claimer, _ := st.(store.LiveStartClaimer)
 	debounce := opts.Debounce
 	if debounce <= 0 {
 		debounce = DefaultLiveDebounce
 	}
+	endLinger := opts.EndLinger
+	if endLinger == 0 {
+		endLinger = DefaultLiveEndLinger
+	} else if endLinger < 0 {
+		endLinger = 0
+	}
+	startCooldown := opts.StartCooldown
+	if startCooldown == 0 {
+		startCooldown = DefaultLiveStartCooldown
+	} else if startCooldown < 0 {
+		startCooldown = 0
+	}
 	return &LiveCoordinator{
-		store:    st,
-		reg:      reg,
-		sender:   sender,
-		counts:   countsFn,
-		debounce: debounce,
-		timers:   map[string]*time.Timer{},
-		state:    map[string]map[string]liveDispatchState{},
-		roomMu:   map[string]*sync.Mutex{},
+		store:         st,
+		reg:           reg,
+		claimer:       claimer,
+		sender:        sender,
+		counts:        countsFn,
+		debounce:      debounce,
+		endLinger:     endLinger,
+		startCooldown: startCooldown,
+		timers:        map[string]*time.Timer{},
+		endTimers:     map[string]*time.Timer{},
+		state:         map[string]map[string]liveDispatchState{},
+		roomMu:        map[string]*sync.Mutex{},
 	}
 }
 
-// Close stops all pending room-level live-summary debounce timers so shutdown
-// and tests never leak timers or goroutines. It is safe to call more than once
-// or on a nil receiver.
+// Close stops all pending room-level live-summary debounce and linger timers so
+// shutdown and tests never leak timers or goroutines. It is safe to call more
+// than once or on a nil receiver.
 func (c *LiveCoordinator) Close() {
 	if c == nil {
 		return
@@ -103,6 +143,10 @@ func (c *LiveCoordinator) Close() {
 	for id, t := range c.timers {
 		t.Stop()
 		delete(c.timers, id)
+	}
+	for k, t := range c.endTimers {
+		t.Stop()
+		delete(c.endTimers, k)
 	}
 	clear(c.state)
 	c.mu.Unlock()
@@ -165,6 +209,7 @@ func (c *LiveCoordinator) ClearSubscriber(roomID, fp string) {
 		return
 	}
 	c.mu.Lock()
+	c.stopEndTimerLocked(roomID, fp)
 	if byFP, ok := c.state[roomID]; ok {
 		delete(byFP, fp)
 		if len(byFP) == 0 {
@@ -174,8 +219,8 @@ func (c *LiveCoordinator) ClearSubscriber(roomID, fp string) {
 	c.mu.Unlock()
 }
 
-// DropRoom stops any pending debounce timer and forgets all cached live state
-// for roomID (e.g. when a room is closed).
+// DropRoom stops any pending debounce and linger timers and forgets all cached
+// live state for roomID (e.g. when a room is closed).
 func (c *LiveCoordinator) DropRoom(roomID string) {
 	if c == nil || roomID == "" {
 		return
@@ -185,9 +230,136 @@ func (c *LiveCoordinator) DropRoom(roomID string) {
 		t.Stop()
 		delete(c.timers, roomID)
 	}
+	c.stopRoomEndTimersLocked(roomID)
 	delete(c.state, roomID)
 	delete(c.roomMu, roomID)
 	c.mu.Unlock()
+}
+
+func endTimerKey(roomID, fp string) string {
+	return roomID + "\x00" + fp
+}
+
+func (c *LiveCoordinator) stopEndTimerLocked(roomID, fp string) {
+	key := endTimerKey(roomID, fp)
+	if t, ok := c.endTimers[key]; ok {
+		t.Stop()
+		delete(c.endTimers, key)
+	}
+}
+
+func (c *LiveCoordinator) stopEndTimer(roomID, fp string) {
+	c.mu.Lock()
+	c.stopEndTimerLocked(roomID, fp)
+	c.mu.Unlock()
+}
+
+func (c *LiveCoordinator) stopRoomEndTimersLocked(roomID string) {
+	prefix := roomID + "\x00"
+	for k, t := range c.endTimers {
+		if strings.HasPrefix(k, prefix) {
+			t.Stop()
+			delete(c.endTimers, k)
+		}
+	}
+}
+
+func (c *LiveCoordinator) startEndTimer(roomID, fp, expectedToken string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.endLinger <= 0 {
+		return
+	}
+	key := endTimerKey(roomID, fp)
+	if t, ok := c.endTimers[key]; ok {
+		t.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(c.endLinger, func() {
+		c.mu.Lock()
+		if c.endTimers[key] == timer {
+			delete(c.endTimers, key)
+		}
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return
+		}
+		c.finishLinger(roomID, fp, expectedToken)
+	})
+	c.endTimers[key] = timer
+}
+
+func (c *LiveCoordinator) releaseStartClaim(fp string) {
+	if c.claimer != nil {
+		_ = c.claimer.ReleaseLiveStart(fp)
+	}
+}
+
+func (c *LiveCoordinator) clearUpdateTokenAndReleaseClaim(fp, expectedToken string) {
+	if cur, found, err := c.reg.GetPushEndpoint(fp); err == nil && found && cur.LiveUpdateToken == expectedToken {
+		cur.LiveUpdateToken = ""
+		cur.UpdatedAt = time.Now().UTC()
+		_ = c.reg.PutPushEndpoint(cur)
+	}
+	c.releaseStartClaim(fp)
+}
+
+func (c *LiveCoordinator) finishLinger(roomID, fp, expectedToken string) {
+	if c == nil || roomID == "" || fp == "" || expectedToken == "" {
+		return
+	}
+	rmu := c.roomMutex(roomID)
+	if rmu == nil {
+		return
+	}
+	rmu.Lock()
+	defer rmu.Unlock()
+
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return
+	}
+
+	rawCounts, _ := c.counts(roomID)
+	if rawCounts.Working+rawCounts.Blocked+rawCounts.Error > 0 {
+		return
+	}
+
+	st, ok := c.getState(roomID, fp)
+	if !ok || !st.lingering || st.updateToken != expectedToken {
+		return
+	}
+
+	ep, found, err := c.reg.GetPushEndpoint(fp)
+	if err != nil || !found || !ep.LiveEnabled || ep.LiveUpdateToken != expectedToken {
+		st.lingering = false
+		c.setState(roomID, fp, st)
+		return
+	}
+
+	if c.sender.EnqueueLive(Endpoint{
+		FP:        ep.FP,
+		Platform:  "ios",
+		Env:       ep.Env,
+		Token:     expectedToken,
+		TokenKind: TokenKindLiveUpdate,
+		Room:      roomID,
+	}, LiveSummary{
+		Event:        LiveEventEnd,
+		Done:         1,
+		HighPriority: true,
+	}) {
+		c.clearUpdateTokenAndReleaseClaim(fp, expectedToken)
+		c.setState(roomID, fp, liveDispatchState{
+			active:      false,
+			lingering:   false,
+			updateToken: expectedToken,
+			ended:       true,
+		})
+	}
 }
 
 func (c *LiveCoordinator) roomMutex(roomID string) *sync.Mutex {
@@ -232,6 +404,16 @@ func (c *LiveCoordinator) setState(roomID, fp string, st liveDispatchState) {
 func (c *LiveCoordinator) pruneRoomFPs(roomID string, keep map[string]bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	prefix := roomID + "\x00"
+	for k, t := range c.endTimers {
+		if strings.HasPrefix(k, prefix) {
+			fp := k[len(prefix):]
+			if !keep[fp] {
+				t.Stop()
+				delete(c.endTimers, k)
+			}
+		}
+	}
 	byFP := c.state[roomID]
 	if byFP == nil {
 		return
@@ -315,6 +497,7 @@ func (c *LiveCoordinator) flush(roomID string) {
 		switch platform {
 		case "ios":
 			if nowActive {
+				c.stopEndTimer(roomID, fp)
 				usableUpdate := ep.LiveUpdateToken != "" && !(hasPrev && prev.ended && prev.updateToken == ep.LiveUpdateToken)
 				if usableUpdate {
 					newUpdateToken := !hasPrev || prev.updateToken != ep.LiveUpdateToken
@@ -342,12 +525,32 @@ func (c *LiveCoordinator) flush(roomID string) {
 							blocked:     agg.blocked,
 							error:       agg.error,
 							active:      true,
+							lingering:   false,
 							updateToken: ep.LiveUpdateToken,
 						})
 					}
 				} else if ep.LiveStartToken != "" {
 					if hasPrev && prev.startSent && prev.startToken == ep.LiveStartToken {
 						continue
+					}
+					claimed := false
+					if c.claimer != nil && c.startCooldown > 0 {
+						ok, err := c.claimer.ClaimLiveStart(fp, ep.LiveStartToken, c.startCooldown)
+						if err != nil {
+							continue
+						}
+						if !ok {
+							c.setState(roomID, fp, liveDispatchState{
+								working:    agg.working,
+								blocked:    agg.blocked,
+								error:      agg.error,
+								active:     true,
+								startSent:  true,
+								startToken: ep.LiveStartToken,
+							})
+							continue
+						}
+						claimed = true
 					}
 					if c.sender.EnqueueLive(Endpoint{
 						FP:        ep.FP,
@@ -373,43 +576,68 @@ func (c *LiveCoordinator) flush(roomID string) {
 							startToken:  ep.LiveStartToken,
 							updateToken: ep.LiveUpdateToken,
 						})
+					} else if claimed {
+						c.releaseStartClaim(fp)
 					}
 				}
 			} else {
 				if ep.LiveUpdateToken != "" {
-					// Avoid firing LiveEventEnd to a brand-new subscriber before
-					// online nodes have responded to TypeKeys{LiveCounts: true}
-					// with their first non-nil Counts snapshot.
-					shouldEnd := (hasPrev && prev.active) ||
-						(reportedCounts && (!hasPrev || ep.LiveUpdateToken != prev.updateToken))
-					if !shouldEnd {
+					if hasPrev && prev.lingering && prev.updateToken == ep.LiveUpdateToken {
 						continue
 					}
-					if c.sender.EnqueueLive(Endpoint{
-						FP:        ep.FP,
-						Platform:  "ios",
-						Env:       ep.Env,
-						Token:     ep.LiveUpdateToken,
-						TokenKind: TokenKindLiveUpdate,
-						Room:      roomID,
-					}, LiveSummary{
-						Event:        LiveEventEnd,
-						Done:         1,
-						HighPriority: true,
-					}) {
-						if cur, found, err := c.reg.GetPushEndpoint(fp); err == nil && found && cur.LiveUpdateToken == ep.LiveUpdateToken {
-							cur.LiveUpdateToken = ""
-							cur.UpdatedAt = time.Now().UTC()
-							_ = c.reg.PutPushEndpoint(cur)
+					if hasPrev && prev.active && c.endLinger > 0 {
+						if c.sender.EnqueueLive(Endpoint{
+							FP:        ep.FP,
+							Platform:  "ios",
+							Env:       ep.Env,
+							Token:     ep.LiveUpdateToken,
+							TokenKind: TokenKindLiveUpdate,
+							Room:      roomID,
+						}, LiveSummary{
+							Event:        LiveEventUpdate,
+							Done:         1,
+							HighPriority: true,
+							StaleAfter:   c.endLinger,
+						}) {
+							c.setState(roomID, fp, liveDispatchState{
+								active:      false,
+								lingering:   true,
+								updateToken: ep.LiveUpdateToken,
+							})
+							c.startEndTimer(roomID, fp, ep.LiveUpdateToken)
 						}
-						c.setState(roomID, fp, liveDispatchState{
-							active:      false,
-							updateToken: ep.LiveUpdateToken,
-							ended:       true,
-						})
+					} else if (hasPrev && prev.active) ||
+						(reportedCounts && (!hasPrev || ep.LiveUpdateToken != prev.updateToken)) {
+						// Avoid firing LiveEventEnd to a brand-new subscriber before
+						// online nodes have responded to TypeKeys{LiveCounts: true}
+						// with their first non-nil Counts snapshot.
+						c.stopEndTimer(roomID, fp)
+						if c.sender.EnqueueLive(Endpoint{
+							FP:        ep.FP,
+							Platform:  "ios",
+							Env:       ep.Env,
+							Token:     ep.LiveUpdateToken,
+							TokenKind: TokenKindLiveUpdate,
+							Room:      roomID,
+						}, LiveSummary{
+							Event:        LiveEventEnd,
+							Done:         1,
+							HighPriority: true,
+						}) {
+							c.clearUpdateTokenAndReleaseClaim(fp, ep.LiveUpdateToken)
+							c.setState(roomID, fp, liveDispatchState{
+								active:      false,
+								lingering:   false,
+								updateToken: ep.LiveUpdateToken,
+								ended:       true,
+							})
+						}
 					}
-				} else if hasPrev && (prev.active || prev.startSent) {
-					c.setState(roomID, fp, liveDispatchState{active: false})
+				} else {
+					c.stopEndTimer(roomID, fp)
+					if hasPrev && (prev.active || prev.startSent || prev.lingering) {
+						c.setState(roomID, fp, liveDispatchState{active: false})
+					}
 				}
 			}
 

@@ -92,12 +92,16 @@ func verifyES256JWT(t *testing.T, tok string, pub *ecdsa.PublicKey, wantKid, wan
 }
 
 type memRegistry struct {
-	mu  sync.Mutex
-	eps map[string]store.PushEndpoint
+	mu     sync.Mutex
+	eps    map[string]store.PushEndpoint
+	claims map[string]string
 }
 
 func newMemRegistry() *memRegistry {
-	return &memRegistry{eps: map[string]store.PushEndpoint{}}
+	return &memRegistry{
+		eps:    map[string]store.PushEndpoint{},
+		claims: map[string]string{},
+	}
 }
 
 func (r *memRegistry) PutPushEndpoint(ep store.PushEndpoint) error {
@@ -118,7 +122,32 @@ func (r *memRegistry) DeletePushEndpoint(fp string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.eps, fp)
+	delete(r.claims, fp)
 	return nil
+}
+
+func (r *memRegistry) ClaimLiveStart(fp, startToken string, ttl time.Duration) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.claims[fp]; exists {
+		return false, nil
+	}
+	r.claims[fp] = startToken
+	return true, nil
+}
+
+func (r *memRegistry) ReleaseLiveStart(fp string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.claims, fp)
+	return nil
+}
+
+func (r *memRegistry) hasClaim(fp string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.claims[fp]
+	return ok
 }
 
 func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
@@ -1092,20 +1121,30 @@ func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
 		}
 	}
 
-	// 3. High-priority update push
+	// 3. High-priority update push with custom StaleAfter (e.g. active "All done" linger).
 	if err := apns.PushLive(context.Background(), epUpdate, LiveSummary{
 		Event:        LiveEventUpdate,
 		Working:      1,
 		Error:        1,
 		HighPriority: true,
+		StaleAfter:   90 * time.Second,
 	}); err != nil {
 		t.Fatalf("PushLive(update high): %v", err)
 	}
 	if gotHdr.Get("apns-priority") != "10" {
 		t.Fatalf("update high apns-priority = %q, want 10", gotHdr.Get("apns-priority"))
 	}
+	var updHighDoc map[string]any
+	if err := json.Unmarshal(gotBody, &updHighDoc); err != nil {
+		t.Fatal(err)
+	}
+	aps = updHighDoc["aps"].(map[string]any)
+	if int64(aps["stale-date"].(float64)) != now.Add(90*time.Second).Unix() {
+		t.Fatalf("update custom stale-date = %v, want %d", aps["stale-date"], now.Add(90*time.Second).Unix())
+	}
 
-	// 4. End push
+	// 4. End push uses a past dismissal-date so iOS dismisses immediately without
+	// leaving a 90s `.ended` ghost card on the Lock Screen.
 	if err := apns.PushLive(context.Background(), epUpdate, LiveSummary{
 		Event: LiveEventEnd,
 		Done:  1,
@@ -1120,8 +1159,9 @@ func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	aps = endDoc["aps"].(map[string]any)
-	if aps["event"] != "end" || int64(aps["dismissal-date"].(float64)) != now.Add(90*time.Second).Unix() {
-		t.Fatalf("end aps = %+v", aps)
+	wantDismissal := now.Add(-time.Hour).Unix()
+	if aps["event"] != "end" || int64(aps["dismissal-date"].(float64)) != wantDismissal {
+		t.Fatalf("end aps = %+v, want dismissal-date=%d", aps, wantDismissal)
 	}
 	for _, forbidden := range []string{"alert", "attributes", "attributes-type", "stale-date", "sound"} {
 		if _, has := aps[forbidden]; has {
@@ -1188,7 +1228,9 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 		sender.Close()
 	}
 
-	// 1. ErrBadToken on live_start clears ONLY LiveStartToken, keeping Token, LiveEnabled, and LiveUpdateToken.
+	// 1. ErrBadToken on live_start clears ONLY LiveStartToken, keeping Token, LiveEnabled, and LiveUpdateToken,
+	// and releases any live-start claim.
+	_, _ = reg.ClaimLiveStart(fp, "starttok01", time.Minute)
 	sendBadAndDrain("live_start", Endpoint{
 		FP: fp, Platform: "ios", Env: "prod", Token: "starttok01", TokenKind: TokenKindLiveStart, Room: "hazy-gecko-59",
 	}, LiveSummary{Event: LiveEventStart, Working: 1})
@@ -1199,8 +1241,13 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	if got.LiveStartToken != "" || got.LiveUpdateToken != "updatetok01" || got.Token != "devtoken01" || !got.LiveEnabled {
 		t.Fatalf("after live_start prune = %+v", got)
 	}
+	if reg.hasClaim(fp) {
+		t.Fatal("live_start ErrBadToken did not release live-start claim")
+	}
 
-	// 2. ErrBadToken on live_update clears ONLY LiveUpdateToken, keeping Token and LiveEnabled.
+	// 2. ErrBadToken on live_update clears ONLY LiveUpdateToken, keeping Token and LiveEnabled,
+	// and releases any live-start claim.
+	_, _ = reg.ClaimLiveStart(fp, "starttok01", time.Minute)
 	sendBadAndDrain("live_update", Endpoint{
 		FP: fp, Platform: "ios", Env: "prod", Token: "updatetok01", TokenKind: TokenKindLiveUpdate, Room: "hazy-gecko-59",
 	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
@@ -1211,12 +1258,16 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	if got.LiveUpdateToken != "" || got.Token != "devtoken01" || !got.LiveEnabled {
 		t.Fatalf("after live_update prune = %+v", got)
 	}
+	if reg.hasClaim(fp) {
+		t.Fatal("live_update ErrBadToken did not release live-start claim")
+	}
 
-	// 3. Stale token mismatch does NOT clear a newly rotated live token.
+	// 3. Stale token mismatch does NOT clear a newly rotated live token or its live-start claim.
 	got.LiveUpdateToken = "newupdatetok02"
 	if err := reg.PutPushEndpoint(got); err != nil {
 		t.Fatal(err)
 	}
+	_, _ = reg.ClaimLiveStart(fp, "starttok02", time.Minute)
 	sendBadAndDrain("stale live_update", Endpoint{
 		FP: fp, Platform: "ios", Env: "prod", Token: "oldupdatetok", TokenKind: TokenKindLiveUpdate, Room: "hazy-gecko-59",
 	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
@@ -1224,8 +1275,13 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	if err != nil || !ok || got.LiveUpdateToken != "newupdatetok02" {
 		t.Fatalf("stale live_update cleared rotated token: %+v (ok=%v err=%v)", got, ok, err)
 	}
+	if !reg.hasClaim(fp) {
+		t.Fatal("stale live_update unexpectedly released active live-start claim")
+	}
+	_ = reg.ReleaseLiveStart(fp)
 
-	// 4. ErrBadToken on TokenKindDevice (e.g. Android FCM PushLive) deletes the whole endpoint if unchanged.
+	// 4. ErrBadToken on TokenKindDevice (e.g. Android FCM PushLive) deletes the whole endpoint if unchanged
+	// and releases any live-start claim.
 	const androidFP = "SHA256:live-prune-android"
 	if err := reg.PutPushEndpoint(store.PushEndpoint{
 		FP:          androidFP,
@@ -1238,11 +1294,15 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	_, _ = reg.ClaimLiveStart(androidFP, "any", time.Minute)
 	sendBadAndDrain("android live", Endpoint{
 		FP: androidFP, Platform: "android", Env: "prod", Token: "fcm-tok-bad", TokenKind: TokenKindDevice, Room: "hazy-gecko-59",
 	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
 	if _, ok, err := reg.GetPushEndpoint(androidFP); err != nil || ok {
 		t.Fatalf("android endpoint still exists after device token ErrBadToken: ok=%v err=%v", ok, err)
+	}
+	if reg.hasClaim(androidFP) {
+		t.Fatal("device ErrBadToken did not release live-start claim")
 	}
 
 	// 5. Live rate bucket is isolated from alert and dismiss buckets.

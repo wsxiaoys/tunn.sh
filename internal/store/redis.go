@@ -28,6 +28,7 @@ import (
 //	tunn:key:<normalized key> the id of the room the key belongs to
 //	tunn:rooms                hash: room id → the room's revision
 //	tunn:push:<fp>            a paired app's PushEndpoint JSON (no TTL)
+//	tunn:push:live-start:<fp> cross-edge push-to-start claim (TTL)
 //	tunn:events               the pub/sub channel room.changed is published on
 //
 // Every mutation runs under WATCH on the room and key-index keys it reads and
@@ -50,10 +51,11 @@ type Redis struct {
 }
 
 const (
-	redisRoomPrefix = "tunn:room:"
-	redisKeyPrefix  = "tunn:key:"
-	redisRoomsKey   = "tunn:rooms"
-	redisPushPrefix = "tunn:push:"
+	redisRoomPrefix      = "tunn:room:"
+	redisKeyPrefix       = "tunn:key:"
+	redisRoomsKey        = "tunn:rooms"
+	redisPushPrefix      = "tunn:push:"
+	redisLiveStartPrefix = "tunn:push:live-start:"
 
 	// RedisEvents is the pub/sub channel the edges share; the store publishes
 	// EventRoomChanged on it, the mesh the node events.
@@ -70,9 +72,10 @@ const (
 // redisMaxAttempts times in a row.
 var errRedisContention = errors.New("store: redis: too many concurrent updates, try again")
 
-func redisRoomKey(id string) string { return redisRoomPrefix + id }
-func redisKeyKey(key string) string { return redisKeyPrefix + key }
-func redisPushKey(fp string) string { return redisPushPrefix + fp }
+func redisRoomKey(id string) string      { return redisRoomPrefix + id }
+func redisKeyKey(key string) string      { return redisKeyPrefix + key }
+func redisPushKey(fp string) string      { return redisPushPrefix + fp }
+func redisLiveStartKey(fp string) string { return redisLiveStartPrefix + fp }
 
 // OpenRedis connects to the Redis at url (redis:// or rediss://) and checks
 // that it answers. Its room.changed events name no edge, so every edge
@@ -685,9 +688,35 @@ func (s *Redis) GetPushEndpoint(fp string) (PushEndpoint, bool, error) {
 	return ep, true, nil
 }
 
-// DeletePushEndpoint removes the push endpoint for fp. It is idempotent.
+// DeletePushEndpoint removes the push endpoint and any in-flight live-start
+// claim for fp. It is idempotent.
 func (s *Redis) DeletePushEndpoint(fp string) error {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	return s.c.Del(ctx, redisPushKey(fp)).Err()
+	return s.c.Del(ctx, redisPushKey(fp), redisLiveStartKey(fp)).Err()
+}
+
+// ClaimLiveStart atomically claims the right to send an iOS ActivityKit
+// push-to-start for fp for ttl. Returns true if this edge won the claim.
+func (s *Redis) ClaimLiveStart(fp, startToken string, ttl time.Duration) (bool, error) {
+	if fp == "" || startToken == "" || ttl <= 0 {
+		return false, errors.New("store: invalid live start claim")
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	ok, err := s.c.SetNX(ctx, redisLiveStartKey(fp), startToken, ttl).Result()
+	if err != nil {
+		return false, unavailable(err)
+	}
+	return ok, nil
+}
+
+// ReleaseLiveStart removes any in-flight push-to-start claim for fp.
+func (s *Redis) ReleaseLiveStart(fp string) error {
+	if fp == "" {
+		return nil
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return s.c.Del(ctx, redisLiveStartKey(fp)).Err()
 }

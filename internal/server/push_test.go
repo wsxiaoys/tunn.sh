@@ -421,9 +421,30 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 		t.Fatal("HasLiveSubscriber = false after enable, want true")
 	}
 
-	// Upload update-token without repeating platform/env or start-token -> preserves start-token.
+	claimer := s.Mesh.Store.(store.LiveStartClaimer)
+	claimKey := "tunn:push:live-start:" + iosMem.Fingerprint()
+	seedClaim := func() {
+		t.Helper()
+		if ok, err := claimer.ClaimLiveStart(iosMem.Fingerprint(), "deadbeef01", time.Minute); err != nil || !ok {
+			t.Fatalf("seed ClaimLiveStart = (%v, %v)", ok, err)
+		}
+	}
+
+	// Re-sending the same start-token without update/clear keeps an active claim.
+	seedClaim()
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --start-token deadbeef01"); code != 0 || stderr != "" {
+		t.Fatalf("ios same start-token = code %d, stderr %q; want 0", code, stderr)
+	}
+	if !mr.Exists(claimKey) {
+		t.Fatal("same start-token unexpectedly released live-start claim")
+	}
+
+	// Upload update-token without repeating platform/env or start-token -> preserves start-token and releases live-start claim.
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --update-token CAFEBABE02"); code != 0 || stderr != "" {
 		t.Fatalf("ios push live update-token = code %d, stderr %q; want 0", code, stderr)
+	}
+	if mr.Exists(claimKey) {
+		t.Fatal("update-token upload did not release live-start claim")
 	}
 	ep = readEP(iosMem.Fingerprint())
 	if !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "cafebabe02" || ep.Platform != "ios" || ep.Env != "sandbox" {
@@ -439,18 +460,35 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 		t.Fatalf("push register wiped live fields: %+v", ep)
 	}
 
-	// Clear update-token while preserving start-token and LiveEnabled.
+	// Clear update-token while preserving start-token and LiveEnabled, and releases live-start claim.
+	seedClaim()
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --clear-update-token"); code != 0 || stderr != "" {
 		t.Fatalf("ios clear-update-token = code %d, stderr %q; want 0", code, stderr)
+	}
+	if mr.Exists(claimKey) {
+		t.Fatal("clear-update-token did not release live-start claim")
 	}
 	ep = readEP(iosMem.Fingerprint())
 	if !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "" {
 		t.Fatalf("after clear-update-token EP = %+v", ep)
 	}
 
-	// Disable iOS live clears LiveEnabled, LiveStartToken, LiveUpdateToken, while keeping device Token.
+	// Rotating start-token releases any prior live-start claim.
+	seedClaim()
+	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --start-token feedface09"); code != 0 || stderr != "" {
+		t.Fatalf("ios rotated start-token = code %d, stderr %q; want 0", code, stderr)
+	}
+	if mr.Exists(claimKey) {
+		t.Fatal("rotated start-token did not release live-start claim")
+	}
+
+	// Disable iOS live clears LiveEnabled, LiveStartToken, LiveUpdateToken, and live-start claim, while keeping device Token.
+	seedClaim()
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled false"); code != 0 || stderr != "" {
 		t.Fatalf("ios disable live = code %d, stderr %q; want 0", code, stderr)
+	}
+	if mr.Exists(claimKey) {
+		t.Fatal("push live --enabled false did not release live-start claim")
 	}
 	ep = readEP(iosMem.Fingerprint())
 	if ep.LiveEnabled || ep.LiveStartToken != "" || ep.LiveUpdateToken != "" || ep.Token != "0123456789abcdef" {

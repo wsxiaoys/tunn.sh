@@ -153,7 +153,7 @@ class LiveActivityController extends ChangeNotifier {
             _isPaired) {
           await _syncRelay(force: false);
           if (!_disposed && loadEpoch == _mutationEpoch) {
-            _syncRoomCounts();
+            _syncRoomCounts(force: true);
           }
         }
       }
@@ -412,7 +412,8 @@ class LiveActivityController extends ChangeNotifier {
       _lastSyncedCounts = counts;
       _wasActive = true;
       unawaited(_safeSyncLiveActivity(counts));
-    } else if (_wasActive) {
+    } else if (_wasActive ||
+        (_platform == 'ios' && force && _updateToken != null)) {
       _wasActive = false;
       _lastSyncedCounts = counts;
       unawaited(_safeEndLiveActivity(dismissImmediately: false));

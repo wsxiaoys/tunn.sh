@@ -52,6 +52,65 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(TunnLiveActivityDisplay.from(active).urgency, .blocked)
   }
 
+  func testLingerRemainingDelayCalculations() {
+    let now = Date(timeIntervalSince1970: 1_770_000_000)
+
+    // Already stale -> dismiss immediately (nil).
+    XCTAssertNil(
+      TunnLiveActivityLinger.remainingDelay(
+        staleDate: now.addingTimeInterval(60),
+        now: now,
+        isStale: true
+      )
+    )
+
+    // Past or exact staleDate -> dismiss immediately (nil).
+    XCTAssertNil(
+      TunnLiveActivityLinger.remainingDelay(
+        staleDate: now.addingTimeInterval(-1),
+        now: now,
+        isStale: false
+      )
+    )
+    XCTAssertNil(
+      TunnLiveActivityLinger.remainingDelay(
+        staleDate: now,
+        now: now,
+        isStale: false
+      )
+    )
+
+    // Nil staleDate -> full default linger interval.
+    XCTAssertEqual(
+      TunnLiveActivityLinger.remainingDelay(
+        staleDate: nil,
+        now: now,
+        isStale: false
+      ),
+      TunnLiveActivityLinger.defaultInterval
+    )
+
+    // Future staleDate within maxInterval -> exact remaining seconds.
+    XCTAssertEqual(
+      TunnLiveActivityLinger.remainingDelay(
+        staleDate: now.addingTimeInterval(35),
+        now: now,
+        isStale: false
+      ),
+      35
+    )
+
+    // Future staleDate beyond maxInterval -> capped at maxInterval.
+    XCTAssertEqual(
+      TunnLiveActivityLinger.remainingDelay(
+        staleDate: now.addingTimeInterval(900),
+        now: now,
+        isStale: false
+      ),
+      TunnLiveActivityLinger.defaultInterval
+    )
+  }
+
   #if canImport(ActivityKit) && os(iOS)
   @available(iOS 16.2, *)
   func testContentStateCodableMatchesApnsContract() throws {

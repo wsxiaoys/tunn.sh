@@ -247,3 +247,109 @@ func TestRedisPushEndpointLiveFieldsRoundTrip(t *testing.T) {
 		t.Fatalf("GetPushEndpoint live fields = %+v; want %+v", got, withLive)
 	}
 }
+
+func TestRedisLiveStartClaimerAndDeleteCleanup(t *testing.T) {
+	t.Parallel()
+	mr, s := newRedis(t)
+	claimer, ok := s.(LiveStartClaimer)
+	if !ok {
+		t.Fatal("Redis store does not implement LiveStartClaimer")
+	}
+	reg := s.(PushRegistry)
+
+	// Cache wrapping Redis also implements LiveStartClaimer.
+	if _, ok := Store(NewCache(s.(*Redis))).(LiveStartClaimer); !ok {
+		t.Fatal("Cache wrapping Redis must implement LiveStartClaimer")
+	}
+	// Local store does not implement LiveStartClaimer.
+	local, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := local.(LiveStartClaimer); ok {
+		t.Fatal("Local store must not implement LiveStartClaimer")
+	}
+
+	const fp = "SHA256:app-live-claim"
+	const startTok = "aabbccdd01"
+	const claimKey = "tunn:push:live-start:" + fp
+
+	// Validation rejects empty fp, empty startToken, or non-positive ttl.
+	for _, tc := range []struct {
+		fp, tok string
+		ttl     time.Duration
+	}{
+		{"", startTok, time.Minute},
+		{fp, "", time.Minute},
+		{fp, startTok, 0},
+		{fp, startTok, -time.Second},
+	} {
+		if ok, err := claimer.ClaimLiveStart(tc.fp, tc.tok, tc.ttl); err == nil || ok {
+			t.Fatalf("ClaimLiveStart(%q, %q, %v) = (%v, %v), want error", tc.fp, tc.tok, tc.ttl, ok, err)
+		}
+	}
+
+	// First claim succeeds and writes tunn:push:live-start:<fp> with TTL.
+	ok, err = claimer.ClaimLiveStart(fp, startTok, 2*time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("first ClaimLiveStart = (%v, %v), want (true, nil)", ok, err)
+	}
+	if val, err := mr.Get(claimKey); err != nil || val != startTok {
+		t.Fatalf("mr.Get(%q) = (%q, %v), want %q", claimKey, val, err, startTok)
+	}
+	if ttl := mr.TTL(claimKey); ttl <= 0 || ttl > 2*time.Minute {
+		t.Fatalf("TTL(%q) = %v, want (0, 2m]", claimKey, ttl)
+	}
+
+	// Second claim while active fails cleanly with (false, nil).
+	ok, err = claimer.ClaimLiveStart(fp, startTok, 2*time.Minute)
+	if err != nil || ok {
+		t.Fatalf("second ClaimLiveStart = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// ReleaseLiveStart removes the key and allows immediate re-claim.
+	if err := claimer.ReleaseLiveStart(""); err != nil {
+		t.Fatalf("ReleaseLiveStart empty: %v", err)
+	}
+	if err := claimer.ReleaseLiveStart(fp); err != nil {
+		t.Fatalf("ReleaseLiveStart: %v", err)
+	}
+	if mr.Exists(claimKey) {
+		t.Fatalf("key %q still exists after ReleaseLiveStart", claimKey)
+	}
+	ok, err = claimer.ClaimLiveStart(fp, startTok, 30*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("ClaimLiveStart after release = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Expiry allows a fresh claim.
+	mr.FastForward(31 * time.Second)
+	ok, err = claimer.ClaimLiveStart(fp, startTok, 2*time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("ClaimLiveStart after TTL expiry = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// DeletePushEndpoint cleans up BOTH tunn:push:<fp> and tunn:push:live-start:<fp>.
+	if err := reg.PutPushEndpoint(PushEndpoint{
+		FP:             fp,
+		RoomID:         "room-1",
+		Platform:       "ios",
+		Env:            "prod",
+		Token:          "devtok",
+		LiveEnabled:    true,
+		LiveStartToken: startTok,
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !mr.Exists("tunn:push:"+fp) || !mr.Exists(claimKey) {
+		t.Fatal("expected both push endpoint and live-start claim keys before DeletePushEndpoint")
+	}
+	if err := reg.DeletePushEndpoint(fp); err != nil {
+		t.Fatalf("DeletePushEndpoint: %v", err)
+	}
+	if mr.Exists("tunn:push:"+fp) || mr.Exists(claimKey) {
+		t.Fatalf("DeletePushEndpoint left keys behind: push=%v claim=%v",
+			mr.Exists("tunn:push:"+fp), mr.Exists(claimKey))
+	}
+}

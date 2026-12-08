@@ -129,7 +129,8 @@ func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 	})
 	t.Cleanup(m.Push.Close)
 	coord := push.NewLiveCoordinator(m.Store, m.Push, m.RoomAgentCounts, push.LiveOptions{
-		Debounce: 25 * time.Millisecond,
+		Debounce:  25 * time.Millisecond,
+		EndLinger: 40 * time.Millisecond,
 	})
 	m.SetLiveObserver(coord)
 	t.Cleanup(coord.Close)
@@ -332,16 +333,23 @@ func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 		t.Fatalf("unexpected Android drop-to-node2 update: %+v", andRec)
 	}
 
-	// Disconnect node2 -> room sum drops to 0 active -> `end` with Done=1.
+	// Disconnect node2 -> room sum drops to 0 active -> iOS lingers active with
+	// Done=1 then receives `end` after EndLinger; Android receives `end` immediately.
 	fn2.sess.Close()
 	iosRec = recvLive(t, iosProv.liveCh)
 	if iosRec.ep.Token != "iosupd01" || iosRec.ep.TokenKind != push.TokenKindLiveUpdate ||
-		iosRec.summary.Event != push.LiveEventEnd || iosRec.summary.Done != 1 {
-		t.Fatalf("unexpected iOS end on disconnect: %+v", iosRec)
+		iosRec.summary.Event != push.LiveEventUpdate || iosRec.summary.Done != 1 ||
+		iosRec.summary.StaleAfter != 40*time.Millisecond {
+		t.Fatalf("unexpected iOS linger update on disconnect: %+v", iosRec)
 	}
 	andRec = recvLive(t, androidProv.liveCh)
 	if andRec.ep.Token != "fcm-live-01" || andRec.summary.Event != push.LiveEventEnd || andRec.summary.Done != 1 {
 		t.Fatalf("unexpected Android end on disconnect: %+v", andRec)
+	}
+	iosRec = recvLive(t, iosProv.liveCh)
+	if iosRec.ep.Token != "iosupd01" || iosRec.ep.TokenKind != push.TokenKindLiveUpdate ||
+		iosRec.summary.Event != push.LiveEventEnd || iosRec.summary.Done != 1 {
+		t.Fatalf("unexpected iOS end after linger on disconnect: %+v", iosRec)
 	}
 
 	// Subsequent flush while still 0 active must NOT spam `end`.

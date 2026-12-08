@@ -576,6 +576,72 @@ void main() {
       ]);
     });
 
+    test('handleForegroundResume cleans up orphaned iOS activity when idle with updateToken', () async {
+      // Room is already idle (no active agents) before foreground resume.
+      roomClient.room = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.done)],
+          ),
+        ],
+      );
+      await roomController.init();
+      await controller.load();
+      await controller.setEnabled(true);
+
+      // 1. iOS idle with _updateToken == null -> does NOT call endLiveActivity.
+      pushService.endedLiveActivities.clear();
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, isEmpty);
+
+      // 2. iOS idle with _updateToken != null (e.g. background push-to-start) ->
+      // calls endLiveActivity(dismissImmediately: false) on foreground resume.
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.update,
+          token: 'cc33dd44',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      pushService.endedLiveActivities.clear();
+
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, [false]);
+
+      // 3. Android idle -> never calls endLiveActivity on foreground resume when not previously active.
+      final androidPush = FakePushService(
+        status: const PushStatus(
+          status: PushAuthorizationStatus.authorized,
+          platform: 'android',
+        ),
+      );
+      final androidController = LiveActivityController(
+        pushService: androidPush,
+        relayClient: relayClient,
+        roomController: roomController,
+        kvStore: MemoryKvStore(),
+      );
+      addTearDown(() {
+        androidController.dispose();
+        androidPush.dispose();
+      });
+
+      await androidController.load();
+      await androidController.setEnabled(true);
+      androidPush.endedLiveActivities.clear();
+
+      await androidController.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(androidPush.endedLiveActivities, isEmpty);
+    });
+
     test('serializes concurrent relay sync when update token arrives during foreground clearUpdateToken', () async {
       final startedCmds = <String>[];
       final completedCmds = <String>[];
