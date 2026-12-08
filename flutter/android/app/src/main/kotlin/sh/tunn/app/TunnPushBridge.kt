@@ -145,6 +145,12 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
     // MARK: - TunnPushHostApi
 
     override suspend fun requestPermission(): BridgePushPermissionResult {
+        if (binaryMessenger == null || activity.isFinishing || activity.isDestroyed) {
+            return BridgePushPermissionResult(
+                granted = false,
+                status = BridgePushAuthorizationStatus.UNKNOWN,
+            )
+        }
         if (!isFirebaseConfigured(appContext)) {
             return BridgePushPermissionResult(
                 granted = false,
@@ -349,6 +355,9 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
     }
 
     override suspend fun openSettings(): Boolean {
+        if (binaryMessenger == null || activity.isFinishing || activity.isDestroyed) {
+            return false
+        }
         return try {
             val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
@@ -466,15 +475,17 @@ class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
     }
 
     private fun emitToken(token: String) {
-        val api = flutterApi ?: return
-        val scope = bridgeScope ?: return
-        val event = BridgePushTokenEvent(
-            token = token,
-            env = PUSH_ENV,
-            platform = PLATFORM,
-        )
-        scope.launch {
-            runCatching { api.onToken(event) }
+        mainHandler.post {
+            val api = flutterApi ?: return@post
+            val scope = bridgeScope ?: return@post
+            val event = BridgePushTokenEvent(
+                token = token,
+                env = PUSH_ENV,
+                platform = PLATFORM,
+            )
+            scope.launch {
+                runCatching { api.onToken(event) }
+            }
         }
     }
 

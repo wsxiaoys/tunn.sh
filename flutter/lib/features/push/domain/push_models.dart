@@ -4,8 +4,8 @@ import 'package:flutter/foundation.dart';
 
 export 'package:conduit/core/domain/delivered_push_alert.dart';
 
-/// Notification authorization status reported by `sh.tunn/push` (iOS APNs and
-/// Android FCM).
+/// Notification authorization status reported by `TunnPushHostApi` (iOS APNs
+/// and Android FCM).
 enum PushAuthorizationStatus {
   notDetermined,
   denied,
@@ -20,7 +20,7 @@ enum PushAuthorizationStatus {
       this == PushAuthorizationStatus.ephemeral;
 }
 
-/// Snapshot returned by `sh.tunn/push` `getStatus()`.
+/// Snapshot returned by `TunnPushHostApi.getStatus()`.
 @immutable
 class PushStatus {
   const PushStatus({
@@ -45,7 +45,7 @@ class PushStatus {
   final String? token;
 }
 
-/// Result returned by `sh.tunn/push` `requestPermission()`.
+/// Result returned by `TunnPushHostApi.requestPermission()`.
 @immutable
 class PushPermissionResult {
   const PushPermissionResult({
@@ -57,8 +57,8 @@ class PushPermissionResult {
   final PushAuthorizationStatus status;
 }
 
-/// Push device token delivery from `sh.tunn/push` `onToken` (APNs on iOS, FCM
-/// on Android).
+/// Push device token delivery from `TunnPushFlutterApi.onToken` (APNs on iOS,
+/// FCM on Android).
 @immutable
 class PushTokenEvent {
   const PushTokenEvent({
@@ -126,8 +126,8 @@ class PushTapPayload {
   int get hashCode => Object.hash(node, tab, state, since, snippet, room, id);
 }
 
-/// Verified alert dismissal delivered by `sh.tunn/push` `onAlertDismiss` or
-/// `drainDismissedAlerts()`.
+/// Verified alert dismissal delivered by `TunnPushFlutterApi.onAlertDismiss` or
+/// `TunnPushHostApi.drainDismissedAlerts()`.
 @immutable
 class PushAlertDismissEvent {
   const PushAlertDismissEvent({
