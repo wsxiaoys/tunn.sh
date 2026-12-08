@@ -650,11 +650,11 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 			if !wantV6 || stunPC == nil {
 				return nil, nil, true
 			}
-			_, _, v6addr, _ = stun.ResolveDual(primary, secondary, true)
+			v6addr = stun.ResolveV6(primary, secondary)
 			if v6addr == nil {
 				return nil, nil, true
 			}
-			sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
+			sctx, cancel := context.WithTimeout(ctx, v6CacheStunTimeout)
 			defer cancel()
 			res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
 			if err != nil {
@@ -665,11 +665,11 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 			if !wantV6 || stunPC == nil {
 				return nil, nil, false
 			}
-			_, _, v6addr, _ = stun.ResolveDual(primary, secondary, true)
+			v6addr = stun.ResolveV6(primary, secondary)
 			if v6addr == nil {
 				return nil, nil, false
 			}
-			sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
+			sctx, cancel := context.WithTimeout(ctx, v6CacheStunTimeout)
 			defer cancel()
 			res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
 			if err != nil {

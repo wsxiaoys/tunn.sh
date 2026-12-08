@@ -199,6 +199,9 @@ func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr)
 			return netip.AddrPort{}, 0, fmt.Errorf("%w to %s: %v", ErrWrite, server, err)
 		}
 		deadline := time.Now().Add(c.timeout)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+			deadline = dl
+		}
 		if err := pc.SetReadDeadline(deadline); err != nil {
 			return netip.AddrPort{}, 0, err
 		}
@@ -537,6 +540,21 @@ func classifySingleFailure(err error) (NATResult, error) {
 	return NATResult{Class: class}, nil
 }
 
+// ResolveV6 resolves an IPv6 ("udp6") STUN server address from primary,
+// falling back to secondary when primary has no AAAA record. Returns nil when
+// neither resolves to an IPv6 address.
+func ResolveV6(primary, secondary string) *net.UDPAddr {
+	if a, err := net.ResolveUDPAddr("udp6", primary); err == nil && a != nil {
+		return a
+	}
+	if secondary != "" && secondary != "off" {
+		if a, err := net.ResolveUDPAddr("udp6", secondary); err == nil && a != nil {
+			return a
+		}
+	}
+	return nil
+}
+
 // ResolveDual resolves STUN server addresses by address family concurrently:
 // v4Primary and (when configured) v4Secondary over "udp4", and — only when
 // wantV6 is true — v6Server over "udp6" (trying primary first and falling back
@@ -547,7 +565,6 @@ func ResolveDual(primary, secondary string, wantV6 bool) (v4Primary, v4Secondary
 	var (
 		wg   sync.WaitGroup
 		err4 error
-		err6 error
 	)
 	wg.Add(1)
 	go func() {
@@ -565,10 +582,7 @@ func ResolveDual(primary, secondary string, wantV6 bool) (v4Primary, v4Secondary
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			v6Server, err6 = net.ResolveUDPAddr("udp6", primary)
-			if v6Server == nil && hasSec {
-				v6Server, err6 = net.ResolveUDPAddr("udp6", secondary)
-			}
+			v6Server = ResolveV6(primary, secondary)
 		}()
 	}
 	wg.Wait()
@@ -576,7 +590,7 @@ func ResolveDual(primary, secondary string, wantV6 bool) (v4Primary, v4Secondary
 		if err4 != nil {
 			return nil, nil, nil, err4
 		}
-		return nil, nil, nil, err6
+		return nil, nil, nil, fmt.Errorf("stun: failed to resolve %q", primary)
 	}
 	return v4Primary, v4Secondary, v6Server, nil
 }
@@ -706,6 +720,10 @@ func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4S
 
 	if !hasSecondary {
 		if first.err != nil {
+			if out.V6.IsValid() && errors.Is(first.err, context.DeadlineExceeded) {
+				out.V4 = NATResult{Class: NATStunTimeout}
+				return out, nil
+			}
 			v4, err := classifySingleFailure(first.err)
 			if err != nil {
 				return DualNATResult{}, err
@@ -729,11 +747,19 @@ func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4S
 	case second.err == nil:
 		out.V4 = NATResult{Class: NATUnknown, Mapped: second.mapped, RTT: second.rtt}
 	default:
-		if errors.Is(first.err, context.Canceled) || errors.Is(first.err, context.DeadlineExceeded) {
+		if errors.Is(first.err, context.Canceled) {
 			return DualNATResult{}, first.err
 		}
-		if errors.Is(second.err, context.Canceled) || errors.Is(second.err, context.DeadlineExceeded) {
+		if errors.Is(second.err, context.Canceled) {
 			return DualNATResult{}, second.err
+		}
+		if !out.V6.IsValid() {
+			if errors.Is(first.err, context.DeadlineExceeded) {
+				return DualNATResult{}, first.err
+			}
+			if errors.Is(second.err, context.DeadlineExceeded) {
+				return DualNATResult{}, second.err
+			}
 		}
 		class := NATStunTimeout
 		if errors.Is(first.err, ErrWrite) || errors.Is(second.err, ErrWrite) {

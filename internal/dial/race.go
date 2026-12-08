@@ -112,6 +112,8 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 			for _, c := range orderCandidates(wan) {
 				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, seq)
 			}
+		}
+		if wanUsable || len(wanDirect) > 0 {
 			if !sleepCtx(ctx, r.wanWindow()) {
 				return
 			}

@@ -683,6 +683,126 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 	}
 }
 
+// TestRelayFirstIPv6Carryover verifies that in relayFirstRace, when the relay
+// wins first while a slower global IPv6 wanDirect probe is still in flight
+// (e.g. IPv4 symmetric NAT on both ends with ~240ms IPv6 RTT), directTrack
+// keeps running under directCtx, delivers the IPv6 winner on carry, and
+// seamlessly swaps the live resumed session onto "direct-wan" without waiting
+// for the background upgrade loop.
+func TestRelayFirstIPv6Carryover(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+	w := natlab.New(45)
+	key := testHostKey(t)
+
+	// 15ms one-way latency (30ms RTT): slow enough that the instant net.Pipe
+	// relay wins the initial race, yet under DirectRTTMargin (50ms) so
+	// acceptUpgrade admits the carryover swap onto direct-wan.
+	imp := natlab.Impairment{Latency: 15 * time.Millisecond}
+	callerEP := w.Add("caller-5g", natlab.Symmetric)
+	callerEP.EnableIPv6(false)
+	callerEP.SetImpairment(imp)
+	defer callerEP.Close()
+
+	nodeEP := w.Add("node-v6", natlab.Symmetric)
+	nodeV6 := nodeEP.EnableIPv6(false)
+	nodeEP.SetImpairment(imp)
+	defer nodeEP.Close()
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+
+	var (
+		mu         sync.Mutex
+		routeKinds []string
+	)
+	carriedCh := make(chan struct{}, 1)
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart:          50 * time.Millisecond,
+			CarryoverTimeout:   3 * time.Second,
+			CarryoverSwapDelay: -1, // swap immediately once Ready + carry settles
+			UpgradeDelay:       30 * time.Second,
+			OnRoute: func(rt Route) {
+				mu.Lock()
+				routeKinds = append(routeKinds, rt.Kind)
+				mu.Unlock()
+				if rt.Kind == "direct-wan" {
+					select {
+					case carriedCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{
+					wan:     false, // IPv4 symmetric NAT disables IPv4 srflx punching
+					resume:  true,
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands: []proto.Candidate{
+						candOf("host", nodeEP.PrivateAddr()),
+						candOf("host", nodeV6),
+					},
+				}, nil
+			},
+			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+				c, srv := net.Pipe()
+				go func() { _ = mgr.Serve(softClose{srv}) }()
+				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
+			},
+		})
+	}()
+
+	if _, err := pw.Write([]byte("before\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before\n"), 5*time.Second) {
+		t.Fatalf("no echo on initial relay leg; got %q", out.String())
+	}
+
+	select {
+	case <-carriedCh:
+	case <-time.After(10 * time.Second):
+		mu.Lock()
+		seen := append([]string(nil), routeKinds...)
+		mu.Unlock()
+		t.Fatalf("IPv6 wanDirect carryover did not swap onto direct-wan; routes seen: %v", seen)
+	}
+
+	mu.Lock()
+	firstKind := ""
+	if len(routeKinds) > 0 {
+		firstKind = routeKinds[0]
+	}
+	mu.Unlock()
+	if firstKind != "relay" {
+		t.Fatalf("initial route = %q, want %q before carryover swap", firstKind, "relay")
+	}
+
+	if _, err := pw.Write([]byte("after\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before\nafter\n"), 5*time.Second) {
+		t.Fatalf("no echo after IPv6 carryover swap; got %q", out.String())
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1 (carryover swap, not fresh session)", n)
+	}
+	cancel()
+	<-done
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 // stunRunnerOn wires a runner's STUN client onto a natlab endpoint, so
