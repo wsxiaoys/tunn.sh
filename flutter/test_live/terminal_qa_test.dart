@@ -3483,23 +3483,25 @@ void main() {
         );
 
         // Open TWO TerminalSessionController instances concurrently to the SAME
-        // qa-node and SAME muxer.
+        // qa-node and SAME muxer, assigning each handle as soon as it resolves
+        // so finally always closes both even if the other fails.
         final openA = _QaSessionHarness.open(
           env,
           scenario: 'dual-client-same-muxer-A',
-        );
+        ).then((h) => harnessA = h);
         final openB = _QaSessionHarness.open(
           env,
           scenario: 'dual-client-same-muxer-B',
-        );
+        ).then((h) => harnessB = h);
         final results = await Future.wait<_QaSessionHarness>([openA, openB]);
-        harnessA = results[0];
-        harnessB = results[1];
-        final sessionA = harnessA.session;
-        final sessionB = harnessB.session;
-        final log = harnessA.log;
+        final hA = results[0];
+        final hB = results[1];
+        final sessionA = hA.session;
+        final sessionB = hB.session;
+        final log = hA.log;
 
         final tabAId = (sessionA.activeTab ?? sessionA.tabs.first).id;
+        final initialTabCount = sessionA.tabs.length;
 
         // harnessA creates a new tab and echoes a marker.
         expect(
@@ -3509,7 +3511,7 @@ void main() {
         );
         await _waitUntil(
           () =>
-              sessionA.tabs.length == 2 &&
+              sessionA.tabs.length == initialTabCount + 1 &&
               sessionA.activeTab != null &&
               sessionA.activeTab!.id != tabAId &&
               !TerminalSessionController.isPendingTabId(sessionA.activeTab!.id),
@@ -3526,13 +3528,13 @@ void main() {
           description: 'DUAL_A_TAB2_OK on harnessA',
         );
 
-        // harnessB must converge to tab count == 2.
+        // harnessB must converge to the new tab count and observe tabBId.
         await _waitUntil(
           () =>
-              sessionB.tabs.length == 2 &&
+              sessionB.tabs.length == initialTabCount + 1 &&
               sessionB.tabs.any((t) => t.id == tabBId),
           timeout: const Duration(seconds: 15),
-          description: 'harnessB converged to 2 tabs',
+          description: 'harnessB converged to new tab count',
         );
 
         // Inject a UDP roam on qa-node and verify BOTH clients stay connected
@@ -3587,20 +3589,20 @@ void main() {
         log.log(
           'summary',
           '[dual-client-same-muxer] A(route=${sessionA.tunnelRoute?.kind}, '
-              'disconnects=${harnessA.disconnectCount}, tabs=${sessionA.tabs.length}) '
+              'disconnects=${hA.disconnectCount}, tabs=${sessionA.tabs.length}) '
               'B(route=${sessionB.tunnelRoute?.kind}, '
-              'disconnects=${harnessB.disconnectCount}, tabs=${sessionB.tabs.length})',
+              'disconnects=${hB.disconnectCount}, tabs=${sessionB.tabs.length})',
           extra: {
             'scenario': 'dual-client-same-muxer',
             'a_route': sessionA.tunnelRoute?.kind,
             'b_route': sessionB.tunnelRoute?.kind,
-            'a_disconnects': harnessA.disconnectCount,
-            'b_disconnects': harnessB.disconnectCount,
+            'a_disconnects': hA.disconnectCount,
+            'b_disconnects': hB.disconnectCount,
           },
         );
 
-        expect(harnessA.disconnectCount, 0);
-        expect(harnessB.disconnectCount, 0);
+        expect(hA.disconnectCount, 0);
+        expect(hB.disconnectCount, 0);
         expect(sessionA.isConnected, isTrue);
         expect(sessionB.isConnected, isTrue);
         expect(sessionA.isCtrlDegraded, isFalse);
@@ -3614,21 +3616,23 @@ void main() {
           isTrue,
         );
       } on Object catch (err) {
-        if (harnessA != null) {
-          harnessA.log.dumpVt(
+        final failedA = harnessA;
+        if (failedA != null) {
+          failedA.log.dumpVt(
             'FAIL_dual-client-same-muxer_A',
-            harnessA.session.terminal,
+            failedA.session.terminal,
           );
-          harnessA.log.log(
+          failedA.log.log(
             'assert_fail',
             '[dual-client-same-muxer] $err',
             extra: {'scenario': 'dual-client-same-muxer'},
           );
         }
-        if (harnessB != null) {
-          harnessB.log.dumpVt(
+        final failedB = harnessB;
+        if (failedB != null) {
+          failedB.log.dumpVt(
             'FAIL_dual-client-same-muxer_B',
-            harnessB.session.terminal,
+            failedB.session.terminal,
           );
         }
         rethrow;
@@ -3638,12 +3642,14 @@ void main() {
           tcpProfile: baseProfile,
           restoreSlowUdp: baseProfile == 'slow',
         );
-        if (harnessA != null) {
-          await harnessA.cleanupTabIfPresent(tabBId);
-          await harnessA.close();
+        final closeA = harnessA;
+        if (closeA != null) {
+          await closeA.cleanupTabIfPresent(tabBId);
+          await closeA.close();
         }
-        if (harnessB != null) {
-          await harnessB.close();
+        final closeB = harnessB;
+        if (closeB != null) {
+          await closeB.close();
         }
       }
     }, timeout: const Timeout(Duration(minutes: 2)));
