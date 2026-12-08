@@ -26,6 +26,7 @@ import (
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/stun"
@@ -681,9 +682,11 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		})
 	}
 	// The agent skill comes from the server in the welcome and is refreshed
-	// on every connect, so it always matches the room (M12).
-	if err := installSkill(w.Skill); err != nil {
-		fmt.Fprintf(cfg.Log, "tunn.sh: skill: %v\n", err)
+	// on every connect when enabled in prefs, so it always matches the room (M12).
+	if p, _ := prefs.Load(cfg.DataDir); p.Skill {
+		if err := installSkill(w.Skill); err != nil {
+			fmt.Fprintf(cfg.Log, "tunn.sh: skill: %v\n", err)
+		}
 	}
 
 	verb := "connected to"
@@ -768,7 +771,8 @@ func eligible(cfg Config) bool {
 // are left alone — only when the server names a different build, and never when
 // it names the build this node just left (isUpgradeLeft).
 func upgradeAvailable(cfg Config, build string) bool {
-	return build != "" && build != cfg.hooks.build() && eligible(cfg) && !isUpgradeLeft(cfg, build)
+	p, _ := prefs.Load(cfg.DataDir)
+	return p.AutoUpdate && build != "" && build != cfg.hooks.build() && eligible(cfg) && !isUpgradeLeft(cfg, build)
 }
 
 // upgradeLeftPath records the build this node last upgraded away from, so it

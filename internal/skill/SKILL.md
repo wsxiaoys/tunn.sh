@@ -48,7 +48,7 @@ rsync -az ./dir/ <name>.tunn:~/work/dir/
 
 The `<name>.tunn` target resolves through the ssh config block
 (`Host *.tunn` → `ProxyCommand` / `ProxyJump tunn.sh`): a node's `connect` installs it, and
-on any other machine install it once with `ssh tunn.sh ssh-config | sh`. This
+on any other machine install it once with `ssh tunn.sh install | sh`. This
 skill is served by the room the same way; refresh it with
 `ssh tunn.sh skill | sh`.
 

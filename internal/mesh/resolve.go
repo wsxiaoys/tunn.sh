@@ -40,7 +40,7 @@ func Reachable(r store.Room, caller store.Member) []store.Member {
 // TargetSuffix is the documented, one-token target suffix `ssh <name>.tunn`,
 // which resolves through the managed ssh config block (`Host *.tunn` →
 // `ProxyCommand` / `ProxyJump tunn.sh`) that `connect` installs, or
-// `ssh tunn.sh ssh-config | sh` on any other machine. The agent skill is
+// `ssh tunn.sh install | sh` on any other machine. The agent skill is
 // served the same way, with `ssh tunn.sh skill | sh`.
 const TargetSuffix = naming.TargetSuffix
 

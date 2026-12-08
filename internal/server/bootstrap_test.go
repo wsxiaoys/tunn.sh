@@ -80,7 +80,7 @@ func TestBootstrapScript(t *testing.T) {
 	// effort, exporting TUNN_CACHE and the FULL relay (host:port — not just the
 	// host), so the first caller resolve/punch is fast and reaches a non-22
 	// relay.
-	dial := dialSnippet(ParsePublic("example.com:2222"), cs)
+	dial := installSnippet(ParsePublic("example.com:2222"), cs)
 	warm := `_signal --relay 'example.com:2222' --warm`
 	for _, tc := range []struct{ name, script, want string }{
 		{"bootstrapper", s, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" ` + warm},
@@ -90,7 +90,7 @@ func TestBootstrapScript(t *testing.T) {
 			t.Errorf("%s does not pre-warm the signal stream:\nwant %q\n%s", tc.name, tc.want, tc.script)
 		}
 	}
-	for _, script := range []string{dial, dialSnippet(ParsePublic("tunn.sh"), newClientSet())} {
+	for _, script := range []string{dial, installSnippet(ParsePublic("tunn.sh"), newClientSet())} {
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("dial installer sh -n: %v\n%s\n%s", err, out, script)
 		}
@@ -373,7 +373,7 @@ func TestClientLink(t *testing.T) {
 	}
 }
 
-func TestDialSnippetPS1(t *testing.T) {
+func TestInstallSnippetPS1(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	amd64Bin := filepath.Join(dir, "tunn-windows-amd64.exe")
@@ -389,7 +389,7 @@ func TestDialSnippetPS1(t *testing.T) {
 	cs.add("windows/arm64", arm64Bin)
 	cs.add("linux/amd64", linuxBin)
 
-	s := dialSnippetPS1(ParsePublic("example.com:2222"), cs)
+	s := installSnippetPS1(ParsePublic("example.com:2222"), cs)
 	for _, want := range []string{
 		"\n& {\n",
 		"$ErrorActionPreference = 'Stop'",
@@ -410,18 +410,17 @@ func TestDialSnippetPS1(t *testing.T) {
 		"Move-Item -LiteralPath $bak -Destination $bin -Force",
 		"[Environment]::GetEnvironmentVariable('Path', 'User')",
 		"[Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')",
-		"& $bin _install-ssh-config --relay 'example.com' --port '2222'",
-		"& $bin _signal --relay 'example.com:2222' --warm",
+		"& $bin install --relay 'example.com:2222'",
 		"ProxyJump example.com",
 		"[Text.UTF8Encoding]::new($false)",
 		"\n'@\n",
 	} {
 		if !strings.Contains(s, want) {
-			t.Errorf("dialSnippetPS1 missing %q:\n%s", want, s)
+			t.Errorf("installSnippetPS1 missing %q:\n%s", want, s)
 		}
 	}
 	if !strings.HasSuffix(s, "\n}\n") {
-		t.Errorf("dialSnippetPS1 must end with closing scriptblock:\n%s", s)
+		t.Errorf("installSnippetPS1 must end with closing scriptblock:\n%s", s)
 	}
 	if strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
 		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)

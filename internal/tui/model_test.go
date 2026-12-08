@@ -162,7 +162,7 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 			// full commands are only asserted where they fit.
 			if w > frameMinW+4 {
 				for _, want := range []string{
-					"install config ssh tunn.sh ssh-config | sh",
+					"install config ssh tunn.sh install | sh",
 					"log in ssh <name>.tunn", "run a command ssh <name>.tunn '<cmd>'",
 					"copy files scp file <name>.tunn:~/",
 					"connect a node ssh tunn.sh connect | sh",

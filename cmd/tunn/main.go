@@ -16,7 +16,8 @@
 // and the managed ssh block are kept, so a later `connect` preserves the
 // identity).
 //
-//	ssh tunn.sh ssh-config | sh      # writes the ProxyCommand (dial) block
+//	ssh tunn.sh install | sh         # installs tunn, ssh config, and agent skill
+//	<tunn> install [--relay tunn.sh]
 //	<tunn> dial [--relay tunn.sh] <target> [port]
 //	<tunn> daemon [--relay tunn.sh] [--shell '<cmd>']
 //	<tunn> web on [--port 22879] [--relay tunn.sh]   # caller browser proxy + system PAC
@@ -71,6 +72,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "connect":
 		return runConnect(args[1:], stderr)
+	case "install":
+		return runInstall(args[1:], stderr)
 	case "daemon":
 		return runDaemon(args[1:], stderr)
 	case "dial":
@@ -85,8 +88,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSync(args[1:], stderr)
 	case "_refresh-ssh-config":
 		return runRefreshSSHConfig(args[1:], stderr)
-	case "_install-ssh-config":
-		return runInstallSSHConfig(args[1:], stderr)
 	case "netcheck":
 		return runNetcheck(args[1:], stdout, stderr)
 	case "ping":
@@ -113,6 +114,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 // so it is always shown as optional.
 const (
 	usageConnect    = "tunn connect [--relay <host[:port]>] [--peer-relay=false] [--shell '<cmd>']"
+	usageInstall    = "tunn install [--relay <host[:port]>]"
 	usageDaemon     = "tunn daemon [--relay <host[:port]>] [--peer-relay=false] [--shell '<cmd>']"
 	usageDial       = "tunn dial [--relay <host[:port]>] <target> [port]"
 	usageStatus     = "tunn status [--json]"
@@ -126,7 +128,6 @@ const (
 
 	usageSync             = "tunn _sync [--relay <host[:port]>] [--cache <dir>] [--state <dir>]"
 	usageRefreshSSHConfig = "tunn _refresh-ssh-config [--relay <host[:port]>]"
-	usageInstallSSHConfig = "tunn _install-ssh-config [--relay <host>] [--port <port>] [--dial=true|false]"
 	usageSSH443           = "tunn _ssh443 [-i identity]... <ws|wss>://host[:port]"
 	usageSignal           = "tunn _signal [--relay <host[:port]>] [--sock <path>] [--idle <dur>] [--warm]"
 	usageWebInternal      = "tunn _web [--port 22879] [--relay <host[:port]>] [--log <path>]"
@@ -136,7 +137,7 @@ const (
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "usage:")
 	for _, line := range []string{
-		usageConnect, usageDaemon, usageDial, usageStatus, usageLogs,
+		usageConnect, usageInstall, usageDaemon, usageDial, usageStatus, usageLogs,
 		usageDisconnect, usageNetcheck, usagePing, usageWebOn, usageWebOff,
 		usageVersion,
 	} {

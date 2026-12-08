@@ -26,7 +26,7 @@ ssh tunn.sh info
 ssh -J tunn.sh <node>
 
 # or install the dialer (managed ssh config) to punch directly over QUIC
-ssh tunn.sh ssh-config | sh
+ssh tunn.sh install | sh
 ssh <node>.tunn
 ```
 
@@ -34,7 +34,7 @@ On **Windows (PowerShell)** — [Windows Terminal](https://aka.ms/terminal) reco
 
 ```powershell
 # install tunn.exe dialer and managed ~/.ssh/config (or add --dial=false for relay-only)
-ssh tunn.sh ssh-config --ps1 | Out-String | iex
+ssh tunn.sh install --ps1 | Out-String | iex
 ssh <node>.tunn
 
 # optional: install the coding agent skill

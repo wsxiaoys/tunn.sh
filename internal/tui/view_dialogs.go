@@ -147,7 +147,7 @@ func (m Model) helpView(W int) string {
 	// A rule under the installer, so the one-time setup reads as the preamble.
 	// Exactly bodyH lines: clipHeight drops the tail otherwise.
 	return strings.Join([]string{
-		row("install config", cmd(m.sshCmd+" ssh-config | sh")),
+		row("install config", cmd(m.sshCmd+" install | sh")),
 		t.Border.Render(strings.Repeat("─", W)),
 		row("log in", cmd("ssh <name>.tunn")),
 		row("run a command", cmd("ssh <name>.tunn '<cmd>'")),

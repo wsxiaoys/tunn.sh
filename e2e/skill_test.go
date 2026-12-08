@@ -285,9 +285,9 @@ Host *
 	}
 
 	// Install the block with the served snippet, run by the caller's shell.
-	r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh ssh-config | sh")
-	if r.code != 0 || !strings.Contains(r.stderr, "installed the ssh config block") {
-		t.Fatalf("ssh-config install: %+v", r)
+	r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh install | sh")
+	if r.code != 0 || !strings.Contains(r.stderr, "installed tunn") {
+		t.Fatalf("install: %+v", r)
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)

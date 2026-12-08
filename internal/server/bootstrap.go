@@ -191,7 +191,7 @@ const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client
 
 // clientLink is the POSIX sh fragment that puts the client on PATH by linking
 // $HOME/.local/bin/tunn -> $cache/tunn. Both served installers use it
-// (`ssh tunn.sh connect | sh` and `ssh tunn.sh ssh-config | sh`); `bin` (the
+// (`ssh tunn.sh connect | sh` and `ssh tunn.sh install | sh`); `bin` (the
 // client path under `cache`) must already be set.
 //
 // The link points at the stable cache path, so an in-place upgrade (the `mv -f`
@@ -226,11 +226,11 @@ fi
 // single stable path $cache/tunn, links it onto PATH (clientLink) and pre-warms
 // the persistent signal stream (see clientLink for why the path is stable).
 // Keeping it in one place means a fix (e.g. the _signal --warm relay) lands in
-// both `connect | sh` and `ssh-config | sh` at once instead of drifting.
+// both `connect | sh` and `install | sh` at once instead of drifting.
 //
 // strict selects the failure mode. The `connect` bootstrapper is strict: an
 // unsupported platform, a platform no client is served for, or a download /
-// checksum failure exits 1 — it goes on to exec the client. The `ssh-config`
+// checksum failure exits 1 — it goes on to exec the client. The `install`
 // dial installer is best effort: it warns and lets the block's missing-binary
 // guard fall back to `ssh -W`. ok reports whether at least one platform is
 // servable; the strict caller prints noClientScript when it is not.

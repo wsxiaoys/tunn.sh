@@ -16,6 +16,15 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/skill"
+	"tunn.sh/internal/sshconfig"
+)
+
+// Test seams for runConnect.
+var (
+	chooseShell   = ChooseShell
+	installDaemon = node.InstallDaemon
 )
 
 // runConnect onboards this machine as a node: it pins the identity and writes
@@ -38,14 +47,9 @@ func runConnect(args []string, stderr io.Writer) int {
 
 	cfg := nodeConfig(*relay, *shell, !*peerRelay)
 
-	// Pin the identity and define `Host *.tunn` in ~/.ssh/config so the
-	// skill's short `ssh <name>.tunn` form works for a tool (M8).
-	if _, err := node.InstallSSHConfig(cfg); err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
-	}
-
+	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
 	if !shellSet && cfg.Shell == "" {
-		chosen, interactive, err := ChooseShell("")
+		chosen, interactive, err := chooseShell("")
 		switch {
 		case err != nil:
 			fmt.Fprintln(stderr, "tunn.sh:", err)
@@ -57,13 +61,70 @@ func runConnect(args []string, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "tunn.sh: pass --shell '<cmd>' to choose, e.g. --shell herdr")
 		}
 	}
+
+	// Step 2: ask what tunn.sh should set up on this machine. Cancelling here
+	// exits before modifying ~/.ssh/config, skill, prefs, or installing the daemon.
+	initial, _ := prefs.Load(cfg.DataDir)
+	chosen, _, cancelled, err := chooseSetup(initial)
+	if err != nil {
+		fmt.Fprintln(stderr, "tunn.sh:", err)
+		return exitErr
+	}
+	if cancelled {
+		fmt.Fprintln(stderr, "tunn.sh: cancelled")
+		return exitErr
+	}
+	if err := prefs.Save(cfg.DataDir, chosen); err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
+		return exitErr
+	}
+
+	var sshStatus string
+	if chosen.SSHConfig {
+		// Pin the identity and define `Host *.tunn` in ~/.ssh/config so the
+		// skill's short `ssh <name>.tunn` form works for a tool (M8).
+		if _, err := node.InstallSSHConfig(cfg); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+		}
+		sshStatus = "~/.ssh/config (Host *.tunn)"
+	} else {
+		sshStatus = "off"
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if removed, err := sshconfig.Remove(filepath.Join(home, ".ssh", "config")); err != nil {
+				fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+			} else if removed {
+				sshStatus = "removed"
+			}
+		}
+	}
+
+	var skillStatus string
+	if chosen.Skill {
+		skillStatus = "~/.agents/skills/tunn"
+		if claudeDirExists() {
+			skillStatus += " (+ ~/.claude/skills/tunn)"
+		}
+	} else {
+		skillStatus = "off"
+		if removed, err := skill.Uninstall(); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: skill:", err)
+		} else if removed {
+			skillStatus = "removed"
+		}
+	}
+
+	autoStatus := "off"
+	if chosen.AutoUpdate {
+		autoStatus = "enabled"
+	}
+
 	bin := filepath.Join(cfg.CacheDir, "tunn")
 	if _, err := os.Stat(bin); err != nil {
 		if exe, err := os.Executable(); err == nil {
 			bin = exe
 		}
 	}
-	res, err := node.InstallDaemon(cfg, bin)
+	res, err := installDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(stderr, "tunn.sh: daemon:", err)
 		return exitErr
@@ -81,11 +142,21 @@ func runConnect(args []string, stderr io.Writer) int {
 			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
 			"    %s\n"+
 			"  `ssh <node>.tunn` runs: %s\n"+
+			"  ssh config   %s\n"+
+			"  agent skill  %s\n"+
+			"  auto-update  %s\n"+
 			"  re-install without prompts: %s\n",
-			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, reinstall)
+			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, sshStatus, skillStatus, autoStatus, reinstall)
 		return 0
 	}
-	fmt.Fprintf(stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh <node>.tunn` runs: %s\n  re-install without prompts: %s\n", res.Path, what, reinstall)
+	fmt.Fprintf(stderr, "✔ installed %s\n"+
+		"  starts at login · reconnects automatically\n"+
+		"  `ssh <node>.tunn` runs: %s\n"+
+		"  ssh config   %s\n"+
+		"  agent skill  %s\n"+
+		"  auto-update  %s\n"+
+		"  re-install without prompts: %s\n",
+		res.Path, what, sshStatus, skillStatus, autoStatus, reinstall)
 	return 0
 }
 
@@ -106,10 +177,11 @@ func runDaemon(args []string, stderr io.Writer) int {
 
 	cfg := nodeConfig(*relay, *shell, !*peerRelay)
 
-	// Refresh the managed ssh block on every service start, exactly as the
-	// old foreground `connect` did.
-	if _, err := node.InstallSSHConfig(cfg); err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+	// Refresh the managed ssh block on every service start when enabled in prefs.
+	if p, _ := prefs.Load(cfg.DataDir); p.SSHConfig {
+		if _, err := node.InstallSSHConfig(cfg); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

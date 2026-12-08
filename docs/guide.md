@@ -51,7 +51,7 @@ For containers and cloud sandboxes without `systemd --user` or `launchd`, see
 Replace `builder` with the name shown by `ssh tunn.sh info`.
 
 ```sh
-ssh tunn.sh ssh-config | sh
+ssh tunn.sh install | sh
 ssh builder.tunn
 ```
 
@@ -71,7 +71,7 @@ caller-only — connecting a Windows machine as a target node is not yet
 supported):
 
 ```powershell
-ssh tunn.sh ssh-config --ps1 | Out-String | iex
+ssh tunn.sh install --ps1 | Out-String | iex
 ssh builder.tunn
 ```
 
@@ -90,7 +90,7 @@ ssh -J tunn.sh builder
 This always uses the central relay. Use `ssh -J tunn.sh builder.tunn` if your
 local `~/.ssh/config` already defines `Host builder`. If you want the short
 hostname but can't run the dialer, install the relay-only config instead:
-`ssh tunn.sh ssh-config --dial=false | sh`.
+`ssh tunn.sh install --dial=false | sh`.
 
 ## 3. Use the SSH tools you already know
 
