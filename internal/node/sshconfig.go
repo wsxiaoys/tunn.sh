@@ -14,7 +14,7 @@ import (
 // pins the identity this node connects with and defines `Host *.tunn` so
 // `ssh <name>.tunn '<cmd>'` and `scp` reach the room through tunn.sh
 // (M8). The block format and markers live in internal/sshconfig, shared
-// with the server's `ssh-config` installer. The markers let the block be
+// with the server's `install` installer. The markers let the block be
 // found, refreshed, and removed by hand.
 const (
 	sshBlockStart = sshconfig.BlockStart

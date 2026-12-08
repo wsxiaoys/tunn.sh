@@ -144,7 +144,7 @@ func TestEmptyNodesWithoutPairingShowsAddByKey(t *testing.T) {
 	}
 }
 
-// The ssh-config installer is the first row of the help view: the short
+// The install command is the first row of the help view: the short
 // targets below it only work once it has been installed. Every row fits in
 // bodyH lines at the default frame width.
 func TestHelpShowsSSHConfigFirst(t *testing.T) {
