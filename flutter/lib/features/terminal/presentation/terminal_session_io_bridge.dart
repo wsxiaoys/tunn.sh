@@ -176,6 +176,11 @@ class TerminalSessionIoBridge {
     _pendingColumns = terminal.viewWidth;
     _pendingRows = terminal.viewHeight;
     _resizeTimer?.cancel();
+    if (kDebugMode) {
+      debugPrint(
+        '[term $hostName] -> server ${_pendingColumns}x$_pendingRows',
+      );
+    }
     _sendResize(
       session,
       _pendingColumns,

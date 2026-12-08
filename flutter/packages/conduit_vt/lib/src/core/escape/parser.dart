@@ -754,13 +754,14 @@ class EscapeParser {
     if (_csi.intermediateCount == 1 &&
         _csi.intermediate == Ascii.dollarSign &&
         !_csi.malformed &&
-        _csi.params.length == 1) {
+        _csi.params.length <= 1) {
+      final mode = _csi.params.isEmpty ? 0 : _csi.params[0];
       if (_csi.prefix == Ascii.questionMark) {
-        handler.requestDecMode(_csi.params[0]);
+        handler.requestDecMode(mode);
         return;
       }
       if (_csi.prefix == null) {
-        handler.requestMode(_csi.params[0]);
+        handler.requestMode(mode);
         return;
       }
     }
