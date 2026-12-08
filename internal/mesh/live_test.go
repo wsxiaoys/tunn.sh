@@ -440,6 +440,25 @@ func (s *spyLiveObserver) ClearSubscriber(roomID, fp string) {
 func (s *spyLiveObserver) DropRoom(string) {}
 func (s *spyLiveObserver) Close()          {}
 
+func waitForKeysLiveCounts(t *testing.T, msgCh <-chan proto.Msg, want bool) proto.Msg {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case msg := <-msgCh:
+			if msg.Type != proto.TypeKeys {
+				t.Fatalf("unexpected non-TypeKeys msg on control stream: %+v, want TypeKeys{LiveCounts: %v}", msg, want)
+			}
+			if msg.LiveCounts == want {
+				return msg
+			}
+			// Stale TypeKeys from before the live change landed; keep waiting.
+		case <-deadline:
+			t.Fatalf("timed out waiting for edgeB node to receive TypeKeys{LiveCounts: %v}", want)
+		}
+	}
+}
+
 func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
@@ -498,13 +517,9 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 		}
 	}()
 
-	select {
-	case msg := <-msgCh:
-		if msg.Type != proto.TypeKeys || !msg.LiveCounts {
-			t.Fatalf("edgeB node msg after edgeA enable = %+v, want TypeKeys LiveCounts=true", msg)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for edgeB node to receive TypeKeys{LiveCounts: true}")
+	msg := waitForKeysLiveCounts(t, msgCh, true)
+	if msg.Type != proto.TypeKeys || !msg.LiveCounts {
+		t.Fatalf("edgeB node msg after edgeA enable = %+v, want TypeKeys LiveCounts=true", msg)
 	}
 
 	// Attach a spy LiveObserver on edgeB, then disable & notify on edgeA:
@@ -527,13 +542,9 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 		t.Fatal("timed out waiting for edgeB LiveObserver.ClearSubscriber")
 	}
 
-	select {
-	case msg := <-msgCh:
-		if msg.Type != proto.TypeKeys || msg.LiveCounts {
-			t.Fatalf("edgeB node msg after edgeA disable = %+v, want TypeKeys LiveCounts=false", msg)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for edgeB node to receive TypeKeys{LiveCounts: false}")
+	msg = waitForKeysLiveCounts(t, msgCh, false)
+	if msg.Type != proto.TypeKeys || msg.LiveCounts {
+		t.Fatalf("edgeB node msg after edgeA disable = %+v, want TypeKeys LiveCounts=false", msg)
 	}
 }
 
