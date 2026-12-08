@@ -9,12 +9,16 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -659,4 +663,770 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 		_ = r.tr.Close()
 	})
 	return r
+}
+
+// natlabRelayTransport is a minimal in-process RelayTransport so tests can run
+// the real runner.learnPeer (including dual-STUN gatherStun, peerCache, and
+// warm/early punch paths) over natlab without shelling out to ssh.
+type natlabRelayTransport struct {
+	punchFn func(req proto.PunchReq) (proto.PunchResp, error)
+}
+
+func (n *natlabRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return natlabRelayPunch{fn: n.punchFn}, nil
+}
+
+func (n *natlabRelayTransport) DialRelay(context.Context) (duplex, error) {
+	return nil, errors.New("natlab: relay disabled")
+}
+
+func (n *natlabRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay"}, nil
+}
+
+type natlabRelayPunch struct {
+	fn func(req proto.PunchReq) (proto.PunchResp, error)
+}
+
+func (p natlabRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	return p.fn(req)
+}
+
+func (p natlabRelayPunch) Close() error { return nil }
+
+// startNatlabEarlySim starts a rung-3 0-RTT-capable QUIC listener on a natlab
+// endpoint with an explicit TLS session ticket key, so restarting on a new
+// endpoint with a rotated ticket key exercises real 0-RTT rejection + 1-RTT
+// recovery.
+func startNatlabEarlySim(t *testing.T, key ed25519.PrivateKey, ticketKey [32]byte, pc net.PacketConn, backend func(net.Conn)) *earlySim {
+	t.Helper()
+	cert, err := selfSignedCert(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v3 := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{proto.DirectALPN3},
+		MinVersion:   tls.VersionTLS13,
+	}
+	v3.SetSessionTicketKeys([][32]byte{ticketKey})
+	tr := &quic.Transport{Conn: pc}
+	ln, err := tr.ListenEarly(&tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{proto.DirectALPN3},
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			if !hasALPN3(h.SupportedProtos) {
+				return nil, errors.New("sim: unsupported ALPN")
+			}
+			tok, _, ok := proto.ParseDirectSNI(h.ServerName)
+			if !ok || tok == "" {
+				return nil, errors.New("sim: no punch token in SNI")
+			}
+			return v3, nil
+		},
+	}, &quic.Config{Allow0RTT: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &earlySim{
+		port: pc.LocalAddr().(*net.UDPAddr).Port,
+		pc:   pc,
+		tr:   tr,
+		ln:   ln,
+		used: make(chan bool, 32),
+	}
+	t.Cleanup(func() { s.close() })
+	go s.accept(backend)
+	return s
+}
+
+// ── Wave 2 natlab tests ─────────────────────────────────────────────────────
+
+// TestNatlabRelayFirstCarryoverOverConeNAT proves the Relay-First carryover
+// upgrade over two real Port-Restricted Cone NATs with dual STUN: the relay
+// wins the initial connect while the node's UDP link is briefly blackholed,
+// echoes bytes on "relay", and once UDP is released within CarryoverTimeout,
+// Track B punches Cone↔Cone and carryoverSwap seamlessly upgrades the live
+// resume session to "direct-wan" with zero dropped bytes and 1 server session.
+func TestNatlabRelayFirstCarryoverOverConeNAT(t *testing.T) {
+	t.Setenv("TUNN_UPGRADE", "1")
+	t.Setenv("TUNN_RELAY_FIRST", "1")
+	t.Setenv("TUNN_PEER_RELAY", "0")
+
+	w := natlab.New(51)
+	primary, secondary := natStunServers(w)
+
+	key := testHostKey(t)
+	hostKeyLine := authKeyLine(t, key)
+
+	callerEP := w.Add("caller", natlab.Cone)
+	nodeEP := w.Add("node", natlab.Cone)
+	defer callerEP.Close()
+	defer nodeEP.Close()
+
+	// Give the virtual WAN a small 5ms one-way latency (10ms RTT): slow enough
+	// that the synchronous 0ms relay always wins the initial connect, while
+	// leaving wide headroom under DirectRTTMargin (50ms) for acceptUpgrade even
+	// under -race.
+	wanImp := natlab.Impairment{Latency: 5 * time.Millisecond}
+	callerEP.SetImpairment(wanImp)
+	nodeEP.SetImpairment(wanImp)
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	callerCand := natAddr(callerEP.PublicAddr())
+	_ = startSim(t, key, "", nodeEP, []*net.UDPAddr{callerCand}, func(c net.Conn) {
+		_ = mgr.Serve(softClose{c})
+	})
+
+	var (
+		rtMu        sync.Mutex
+		routes      []string
+		gotDirectCh = make(chan struct{}, 1)
+		stunSeen    atomic.Bool
+	)
+
+	tr := &natlabRelayTransport{
+		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+			for _, c := range req.Candidates {
+				if c.Type == "srflx" {
+					stunSeen.Store(true)
+				}
+			}
+			return proto.PunchResp{
+				OK:         true,
+				HostKey:    hostKeyLine,
+				Resume:     true,
+				Candidates: []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+			}, nil
+		},
+	}
+
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir:           t.TempDir(),
+			StunPrimary:        primary,
+			StunSecondary:      secondary,
+			HeadStart:          50 * time.Millisecond,
+			WanWindow:          3 * time.Second,
+			CarryoverTimeout:   5 * time.Second,
+			CarryoverSwapDelay: 150 * time.Millisecond, // let initial relay echo complete before carryover swap
+			UpgradeDelay:       30 * time.Second,       // ensure upgrade comes from carryoverSwap, not upgradeLoop
+			RelayTransport:     tr,
+			Stdin:              pr,
+			Stdout:             out,
+			Log:                io.Discard,
+			OnRoute: func(rt Route) {
+				rtMu.Lock()
+				routes = append(routes, rt.Kind)
+				rtMu.Unlock()
+				if rt.Kind == "direct-wan" {
+					select {
+					case gotDirectCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+				c, srv := net.Pipe()
+				go func() { _ = mgr.Serve(softClose{srv}) }()
+				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
+			},
+		})
+	}()
+
+	// Phase 1: initial traffic flows over the relay.
+	if _, err := pw.Write([]byte("before-carryover\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before-carryover\n"), 10*time.Second) {
+		t.Fatalf("no echo on initial relay path; got %q", out.String())
+	}
+	if !stunSeen.Load() {
+		t.Fatal("caller did not advertise a dual-STUN srflx candidate in PunchReq")
+	}
+	rtMu.Lock()
+	firstKind := ""
+	if len(routes) > 0 {
+		firstKind = routes[0]
+	}
+	rtMu.Unlock()
+	if firstKind != "relay" {
+		t.Fatalf("initial route = %q, want %q", firstKind, "relay")
+	}
+
+	// Phase 2: Track B completes the Cone↔Cone punch inside CarryoverTimeout
+	// and carryoverSwap upgrades the live session to direct-wan.
+	select {
+	case <-gotDirectCh:
+	case <-time.After(10 * time.Second):
+		rtMu.Lock()
+		seen := append([]string(nil), routes...)
+		rtMu.Unlock()
+		t.Fatalf("carryoverSwap did not upgrade to direct-wan; routes seen: %v", seen)
+	}
+
+	// Phase 3: traffic continues seamlessly on direct-wan with zero dropped bytes.
+	if _, err := pw.Write([]byte("after-carryover\n")); err != nil {
+		t.Fatal(err)
+	}
+	want := "before-carryover\nafter-carryover\n"
+	if !out.waitFor(len(want), 10*time.Second) {
+		t.Fatalf("no echo after carryover swap; got %q, want %q", out.String(), want)
+	}
+	if got := out.String(); got != want {
+		t.Fatalf("stream mismatch: got %q, want %q", got, want)
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+	cancel()
+	<-done
+}
+
+// TestNatlabAcceptUpgradeRejectsSlowDirect proves that upgradeLoop's speed
+// selection (acceptUpgrade) probes a high-latency direct path (200ms one-way =>
+// 400ms RTT, far exceeding DirectRTTMargin=50ms), rejects it in favor of the
+// fast 0ms relay, stays on "relay", and keeps echoing cleanly.
+func TestNatlabAcceptUpgradeRejectsSlowDirect(t *testing.T) {
+	t.Setenv("TUNN_UPGRADE", "1")
+	t.Setenv("TUNN_PEER_RELAY", "0")
+	t.Setenv("TUNN_RELAY_FIRST", "0")
+	t.Setenv("TUNN_DEBUG", "1")
+
+	w := natlab.New(52)
+	key := testHostKey(t)
+
+	callerEP := w.Add("caller", natlab.Cone)
+	nodeEP := w.Add("node", natlab.Public)
+	defer callerEP.Close()
+	defer nodeEP.Close()
+
+	// 200ms one-way each direction => 400ms RTT, far above DirectRTTMargin (50ms).
+	slow := natlab.Impairment{Latency: 200 * time.Millisecond}
+	callerEP.SetImpairment(slow)
+	nodeEP.SetImpairment(slow)
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	// Start blackholed so the initial race lands immediately on the 0ms relay.
+	nodeEP.Blackhole(true)
+	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+		_ = mgr.Serve(softClose{c})
+	})
+
+	var (
+		rtMu   sync.Mutex
+		routes []string
+		logBuf syncBuffer
+	)
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir:       t.TempDir(),
+			StunPrimary:    "off",
+			HeadStart:      50 * time.Millisecond,
+			UpgradeDelay:   150 * time.Millisecond,
+			UpgradeWindow:  3 * time.Second,
+			UpgradeBackoff: []time.Duration{2 * time.Second},
+			Stdin:          pr,
+			Stdout:         out,
+			Log:            &logBuf,
+			OnRoute: func(rt Route) {
+				rtMu.Lock()
+				routes = append(routes, rt.Kind)
+				rtMu.Unlock()
+			},
+			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{
+					resume:  true,
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+				}, nil
+			},
+			startRelayFn: func(_ context.Context, ch chan<- *winner) {
+				c, srv := net.Pipe()
+				go func() { _ = mgr.Serve(softClose{srv}) }()
+				ch <- &winner{kind: "relay", rw: pipeDuplex{c}}
+			},
+		})
+	}()
+
+	if _, err := pw.Write([]byte("on-relay\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("on-relay\n"), 10*time.Second) {
+		t.Fatalf("no echo on initial relay; got %q", out.String())
+	}
+
+	// Unblock the slow direct path so upgradeLoop probes it and measures ~400ms RTT.
+	nodeEP.Blackhole(false)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(logBuf.String(), "upgrade: rejected direct") {
+		if time.Now().After(deadline) {
+			t.Fatalf("upgradeLoop did not reject the slow direct path; log:\n%s", logBuf.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	rtMu.Lock()
+	seen := append([]string(nil), routes...)
+	rtMu.Unlock()
+	for _, k := range seen {
+		if k != "relay" {
+			t.Fatalf("session switched to %q despite slow direct path; routes: %v", k, seen)
+		}
+	}
+
+	if _, err := pw.Write([]byte("still-relay\n")); err != nil {
+		t.Fatal(err)
+	}
+	want := "on-relay\nstill-relay\n"
+	if !out.waitFor(len(want), 10*time.Second) {
+		t.Fatalf("no echo after rejected upgrade; got %q, want %q", out.String(), want)
+	}
+	if got := out.String(); got != want {
+		t.Fatalf("stream mismatch: got %q, want %q", got, want)
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+	cancel()
+	<-done
+}
+
+// TestNatlabAsymmetricOnewayBlackhole proves that a pure one-way UDP blackhole
+// (either C→S 100% loss or S→C 100% loss) on a live Direct QUIC resume session
+// is detected by the liveness probe and fails over cleanly to the relay with
+// zero dropped bytes and a single preserved server session.
+func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		c2s  bool // true = caller→node 100% loss; false = node→caller 100% loss
+		seed int64
+	}{
+		{name: "CtoS", c2s: true, seed: 53},
+		{name: "StoC", c2s: false, seed: 54},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := natlab.New(tc.seed)
+			key := testHostKey(t)
+
+			nodeEP := w.Add("node", natlab.Public)
+			defer nodeEP.Close()
+
+			mgr := resume.NewManager(resume.ServerDefaults())
+			defer mgr.Close()
+			echoAndOwn(mgr, "")
+			_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+				_ = mgr.Serve(softClose{c})
+			})
+
+			var (
+				epMu         sync.Mutex
+				eps          []*natlab.Endpoint
+				c2sDropAll   atomic.Bool
+				relayReady   atomic.Bool
+				rtMu         sync.Mutex
+				routes       []string
+				relayWonCh   = make(chan struct{}, 1)
+			)
+			newEP := func() (net.PacketConn, error) {
+				epMu.Lock()
+				defer epMu.Unlock()
+				ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
+				if c2sDropAll.Load() {
+					ep.SetImpairment(natlab.Impairment{LossRate: 1.0})
+				}
+				eps = append(eps, ep)
+				return ep, nil
+			}
+			t.Cleanup(func() {
+				epMu.Lock()
+				defer epMu.Unlock()
+				for _, ep := range eps {
+					_ = ep.Close()
+				}
+			})
+
+			probeCh := make(chan struct{}, 4)
+			pr, pw := io.Pipe()
+			out := &bufWriter{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- Run(ctx, Config{
+					Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+					CacheDir:             t.TempDir(),
+					StunPrimary:          "off",
+					HeadStart:            150 * time.Millisecond,
+					UpgradeDelay:         30 * time.Second,
+					ActiveMigrateTimeout: 200 * time.Millisecond,
+					Probe:                probeCh,
+					Stdin:                pr,
+					Stdout:               out,
+					Log:                  io.Discard,
+					OnRoute: func(rt Route) {
+						rtMu.Lock()
+						routes = append(routes, rt.Kind)
+						rtMu.Unlock()
+						if rt.Kind == "relay" {
+							select {
+							case relayWonCh <- struct{}{}:
+							default:
+							}
+						}
+					},
+					newSocket: newEP,
+					learnPeer: func(context.Context) (peer, error) {
+						return peer{
+							resume:  true,
+							hostPub: key.Public().(ed25519.PublicKey),
+							cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+						}, nil
+					},
+					startRelayFn: func(rctx context.Context, ch chan<- *winner) {
+						if !relayReady.Load() {
+							// Let initial connect settle on direct before enabling relay.
+							return
+						}
+						c, srv := net.Pipe()
+						go func() { _ = mgr.Serve(softClose{srv}) }()
+						select {
+						case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+						case <-rctx.Done():
+							_ = c.Close()
+						}
+					},
+				})
+			}()
+
+			// Establish baseline on direct QUIC.
+			if _, err := pw.Write([]byte("before-oneway\n")); err != nil {
+				t.Fatal(err)
+			}
+			if !out.waitFor(len("before-oneway\n"), 10*time.Second) {
+				t.Fatalf("no baseline echo on direct path; got %q", out.String())
+			}
+			rtMu.Lock()
+			firstKind := ""
+			if len(routes) > 0 {
+				firstKind = routes[0]
+			}
+			rtMu.Unlock()
+			if firstKind != "direct" {
+				t.Fatalf("initial route = %q, want %q", firstKind, "direct")
+			}
+
+			// Enable relay fallback and inject pure one-way 100% packet loss.
+			relayReady.Store(true)
+			if tc.c2s {
+				c2sDropAll.Store(true)
+				epMu.Lock()
+				for _, ep := range eps {
+					ep.SetImpairment(natlab.Impairment{LossRate: 1.0})
+				}
+				epMu.Unlock()
+			} else {
+				nodeEP.SetImpairment(natlab.Impairment{LossRate: 1.0})
+			}
+
+			// Trigger immediate liveness probe + send payload across the failover.
+			probeCh <- struct{}{}
+			if _, err := pw.Write([]byte("after-oneway\n")); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case <-relayWonCh:
+			case <-time.After(15 * time.Second):
+				rtMu.Lock()
+				seen := append([]string(nil), routes...)
+				rtMu.Unlock()
+				t.Fatalf("did not fail over to relay under %s one-way blackhole; routes: %v", tc.name, seen)
+			}
+
+			want := "before-oneway\nafter-oneway\n"
+			if !out.waitFor(len(want), 15*time.Second) {
+				t.Fatalf("timed out waiting for post-failover echo; got %q, want %q", out.String(), want)
+			}
+			if got := out.String(); got != want {
+				t.Fatalf("byte stream mismatch after %s failover: got %q, want %q", tc.name, got, want)
+			}
+			if n := mgr.SessionCount(); n != 1 {
+				t.Fatalf("node holds %d sessions, want 1", n)
+			}
+			cancel()
+			<-done
+		})
+	}
+}
+
+// TestNatlabRapidFlapBlackholeStorm drives 3 rapid blackhole flap cycles
+// (Blackhole(true) -> ~150ms + probeCh -> Blackhole(false) -> echo verify) on a
+// live Direct QUIC resume session under -race, exercising concurrent
+// activeMigrate, ProbeNow, and resume reattach generation handoffs with zero
+// races, zero deadlocks, zero dropped bytes, and 1 preserved server session.
+func TestNatlabRapidFlapBlackholeStorm(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(55)
+	key := testHostKey(t)
+
+	nodeEP := w.Add("node", natlab.Public)
+	defer nodeEP.Close()
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+		_ = mgr.Serve(softClose{c})
+	})
+
+	var (
+		epMu sync.Mutex
+		eps  []*natlab.Endpoint
+	)
+	newEP := func() (net.PacketConn, error) {
+		epMu.Lock()
+		defer epMu.Unlock()
+		ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
+		eps = append(eps, ep)
+		return ep, nil
+	}
+	t.Cleanup(func() {
+		epMu.Lock()
+		defer epMu.Unlock()
+		for _, ep := range eps {
+			_ = ep.Close()
+		}
+	})
+
+	probeCh := make(chan struct{}, 8)
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir:             t.TempDir(),
+			StunPrimary:          "off",
+			HeadStart:            200 * time.Millisecond,
+			ActiveMigrateTimeout: 200 * time.Millisecond,
+			Probe:                probeCh,
+			Stdin:                pr,
+			Stdout:               out,
+			Log:                  io.Discard,
+			newSocket:            newEP,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{
+					resume:  true,
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+				}, nil
+			},
+			startRelayFn: func(context.Context, chan<- *winner) {},
+		})
+	}()
+
+	var want strings.Builder
+	sendAndWait := func(msg string) {
+		t.Helper()
+		if _, err := pw.Write([]byte(msg)); err != nil {
+			t.Fatalf("write %q: %v", msg, err)
+		}
+		want.WriteString(msg)
+		if !out.waitFor(want.Len(), 15*time.Second) {
+			t.Fatalf("timed out waiting for %q; got %q", want.String(), out.String())
+		}
+	}
+
+	sendAndWait("baseline\n")
+
+	for cycle := 1; cycle <= 3; cycle++ {
+		nodeEP.Blackhole(true)
+		probeCh <- struct{}{}
+		time.Sleep(150 * time.Millisecond)
+		nodeEP.Blackhole(false)
+		sendAndWait(fmt.Sprintf("flap-%d\n", cycle))
+	}
+
+	if got := out.String(); got != want.String() {
+		t.Fatalf("byte stream mismatch after flap storm: got %q, want %q", got, want.String())
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+	cancel()
+	<-done
+}
+
+// TestNatlabStalePeerCacheAndTicketRecovery populates CacheDir's peerCache and
+// 0-RTT ticketCache via a completed Direct session to nodeEP1, then closes
+// nodeEP1 (simulating a node restart on a new port/address nodeEP2 with rotated
+// TLS ticket keys) and proves a new Run() sharing the same CacheDir recovers
+// quickly onto nodeEP2 without stalling on the dead cached address or ticket.
+func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(56)
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	hostKeyLine := authKeyLine(t, key)
+
+	cacheDir := t.TempDir()
+	peerCachePath := filepath.Join(cacheDir, "peers.json")
+	ticketCachePath := filepath.Join(cacheDir, "ticket.json")
+
+	// ── Run 1: populate peerCache and 0-RTT ticketCache against nodeEP1 ──────
+	nodeEP1 := w.Add("node-1", natlab.Public)
+	callerEP1 := w.Add("caller-1", natlab.Cone)
+	defer callerEP1.Close()
+
+	var ticketKey1 [32]byte
+	ticketKey1[0] = 0x11
+	sim1 := startNatlabEarlySim(t, key, ticketKey1, nodeEP1, echoBackend)
+
+	tr1 := &natlabRelayTransport{
+		punchFn: func(proto.PunchReq) (proto.PunchResp, error) {
+			return proto.PunchResp{
+				OK:         true,
+				HostKey:    hostKeyLine,
+				Candidates: []proto.Candidate{candOf("host", nodeEP1.PublicAddr())},
+			}, nil
+		},
+	}
+
+	pr1, pw1 := io.Pipe()
+	out1 := &bufWriter{}
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- Run(ctx1, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir:        cacheDir,
+			PeerCachePath:   peerCachePath,
+			TicketCachePath: ticketCachePath,
+			StunPrimary:     "off",
+			HeadStart:       500 * time.Millisecond,
+			RelayTransport:  tr1,
+			Stdin:           pr1,
+			Stdout:          out1,
+			Log:             io.Discard,
+			newSocket:       func() (net.PacketConn, error) { return callerEP1, nil },
+			startRelayFn:    func(context.Context, chan<- *winner) {},
+		})
+	}()
+
+	if _, err := pw1.Write([]byte("session-1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out1.waitFor(len("session-1\n"), 10*time.Second) {
+		t.Fatalf("Run 1 echo timed out; got %q", out1.String())
+	}
+
+	// Wait for the server's post-handshake NewSessionTicket to land in ticketCache.
+	tc := &ticketCache{path: ticketCachePath, key: ticketCacheKey(pub)}
+	deadline := time.Now().Add(5 * time.Second)
+	for !tc.hasTicket() {
+		if time.Now().After(deadline) {
+			t.Fatal("Run 1 did not populate ticketCache")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = pw1.Close()
+	if err := <-done1; err != nil {
+		t.Fatalf("Run 1: %v", err)
+	}
+
+	// Verify peerCache was populated with nodeEP1's address.
+	pc := &peerCache{path: peerCachePath}
+	ent1, ok := pc.get(peerCacheKey("relay", "gpu.tunn"), time.Now())
+	if !ok || len(ent1.Candidates) == 0 || ent1.Candidates[0].Host != nodeEP1.PublicAddr().Addr().String() {
+		t.Fatalf("peerCache after Run 1 = (%+v, %v), want nodeEP1 %s", ent1, ok, nodeEP1.PublicAddr())
+	}
+
+	// ── Close nodeEP1 and restart the node on nodeEP2 with rotated ticket key ─
+	sim1.close()
+	_ = nodeEP1.Close()
+
+	nodeEP2 := w.Add("node-2", natlab.Public)
+	defer nodeEP2.Close()
+	callerEP2 := w.Add("caller-2", natlab.Cone)
+	defer callerEP2.Close()
+
+	var ticketKey2 [32]byte
+	ticketKey2[0] = 0x22
+	_ = startNatlabEarlySim(t, key, ticketKey2, nodeEP2, echoBackend)
+
+	tr2 := &natlabRelayTransport{
+		punchFn: func(proto.PunchReq) (proto.PunchResp, error) {
+			return proto.PunchResp{
+				OK:         true,
+				HostKey:    hostKeyLine,
+				Candidates: []proto.Candidate{candOf("host", nodeEP2.PublicAddr())},
+			}, nil
+		},
+	}
+
+	// ── Run 2: stale peerCache (nodeEP1) + stale ticket (ticketKey1) ─────────
+	var out2 strings.Builder
+	start := time.Now()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel2()
+	err := Run(ctx2, Config{
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		CacheDir:        cacheDir,
+		PeerCachePath:   peerCachePath,
+		TicketCachePath: ticketCachePath,
+		StunPrimary:     "off",
+		HeadStart:       500 * time.Millisecond,
+		RelayTransport:  tr2,
+		Stdin:           strings.NewReader("session-2\n"),
+		Stdout:          &out2,
+		Log:             io.Discard,
+		newSocket:       func() (net.PacketConn, error) { return callerEP2, nil },
+		startRelayFn:    func(context.Context, chan<- *winner) {},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Run 2 failed to recover onto nodeEP2: %v", err)
+	}
+	if out2.String() != "session-2\n" {
+		t.Fatalf("Run 2 echo = %q, want %q", out2.String(), "session-2\n")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("Run 2 stalled for %s recovering from stale peerCache/ticket (want < 3s)", elapsed)
+	}
+
+	// Verify peerCache was refreshed to nodeEP2.
+	ent2, ok := pc.get(peerCacheKey("relay", "gpu.tunn"), time.Now())
+	if !ok || len(ent2.Candidates) == 0 || ent2.Candidates[0].Host != nodeEP2.PublicAddr().Addr().String() {
+		t.Fatalf("peerCache after Run 2 = (%+v, %v), want refreshed nodeEP2 %s", ent2, ok, nodeEP2.PublicAddr())
+	}
 }
