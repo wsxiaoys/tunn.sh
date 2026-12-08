@@ -82,6 +82,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	// PunchPing before the relay's PunchResp; use it and skip the race.
 	if w := r.takeEarlyWinner(); w != nil {
 		r.dbg("resume: reattached over %s (early punch)", w.kind)
+		r.reportRoute(w)
 		r.setPathTier(tierForKind(w.kind))
 		r.kickUpgrade()
 		r.guardEarly0RTT(ctx, w)

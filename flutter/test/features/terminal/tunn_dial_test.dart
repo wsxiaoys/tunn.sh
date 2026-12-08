@@ -418,6 +418,49 @@ void main() {
       expect(up == down, isFalse);
       expect(up.hashCode, isNot(down.hashCode));
     });
+
+    test('parses reconnect diagnostics when link is down and ignores when up', () {
+      final downEvt =
+          parseTunnDialEvent(
+                '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"down","reconnect_phase":"backoff","reconnect_attempt":3,"reconnect_error":"dial timeout"}',
+              )!
+              as TunnDialStatusEvent;
+      final downRoute = downEvt.route!;
+      expect(downRoute.linkDown, isTrue);
+      expect(
+        downRoute.reconnect,
+        const TunnelReconnectInfo(
+          phase: 'backoff',
+          attempt: 3,
+          lastError: 'dial timeout',
+        ),
+      );
+      expect(downRoute.reconnect!.summary, 'backoff #3: dial timeout');
+
+      final noErrEvt =
+          parseTunnDialEvent(
+                '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"down","reconnect_phase":"dial","reconnect_attempt":2}',
+              )!
+              as TunnDialStatusEvent;
+      expect(noErrEvt.route!.reconnect?.lastError, isNull);
+      expect(noErrEvt.route!.reconnect?.summary, 'dial #2');
+      expect(downRoute == noErrEvt.route, isFalse);
+      expect(downRoute.hashCode, isNot(noErrEvt.route.hashCode));
+
+      final upEvt =
+          parseTunnDialEvent(
+                '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up","reconnect_phase":"backoff","reconnect_attempt":3,"reconnect_error":"stale"}',
+              )!
+              as TunnDialStatusEvent;
+      expect(upEvt.route!.reconnect, isNull);
+
+      final emptyPhaseEvt =
+          parseTunnDialEvent(
+                '{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"down","reconnect_phase":"","reconnect_attempt":1}',
+              )!
+              as TunnDialStatusEvent;
+      expect(emptyPhaseEvt.route!.reconnect, isNull);
+    });
   });
 
   group('NativeTunnDial & TunnDialSocket (in-process FFI stream)', () {

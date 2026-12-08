@@ -2,20 +2,25 @@ import 'dart:async';
 import 'dart:ffi';
 import 'dart:isolate';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
+import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
 import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
 import 'tunn_dial_test.dart';
@@ -27,6 +32,10 @@ import 'tunn_dial_test.dart';
 void main() {
   const routeKind = TunnelRouteKind.peerRelay;
   const rtt = Duration(milliseconds: 7);
+
+  setUpAll(() {
+    WakelockPlusPlatformInterface.instance = _NoopWakelock();
+  });
 
   testWidgets('a detached resume link shows reconnecting without dropping the '
       'session', (tester) async {
@@ -434,4 +443,134 @@ void main() {
       expect(controller.linkReconnecting, isFalse);
     },
   );
+
+  testWidgets(
+    'TerminalReconnectingNotice expands diagnostics, copies to clipboard, and supports inline Reconnect',
+    (tester) async {
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copiedText = (call.arguments as Map?)?['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(
+          kind: TunnelRouteKind.directWan,
+          rtt: rtt,
+          link: TunnelLink.down,
+          reconnect: TunnelReconnectInfo(
+            phase: 'backoff',
+            attempt: 3,
+            lastError: 'dial udp: timeout',
+          ),
+        ),
+      );
+      addTearDown(route.dispose);
+      final sessions = <TrackableTerminalSession>[];
+      final repository = CountingTerminalRepository((_) {
+        final s = TrackableTerminalSession(tunnelRoute: route);
+        sessions.add(s);
+        return s;
+      });
+      final workspace = TerminalWorkspaceController(repository);
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('diag-node'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1600));
+
+      expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
+      expect(find.byKey(const ValueKey('reconnecting_notice_details')), findsNothing);
+
+      // Tap banner to expand diagnostic details.
+      await tester.tap(find.byKey(const ValueKey('reconnecting_notice_toggle')));
+      await tester.pump();
+
+      expect(find.byKey(const ValueKey('reconnecting_notice_details')), findsOneWidget);
+      expect(find.textContaining('backoff'), findsOneWidget);
+      expect(find.textContaining('#3'), findsOneWidget);
+      expect(find.text('dial udp: timeout'), findsOneWidget);
+
+      // Copy diagnostics to clipboard.
+      await tester.tap(find.byKey(const ValueKey('reconnecting_notice_copy')));
+      await tester.pump();
+      expect(copiedText, contains('host=Host diag-node'));
+      expect(copiedText, contains('route=direct-wan'));
+      expect(copiedText, contains('backoff #3: dial udp: timeout'));
+      expect(find.text('Copied'), findsOneWidget);
+
+      // Tap inline Reconnect button: triggers a fresh reconnect.
+      expect(repository.connectCount, 1);
+      await tester.tap(find.byKey(const ValueKey('reconnecting_notice_reconnect')));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+      expect(sessions.first.closeCount, 1);
+      expect(repository.connectCount, 2);
+    },
+  );
+
+  test(
+    'DartSshTerminalRepository.connect bounds a hung client.shell with AppFailure timeout',
+    () async {
+      final fakeClient = _HungShellSshClient();
+      final repo = DartSshTerminalRepository(
+        connectClient: (_) async => fakeClient,
+      );
+      final host = buildHost('hung-shell').copyWith(connectionTimeoutSeconds: 1);
+
+      await expectLater(
+        repo.connect(host, columns: 80, rows: 24, initialTabId: 't1'),
+        throwsA(isA<AppFailure>()),
+      );
+      expect(fakeClient.closed, isTrue);
+    },
+  );
+}
+
+class _HungShellSshClient implements SSHClient {
+  bool closed = false;
+
+  @override
+  Future<SSHSession> shell({
+    SSHPtyConfig? pty = const SSHPtyConfig(),
+    SSHX11Config? x11,
+    Map<String, String>? environment,
+  }) => Completer<SSHSession>().future;
+
+  @override
+  void close() {
+    closed = true;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _NoopWakelock extends WakelockPlusPlatformInterface {
+  @override
+  Future<void> toggle({required bool enable}) async {}
+
+  @override
+  Future<bool> get enabled async => false;
 }

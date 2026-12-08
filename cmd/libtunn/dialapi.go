@@ -75,6 +75,7 @@ func dialStart(
 		hasRoute     bool
 		curLink      bool
 		hasLink      bool
+		curReconnect dial.ReconnectStatus
 	)
 
 	sess, err := dialStartSession(dialbridge.Config{
@@ -103,7 +104,7 @@ func dialStart(
 			curRoute = rt
 			hasRoute = true
 			if postString != nil {
-				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink))
+				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
 			}
 		},
 		OnLink: func(up bool) {
@@ -114,8 +115,22 @@ func dialStart(
 			}
 			curLink = up
 			hasLink = true
+			if up {
+				curReconnect = dial.ReconnectStatus{}
+			}
 			if postString != nil {
-				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink))
+				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
+			}
+		},
+		OnReconnect: func(st dial.ReconnectStatus) {
+			statusMu.Lock()
+			defer statusMu.Unlock()
+			if statusClosed || entry.stopped.Load() {
+				return
+			}
+			curReconnect = st
+			if postString != nil && hasLink && !curLink {
+				postString(dialStatusEventJSON(curRoute, hasRoute, curLink, hasLink, curReconnect))
 			}
 		},
 		OnClose: func(cerr error) {
@@ -211,11 +226,11 @@ func dialStop(id string) {
 }
 
 // dialStatusEventJSON renders a pushed status event from the latest cached
-// route and link state:
+// route, link, and reconnect state:
 //
 //	{"event":"status","state":"ready","route":"direct","rtt_ms":12,"link":"up"}
 //	{"event":"status","state":"pending","link":"up"}
-func dialStatusEventJSON(rt dial.Route, hasRoute, linkUp, hasLink bool) string {
+func dialStatusEventJSON(rt dial.Route, hasRoute, linkUp, hasLink bool, reconnect dial.ReconnectStatus) string {
 	out := map[string]any{
 		"event": "status",
 	}
@@ -231,6 +246,13 @@ func dialStatusEventJSON(rt dial.Route, hasRoute, linkUp, hasLink bool) string {
 			out["link"] = "up"
 		} else {
 			out["link"] = "down"
+		}
+	}
+	if hasLink && !linkUp && reconnect.Phase != "" {
+		out["reconnect_phase"] = reconnect.Phase
+		out["reconnect_attempt"] = reconnect.Attempt
+		if reconnect.LastErr != "" {
+			out["reconnect_error"] = reconnect.LastErr
 		}
 	}
 	return jsonString(out)

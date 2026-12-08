@@ -72,6 +72,20 @@ type Config struct {
 	// handoffs, which return the measured RTT directly so the caller can
 	// publish the new route kind alongside it. It must not block.
 	OnRTT func(time.Duration)
+	// OnReconnect, when set, is called with the client's reattach progress
+	// while an already-opened session is detached and redialing ("dial",
+	// "reattach", "backoff"), and with a zero ReconnectState once reattached.
+	// It must not block.
+	OnReconnect func(ReconnectState)
+}
+
+// ReconnectState describes the client's current reattach progress while a
+// previously opened session is detached and redialing. All fields are zero
+// once the session is connected.
+type ReconnectState struct {
+	Phase   string // "dial", "reattach", "backoff", or "" when connected
+	Attempt int    // 1-based attempt count since detach (0 when connected)
+	LastErr string // most recent non-fatal error (single-line, truncated <= 160 chars)
 }
 
 // Default caps, matching EternalTerminal's asymmetric dual-buffer model.

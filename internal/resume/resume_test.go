@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1458,5 +1459,329 @@ func nextTransportEvent(t *testing.T, events <-chan bool) bool {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no transport event arrived")
 		return false
+	}
+}
+
+// TestReattachReleasesHandshakeSemaphore proves that Manager.serveReattach
+// releases its m.sem slot right after the REATTACH handshake completes, rather
+// than holding it for the entire lifetime of sess.serve. With
+// MaxPendingHandshakes == 1, session 2 must still be able to REATTACH while
+// session 1 is actively serving after its own REATTACH.
+func TestReattachReleasesHandshakeSemaphore(t *testing.T) {
+	t.Parallel()
+	cfg := ServerDefaults()
+	cfg.MaxPendingHandshakes = 1
+	m := NewManager(cfg)
+	defer m.Close()
+
+	var serverConns []*VirtualConn
+	connCh := make(chan *VirtualConn, 4)
+	go func() {
+		for {
+			vc, err := m.Accept()
+			if err != nil {
+				return
+			}
+			connCh <- vc
+		}
+	}()
+
+	makeClient := func() (*Client, func(), func()) {
+		var mu sync.Mutex
+		var last *cuttableConn
+		dial := func() (net.Conn, error) {
+			cc, sc := net.Pipe()
+			cut := &cuttableConn{Conn: cc}
+			mu.Lock()
+			last = cut
+			mu.Unlock()
+			go m.Serve(sc)
+			return cut, nil
+		}
+		ccfg := ClientDefaults()
+		ccfg.Backoff = []time.Duration{10 * time.Millisecond}
+		cl, err := NewClient(dial, ccfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- cl.Run(ctx) }()
+		select {
+		case <-cl.Ready():
+		case err := <-done:
+			t.Fatalf("client exited before ready: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("client never became ready")
+		}
+		cut := func() {
+			mu.Lock()
+			c := last
+			mu.Unlock()
+			if c != nil {
+				c.cut()
+			}
+		}
+		stop := func() {
+			cancel()
+			_ = cl.Close()
+			<-done
+		}
+		return cl, cut, stop
+	}
+
+	cl1, cut1, stop1 := makeClient()
+	defer stop1()
+	select {
+	case vc := <-connCh:
+		serverConns = append(serverConns, vc)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never accepted session 1")
+	}
+
+	cl2, cut2, stop2 := makeClient()
+	defer stop2()
+	select {
+	case vc := <-connCh:
+		serverConns = append(serverConns, vc)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never accepted session 2")
+	}
+
+	// Reattach session 1 and verify it stays connected and serves traffic.
+	ev1 := make(chan bool, 8)
+	cl1.OnTransport(func(up bool) { ev1 <- up })
+	if !nextTransportEvent(t, ev1) {
+		t.Fatal("session 1 initial transport state = false, want true")
+	}
+	cut1()
+	if nextTransportEvent(t, ev1) {
+		t.Fatal("session 1 expected detach event")
+	}
+	if !nextTransportEvent(t, ev1) {
+		t.Fatal("session 1 expected reattach event")
+	}
+	if _, err := cl1.Conn().Write([]byte("ping1")); err != nil {
+		t.Fatalf("session 1 write after reattach: %v", err)
+	}
+	if got := string(readN(t, serverConns[0], 5)); got != "ping1" {
+		t.Fatalf("session 1 server read = %q, want ping1", got)
+	}
+
+	// While session 1 is actively serving after REATTACH, session 2 must also
+	// be able to REATTACH without hitting ErrSessionLimit / codeBusy.
+	ev2 := make(chan bool, 8)
+	cl2.OnTransport(func(up bool) { ev2 <- up })
+	if !nextTransportEvent(t, ev2) {
+		t.Fatal("session 2 initial transport state = false, want true")
+	}
+	cut2()
+	if nextTransportEvent(t, ev2) {
+		t.Fatal("session 2 expected detach event")
+	}
+	if !nextTransportEvent(t, ev2) {
+		t.Fatal("session 2 expected reattach event while session 1 is serving")
+	}
+	if _, err := cl2.Conn().Write([]byte("ping2")); err != nil {
+		t.Fatalf("session 2 write after reattach: %v", err)
+	}
+	if got := string(readN(t, serverConns[1], 5)); got != "ping2" {
+		t.Fatalf("session 2 server read = %q, want ping2", got)
+	}
+}
+
+// TestProbeNowWakesDetachedBackoff proves that calling ProbeNow while a
+// session is detached and sleeping in a long reconnect backoff wakes the timer
+// immediately and reattaches without waiting out the backoff.
+func TestProbeNowWakesDetachedBackoff(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, ServerDefaults())
+
+	backoffEntered := make(chan struct{}, 1)
+	ccfg := ClientDefaults()
+	ccfg.Backoff = []time.Duration{10 * time.Second}
+	ccfg.OnReconnect = func(st ReconnectState) {
+		if st.Phase == "backoff" {
+			select {
+			case backoffEntered <- struct{}{}:
+			default:
+			}
+		}
+	}
+	cl, err := NewClient(h.dial, ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- cl.Run(ctx) }()
+	defer func() {
+		cancel()
+		_ = cl.Close()
+		<-done
+	}()
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	sc := h.serverConn(t, 5*time.Second)
+
+	ev := make(chan bool, 8)
+	cl.OnTransport(func(up bool) { ev <- up })
+	if !nextTransportEvent(t, ev) {
+		t.Fatal("initial transport state = false, want true")
+	}
+
+	// Cut while offline so Run enters the 10s backoff timer.
+	h.setOffline(true)
+	h.cut()
+	if nextTransportEvent(t, ev) {
+		t.Fatal("expected detach event")
+	}
+	select {
+	case <-backoffEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never entered backoff phase")
+	}
+
+	// Bring the network back and wake via ProbeNow: reattach must happen far
+	// sooner than the 10s backoff.
+	h.setOffline(false)
+	start := time.Now()
+	cl.ProbeNow()
+
+	select {
+	case up := <-ev:
+		if !up {
+			t.Fatal("expected reattach (up=true)")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ProbeNow did not wake detached backoff promptly")
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("reattach took %v, expected < 2s after ProbeNow", elapsed)
+	}
+
+	if _, err := cl.Conn().Write([]byte("woke")); err != nil {
+		t.Fatalf("write after wake: %v", err)
+	}
+	if got := string(readN(t, sc, 4)); got != "woke" {
+		t.Fatalf("server read = %q, want woke", got)
+	}
+}
+
+// TestReconnectStateDiagnostics verifies OnReconnect phase/attempt/error
+// reporting across detach -> failed dial -> backoff -> dial -> reattach ->
+// connected, including single-line sanitization and length truncation.
+func TestReconnectStateDiagnostics(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, ServerDefaults())
+
+	var dialFail atomic.Bool
+	longErr := errors.New("dial failed:\n\t" + strings.Repeat("x", 200))
+	dial := func() (net.Conn, error) {
+		if dialFail.Load() {
+			return nil, longErr
+		}
+		return h.dial()
+	}
+
+	var mu sync.Mutex
+	var states []ReconnectState
+	sawDialErr := make(chan struct{}, 1)
+	reattached := make(chan struct{}, 1)
+
+	ccfg := ClientDefaults()
+	ccfg.Backoff = []time.Duration{15 * time.Millisecond}
+	ccfg.OnReconnect = func(st ReconnectState) {
+		mu.Lock()
+		states = append(states, st)
+		mu.Unlock()
+		if st.Phase == "backoff" && strings.Contains(st.LastErr, "dial failed:") {
+			select {
+			case sawDialErr <- struct{}{}:
+			default:
+			}
+		}
+		if st == (ReconnectState{}) {
+			select {
+			case reattached <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	cl, err := NewClient(dial, ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- cl.Run(ctx) }()
+	defer func() {
+		cancel()
+		_ = cl.Close()
+		<-done
+	}()
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	_ = h.serverConn(t, 5*time.Second)
+
+	// No reconnect states should be emitted during initial OPEN.
+	mu.Lock()
+	if len(states) != 0 {
+		t.Fatalf("unexpected reconnect states during initial OPEN: %+v", states)
+	}
+	mu.Unlock()
+
+	dialFail.Store(true)
+	h.cut()
+
+	select {
+	case <-sawDialErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("never observed backoff with dial error")
+	}
+
+	dialFail.Store(false)
+	select {
+	case <-reattached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("never observed zero ReconnectState on reattach")
+	}
+
+	mu.Lock()
+	got := append([]ReconnectState(nil), states...)
+	mu.Unlock()
+
+	var sawDial, sawReattach, sawTruncated bool
+	for _, st := range got {
+		if strings.ContainsAny(st.LastErr, "\r\n\t") {
+			t.Fatalf("LastErr contains whitespace control chars: %q", st.LastErr)
+		}
+		if len(st.LastErr) > maxReconnectErrLen {
+			t.Fatalf("LastErr len = %d > %d: %q", len(st.LastErr), maxReconnectErrLen, st.LastErr)
+		}
+		if st.Phase == "dial" && st.Attempt >= 1 {
+			sawDial = true
+		}
+		if st.Phase == "reattach" && st.Attempt >= 1 {
+			sawReattach = true
+		}
+		if strings.HasPrefix(st.LastErr, "dial failed: ") && strings.HasSuffix(st.LastErr, "...") {
+			sawTruncated = true
+		}
+	}
+	if !sawDial || !sawReattach || !sawTruncated {
+		t.Fatalf("missing expected reconnect transitions (dial=%v reattach=%v truncated=%v): %+v", sawDial, sawReattach, sawTruncated, got)
+	}
+	if last := got[len(got)-1]; last != (ReconnectState{}) {
+		t.Fatalf("final state = %+v, want zero ReconnectState", last)
 	}
 }

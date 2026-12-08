@@ -442,6 +442,10 @@ class TerminalSessionController extends ChangeNotifier {
 
   Future<void> disconnect() => _transport.disconnect();
 
+  /// Triggers an immediate liveness probe (or wakes a detached reconnect
+  /// backoff) on the underlying roaming transport, if any.
+  void probeLink() => _transport.rehome();
+
   /// Tears down the current transport and connects again. Used by the
   /// disconnect overlay's manual Retry — the only way back in once automatic
   /// reconnect has given up. Cancels any pending automatic attempt first.

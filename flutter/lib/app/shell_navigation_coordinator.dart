@@ -538,6 +538,10 @@ class ShellNavigationCoordinator extends ChangeNotifier {
         !session.isReconnecting &&
         (!session.isConnected || !session.isSessionAlive)) {
       unawaited(session.handleAppResumed());
+    } else if (session.isConnected &&
+        session.isSessionAlive &&
+        (session.tunnelRoute?.linkDown ?? false)) {
+      session.probeLink();
     }
     return session;
   }

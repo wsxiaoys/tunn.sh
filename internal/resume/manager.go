@@ -276,11 +276,18 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 	// Bound concurrent handshakes; a full table is a benign rejection.
 	select {
 	case m.sem <- struct{}{}:
-		defer func() { <-m.sem }()
 	default:
 		m.reject(tr, codeBusy)
 		return ErrSessionLimit
 	}
+	semHeld := true
+	releaseSem := func() {
+		if semHeld {
+			semHeld = false
+			<-m.sem
+		}
+	}
+	defer releaseSem()
 
 	m.mu.Lock()
 	sess := m.sessions[id]
@@ -324,6 +331,7 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 		return err
 	}
 	_ = tr.SetDeadline(time.Time{})
+	releaseSem()
 	sess.serve(tr, br, gen)
 	return nil
 }

@@ -734,3 +734,52 @@ func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
 	cancel()
 	<-done
 }
+
+// TestRedialEarlyWinnerReportsRoute proves that when redial takes an early
+// winner established during learnPeer (before a full race), it still reports
+// the route via Config.OnRoute so callers/UI observe the new path.
+func TestRedialEarlyWinnerReportsRoute(t *testing.T) {
+	t.Parallel()
+	var (
+		mu     sync.Mutex
+		routes []Route
+	)
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	var r *runner
+	r = &runner{
+		cfg: Config{
+			Log: io.Discard,
+			OnRoute: func(rt Route) {
+				mu.Lock()
+				routes = append(routes, rt)
+				mu.Unlock()
+			},
+			learnPeer: func(ctx context.Context) (peer, error) {
+				r.earlyW = &winner{
+					kind: "direct-wan",
+					rw:   pipeDuplexResume{c1},
+					rtt:  14 * time.Millisecond,
+				}
+				return peer{resume: true}, nil
+			},
+		},
+		count:       newCounter(),
+		upgradeKick: make(chan struct{}, 1),
+	}
+
+	conn, err := r.redial(context.Background())
+	if err != nil {
+		t.Fatalf("redial: %v", err)
+	}
+	defer conn.Close()
+
+	mu.Lock()
+	got := append([]Route(nil), routes...)
+	mu.Unlock()
+	if len(got) != 1 || got[0].Kind != "direct-wan" || got[0].RTT != 14*time.Millisecond {
+		t.Fatalf("OnRoute reports = %+v, want [{Kind:direct-wan RTT:14ms}]", got)
+	}
+}

@@ -124,8 +124,8 @@ func TestDialStartBadInputs(t *testing.T) {
 func TestDialStatusEventJSON(t *testing.T) {
 	rt := dial.Route{Kind: "direct", RTT: 12 * time.Millisecond}
 
-	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true))
-	down := decodeReply(t, dialStatusEventJSON(rt, true, false, true))
+	up := decodeReply(t, dialStatusEventJSON(rt, true, true, true, dial.ReconnectStatus{}))
+	down := decodeReply(t, dialStatusEventJSON(rt, true, false, true, dial.ReconnectStatus{}))
 	if up["event"] != "status" || down["event"] != "status" {
 		t.Fatalf("status event missing event:\"status\": up=%v down=%v", up, down)
 	}
@@ -152,13 +152,43 @@ func TestDialStatusEventJSON(t *testing.T) {
 			"event": "status", "state": "ready", "route": "relay", "rtt_ms": float64(0),
 		},
 	}
-	got := decodeReply(t, dialStatusEventJSON(dial.Route{}, false, true, true))
+	got := decodeReply(t, dialStatusEventJSON(dial.Route{}, false, true, true, dial.ReconnectStatus{}))
 	if !sameReply(got, cases["pending with a live link"]) {
 		t.Fatalf("pending reply = %v, want %v", got, cases["pending with a live link"])
 	}
-	got = decodeReply(t, dialStatusEventJSON(dial.Route{Kind: "relay"}, true, false, false))
+	got = decodeReply(t, dialStatusEventJSON(dial.Route{Kind: "relay"}, true, false, false, dial.ReconnectStatus{}))
 	if !sameReply(got, cases["route known, link unknown"]) {
 		t.Fatalf("unknown-link reply = %v, want %v", got, cases["route known, link unknown"])
+	}
+
+	// Reconnect diagnostics appear only when link is down and Phase is non-empty.
+	reconn := dial.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "dial tcp: timeout"}
+	gotDown := decodeReply(t, dialStatusEventJSON(rt, true, false, true, reconn))
+	wantDown := map[string]any{
+		"event":             "status",
+		"state":             "ready",
+		"route":             "direct",
+		"rtt_ms":            float64(12),
+		"link":              "down",
+		"reconnect_phase":   "backoff",
+		"reconnect_attempt": float64(2),
+		"reconnect_error":   "dial tcp: timeout",
+	}
+	if !sameReply(gotDown, wantDown) {
+		t.Fatalf("down+reconnect reply = %v, want %v", gotDown, wantDown)
+	}
+	gotDownNoErr := decodeReply(t, dialStatusEventJSON(rt, true, false, true, dial.ReconnectStatus{Phase: "dial", Attempt: 1}))
+	if _, hasErr := gotDownNoErr["reconnect_error"]; hasErr {
+		t.Fatalf("unexpected reconnect_error when LastErr is empty: %v", gotDownNoErr)
+	}
+	if gotDownNoErr["reconnect_phase"] != "dial" || gotDownNoErr["reconnect_attempt"] != float64(1) {
+		t.Fatalf("down+dial reply = %v, want phase=dial attempt=1", gotDownNoErr)
+	}
+	gotUpWithReconn := decodeReply(t, dialStatusEventJSON(rt, true, true, true, reconn))
+	for _, k := range []string{"reconnect_phase", "reconnect_attempt", "reconnect_error"} {
+		if _, exists := gotUpWithReconn[k]; exists {
+			t.Fatalf("link=up reply must omit %s: %v", k, gotUpWithReconn)
+		}
 	}
 
 	cleanClosed := decodeReply(t, dialClosedEventJSON(nil))
@@ -282,10 +312,13 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 		t.Fatal("OnData returned false, want true")
 	}
 
-	// Combined status push: OnLink before route -> pending+link; OnRoute -> ready+link; OnLink(false) -> ready+cached route+down.
+	// Combined status push: OnLink before route -> pending+link; OnRoute -> ready+link; OnLink(false) -> ready+cached route+down;
+	// OnReconnect while down -> includes reconnect_* fields; OnLink(true) -> clears reconnect_* fields; OnReconnect while up -> suppressed.
 	sess.cfg.OnLink(true)
 	sess.cfg.OnRoute(dial.Route{Kind: "direct", RTT: 9 * time.Millisecond})
+	sess.cfg.OnReconnect(dial.ReconnectStatus{Phase: "dial", Attempt: 1}) // suppressed while link is up
 	sess.cfg.OnLink(false)
+	sess.cfg.OnReconnect(dial.ReconnectStatus{Phase: "backoff", Attempt: 2, LastErr: "no route"})
 	sess.cfg.OnLink(true)
 
 	mu.Lock()
@@ -299,7 +332,8 @@ func TestDialStartWriteStopAndEvents(t *testing.T) {
 	wantEvents := []map[string]any{
 		{"event": "status", "state": "pending", "link": "up"},
 		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "up"},
-		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "down"},
+		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "down", "reconnect_phase": "dial", "reconnect_attempt": float64(1)},
+		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "down", "reconnect_phase": "backoff", "reconnect_attempt": float64(2), "reconnect_error": "no route"},
 		{"event": "status", "state": "ready", "route": "direct", "rtt_ms": float64(9), "link": "up"},
 	}
 	if len(gotEvents) != len(wantEvents) {

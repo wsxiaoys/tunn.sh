@@ -1,12 +1,15 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../support/test_doubles.dart';
@@ -526,4 +529,83 @@ void main() {
       expect(coordinator.inboxFilter, InboxFilter.unread);
     });
   });
+
+  test('prepareTerminalSession probes a live session whose resume link is down', () async {
+    const onlineNode = RoomNode(name: 'mac', online: true);
+    final roomController = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(
+        info: const RoomInfo(room: 'r1', self: 'me', nodes: [onlineNode]),
+      ),
+    );
+    addTearDown(roomController.dispose);
+    await roomController.init();
+
+    final route = ValueNotifier<TunnelRoute?>(
+      const TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: Duration(milliseconds: 5),
+        link: TunnelLink.down,
+      ),
+    );
+    addTearDown(route.dispose);
+    final roamingSession = _ProbingTerminalSession(tunnelRoute: route);
+    final workspace = TerminalWorkspaceController(
+      CountingTerminalRepository((_) => roamingSession),
+    );
+    addTearDown(workspace.dispose);
+    final alerts = InAppAlertController();
+    addTearDown(alerts.dispose);
+
+    final coordinator = ShellNavigationCoordinator(
+      roomController: roomController,
+      workspaceController: workspace,
+      alertController: alerts,
+      isActive: () => true,
+      isUnlocked: () => true,
+      isTerminalOpen: () => false,
+      popToRoot: () {},
+      popToTerminalRoute: () {},
+      openTerminal: (
+        _, {
+        String? initialTabId,
+        bool expectBlocked = false,
+        String? previewSnippet,
+        String? previewTimestamp,
+        AgentState? previewAlertState,
+      }) async {},
+      onTerminalTargetPrepared: () {},
+    );
+    addTearDown(coordinator.dispose);
+
+    // Open and connect the session first.
+    final session = workspace.open(roomController.hostFor(onlineNode));
+    await session.connect();
+    expect(roamingSession.rehomeCount, 0);
+
+    // Tapping into the node while linkDown is true should trigger probeLink().
+    coordinator.prepareTerminalSession(onlineNode);
+    expect(roamingSession.rehomeCount, 1);
+
+    // Once link is back up, tapping again should not spuriously probe.
+    route.value = const TunnelRoute(
+      kind: TunnelRouteKind.direct,
+      rtt: Duration(milliseconds: 5),
+      link: TunnelLink.up,
+    );
+    coordinator.prepareTerminalSession(onlineNode);
+    expect(roamingSession.rehomeCount, 1);
+  });
+}
+
+class _ProbingTerminalSession extends TrackableTerminalSession
+    implements RoamingTerminalSession {
+  _ProbingTerminalSession({super.tunnelRoute});
+
+  int rehomeCount = 0;
+
+  @override
+  Future<void> rehome() async {
+    rehomeCount += 1;
+  }
 }
