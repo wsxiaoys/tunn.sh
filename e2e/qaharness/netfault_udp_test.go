@@ -380,4 +380,42 @@ func TestUDPFaultProxyImpairAndRebindUpstream(t *testing.T) {
 	if _, ok := udpRoundTrip(t, c, "clean-again", time.Second); !ok {
 		t.Fatal("round-trip failed after /udp/clean")
 	}
+
+	// 5. Invalid /udp/impair parameters return 400 Bad Request.
+	badResp, err := http.Post(tcpProxy.ControlURL()+"/udp/impair", "application/json", bytes.NewBufferString(`{"delay_ms":-1,"loss_pct":150}`))
+	if err != nil {
+		t.Fatalf("POST invalid /udp/impair: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid /udp/impair status = %d, want 400", badResp.StatusCode)
+	}
+
+	// 6. Concurrent RebindUpstream + SetBlackhole/Clean must be race-free, and
+	// Close() must cancel and drain in-flight delayed sends promptly.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			_, _ = udpProxy.RebindUpstream()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 10 {
+			udpProxy.SetBlackhole(UDPModeExistingFlows, 0)
+			udpProxy.Clean()
+		}
+	}()
+	wg.Wait()
+
+	udpProxy.SetImpairment(5000, 0, 0)
+	_, _ = c.Write([]byte("in-flight-during-close"))
+	time.Sleep(20 * time.Millisecond)
+	closeStart := time.Now()
+	_ = udpProxy.Close()
+	if elapsed := time.Since(closeStart); elapsed > time.Second {
+		t.Fatalf("Close() waited too long for delayed packet timer: %v", elapsed)
+	}
 }

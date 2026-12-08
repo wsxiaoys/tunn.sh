@@ -747,6 +747,15 @@ func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
 		}
 	})
 
+	t.Run("valid host prefix override", func(t *testing.T) {
+		t.Setenv("TUNN_DIRECT_ADVERTISE", "host:127.0.0.1:41238")
+		got := dl.candidates()
+		want := []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41238}}
+		if len(got) != 1 || got[0] != want[0] {
+			t.Fatalf("candidates() = %+v, want %+v", got, want)
+		}
+	})
+
 	for _, bad := range []string{"not-an-addr", "127.0.0.1:0", "127.0.0.1"} {
 		t.Run("invalid_"+bad, func(t *testing.T) {
 			t.Setenv("TUNN_DIRECT_ADVERTISE", bad)
