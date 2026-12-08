@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -34,18 +35,20 @@ func inheritedFDState(t *testing.T) string {
 	return strings.TrimSpace(string(out))
 }
 
-// TestDropWin32OpenSSHFDState reproduces the Windows ProxyCommand chain
+// TestRunDropsWin32OpenSSHFDState reproduces the Windows ProxyCommand chain
 // ssh.exe → tunn dial → ssh.exe: the outer ssh.exe hands `tunn dial` its private
-// fd-state variable, and without dropping it every ssh.exe tunn starts inherits
-// a description of the outer ssh.exe's overlapped pipes.
-func TestDropWin32OpenSSHFDState(t *testing.T) {
+// fd-state variable, and unless run drops it before dispatching, every ssh.exe
+// tunn starts inherits a description of the outer ssh.exe's overlapped pipes.
+func TestRunDropsWin32OpenSSHFDState(t *testing.T) {
 	t.Setenv(win32OpenSSHFDStateEnv, "AQAAAAMDAQA=")
 
 	if got := inheritedFDState(t); got != `present=true value="AQAAAAMDAQA="` {
 		t.Fatalf("before drop, child saw %s; want the leaked fd state", got)
 	}
 
-	dropWin32OpenSSHFDState()
+	if code := run([]string{"help"}, io.Discard, io.Discard); code != 0 {
+		t.Fatalf("run help exit = %d, want 0", code)
+	}
 
 	if v, ok := os.LookupEnv(win32OpenSSHFDStateEnv); ok {
 		t.Fatalf("fd state still in the environment: %q", v)

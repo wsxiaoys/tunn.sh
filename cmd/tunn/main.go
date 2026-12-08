@@ -54,7 +54,6 @@ const (
 )
 
 func main() {
-	dropWin32OpenSSHFDState()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -63,6 +62,7 @@ func main() {
 // — including `help`/`-h`/`--help`, which print usage to stdout and exit 0 —
 // in-process.
 func run(args []string, stdout, stderr io.Writer) int {
+	dropWin32OpenSSHFDState()
 	if len(args) == 0 {
 		usageTo(stderr)
 		return exitUsage
