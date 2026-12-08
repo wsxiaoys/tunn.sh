@@ -9,10 +9,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"tunn.sh/internal/usersvc"
 )
@@ -220,9 +223,30 @@ func TestInstallDaemonUnchangedUnit(t *testing.T) {
 // startDetached seam (no fake) and confirm the child leads its own session
 // (its session id is its own pid) and completes after the call returns.
 func TestStartDetachedRunsInItsOwnSession(t *testing.T) {
+	if marker := os.Getenv("TUNN_SID_HELPER_MARKER"); marker != "" {
+		pid := os.Getpid()
+		sid, err := unix.Getsid(0)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "getsid:", err)
+			os.Exit(1)
+		}
+		tmp := marker + ".tmp"
+		if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %d\n", pid, sid)), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, "write marker:", err)
+			os.Exit(1)
+		}
+		if err := os.Rename(tmp, marker); err != nil {
+			fmt.Fprintln(os.Stderr, "rename marker:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "child")
-	line := "echo \"$$ $(ps -o sid= -p $$)\" > " + shQuote(marker)
+	// exec replaces /bin/sh with the same PID and session leadership, then
+	// queries POSIX getsid(0) directly so the check works on both Linux and
+	// macOS (BSD ps does not support `-o sid=`).
+	line := "TUNN_SID_HELPER_MARKER=" + shQuote(marker) + " exec " + shQuote(os.Args[0]) + " -test.run=^TestStartDetachedRunsInItsOwnSession$"
 	if err := startDetached(line); err != nil {
 		t.Fatalf("startDetached: %v", err)
 	}
@@ -238,6 +262,9 @@ func TestStartDetachedRunsInItsOwnSession(t *testing.T) {
 	pid, sid := fields[0], fields[1]
 	if pid != sid {
 		t.Fatalf("detached child pid=%s session=%s; Setsid must make it a session leader", pid, sid)
+	}
+	if parentSID, err := unix.Getsid(0); err == nil && sid == strconv.Itoa(parentSID) {
+		t.Fatalf("detached child session=%s matches parent session=%d; Setsid must create a new session", sid, parentSID)
 	}
 }
 

@@ -215,8 +215,10 @@ func TestPtySSHTTY(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.Wait()
-	if !regexp.MustCompile(`TTY:/dev/pts/\d+:END`).MatchString(out.String()) {
-		t.Fatalf("pty SSH_TTY: %q", out.String())
+	// Allocated pty devices are /dev/pts/N on Linux and /dev/ttysNNN on macOS;
+	// also ensure the parent's /dev/pts/999 never leaks through.
+	if got := out.String(); !regexp.MustCompile(`TTY:/dev/(?:pts/|ttys)\d+:END`).MatchString(got) || strings.Contains(got, "/dev/pts/999") {
+		t.Fatalf("pty SSH_TTY: %q", got)
 	}
 
 	// A non-pty exec sees no SSH_TTY, matching OpenSSH.
