@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/resume"
 )
 
 // ── fake relay (an x/crypto/ssh server standing in for tunn.sh) ─────────────
@@ -1160,4 +1161,411 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 			t.Fatalf("Read = %q, want %q", buf, "hello\n")
 		}
 	})
+}
+
+// blackholeSSHChannel stands in for an ssh.Channel riding a blackholed TCP
+// socket (e.g. after VPN teardown): Read, Write, and Close all block until
+// test cleanup closes release.
+type blackholeSSHChannel struct {
+	readEntered  chan struct{}
+	writeEntered chan struct{}
+	closeEntered chan struct{}
+	release      chan struct{}
+
+	readOnce  sync.Once
+	writeOnce sync.Once
+	closeOnce sync.Once
+}
+
+func newBlackholeSSHChannel(t *testing.T) *blackholeSSHChannel {
+	t.Helper()
+	ch := &blackholeSSHChannel{
+		readEntered:  make(chan struct{}),
+		writeEntered: make(chan struct{}),
+		closeEntered: make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	t.Cleanup(func() { close(ch.release) })
+	return ch
+}
+
+func (c *blackholeSSHChannel) Read([]byte) (int, error) {
+	c.readOnce.Do(func() { close(c.readEntered) })
+	<-c.release
+	return 0, io.EOF
+}
+
+func (c *blackholeSSHChannel) Write([]byte) (int, error) {
+	c.writeOnce.Do(func() { close(c.writeEntered) })
+	<-c.release
+	return 0, io.EOF
+}
+
+func (c *blackholeSSHChannel) Close() error {
+	c.closeOnce.Do(func() { close(c.closeEntered) })
+	<-c.release
+	return nil
+}
+
+func (c *blackholeSSHChannel) CloseWrite() error { return nil }
+func (c *blackholeSSHChannel) SendRequest(string, bool, []byte) (bool, error) {
+	return false, nil
+}
+func (c *blackholeSSHChannel) Stderr() io.ReadWriter { return nil }
+
+// TestChannelPipeBlackholeCloseUnblocksReadWrite verifies that Close on a
+// channelPipe wrapping a blackholed ssh.Channel returns immediately, invokes
+// onClose exactly once, and immediately unblocks concurrent Read and Write
+// with net.ErrClosed.
+func TestChannelPipeBlackholeCloseUnblocksReadWrite(t *testing.T) {
+	t.Parallel()
+	ch := newBlackholeSSHChannel(t)
+	var onCloseCalls atomic.Int32
+	p := newChannelPipe(ch, func() { onCloseCalls.Add(1) })
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := p.Read(buf)
+		readErrCh <- err
+	}()
+
+	writeErrCh := make(chan error, 1)
+	writeBuf := []byte("hello-blackhole")
+	go func() {
+		_, err := p.Write(writeBuf)
+		writeErrCh <- err
+	}()
+
+	select {
+	case <-ch.readEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("channel Read was not entered")
+	}
+	select {
+	case <-ch.writeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("channel Write was not entered")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- p.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close err = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on blackholed ssh.Channel")
+	}
+
+	// Second Close must be a no-op and must not re-invoke onClose.
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Close err = %v, want nil", err)
+	}
+	if got := onCloseCalls.Load(); got != 1 {
+		t.Fatalf("onClose calls = %d, want 1", got)
+	}
+
+	select {
+	case err := <-readErrCh:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Read err = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Read did not unblock after Close on blackholed channel")
+	}
+
+	select {
+	case err := <-writeErrCh:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write err = %v, want net.ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Write did not unblock after Close on blackholed channel")
+	}
+	// Mutate caller's write buffer immediately after Write returns to verify
+	// no data race with the still-blocked p.ch.Write goroutine under -race.
+	writeBuf[0] = 'X'
+
+	select {
+	case <-ch.closeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("underlying channel Close was not invoked asynchronously")
+	}
+
+	if err := p.CloseWrite(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("CloseWrite after Close = %v, want net.ErrClosed", err)
+	}
+}
+
+// TestChannelPipeBlackholeSetDeadlineUnblocksReadWrite verifies that
+// SetDeadline immediately unblocks concurrent Read and Write with
+// os.ErrDeadlineExceeded even when ch.Read, ch.Write, and ch.Close are all
+// blocked on a blackholed socket.
+func TestChannelPipeBlackholeSetDeadlineUnblocksReadWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		deadline func() time.Time
+	}{
+		{"timer-expiry", func() time.Time { return time.Now().Add(30 * time.Millisecond) }},
+		{"past-deadline", func() time.Time { return time.Now().Add(-time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ch := newBlackholeSSHChannel(t)
+			p := newChannelPipe(ch, nil)
+
+			readErrCh := make(chan error, 1)
+			go func() {
+				_, err := p.Read(make([]byte, 16))
+				readErrCh <- err
+			}()
+
+			writeErrCh := make(chan error, 1)
+			go func() {
+				_, err := p.Write([]byte("hello"))
+				writeErrCh <- err
+			}()
+
+			select {
+			case <-ch.readEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("channel Read was not entered")
+			}
+			select {
+			case <-ch.writeEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("channel Write was not entered")
+			}
+
+			if err := p.SetDeadline(tc.deadline()); err != nil {
+				t.Fatalf("SetDeadline: %v", err)
+			}
+
+			select {
+			case err := <-readErrCh:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("Read err = %v, want os.ErrDeadlineExceeded", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Read did not unblock on SetDeadline")
+			}
+
+			select {
+			case err := <-writeErrCh:
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("Write err = %v, want os.ErrDeadlineExceeded", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Write did not unblock on SetDeadline")
+			}
+
+			if err := p.CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("CloseWrite after deadline = %v, want os.ErrDeadlineExceeded", err)
+			}
+		})
+	}
+}
+
+// blackholeableSSHChannel delegates to an underlying net.Conn until blackhole()
+// is called, after which Read, Write, and Close block until release is closed.
+// This reproduces a relay channel that completed OPEN/OK and then had its TCP
+// socket blackholed (e.g. VPN disabled) while the peer never delivers EOF.
+type blackholeableSSHChannel struct {
+	conn       net.Conn
+	blackholed atomic.Bool
+	release    chan struct{}
+}
+
+func newBlackholeableSSHChannel(t *testing.T, conn net.Conn) *blackholeableSSHChannel {
+	t.Helper()
+	ch := &blackholeableSSHChannel{
+		conn:    conn,
+		release: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		close(ch.release)
+		_ = conn.Close()
+	})
+	return ch
+}
+
+func (c *blackholeableSSHChannel) blackhole() { c.blackholed.Store(true) }
+
+func (c *blackholeableSSHChannel) Read(b []byte) (int, error) {
+	if c.blackholed.Load() {
+		<-c.release
+		return 0, io.EOF
+	}
+	n, err := c.conn.Read(b)
+	if c.blackholed.Load() {
+		<-c.release
+		return 0, io.EOF
+	}
+	return n, err
+}
+
+func (c *blackholeableSSHChannel) Write(b []byte) (int, error) {
+	if c.blackholed.Load() {
+		<-c.release
+		return 0, io.EOF
+	}
+	return c.conn.Write(b)
+}
+
+func (c *blackholeableSSHChannel) Close() error {
+	if c.blackholed.Load() {
+		<-c.release
+		return nil
+	}
+	return c.conn.Close()
+}
+
+func (c *blackholeableSSHChannel) CloseWrite() error { return nil }
+func (c *blackholeableSSHChannel) SendRequest(string, bool, []byte) (bool, error) {
+	return false, nil
+}
+func (c *blackholeableSSHChannel) Stderr() io.ReadWriter { return nil }
+
+// TestResumeClientSwapTransportFromBlackholedChannelPipe reproduces the VPN-off
+// relay->direct upgrade deadlock: a live resume.Client riding a channelPipe has
+// its underlying SSH channel blackholed, then SwapTransport installs a healthy
+// direct transport. serveTransport must switch promptly without hanging on the
+// blackholed channelPipe, and bidirectional data must flow over the new path.
+func TestResumeClientSwapTransportFromBlackholedChannelPipe(t *testing.T) {
+	t.Parallel()
+	mgr := resume.NewManager(resume.ServerDefaults())
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	relayClientRaw, relayServer := net.Pipe()
+	t.Cleanup(func() { _ = relayServer.Close() })
+	go mgr.Serve(relayServer)
+
+	bhCh := newBlackholeableSSHChannel(t, relayClientRaw)
+	relayPipe := newChannelPipe(bhCh, nil)
+	relayTr := newTransportConn(relayPipe)
+
+	var dialed atomic.Int32
+	client, err := resume.NewClient(func() (net.Conn, error) {
+		if dialed.Add(1) == 1 {
+			return relayTr, nil
+		}
+		return nil, errors.New("unexpected redial")
+	}, resume.ClientDefaults())
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
+	t.Cleanup(func() {
+		_ = client.Close()
+		cancel()
+		select {
+		case <-runDone:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	var serverConn *resume.VirtualConn
+	acceptDone := make(chan error, 1)
+	go func() {
+		var err error
+		serverConn, err = mgr.Accept()
+		acceptDone <- err
+	}()
+
+	select {
+	case <-client.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("resume.Client did not become ready on initial channelPipe")
+	}
+	select {
+	case err := <-acceptDone:
+		if err != nil {
+			t.Fatalf("mgr.Accept: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("mgr.Accept did not return")
+	}
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	clientConn := client.Conn()
+	t.Cleanup(func() { _ = clientConn.Close() })
+
+	// Verify the session is live on the relay channelPipe before blackholing.
+	if _, err := clientConn.Write([]byte("before-swap")); err != nil {
+		t.Fatalf("client Write before swap: %v", err)
+	}
+	buf := make([]byte, len("before-swap"))
+	if _, err := io.ReadFull(serverConn, buf); err != nil {
+		t.Fatalf("server Read before swap: %v", err)
+	}
+	if string(buf) != "before-swap" {
+		t.Fatalf("server got %q, want %q", buf, "before-swap")
+	}
+
+	// Blackhole the relay channel (VPN off: Read/Write/Close all hang).
+	bhCh.blackhole()
+
+	// Upgrade to a healthy direct transport via SwapTransport.
+	directClient, directServer := net.Pipe()
+	t.Cleanup(func() {
+		_ = directClient.Close()
+		_ = directServer.Close()
+	})
+	go mgr.Serve(directServer)
+
+	swapCtx, swapCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer swapCancel()
+	if err := client.SwapTransport(swapCtx, directClient); err != nil {
+		t.Fatalf("SwapTransport: %v", err)
+	}
+
+	// Bidirectional data must flow promptly over the swapped direct transport;
+	// if serveTransport were wedged waiting on the blackholed channelPipe,
+	// these reads/writes would hang until timeout.
+	ioDone := make(chan error, 1)
+	go func() {
+		if _, err := clientConn.Write([]byte("after-swap-ping")); err != nil {
+			ioDone <- fmt.Errorf("client Write after swap: %w", err)
+			return
+		}
+		gotPing := make([]byte, len("after-swap-ping"))
+		if _, err := io.ReadFull(serverConn, gotPing); err != nil {
+			ioDone <- fmt.Errorf("server Read after swap: %w", err)
+			return
+		}
+		if string(gotPing) != "after-swap-ping" {
+			ioDone <- fmt.Errorf("server got %q, want %q", gotPing, "after-swap-ping")
+			return
+		}
+		if _, err := serverConn.Write([]byte("after-swap-pong")); err != nil {
+			ioDone <- fmt.Errorf("server Write after swap: %w", err)
+			return
+		}
+		gotPong := make([]byte, len("after-swap-pong"))
+		if _, err := io.ReadFull(clientConn, gotPong); err != nil {
+			ioDone <- fmt.Errorf("client Read after swap: %w", err)
+			return
+		}
+		if string(gotPong) != "after-swap-pong" {
+			ioDone <- fmt.Errorf("client got %q, want %q", gotPong, "after-swap-pong")
+			return
+		}
+		ioDone <- nil
+	}()
+
+	select {
+	case err := <-ioDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("bidirectional data stalled after SwapTransport (serveTransport wedged on blackholed channelPipe)")
+	}
 }
