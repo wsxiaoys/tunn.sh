@@ -294,3 +294,90 @@ func TestUDPFaultProxyDistinctFlowsAndModes(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPFaultProxyImpairAndRebindUpstream(t *testing.T) {
+	echo := startUDPEchoServer(t)
+
+	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")
+	tcpProxy, err := StartNetFaultProxy("127.0.0.1:1", ProfileClean, logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcpProxy.Close() })
+
+	udpProxy, err := StartUDPFaultProxy(echo.Addr(), tcpProxy.logEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udpProxy.Close() })
+	tcpProxy.AttachUDP(udpProxy)
+
+	c := dialUDPClient(t, udpProxy.ListenAddr())
+
+	// 1. Baseline round-trip records initial upstream port.
+	reply1, ok := udpRoundTrip(t, c, "before-rebind", time.Second)
+	if !ok {
+		t.Fatal("baseline round-trip failed")
+	}
+	src1, _, found := strings.Cut(reply1, "|")
+	if !found {
+		t.Fatalf("unexpected reply %q", reply1)
+	}
+
+	// 2. Rebind upstream simulates NAT mapping port drift without changing client socket.
+	resp, err := http.Post(tcpProxy.ControlURL()+"/udp/rebind_upstream", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /udp/rebind_upstream: %v", err)
+	}
+	var rebindResp struct {
+		Rebound int `json:"rebound"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rebindResp); err != nil {
+		t.Fatalf("decode rebind response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if rebindResp.Rebound != 1 {
+		t.Fatalf("rebound = %d, want 1", rebindResp.Rebound)
+	}
+
+	reply2, ok := udpRoundTrip(t, c, "after-rebind", time.Second)
+	if !ok {
+		t.Fatal("round-trip after rebind failed")
+	}
+	src2, _, found := strings.Cut(reply2, "|")
+	if !found {
+		t.Fatalf("unexpected reply %q", reply2)
+	}
+	if src1 == src2 {
+		t.Fatalf("upstream source addr did not change after rebind: both %q", src1)
+	}
+
+	// 3. One-way delay of 40ms => round-trip >= 70ms.
+	st := postUDPJSON(t, tcpProxy.ControlURL(), "/udp/impair", `{"delay_ms":40,"jitter_ms":0,"loss_pct":0}`)
+	if st.DelayMS != 40 || st.LossPct != 0 {
+		t.Fatalf("unexpected status after /udp/impair: %+v", st)
+	}
+	t0 := time.Now()
+	if _, ok := udpRoundTrip(t, c, "delayed", time.Second); !ok {
+		t.Fatal("delayed round-trip failed")
+	}
+	if elapsed := time.Since(t0); elapsed < 65*time.Millisecond {
+		t.Fatalf("delayed round-trip too fast: %v (want >= 65ms)", elapsed)
+	}
+
+	// 4. 100% loss drops datagrams and increments dropped counters; /udp/clean resets.
+	st = postUDPJSON(t, tcpProxy.ControlURL(), "/udp/impair", `{"delay_ms":0,"jitter_ms":0,"loss_pct":100}`)
+	if st.LossPct != 100 {
+		t.Fatalf("loss_pct = %v, want 100", st.LossPct)
+	}
+	if reply, ok := udpRoundTrip(t, c, "dropped", 100*time.Millisecond); ok {
+		t.Fatalf("unexpected reply under 100%% loss: %q", reply)
+	}
+	st = postUDPJSON(t, tcpProxy.ControlURL(), "/udp/clean", "")
+	if st.DelayMS != 0 || st.JitterMS != 0 || st.LossPct != 0 {
+		t.Fatalf("impairment not cleared by /udp/clean: %+v", st)
+	}
+	if _, ok := udpRoundTrip(t, c, "clean-again", time.Second); !ok {
+		t.Fatal("round-trip failed after /udp/clean")
+	}
+}

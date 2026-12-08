@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/store"
 )
 
 // EnvManifest is written to <out>/env.json for the Dart QA test (or any
@@ -149,15 +148,10 @@ func runMain(args []string) int {
 		return 1
 	}
 
-	// 2. Generate caller + node ed25519 keys and enroll in an isolated room.
+	// 2. Generate caller ed25519 key and create an isolated room.
 	adminKey := filepath.Join(absOutDir, "caller_ed25519")
-	nodeKey := filepath.Join(scratchDir, "node_ed25519")
 	if err := genSSHKey(adminKey, "caller@qa"); err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: gen caller key:", err)
-		return 1
-	}
-	if err := genSSHKey(nodeKey, *nodeName+"@qa"); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: gen node key:", err)
 		return 1
 	}
 	adminPub, err := os.ReadFile(adminKey + ".pub")
@@ -165,23 +159,16 @@ func runMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "qaharness: read admin pub:", err)
 		return 1
 	}
-	nodePub, err := os.ReadFile(nodeKey + ".pub")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: read node pub:", err)
-		return 1
-	}
 	room, err := srv.Mesh.Store.CreateRoom(strings.TrimSpace(string(adminPub)))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: CreateRoom:", err)
 		return 1
 	}
-	if _, err := srv.Mesh.AddMember(room.ID, strings.TrimSpace(string(nodePub)), *nodeName, store.Access{Node: true}); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: AddMember:", err)
-		return 1
-	}
 
-	// 3. Start userspace TCP netfault proxy in front of the relay hop, plus the
-	// userspace UDP fault proxy that qa-node advertises for Direct QUIC links.
+	// 3. Start userspace TCP netfault proxy in front of the client->relay hop,
+	// a second TCP netfault proxy in front of the primary node->relay hop,
+	// the userspace UDP fault proxy for Direct QUIC links, and a local loopback
+	// STUN server for WAN srflx punch scenarios.
 	netfaultLog := filepath.Join(absOutDir, "netfault.jsonl")
 	proxy, err := StartNetFaultProxy(relayAddr, profile, netfaultLog)
 	if err != nil {
@@ -190,13 +177,32 @@ func runMain(args []string) int {
 	}
 	defer proxy.Close()
 
+	nodeFaultLog := filepath.Join(absOutDir, "node_netfault.jsonl")
+	nodeProxy, err := StartNetFaultProxy(relayAddr, ProfileClean, nodeFaultLog)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: StartNetFaultProxy(node):", err)
+		return 1
+	}
+	defer nodeProxy.Close()
+
 	udpProxy, err := StartUDPFaultProxy("", proxy.logEvent)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "qaharness: StartUDPFaultProxy:", err)
 		return 1
 	}
 	defer udpProxy.Close()
+	if profile == ProfileSlow {
+		// Mirror slow WAN/mobile RTT on the Direct UDP hop as well (~120ms RTT).
+		udpProxy.SetImpairment(60, 20, 0)
+	}
 	proxy.AttachUDP(udpProxy)
+
+	stunSrv, err := startLocalSTUN()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: startLocalSTUN:", err)
+		return 1
+	}
+	defer stunSrv.Close()
 
 	// 4. Start isolated muxer (hc, rex, herdr, or tuios).
 	mux, err := startIsolatedMuxer(*muxerName)
@@ -210,104 +216,48 @@ func runMain(args []string) int {
 	}
 	defer mux.Close()
 
-	// 5. Start real `tunn` node subprocess against the local relay.
-	nodeSSHConfig := filepath.Join(scratchDir, "node-ssh-config")
-	sshCfgBody := "Host *\n" +
-		"  IdentityFile " + nodeKey + "\n" +
-		"  IdentitiesOnly yes\n" +
-		"  StrictHostKeyChecking no\n" +
-		"  UserKnownHostsFile /dev/null\n" +
-		"  LogLevel ERROR\n" +
-		"  BatchMode yes\n" +
-		"  ConnectTimeout 10\n"
-	if err := os.WriteFile(nodeSSHConfig, []byte(sshCfgBody), 0o600); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: write node ssh config:", err)
-		return 1
-	}
-
+	// 5. Start real `tunn` node subprocess against the local relay (via nodeProxy).
 	nodeLogPath := filepath.Join(absOutDir, "node.log")
-	nodeLogFile, err := os.OpenFile(nodeLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	primaryNode, err := newManagedNode(managedNodeConfig{
+		Name:       *nodeName,
+		TunnBin:    absTunnBin,
+		RelayAddr:  nodeProxy.ListenAddr(),
+		ShellCmd:   mux.ShellCmd,
+		PeerRelay:  false,
+		UDPProxy:   udpProxy,
+		Server:     srv,
+		RoomID:     room.ID,
+		ScratchDir: scratchDir,
+		LogPath:    nodeLogPath,
+		Mux:        mux,
+	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: open node.log:", err)
+		fmt.Fprintln(os.Stderr, "qaharness: newManagedNode:", err)
 		return 1
 	}
-	defer nodeLogFile.Close()
+	defer primaryNode.CloseLog()
+	defer primaryNode.Stop()
+	if err := primaryNode.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: start primary node:", err)
+		return 1
+	}
+	_, _, baselineFDs := primaryNode.SnapshotBeforeTeardown()
 
-	nodeCache := filepath.Join(scratchDir, "node-cache")
-	nodeState := filepath.Join(scratchDir, "node-state")
-	nodeData := filepath.Join(scratchDir, "node-data")
-	nodeRT := filepath.Join(scratchDir, "node-rt")
-	for _, d := range []string{nodeCache, nodeState, nodeData, nodeRT} {
-		_ = os.MkdirAll(d, 0o700)
+	aux := &auxController{
+		primary:    primaryNode,
+		nodeProxy:  nodeProxy,
+		tunnBin:    absTunnBin,
+		relayAddr:  relayAddr,
+		stunAddr:   stunSrv.Addr(),
+		srv:        srv,
+		roomID:     room.ID,
+		scratchDir: scratchDir,
+		outDir:     absOutDir,
+		mux:        mux,
+		logFn:      proxy.logEvent,
 	}
-
-	nodeCmd := exec.Command(absTunnBin, "daemon", "--relay", relayAddr, "--peer-relay=false", "--shell", mux.ShellCmd)
-	nodePath := os.Getenv("PATH")
-	if mux.ExtraPath != "" {
-		nodePath = mux.ExtraPath + ":" + nodePath
-	}
-	nodeOverrides := append([]string{
-		"PATH=" + nodePath,
-		"TUNN_SSH=ssh -F " + nodeSSHConfig,
-		"TUNN_CACHE=" + nodeCache,
-		"TUNN_STATE=" + nodeState,
-		"TUNN_DATA=" + nodeData,
-		"TUNN_RUNTIME=" + nodeRT,
-		"TUNN_STUN=off",
-		"TUNN_STUN_SECONDARY=off",
-		"TUNN_DIRECT_ADVERTISE=" + udpProxy.ListenAddr(),
-		"TUNN_SYNC=false",
-		"TUNN_DEBUG=1",
-	}, mux.Env...)
-	nodeBaseEnv := stripEnvPrefixes(os.Environ(), mux.StripEnvPrefixes...)
-	nodeCmd.Env = mergeEnv(nodeBaseEnv, nodeOverrides)
-	nodeCmd.Stdout = nodeLogFile
-	nodeCmd.Stderr = nodeLogFile
-	if err := nodeCmd.Start(); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: start tunn node:", err)
-		return 1
-	}
-	nodeDone := make(chan error, 1)
-	go func() {
-		nodeDone <- nodeCmd.Wait()
-	}()
-	var nodeStopped bool
-	var nodeExitDesc string
-	stopNode := func() {
-		if nodeStopped || nodeCmd.Process == nil {
-			return
-		}
-		nodeStopped = true
-		var waitErr error
-		select {
-		case waitErr = <-nodeDone:
-		default:
-			_ = nodeCmd.Process.Signal(syscall.SIGTERM)
-			select {
-			case waitErr = <-nodeDone:
-			case <-time.After(3 * time.Second):
-				_ = nodeCmd.Process.Kill()
-				waitErr = <-nodeDone
-			}
-		}
-		nodeExitDesc = formatProcessExit(nodeCmd.ProcessState, waitErr)
-	}
-	defer stopNode()
-
-	if err := waitNodeOnline(srv, room.ID, *nodeName, 20*time.Second); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness:", err)
-		return 1
-	}
-	directPort, err := waitNodeDirectPort(filepath.Join(nodeState, "daemon.json"), 5*time.Second)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness:", err)
-		return 1
-	}
-	if err := udpProxy.SetUpstream(fmt.Sprintf("127.0.0.1:%d", directPort)); err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: udpProxy.SetUpstream:", err)
-		return 1
-	}
-	baselineFDs := openFDCount(nodeCmd.Process.Pid)
+	defer aux.Close()
+	aux.Register(proxy.ControlMux())
 
 	// 6. Write env.json manifest.
 	manifest := EnvManifest{
@@ -351,10 +301,10 @@ func runMain(args []string) int {
 		c.Env = mergeEnv(os.Environ(), []string{
 			"TUNN_QA_ENV=" + envPath,
 			"TUNN_CACHE=" + clientCache,
-			"TUNN_STUN=off",
+			"TUNN_STUN=" + stunSrv.Addr(),
 			"TUNN_STUN_SECONDARY=off",
-			"TUNN_UPGRADE=false",
-			"TUNN_PEER_RELAY=false",
+			"TUNN_UPGRADE=true",
+			"TUNN_PEER_RELAY=true",
 		})
 		if err := c.Run(); err != nil {
 			if ee, ok := err.(*exec.ExitError); ok {
@@ -373,19 +323,8 @@ func runMain(args []string) int {
 	}
 
 	// Collect real post-run node/muxer/harness evidence before tearing down the node.
-	aliveBeforeTeardown := true
-	select {
-	case err := <-nodeDone:
-		aliveBeforeTeardown = false
-		nodeStopped = true
-		nodeExitDesc = formatProcessExit(nodeCmd.ProcessState, err)
-	default:
-	}
-	postRunFDs := -1
-	if aliveBeforeTeardown && nodeCmd.Process != nil {
-		postRunFDs = openFDCount(nodeCmd.Process.Pid)
-	}
-	daemonJSON := readTrimmed(filepath.Join(nodeState, "daemon.json"))
+	nodePid, aliveBeforeTeardown, postRunFDs := primaryNode.SnapshotBeforeTeardown()
+	daemonJSON := readTrimmed(filepath.Join(primaryNode.nodeState, "daemon.json"))
 	muxSummary := mux.PostRunSummary()
 	var relayBytesIn, relayBytesOut int64
 	nodeOnlineAtEnd := false
@@ -398,13 +337,24 @@ func runMain(args []string) int {
 		}
 	}
 
-	// Stop the node and flush its log before scanning for race/panic and writing report.md.
-	stopNode()
-	_ = nodeLogFile.Sync()
+	// Stop the nodes and flush logs before scanning for race/panic and writing report.md.
+	aux.Close()
+	primaryNode.Stop()
+	nodeExitDesc := primaryNode.ExitDesc()
+	if primaryNode.logFile != nil {
+		_ = primaryNode.logFile.Sync()
+	}
 
-	fatalNodeLines := scanNodeLogForFatal(nodeLogPath)
+	var fatalNodeLines []string
+	for _, lp := range []string{
+		nodeLogPath,
+		filepath.Join(absOutDir, "node-wan.log"),
+		filepath.Join(absOutDir, "node-peer-relay.log"),
+	} {
+		fatalNodeLines = append(fatalNodeLines, scanNodeLogForFatal(lp)...)
+	}
 	if len(fatalNodeLines) > 0 {
-		fmt.Fprintf(os.Stderr, "qaharness: FATAL detected in node.log (%d match(es)): %s\n", len(fatalNodeLines), fatalNodeLines[0])
+		fmt.Fprintf(os.Stderr, "qaharness: FATAL detected in node log (%d match(es)): %s\n", len(fatalNodeLines), fatalNodeLines[0])
 		if exitCode == 0 {
 			exitCode = 1
 		}
@@ -429,14 +379,16 @@ func runMain(args []string) int {
 		fdDelta = postRunFDs - baselineFDs
 	}
 	fmt.Fprintf(&post, "[harness] node process pid=%d alive_before_teardown=%v online_in_relay=%v relay_bytes_in=%d relay_bytes_out=%d fds_baseline=%d fds_post=%d fds_delta=%d; teardown=%s\n",
-		nodeCmd.Process.Pid, aliveBeforeTeardown, nodeOnlineAtEnd, relayBytesIn, relayBytesOut, baselineFDs, postRunFDs, fdDelta, nodeExitDesc)
+		nodePid, aliveBeforeTeardown, nodeOnlineAtEnd, relayBytesIn, relayBytesOut, baselineFDs, postRunFDs, fdDelta, nodeExitDesc)
 	for _, fl := range fatalNodeLines {
 		fmt.Fprintf(&post, "[harness] FATAL in node.log: %s\n", fl)
 	}
 	fmt.Fprintf(&post, "[harness] session-log note: tunn daemon (internal/node/session.go) emits no per-session open/close/retarget log; client_result=%s (exit=%d)\n",
 		outcomeLabel, exitCode)
-	_, _ = nodeLogFile.WriteString(post.String())
-	_ = nodeLogFile.Sync()
+	if primaryNode.logFile != nil {
+		_, _ = primaryNode.logFile.WriteString(post.String())
+		_ = primaryNode.logFile.Sync()
+	}
 
 	// 8. Write compact report.md.
 	if err := writeReport(manifest, exitCode == 0); err != nil {

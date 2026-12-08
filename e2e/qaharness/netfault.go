@@ -55,9 +55,10 @@ type netfaultEvent struct {
 // injects latency/jitter, blackholes, or TCP drops without tc netem.
 type NetFaultProxy struct {
 	upstream string
-	ln       net.Listener
-	ctrlLn   net.Listener
-	ctrlSrv  *http.Server
+	ln      net.Listener
+	ctrlLn  net.Listener
+	ctrlMux *http.ServeMux
+	ctrlSrv *http.Server
 
 	logMu   sync.Mutex
 	logFile *os.File
@@ -140,6 +141,9 @@ func StartNetFaultProxy(upstream string, initial NetProfile, logPath string) (*N
 	mux.HandleFunc("/udp/status", p.handleUDPStatus)
 	mux.HandleFunc("/udp/blackhole", p.handleUDPBlackhole)
 	mux.HandleFunc("/udp/clean", p.handleUDPClean)
+	mux.HandleFunc("/udp/impair", p.handleUDPImpair)
+	mux.HandleFunc("/udp/rebind_upstream", p.handleUDPRebindUpstream)
+	p.ctrlMux = mux
 	p.ctrlSrv = &http.Server{Handler: mux}
 
 	p.logEvent(netfaultEvent{
@@ -159,8 +163,9 @@ func StartNetFaultProxy(upstream string, initial NetProfile, logPath string) (*N
 	return p, nil
 }
 
-func (p *NetFaultProxy) ListenAddr() string { return p.ln.Addr().String() }
-func (p *NetFaultProxy) ControlURL() string { return "http://" + p.ctrlLn.Addr().String() }
+func (p *NetFaultProxy) ListenAddr() string      { return p.ln.Addr().String() }
+func (p *NetFaultProxy) ControlURL() string      { return "http://" + p.ctrlLn.Addr().String() }
+func (p *NetFaultProxy) ControlMux() *http.ServeMux { return p.ctrlMux }
 
 // AttachUDP exposes a UDPFaultProxy's control endpoints (/udp/*) on this
 // proxy's HTTP control server.
@@ -445,6 +450,24 @@ func (p *NetFaultProxy) handleUDPClean(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u.handleClean(w, r)
+}
+
+func (p *NetFaultProxy) handleUDPImpair(w http.ResponseWriter, r *http.Request) {
+	u := p.udpProxy()
+	if u == nil {
+		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleImpair(w, r)
+}
+
+func (p *NetFaultProxy) handleUDPRebindUpstream(w http.ResponseWriter, r *http.Request) {
+	u := p.udpProxy()
+	if u == nil {
+		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleRebindUpstream(w, r)
 }
 
 func (p *NetFaultProxy) acceptLoop() {
