@@ -1,19 +1,17 @@
 name: release
 
-# Rolling releases off master. The `build` job builds and signs the dist/
-# binaries (plus the Android APK) ONCE; two consumers take that same artifact —
-# a `latest` GitHub Release carrying the tunn clients, and the container image
+# Rolling releases off master, gated on the `build` workflow passing on master
+# (or triggered manually via workflow_dispatch). The `build` job builds and
+# signs the dist/ binaries (plus the Android APK) ONCE; two consumers take that
+# same artifact — a `latest` GitHub Release carrying the tunn clients, and the
+# container image
 # pushed to GHCR as `:latest`. The image packages the built binaries (the
 # Dockerfile is package-only); it does not rebuild them.
 on:
-  push:
+  workflow_run:
+    workflows: ["build"]
+    types: [completed]
     branches: [master]
-    paths-ignore:
-      - 'docs/**'
-      - 'README.md'
-      - 'LICENSE'
-      - 'scripts/rec-tmux.sh'
-      - 'scripts/cast-to-gif.sh'
   workflow_dispatch:
 
 permissions:
@@ -21,18 +19,37 @@ permissions:
   packages: write # push the image to GHCR
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-latest
   cancel-in-progress: false
 
 jobs:
   build:
     name: build + sign dist
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
+
+      # Guard against rolling `latest` backwards if an older `build` run on
+      # master is manually re-run after newer commits have already landed.
+      - name: ensure target commit is still master HEAD
+        if: github.event_name == 'workflow_run'
+        env:
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -eu
+          master_sha=$(git rev-parse origin/master)
+          if [ "$TARGET_SHA" != "$master_sha" ]; then
+            echo "::notice::Skipping release: $TARGET_SHA is behind origin/master ($master_sha)"
+            exit 1
+          fi
 
       - uses: actions/setup-go@v7
         with:
@@ -146,6 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
 
       - uses: actions/download-artifact@v4
@@ -168,16 +186,17 @@ jobs:
       - name: publish the rolling `latest` release
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -eu
-          git tag -f latest "$GITHUB_SHA"
+          git tag -f latest "$TARGET_SHA"
           git push -f origin refs/tags/latest
           files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/tunn-android.apk dist/SHA256SUMS"
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest $files --clobber
             gh release edit latest \
               --title "latest" \
-              --notes "Rolling tunn client build from master @ ${GITHUB_SHA}"
+              --notes "Rolling tunn client build from master @ ${TARGET_SHA}"
           else
             gh release create latest \
               --title "latest" \
@@ -192,6 +211,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       # The Dockerfile is package-only: it COPYs dist/ and ships whatever
       # signature the darwin client already carries from the build job.
@@ -215,8 +236,8 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository }}:sha-${{ github.event.workflow_run.head_sha || github.sha }}
           build-args: |
-            GIT_SHA=${{ github.sha }}
+            GIT_SHA=${{ github.event.workflow_run.head_sha || github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
