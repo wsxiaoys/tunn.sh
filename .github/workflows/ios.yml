@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read   # to query the release workflow's runs
 
 # Serialize manual dispatches so two runs cannot race on the same commit-count
 # build number.
@@ -26,6 +27,17 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
+      - name: require a green `release` run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
+          if [ "$n" -eq 0 ]; then
+            echo "::error::no successful release run for $GITHUB_SHA - wait for the release to go green before uploading to TestFlight"
+            exit 1
+          fi
+
       # Full history is required because scripts/release-ios.sh derives the
       # default build number from `git rev-list --count HEAD`.
       - uses: actions/checkout@v7
@@ -59,7 +71,7 @@ jobs:
           : "${IOS_DIST_P12_BASE64:?IOS_DIST_P12_BASE64 secret is not set}"
           : "${IOS_DIST_P12_PASS:?IOS_DIST_P12_PASS secret is not set}"
 
-          printf '%s' "$IOS_DIST_P12_BASE64" | base64 -d > "$RUNNER_TEMP/dist.p12"
+          printf '%s' "$IOS_DIST_P12_BASE64" | tr -d '\r\n' | base64 -d > "$RUNNER_TEMP/dist.p12"
           curl -sSL -o "$RUNNER_TEMP/wwdr.cer" \
             https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
 
@@ -76,7 +88,19 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" build.keychain
 
           echo "KEYCHAIN_NAME=build.keychain" >> "$GITHUB_ENV"
-          echo "KEYCHAIN_PASS=$KC_PASS" >> "$GITHUB_ENV"
+
+      - name: write the development team for the manual-signing path
+        shell: bash
+        run: |
+          set -euo pipefail
+          team=$(security find-certificate -c "Apple Distribution" -p build.keychain \
+            | openssl x509 -noout -subject \
+            | sed -n 's/.*OU *= *\([A-Z0-9]*\).*/\1/p')
+          if [ -z "$team" ]; then
+            echo "::error::could not read the team id from the Apple Distribution certificate"
+            exit 1
+          fi
+          printf 'DEVELOPMENT_TEAM = %s\n' "$team" > flutter/ios/Flutter/Signing.xcconfig
 
       # Pass the App Store Connect API key strictly as a file path on disk;
       # never inline or echo its contents.
@@ -87,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           : "${ASC_KEY_P8_BASE64:?ASC_KEY_P8_BASE64 secret is not set}"
-          printf '%s' "$ASC_KEY_P8_BASE64" | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$ASC_KEY_P8_BASE64" | tr -d '\r\n' | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
           chmod 600 "$RUNNER_TEMP/AuthKey.p8"
           echo "TUNN_ASC_KEY_FILE=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
 
@@ -106,6 +130,7 @@ jobs:
           TUNN_IOS_NSE_PROFILE_NAME: ${{ secrets.IOS_NSE_PROFILE_NAME }}
           TUNN_IOS_LA_PROFILE_NAME: ${{ secrets.IOS_LA_PROFILE_NAME }}
           TUNN_IOS_BUILD_NUMBER: ${{ inputs.build_number }}
+          TUNN_IOS_SKIP_DIAL: "1"
         run: |
           set -euo pipefail
           export PATH="/usr/bin:/usr/sbin:/bin:/sbin:$PATH"
@@ -131,3 +156,4 @@ jobs:
         run: |
           security delete-keychain "${KEYCHAIN_NAME:-build.keychain}" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/wwdr.cer"
+          rm -f flutter/ios/Flutter/Signing.xcconfig
