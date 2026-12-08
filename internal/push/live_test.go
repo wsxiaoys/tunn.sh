@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/time/rate"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
@@ -55,6 +57,21 @@ func expectNoLivePush(t *testing.T, ch <-chan recordedLivePush, wait time.Durati
 	case extra := <-ch:
 		t.Fatalf("unexpected live summary push: %+v", extra)
 	case <-time.After(wait):
+	}
+}
+
+func waitForPushEndpoint(t *testing.T, reg store.PushRegistry, fp string, pred func(store.PushEndpoint, bool) bool) store.PushEndpoint {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		ep, found, err := reg.GetPushEndpoint(fp)
+		if err == nil && pred(ep, found) {
+			return ep
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for push endpoint %s condition (last=%+v found=%v err=%v)", fp, ep, found, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -419,13 +436,9 @@ func TestLiveEndClearsIOSUpdateTokenAndFreshEdgeStartsNewActivity(t *testing.T) 
 		t.Fatalf("unexpected end on edgeA: %+v", rec)
 	}
 
-	ep, found, err := st.GetPushEndpoint(fp)
-	if err != nil || !found {
-		t.Fatalf("GetPushEndpoint after end = (%+v, %v, %v), want found", ep, found, err)
-	}
-	if ep.LiveUpdateToken != "" {
-		t.Fatalf("LiveUpdateToken after end = %q, want empty", ep.LiveUpdateToken)
-	}
+	ep := waitForPushEndpoint(t, st, fp, func(ep store.PushEndpoint, found bool) bool {
+		return found && ep.LiveUpdateToken == ""
+	})
 	if ep.LiveStartToken != "start01" || !ep.LiveEnabled {
 		t.Fatalf("endpoint after end = %+v, want LiveStartToken=start01 LiveEnabled=true", ep)
 	}
@@ -592,7 +605,7 @@ func TestLiveCoordinatorIOSLingerReuseCancelsEnd(t *testing.T) {
 		cur = c
 		mu.Unlock()
 	}
-	const linger = 120 * time.Millisecond
+	const linger = 250 * time.Millisecond
 	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -708,9 +721,11 @@ func TestLiveCoordinatorIOSLingerExpiryEndsClearsAndReleasesClaim(t *testing.T) 
 		t.Fatalf("unexpected end after linger expiry: %+v", rec)
 	}
 
-	ep, found, err := st.GetPushEndpoint(fp)
-	if err != nil || !found || ep.LiveUpdateToken != "" {
-		t.Fatalf("endpoint after linger expiry = (%+v, %v, %v), want cleared LiveUpdateToken", ep, found, err)
+	ep := waitForPushEndpoint(t, st, fp, func(ep store.PushEndpoint, found bool) bool {
+		return found && ep.LiveUpdateToken == ""
+	})
+	if ep.LiveStartToken != "start-exp" || !ep.LiveEnabled {
+		t.Fatalf("endpoint after linger expiry = %+v, want LiveStartToken=start-exp LiveEnabled=true", ep)
 	}
 
 	// Next active sends LiveEventStart (proving start claim was released).
@@ -849,5 +864,383 @@ func TestLiveCoordinatorSingleEdgeNoUpdateTokenCycleDedup(t *testing.T) {
 	rec = recvLivePush(t, iosProv.ch)
 	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-cycle" {
 		t.Fatalf("unexpected start after ReleaseLiveStart: %+v", rec)
+	}
+}
+
+func TestLiveCoordinatorFinishLingerActiveBlipRecovers(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-blip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev-blip",
+		LiveEnabled:     true,
+		LiveStartToken:  "start-blip",
+		LiveUpdateToken: "upd-blip",
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:  35 * time.Millisecond,
+		EndLinger: 50 * time.Millisecond,
+	})
+	t.Cleanup(coord.Close)
+
+	// 1. Active -> idle starts linger timer.
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventUpdate || rec.summary.Done != 1 {
+		t.Fatalf("unexpected linger update: %+v", rec)
+	}
+
+	// 2. Flip counts to active WITHOUT calling Sync/Schedule (simulating an
+	// active blip whose debounce hasn't flushed yet when finishLinger fires).
+	// finishLinger must clear lingering, NOT send LiveEventEnd, and Schedule a flush.
+	setCounts(LiveSummary{Working: 2})
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventUpdate || rec.summary.Working != 2 || rec.ep.Token != "upd-blip" {
+		t.Fatalf("expected active update after finishLinger blip, got: %+v", rec)
+	}
+
+	// 3. Now test the sub-case where counts blip active when finishLinger runs
+	// and immediately drop back to idle before the scheduled debounce fires:
+	// the scheduled flush must end the orphaned token cleanly rather than sticking.
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventUpdate || rec.summary.Done != 1 {
+		t.Fatalf("unexpected second linger update: %+v", rec)
+	}
+	stSnap, ok := coord.getState(roomID, fp)
+	if !ok || !stSnap.lingering {
+		t.Fatalf("expected lingering state, got (%+v, %v)", stSnap, ok)
+	}
+	coord.stopEndTimer(roomID, fp)
+
+	setCounts(LiveSummary{Working: 1})
+	coord.finishLinger(roomID, fp, "upd-blip", stSnap.lingerGen)
+	// Drop back to idle before the 35ms debounce fires.
+	setCounts(LiveSummary{Done: 1})
+
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventEnd || rec.ep.Token != "upd-blip" {
+		t.Fatalf("expected LiveEventEnd recovery after brief blip back to idle, got: %+v", rec)
+	}
+	waitForPushEndpoint(t, st, fp, func(ep store.PushEndpoint, found bool) bool {
+		return found && ep.LiveUpdateToken == ""
+	})
+}
+
+func TestLiveCoordinatorFinishLingerRateLimitedRecovers(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-rl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev-rl",
+		LiveEnabled:     true,
+		LiveStartToken:  "start-rl",
+		LiveUpdateToken: "upd-rl",
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		tmu     sync.Mutex
+		curTime = time.Unix(1770000000, 0)
+	)
+	nowFn := func() time.Time {
+		tmu.Lock()
+		defer tmu.Unlock()
+		return curTime
+	}
+	iosProv := newFakeLiveProvider()
+	// LiveBurst=2 lets initial active update + linger update succeed, then rejects
+	// finishLinger's LiveEventEnd until clock advances.
+	sender := NewSender(iosProv, st, SenderOptions{
+		Workers:   1,
+		QueueSize: 16,
+		LiveBurst: 2,
+		LiveRate:  rate.Every(10 * time.Second),
+		Now:       nowFn,
+	})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:  20 * time.Millisecond,
+		EndLinger: 30 * time.Millisecond,
+	})
+	t.Cleanup(coord.Close)
+
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventUpdate || rec.summary.Done != 1 {
+		t.Fatalf("unexpected linger update: %+v", rec)
+	}
+
+	// Wait for finishLinger to fire and hit rate limit (EnqueueLive == false).
+	deadline := time.Now().Add(time.Second)
+	for {
+		stSnap, ok := coord.getState(roomID, fp)
+		if ok && !stSnap.lingering && stSnap.updateToken == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for rate-limited finishLinger to clear lingering state (got %+v, ok=%v)", stSnap, ok)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	expectNoLivePush(t, iosProv.ch, 40*time.Millisecond)
+
+	// Refill rate bucket and re-sync idle -> must recover and send LiveEventEnd.
+	tmu.Lock()
+	curTime = curTime.Add(15 * time.Second)
+	tmu.Unlock()
+	coord.Sync(roomID)
+
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventEnd || rec.ep.Token != "upd-rl" {
+		t.Fatalf("expected recovery LiveEventEnd after rate limit refill, got: %+v", rec)
+	}
+	waitForPushEndpoint(t, st, fp, func(ep store.PushEndpoint, found bool) bool {
+		return found && ep.LiveUpdateToken == ""
+	})
+}
+
+type failingGetRegistry struct {
+	store.Store
+	store.PushRegistry
+	failGet atomic.Bool
+}
+
+func (f *failingGetRegistry) GetPushEndpoint(fp string) (store.PushEndpoint, bool, error) {
+	if f.failGet.Load() {
+		return store.PushEndpoint{}, false, errors.New("transient redis timeout")
+	}
+	return f.PushRegistry.GetPushEndpoint(fp)
+}
+
+func TestLiveCoordinatorFinishLingerTransientGetErrorRecovers(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev-err",
+		LiveEnabled:     true,
+		LiveStartToken:  "start-err",
+		LiveUpdateToken: "upd-err",
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped := &failingGetRegistry{Store: st, PushRegistry: st}
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	coord := NewLiveCoordinator(wrapped, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:  20 * time.Millisecond,
+		EndLinger: 30 * time.Millisecond,
+	})
+	t.Cleanup(coord.Close)
+
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+
+	// Inject transient GetPushEndpoint error while finishLinger fires.
+	wrapped.failGet.Store(true)
+	deadline := time.Now().Add(time.Second)
+	for {
+		stSnap, ok := coord.getState(roomID, fp)
+		if ok && !stSnap.lingering && stSnap.updateToken == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for transient-error finishLinger to clear lingering state (got %+v, ok=%v)", stSnap, ok)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	expectNoLivePush(t, iosProv.ch, 40*time.Millisecond)
+
+	// Clear error and re-sync idle -> must send LiveEventEnd and clear token.
+	wrapped.failGet.Store(false)
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventEnd || rec.ep.Token != "upd-err" {
+		t.Fatalf("expected recovery LiveEventEnd after transient error cleared, got: %+v", rec)
+	}
+	waitForPushEndpoint(t, st, fp, func(ep store.PushEndpoint, found bool) bool {
+		return found && ep.LiveUpdateToken == ""
+	})
+}
+
+func TestLiveCoordinatorFinishLingerIgnoresStaleGeneration(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-gen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev-gen",
+		LiveEnabled:     true,
+		LiveStartToken:  "start-gen",
+		LiveUpdateToken: "upd-gen",
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:  20 * time.Millisecond,
+		EndLinger: 250 * time.Millisecond,
+	})
+	t.Cleanup(coord.Close)
+
+	// Cycle 1: active -> idle starts linger gen 1 on upd-gen.
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+	st1, ok := coord.getState(roomID, fp)
+	if !ok || !st1.lingering || st1.lingerGen == 0 {
+		t.Fatalf("expected gen 1 lingering state, got (%+v, %v)", st1, ok)
+	}
+
+	// Cycle 2: active -> idle starts linger gen 2 on the SAME upd-gen token.
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+	st2, ok := coord.getState(roomID, fp)
+	if !ok || !st2.lingering || st2.lingerGen <= st1.lingerGen {
+		t.Fatalf("expected gen 2 > gen 1 (%d), got (%+v, %v)", st1.lingerGen, st2, ok)
+	}
+
+	// Simulate a stale gen-1 timer callback arriving after gen 2 has started:
+	// must be ignored without ending the activity or perturbing gen 2!
+	coord.finishLinger(roomID, fp, "upd-gen", st1.lingerGen)
+	expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
+	stAfterStale, ok := coord.getState(roomID, fp)
+	if !ok || !stAfterStale.lingering || stAfterStale.lingerGen != st2.lingerGen {
+		t.Fatalf("stale finishLinger perturbed gen 2 state: got (%+v, %v), want gen=%d", stAfterStale, ok, st2.lingerGen)
+	}
+
+	// Gen 2 still ends cleanly once its own timer expires.
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventEnd || rec.ep.Token != "upd-gen" {
+		t.Fatalf("expected gen 2 LiveEventEnd, got: %+v", rec)
 	}
 }

@@ -139,6 +139,49 @@ public enum TunnLiveActivityLinger {
   }
 }
 
+/// Pure Swift candidate descriptor and primary-activity selector used to
+/// prefer live `.active` activities over `.stale` ones during deduplication.
+public struct TunnLiveActivityCandidate: Equatable, Sendable {
+  public let id: String
+  public let isStale: Bool
+  public let isContentActive: Bool
+
+  public init(id: String, isStale: Bool, isContentActive: Bool) {
+    self.id = id
+    self.isStale = isStale
+    self.isContentActive = isContentActive
+  }
+
+  /// Priority rank: active state with active content (2) > active state
+  /// lingering/done (1) > stale state (0).
+  public var rank: Int {
+    if isStale {
+      return 0
+    }
+    return isContentActive ? 2 : 1
+  }
+}
+
+public enum TunnLiveActivitySelection {
+  /// Picks the primary activity ID from `candidates` (ordered oldest to newest):
+  /// keeps `preferredID` if it exists in `candidates` and has the highest rank
+  /// present; otherwise selects the last candidate with the highest rank.
+  public static func selectPrimaryID(
+    from candidates: [TunnLiveActivityCandidate],
+    preferredID: String?
+  ) -> String? {
+    guard let bestRank = candidates.map({ $0.rank }).max() else {
+      return nil
+    }
+    let topCandidates = candidates.filter { $0.rank == bestRank }
+    if let preferredID = preferredID,
+       topCandidates.contains(where: { $0.id == preferredID }) {
+      return preferredID
+    }
+    return topCandidates.last?.id
+  }
+}
+
 #if canImport(ActivityKit) && os(iOS)
 /// ActivityKit attributes for tunn.sh room-level coding-agent counts.
 ///

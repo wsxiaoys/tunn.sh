@@ -642,6 +642,112 @@ void main() {
       expect(androidPush.endedLiveActivities, isEmpty);
     });
 
+    test('handleForegroundResume waits for fresh live snapshot after markRoomSnapshotStale before idle cleanup', () async {
+      final idleRoom = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.done)],
+          ),
+        ],
+      );
+      final activeRoom = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.working)],
+          ),
+        ],
+      );
+      roomClient.room = idleRoom;
+      await roomController.init();
+      await controller.load();
+      await controller.setEnabled(true);
+
+      // Simulate an iOS activity started in the background while the app held an idle snapshot.
+      controller.markRoomSnapshotStale();
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.update,
+          token: 'cc33dd44',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      pushService.endedLiveActivities.clear();
+      pushService.syncedLiveActivityCounts.clear();
+
+      // Resume before fresh RoomInfo arrives -> MUST NOT end the activity against the stale idle snapshot.
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, isEmpty);
+      expect(pushService.syncedLiveActivityCounts, isEmpty);
+
+      // Fresh live snapshot arrives active -> syncs active counts without ending.
+      roomClient.room = activeRoom;
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, isEmpty);
+      expect(pushService.syncedLiveActivityCounts, [
+        const LiveActivityCounts(working: 1),
+      ]);
+
+      // Drop back to idle, then repeat resume with a genuinely idle fresh snapshot.
+      roomClient.room = idleRoom;
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, [false]);
+      pushService.endedLiveActivities.clear();
+
+      controller.markRoomSnapshotStale();
+      await controller.handleForegroundResume();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, isEmpty);
+
+      // Fresh live snapshot confirms room is still idle -> cleans up orphaned iOS activity once.
+      await roomController.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, [false]);
+    });
+
+    test('cold launch cleans up orphaned iOS activity once roomController.init delivers idle live snapshot', () async {
+      await kvStore.write(liveActivityEnabledKvKey, 'true');
+      roomClient.room = RoomInfo(
+        room: 'room-1',
+        self: 'phone',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [_agent('t1', AgentState.done)],
+          ),
+        ],
+      );
+
+      // load() completes BEFORE roomController.init() has delivered any live snapshot.
+      await controller.load();
+      pushService.liveActivityTokenController.add(
+        const LiveActivityTokenEvent(
+          kind: LiveActivityTokenKind.update,
+          token: 'dd44ee55',
+          env: 'sandbox',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, isEmpty);
+
+      // Once init() delivers the idle live snapshot, the pending cleanup runs.
+      await roomController.init();
+      await Future<void>.delayed(Duration.zero);
+      expect(pushService.endedLiveActivities, [false]);
+    });
+
     test('serializes concurrent relay sync when update token arrives during foreground clearUpdateToken', () async {
       final startedCmds = <String>[];
       final completedCmds = <String>[];

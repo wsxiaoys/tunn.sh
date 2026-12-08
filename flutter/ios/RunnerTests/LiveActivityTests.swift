@@ -111,6 +111,45 @@ final class LiveActivityTests: XCTestCase {
     )
   }
 
+  func testPrimaryActivitySelectionPrefersActiveOverStale() {
+    XCTAssertNil(TunnLiveActivitySelection.selectPrimaryID(from: [], preferredID: nil))
+
+    let stale = TunnLiveActivityCandidate(id: "stale-1", isStale: true, isContentActive: false)
+    let activeDone = TunnLiveActivityCandidate(id: "done-1", isStale: false, isContentActive: false)
+    let activeWorking1 = TunnLiveActivityCandidate(id: "work-1", isStale: false, isContentActive: true)
+    let activeWorking2 = TunnLiveActivityCandidate(id: "work-2", isStale: false, isContentActive: true)
+
+    // Never keep a stale preferredID when an active activity exists.
+    XCTAssertEqual(
+      TunnLiveActivitySelection.selectPrimaryID(from: [activeDone, stale], preferredID: "stale-1"),
+      "done-1"
+    )
+    // Prefer active+working (rank 2) over active+done (rank 1) and stale (rank 0).
+    XCTAssertEqual(
+      TunnLiveActivitySelection.selectPrimaryID(
+        from: [activeWorking1, activeDone, stale],
+        preferredID: "done-1"
+      ),
+      "work-1"
+    )
+    // Keep preferredID when it matches the highest rank present.
+    XCTAssertEqual(
+      TunnLiveActivitySelection.selectPrimaryID(
+        from: [activeWorking1, activeWorking2],
+        preferredID: "work-1"
+      ),
+      "work-1"
+    )
+    // Without a matching top-rank preferredID, pick the newest (last) top-rank candidate.
+    XCTAssertEqual(
+      TunnLiveActivitySelection.selectPrimaryID(
+        from: [activeWorking1, activeWorking2],
+        preferredID: nil
+      ),
+      "work-2"
+    )
+  }
+
   #if canImport(ActivityKit) && os(iOS)
   @available(iOS 16.2, *)
   func testContentStateCodableMatchesApnsContract() throws {
