@@ -200,6 +200,7 @@ func (r *runner) teardownUDP(markShutdown bool) {
 	cancel := r.udpCancel
 	tr := r.tr
 	pc := r.pc
+	retired := r.retired
 	r.udpClosed = nil
 	r.udpCancel = nil
 	r.udpCtx = nil
@@ -207,6 +208,7 @@ func (r *runner) teardownUDP(markShutdown bool) {
 	r.pc = nil
 	r.stunPC = nil
 	r.stunCh = nil
+	r.retired = nil
 	r.udpMu.Unlock()
 
 	if cancel != nil {
@@ -220,6 +222,9 @@ func (r *runner) teardownUDP(markShutdown bool) {
 	}
 	if pc != nil {
 		_ = pc.Close()
+	}
+	for _, u := range retired {
+		u.close()
 	}
 }
 

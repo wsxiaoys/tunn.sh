@@ -26,6 +26,14 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 		defer unsub()
 	}
 	probe := r.cfg.Probe
+	handleChange := func() {
+		if r.tryActiveMigrate(ctx) {
+			cl.ProbeNow()
+			return
+		}
+		r.rebindNeeded.Store(true)
+		cl.ProbeNow()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -35,15 +43,13 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 				changes = nil
 				continue
 			}
-			r.rebindNeeded.Store(true)
-			cl.ProbeNow()
+			handleChange()
 		case _, ok := <-probe:
 			if !ok {
 				probe = nil
 				continue
 			}
-			r.rebindNeeded.Store(true)
-			cl.ProbeNow()
+			handleChange()
 		}
 	}
 }
@@ -72,6 +78,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	r.dbg("resume: transport dropped; reconnecting")
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
+	r.clearActiveDirect()
 	r.rebindNeeded.Store(false)
 	r.rebindUDP(ctx)
 	if pr, ok := r.transport.(stalePoolRetirer); ok {
@@ -103,6 +110,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		r.dbg("resume: reattached over %s (early punch)", w.kind)
 		r.reportRoute(w)
 		r.setPathTier(tierForKind(w.kind))
+		r.setActiveDirect(w)
 		r.kickUpgrade()
 		r.guardEarly0RTT(ctx, w)
 		return newTransportConn(w.rw), nil
@@ -117,6 +125,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	// once: a fall back to the relay (or peer-relay) re-arms the probe without
 	// waiting out the loop's current backoff, and landing on direct idles it.
 	r.setPathTier(tierForKind(w.kind))
+	r.setActiveDirect(w)
 	r.kickUpgrade()
 	return newTransportConn(w.rw), nil
 }

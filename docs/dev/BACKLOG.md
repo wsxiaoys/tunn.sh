@@ -15,7 +15,8 @@ High-ROI transport and NAT traversal improvements not yet in `tunn.sh`, kept
 with concrete triggers (skipping items already shipped: single-socket
 `quic.Transport` demux, relay-first + zero-drop `SwapTransport`, 0-RTT
 `earlyLink`, `natcache`/`peercache`, lateral peer-relay RTT dual-gate
-hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`):
+hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`,
+native OS path monitors, QUIC active connection migration):
 
 - **Dual-stack IPv4/IPv6 sockets + IPv6 STUN / Happy Eyeballs**:
   `internal/node/direct_stun.go` resolves STUN with `"udp"` (single family).
@@ -33,33 +34,6 @@ hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`):
   caching `hairpin` in `natcache` so same-public-IP dials skip futile WAN
   punches when AP isolation blocks LAN. *Trigger:* public-Wi-Fi UX complaints
   or same-NAT hairpin blackholes.
-- **Native OS path monitors: Apple `NWPathMonitor` + Android
-  `registerDefaultNetworkCallback`**: `connectivity_plus` collapses paths to
-  coarse enums (`wifi`/`mobile`) and misses same-type roams (Wi-Fi A→B, VPN
-  toggle, DHCP/gateway change), while Go's `net.Interfaces()` poll in
-  `internal/netmon` hits Android 11+ SELinux `RTM_GETLINK` restrictions
-  (`golang/go#40569`). Replace/augment `ConnectivityPlusNetwork` with ~40-line
-  native monitors feeding the existing `r.cfg.Probe` hook: Swift
-  `NWPathMonitor` on iOS/macOS (`status`, ordered interfaces, gateways) and
-  Kotlin `ConnectivityManager.registerDefaultNetworkCallback` on Android
-  (`minSdk = 24` and `ACCESS_NETWORK_STATE` are already in place; fingerprint
-  `networkHandle`, `LinkProperties` iface/addresses/routes, and capabilities —
-  including free OS `NET_CAPABILITY_CAPTIVE_PORTAL`, with 50–100 ms debounce
-  against Android's triple-callback burst). *Trigger:* mobile roaming latency
-  or Android background/roam reconnect misses.
-- **QUIC active connection migration (`quic-go` `AddPath`)**: `quic-go v0.66.0`
-  already ships `(*quic.Conn).AddPath(*quic.Transport)` + `Path.Probe(ctx)` +
-  `Path.Switch()`. On a path-change event while riding `pathDirect`, bind a
-  fresh UDP socket on the new default route (optionally explicit
-  `android_setsocknetwork` via `networkHandle` for true make-before-break on
-  Android) and run a bounded 500–800 ms `AddPath` + `Probe` **before** tearing
-  down the old transport. Against public-IP or full-cone/port-mapped targets
-  this achieves **1-RTT zero-signaling roaming** without touching the central
-  relay or `resume` reattach; on port-restricted cone targets `Probe` times out
-  harmlessly and falls through to existing `cl.ProbeNow()` → `redial()` +
-  `SwapTransport`. When `Switch()` wins, promote the new `quic.Transport` (and
-  its `readNonQUIC` loop) to `runner.tr`. *Trigger:* mobile Wi-Fi↔5G roaming
-  polish against cloud/direct nodes.
 - **One-sided symmetric NAT port-stride prediction**: today a symmetric caller
   against a port-restricted cone node fails `direct-wan` because the node's
   spray misses the caller's newly allocated port. Dual-STUN already yields two
@@ -99,8 +73,7 @@ hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`):
 Related: `internal/node/direct_stun.go`, `internal/dial/race.go`,
 `internal/dial/resume_runner.go`, `internal/netcheck/netcheck.go`,
 `internal/edgehttp/edgehttp.go`, `internal/netmon/netmon.go`,
-`internal/ssh443/ssh443.go`,
-`flutter/lib/features/terminal/data/connectivity_plus_network.dart`.
+`internal/ssh443/ssh443.go`.
 
 ---
 

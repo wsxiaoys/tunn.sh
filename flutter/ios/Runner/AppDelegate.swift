@@ -5,6 +5,7 @@ import UserNotifications
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let pushBridge = TunnPushBridge()
+  private let networkPathMonitor = TunnNetworkPathMonitor()
 
   override func application(
     _ application: UIApplication,
@@ -65,6 +66,7 @@ import UserNotifications
     TunnBrowserWebView.register(with: engineBridge.pluginRegistry)
     registerExternalUrlChannel(with: engineBridge.pluginRegistry)
     pushBridge.register(with: engineBridge.pluginRegistry)
+    networkPathMonitor.register(with: engineBridge.pluginRegistry)
   }
 
   /// `sh.tunn/external_url` (`lib/core/platform/external_url_opener.dart`):

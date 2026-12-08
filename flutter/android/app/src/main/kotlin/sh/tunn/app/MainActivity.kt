@@ -18,6 +18,7 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterFragmentActivity() {
     private val pushBridge: TunnPushBridge by lazy { TunnPushBridge(this) }
+    private val networkPathMonitor: TunnNetworkPathMonitor by lazy { TunnNetworkPathMonitor(this) }
     private var privacyOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -36,9 +37,11 @@ class MainActivity : FlutterFragmentActivity() {
         registerExternalUrlChannel(flutterEngine)
         pushBridge.handleIntent(intent)
         pushBridge.register(flutterEngine)
+        networkPathMonitor.register(flutterEngine)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        networkPathMonitor.detach()
         pushBridge.detach()
         super.cleanUpFlutterEngine(flutterEngine)
     }
