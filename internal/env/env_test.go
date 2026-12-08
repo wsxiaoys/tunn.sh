@@ -1,6 +1,10 @@
 package env
 
-import "testing"
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
 
 // TestBool pins the semantics every client toggle relies on: the recognized
 // true/false words (any case, surrounding whitespace ignored), and the default
@@ -54,5 +58,55 @@ func TestBool(t *testing.T) {
 		if got := Bool(c.name, c.def); got != c.want {
 			t.Errorf("Bool(%s=%q, def=%v) = %v, want %v", c.name, c.val, c.def, got, c.want)
 		}
+	}
+}
+
+func TestCleanSubprocessEnv(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin:/bin",
+		"SSH_AUTH_SOCK=/tmp/agent.sock",
+		"1234567890ABCDEF_POSIX_FD_STATE=00000001",
+		"deadbeef_posix_fd_state=00000002",
+		"MixedCase_Posix_Fd_State=00000003",
+		"_POSIX_FD_STATE=bare",
+		"POSIX_FD_STATE_EXTRA=keep-me",
+		"OTHER=value_with_POSIX_FD_STATE_in_value",
+		"HOME=/tmp/home",
+	}
+	want := []string{
+		"PATH=/usr/bin:/bin",
+		"SSH_AUTH_SOCK=/tmp/agent.sock",
+		"POSIX_FD_STATE_EXTRA=keep-me",
+		"OTHER=value_with_POSIX_FD_STATE_in_value",
+		"HOME=/tmp/home",
+	}
+	got := CleanSubprocessEnv(in)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("CleanSubprocessEnv =\n%#v\nwant:\n%#v", got, want)
+	}
+	if empty := CleanSubprocessEnv(nil); empty == nil || len(empty) != 0 {
+		t.Fatalf("CleanSubprocessEnv(nil) = %#v, want non-nil empty slice", empty)
+	}
+}
+
+func TestSubprocessEnvStripsFDState(t *testing.T) {
+	const fdKey = "A1B2C3D4_POSIX_FD_STATE"
+	const keepKey = "TUNN_TEST_KEEP_ENV"
+	t.Setenv(fdKey, "01020304")
+	t.Setenv(keepKey, "present")
+
+	env := SubprocessEnv()
+	var sawKeep bool
+	for _, entry := range env {
+		k, v, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(k, fdKey) {
+			t.Fatalf("SubprocessEnv leaked %q", entry)
+		}
+		if k == keepKey && v == "present" {
+			sawKeep = true
+		}
+	}
+	if !sawKeep {
+		t.Fatalf("SubprocessEnv dropped unrelated %s", keepKey)
 	}
 }

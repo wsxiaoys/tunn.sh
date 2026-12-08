@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -194,5 +195,183 @@ func TestBaseArgsForOS(t *testing.T) {
 		if !strings.Contains(winArgs, want) {
 			t.Errorf("windows baseArgsFor missing %q: %s", want, winArgs)
 		}
+	}
+}
+
+// stallFakeSSH writes a stand-in ssh that optionally writes a line to stderr
+// and then sleeps without writing anything to stdout.
+func stallFakeSSH(t *testing.T, stderrMsg string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	ssh := filepath.Join(dir, "ssh.sh")
+	var body string
+	if stderrMsg != "" {
+		body = "printf '%s\\n' " + shQuote(stderrMsg) + " >&2\n"
+	}
+	body += "exec sleep 30\n"
+	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"/bin/sh", ssh}
+}
+
+// TestDialRelayReadinessTimeoutWithoutPipeDeadline pins that DialRelay's
+// readiness wait unblocks promptly when a stalled `ssh -W` writes nothing to
+// stdout, even when os.Pipe().SetReadDeadline is a no-op (as on Windows).
+func TestDialRelayReadinessTimeoutWithoutPipeDeadline(t *testing.T) {
+	t.Parallel()
+	cli := &sshCLI{
+		sshCmd:           stallFakeSSH(t, ""),
+		relay:            "relay",
+		target:           "node-a.tunn",
+		port:             "22",
+		startTimeout:     100 * time.Millisecond,
+		skipPipeDeadline: true,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	rw, err := cli.DialRelay(ctx)
+	elapsed := time.Since(start)
+	if rw != nil {
+		_ = rw.Close()
+		t.Fatal("DialRelay returned a stream on timeout")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DialRelay error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("DialRelay took %s to time out, want ~100ms", elapsed)
+	}
+}
+
+// TestDialRelayReadinessTimeoutSurfacesStderr pins that if a child writes a
+// diagnostic to stderr and then stalls, DialRelay still surfaces that stderr
+// line when the readiness timeout fires.
+func TestDialRelayReadinessTimeoutSurfacesStderr(t *testing.T) {
+	t.Parallel()
+	const msg = "relay: target node-b offline"
+	cli := &sshCLI{
+		sshCmd:           stallFakeSSH(t, msg),
+		relay:            "relay",
+		target:           "node-b.tunn",
+		port:             "22",
+		startTimeout:     150 * time.Millisecond,
+		skipPipeDeadline: true,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rw, err := cli.DialRelay(ctx)
+	if rw != nil {
+		_ = rw.Close()
+		t.Fatal("DialRelay returned a stream on timeout")
+	}
+	if err == nil || err.Error() != msg {
+		t.Fatalf("DialRelay error = %v, want %q", err, msg)
+	}
+}
+
+// TestSubprocessEnvStripsPosixFDState pins that DialRelay, startSignalUpstream,
+// signalClient.launch, and runner.syncCmd strip Win32-OpenSSH's internal
+// *_POSIX_FD_STATE environment variable before spawning child processes.
+func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
+	const fdKey = "CAFEBABE1234_POSIX_FD_STATE"
+	const keepKey = "TUNN_TEST_PRESERVE_VAR"
+	t.Setenv(fdKey, "01020304")
+	t.Setenv(keepKey, "ok")
+
+	dir := t.TempDir()
+	assertEnvDump := func(t *testing.T, label, outPath string) {
+		t.Helper()
+		b, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("%s: read env dump: %v", label, err)
+		}
+		text := string(b)
+		if strings.Contains(text, fdKey) {
+			t.Fatalf("%s: child inherited %s:\n%s", label, fdKey, text)
+		}
+		if !strings.Contains(text, keepKey+"=ok") {
+			t.Fatalf("%s: child missing %s=ok", label, keepKey)
+		}
+	}
+
+	// 1. DialRelay
+	relayDump := filepath.Join(dir, "relay.env")
+	relayScript := filepath.Join(dir, "relay_ssh.sh")
+	if err := os.WriteFile(relayScript, []byte("env > "+shQuote(relayDump)+"\nprintf 'SSH-2.0-test\\n'\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cli := &sshCLI{sshCmd: []string{"/bin/sh", relayScript}, relay: "relay", target: "node-a.tunn", port: "22"}
+	rw, err := cli.DialRelay(context.Background())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	_ = rw.Close()
+	assertEnvDump(t, "DialRelay", relayDump)
+
+	// 2. startSignalUpstream
+	sigDump := filepath.Join(dir, "signal_up.env")
+	sigScript := filepath.Join(dir, "signal_ssh.sh")
+	if err := os.WriteFile(sigScript, []byte("env > "+shQuote(sigDump)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd, up, err := startSignalUpstream(SignalProxyConfig{
+		Relay:         "relay",
+		SSH:           []string{"/bin/sh", sigScript},
+		disableSSH443: true,
+	})
+	if err != nil {
+		t.Fatalf("startSignalUpstream: %v", err)
+	}
+	_ = cmd.Wait()
+	_ = up.Close()
+	assertEnvDump(t, "startSignalUpstream", sigDump)
+
+	// 3. signalClient.launch
+	launchDump := filepath.Join(dir, "launch.env")
+	launchDone := filepath.Join(dir, "launch.done")
+	launchScript := filepath.Join(dir, "fake_tunn.sh")
+	scriptBody := "#!/bin/sh\nenv > " + shQuote(launchDump) + "\n: > " + shQuote(launchDone) + "\n"
+	if err := os.WriteFile(launchScript, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sc := signalClient{
+		execFn: func() (string, error) { return launchScript, nil },
+	}
+	if err := sc.launch("relay", filepath.Join(dir, "test.sock")); err != nil {
+		t.Fatalf("signalClient.launch: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(launchDone); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("signalClient.launch child did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assertEnvDump(t, "signalClient.launch", launchDump)
+
+	// 4. runner.syncCmd (used by spawnSync)
+	r := &runner{cfg: Config{Relay: "relay", CacheDir: dir, StateDir: dir}}
+	scmd := r.syncCmd("/usr/local/bin/tunn")
+	var sawKeep bool
+	for _, entry := range scmd.Env {
+		k, v, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(k, fdKey) {
+			t.Fatalf("syncCmd leaked %q", entry)
+		}
+		if k == keepKey && v == "ok" {
+			sawKeep = true
+		}
+	}
+	if !sawKeep {
+		t.Fatalf("syncCmd dropped %s", keepKey)
 	}
 }

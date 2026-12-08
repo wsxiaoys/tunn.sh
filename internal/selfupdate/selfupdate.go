@@ -107,6 +107,7 @@ func Preflight(ctx context.Context, path string) error {
 	cctx, cancel := context.WithTimeout(ctx, PreflightTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, path, "version")
+	cmd.Env = env.SubprocessEnv()
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("pre-flight check failed: %w", err)
@@ -192,6 +193,7 @@ func Download(ctx context.Context, cfg DownloadConfig) error {
 	_ = os.Remove(dst + ".old")
 
 	cmd := exec.CommandContext(ctx, cfg.Command[0], cfg.Command[1:]...)
+	cmd.Env = env.SubprocessEnv()
 	f, err := os.CreateTemp(cfg.CacheDir, tempPatternFor(runtime.GOOS))
 	if err != nil {
 		return err

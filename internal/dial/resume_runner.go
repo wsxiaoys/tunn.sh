@@ -153,8 +153,7 @@ func (r *runner) spawnSync() {
 	if err != nil {
 		return
 	}
-	cmd := exec.Command(exe, "_sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir, "--state", r.cfg.StateDir)
-	cmd.Env = os.Environ()
+	cmd := r.syncCmd(exe)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
 	detachChild(cmd)
 	if err := cmd.Start(); err != nil {
@@ -165,4 +164,10 @@ func (r *runner) spawnSync() {
 		_ = cmd.Wait() // reap the detached child
 		devnull.Close()
 	}()
+}
+
+func (r *runner) syncCmd(exe string) *exec.Cmd {
+	cmd := exec.Command(exe, "_sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir, "--state", r.cfg.StateDir)
+	cmd.Env = env.SubprocessEnv()
+	return cmd
 }
