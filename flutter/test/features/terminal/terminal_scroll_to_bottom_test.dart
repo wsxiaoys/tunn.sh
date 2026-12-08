@@ -879,4 +879,75 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'iOS: chunked ?2026h CSI 3 J + 2 J redraw during keyboard resize never flashes top of buffer',
+    (tester) async {
+      final terminal = Terminal(maxLines: 10000);
+      addTearDown(terminal.resetParser);
+      writeLines(terminal, 120, prefix: 'before');
+      final scrollController = ScrollController();
+      addTearDown(scrollController.dispose);
+      final heightNotifier = ValueNotifier<double>(600);
+      addTearDown(heightNotifier.dispose);
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<double>(
+          valueListenable: heightNotifier,
+          builder: (_, height, _) => wrapIos(
+            TerminalView(
+              terminal,
+              scrollController: scrollController,
+              readOnly: true,
+            ),
+            height: height,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final initialMax = scrollController.position.maxScrollExtent;
+      expect(initialMax, greaterThan(0));
+      expect(scrollController.offset, closeTo(initialMax, 0.5));
+
+      // Chunk 1: TUI begins a synchronized clear-scrollback + full redraw from
+      // line 0, arriving before the remaining lines + ?2026l.
+      final topChunk = StringBuffer('\x1b[?2026h\x1b[3J\x1b[2J\x1b[H');
+      for (var i = 0; i < 15; i++) {
+        topChunk.write('after-$i\r\n');
+      }
+      terminal.write(topChunk.toString());
+      await tester.pump();
+
+      // Viewport shrinks mid-sync (soft keyboard animating up). Buffer must
+      // stay on the previous complete frame, never dropping scroll to 0.0.
+      heightNotifier.value = 320;
+      await tester.pump();
+      expect(scrollController.offset, greaterThan(initialMax));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+
+      // Chunk 2: remaining lines + ?2026l close the synchronized frame.
+      final bottomChunk = StringBuffer();
+      for (var i = 15; i < 120; i++) {
+        bottomChunk.write('after-$i\r\n');
+      }
+      bottomChunk.write('\x1b[?2026l');
+      terminal.write(bottomChunk.toString());
+      await tester.pump();
+
+      expect(terminal.synchronizedOutputMode, isFalse);
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+      expect(
+        scrollController.offset,
+        closeTo(scrollController.position.maxScrollExtent, 0.5),
+      );
+      expect(
+        terminal.buffer.lines[terminal.buffer.lines.length - 2].getText().trim(),
+        'after-119',
+      );
+    },
+  );
 }

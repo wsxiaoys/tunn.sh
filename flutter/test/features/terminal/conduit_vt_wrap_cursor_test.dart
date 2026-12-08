@@ -317,24 +317,61 @@ void main() {
   });
 
   group('synchronized output (?2026h / ?2026l)', () {
-    test('defers notifications across chunks until ?2026l', () {
+    test('buffers input across chunks without mutating buffer until ?2026l', () {
       final t = createTerminal(cols: 20, rows: 4);
+      t.write('previous frame');
       var notifications = 0;
       t.addListener(() => notifications++);
 
-      t.write('\x1b[?2026hhello ');
+      // Chunk 1 starts a synchronized clear + redraw from the top.
+      t.write('\x1b[?2026h\x1b[3J\x1b[2J\x1b[Hhello ');
       expect(t.synchronizedOutputMode, isTrue);
       expect(notifications, 0);
-      expect(lineText(t, 0), 'hello ');
+      // Previous complete frame stays intact so mid-sync paints never flicker.
+      expect(lineText(t, 0), 'previous frame');
 
       t.write('world');
       expect(t.synchronizedOutputMode, isTrue);
       expect(notifications, 0);
+      expect(lineText(t, 0), 'previous frame');
 
       t.write('!\x1b[?2026l');
       expect(t.synchronizedOutputMode, isFalse);
       expect(notifications, 1);
       expect(lineText(t, 0), 'hello world!');
+    });
+
+    test('flushes when ?2026l is split across chunk boundaries', () {
+      final t = createTerminal(cols: 20, rows: 4);
+      t.write('old');
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[?2026h\x1b[2J\x1b[Hnew\x1b[?202');
+      expect(t.synchronizedOutputMode, isTrue);
+      expect(notifications, 0);
+      expect(lineText(t, 0), 'old');
+
+      t.write('6l');
+      expect(t.synchronizedOutputMode, isFalse);
+      expect(notifications, 1);
+      expect(lineText(t, 0), 'new');
+    });
+
+    test('commits complete prefix and buffers trailing unclosed ?2026h', () {
+      final t = createTerminal(cols: 20, rows: 4);
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[?2026hfirst\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[Hsecond');
+      expect(t.synchronizedOutputMode, isTrue);
+      expect(notifications, 1);
+      expect(lineText(t, 0), 'first');
+
+      t.write('\x1b[?2026l');
+      expect(t.synchronizedOutputMode, isFalse);
+      expect(notifications, 2);
+      expect(lineText(t, 0), 'second');
     });
 
     test('single-chunk synchronized frame notifies once', () {
@@ -348,18 +385,48 @@ void main() {
       expect(lineText(t, 0), 'frame');
     });
 
-    test('resize resets synchronizedOutputMode and flushes dirty state', () {
+    test('resize preserves synchronized buffer until ?2026l arrives', () {
       final t = createTerminal(cols: 20, rows: 4);
+      t.write('stable');
       var notifications = 0;
       t.addListener(() => notifications++);
 
-      t.write('\x1b[?2026hpending');
+      t.write('\x1b[?2026h\x1b[2J\x1b[Hpending');
       expect(t.synchronizedOutputMode, isTrue);
       expect(notifications, 0);
+      expect(lineText(t, 0), 'stable');
 
+      // Keyboard/viewport resize during an in-flight sync frame must not abort
+      // sync mode or expose the half-cleared frame.
       t.resize(30, 5);
+      expect(t.synchronizedOutputMode, isTrue);
+      expect(notifications, 0);
+      expect(lineText(t, 0), 'stable');
+
+      t.write(' done\x1b[?2026l');
       expect(t.synchronizedOutputMode, isFalse);
       expect(notifications, 1);
+      expect(lineText(t, 0), 'pending done');
+    });
+
+    test('safety timeout flushes unclosed ?2026h block', () async {
+      final t = Terminal(
+        maxLines: 100,
+        syncOutputTimeout: const Duration(milliseconds: 25),
+      )..resize(20, 4);
+      t.write('before');
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[?2026h\x1b[2J\x1b[Hstuck');
+      expect(t.synchronizedOutputMode, isTrue);
+      expect(notifications, 0);
+      expect(lineText(t, 0), 'before');
+
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(t.synchronizedOutputMode, isFalse);
+      expect(notifications, 1);
+      expect(lineText(t, 0), 'stuck');
     });
 
     test('auto-flushes when synchronized payload exceeds 256 KiB', () {
@@ -395,6 +462,51 @@ void main() {
         debugger.commands[1].explanation,
         ['setSynchronizedOutputMode(false)'],
       );
+      expect(debugger.commands[1].error, isFalse);
+    });
+  });
+
+  group('DECRQM mode reports (CSI ? Ps \$ p / CSI Ps \$ p)', () {
+    test('reports DEC mode 2026 as recognized (reset) via DECRPM', () {
+      final outputs = <String>[];
+      final t = createTerminal(cols: 20, rows: 4)..onOutput = outputs.add;
+
+      t.write('\x1b[?2026\$p');
+      expect(outputs, ['\x1b[?2026;2\$y']);
+    });
+
+    test('reports recognized DEC private modes and unknown modes accurately', () {
+      final outputs = <String>[];
+      final t = createTerminal(cols: 20, rows: 4)..onOutput = outputs.add;
+
+      t.write('\x1b[?2004h\x1b[?1004h\x1b[?1049h');
+      t.write('\x1b[?2004\$p\x1b[?1004\$p\x1b[?1049\$p\x1b[?25\$p\x1b[?9999\$p');
+
+      expect(outputs, [
+        '\x1b[?2004;1\$y',
+        '\x1b[?1004;1\$y',
+        '\x1b[?1049;1\$y',
+        '\x1b[?25;1\$y',
+        '\x1b[?9999;0\$y',
+      ]);
+    });
+
+    test('reports ANSI modes (IRM 4, LNM 20) and unknown ANSI modes', () {
+      final outputs = <String>[];
+      final t = createTerminal(cols: 20, rows: 4)..onOutput = outputs.add;
+
+      t.write('\x1b[4h\x1b[4\$p\x1b[20\$p\x1b[99\$p');
+      expect(outputs, ['\x1b[4;1\$y', '\x1b[20;2\$y', '\x1b[99;0\$y']);
+    });
+
+    test('TerminalDebugger records DECRQM without error', () {
+      final debugger = TerminalDebugger();
+      debugger.write('\x1b[?2026\$p\x1b[4\$p');
+
+      expect(debugger.commands.length, 2);
+      expect(debugger.commands[0].explanation, ['requestDecMode(2026)']);
+      expect(debugger.commands[0].error, isFalse);
+      expect(debugger.commands[1].explanation, ['requestMode(4)']);
       expect(debugger.commands[1].error, isFalse);
     });
   });

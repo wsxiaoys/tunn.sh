@@ -31,6 +31,13 @@ class EscapeEmitter {
     return '\x1b[8;$rows;${cols}t';
   }
 
+  /// DECRPM response to DECRQM (`CSI ? Ps $ p` or `CSI Ps $ p`).
+  /// [status]: 0 = not recognized, 1 = set, 2 = reset.
+  String modeReport(int mode, int status, {bool isDecPrivate = true}) {
+    final prefix = isDecPrivate ? '?' : '';
+    return '\x1b[$prefix$mode;$status\$y';
+  }
+
   /// A color report for an OSC 10 / OSC 11 query. Each 8-bit channel is
   /// doubled to a 16-bit hex value (0xf6 -> f6f6), matching xterm.
   String colorReport(int code, int r, int g, int b) {

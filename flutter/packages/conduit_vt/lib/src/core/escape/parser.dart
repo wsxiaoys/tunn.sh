@@ -737,9 +737,10 @@ class EscapeParser {
     }
   }
 
-  /// `ESC [ ! p` Soft Terminal Reset (DECSTR)
-  ///
-  /// https://terminalguide.namepad.de/seq/csi_sp_x21_exclamation/
+  /// - `ESC [ ! p` Soft Terminal Reset (DECSTR)
+  ///   https://terminalguide.namepad.de/seq/csi_sp_x21_exclamation/
+  /// - `ESC [ Ps $ p` Request ANSI Mode (DECRQM)
+  /// - `ESC [ ? Ps $ p` Request DEC Private Mode (DECRQM)
   void _csiHandleSoftReset() {
     if (_csi.prefix == null &&
         _csi.intermediateCount == 1 &&
@@ -748,6 +749,20 @@ class EscapeParser {
         _csi.params.isEmpty) {
       handler.softReset();
       return;
+    }
+
+    if (_csi.intermediateCount == 1 &&
+        _csi.intermediate == Ascii.dollarSign &&
+        !_csi.malformed &&
+        _csi.params.length == 1) {
+      if (_csi.prefix == Ascii.questionMark) {
+        handler.requestDecMode(_csi.params[0]);
+        return;
+      }
+      if (_csi.prefix == null) {
+        handler.requestMode(_csi.params[0]);
+        return;
+      }
     }
 
     handler.unknownCSI(_csi.finalByte);

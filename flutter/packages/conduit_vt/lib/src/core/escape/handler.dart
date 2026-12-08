@@ -121,6 +121,9 @@ abstract class EscapeHandler {
 
   void setUnknownMode(int mode, bool enabled);
 
+  /// DECRQM (`CSI Ps $ p`): report the state of an ANSI mode via DECRPM.
+  void requestMode(int mode);
+
   /* DEC Private modes */
 
   void setCursorKeysMode(bool enabled);
@@ -162,6 +165,9 @@ abstract class EscapeHandler {
   void setSynchronizedOutputMode(bool enabled);
 
   void setUnknownDecMode(int mode, bool enabled);
+
+  /// DECRQM (`CSI ? Ps $ p`): report the state of a DEC private mode via DECRPM.
+  void requestDecMode(int mode);
 
   void resize(int cols, int rows);
 
