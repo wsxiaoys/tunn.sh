@@ -283,25 +283,35 @@ func bindUDPPort() (net.PacketConn, int, error) {
 // single candidate instead (used by fault-injection test harnesses to steer
 // direct QUIC traffic through a userspace UDP proxy). Nil when the listener is
 // absent.
+func parseDirectAdvertise() (proto.Candidate, bool) {
+	adv := strings.TrimSpace(os.Getenv("TUNN_DIRECT_ADVERTISE"))
+	if adv == "" {
+		return proto.Candidate{}, false
+	}
+	candType := "host"
+	if rest, ok := strings.CutPrefix(adv, "srflx:"); ok {
+		candType = "srflx"
+		adv = strings.TrimSpace(rest)
+	} else if rest, ok := strings.CutPrefix(adv, "host:"); ok {
+		adv = strings.TrimSpace(rest)
+	}
+	ap, err := netip.ParseAddrPort(adv)
+	if err != nil || ap.Port() == 0 {
+		return proto.Candidate{}, false
+	}
+	return proto.Candidate{
+		Type: candType,
+		Host: ap.Addr().Unmap().String(),
+		Port: int(ap.Port()),
+	}, true
+}
+
 func (d *directLink) candidates() []proto.Candidate {
 	if d == nil {
 		return nil
 	}
-	if adv := strings.TrimSpace(os.Getenv("TUNN_DIRECT_ADVERTISE")); adv != "" {
-		candType := "host"
-		if rest, ok := strings.CutPrefix(adv, "srflx:"); ok {
-			candType = "srflx"
-			adv = strings.TrimSpace(rest)
-		} else if rest, ok := strings.CutPrefix(adv, "host:"); ok {
-			adv = strings.TrimSpace(rest)
-		}
-		if ap, err := netip.ParseAddrPort(adv); err == nil && ap.Port() > 0 {
-			return []proto.Candidate{{
-				Type: candType,
-				Host: ap.Addr().Unmap().String(),
-				Port: int(ap.Port()),
-			}}
-		}
+	if cand, ok := parseDirectAdvertise(); ok {
+		return []proto.Candidate{cand}
 	}
 	addrs := netiface.List()
 	out := make([]proto.Candidate, 0, len(addrs)+1)

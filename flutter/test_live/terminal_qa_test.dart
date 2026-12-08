@@ -2469,6 +2469,14 @@ void main() {
         );
         expect(harnessA.disconnectCount, 0);
         expect(harnessA.session.isConnected, isTrue);
+      } on Object catch (err) {
+        harnessA.log.dumpVt('FAIL_node-relay-fault', harnessA.session.terminal);
+        harnessA.log.log(
+          'assert_fail',
+          '[node-relay-fault] $err',
+          extra: {'scenario': 'node-relay-fault'},
+        );
+        rethrow;
       } finally {
         try {
           await _postFaultJson(
@@ -2955,6 +2963,7 @@ void main() {
 
         final udpAfter = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
         final droppedAfter = _udpDroppedTotal(udpAfter);
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
         expect(session.isConnected, isTrue);
         expect(harness.disconnectCount, 0);
         expect(session.isCtrlDegraded, isFalse);

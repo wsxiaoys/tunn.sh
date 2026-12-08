@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -53,7 +51,7 @@ func (d *directLink) startSpray(token string, cands []proto.Candidate) func() {
 	// When TUNN_DIRECT_ADVERTISE steers direct UDP through a test fault proxy,
 	// spraying directly from the node's unproxied UDP socket would leak the raw
 	// port to the caller's punchWaiter and bypass the fault proxy.
-	if strings.TrimSpace(os.Getenv("TUNN_DIRECT_ADVERTISE")) != "" {
+	if _, ok := parseDirectAdvertise(); ok {
 		return func() {}
 	}
 	seen := make(chan struct{}, 1)
