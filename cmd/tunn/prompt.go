@@ -181,21 +181,9 @@ func (m chooseModel) inputKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 var (
 	pickTitle  = lipgloss.NewStyle().Bold(true)
 	pickDim    = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-	pickCursor = lipgloss.NewStyle().Foreground(lipgloss.Color("#B794F6")).Bold(true)
-	pickKey    = lipgloss.NewStyle().Foreground(lipgloss.Color("#B794F6")).Bold(true)
-	pickGood   = lipgloss.NewStyle().Foreground(lipgloss.Color("#04D98B"))
+	pickCursor = lipgloss.NewStyle().Foreground(lipgloss.Color("212")).Bold(true)
 	pickSel    = lipgloss.NewStyle().Bold(true)
 )
-
-// pickHint renders a TUI-style key hint bar: brand-purple key followed by a
-// muted label, separated by three spaces (matching internal/tui's footer).
-func pickHint(pairs ...string) string {
-	var parts []string
-	for i := 0; i+1 < len(pairs); i += 2 {
-		parts = append(parts, pickKey.Render(pairs[i])+" "+pickDim.Render(pairs[i+1]))
-	}
-	return "  " + strings.Join(parts, "   ")
-}
 
 func (m chooseModel) View() tea.View {
 	var b strings.Builder
@@ -203,7 +191,7 @@ func (m chooseModel) View() tea.View {
 
 	if m.other {
 		b.WriteString("  command (run by a login shell): " + m.input + "▏\n\n")
-		b.WriteString(pickHint("enter", "accept", "esc", "cancel") + "\n")
+		b.WriteString(pickDim.Render("  ⏎ accept · esc cancel") + "\n")
 		return tea.NewView(b.String())
 	}
 
@@ -214,7 +202,7 @@ func (m chooseModel) View() tea.View {
 	for i, c := range m.choices {
 		cursor, label := "  ", c.label
 		if i == m.cursor {
-			cursor, label = pickCursor.Render("▸ "), pickSel.Render(c.label)
+			cursor, label = pickCursor.Render("❯ "), pickSel.Render(c.label)
 		}
 		line := cursor + label + strings.Repeat(" ", width-lipgloss.Width(c.label))
 		if c.note != "" {
@@ -222,6 +210,6 @@ func (m chooseModel) View() tea.View {
 		}
 		b.WriteString(line + "\n")
 	}
-	b.WriteString("\n" + pickHint("↑/↓", "move", "enter", "select", "esc", "login shell") + "\n")
+	b.WriteString("\n" + pickDim.Render("  ↑/↓ move · ⏎ select · esc = login shell") + "\n")
 	return tea.NewView(b.String())
 }
