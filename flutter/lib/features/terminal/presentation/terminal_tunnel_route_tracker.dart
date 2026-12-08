@@ -1,0 +1,119 @@
+import 'dart:async';
+
+import 'package:conduit/core/ssh/tunn_dial.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:flutter/foundation.dart';
+
+/// Tracks the embedded dial bridge's live [TunnelRoute] and manages the
+/// grace-delayed [linkReconnectNoticeVisible] banner state while a session is
+/// connected with its underlying resume link temporarily detached.
+class TerminalTunnelRouteTracker {
+  TerminalTunnelRouteTracker({
+    required this.noticeDelay,
+    required this._isDisposed,
+    required this._isConnected,
+    required this._onNotifyStatus,
+    required this._emitEvent,
+    required this._onLinkRestored,
+  });
+
+  final Duration noticeDelay;
+  final bool Function() _isDisposed;
+  final bool Function() _isConnected;
+  final VoidCallback _onNotifyStatus;
+  final void Function(String kind, Map<String, Object?> fields) _emitEvent;
+  final VoidCallback _onLinkRestored;
+
+  ValueListenable<TunnelRoute?>? _listenable;
+  TunnelRoute? _route;
+  bool _linkReconnectNoticeVisible = false;
+  Timer? _linkReconnectTimer;
+
+  TunnelRoute? get tunnelRoute => _route;
+
+  bool get linkReconnectNoticeVisible => _linkReconnectNoticeVisible;
+
+  void attach(SshTerminalSession session) {
+    _listenable?.removeListener(_handleTunnelRouteChanged);
+    _listenable = session.tunnelRoute;
+    final nextRoute = _listenable?.value;
+    if (nextRoute != _route) {
+      _route = nextRoute;
+      if (nextRoute != null) {
+        _emitLink(nextRoute);
+      }
+    }
+    _listenable?.addListener(_handleTunnelRouteChanged);
+  }
+
+  void detach() {
+    _listenable?.removeListener(_handleTunnelRouteChanged);
+    _listenable = null;
+    _route = null;
+    syncNotice();
+  }
+
+  void syncNotice() {
+    final shouldShow =
+        !_isDisposed() && _isConnected() && (_route?.linkDown ?? false);
+    if (!shouldShow) {
+      _linkReconnectTimer?.cancel();
+      _linkReconnectTimer = null;
+      _linkReconnectNoticeVisible = false;
+      return;
+    }
+    if (noticeDelay <= Duration.zero) {
+      _linkReconnectTimer?.cancel();
+      _linkReconnectTimer = null;
+      _linkReconnectNoticeVisible = true;
+      return;
+    }
+    if (_linkReconnectNoticeVisible || _linkReconnectTimer != null) {
+      return;
+    }
+    _linkReconnectTimer = Timer(noticeDelay, () {
+      _linkReconnectTimer = null;
+      if (_isDisposed() || !_isConnected() || !(_route?.linkDown ?? false)) {
+        return;
+      }
+      _linkReconnectNoticeVisible = true;
+      _onNotifyStatus();
+    });
+  }
+
+  void _emitLink(TunnelRoute route) {
+    final rttMs = route.rtt.inMilliseconds;
+    _emitEvent('link', {
+      'route': route.kind,
+      'rtt_ms': rttMs > 0 ? rttMs : null,
+      'down': route.linkDown,
+    });
+  }
+
+  /// Repaints the header when the engine's live route changes (a background
+  /// upgrade moves the session off the relay without any session event).
+  void _handleTunnelRouteChanged() {
+    final next = _listenable?.value;
+    if (next == _route) {
+      return;
+    }
+    final wasLinkDown = _route?.linkDown ?? false;
+    _route = next;
+    if (next != null) {
+      _emitLink(next);
+    }
+    syncNotice();
+    if (next != null && wasLinkDown && !next.linkDown && _isConnected()) {
+      _onLinkRestored();
+    }
+    _onNotifyStatus();
+  }
+
+  void dispose() {
+    _listenable?.removeListener(_handleTunnelRouteChanged);
+    _listenable = null;
+    _linkReconnectTimer?.cancel();
+    _linkReconnectTimer = null;
+    _linkReconnectNoticeVisible = false;
+  }
+}

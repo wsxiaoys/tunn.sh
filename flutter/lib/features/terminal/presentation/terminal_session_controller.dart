@@ -1,6 +1,3 @@
-import 'dart:async';
-import 'dart:convert';
-
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/domain/resume_latency_tracker.dart';
 import 'package:conduit/core/domain/room_target.dart';
@@ -9,20 +6,20 @@ import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/attach_reset_preamble_detector.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
 import 'package:conduit/features/terminal/presentation/remote_git_branch_resolver.dart';
 import 'package:conduit/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_reconnect_coordinator.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_focus_tracker.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_io_bridge.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_transport.dart';
+import 'package:conduit/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 
@@ -53,7 +50,6 @@ class TerminalSessionController extends ChangeNotifier {
     this.latencyTracker,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
-    _enterSequence = enterSequence;
     _branchResolver = RemoteGitBranchResolver(onBranchChanged: _notifyStatus);
     _ctrl = TerminalCtrlCoordinator(
       statePollInterval: statePollInterval,
@@ -63,10 +59,57 @@ class TerminalSessionController extends ChangeNotifier {
       isConnected: () => isConnected,
       getAux: () => _aux,
       onNotifyStatus: _notifyStatus,
-      onCwdChanged: _schedulePrefetch,
+      onCwdChanged: (cwd) => _transport.schedulePrefetch(cwd),
       emitEvent: _emit,
       onTabSwitchReady: _handleTabSwitchReady,
       snapshotAgents: snapshotAgents,
+    );
+    _focus = TerminalSessionFocusTracker(
+      isDisposed: () => _disposed,
+      isConnected: () => isConnected,
+      getAux: () => _aux,
+    );
+    _routeTracker = TerminalTunnelRouteTracker(
+      noticeDelay: linkReconnectNoticeDelay,
+      isDisposed: () => _disposed,
+      isConnected: () => isConnected,
+      onNotifyStatus: _notifyStatus,
+      emitEvent: _emit,
+      onLinkRestored: _ctrl.onLinkRestored,
+    );
+    _io = TerminalSessionIoBridge(
+      hostName: host.name,
+      terminal: terminal,
+      keyboard: keyboard,
+      getSession: () => _transport.session,
+      isConnected: () => isConnected,
+      hadMuxer: () => _ctrl.hadMuxer,
+      onNotifyStatus: _notifyStatus,
+      onTerminalOutput: _ctrl.onTerminalOutput,
+      onStreamError: (error, [stackTrace]) =>
+          _transport.handleStreamError(error, stackTrace),
+      onFilteredStdout: () => _transport.recordFirstStdoutIfNeeded(),
+      enterSequence: enterSequence,
+    );
+    _transport = TerminalSessionTransport(
+      host: host,
+      repository: repository,
+      prefetchDebounce: prefetchDebounce,
+      keyboard: keyboard,
+      terminal: terminal,
+      latencyTracker: latencyTracker,
+      ctrl: _ctrl,
+      focus: _focus,
+      routeTracker: _routeTracker,
+      io: _io,
+      getReconnect: () => _reconnect,
+      getFilesCache: () => filesCache,
+      getStatus: () => _status,
+      setStatus: _setStatus,
+      isDisposed: () => _disposed,
+      notifyStatus: _notifyStatus,
+      onFail: _fail,
+      getLatencyTab: () => effectiveActiveTabId ?? _ctrl.switchingTabId,
     );
     _reconnect = TerminalReconnectCoordinator(
       connectivity: connectivity,
@@ -74,18 +117,18 @@ class TerminalSessionController extends ChangeNotifier {
       maxDelay: reconnectMaxDelay,
       maxAttempts: maxAutoReconnectAttempts,
       getStatus: () => _status,
-      isSessionAlive: () => _session?.isAlive ?? false,
-      closeSessionForReconnect: _closeSessionForReconnect,
+      isSessionAlive: () => _transport.isSessionAlive,
+      closeSessionForReconnect: _transport.closeSessionForReconnect,
       markReconnectDisconnected: _markReconnectDisconnected,
       connect: connect,
       writeTerminal: terminal.write,
       onNotifyListeners: _notifyStatus,
-      onRehome: _rehome,
+      onRehome: _transport.rehome,
       onAppPaused: notifyBlur,
       onResumeAliveSession: _resumeAliveSession,
-      onPrepareResumeReconnect: () => _focused = true,
+      onPrepareResumeReconnect: _focus.prepareForResumeReconnect,
     );
-    _configureTerminal();
+    _io.configureTerminal();
   }
 
   final RoomTarget host;
@@ -134,47 +177,18 @@ class TerminalSessionController extends ChangeNotifier {
 
   final TerminalKeyboardController keyboard;
   final Terminal terminal;
-  final _outputFilter = TerminalStringSequenceFilter();
-  final _attachPreambleDetector = AttachResetPreambleDetector();
-  final Stopwatch _inputClock = Stopwatch()..start();
 
   late final RemoteGitBranchResolver _branchResolver;
   late final TerminalCtrlCoordinator _ctrl;
+  late final TerminalSessionFocusTracker _focus;
+  late final TerminalTunnelRouteTracker _routeTracker;
+  late final TerminalSessionIoBridge _io;
+  late final TerminalSessionTransport _transport;
   late final TerminalReconnectCoordinator _reconnect;
 
   TerminalConnectionStatus _status = TerminalConnectionStatus.idle;
-  SshTerminalSession? _session;
-  ValueListenable<TunnelRoute?>? _tunnelRouteListenable;
-  TunnelRoute? _tunnelRoute;
-  bool _linkReconnectNoticeVisible = false;
-  Timer? _linkReconnectTimer;
-  StreamSubscription<String>? _stdoutSubscription;
-  StreamSubscription<String>? _stderrSubscription;
-  StreamSubscription<void>? _doneSubscription;
-  int _pixelWidth = 0;
-  int _pixelHeight = 0;
-  Timer? _resizeTimer;
-  Timer? _prefetchTimer;
-  int _pendingColumns = 0;
-  int _pendingRows = 0;
-  bool _disconnecting = false;
   bool _disposed = false;
-  // Latches the one-shot "input had nowhere to go" notice, so a keystroke
-  // typed with no live session is reported once instead of spamming the buffer.
-  bool _warnedNoLiveSession = false;
-  TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
-  int _connectionGeneration = 0;
-  int? _lastIosEnterOutputMs;
-  bool _focused = false;
-  bool _focusSentForConnection = false;
-  bool _pendingSilentReconnectReset = false;
-  bool _resetOnFirstStdout = false;
-  bool _wrotePreambleChunk = false;
-  bool _firstStdoutRecordedForConnection = false;
-  Stopwatch? _sinceConnectedStopwatch;
   int _snapToBottomRevision = 0;
-
-  static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
   TerminalConnectionStatus get status => _status;
   String get title => host.name;
@@ -182,11 +196,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// The live tunnel route for the active session, when the embedded dial
   /// bridge reports one; null for ordinary transports and until the first
   /// winner. It updates in place on a background path upgrade.
-  TunnelRoute? get tunnelRoute => _tunnelRoute;
+  TunnelRoute? get tunnelRoute => _routeTracker.tunnelRoute;
   bool get isConnected => _status == TerminalConnectionStatus.connected;
 
   /// Whether the underlying SSH transport/shell is still open and usable.
-  bool get isSessionAlive => _session?.isAlive ?? false;
+  bool get isSessionAlive => _transport.isSessionAlive;
 
   /// Whether the active connection exposes `tunn.ctrl:0` auxiliary controls.
   bool get hasCtrl => _aux != null;
@@ -200,14 +214,14 @@ class TerminalSessionController extends ChangeNotifier {
   /// must not tear the session down.
   bool get linkReconnecting =>
       _status == TerminalConnectionStatus.connected &&
-      _linkReconnectNoticeVisible;
+      _routeTracker.linkReconnectNoticeVisible;
 
   /// Whether an automatic or foreground-resume reconnect is in flight or
   /// pending. The disconnect overlay uses it to decide between "Reconnecting…"
   /// and offering a manual Retry (once automatic reconnect has given up).
   bool get isReconnecting => _reconnect.isReconnecting;
 
-  TerminalEnterSequence get enterSequence => _enterSequence;
+  TerminalEnterSequence get enterSequence => _io.enterSequence;
 
   /// The active shell's working directory, or null when the node does not
   /// report one (an older node, or no interactive shell).
@@ -260,14 +274,7 @@ class TerminalSessionController extends ChangeNotifier {
   List<TermHarness> get availableHarnesses => _ctrl.availableHarnesses;
 
   /// The focused tab, or null when there are no tabs (or none is active).
-  TerminalTab? get activeTab {
-    for (final tab in tabs) {
-      if (tab.active) {
-        return tab;
-      }
-    }
-    return null;
-  }
+  TerminalTab? get activeTab => _ctrl.activeTab;
 
   /// Whether the active shell has a tab affordance: either attached to a live
   /// multiplexer (even with zero tabs), or carrying non-empty room snapshot
@@ -388,10 +395,7 @@ class TerminalSessionController extends ChangeNotifier {
       tabs.any((tab) => !tab.active && (tab.status?.isBlocked ?? false));
 
   /// The auxiliary capabilities of the active session, when it exposes any.
-  SshSessionAux? get _aux {
-    final session = _session;
-    return session is SshSessionAux ? session as SshSessionAux : null;
-  }
+  SshSessionAux? get _aux => _transport.aux;
 
   /// Opens a files session sharing the active terminal's SSH connection.
   Future<SftpSession> openSftp() {
@@ -423,183 +427,20 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   set enterSequence(TerminalEnterSequence sequence) {
-    if (_enterSequence == sequence) {
-      return;
+    if (_io.setEnterSequence(sequence)) {
+      notifyListeners();
     }
-    _enterSequence = sequence;
-    notifyListeners();
   }
 
   bool get shouldConnect =>
-      !_disconnecting &&
+      !_transport.isDisconnecting &&
       (_status == TerminalConnectionStatus.idle ||
           _status == TerminalConnectionStatus.disconnected ||
           _status == TerminalConnectionStatus.failed);
 
-  Future<void> connect() async {
-    if (_status == TerminalConnectionStatus.connecting ||
-        _status == TerminalConnectionStatus.connected ||
-        _disconnecting ||
-        _disposed) {
-      return;
-    }
+  Future<void> connect() => _transport.connect();
 
-    _reconnect.onManualConnectStart();
-
-    final generation = ++_connectionGeneration;
-    final silentReconnect = _reconnect.isSilentReconnect;
-    final requestedInitialTab = _ctrl.switchingTabId;
-    final connectStopwatch = Stopwatch()..start();
-    _outputFilter.reset();
-    terminal.resetParser();
-    _disarmSilentReconnectReset();
-    _setStatus(
-      TerminalConnectionStatus.connecting,
-      reason: silentReconnect ? 'reconnect' : 'connect',
-    );
-    if (!silentReconnect) {
-      terminal.write('Connecting to ${host.endpoint}...\r\n');
-    }
-    notifyListeners();
-
-    try {
-      final session = await repository.connect(
-        host,
-        columns: terminal.viewWidth,
-        rows: terminal.viewHeight,
-        initialTabId: requestedInitialTab,
-      );
-      if (_disposed || generation != _connectionGeneration || _disconnecting) {
-        unawaited(session.close());
-        return;
-      }
-      connectStopwatch.stop();
-      _session = session;
-      _firstStdoutRecordedForConnection = false;
-      _sinceConnectedStopwatch = Stopwatch()..start();
-      _warnedNoLiveSession = false;
-      _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
-      _tunnelRouteListenable = session.tunnelRoute;
-      final nextRoute = _tunnelRouteListenable?.value;
-      if (nextRoute != _tunnelRoute) {
-        _tunnelRoute = nextRoute;
-        if (nextRoute != null) {
-          _emitLink(nextRoute);
-        }
-      }
-      _tunnelRouteListenable?.addListener(_handleTunnelRouteChanged);
-
-      if (!silentReconnect) {
-        _disarmSilentReconnectReset();
-        terminal.fullReset();
-      } else {
-        _armSilentReconnectReset();
-      }
-      if (kDebugMode) {
-        debugPrint(
-          '[term ${host.name}] connect size -> '
-          '${terminal.viewWidth}x${terminal.viewHeight}',
-        );
-      }
-      session.resize(
-        terminal.viewWidth,
-        terminal.viewHeight,
-        _pixelWidth,
-        _pixelHeight,
-      );
-
-      _stdoutSubscription = session.stdout
-          .cast<List<int>>()
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .listen(_handleStdout, onError: _handleStreamError);
-      _stderrSubscription = session.stderr
-          .cast<List<int>>()
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .listen(_writeTerminalOutput, onError: _handleStreamError);
-      _doneSubscription = session.done.asStream().listen((_) {
-        if (_status == TerminalConnectionStatus.connected &&
-            !_reconnect.userDisconnected &&
-            !_disconnecting) {
-          _disarmSilentReconnectReset();
-          _setStatus(
-            TerminalConnectionStatus.disconnected,
-            reason: 'stream_closed',
-          );
-          _ctrl.stopPolling();
-          _ctrl.clearStatus();
-          unawaited(_resetFilesCache());
-          _reconnect.scheduleAutoReconnect();
-          notifyListeners();
-        }
-      }, onError: _handleStreamError);
-
-      _reconnect.attachConnectivity(session);
-
-      _setStatus(
-        TerminalConnectionStatus.connected,
-        reason: silentReconnect ? 'reconnect' : 'connect',
-      );
-      _focusSentForConnection = false;
-      _reconnect.onConnected();
-      _ctrl.prepareForConnected();
-      final initialTabAccepted =
-          requestedInitialTab != null &&
-          session is InitialTabAwareSession &&
-          (session as InitialTabAwareSession).initialTabAccepted;
-      if (initialTabAccepted) {
-        _ctrl.armInitialTabRedraw(requestedInitialTab);
-      } else if (requestedInitialTab != null) {
-        _ctrl.onReconnectWithoutInitialTab(requestedInitialTab);
-      }
-      latencyTracker?.markSshConnectDone(
-        host: host.name,
-        connectMs: connectStopwatch.elapsedMilliseconds,
-        silentReconnect: silentReconnect,
-        initialTabId: requestedInitialTab,
-        initialTabAccepted: initialTabAccepted,
-        route: _tunnelRoute?.kind,
-      );
-      notifyListeners();
-      _ctrl.startPolling();
-      if (_focused) {
-        _sendFocusIfConnected();
-      }
-    } on AppFailure catch (failure) {
-      if (_disposed || generation != _connectionGeneration) {
-        return;
-      }
-      _fail(failure.toString());
-    } catch (error) {
-      if (_disposed || generation != _connectionGeneration) {
-        return;
-      }
-      _fail('Connection failed: $error');
-    }
-  }
-
-  Future<void> disconnect() async {
-    _reconnect.onUserDisconnect();
-    _disarmSilentReconnectReset();
-    _focused = false;
-    _focusSentForConnection = false;
-    if (_disconnecting ||
-        _status == TerminalConnectionStatus.disconnected ||
-        _status == TerminalConnectionStatus.idle) {
-      return;
-    }
-    _disconnecting = true;
-    await _closeSession(reason: 'user_disconnect');
-    keyboard.clearModifiers();
-    _setStatus(
-      TerminalConnectionStatus.disconnected,
-      reason: 'user_disconnect',
-    );
-    if (!_reconnect.isSilentReconnect && !_disposed) {
-      terminal.write('\r\nDisconnected.\r\n');
-      notifyListeners();
-    }
-    _disconnecting = false;
-  }
+  Future<void> disconnect() => _transport.disconnect();
 
   /// Tears down the current transport and connects again. Used by the
   /// disconnect overlay's manual Retry — the only way back in once automatic
@@ -612,136 +453,20 @@ class TerminalSessionController extends ChangeNotifier {
     await connect();
   }
 
-  Future<void> _closeSessionForReconnect() async {
-    _disconnecting = true;
-    try {
-      await _closeSession(reason: 'reconnect');
-    } finally {
-      // Unconditional: a throw from the teardown must not leave
-      // _disconnecting latched. connect() and disconnect() both early-return
-      // on it, so a stuck flag wedges the session permanently — the Reconnect
-      // button could never clear it and only "end session" would escape.
-      _disconnecting = false;
-    }
-  }
-
   void _markReconnectDisconnected() {
     _setStatus(TerminalConnectionStatus.disconnected, reason: 'reconnect');
     _notifyStatus();
   }
 
-  /// Cancels every session subscription and tears down the live session,
-  /// leaving the controller ready for a fresh [connect]. Shared by
-  /// [disconnect] and the silent foreground-resume reconnect.
-  ///
-  /// It is exception-safe and reports the teardown first: a slow or throwing
-  /// close must neither leave the controller advertising a live session (a
-  /// `connected` status with a null `_session` silently swallows input) nor
-  /// abort half-way and strand its caller.
-  Future<void> _closeSession({String? reason}) async {
-    _connectionGeneration += 1;
-    _focusSentForConnection = false;
-    _disarmSilentReconnectReset();
-
-    // Stop reporting a live session before the awaited work, so no listener can
-    // observe "connected" with the session already gone.
-    _setStatus(TerminalConnectionStatus.disconnected, reason: reason);
-    _notifyStatus();
-
-    _ctrl.stopPolling();
-    _ctrl.clearStatus(
-      preservePendingNavigation:
-          reason == 'reconnect' && _reconnect.isSilentReconnect,
-    );
-    _firstStdoutRecordedForConnection = false;
-    _sinceConnectedStopwatch = null;
-    try {
-      await _resetFilesCache();
-    } on Object {
-      // The cache is being discarded; failing to release it must not abort the
-      // teardown.
-    }
-    _resizeTimer?.cancel();
-    _resizeTimer = null;
-    await _cancelQuietly(() => _stdoutSubscription?.cancel());
-    await _cancelQuietly(() => _stderrSubscription?.cancel());
-    await _cancelQuietly(() => _doneSubscription?.cancel());
-    await _reconnect.detachConnectivity();
-    _stdoutSubscription = null;
-    _stderrSubscription = null;
-    _doneSubscription = null;
-
-    _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
-    _tunnelRouteListenable = null;
-    _tunnelRoute = null;
-    _syncLinkReconnectNotice();
-
-    final session = _session;
-    _session = null;
-    try {
-      await session?.close();
-    } on Object {
-      // A close failure must not block teardown; the transport is already
-      // being discarded.
-    }
-  }
-
-  /// Awaits one teardown step, swallowing a failure: a subscription that
-  /// refuses to cancel must not leave the session half-closed.
-  Future<void> _cancelQuietly(Future<void>? Function() cancel) async {
-    try {
-      await cancel();
-    } on Object {
-      // Best-effort: the session is being discarded either way.
-    }
-  }
-
   /// Signals that this terminal gained user/app focus and sends best-effort
-  /// `{"op":"focus"}` over `tunn.ctrl:0`. Guarded by [_focused] and
-  /// [_focusSentForConnection] so redundant focus calls never spam RPCs, while
-  /// a fresh connection or reconnect re-asserts focus once connected. Passing
-  /// [force] true re-sends `focus` even when already focused (for example when
-  /// the user explicitly taps the terminal after desktop took ownership).
-  void notifyFocus({bool force = false}) {
-    if (_disposed) {
-      return;
-    }
-    final transitioned = !_focused;
-    _focused = true;
-    if (force) {
-      _sendFocusIfConnected(force: true);
-    } else if (transitioned || !_focusSentForConnection) {
-      _sendFocusIfConnected();
-    }
-  }
+  /// `{"op":"focus"}` over `tunn.ctrl:0`. Passing [force] true re-sends
+  /// `focus` even when already focused (for example when the user explicitly
+  /// taps the terminal after desktop took ownership).
+  void notifyFocus({bool force = false}) => _focus.notifyFocus(force: force);
 
   /// Signals that this terminal lost focus and sends best-effort
   /// `{"op":"blur"}` over `tunn.ctrl:0` on a true -> false transition.
-  void notifyBlur() {
-    if (_disposed || !_focused) {
-      return;
-    }
-    _focused = false;
-    final aux = _aux;
-    if (aux == null || !isConnected) {
-      _focusSentForConnection = false;
-      return;
-    }
-    _focusSentForConnection = false;
-    unawaited(aux.blur().catchError((Object _) {}));
-  }
-
-  void _sendFocusIfConnected({bool force = false}) {
-    final aux = _aux;
-    if (_disposed ||
-        aux == null ||
-        !isConnected ||
-        (!force && _focusSentForConnection)) {
-      return;
-    }
-    _focusSentForConnection = true;
-    unawaited(aux.focus().catchError((Object _) {}));
-  }
+  void notifyBlur() => _focus.notifyBlur();
 
   void _resumeAliveSession({required bool isActive}) {
     _ctrl.onResumeAliveSession();
@@ -764,262 +489,23 @@ class TerminalSessionController extends ChangeNotifier {
   Future<void> handleAppResumed({bool isActive = true}) =>
       _reconnect.handleAppResumed(isActive: isActive);
 
-  void sendKey(TerminalKey key, {bool shift = false}) {
-    terminal.keyInput(
-      key,
-      shift: shift,
-      ctrl: keyboard.ctrl,
-      alt: keyboard.alt,
-    );
-    keyboard.clearModifiers();
-  }
+  void sendKey(TerminalKey key, {bool shift = false}) =>
+      _io.sendKey(key, shift: shift);
 
-  void sendText(String text) {
-    terminal.textInput(text);
-    keyboard.clearModifiers();
-  }
+  void sendText(String text) => _io.sendText(text);
 
-  void sendControl(TerminalKey key) {
-    terminal.keyInput(key, ctrl: true);
-    keyboard.clearModifiers();
-  }
+  void sendControl(TerminalKey key) => _io.sendControl(key);
 
   /// Sends [char] as a key with the latched Ctrl/Alt applied and consumes those
   /// modifiers — the input line's armed-modifier path (Web mobile's
   /// `onBeforeInput` chord): with Ctrl or Alt toggled, the next typed character
   /// becomes a chord for the shell instead of text. Falls back to plain text
   /// for a character the terminal cannot encode as a chord.
-  void sendModifierChord(String char) {
-    if (char.isEmpty) {
-      return;
-    }
-    final handled = terminal.charInput(
-      char.codeUnitAt(0),
-      ctrl: keyboard.ctrl,
-      alt: keyboard.alt,
-    );
-    if (!handled) {
-      terminal.textInput(char);
-    }
-    keyboard.clearModifiers();
-  }
+  void sendModifierChord(String char) => _io.sendModifierChord(char);
 
-  void paste(String text) {
-    terminal.paste(text);
-    keyboard.clearModifiers();
-  }
+  void paste(String text) => _io.paste(text);
 
-  void _configureTerminal() {
-    terminal.inputHandler = keyboard;
-    terminal.onResize = (columns, rows, pixelWidth, pixelHeight) {
-      _pixelWidth = pixelWidth;
-      _pixelHeight = pixelHeight;
-      _pendingColumns = columns;
-      _pendingRows = rows;
-      _resizeTimer?.cancel();
-      _resizeTimer = Timer(const Duration(milliseconds: 250), _flushResize);
-    };
-    terminal.onOutput = _sendTerminalOutput;
-  }
-
-  void _sendTerminalOutput(String data) {
-    final normalized = _normalizeEnterOutput(data);
-    if (_shouldSuppressDuplicateIosEnter(normalized)) {
-      return;
-    }
-
-    final session = _session;
-    if (session == null) {
-      // No live session to carry the keystroke. Say so once instead of dropping
-      // it in silence: a terminal that accepts input and does nothing with it is
-      // exactly the "frozen" feel this controller must never produce. A session
-      // that is merely reconnecting still holds its live SSH socket (the bridge
-      // buffers and replays), so input never lands here while the link is down.
-      if (!_warnedNoLiveSession) {
-        _warnedNoLiveSession = true;
-        terminal.write('\r\n[no live session: input was not sent]\r\n');
-        _notifyStatus();
-      }
-      return;
-    }
-
-    unawaited(session.send(utf8.encode(normalized)).catchError(_handleStreamError));
-  }
-
-  bool _shouldSuppressDuplicateIosEnter(String data) {
-    if (defaultTargetPlatform != TargetPlatform.iOS || !_isEnterOutput(data)) {
-      if (data.isNotEmpty && !_isEnterOutput(data)) {
-        _lastIosEnterOutputMs = null;
-      }
-      return false;
-    }
-
-    final now = _inputClock.elapsedMilliseconds;
-    final last = _lastIosEnterOutputMs;
-    _lastIosEnterOutputMs = now;
-
-    return last != null &&
-        now - last <= _iosDuplicateEnterWindow.inMilliseconds;
-  }
-
-  bool _isEnterOutput(String data) {
-    return data == '\r' || data == '\n' || data == '\r\n';
-  }
-
-  String _normalizeEnterOutput(String data) {
-    return _isEnterOutput(data) ? _enterSequence.value : data;
-  }
-
-  void _armSilentReconnectReset() {
-    _pendingSilentReconnectReset = true;
-    _resetOnFirstStdout = _ctrl.hadMuxer;
-    _wrotePreambleChunk = false;
-    _attachPreambleDetector.reset();
-  }
-
-  void _disarmSilentReconnectReset() {
-    _pendingSilentReconnectReset = false;
-    _resetOnFirstStdout = false;
-    _wrotePreambleChunk = false;
-    _attachPreambleDetector.reset();
-  }
-
-  void _handleStdout(String chunk) {
-    final filtered = _outputFilter.process(chunk);
-    if (filtered.isEmpty) {
-      return;
-    }
-    if (!_firstStdoutRecordedForConnection) {
-      _firstStdoutRecordedForConnection = true;
-      latencyTracker?.markFirstStdout(
-        host: host.name,
-        tab: effectiveActiveTabId ?? _ctrl.switchingTabId,
-        sinceConnectMs: _sinceConnectedStopwatch?.elapsedMilliseconds ?? 0,
-      );
-    }
-    if (_pendingSilentReconnectReset) {
-      if (!_wrotePreambleChunk && (_resetOnFirstStdout || _ctrl.hadMuxer)) {
-        _disarmSilentReconnectReset();
-        terminal.fullReset();
-      } else {
-        final shouldReset = _attachPreambleDetector.inspect(filtered);
-        if (shouldReset) {
-          final wroteEarlierChunk = _wrotePreambleChunk;
-          _disarmSilentReconnectReset();
-          if (wroteEarlierChunk) {
-            // An earlier control-only chunk of this preamble was already fed
-            // to `terminal.write` (e.g. `?1049h` or `?2004h` before a split
-            // `\x1b[2J`). Preserve modes/alt-screen/parser queue from that
-            // chunk and only clear stale pre-reconnect buffer state; the
-            // incoming `CSI 2 J` / `ESC c` clears the active viewport.
-            if (terminal.isUsingAltBuffer) {
-              terminal.mainBuffer.clear();
-              terminal.mainBuffer.setCursor(0, 0);
-            } else {
-              terminal.mainBuffer.clearScrollback();
-              terminal.altBuffer.clear();
-              terminal.altBuffer.setCursor(0, 0);
-            }
-          } else {
-            terminal.fullReset();
-          }
-        } else if (_attachPreambleDetector.isDone) {
-          final wroteEarlierChunk = _wrotePreambleChunk;
-          _disarmSilentReconnectReset();
-          if (wroteEarlierChunk && _ctrl.hadMuxer) {
-            // Control-only chunk 1 arrived before `fetchState()` resolved a
-            // muxer (e.g. `hc` emitting an OSC title before raw history without
-            // `CSI 2 J`). Clear both buffers and home cursors without resetting
-            // the VT parser or clobbering chunk 1's modes/alt-screen.
-            terminal.mainBuffer.clear();
-            terminal.mainBuffer.setCursor(0, 0);
-            terminal.altBuffer.clear();
-            terminal.altBuffer.setCursor(0, 0);
-          }
-        } else {
-          _wrotePreambleChunk = true;
-        }
-      }
-    }
-    _writeTerminalOutput(filtered);
-  }
-
-  void _writeTerminalOutput(String data) {
-    terminal.write(data);
-    _ctrl.onTerminalOutput(data);
-  }
-
-  void _rehome() {
-    final session = _session;
-    if (session is! RoamingTerminalSession ||
-        _status != TerminalConnectionStatus.connected) {
-      return;
-    }
-    final roaming = session as RoamingTerminalSession;
-    unawaited(roaming.rehome().catchError(_handleStreamError));
-  }
-
-  void forceResize() {
-    if (_session == null || _status != TerminalConnectionStatus.connected) {
-      return;
-    }
-    _pendingColumns = terminal.viewWidth;
-    _pendingRows = terminal.viewHeight;
-    _resizeTimer?.cancel();
-    _flushResize();
-  }
-
-  void _flushResize() {
-    final session = _session;
-    if (session == null) return;
-    if (kDebugMode) {
-      debugPrint(
-        '[term ${host.name}] -> server ${_pendingColumns}x$_pendingRows',
-      );
-    }
-    session.resize(_pendingColumns, _pendingRows, _pixelWidth, _pixelHeight);
-  }
-
-  void _handleStreamError(Object error, [StackTrace? stackTrace]) {
-    if (_disposed || _status != TerminalConnectionStatus.connected) {
-      return;
-    }
-    _disarmSilentReconnectReset();
-    _ctrl.stopPolling();
-    _ctrl.clearStatus();
-    _firstStdoutRecordedForConnection = false;
-    _sinceConnectedStopwatch = null;
-    unawaited(_resetFilesCache());
-    _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
-    if (_reconnect.userDisconnected) {
-      terminal.write('\r\n$error\r\n');
-      notifyListeners();
-      return;
-    }
-    notifyListeners();
-    _reconnect.scheduleAutoReconnect();
-  }
-
-  /// Debounces a files prefetch for a new [cwd], so a shell that walks through
-  /// folders warms only the folder it settles on.
-  void _schedulePrefetch(String cwd) {
-    _prefetchTimer?.cancel();
-    _prefetchTimer = Timer(prefetchDebounce, () {
-      _prefetchTimer = null;
-      if (_disposed || !isConnected) {
-        return;
-      }
-      unawaited(filesCache.prefetch(cwd));
-    });
-  }
-
-  /// Cancels the pending prefetch and drops the shared SFTP session and every
-  /// cached answer; the next connection starts clean.
-  Future<void> _resetFilesCache() async {
-    _prefetchTimer?.cancel();
-    _prefetchTimer = null;
-    await filesCache.reset();
-  }
+  void forceResize() => _io.forceResize();
 
   /// Triggers an immediate state poll when connected (or queues one behind an
   /// in-flight poll), e.g. when jumping to a tab not yet in [tabs].
@@ -1083,72 +569,12 @@ class TerminalSessionController extends ChangeNotifier {
     }
     final prev = _status;
     _status = next;
-    _syncLinkReconnectNotice();
+    _routeTracker.syncNotice();
     _emit('status', {
       'from': prev.name,
       'to': next.name,
       'reason': reason,
     });
-  }
-
-  void _syncLinkReconnectNotice() {
-    final shouldShow =
-        !_disposed &&
-        _status == TerminalConnectionStatus.connected &&
-        (_tunnelRoute?.linkDown ?? false);
-    if (!shouldShow) {
-      _linkReconnectTimer?.cancel();
-      _linkReconnectTimer = null;
-      _linkReconnectNoticeVisible = false;
-      return;
-    }
-    if (linkReconnectNoticeDelay <= Duration.zero) {
-      _linkReconnectTimer?.cancel();
-      _linkReconnectTimer = null;
-      _linkReconnectNoticeVisible = true;
-      return;
-    }
-    if (_linkReconnectNoticeVisible || _linkReconnectTimer != null) {
-      return;
-    }
-    _linkReconnectTimer = Timer(linkReconnectNoticeDelay, () {
-      _linkReconnectTimer = null;
-      if (_disposed ||
-          _status != TerminalConnectionStatus.connected ||
-          !(_tunnelRoute?.linkDown ?? false)) {
-        return;
-      }
-      _linkReconnectNoticeVisible = true;
-      _notifyStatus();
-    });
-  }
-
-  void _emitLink(TunnelRoute route) {
-    final rttMs = route.rtt.inMilliseconds;
-    _emit('link', {
-      'route': route.kind,
-      'rtt_ms': rttMs > 0 ? rttMs : null,
-      'down': route.linkDown,
-    });
-  }
-
-  /// Repaints the header when the engine's live route changes (a background
-  /// upgrade moves the session off the relay without any session event).
-  void _handleTunnelRouteChanged() {
-    final next = _tunnelRouteListenable?.value;
-    if (next == _tunnelRoute) {
-      return;
-    }
-    final wasLinkDown = _tunnelRoute?.linkDown ?? false;
-    _tunnelRoute = next;
-    if (next != null) {
-      _emitLink(next);
-    }
-    _syncLinkReconnectNotice();
-    if (next != null && wasLinkDown && !next.linkDown && isConnected) {
-      _ctrl.onLinkRestored();
-    }
-    notifyListeners();
   }
 
   void _fail(String message) {
@@ -1166,25 +592,11 @@ class TerminalSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _disarmSilentReconnectReset();
+    _io.dispose();
     _reconnect.dispose();
-    _connectionGeneration += 1;
     _ctrl.dispose();
-    unawaited(_resetFilesCache());
-    _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
-    _tunnelRouteListenable = null;
-    _linkReconnectTimer?.cancel();
-    _linkReconnectTimer = null;
-    _linkReconnectNoticeVisible = false;
-    _resizeTimer?.cancel();
-    unawaited(_stdoutSubscription?.cancel());
-    unawaited(_stderrSubscription?.cancel());
-    unawaited(_doneSubscription?.cancel());
-    final session = _session;
-    _session = null;
-    if (session != null) {
-      unawaited(session.close());
-    }
+    _routeTracker.dispose();
+    _transport.dispose();
     keyboard.dispose();
     super.dispose();
   }

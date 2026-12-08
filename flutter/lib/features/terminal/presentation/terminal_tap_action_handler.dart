@@ -1,0 +1,245 @@
+import 'package:conduit/core/paths/posix_paths.dart';
+import 'package:conduit/core/platform/external_url_opener.dart';
+import 'package:conduit/core/presentation/tunn_toast.dart';
+import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
+    show SftpUploadFile;
+import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
+import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_file_sheet.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_url_sheet.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+/// Resolves [rawPath] against [cwd] / [home] synchronously for immediate display
+/// in the file confirmation sheet while remote SFTP stat resolves.
+String bestEffortInitialTerminalPath(
+  String rawPath, {
+  required String? cwd,
+  required String? home,
+}) {
+  final trimmed = rawPath.trim();
+  if (trimmed == '~' || trimmed.startsWith('~/')) {
+    if (home != null && home.isNotEmpty) {
+      final normalized = normalizePosixPath(expandTildePath(trimmed, home));
+      if (normalized.isNotEmpty) {
+        return normalized;
+      }
+    }
+    return trimmed;
+  }
+  if (trimmed.startsWith('/')) {
+    final normalized = normalizePosixPath(trimmed);
+    return normalized.isEmpty ? trimmed : normalized;
+  }
+  if (cwd != null && cwd.startsWith('/')) {
+    final normalized = normalizePosixPath(joinPath(cwd, trimmed));
+    if (normalized.isNotEmpty) {
+      return normalized;
+    }
+  }
+  return trimmed;
+}
+
+/// Handles a tap on an `http://` / `https://` link in the terminal — a URL
+/// printed as text, or an OSC 8 hyperlink whose label is just `#376`.
+///
+/// Routing by target: a loopback host (`localhost`, `127.0.0.1`, …) is the
+/// node's own dev server, so it is rewritten to the node's room name and
+/// opened in the in-app Browser through the room. Every other link opens in
+/// the system browser on this device. Either way the user confirms first —
+/// a tap in Input line mode is usually meant to dismiss the keyboard, not to
+/// navigate.
+Future<void> handleTerminalUrlTap({
+  required BuildContext context,
+  required String rawUrl,
+  required String nodeName,
+  required ValueChanged<String>? onOpenBrowserUrl,
+}) async {
+  if (onOpenBrowserUrl == null) {
+    return;
+  }
+  final inApp = isLoopbackUrl(rawUrl);
+  final resolvedUrl = inApp ? rewriteLoopbackForNode(rawUrl, nodeName) : rawUrl;
+  final action = await showModalBottomSheet<TerminalUrlAction>(
+    context: context,
+    showDragHandle: true,
+    builder: (context) => TerminalUrlSheet(
+      url: resolvedUrl,
+      rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
+      external: !inApp,
+    ),
+  );
+  if (!context.mounted || action == null) {
+    return;
+  }
+  if (action == TerminalUrlAction.open) {
+    if (inApp) {
+      onOpenBrowserUrl(resolvedUrl);
+      return;
+    }
+    final opened = await openExternalUrl(resolvedUrl);
+    if (!opened && context.mounted) {
+      showTunnToast(context, 'Could not open link');
+    }
+    return;
+  }
+  await Clipboard.setData(ClipboardData(text: resolvedUrl));
+  if (!context.mounted) {
+    return;
+  }
+  showTunnToast(context, 'URL copied');
+}
+
+/// Handles a tap on an OSC 8 `file://` hyperlink or plain-text POSIX path in
+/// the terminal.
+///
+/// - Explicit OSC 8 `file://` links open the confirmation sheet immediately
+///   (0 ms) — already resolved on a fresh browse-cache hit, or resolving
+///   concurrently with the sheet animation while keeping `Copy` enabled.
+/// - Plain-text paths confirm existence first (0-RTT positive cache fast-path
+///   or parallel `stat`) so non-existent prose tokens stay completely silent.
+Future<void> handleTerminalFilePathTap({
+  required BuildContext context,
+  required TerminalSessionController session,
+  required TerminalFilePathTarget target,
+  required bool Function() isStillCurrent,
+  required Future<void> Function(
+    TerminalSessionController session, {
+    String? initialDirectory,
+    String? initialFile,
+  })
+  onOpenFilesPanel,
+}) async {
+  if (!session.isConnected) {
+    if (target.fromOsc8 &&
+        context.mounted &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      showTunnToast(context, 'Not connected');
+    }
+    return;
+  }
+
+  final TerminalFileSheetResult? result;
+  if (target.fromOsc8) {
+    if (!context.mounted || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    final cached = peekResolvedTerminalFilePath(
+      target: target,
+      filesCache: session.filesCache,
+      cwd: session.cwd,
+    );
+    if (cached != null) {
+      result = await showModalBottomSheet<TerminalFileSheetResult>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => TerminalFileSheet(resolved: cached),
+      );
+    } else {
+      final home = session.filesCache.peekHome;
+      final initialPath = bestEffortInitialTerminalPath(
+        target.rawPath,
+        cwd: session.cwd,
+        home: home,
+      );
+      final initialDisplayPath = home != null && home.isNotEmpty
+          ? tildePath(initialPath, home)
+          : initialPath;
+      final resolution =
+          resolveTerminalFilePath(
+            target: target,
+            filesCache: session.filesCache,
+            cwd: session.cwd,
+          ).then<TerminalFileResolutionOutcome>(
+            (resolved) => (resolved: resolved, error: null),
+            onError: (Object error, StackTrace _) =>
+                (resolved: null, error: error),
+          );
+      result = await showModalBottomSheet<TerminalFileSheetResult>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => TerminalFileSheet(
+          initialTarget: target,
+          initialPath: initialPath,
+          initialDisplayPath: initialDisplayPath,
+          resolution: resolution,
+        ),
+      );
+    }
+  } else {
+    final ResolvedTerminalFile? resolved;
+    try {
+      resolved = await resolveTerminalFilePath(
+        target: target,
+        filesCache: session.filesCache,
+        cwd: session.cwd,
+      );
+    } catch (_) {
+      return;
+    }
+    if (!context.mounted ||
+        !isStillCurrent() ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        resolved == null) {
+      return;
+    }
+    result = await showModalBottomSheet<TerminalFileSheetResult>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => TerminalFileSheet(resolved: resolved!),
+    );
+  }
+
+  if (!context.mounted || result == null) {
+    return;
+  }
+  switch (result.kind) {
+    case TerminalFileActionKind.copy:
+      await Clipboard.setData(ClipboardData(text: result.path));
+      if (!context.mounted) {
+        return;
+      }
+      showTunnToast(context, 'Path copied');
+    case TerminalFileActionKind.openFolder:
+      final dir = result.isDirectory ? result.path : dirName(result.path);
+      await onOpenFilesPanel(
+        session,
+        initialDirectory: dir.isEmpty ? '/' : dir,
+      );
+    case TerminalFileActionKind.open:
+      await onOpenFilesPanel(session, initialFile: result.path);
+  }
+}
+
+/// Default file picker for the terminal's attach flow.
+///
+/// Web mobile opens an image picker (`<input type="file" accept="image/*"
+/// multiple>`); match it so screenshots and photos are one tap away. On iOS
+/// this is PHPicker (no photo permission needed); arbitrary documents are
+/// still reachable from the Files panel's own upload.
+Future<List<SftpUploadFile>?> pickDefaultTerminalUploadFiles() async {
+  final List<PlatformFile> picked = await FilePicker.pickFiles(
+    type: FileType.image,
+  );
+  if (picked.isEmpty) {
+    return null;
+  }
+  final files = <SftpUploadFile>[];
+  for (final file in picked) {
+    final size = file.lengthSync() ?? await file.length() ?? 0;
+    final path = file.path;
+    files.add(
+      path != null
+          ? SftpUploadFile.local(localPath: path, name: file.name, size: size)
+          : SftpUploadFile(
+              source: file.readAsByteStream,
+              name: file.name,
+              size: size,
+            ),
+    );
+  }
+  return files;
+}
