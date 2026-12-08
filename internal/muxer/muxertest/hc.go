@@ -1,6 +1,5 @@
 // Package muxertest provides in-process fake protocol servers (herdr-core and
-// rex) for integration tests outside internal/muxer. Never import this package
-// from production code.
+// rex) for tests. Never import this package from production code.
 package muxertest
 
 import (
@@ -15,8 +14,6 @@ import (
 	"slices"
 	"sync"
 	"testing"
-
-	"tunn.sh/internal/muxer"
 )
 
 // HC wire frame kinds matching herdr-core's framed Unix socket protocol.
@@ -83,6 +80,12 @@ type HCAttachReq struct {
 	Display     map[string]any `json:"display"`
 }
 
+// HCReadReq records one terminal.read RPC request.
+type HCReadReq struct {
+	Terminal string `json:"terminal"`
+	Lines    int    `json:"lines"`
+}
+
 // HCRecvFrame records one framed channel message received by FakeHCServer.
 type HCRecvFrame struct {
 	Terminal string
@@ -108,6 +111,8 @@ type FakeHCServer struct {
 	attachReqs     []HCAttachReq
 	runReqs        []map[string]any
 	killReqs       []string
+	readReqs       []HCReadReq
+	screens        map[string]string
 	receivedFrames []HCRecvFrame
 	conns          []net.Conn
 	closed         bool
@@ -231,8 +236,9 @@ func (c *fakeHCClient) sendFrame(ch uint32, kind uint8, payload []byte) error {
 	return hcWriteFrame(c.conn, ch, kind, payload)
 }
 
-// StartFakeHCServer starts an in-process fake framed herdr-core Unix socket server
-// and registers cleanup (including muxer.Close()) on t.
+// StartFakeHCServer starts an in-process fake framed herdr-core Unix socket
+// server and registers server cleanup on t. Callers that use muxer's global hub
+// cache should also register t.Cleanup(muxer.Close) after calling this.
 func StartFakeHCServer(t *testing.T, initial ...HCTerminal) *FakeHCServer {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "hc-fake-*")
@@ -272,7 +278,6 @@ func StartFakeHCServer(t *testing.T, initial ...HCTerminal) *FakeHCServer {
 
 	go srv.acceptLoop()
 	t.Cleanup(func() {
-		muxer.Close()
 		srv.Close()
 		_ = os.RemoveAll(dir)
 	})
@@ -287,6 +292,18 @@ func (s *FakeHCServer) Close() {
 	s.conns = nil
 	s.mu.Unlock()
 	_ = s.ln.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// DropAllConns closes all active client connections without closing the listener.
+func (s *FakeHCServer) DropAllConns() {
+	s.mu.Lock()
+	conns := append([]net.Conn(nil), s.conns...)
+	s.conns = nil
+	s.evSubs = nil
+	s.mu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
 	}
@@ -475,7 +492,7 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 		s.mu.Unlock()
 
 		s.sendRPCResult(cl, req.ID, termCopy)
-		s.broadcastEvent(evSeq, "created", addr, termCopy)
+		s.BroadcastEvent(evSeq, "created", addr, termCopy)
 
 	case "terminal.kill":
 		var p struct {
@@ -503,7 +520,7 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 		s.mu.Unlock()
 
 		s.sendRPCResult(cl, req.ID, termCopy)
-		s.broadcastEvent(evSeq, "finished", p.Terminal, map[string]any{
+		s.BroadcastEvent(evSeq, "finished", p.Terminal, map[string]any{
 			"reason":    "killed",
 			"exit_code": nil,
 			"signal":    1,
@@ -511,6 +528,25 @@ func (s *FakeHCServer) handleRPC(cl *fakeHCClient, payload []byte) {
 		for _, a := range attaches {
 			_ = a.client.sendFrame(a.channel, HCFrameClose, []byte(`{"reason":"killed","exit_code":null,"signal":1}`))
 		}
+
+	case "terminal.read":
+		var p HCReadReq
+		_ = json.Unmarshal(req.Params, &p)
+		s.mu.Lock()
+		s.readReqs = append(s.readReqs, p)
+		text, ok := s.screens[p.Terminal]
+		if !ok {
+			_, ok = s.terms[p.Terminal]
+		}
+		s.mu.Unlock()
+		if !ok {
+			s.sendRPCError(cl, req.ID, -32000, "not_found")
+			return
+		}
+		s.sendRPCResult(cl, req.ID, map[string]any{
+			"text": text,
+			"how":  "screen",
+		})
 
 	case "terminal.attach":
 		var p HCAttachReq
@@ -585,7 +621,8 @@ func (s *FakeHCServer) handleChannelFrame(cl *fakeHCClient, ch uint32, kind uint
 	}
 }
 
-func (s *FakeHCServer) broadcastLine(line []byte) {
+// BroadcastLine pushes raw event bytes to all subscribed event clients.
+func (s *FakeHCServer) BroadcastLine(line []byte) {
 	s.mu.Lock()
 	subs := append([]*fakeHCClient(nil), s.evSubs...)
 	s.mu.Unlock()
@@ -596,7 +633,8 @@ func (s *FakeHCServer) broadcastLine(line []byte) {
 	}
 }
 
-func (s *FakeHCServer) broadcastEvent(seq uint64, evType, terminal string, data any) {
+// BroadcastEvent pushes a JSON-RPC event notification to all subscribed clients.
+func (s *FakeHCServer) BroadcastEvent(seq uint64, evType, terminal string, data any) {
 	raw, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "event",
@@ -607,7 +645,51 @@ func (s *FakeHCServer) broadcastEvent(seq uint64, evType, terminal string, data 
 			"data":     data,
 		},
 	})
-	s.broadcastLine(append(raw, '\n'))
+	s.BroadcastLine(append(raw, '\n'))
+}
+
+// BroadcastMissed pushes a JSON-RPC missed snapshot notification to all subscribed clients.
+func (s *FakeHCServer) BroadcastMissed(seq uint64, terms []HCTerminal) {
+	raw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "missed",
+		"params": map[string]any{
+			"seq":       seq,
+			"terminals": terms,
+		},
+	})
+	s.BroadcastLine(append(raw, '\n'))
+}
+
+// SetScreen sets the terminal.read response text for a terminal address.
+func (s *FakeHCServer) SetScreen(terminal, text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.screens == nil {
+		s.screens = map[string]string{}
+	}
+	s.screens[terminal] = text
+}
+
+// AttachReqs returns a snapshot of recorded terminal.attach requests.
+func (s *FakeHCServer) AttachReqs() []HCAttachReq {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]HCAttachReq(nil), s.attachReqs...)
+}
+
+// RunReqs returns a snapshot of recorded terminal.run requests.
+func (s *FakeHCServer) RunReqs() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]any(nil), s.runReqs...)
+}
+
+// ReadReqs returns a snapshot of recorded terminal.read requests.
+func (s *FakeHCServer) ReadReqs() []HCReadReq {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]HCReadReq(nil), s.readReqs...)
 }
 
 // SendToTerminal pushes a framed message to all active attaches for tid.
@@ -631,7 +713,7 @@ func (s *FakeHCServer) FinishTerminal(tid string) {
 	evSeq := s.seq
 	attaches := append([]*fakeHCAttach(nil), s.attaches[tid]...)
 	s.mu.Unlock()
-	s.broadcastEvent(evSeq, "finished", tid, map[string]any{"reason": "exited"})
+	s.BroadcastEvent(evSeq, "finished", tid, map[string]any{"reason": "exited"})
 	for _, a := range attaches {
 		_ = a.client.sendFrame(a.channel, HCFrameClose, []byte(`{"reason":"exited"}`))
 	}

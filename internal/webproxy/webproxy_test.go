@@ -26,6 +26,7 @@ type fakeOpts struct {
 	delay      time.Duration // sleep before binding, widening the cold-start race
 	stderr     string        // stderr reported by an immediately-exiting child
 	dieEarly   bool          // exit without ever opening the SOCKS listener
+	closeFirst bool          // accept and immediately close connections on the first child
 	spawnError error         // return this error from the spawner
 }
 
@@ -40,6 +41,7 @@ type fakeSpawner struct {
 func (f *fakeSpawner) spawn(node string, socksPort int) (process, error) {
 	f.mu.Lock()
 	f.spawns++
+	n := f.spawns
 	opts := f.opts
 	f.mu.Unlock()
 
@@ -60,13 +62,17 @@ func (f *fakeSpawner) spawn(node string, socksPort int) (process, error) {
 		return nil, err
 	}
 	p.ln = ln
+	handler := serveSocksConn
+	if opts.closeFirst && n == 1 {
+		handler = func(c net.Conn) { _ = c.Close() }
+	}
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go serveSocksConn(c)
+			go handler(c)
 		}
 	}()
 	f.add(p)
@@ -964,60 +970,6 @@ func TestNetmonFlushEvictsIdleBackendsOnly(t *testing.T) {
 	}
 }
 
-// deadFirstSpawner accepts connections on its first child but never speaks
-// SOCKS5 (a dead/half-open backend); later children serve properly.
-type deadFirstSpawner struct {
-	mu     sync.Mutex
-	spawns int
-	procs  []*fakeProcess
-}
-
-func (f *deadFirstSpawner) spawn(node string, socksPort int) (process, error) {
-	f.mu.Lock()
-	f.spawns++
-	n := f.spawns
-	f.mu.Unlock()
-
-	p := &fakeProcess{exit: make(chan struct{})}
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
-	if err != nil {
-		return nil, err
-	}
-	p.ln = ln
-	handler := serveSocksConn
-	if n == 1 {
-		handler = func(c net.Conn) { _ = c.Close() }
-	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go handler(c)
-		}
-	}()
-	f.mu.Lock()
-	f.procs = append(f.procs, p)
-	f.mu.Unlock()
-	return p, nil
-}
-
-func (f *deadFirstSpawner) count() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.spawns
-}
-
-func (f *deadFirstSpawner) first() *fakeProcess {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.procs) == 0 {
-		return nil
-	}
-	return f.procs[0]
-}
-
 func TestDialEvictsDeadBackendAndRetriesOnce(t *testing.T) {
 	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1026,16 +978,7 @@ func TestDialEvictsDeadBackendAndRetriesOnce(t *testing.T) {
 	defer backend.Close()
 	port := portOf(t, backend.URL)
 
-	sp := &deadFirstSpawner{}
-	s, err := Start(Config{
-		Addr:        "127.0.0.1:0",
-		IdleTimeout: time.Minute,
-		spawn:       sp.spawn,
-	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
+	s, sp := newTestServer(t, fakeOpts{closeFirst: true}, time.Minute)
 
 	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/", port))
 	if err != nil {

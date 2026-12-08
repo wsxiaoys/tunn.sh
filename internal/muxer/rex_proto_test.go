@@ -22,6 +22,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+
+	"tunn.sh/internal/muxer/muxertest"
 )
 
 func TestRexControlRevisionNegotiation(t *testing.T) {
@@ -896,16 +898,16 @@ func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
 func TestRexStreamDynamicOwnership(t *testing.T) {
 	t.Parallel()
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{BlockID: "block:1", Label: "shell", Owner: "client:desktop"},
 		},
 	})
 
 	const testNonce uint64 = 1234567890
 	apcCh := make(chan string, 4)
-	fs.dataHandler = func(c *websocket.Conn) {
+	fs.SetDataHandler(func(c *websocket.Conn) {
 		ctx := context.Background()
 		_, _, err := c.Read(ctx)
 		if err != nil {
@@ -928,12 +930,12 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 				return
 			}
 		}
-	}
+	})
 	defer close(apcCh)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
 	if err != nil {
 		t.Fatalf("openRexStream: %v", err)
 	}
@@ -943,21 +945,21 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 		t.Fatal("owning = true while client:desktop owns block:1, want false")
 	}
 	var sawRequest bool
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "session.own_block" && c.Payload["mode"] == "request" {
 			sawRequest = true
 		}
 	}
 	if !sawRequest {
-		t.Fatalf("expected session.own_block(mode=request); calls=%v", fs.recordedCalls())
+		t.Fatalf("expected session.own_block(mode=request); calls=%v", fs.RecordedCalls())
 	}
 
 	// Bare focus-out (\x1b[O) must NOT steal ownership.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if _, err := stream.Write([]byte("\x1b[O")); err != nil {
 		t.Fatalf("Write focus-out: %v", err)
 	}
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "session.own_block" {
 			t.Fatalf("bare focus-out unexpectedly called session.own_block: %+v", c)
 		}
@@ -967,11 +969,11 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 	}
 
 	// Real user input must take ownership BEFORE writing.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if _, err := stream.Write([]byte("ls\r")); err != nil {
 		t.Fatalf("Write real input: %v", err)
 	}
-	calls := fs.recordedCalls()
+	calls := fs.RecordedCalls()
 	ownIdx, writeIdx := -1, -1
 	for i, c := range calls {
 		if c.Method == "session.own_block" && c.Payload["mode"] == "take" && ownIdx < 0 {
@@ -995,7 +997,7 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 	})
 
 	// Focus() calls own_block(take); Blur() calls disown_block.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.Focus(); err != nil {
 		t.Fatalf("Focus: %v", err)
 	}
@@ -1010,11 +1012,11 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 	}
 
 	// Close() calls disown_block BEFORE session.detach.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	closeCalls := fs.recordedCalls()
+	closeCalls := fs.RecordedCalls()
 	disownIdx, detachIdx := -1, -1
 	for i, c := range closeCalls {
 		if c.Method == "session.disown_block" && disownIdx < 0 {
@@ -1034,24 +1036,24 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 func TestRexStreamResizePixels(t *testing.T) {
 	t.Parallel()
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
-		Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
+		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "shell"}},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
 	if err != nil {
 		t.Fatalf("openRexStream: %v", err)
 	}
 	defer stream.Close()
 
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.ResizePixels(100, 30, 9, 18); err != nil {
 		t.Fatalf("ResizePixels: %v", err)
 	}
 	var gotArgs map[string]any
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "com.superlogical.terminal.resize" {
 			gotArgs, _ = c.Payload["args"].(map[string]any)
 		}
@@ -1069,16 +1071,16 @@ func TestRexStreamResizePixels(t *testing.T) {
 func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 	t.Parallel()
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{BlockID: "block:1", Label: "shell", Owner: "client:desktop"},
 		},
 	})
 
 	const testNonce uint64 = 42424242
 	apcCh := make(chan string, 4)
-	fs.dataHandler = func(c *websocket.Conn) {
+	fs.SetDataHandler(func(c *websocket.Conn) {
 		ctx := context.Background()
 		if _, _, err := c.Read(ctx); err != nil {
 			return
@@ -1100,12 +1102,12 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 				return
 			}
 		}
-	}
+	})
 	defer close(apcCh)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
 	if err != nil {
 		t.Fatalf("openRexStream: %v", err)
 	}
@@ -1116,22 +1118,22 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 	}
 
 	// 1. Passive ResizePixels while desktop owns the block must NOT send resize.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.ResizePixels(60, 20, 8, 16); err != nil {
 		t.Fatalf("passive ResizePixels: %v", err)
 	}
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "com.superlogical.terminal.resize" {
 			t.Fatalf("passive ResizePixels unexpectedly called resize while not owning: %+v", c)
 		}
 	}
 
 	// 2. Focus() calls own_block(take) followed by resize with recorded geometry.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.Focus(); err != nil {
 		t.Fatalf("Focus: %v", err)
 	}
-	calls := fs.recordedCalls()
+	calls := fs.RecordedCalls()
 	ownIdx, resizeIdx := -1, -1
 	var resizeArgs map[string]any
 	for i, c := range calls {
@@ -1158,11 +1160,11 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 		return !stream.isOwning()
 	})
 
-	fs.clearCalls()
+	fs.ClearCalls()
 	if _, err := stream.Write([]byte("ls\r")); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	calls = fs.recordedCalls()
+	calls = fs.RecordedCalls()
 	ownIdx, resizeIdx = -1, -1
 	writeIdx := -1
 	resizeArgs = nil
@@ -1191,21 +1193,21 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 	if err := stream.Blur(); err != nil {
 		t.Fatalf("Blur: %v", err)
 	}
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.ResizePixels(72, 24, 10, 20); err != nil {
 		t.Fatalf("blurred ResizePixels: %v", err)
 	}
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "com.superlogical.terminal.resize" {
 			t.Fatalf("blurred ResizePixels unexpectedly called resize: %+v", c)
 		}
 	}
 
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.Focus(); err != nil {
 		t.Fatalf("Focus after blurred resize: %v", err)
 	}
-	calls = fs.recordedCalls()
+	calls = fs.RecordedCalls()
 	ownIdx, resizeIdx = -1, -1
 	resizeArgs = nil
 	for i, c := range calls {
@@ -1227,12 +1229,12 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 
 	// 5. Resize(cols, rows) without pixel dims preserves previously recorded
 	// cell_width_px and cell_height_px.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.Resize(84, 28); err != nil {
 		t.Fatalf("Resize after ResizePixels: %v", err)
 	}
 	var gotCellArgs map[string]any
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "com.superlogical.terminal.resize" {
 			gotCellArgs, _ = c.Payload["args"].(map[string]any)
 		}
@@ -1257,11 +1259,11 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 		return stream.isOwning()
 	})
 
-	fs.clearCalls()
+	fs.ClearCalls()
 	if err := stream.Focus(); err != nil {
 		t.Fatalf("Focus after auto-promotion: %v", err)
 	}
-	calls = fs.recordedCalls()
+	calls = fs.RecordedCalls()
 	ownIdx, resizeIdx = -1, -1
 	resizeArgs = nil
 	for i, c := range calls {
@@ -1288,14 +1290,14 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 func TestRexStreamReplayDeduplication(t *testing.T) {
 	t.Parallel()
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
-		Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell", FormatVT: "REPLAY_SNAPSHOT\r\n"}},
+		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "shell", FormatVT: "REPLAY_SNAPSHOT\r\n"}},
 	})
 
 	const testNonce uint64 = 987654321
 	postFormatCh := make(chan struct{})
-	fs.dataHandler = func(c *websocket.Conn) {
+	fs.SetDataHandler(func(c *websocket.Conn) {
 		ctx := context.Background()
 		_, _, err := c.Read(ctx)
 		if err != nil {
@@ -1321,11 +1323,11 @@ func TestRexStreamReplayDeduplication(t *testing.T) {
 				return
 			}
 		}
-	}
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+	stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
 	if err != nil {
 		t.Fatalf("openRexStream: %v", err)
 	}
@@ -1397,13 +1399,13 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 	t.Parallel()
 	t.Run("close_4000_returns_eof_without_resume", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:1",
-			Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "shell"}},
 		})
 		var dataConns int
 		var mu sync.Mutex
-		fs.dataHandler = func(c *websocket.Conn) {
+		fs.SetDataHandler(func(c *websocket.Conn) {
 			mu.Lock()
 			dataConns++
 			mu.Unlock()
@@ -1417,11 +1419,11 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 			binary.LittleEndian.PutUint64(welcome[24:32], 42)
 			_ = c.Write(ctx, websocket.MessageBinary, welcome)
 			_ = c.Close(rexDataCloseBlockClosed, "block closed")
-		}
+		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+		stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
 		if err != nil {
 			t.Fatalf("openRexStream: %v", err)
 		}
@@ -1442,9 +1444,9 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 
 	t.Run("transient_drop_resumes_with_0x02", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:1",
-			Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "shell"}},
 		})
 		var wantToken [16]byte
 		for i := range wantToken {
@@ -1461,7 +1463,7 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 		var mu sync.Mutex
 		var sawResumeFrame []byte
 		connNum := 0
-		fs.dataHandler = func(c *websocket.Conn) {
+		fs.SetDataHandler(func(c *websocket.Conn) {
 			mu.Lock()
 			connNum++
 			num := connNum
@@ -1488,11 +1490,11 @@ func TestRexStreamClose4000AndResume(t *testing.T) {
 			mu.Unlock()
 			_ = c.Write(ctx, websocket.MessageBinary, []byte("AFTER_RESUME"))
 			_ = c.Close(websocket.StatusNormalClosure, "done")
-		}
+		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		stream, err := openRexStream(ctx, fs.sockPath, "session:1", "block:1")
+		stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
 		if err != nil {
 			t.Fatalf("openRexStream: %v", err)
 		}

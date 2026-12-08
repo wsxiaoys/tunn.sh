@@ -216,16 +216,22 @@ func TestCmdInstall(t *testing.T) {
 }
 
 // info --json is the structured twin of the plain table: the same reachable
-// set as one JSON object, online nodes carrying platform and host key, and the
-// full note. A caller with no reachable node prints an empty list, never null.
+// set as one JSON object, online nodes carrying platform/host key/region/since/
+// nat/shell (omitting empty optional fields and omitting region/since on offline
+// nodes), full untruncated notes, and [] (never null) when no node is reachable.
 func TestWriteInfoJSON(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
+	fullNote := strings.Repeat("x", store.MaxNote)
+	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true}, Note: fullNote}
 	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
-	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true}, Note: "laptop: light work"}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tinybox, mac}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", HostKey: "ssh-ed25519 KEY", NAT: "symmetric", Shell: "zellij attach -c tunn"}}
+	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	online := []mesh.NodeInfo{{
+		Name: "tinybox", Key: "t", Platform: "linux/amd64", HostKey: "ssh-ed25519 KEY",
+		NAT: "symmetric", Shell: "zellij attach -c tunn", Region: "sjc", Since: since,
+	}}
 
 	var b bytes.Buffer
 	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
@@ -242,11 +248,32 @@ func TestWriteInfoJSON(t *testing.T) {
 	if len(out.Nodes) != 2 || out.Nodes[0].Name != "mac" || out.Nodes[1].Name != "tinybox" {
 		t.Fatalf("nodes = %+v", out.Nodes)
 	}
-	if m := out.Nodes[0]; m.Online || m.Platform != "" || m.HostKey != "" || m.Note != "laptop: light work" {
-		t.Fatalf("mac = %+v", m)
+	if m := out.Nodes[0]; m.Online || m.Platform != "" || m.HostKey != "" || m.Region != "" || m.Since != nil || m.Note != fullNote {
+		t.Fatalf("offline mac = %+v; want untruncated %d-rune note and no online fields", m, store.MaxNote)
 	}
-	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" || tb.NAT != "symmetric" || tb.Shell != "zellij attach -c tunn" {
-		t.Fatalf("tinybox = %+v", tb)
+	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" ||
+		tb.NAT != "symmetric" || tb.Shell != "zellij attach -c tunn" || tb.Region != "sjc" || tb.Since == nil || !tb.Since.Equal(since) {
+		t.Fatalf("online tinybox = %+v", tb)
+	}
+	raw := b.String()
+	for _, want := range []string{`"region":"sjc"`, `"since":"2026-01-02T03:04:05Z"`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("JSON missing %s:\n%s", want, raw)
+		}
+	}
+	if strings.Contains(raw, `"region":""`) || strings.Contains(raw, `"since":null`) {
+		t.Errorf("offline node must omit region/since:\n%s", raw)
+	}
+
+	// Empty optional fields (NAT, Shell) are omitted entirely from JSON.
+	b.Reset()
+	if code := s.writeInfoJSON(&b, room, admin, []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}); code != 0 {
+		t.Fatalf("writeInfoJSON(minimal) = %d", code)
+	}
+	for _, omitted := range []string{`"nat"`, `"shell"`} {
+		if strings.Contains(b.String(), omitted) {
+			t.Errorf("empty field %s must be omitted:\n%s", omitted, b.String())
+		}
 	}
 
 	// A node with no other nodes in the room gets [].
@@ -257,70 +284,6 @@ func TestWriteInfoJSON(t *testing.T) {
 	}
 	if got := strings.TrimSpace(b.String()); got != `{"room":"hazy-gecko-59","self":"mac","nodes":[]}` {
 		t.Fatalf("empty list = %s", got)
-	}
-}
-
-// A node that reported no NAT classification omits the field entirely, so an
-// older node's info line is unchanged.
-func TestWriteInfoJSONOmitsEmptyNAT(t *testing.T) {
-	t.Parallel()
-	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
-	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
-	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
-
-	var b bytes.Buffer
-	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
-		t.Fatalf("writeInfoJSON = %d", code)
-	}
-	if strings.Contains(b.String(), "nat") {
-		t.Errorf("empty NAT must be omitted:\n%s", b.String())
-	}
-}
-
-// A node that advertised no shell omits the field entirely, so a plain shell
-// carries no multiplexer key and no stray JSON key.
-func TestWriteInfoJSONOmitsEmptyShell(t *testing.T) {
-	t.Parallel()
-	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
-	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
-	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
-
-	var b bytes.Buffer
-	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
-		t.Fatalf("writeInfoJSON = %d", code)
-	}
-	if strings.Contains(b.String(), "shell") {
-		t.Errorf("empty shell must be omitted:\n%s", b.String())
-	}
-}
-
-// A note up to store.MaxNote is shown in full in JSON — the plain table wraps
-// it, the JSON never truncates it.
-func TestWriteInfoJSONFullNote(t *testing.T) {
-	t.Parallel()
-	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
-	note := strings.Repeat("x", store.MaxNote)
-	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}, Note: note}
-	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
-
-	var b bytes.Buffer
-	if code := s.writeInfoJSON(&b, room, admin, nil); code != 0 {
-		t.Fatalf("writeInfoJSON = %d", code)
-	}
-	var out infoOutput
-	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Nodes) != 1 || out.Nodes[0].Note != note {
-		t.Fatalf("note shown %d/%d runes", len([]rune(out.Nodes[0].Note)), store.MaxNote)
-	}
-	if out.Nodes[0].Online {
-		t.Fatalf("a node with no tunnel is offline: %+v", out.Nodes[0])
 	}
 }
 
@@ -460,48 +423,6 @@ func TestFormatUptime(t *testing.T) {
 		if got := formatUptime(tc.d); got != tc.want {
 			t.Errorf("formatUptime(%s) = %q, want %q", tc.d, got, tc.want)
 		}
-	}
-}
-
-// info --json carries the lease region and uptime anchor on online nodes and
-// omits both on offline nodes, so a programmatic caller can render edge and
-// uptime without a second lookup.
-func TestWriteInfoJSONRegionAndSince(t *testing.T) {
-	t.Parallel()
-	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
-	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
-	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true}}
-	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny, mac}}
-	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", Region: "sjc", Since: since}}
-
-	var b bytes.Buffer
-	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
-		t.Fatalf("writeInfoJSON = %d", code)
-	}
-	var out infoOutput
-	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
-		t.Fatalf("not JSON: %v\n%s", err, b.String())
-	}
-	// mac sorts before tinybox.
-	if len(out.Nodes) != 2 || out.Nodes[0].Name != "mac" || out.Nodes[1].Name != "tinybox" {
-		t.Fatalf("nodes = %+v", out.Nodes)
-	}
-	if got := out.Nodes[0]; got.Online || got.Region != "" || got.Since != nil {
-		t.Errorf("offline mac = %+v; want no region or since", got)
-	}
-	if got := out.Nodes[1]; !got.Online || got.Region != "sjc" || got.Since == nil || !got.Since.Equal(since) {
-		t.Errorf("online tinybox = %+v; want region sjc and since %s", got, since)
-	}
-	raw := b.String()
-	for _, want := range []string{`"region":"sjc"`, `"since":"2026-01-02T03:04:05Z"`} {
-		if !strings.Contains(raw, want) {
-			t.Errorf("JSON missing %s:\n%s", want, raw)
-		}
-	}
-	if strings.Contains(raw, `"region":""`) || strings.Contains(raw, `"since":null`) {
-		t.Errorf("offline node must omit region/since:\n%s", raw)
 	}
 }
 

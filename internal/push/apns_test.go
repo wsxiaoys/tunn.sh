@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -17,12 +18,10 @@ import (
 	"net/http/httputil"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 func newTestP8Key(t *testing.T) (*ecdsa.PrivateKey, string) {
@@ -89,65 +88,6 @@ func verifyES256JWT(t *testing.T, tok string, pub *ecdsa.PublicKey, wantKid, wan
 	return claims.Iat
 }
 
-type memRegistry struct {
-	mu     sync.Mutex
-	eps    map[string]store.PushEndpoint
-	claims map[string]string
-}
-
-func newMemRegistry() *memRegistry {
-	return &memRegistry{
-		eps:    map[string]store.PushEndpoint{},
-		claims: map[string]string{},
-	}
-}
-
-func (r *memRegistry) PutPushEndpoint(ep store.PushEndpoint) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.eps[ep.FP] = ep
-	return nil
-}
-
-func (r *memRegistry) GetPushEndpoint(fp string) (store.PushEndpoint, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ep, ok := r.eps[fp]
-	return ep, ok, nil
-}
-
-func (r *memRegistry) DeletePushEndpoint(fp string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.eps, fp)
-	delete(r.claims, fp)
-	return nil
-}
-
-func (r *memRegistry) ClaimLiveStart(fp, startToken string, ttl time.Duration) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, exists := r.claims[fp]; exists {
-		return false, nil
-	}
-	r.claims[fp] = startToken
-	return true, nil
-}
-
-func (r *memRegistry) ReleaseLiveStart(fp string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.claims, fp)
-	return nil
-}
-
-func (r *memRegistry) hasClaim(fp string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_, ok := r.claims[fp]
-	return ok
-}
-
 func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 	t.Parallel()
 	key, pemStr := newTestP8Key(t)
@@ -160,9 +100,7 @@ func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotHeaders = r.Header.Clone()
-		var buf [8192]byte
-		n, _ := r.Body.Read(buf[:])
-		gotBody = append([]byte(nil), buf[:n]...)
+		gotBody, _ = io.ReadAll(r.Body)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -269,169 +207,21 @@ func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
 	}
 }
 
-type doneProvider struct {
-	inner Provider
-	done  chan struct{}
-}
-
-func (d *doneProvider) Push(ctx context.Context, ep Endpoint, env *proto.AlertEnvelope) error {
-	err := d.inner.Push(ctx, ep, env)
-	d.done <- struct{}{}
-	return err
-}
-
-func (d *doneProvider) Dismiss(ctx context.Context, ep Endpoint, dismiss *proto.AlertDismiss) error {
-	err := d.inner.Dismiss(ctx, ep, dismiss)
-	d.done <- struct{}{}
-	return err
-}
-
-func (d *doneProvider) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) error {
-	err := d.inner.PushLive(ctx, ep, summary)
-	d.done <- struct{}{}
-	return err
-}
-
-func TestAPNsPruneOn410And400BadDeviceToken(t *testing.T) {
+func TestAPNsErrorMapping(t *testing.T) {
 	t.Parallel()
 	_, pemStr := newTestP8Key(t)
 
-	cases := []struct {
-		name       string
-		status     int
-		body       string
-		reregister bool
-		wantRemain bool
-	}{
-		{
-			name:       "410 Unregistered deletes matching token",
-			status:     http.StatusGone,
-			body:       `{"reason":"Unregistered"}`,
-			reregister: false,
-			wantRemain: false,
-		},
-		{
-			name:       "400 BadDeviceToken deletes matching token",
-			status:     http.StatusBadRequest,
-			body:       `{"reason":"BadDeviceToken"}`,
-			reregister: false,
-			wantRemain: false,
-		},
-		{
-			name:       "410 does NOT delete re-registered newer token",
-			status:     http.StatusGone,
-			body:       `{"reason":"Unregistered"}`,
-			reregister: true,
-			wantRemain: true,
-		},
-		{
-			name:       "400 BadDeviceToken does NOT delete re-registered newer token",
-			status:     http.StatusBadRequest,
-			body:       `{"reason":"BadDeviceToken"}`,
-			reregister: true,
-			wantRemain: true,
-		},
-		{
-			name:       "400 BadTopic does NOT delete token",
-			status:     http.StatusBadRequest,
-			body:       `{"reason":"BadTopic"}`,
-			reregister: false,
-			wantRemain: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			reg := newMemRegistry()
-			fp := "SHA256:app-fp"
-			oldTok := "aaaa1111"
-			newTok := "bbbb2222"
-
-			_ = reg.PutPushEndpoint(store.PushEndpoint{
-				FP:       fp,
-				RoomID:   "room-1",
-				Platform: "ios",
-				Env:      "sandbox",
-				Token:    oldTok,
-			})
-
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.reregister {
-					// Simulate app re-registering a fresh token before APNs responds.
-					_ = reg.PutPushEndpoint(store.PushEndpoint{
-						FP:       fp,
-						RoomID:   "room-1",
-						Platform: "ios",
-						Env:      "sandbox",
-						Token:    newTok,
-					})
-				}
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(tc.body))
-			}))
-			defer srv.Close()
-
-			apns, err := NewAPNs(Config{
-				KeyID:    "KEY1",
-				TeamID:   "TEAM1",
-				BundleID: "sh.tunn.app",
-				KeyP8:    pemStr,
-				BaseURL:  srv.URL,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			pushDone := make(chan struct{}, 1)
-			sender := NewSender(&doneProvider{inner: apns, done: pushDone}, reg, SenderOptions{Workers: 1, QueueSize: 4})
-			defer sender.Close()
-
-			ok := sender.Enqueue(Endpoint{
-				FP:       fp,
-				Platform: "ios",
-				Env:      "sandbox",
-				Token:    oldTok,
-				Room:     "room-1",
-				Node:     "gpu",
-			}, &proto.AlertEnvelope{
-				ID:   "id-1",
-				CT:   "ct",
-				Sig:  "sig",
-				Keys: map[string]string{fp: "dek"},
-			})
-			if !ok {
-				t.Fatal("Enqueue returned false")
-			}
-
-			select {
-			case <-pushDone:
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for APNs push to complete")
-			}
-			// Wait for worker to finish pruning and exit.
-			sender.Close()
-
-			got, found, err := reg.GetPushEndpoint(fp)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if found != tc.wantRemain {
-				t.Fatalf("found = %v, want %v (record=%+v)", found, tc.wantRemain, got)
-			}
-			if tc.reregister && got.Token != newTok {
-				t.Fatalf("stored token = %q, want %q", got.Token, newTok)
-			}
-		})
-	}
-}
-
-func TestSenderPerTokenRateLimitDropsOverBudget(t *testing.T) {
-	t.Parallel()
-	_, pemStr := newTestP8Key(t)
-
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.WriteHeader(http.StatusOK)
+	var (
+		mu         sync.Mutex
+		respStatus int
+		respBody   string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		st, body := respStatus, respBody
+		mu.Unlock()
+		w.WriteHeader(st)
+		_, _ = w.Write([]byte(body))
 	}))
 	defer srv.Close()
 
@@ -446,57 +236,54 @@ func TestSenderPerTokenRateLimitDropsOverBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var mu sync.Mutex
-	curTime := time.Unix(1700000000, 0)
-	nowFn := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return curTime
-	}
-
-	sender := NewSender(apns, nil, SenderOptions{
-		Workers:   2,
-		QueueSize: 32,
-		Now:       nowFn,
-	})
-	defer sender.Close()
-
 	fp := "SHA256:app-fp"
-	ep := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "tok-1", Room: "r", Node: "n"}
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	ep := Endpoint{FP: fp, Platform: "ios", Env: "sandbox", Token: "aaaa1111", Room: "room-1", Node: "gpu"}
+	env := &proto.AlertEnvelope{ID: "id-1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.AlertDismiss{ID: "id-1", Sig: "sig"}
 
-	// Burst is 5: first 5 succeed, next 3 drop immediately.
-	for i := range 5 {
-		if !sender.Enqueue(ep, env) {
-			t.Fatalf("send %d unexpectedly dropped", i)
-		}
-	}
-	for i := range 3 {
-		if sender.Enqueue(ep, env) {
-			t.Fatalf("over-budget send %d unexpectedly accepted", i)
-		}
-	}
-	_, rateDrops := sender.Dropped()
-	if rateDrops != 3 {
-		t.Fatalf("rateDrops = %d, want 3", rateDrops)
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantBadTok bool
+	}{
+		{"410 Unregistered", http.StatusGone, `{"reason":"Unregistered"}`, true},
+		{"400 BadDeviceToken", http.StatusBadRequest, `{"reason":"BadDeviceToken"}`, true},
+		{"400 BadTopic", http.StatusBadRequest, `{"reason":"BadTopic"}`, false},
 	}
 
-	// A different token has its own independent bucket.
-	ep2 := ep
-	ep2.Token = "tok-2"
-	if !sender.Enqueue(ep2, env) {
-		t.Fatal("different token unexpectedly rate-limited")
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			respStatus, respBody = tc.status, tc.body
+			mu.Unlock()
 
-	// Advancing clock by 5s refills 1 token for tok-1.
-	mu.Lock()
-	curTime = curTime.Add(5 * time.Second)
-	mu.Unlock()
-	if !sender.Enqueue(ep, env) {
-		t.Fatal("token did not refill after 5s")
-	}
-	if sender.Enqueue(ep, env) {
-		t.Fatal("second send after 5s unexpectedly accepted")
+			err := apns.Push(context.Background(), ep, env)
+			if err == nil {
+				t.Fatal("Push: expected non-nil error")
+			}
+			if got := errors.Is(err, ErrBadToken); got != tc.wantBadTok {
+				t.Fatalf("Push errors.Is(ErrBadToken) = %v, want %v (err=%v)", got, tc.wantBadTok, err)
+			}
+
+			err = apns.Dismiss(context.Background(), ep, dismiss)
+			if err == nil {
+				t.Fatal("Dismiss: expected non-nil error")
+			}
+			if got := errors.Is(err, ErrBadToken); got != tc.wantBadTok {
+				t.Fatalf("Dismiss errors.Is(ErrBadToken) = %v, want %v (err=%v)", got, tc.wantBadTok, err)
+			}
+
+			liveEP := ep
+			liveEP.TokenKind = TokenKindLiveUpdate
+			err = apns.PushLive(context.Background(), liveEP, LiveSummary{Event: LiveEventUpdate, Working: 1})
+			if err == nil {
+				t.Fatal("PushLive: expected non-nil error")
+			}
+			if got := errors.Is(err, ErrBadToken); got != tc.wantBadTok {
+				t.Fatalf("PushLive errors.Is(ErrBadToken) = %v, want %v (err=%v)", got, tc.wantBadTok, err)
+			}
+		})
 	}
 }
 
@@ -561,118 +348,6 @@ func TestAPNsJWTRotation(t *testing.T) {
 	}
 }
 
-func TestNewFromEnvUnsetReturnsRealNilProvider(t *testing.T) {
-	t.Setenv("TUNN_APNS_KEY_ID", "")
-	t.Setenv("TUNN_APNS_TEAM_ID", "")
-	t.Setenv("TUNN_APNS_BUNDLE_ID", "")
-	t.Setenv("TUNN_APNS_KEY_P8", "")
-	t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", "")
-	t.Setenv("TUNN_FCM_PROJECT_ID", "")
-
-	prov, err := NewFromEnv()
-	if err != nil {
-		t.Fatalf("NewFromEnv() error = %v, want nil", err)
-	}
-	if prov != nil {
-		t.Fatalf("NewFromEnv() = %#v, want real nil interface", prov)
-	}
-	if sender := NewSender(prov, nil, SenderOptions{}); sender != nil {
-		t.Fatalf("NewSender(nil) = %#v, want nil", sender)
-	}
-
-	// Partial env (one missing) also disables push cleanly.
-	t.Setenv("TUNN_APNS_KEY_ID", "KEY1")
-	t.Setenv("TUNN_APNS_TEAM_ID", "TEAM1")
-	t.Setenv("TUNN_APNS_BUNDLE_ID", "sh.tunn.app")
-	prov, err = NewFromEnv()
-	if err != nil || prov != nil {
-		t.Fatalf("partial env NewFromEnv() = (%#v, %v), want (nil, nil)", prov, err)
-	}
-}
-
-type blockingProvider struct {
-	started chan struct{}
-	release chan struct{}
-}
-
-func (b *blockingProvider) Push(ctx context.Context, _ Endpoint, _ *proto.AlertEnvelope) error {
-	select {
-	case b.started <- struct{}{}:
-	default:
-	}
-	select {
-	case <-b.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (b *blockingProvider) Dismiss(ctx context.Context, _ Endpoint, _ *proto.AlertDismiss) error {
-	select {
-	case b.started <- struct{}{}:
-	default:
-	}
-	select {
-	case <-b.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (b *blockingProvider) PushLive(ctx context.Context, _ Endpoint, _ LiveSummary) error {
-	select {
-	case b.started <- struct{}{}:
-	default:
-	}
-	select {
-	case <-b.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func TestSenderBoundedQueueBackpressure(t *testing.T) {
-	t.Parallel()
-	bp := &blockingProvider{
-		started: make(chan struct{}, 1),
-		release: make(chan struct{}),
-	}
-	sender := NewSender(bp, nil, SenderOptions{Workers: 1, QueueSize: 2, Burst: 100})
-	defer func() {
-		close(bp.release)
-		sender.Close()
-	}()
-
-	fp := "SHA256:app"
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
-	ep := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "tok-1", Room: "r", Node: "n"}
-
-	// First job is picked up by the single worker and blocks inside Push.
-	if !sender.Enqueue(ep, env) {
-		t.Fatal("first Enqueue failed")
-	}
-	select {
-	case <-bp.started:
-	case <-time.After(time.Second):
-		t.Fatal("worker did not start")
-	}
-	// Next 2 jobs fill the bounded queue of size 2.
-	if !sender.Enqueue(ep, env) || !sender.Enqueue(ep, env) {
-		t.Fatal("expected queue to accept 2 buffered jobs")
-	}
-	// Next 2 jobs must drop immediately without blocking.
-	if sender.Enqueue(ep, env) || sender.Enqueue(ep, env) {
-		t.Fatal("expected full queue to drop overflow jobs")
-	}
-	qDrops, rDrops := sender.Dropped()
-	if qDrops != 2 || rDrops != 0 {
-		t.Fatalf("Dropped() = (queue=%d, rate=%d), want (2, 0)", qDrops, rDrops)
-	}
-}
-
 func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
 	t.Parallel()
 	key, pemStr := newTestP8Key(t)
@@ -690,9 +365,7 @@ func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
 			t.Errorf("DumpRequest: %v", err)
 		}
 		dumped = string(raw)
-		var buf [4096]byte
-		n, _ := r.Body.Read(buf[:])
-		gotBody = append([]byte(nil), buf[:n]...)
+		gotBody, _ = io.ReadAll(r.Body)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -795,122 +468,6 @@ func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
 	}
 	if got := gotHeaders.Get("apns-collapse-id"); got != longID || len(got) > 64 {
 		t.Fatalf("apns-collapse-id for 64B id = %q (len %d), want %q", got, len(got), longID)
-	}
-}
-
-func TestSenderDismissPruneAndIndependentRateLimit(t *testing.T) {
-	t.Parallel()
-	_, pemStr := newTestP8Key(t)
-
-	// 1. 410 Unregistered on Dismiss prunes the stale token.
-	reg := newMemRegistry()
-	fp := "SHA256:app-dismiss"
-	_ = reg.PutPushEndpoint(store.PushEndpoint{
-		FP:       fp,
-		RoomID:   "room-1",
-		Platform: "ios",
-		Env:      "sandbox",
-		Token:    "stale-tok",
-	})
-	srv410 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusGone)
-		_, _ = w.Write([]byte(`{"reason":"Unregistered"}`))
-	}))
-	defer srv410.Close()
-
-	apns410, err := NewAPNs(Config{
-		KeyID:    "KEY1",
-		TeamID:   "TEAM1",
-		BundleID: "sh.tunn.app",
-		KeyP8:    pemStr,
-		BaseURL:  srv410.URL,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{}, 1)
-	sender410 := NewSender(&doneProvider{inner: apns410, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4})
-	if !sender410.EnqueueDismiss(Endpoint{
-		FP: fp, Platform: "ios", Env: "sandbox", Token: "stale-tok", Room: "room-1", Node: "workstation-a",
-	}, &proto.AlertDismiss{ID: "id-1", Sig: "sig-1"}) {
-		t.Fatal("EnqueueDismiss returned false")
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Dismiss delivery")
-	}
-	sender410.Close()
-	if _, found, _ := reg.GetPushEndpoint(fp); found {
-		t.Fatal("expected 410 on Dismiss to prune stale token")
-	}
-
-	// 2. Alert and Dismiss buckets are independent (exhausting one does not starve the other).
-	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srvOK.Close()
-	apnsOK, err := NewAPNs(Config{
-		KeyID:    "KEY1",
-		TeamID:   "TEAM1",
-		BundleID: "sh.tunn.app",
-		KeyP8:    pemStr,
-		BaseURL:  srvOK.URL,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	curTime := time.Unix(1700000000, 0)
-	sender := NewSender(apnsOK, nil, SenderOptions{
-		Workers:   2,
-		QueueSize: 64,
-		Now: func() time.Time {
-			mu.Lock()
-			defer mu.Unlock()
-			return curTime
-		},
-	})
-	defer sender.Close()
-
-	ep := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "tok-shared", Room: "r", Node: "n"}
-	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
-	dismiss := &proto.AlertDismiss{ID: "id", Sig: "sig"}
-
-	// Exhaust alert burst (5).
-	for range DefaultTokenBurst {
-		if !sender.Enqueue(ep, env) {
-			t.Fatal("alert within burst unexpectedly dropped")
-		}
-	}
-	if sender.Enqueue(ep, env) {
-		t.Fatal("alert over burst unexpectedly accepted")
-	}
-
-	// Dismiss burst (10) must still be completely available.
-	for i := range DefaultDismissTokenBurst {
-		if !sender.EnqueueDismiss(ep, dismiss) {
-			t.Fatalf("dismiss %d unexpectedly starved by exhausted alert bucket", i)
-		}
-	}
-	if sender.EnqueueDismiss(ep, dismiss) {
-		t.Fatal("dismiss over burst unexpectedly accepted")
-	}
-
-	// Invalid dismiss returns false without consuming or panicking.
-	if sender.EnqueueDismiss(ep, nil) || sender.EnqueueDismiss(ep, &proto.AlertDismiss{ID: "x"}) {
-		t.Fatal("invalid dismiss unexpectedly enqueued")
-	}
-
-	// Advance 2s -> 1 dismiss token refills, while alert (5s interval) is still empty.
-	mu.Lock()
-	curTime = curTime.Add(DefaultDismissTokenInterval)
-	mu.Unlock()
-	if !sender.EnqueueDismiss(ep, dismiss) {
-		t.Fatal("dismiss token did not refill after 2s")
-	}
-	if sender.Enqueue(ep, env) {
-		t.Fatal("alert token refilled prematurely at 2s")
 	}
 }
 
@@ -1082,197 +639,5 @@ func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
 	cs = aps["content-state"].(map[string]any)
 	if int(cs["done"].(float64)) != 1 || int(cs["working"].(float64)) != 0 {
 		t.Fatalf("end content-state = %+v", cs)
-	}
-}
-
-func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
-	t.Parallel()
-	_, pemStr := newTestP8Key(t)
-	reg := newMemRegistry()
-
-	const fp = "SHA256:live-prune-app"
-	baseEP := store.PushEndpoint{
-		FP:              fp,
-		RoomID:          "hazy-gecko-59",
-		Platform:        "ios",
-		Env:             "prod",
-		Token:           "devtoken01",
-		LiveEnabled:     true,
-		LiveStartToken:  "starttok01",
-		LiveUpdateToken: "updatetok01",
-		UpdatedAt:       time.Now().UTC(),
-	}
-	if err := reg.PutPushEndpoint(baseEP); err != nil {
-		t.Fatal(err)
-	}
-
-	srvBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusGone)
-		_, _ = w.Write([]byte(`{"reason":"Unregistered"}`))
-	}))
-	defer srvBad.Close()
-
-	apnsBad, err := NewAPNs(Config{
-		KeyID:    "KEY1234567",
-		TeamID:   "TEAM123456",
-		BundleID: "sh.tunn.app",
-		KeyP8:    pemStr,
-		BaseURL:  srvBad.URL,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sendBadAndDrain := func(label string, ep Endpoint, sum LiveSummary) {
-		t.Helper()
-		done := make(chan struct{}, 1)
-		sender := NewSender(&doneProvider{inner: apnsBad, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4, LiveBurst: 10})
-		if !sender.EnqueueLive(ep, sum) {
-			sender.Close()
-			t.Fatalf("EnqueueLive(%s) returned false", label)
-		}
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			sender.Close()
-			t.Fatalf("timed out waiting for %s delivery", label)
-		}
-		sender.Close()
-	}
-
-	// 1. ErrBadToken on live_start clears ONLY LiveStartToken, keeping Token, LiveEnabled, and LiveUpdateToken,
-	// and releases any live-start claim.
-	_, _ = reg.ClaimLiveStart(fp, "starttok01", time.Minute)
-	sendBadAndDrain("live_start", Endpoint{
-		FP: fp, Platform: "ios", Env: "prod", Token: "starttok01", TokenKind: TokenKindLiveStart, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventStart, Working: 1})
-	got, ok, err := reg.GetPushEndpoint(fp)
-	if err != nil || !ok {
-		t.Fatalf("endpoint unexpectedly deleted on live_start ErrBadToken: ok=%v err=%v", ok, err)
-	}
-	if got.LiveStartToken != "" || got.LiveUpdateToken != "updatetok01" || got.Token != "devtoken01" || !got.LiveEnabled {
-		t.Fatalf("after live_start prune = %+v", got)
-	}
-	if reg.hasClaim(fp) {
-		t.Fatal("live_start ErrBadToken did not release live-start claim")
-	}
-
-	// 2. ErrBadToken on live_update clears ONLY LiveUpdateToken, keeping Token and LiveEnabled,
-	// and releases any live-start claim.
-	_, _ = reg.ClaimLiveStart(fp, "starttok01", time.Minute)
-	sendBadAndDrain("live_update", Endpoint{
-		FP: fp, Platform: "ios", Env: "prod", Token: "updatetok01", TokenKind: TokenKindLiveUpdate, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
-	got, ok, err = reg.GetPushEndpoint(fp)
-	if err != nil || !ok {
-		t.Fatalf("endpoint unexpectedly deleted on live_update ErrBadToken: ok=%v err=%v", ok, err)
-	}
-	if got.LiveUpdateToken != "" || got.Token != "devtoken01" || !got.LiveEnabled {
-		t.Fatalf("after live_update prune = %+v", got)
-	}
-	if reg.hasClaim(fp) {
-		t.Fatal("live_update ErrBadToken did not release live-start claim")
-	}
-
-	// 3. Stale token mismatch does NOT clear a newly rotated live token or its live-start claim.
-	got.LiveUpdateToken = "newupdatetok02"
-	if err := reg.PutPushEndpoint(got); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = reg.ClaimLiveStart(fp, "starttok02", time.Minute)
-	sendBadAndDrain("stale live_update", Endpoint{
-		FP: fp, Platform: "ios", Env: "prod", Token: "oldupdatetok", TokenKind: TokenKindLiveUpdate, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
-	got, ok, err = reg.GetPushEndpoint(fp)
-	if err != nil || !ok || got.LiveUpdateToken != "newupdatetok02" {
-		t.Fatalf("stale live_update cleared rotated token: %+v (ok=%v err=%v)", got, ok, err)
-	}
-	if !reg.hasClaim(fp) {
-		t.Fatal("stale live_update unexpectedly released active live-start claim")
-	}
-	_ = reg.ReleaseLiveStart(fp)
-
-	// 4. ErrBadToken on TokenKindDevice (e.g. Android FCM PushLive) deletes the whole endpoint if unchanged
-	// and releases any live-start claim.
-	const androidFP = "SHA256:live-prune-android"
-	if err := reg.PutPushEndpoint(store.PushEndpoint{
-		FP:          androidFP,
-		RoomID:      "hazy-gecko-59",
-		Platform:    "android",
-		Env:         "prod",
-		Token:       "fcm-tok-bad",
-		LiveEnabled: true,
-		UpdatedAt:   time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = reg.ClaimLiveStart(androidFP, "any", time.Minute)
-	sendBadAndDrain("android live", Endpoint{
-		FP: androidFP, Platform: "android", Env: "prod", Token: "fcm-tok-bad", TokenKind: TokenKindDevice, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
-	if _, ok, err := reg.GetPushEndpoint(androidFP); err != nil || ok {
-		t.Fatalf("android endpoint still exists after device token ErrBadToken: ok=%v err=%v", ok, err)
-	}
-	if reg.hasClaim(androidFP) {
-		t.Fatal("device ErrBadToken did not release live-start claim")
-	}
-
-	// 5. Live rate bucket is isolated from alert and dismiss buckets.
-	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srvOK.Close()
-	apnsOK, err := NewAPNs(Config{KeyID: "K", TeamID: "T", BundleID: "sh.tunn.app", KeyP8: pemStr, BaseURL: srvOK.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	curTime := time.Unix(1770000000, 0)
-	var tmu sync.Mutex
-	s2 := NewSender(apnsOK, nil, SenderOptions{
-		Workers:   1,
-		QueueSize: 64,
-		Now: func() time.Time {
-			tmu.Lock()
-			defer tmu.Unlock()
-			return curTime
-		},
-	})
-	defer s2.Close()
-
-	sharedEP := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "shared-tok", Room: "r1"}
-	for range DefaultLiveTokenBurst {
-		if !s2.EnqueueLive(sharedEP, LiveSummary{Event: LiveEventUpdate, Working: 1}) {
-			t.Fatal("live within burst unexpectedly dropped")
-		}
-	}
-	if s2.EnqueueLive(sharedEP, LiveSummary{Event: LiveEventUpdate, Working: 2}) {
-		t.Fatal("live over burst unexpectedly accepted")
-	}
-	// Alert bucket must still be completely full.
-	env := &proto.AlertEnvelope{ID: "a1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
-	for range DefaultTokenBurst {
-		if !s2.Enqueue(sharedEP, env) {
-			t.Fatal("alert starved by exhausted live bucket")
-		}
-	}
-
-	// Empty token is rejected cleanly by Enqueue, EnqueueDismiss, and EnqueueLive
-	// without allocating rate limiters under "".
-	emptyEP := Endpoint{FP: fp, Platform: "ios", Env: "prod", Token: "", Room: "r1"}
-	if s2.Enqueue(emptyEP, env) {
-		t.Fatal("Enqueue accepted empty token")
-	}
-	if s2.EnqueueDismiss(emptyEP, &proto.AlertDismiss{ID: "a1", Sig: "sig"}) {
-		t.Fatal("EnqueueDismiss accepted empty token")
-	}
-	if s2.EnqueueLive(emptyEP, LiveSummary{Event: LiveEventUpdate, Working: 1}) {
-		t.Fatal("EnqueueLive accepted empty token")
-	}
-	s2.mu.Lock()
-	_, hasEmptyAlertLim := s2.limiters[""]
-	_, hasEmptyDismissLim := s2.dismissLimiters[""]
-	_, hasEmptyLiveLim := s2.liveLimiters[""]
-	s2.mu.Unlock()
-	if hasEmptyAlertLim || hasEmptyDismissLim || hasEmptyLiveLim {
-		t.Fatalf("empty token created limiter entries: alert=%v dismiss=%v live=%v", hasEmptyAlertLim, hasEmptyDismissLim, hasEmptyLiveLim)
 	}
 }

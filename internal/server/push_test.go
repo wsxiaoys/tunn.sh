@@ -71,8 +71,40 @@ func runSSH(t *testing.T, c *gossh.Client, cmd string) (string, string, int) {
 	return out.String(), errb.String(), code
 }
 
-func TestPushRegisterAndUnregister(t *testing.T) {
-	t.Parallel()
+type recordedLiveEvent struct {
+	ep      push.Endpoint
+	summary push.LiveSummary
+}
+
+type fakeLivePushProvider struct {
+	liveCh chan recordedLiveEvent
+}
+
+func (f *fakeLivePushProvider) Push(context.Context, push.Endpoint, *proto.AlertEnvelope) error {
+	return nil
+}
+
+func (f *fakeLivePushProvider) Dismiss(context.Context, push.Endpoint, *proto.AlertDismiss) error {
+	return nil
+}
+
+func (f *fakeLivePushProvider) PushLive(_ context.Context, ep push.Endpoint, summary push.LiveSummary) error {
+	f.liveCh <- recordedLiveEvent{ep: ep, summary: summary}
+	return nil
+}
+
+type pushSSHHarness struct {
+	t           *testing.T
+	mr          *miniredis.Miniredis
+	s           *Server
+	addr        string
+	room        store.Room
+	adminSigner gossh.Signer
+	prov        *fakeLivePushProvider
+}
+
+func newPushSSHHarness(t *testing.T, withLive bool) *pushSSHHarness {
+	t.Helper()
 	mr := miniredis.RunT(t)
 	s, err := New(Config{
 		RedisURL:    "redis://" + mr.Addr(),
@@ -84,32 +116,125 @@ func TestPushRegisterAndUnregister(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
+	var prov *fakeLivePushProvider
+	if withLive {
+		prov = &fakeLivePushProvider{liveCh: make(chan recordedLiveEvent, 8)}
+		reg := s.Mesh.Store.(store.PushRegistry)
+		sender := push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+		s.Mesh.Push = sender
+		s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{
+			Debounce: 20 * time.Millisecond,
+		})
+		s.Mesh.SetLiveObserver(s.LivePush)
+	}
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	go func() { _ = s.SSH.Serve(ln) }()
 	t.Cleanup(func() { _ = s.SSH.Close() })
-	addr := ln.Addr().String()
 
 	adminSigner := newTestSigner(t)
 	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	appSigner := newTestSigner(t)
-	mem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(appSigner.PublicKey())), "app-ios")
-	if err != nil {
-		t.Fatal(err)
+	return &pushSSHHarness{
+		t:           t,
+		mr:          mr,
+		s:           s,
+		addr:        ln.Addr().String(),
+		room:        room,
+		adminSigner: adminSigner,
+		prov:        prov,
 	}
+}
+
+func (h *pushSSHHarness) adminClient() *gossh.Client {
+	h.t.Helper()
+	return dialSSH(h.t, h.addr, h.adminSigner)
+}
+
+func (h *pushSSHHarness) addApp(name string) (gossh.Signer, store.Member, *gossh.Client) {
+	h.t.Helper()
+	signer := newTestSigner(h.t)
+	mem, err := h.s.Mesh.AddDevice(h.room.ID, string(gossh.MarshalAuthorizedKey(signer.PublicKey())), name)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return signer, mem, dialSSH(h.t, h.addr, signer)
+}
+
+func (h *pushSSHHarness) connectNode(name string) func(fp string, counts *proto.AgentCounts) {
+	h.t.Helper()
+	nodeSigner := newTestSigner(h.t)
+	nodeKey := store.KeyString(nodeSigner.PublicKey())
+	if _, err := h.s.Mesh.AddMember(h.room.ID, nodeKey, name, store.Access{Node: true}); err != nil {
+		h.t.Fatal(err)
+	}
+	c1, c2 := net.Pipe()
+	go func() { _ = h.s.Mesh.Serve(c2, nodeKey, "") }()
+	ys, err := yamux.Client(c1, nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { _ = ys.Close() })
+	st, err := ys.OpenStream()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	ctrl := proto.NewConn(st)
+	if err := ctrl.Send(proto.Msg{
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		HostKey:  "ssh-ed25519 AAAA",
+		Platform: "linux/amd64",
+		Streams:  []string{proto.StreamSSH},
+	}); err != nil {
+		h.t.Fatal(err)
+	}
+	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
+		h.t.Fatalf("welcome = (%+v, %v)", w, err)
+	}
+	var seq uint64
+	return func(fp string, counts *proto.AgentCounts) {
+		h.t.Helper()
+		seq++
+		if err := ctrl.Send(proto.Msg{
+			Type:   proto.TypeAgents,
+			Seq:    seq,
+			Blob:   &proto.AgentsBlob{CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}},
+			Counts: counts,
+		}); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+func (h *pushSSHHarness) readEP(fp string) store.PushEndpoint {
+	h.t.Helper()
+	raw, err := h.mr.Get("tunn:push:" + fp)
+	if err != nil {
+		h.t.Fatalf("mr.Get(tunn:push:%s): %v", fp, err)
+	}
+	var ep store.PushEndpoint
+	if err := json.Unmarshal([]byte(raw), &ep); err != nil {
+		h.t.Fatalf("unmarshal %q: %v", raw, err)
+	}
+	return ep
+}
+
+func TestPushRegisterAndUnregister(t *testing.T) {
+	t.Parallel()
+	h := newPushSSHHarness(t, false)
+	appSigner, mem, appClient := h.addApp("app-ios")
+	adminClient := h.adminClient()
+
 	wantFP := mem.Fingerprint()
 	if wantFP != gossh.FingerprintSHA256(appSigner.PublicKey()) {
 		t.Fatalf("member fingerprint %q != signer fingerprint %q", wantFP, gossh.FingerprintSHA256(appSigner.PublicKey()))
 	}
-
-	appClient := dialSSH(t, addr, appSigner)
-	adminClient := dialSSH(t, addr, adminSigner)
 
 	// Valid registration with 64-char mixed-case hex token.
 	upperToken := "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef"
@@ -120,18 +245,11 @@ func TestPushRegisterAndUnregister(t *testing.T) {
 	}
 
 	rawKey := "tunn:push:" + wantFP
-	raw, err := mr.Get(rawKey)
-	if err != nil {
-		t.Fatalf("mr.Get(%q): %v", rawKey, err)
+	ep := h.readEP(wantFP)
+	if ep.FP != wantFP || ep.RoomID != h.room.ID || ep.Platform != "ios" || ep.Env != "prod" || ep.Token != lowerToken || ep.UpdatedAt.IsZero() {
+		t.Fatalf("stored PushEndpoint = %+v; want fp=%q room=%q ios/prod token=%q", ep, wantFP, h.room.ID, lowerToken)
 	}
-	var ep store.PushEndpoint
-	if err := json.Unmarshal([]byte(raw), &ep); err != nil {
-		t.Fatalf("unmarshal %q: %v", raw, err)
-	}
-	if ep.FP != wantFP || ep.RoomID != room.ID || ep.Platform != "ios" || ep.Env != "prod" || ep.Token != lowerToken || ep.UpdatedAt.IsZero() {
-		t.Fatalf("stored PushEndpoint = %+v; want fp=%q room=%q ios/prod token=%q", ep, wantFP, room.ID, lowerToken)
-	}
-	if ttl := mr.TTL(rawKey); ttl != 0 {
+	if ttl := h.mr.TTL(rawKey); ttl != 0 {
 		t.Fatalf("TTL(%q) = %v; want 0", rawKey, ttl)
 	}
 
@@ -166,7 +284,7 @@ func TestPushRegisterAndUnregister(t *testing.T) {
 	if _, stderr, code := runSSH(t, appClient, "push unregister"); code != 0 || stderr != "" {
 		t.Fatalf("first push unregister = code %d, stderr %q; want 0", code, stderr)
 	}
-	if mr.Exists(rawKey) {
+	if h.mr.Exists(rawKey) {
 		t.Fatalf("key %q still exists after push unregister", rawKey)
 	}
 	if _, stderr, code := runSSH(t, appClient, "push unregister"); code != 0 || stderr != "" {
@@ -176,38 +294,9 @@ func TestPushRegisterAndUnregister(t *testing.T) {
 
 func TestPushRegisterAndUnregisterAndroid(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	s, err := New(Config{
-		RedisURL:    "redis://" + mr.Addr(),
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
-	addr := ln.Addr().String()
-
-	adminSigner := newTestSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	appSigner := newTestSigner(t)
-	mem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(appSigner.PublicKey())), "app-android")
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newPushSSHHarness(t, false)
+	_, mem, appClient := h.addApp("app-android")
 	wantFP := mem.Fingerprint()
-	appClient := dialSSH(t, addr, appSigner)
 
 	// Realistic FCM registration token with mixed case, colon, hyphen, and underscore.
 	fcmToken := "fCm_Token-123:APA91bH-9_0aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"
@@ -217,18 +306,11 @@ func TestPushRegisterAndUnregisterAndroid(t *testing.T) {
 	}
 
 	rawKey := "tunn:push:" + wantFP
-	raw, err := mr.Get(rawKey)
-	if err != nil {
-		t.Fatalf("mr.Get(%q): %v", rawKey, err)
+	ep := h.readEP(wantFP)
+	if ep.FP != wantFP || ep.RoomID != h.room.ID || ep.Platform != "android" || ep.Env != "prod" || ep.Token != fcmToken || ep.UpdatedAt.IsZero() {
+		t.Fatalf("stored PushEndpoint = %+v; want fp=%q room=%q android/prod token=%q", ep, wantFP, h.room.ID, fcmToken)
 	}
-	var ep store.PushEndpoint
-	if err := json.Unmarshal([]byte(raw), &ep); err != nil {
-		t.Fatalf("unmarshal %q: %v", raw, err)
-	}
-	if ep.FP != wantFP || ep.RoomID != room.ID || ep.Platform != "android" || ep.Env != "prod" || ep.Token != fcmToken || ep.UpdatedAt.IsZero() {
-		t.Fatalf("stored PushEndpoint = %+v; want fp=%q room=%q android/prod token=%q", ep, wantFP, room.ID, fcmToken)
-	}
-	if ttl := mr.TTL(rawKey); ttl != 0 {
+	if ttl := h.mr.TTL(rawKey); ttl != 0 {
 		t.Fatalf("TTL(%q) = %v; want 0", rawKey, ttl)
 	}
 
@@ -240,26 +322,14 @@ func TestPushRegisterAndUnregisterAndroid(t *testing.T) {
 	if out, stderr, code := runSSH(t, appClient, "push register --platform android --env sandbox --token "+maxToken); code != 0 || out != "" || stderr != "" {
 		t.Fatalf("android 512-char register = code %d, stdout %q, stderr %q; want 0", code, out, stderr)
 	}
-	raw, err = mr.Get(rawKey)
-	if err != nil {
-		t.Fatalf("mr.Get(%q): %v", rawKey, err)
-	}
-	if err := json.Unmarshal([]byte(raw), &ep); err != nil {
-		t.Fatalf("unmarshal %q: %v", raw, err)
-	}
+	ep = h.readEP(wantFP)
 	if ep.Platform != "android" || ep.Env != "sandbox" || ep.Token != maxToken {
 		t.Fatalf("stored 512-char PushEndpoint = %+v; want android/sandbox token len 512", ep)
 	}
 
-	// Invalid Android tokens exit 2 with single-line usage on stderr.
+	// Smoke-test SSH exit-2 usage errors (detailed token validation is unit-tested in TestNormalizePushToken).
 	for _, cmd := range []string{
-		"push register --platform android --env prod --token ''",
-		"push register --platform android --env prod --token '   '",
-		"push register --platform android --env prod --token 'abc def'",
 		"push register --platform android --env prod --token 'abc!def'",
-		"push register --platform android --env prod --token 'abc/def'",
-		"push register --platform android --env prod --token 'abc+def='",
-		"push register --platform android --env prod --token " + strings.Repeat("A", 513),
 		"push register --platform android --env staging --token " + fcmToken,
 	} {
 		_, stderr, code := runSSH(t, appClient, cmd)
@@ -275,7 +345,7 @@ func TestPushRegisterAndUnregisterAndroid(t *testing.T) {
 	if _, stderr, code := runSSH(t, appClient, "push unregister"); code != 0 || stderr != "" {
 		t.Fatalf("first android push unregister = code %d, stderr %q; want 0", code, stderr)
 	}
-	if mr.Exists(rawKey) {
+	if h.mr.Exists(rawKey) {
 		t.Fatalf("key %q still exists after android push unregister", rawKey)
 	}
 	if _, stderr, code := runSSH(t, appClient, "push unregister"); code != 0 || stderr != "" {
@@ -339,57 +409,10 @@ func TestPushLocalStoreUnavailable(t *testing.T) {
 
 func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	s, err := New(Config{
-		RedisURL:    "redis://" + mr.Addr(),
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
-	addr := ln.Addr().String()
-
-	adminSigner := newTestSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	iosSigner := newTestSigner(t)
-	iosMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(iosSigner.PublicKey())), "app-ios")
-	if err != nil {
-		t.Fatal(err)
-	}
-	androidSigner := newTestSigner(t)
-	androidMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(androidSigner.PublicKey())), "app-android")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	adminClient := dialSSH(t, addr, adminSigner)
-	iosClient := dialSSH(t, addr, iosSigner)
-	androidClient := dialSSH(t, addr, androidSigner)
-
-	readEP := func(fp string) store.PushEndpoint {
-		t.Helper()
-		raw, err := mr.Get("tunn:push:" + fp)
-		if err != nil {
-			t.Fatalf("mr.Get(tunn:push:%s): %v", fp, err)
-		}
-		var ep store.PushEndpoint
-		if err := json.Unmarshal([]byte(raw), &ep); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		return ep
-	}
+	h := newPushSSHHarness(t, false)
+	adminClient := h.adminClient()
+	_, iosMem, iosClient := h.addApp("app-ios")
+	_, androidMem, androidClient := h.addApp("app-android")
 
 	// Non-app key is refused with exit 1.
 	if _, stderr, code := runSSH(t, adminClient, "push live --enabled true --platform ios --env prod"); code != 1 || stderr == "" {
@@ -400,7 +423,7 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	if out, stderr, code := runSSH(t, iosClient, "push live --enabled false"); code != 0 || out != "" || stderr != "" {
 		t.Fatalf("push live --enabled false (missing) = code %d, out %q, err %q; want 0", code, out, stderr)
 	}
-	if mr.Exists("tunn:push:" + iosMem.Fingerprint()) {
+	if h.mr.Exists("tunn:push:" + iosMem.Fingerprint()) {
 		t.Fatal("push live --enabled false created an endpoint when none existed")
 	}
 
@@ -413,15 +436,15 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	if out, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env sandbox --start-token DeAdBeEf01"); code != 0 || out != "" || stderr != "" {
 		t.Fatalf("ios push live enable = code %d, out %q, err %q; want 0", code, out, stderr)
 	}
-	ep := readEP(iosMem.Fingerprint())
+	ep := h.readEP(iosMem.Fingerprint())
 	if !ep.LiveEnabled || ep.Platform != "ios" || ep.Env != "sandbox" || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "" {
 		t.Fatalf("stored iOS live EP = %+v", ep)
 	}
-	if !s.Mesh.HasLiveSubscriber(room.ID) {
+	if !h.s.Mesh.HasLiveSubscriber(h.room.ID) {
 		t.Fatal("HasLiveSubscriber = false after enable, want true")
 	}
 
-	claimer := s.Mesh.Store.(store.LiveStartClaimer)
+	claimer := h.s.Mesh.Store.(store.LiveStartClaimer)
 	claimKey := "tunn:push:live-start:" + iosMem.Fingerprint()
 	seedClaim := func() {
 		t.Helper()
@@ -435,28 +458,27 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --start-token deadbeef01"); code != 0 || stderr != "" {
 		t.Fatalf("ios same start-token = code %d, stderr %q; want 0", code, stderr)
 	}
-	if !mr.Exists(claimKey) {
+	if !h.mr.Exists(claimKey) {
 		t.Fatal("same start-token unexpectedly released live-start claim")
 	}
 
-	// Upload update-token without repeating platform/env or start-token -> preserves start-token and keeps live-start claim
-	// so a concurrent edge that read empty LiveUpdateToken cannot win ClaimLiveStart and send a duplicate push-to-start.
+	// Upload update-token without repeating platform/env or start-token -> preserves start-token and keeps live-start claim.
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --update-token CAFEBABE02"); code != 0 || stderr != "" {
 		t.Fatalf("ios push live update-token = code %d, stderr %q; want 0", code, stderr)
 	}
-	if !mr.Exists(claimKey) {
+	if !h.mr.Exists(claimKey) {
 		t.Fatal("update-token upload unexpectedly released live-start claim")
 	}
-	ep = readEP(iosMem.Fingerprint())
+	ep = h.readEP(iosMem.Fingerprint())
 	if !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "cafebabe02" || ep.Platform != "ios" || ep.Env != "sandbox" {
 		t.Fatalf("after update-token EP = %+v", ep)
 	}
 
-	// Routine `push register` for the same (roomID, platform) preserves LiveEnabled & live tokens!
+	// Routine `push register` for the same (roomID, platform) preserves LiveEnabled & live tokens.
 	if _, stderr, code := runSSH(t, iosClient, "push register --platform ios --env prod --token 0123456789abcdef"); code != 0 || stderr != "" {
 		t.Fatalf("ios push register refresh = code %d, stderr %q; want 0", code, stderr)
 	}
-	ep = readEP(iosMem.Fingerprint())
+	ep = h.readEP(iosMem.Fingerprint())
 	if ep.Token != "0123456789abcdef" || ep.Env != "prod" || !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "cafebabe02" {
 		t.Fatalf("push register wiped live fields: %+v", ep)
 	}
@@ -465,10 +487,10 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --clear-update-token"); code != 0 || stderr != "" {
 		t.Fatalf("ios clear-update-token = code %d, stderr %q; want 0", code, stderr)
 	}
-	if mr.Exists(claimKey) {
+	if h.mr.Exists(claimKey) {
 		t.Fatal("clear-update-token did not release live-start claim")
 	}
-	ep = readEP(iosMem.Fingerprint())
+	ep = h.readEP(iosMem.Fingerprint())
 	if !ep.LiveEnabled || ep.LiveStartToken != "deadbeef01" || ep.LiveUpdateToken != "" {
 		t.Fatalf("after clear-update-token EP = %+v", ep)
 	}
@@ -478,7 +500,7 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled true --start-token feedface09"); code != 0 || stderr != "" {
 		t.Fatalf("ios rotated start-token = code %d, stderr %q; want 0", code, stderr)
 	}
-	if mr.Exists(claimKey) {
+	if h.mr.Exists(claimKey) {
 		t.Fatal("rotated start-token did not release live-start claim")
 	}
 
@@ -487,14 +509,14 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled false"); code != 0 || stderr != "" {
 		t.Fatalf("ios disable live = code %d, stderr %q; want 0", code, stderr)
 	}
-	if mr.Exists(claimKey) {
+	if h.mr.Exists(claimKey) {
 		t.Fatal("push live --enabled false did not release live-start claim")
 	}
-	ep = readEP(iosMem.Fingerprint())
+	ep = h.readEP(iosMem.Fingerprint())
 	if ep.LiveEnabled || ep.LiveStartToken != "" || ep.LiveUpdateToken != "" || ep.Token != "0123456789abcdef" {
 		t.Fatalf("after disable EP = %+v", ep)
 	}
-	if s.Mesh.HasLiveSubscriber(room.ID) {
+	if h.s.Mesh.HasLiveSubscriber(h.room.ID) {
 		t.Fatal("HasLiveSubscriber = true after disable, want false")
 	}
 
@@ -505,7 +527,7 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	if _, stderr, code := runSSH(t, androidClient, "push live --enabled true"); code != 0 || stderr != "" {
 		t.Fatalf("android enable live = code %d, stderr %q; want 0", code, stderr)
 	}
-	aep := readEP(androidMem.Fingerprint())
+	aep := h.readEP(androidMem.Fingerprint())
 	if !aep.LiveEnabled || aep.Platform != "android" || aep.Token != "fcm_tok:123" {
 		t.Fatalf("android live EP = %+v", aep)
 	}
@@ -537,116 +559,19 @@ func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
 	}
 }
 
-type fakeLivePushProvider struct {
-	liveCh chan struct {
-		ep      push.Endpoint
-		summary push.LiveSummary
-	}
-}
-
-func (f *fakeLivePushProvider) Push(context.Context, push.Endpoint, *proto.AlertEnvelope) error {
-	return nil
-}
-
-func (f *fakeLivePushProvider) Dismiss(context.Context, push.Endpoint, *proto.AlertDismiss) error {
-	return nil
-}
-
-func (f *fakeLivePushProvider) PushLive(_ context.Context, ep push.Endpoint, summary push.LiveSummary) error {
-	f.liveCh <- struct {
-		ep      push.Endpoint
-		summary push.LiveSummary
-	}{ep: ep, summary: summary}
-	return nil
-}
-
 func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	s, err := New(Config{
-		RedisURL:    "redis://" + mr.Addr(),
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	prov := &fakeLivePushProvider{
-		liveCh: make(chan struct {
-			ep      push.Endpoint
-			summary push.LiveSummary
-		}, 8),
-	}
-	reg := s.Mesh.Store.(store.PushRegistry)
-	sender := push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
-	s.Mesh.Push = sender
-	s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{
-		Debounce: 20 * time.Millisecond,
-	})
-	s.Mesh.SetLiveObserver(s.LivePush)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
-	addr := ln.Addr().String()
-
-	adminSigner := newTestSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeSigner := newTestSigner(t)
-	nodeKey := store.KeyString(nodeSigner.PublicKey())
-	if _, err := s.Mesh.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	androidSigner := newTestSigner(t)
-	androidMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(androidSigner.PublicKey())), "pixel")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Connect a node tunnel and publish active counts.
-	c1, c2 := net.Pipe()
-	go func() { _ = s.Mesh.Serve(c2, nodeKey, "") }()
-	ys, err := yamux.Client(c1, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ys.Close() })
-	st, err := ys.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello, Version: proto.Version, HostKey: "ssh-ed25519 AAAA", Platform: "linux/amd64", Streams: []string{proto.StreamSSH}}); err != nil {
-		t.Fatal(err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
-		t.Fatalf("welcome = (%+v, %v)", w, err)
-	}
-	if err := ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
-		Seq:    1,
-		Blob:   &proto.AgentsBlob{CT: "ct", Sig: "sig", Keys: map[string]string{androidMem.Fingerprint(): "dek"}},
-		Counts: &proto.AgentCounts{Working: 2},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	androidClient := dialSSH(t, addr, androidSigner)
+	h := newPushSSHHarness(t, true)
+	_, androidMem, androidClient := h.addApp("pixel")
+	sendCounts := h.connectNode("gpu")
+	sendCounts(androidMem.Fingerprint(), &proto.AgentCounts{Working: 2})
 
 	// Step 1: Android enables live BEFORE registering its FCM token -> no push yet.
 	if _, stderr, code := runSSH(t, androidClient, "push live --enabled true --platform android --env prod"); code != 0 || stderr != "" {
 		t.Fatalf("android push live before register = code %d, stderr %q", code, stderr)
 	}
 	select {
-	case got := <-prov.liveCh:
+	case got := <-h.prov.liveCh:
 		t.Fatalf("unexpected live push before FCM token registered: %+v", got)
 	case <-time.After(80 * time.Millisecond):
 	}
@@ -658,7 +583,7 @@ func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
 		t.Fatalf("android push register = code %d, stderr %q", code, stderr)
 	}
 	select {
-	case got := <-prov.liveCh:
+	case got := <-h.prov.liveCh:
 		if got.ep.FP != androidMem.Fingerprint() || got.ep.Token != fcmTok ||
 			got.summary.Event != push.LiveEventUpdate || got.summary.Working != 2 {
 			t.Fatalf("unexpected live push after late register: %+v", got)
@@ -670,98 +595,18 @@ func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
 
 func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 	t.Parallel()
-	mr := miniredis.RunT(t)
-	s, err := New(Config{
-		RedisURL:    "redis://" + mr.Addr(),
-		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),
-		Public:      "tunn.sh",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-
-	prov := &fakeLivePushProvider{
-		liveCh: make(chan struct {
-			ep      push.Endpoint
-			summary push.LiveSummary
-		}, 8),
-	}
-	reg := s.Mesh.Store.(store.PushRegistry)
-	sender := push.NewSender(prov, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
-	s.Mesh.Push = sender
-	s.LivePush = push.NewLiveCoordinator(s.Mesh.Store, sender, s.Mesh.RoomAgentCounts, push.LiveOptions{
-		Debounce: 20 * time.Millisecond,
-	})
-	s.Mesh.SetLiveObserver(s.LivePush)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() { _ = s.SSH.Serve(ln) }()
-	t.Cleanup(func() { _ = s.SSH.Close() })
-	addr := ln.Addr().String()
-
-	adminSigner := newTestSigner(t)
-	room, err := s.Mesh.Store.CreateRoom(store.KeyString(adminSigner.PublicKey()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeSigner := newTestSigner(t)
-	nodeKey := store.KeyString(nodeSigner.PublicKey())
-	if _, err := s.Mesh.AddMember(room.ID, nodeKey, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	iosSigner := newTestSigner(t)
-	iosMem, err := s.Mesh.AddDevice(room.ID, string(gossh.MarshalAuthorizedKey(iosSigner.PublicKey())), "iphone")
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newPushSSHHarness(t, true)
+	_, iosMem, iosClient := h.addApp("iphone")
 	iosFP := iosMem.Fingerprint()
-
-	c1, c2 := net.Pipe()
-	go func() { _ = s.Mesh.Serve(c2, nodeKey, "") }()
-	ys, err := yamux.Client(c1, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ys.Close() })
-	st, err := ys.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello, Version: proto.Version, HostKey: "ssh-ed25519 AAAA", Platform: "linux/amd64", Streams: []string{proto.StreamSSH}}); err != nil {
-		t.Fatal(err)
-	}
-	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
-		t.Fatalf("welcome = (%+v, %v)", w, err)
-	}
-
-	var seq uint64
-	sendCounts := func(counts *proto.AgentCounts) {
-		t.Helper()
-		seq++
-		if err := ctrl.Send(proto.Msg{
-			Type:   proto.TypeAgents,
-			Seq:    seq,
-			Blob:   &proto.AgentsBlob{CT: "ct", Sig: "sig", Keys: map[string]string{iosFP: "dek"}},
-			Counts: counts,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	iosClient := dialSSH(t, addr, iosSigner)
+	sendCounts := h.connectNode("gpu")
 
 	// 1. Enable iOS live with start-token (no update-token) while an agent is working.
-	sendCounts(&proto.AgentCounts{Working: 1})
+	sendCounts(iosFP, &proto.AgentCounts{Working: 1})
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --platform ios --env prod --start-token deadbeef01"); code != 0 || stderr != "" {
 		t.Fatalf("ios push live enable = code %d, stderr %q", code, stderr)
 	}
 	select {
-	case got := <-prov.liveCh:
+	case got := <-h.prov.liveCh:
 		if got.ep.FP != iosFP || got.ep.Token != "deadbeef01" ||
 			got.ep.TokenKind != push.TokenKindLiveStart ||
 			got.summary.Event != push.LiveEventStart || got.summary.Working != 1 {
@@ -772,41 +617,40 @@ func TestPushLiveClearUpdateTokenAllowsRestart(t *testing.T) {
 	}
 
 	claimKey := "tunn:push:live-start:" + iosFP
-	if !mr.Exists(claimKey) {
+	if !h.mr.Exists(claimKey) {
 		t.Fatalf("expected live-start claim key %q to exist after LiveEventStart", claimKey)
 	}
 
 	// 2. Idle -> active cycle without uploading LiveUpdateToken must NOT send a duplicate LiveEventStart.
-	sendCounts(&proto.AgentCounts{Done: 1})
+	sendCounts(iosFP, &proto.AgentCounts{Done: 1})
 	time.Sleep(60 * time.Millisecond)
-	sendCounts(&proto.AgentCounts{Working: 1})
+	sendCounts(iosFP, &proto.AgentCounts{Working: 1})
 	select {
-	case extra := <-prov.liveCh:
+	case extra := <-h.prov.liveCh:
 		t.Fatalf("unexpected duplicate live push across idle->active cycle: %+v", extra)
 	case <-time.After(100 * time.Millisecond):
 	}
 
 	// 3. Drop to idle, then run `push live --enabled=true --clear-update-token`.
 	// This must release the Redis start claim and clear local subscriber state.
-	sendCounts(&proto.AgentCounts{Done: 1})
+	sendCounts(iosFP, &proto.AgentCounts{Done: 1})
 	time.Sleep(60 * time.Millisecond)
 	if _, stderr, code := runSSH(t, iosClient, "push live --enabled=true --clear-update-token"); code != 0 || stderr != "" {
 		t.Fatalf("ios clear-update-token = code %d, stderr %q", code, stderr)
 	}
-	if mr.Exists(claimKey) {
+	if h.mr.Exists(claimKey) {
 		t.Fatalf("expected live-start claim key %q to be released by --clear-update-token", claimKey)
 	}
-	// Wait past the debounce from --clear-update-token while still idle (no push).
 	select {
-	case extra := <-prov.liveCh:
+	case extra := <-h.prov.liveCh:
 		t.Fatalf("unexpected live push while idle after --clear-update-token: %+v", extra)
 	case <-time.After(80 * time.Millisecond):
 	}
 
 	// 4. Next active cycle must now send a fresh LiveEventStart.
-	sendCounts(&proto.AgentCounts{Working: 1})
+	sendCounts(iosFP, &proto.AgentCounts{Working: 1})
 	select {
-	case got := <-prov.liveCh:
+	case got := <-h.prov.liveCh:
 		if got.ep.FP != iosFP || got.ep.Token != "deadbeef01" ||
 			got.ep.TokenKind != push.TokenKindLiveStart ||
 			got.summary.Event != push.LiveEventStart || got.summary.Working != 1 {

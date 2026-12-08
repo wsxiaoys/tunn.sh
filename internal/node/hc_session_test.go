@@ -20,6 +20,7 @@ func TestHCRunProtoRetargetAndFallback(t *testing.T) {
 		muxertest.HCTerminal{Address: "t1", Argv: []string{"sh"}, State: "live"},
 		muxertest.HCTerminal{Address: "t2", Argv: []string{"sh"}, State: "live"},
 	)
+	t.Cleanup(muxer.Close)
 	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 
 	ch := newFakeSSHChannel()

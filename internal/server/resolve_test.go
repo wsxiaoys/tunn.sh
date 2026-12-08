@@ -42,9 +42,10 @@ func connectNodeHello(t *testing.T, s *Server, key string, hello proto.Msg) {
 	}
 }
 
-// An authorized caller resolves a node's candidates as one JSON line, from
-// either a bare name or the `.tunn` suffix, and a node reporting none prints
-// an empty list (never null).
+// TestCmdResolve verifies `resolve`: authorized candidate resolution (bare and
+// `.tunn` suffix, empty candidate list, legacy plus-form rejection), access
+// denial (self-resolve and stranger key), offline/unknown node errors, and
+// missing-argument usage exit 2.
 func TestCmdResolve(t *testing.T) {
 	t.Parallel()
 	st, err := store.Open("")
@@ -57,12 +58,16 @@ func TestCmdResolve(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
-	gpuKey, boxKey := testKey(t), testKey(t)
-	if _, err := s.Mesh.AddMember(room.ID, gpuKey, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Mesh.AddMember(room.ID, boxKey, "box", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
+	gpuPK, gpuKey := sessionKeyPair(t)
+	boxKey := testKey(t)
+	for _, n := range []struct{ key, name string }{
+		{gpuKey, "gpu"},
+		{boxKey, "box"},
+		{testKey(t), "cpu"}, // stays offline
+	} {
+		if _, err := s.Mesh.AddMember(room.ID, n.key, n.name, store.Access{Node: true}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	connectNodeHello(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH},
 		HostKey:    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKeyForTests",
@@ -70,124 +75,86 @@ func TestCmdResolve(t *testing.T) {
 	connectNodeHello(t, s, boxKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
 	waitFor(t, "nodes online", func() bool { return len(s.Mesh.Online(room.ID)) == 2 })
 
-	sess := &keyedSession{pk: adminPK}
-	if code := s.cmdResolve(sess, []string{"gpu"}); code != 0 {
-		t.Fatalf("cmdResolve gpu = %d, stderr %s", code, sess.err.String())
-	}
-	var out resolveOutput
-	if err := json.Unmarshal([]byte(strings.TrimSpace(sess.out.String())), &out); err != nil {
-		t.Fatal(err)
-	}
-	if out.Name != "gpu" || out.HostKey != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKeyForTests" ||
-		len(out.Candidates) != 1 ||
-		out.Candidates[0] != (proto.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
-		t.Fatalf("resolve gpu = %+v", out)
-	}
-
-	// The `.tunn` suffixed form answers the same.
-	sess.out.Reset()
-	if code := s.cmdResolve(sess, []string{"gpu.tunn"}); code != 0 {
-		t.Fatalf("cmdResolve gpu.tunn = %d, stderr %s", code, sess.err.String())
-	}
-	if !strings.Contains(sess.out.String(), `"name":"gpu"`) || !strings.Contains(sess.out.String(), `192.168.1.20`) {
-		t.Fatalf("suffixed resolve output = %s", sess.out.String())
-	}
-
-	// Legacy plus-prefixed forms are rejected.
-	for _, bad := range []string{"tunn.sh+gpu", "node+gpu"} {
-		sess.out.Reset()
-		sess.err.Reset()
-		if code := s.cmdResolve(sess, []string{bad}); code == 0 {
-			t.Fatalf("cmdResolve %q succeeded unexpectedly: %s", bad, sess.out.String())
+	t.Run("authorized", func(t *testing.T) {
+		sess := &keyedSession{pk: adminPK}
+		if code := s.cmdResolve(sess, []string{"gpu"}); code != 0 {
+			t.Fatalf("cmdResolve gpu = %d, stderr %s", code, sess.err.String())
 		}
-	}
+		var out resolveOutput
+		if err := json.Unmarshal([]byte(strings.TrimSpace(sess.out.String())), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Name != "gpu" || out.HostKey != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpuHostKeyForTests" ||
+			len(out.Candidates) != 1 ||
+			out.Candidates[0] != (proto.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
+			t.Fatalf("resolve gpu = %+v", out)
+		}
 
-	// A node reporting no candidates prints an empty list, not null. Its
-	// served stream kinds ride along (the diagnostic metadata `tunn ping` uses).
-	sess.out.Reset()
-	if code := s.cmdResolve(sess, []string{"box"}); code != 0 {
-		t.Fatalf("cmdResolve box = %d, stderr %s", code, sess.err.String())
-	}
-	if got := strings.TrimSpace(sess.out.String()); got != `{"name":"box","candidates":[],"streams":["ssh"]}` {
-		t.Fatalf("empty candidates output = %s", got)
-	}
-}
+		// The `.tunn` suffixed form answers the same.
+		sess.out.Reset()
+		if code := s.cmdResolve(sess, []string{"gpu.tunn"}); code != 0 {
+			t.Fatalf("cmdResolve gpu.tunn = %d, stderr %s", code, sess.err.String())
+		}
+		if !strings.Contains(sess.out.String(), `"name":"gpu"`) || !strings.Contains(sess.out.String(), `192.168.1.20`) {
+			t.Fatalf("suffixed resolve output = %s", sess.out.String())
+		}
 
-// A caller that may not reach the target — a node resolving itself, or a key
-// in no room — is denied, on stderr and a non-zero exit.
-func TestCmdResolveDenied(t *testing.T) {
-	t.Parallel()
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, adminKey := sessionKeyPair(t)
-	room, err := st.CreateRoom(adminKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
-	gpuPK, gpuKey := sessionKeyPair(t)
-	if _, err := s.Mesh.AddMember(room.ID, gpuKey, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	connectNodeHello(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
-	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
+		// Legacy plus-prefixed forms are rejected.
+		for _, bad := range []string{"tunn.sh+gpu", "node+gpu"} {
+			sess.out.Reset()
+			sess.err.Reset()
+			if code := s.cmdResolve(sess, []string{bad}); code == 0 {
+				t.Fatalf("cmdResolve %q succeeded unexpectedly: %s", bad, sess.out.String())
+			}
+		}
 
-	node := &keyedSession{pk: gpuPK}
-	if code := s.cmdResolve(node, []string{"gpu"}); code == 0 {
-		t.Fatal("resolve allowed a node to resolve itself")
-	}
-	if !strings.Contains(node.err.String(), mesh.ErrDenied.Error()) {
-		t.Fatalf("denied stderr = %q", node.err.String())
-	}
+		// A node reporting no candidates prints an empty list, not null, with served streams.
+		sess.out.Reset()
+		if code := s.cmdResolve(sess, []string{"box"}); code != 0 {
+			t.Fatalf("cmdResolve box = %d, stderr %s", code, sess.err.String())
+		}
+		if got := strings.TrimSpace(sess.out.String()); got != `{"name":"box","candidates":[],"streams":["ssh"]}` {
+			t.Fatalf("empty candidates output = %s", got)
+		}
+	})
 
-	strangerPK, _ := sessionKeyPair(t)
-	stranger := &keyedSession{pk: strangerPK}
-	if code := s.cmdResolve(stranger, []string{"gpu"}); code == 0 {
-		t.Fatal("resolve allowed a key in no room")
-	}
-}
+	t.Run("denied", func(t *testing.T) {
+		node := &keyedSession{pk: gpuPK}
+		if code := s.cmdResolve(node, []string{"gpu"}); code == 0 {
+			t.Fatal("resolve allowed a node to resolve itself")
+		}
+		if !strings.Contains(node.err.String(), mesh.ErrDenied.Error()) {
+			t.Fatalf("denied stderr = %q", node.err.String())
+		}
 
-// An offline target and an unknown name are errors on stderr with a non-zero
-// exit — never an empty success.
-func TestCmdResolveOffline(t *testing.T) {
-	t.Parallel()
-	st, err := store.Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminPK, adminKey := sessionKeyPair(t)
-	room, err := st.CreateRoom(adminKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
-	if _, err := s.Mesh.AddMember(room.ID, testKey(t), "cpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	sess := &keyedSession{pk: adminPK}
-	if code := s.cmdResolve(sess, []string{"cpu"}); code == 0 {
-		t.Fatal("resolve of an offline node succeeded")
-	}
-	if !strings.Contains(sess.err.String(), mesh.ErrOffline.Error()) {
-		t.Fatalf("offline stderr = %q", sess.err.String())
-	}
+		strangerPK, _ := sessionKeyPair(t)
+		stranger := &keyedSession{pk: strangerPK}
+		if code := s.cmdResolve(stranger, []string{"gpu"}); code == 0 {
+			t.Fatal("resolve allowed a key in no room")
+		}
+	})
 
-	sess.err.Reset()
-	if code := s.cmdResolve(sess, []string{"nope"}); code == 0 {
-		t.Fatal("resolve of an unknown node succeeded")
-	}
-	if !strings.Contains(sess.err.String(), mesh.ErrUnknownNode.Error()) {
-		t.Fatalf("unknown stderr = %q", sess.err.String())
-	}
-}
+	t.Run("offline_and_unknown", func(t *testing.T) {
+		sess := &keyedSession{pk: adminPK}
+		if code := s.cmdResolve(sess, []string{"cpu"}); code == 0 {
+			t.Fatal("resolve of an offline node succeeded")
+		}
+		if !strings.Contains(sess.err.String(), mesh.ErrOffline.Error()) {
+			t.Fatalf("offline stderr = %q", sess.err.String())
+		}
 
-// resolve with no target is a usage error.
-func TestCmdResolveUsage(t *testing.T) {
-	t.Parallel()
-	s := &Server{Public: ParsePublic("tunn.sh")}
-	if code := s.cmdResolve(&keyedSession{}, nil); code != 2 {
-		t.Fatalf("resolve with no args = %d, want 2", code)
-	}
+		sess.err.Reset()
+		if code := s.cmdResolve(sess, []string{"nope"}); code == 0 {
+			t.Fatal("resolve of an unknown node succeeded")
+		}
+		if !strings.Contains(sess.err.String(), mesh.ErrUnknownNode.Error()) {
+			t.Fatalf("unknown stderr = %q", sess.err.String())
+		}
+	})
+
+	t.Run("usage", func(t *testing.T) {
+		if code := s.cmdResolve(&keyedSession{}, nil); code != 2 {
+			t.Fatalf("resolve with no args = %d, want 2", code)
+		}
+	})
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/muxer/muxertest"
 )
 
 // TestCloseStopsActiveHubs verifies that Close() shuts down both active hc and
@@ -14,8 +16,8 @@ func TestCloseStopsActiveHubs(t *testing.T) {
 	defer cancel()
 
 	// Start an active hc hub.
-	hcSrv := startFakeHCServer(t, hcTerminal{Address: "t1", State: "live"})
-	hcHub := hcHubFor(hcSrv.sockPath)
+	hcSrv := startFakeHCServer(t, muxertest.HCTerminal{Address: "t1", State: "live"})
+	hcHub := hcHubFor(hcSrv.SockPath)
 	hcConn, err := hcHub.ensureConnected(ctx)
 	if err != nil {
 		t.Fatalf("hc ensureConnected: %v", err)
@@ -24,11 +26,11 @@ func TestCloseStopsActiveHubs(t *testing.T) {
 
 	// Start an active rex hub.
 	rexSrv := newFakeRexServer(t)
-	rexSrv.addSession(&fakeRexSession{
+	rexSrv.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:close-test",
-		Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "sh"}},
+		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "sh"}},
 	})
-	rexHub := rexHubFor(rexSrv.sockPath)
+	rexHub := rexHubFor(rexSrv.SockPath)
 	rexConn, err := rexHub.ensureConnected(ctx)
 	if err != nil {
 		t.Fatalf("rex ensureConnected: %v", err)

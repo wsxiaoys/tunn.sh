@@ -28,42 +28,10 @@ func testKey(t *testing.T) string {
 	return store.KeyString(pk)
 }
 
-// Two servers on one Redis (TUNN_REDIS_URL) share their rooms: a room created
-// on A resolves on B, and a member added on B is visible on A.
-func TestTwoServersShareRedis(t *testing.T) {
-	t.Parallel()
-	mr := miniredis.RunT(t)
-	newServer := func() *Server {
-		s, err := New(Config{RedisURL: "redis://" + mr.Addr(), HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	a, b := newServer(), newServer()
-
-	admin := testKey(t)
-	room, err := a.Mesh.Store.CreateRoom(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r, m, ok, _ := b.Mesh.Store.Lookup(admin); !ok || r.ID != room.ID || m.Kind == "" {
-		t.Fatalf("B lookup: %v %+v %+v", ok, r, m)
-	}
-	box := testKey(t)
-	if _, err := b.Mesh.Store.AddMember(room.ID, box, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	if r, m, ok, _ := a.Mesh.Store.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
-		t.Fatalf("A lookup: %v %+v", ok, m)
-	}
-}
-
-// The one switch wires the live mesh and pairing to Redis too, not just the
-// store: a browser pairing link minted on A is claimed
-// through B and approved on A, and the approval's room change reaches B's
-// change feed. With either still in-process, B would not know the link and
-// would never see A's change.
+// The one switch (TUNN_REDIS_URL) wires the shared room store, live mesh, and
+// pairing to Redis: a room created on A resolves on B, a browser pairing link
+// minted on A is claimed through B and approved on A, and the approval's room
+// change reaches B's change feed and store.
 func TestTwoServersShareLiveMesh(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
@@ -83,9 +51,13 @@ func TestTwoServersShareLiveMesh(t *testing.T) {
 	}
 	waitFor(t, "both edges subscribed", func() bool { return mr.PubSubNumSub("tunn:events")["tunn:events"] == 2 })
 
-	room, err := a.Mesh.Store.CreateRoom(testKey(t))
+	admin := testKey(t)
+	room, err := a.Mesh.Store.CreateRoom(admin)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if r, m, ok, _ := b.Mesh.Store.Lookup(admin); !ok || r.ID != room.ID || m.Kind == "" {
+		t.Fatalf("B lookup admin: %v %+v %+v", ok, r, m)
 	}
 	link := a.Pair.Create(room.ID, pair.KindDevice)
 	defer link.Cancel()
@@ -120,6 +92,9 @@ func TestTwoServersShareLiveMesh(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("claim on B did not resolve")
+	}
+	if r, m, ok, _ := b.Mesh.Store.Lookup(browser); !ok || r.ID != room.ID || m.Name == "" {
+		t.Fatalf("B lookup browser: %v %+v %+v", ok, r, m)
 	}
 }
 

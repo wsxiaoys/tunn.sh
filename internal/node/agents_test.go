@@ -28,6 +28,7 @@ import (
 	"golang.org/x/crypto/nacl/secretbox"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/muxer/muxertest"
 	"tunn.sh/internal/proto"
 )
@@ -968,6 +969,7 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 			muxertest.HCTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live", Status: &muxertest.HCStatus{State: "working"}},
 			muxertest.HCTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live", Status: &muxertest.HCStatus{State: "done"}},
 		)
+		t.Cleanup(muxer.Close)
 		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 		tabs, err := sampleMuxerTabs(context.Background(), "hc attach")
 		if err != nil {

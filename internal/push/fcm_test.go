@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/store"
 )
 
 var (
@@ -384,222 +383,121 @@ func TestFCMOAuthCachingAnd401Invalidation(t *testing.T) {
 	}
 }
 
-func TestNewFCMFromEnv(t *testing.T) {
-	_, pemStr := newTestRSAKeyPKCS8(t)
-
-	// Unset returns real nil Provider and nil error.
-	t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", "")
-	t.Setenv("TUNN_FCM_PROJECT_ID", "")
-	prov, err := NewFCMFromEnv()
-	if err != nil || prov != nil {
-		t.Fatalf("unset NewFCMFromEnv() = (%#v, %v), want (nil, nil)", prov, err)
-	}
-
-	// Raw JSON works and uses project_id from JSON.
-	rawSA := makeServiceAccountJSON(t, "proj-from-json", "svc@proj.iam.gserviceaccount.com", pemStr, "")
-	t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", rawSA)
-	t.Setenv("TUNN_FCM_PROJECT_ID", "")
-	prov, err = NewFCMFromEnv()
-	if err != nil {
-		t.Fatalf("raw JSON NewFCMFromEnv(): %v", err)
-	}
-	fcm, ok := prov.(*FCM)
-	if !ok || fcm.projectID != "proj-from-json" {
-		t.Fatalf("raw JSON provider = %#v, want projectID=proj-from-json", prov)
-	}
-
-	// Base64-encoded JSON + TUNN_FCM_PROJECT_ID override.
-	t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", base64.StdEncoding.EncodeToString([]byte(rawSA)))
-	t.Setenv("TUNN_FCM_PROJECT_ID", "proj-override")
-	prov, err = NewFCMFromEnv()
-	if err != nil {
-		t.Fatalf("base64 JSON NewFCMFromEnv(): %v", err)
-	}
-	fcm, ok = prov.(*FCM)
-	if !ok || fcm.projectID != "proj-override" {
-		t.Fatalf("override provider = %#v, want projectID=proj-override", prov)
-	}
-
-	// Invalid JSON returns an error.
-	t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", "{not-json")
-	if _, err := NewFCMFromEnv(); err == nil {
-		t.Fatal("expected error for invalid service account JSON")
-	}
-}
-
-func TestFCMErrorMappingAndSenderPruning(t *testing.T) {
+func TestFCMErrorMapping(t *testing.T) {
 	t.Parallel()
 	_, pemStr := newTestRSAKeyPKCS8(t)
 	saJSON := makeServiceAccountJSON(t, "tunn-prod", "svc@tunn-prod.iam.gserviceaccount.com", pemStr, "")
 
-	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"access_token":"ya29.tok","expires_in":3600}`))
 	}))
 	defer oauthSrv.Close()
 
+	var (
+		mu         sync.Mutex
+		respStatus int
+		respBody   string
+	)
+	fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		st, body := respStatus, respBody
+		mu.Unlock()
+		w.WriteHeader(st)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer fcmSrv.Close()
+
+	fcm, err := NewFCM(FCMConfig{
+		ServiceAccountJSON: saJSON,
+		BaseURL:            fcmSrv.URL,
+		TokenURL:           oauthSrv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fp := "SHA256:android-fp"
+	ep := Endpoint{FP: fp, Platform: "android", Env: "prod", Token: "old-Token:1111", Room: "room-1", Node: "gpu"}
+	env := &proto.AlertEnvelope{ID: "id-1", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
+	dismiss := &proto.AlertDismiss{ID: "id-1", Sig: "sig"}
+
 	cases := []struct {
 		name       string
 		status     int
 		body       string
-		reregister bool
 		wantBadTok bool
-		wantRemain bool
 	}{
 		{
-			name:       "404 UNREGISTERED prunes matching token",
+			name:       "404 UNREGISTERED",
 			status:     http.StatusNotFound,
 			body:       `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}`,
 			wantBadTok: true,
-			wantRemain: false,
 		},
 		{
-			name:       "404 NOT_FOUND without UNREGISTERED does NOT return ErrBadToken or prune",
+			name:       "404 NOT_FOUND without UNREGISTERED",
 			status:     http.StatusNotFound,
 			body:       `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`,
 			wantBadTok: false,
-			wantRemain: true,
 		},
 		{
-			name:       "400 INVALID_ARGUMENT with non-token message does NOT return ErrBadToken or prune",
+			name:       "400 INVALID_ARGUMENT non-token message",
 			status:     http.StatusBadRequest,
 			body:       `{"error":{"code":400,"message":"Message is too big","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"}]}}`,
 			wantBadTok: false,
-			wantRemain: true,
 		},
 		{
-			name:       "400 INVALID_ARGUMENT with invalid registration token message prunes matching token",
+			name:       "400 INVALID_ARGUMENT invalid registration token with details",
 			status:     http.StatusBadRequest,
 			body:       `{"error":{"code":400,"message":"The registration token is not a valid FCM registration token","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"}]}}`,
 			wantBadTok: true,
-			wantRemain: false,
 		},
 		{
-			name:       "400 invalid registration token message without details prunes matching token",
+			name:       "400 invalid registration token without details",
 			status:     http.StatusBadRequest,
 			body:       `{"error":{"code":400,"message":"The registration token is not a valid FCM registration token","status":"INVALID_ARGUMENT"}}`,
 			wantBadTok: true,
-			wantRemain: false,
 		},
 		{
-			name:       "404 UNREGISTERED does NOT prune re-registered newer token",
-			status:     http.StatusNotFound,
-			body:       `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}`,
-			reregister: true,
-			wantBadTok: true,
-			wantRemain: true,
-		},
-		{
-			name:       "429 QUOTA_EXCEEDED does NOT return ErrBadToken or prune",
+			name:       "429 QUOTA_EXCEEDED",
 			status:     http.StatusTooManyRequests,
 			body:       `{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"QUOTA_EXCEEDED"}]}}`,
 			wantBadTok: false,
-			wantRemain: true,
 		},
 		{
-			name:       "500 INTERNAL does NOT return ErrBadToken or prune",
+			name:       "500 INTERNAL",
 			status:     http.StatusInternalServerError,
 			body:       `{"error":{"code":500,"message":"Internal error","status":"INTERNAL","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INTERNAL"}]}}`,
 			wantBadTok: false,
-			wantRemain: true,
 		},
 		{
-			name:       "503 UNAVAILABLE does NOT return ErrBadToken or prune",
+			name:       "503 UNAVAILABLE",
 			status:     http.StatusServiceUnavailable,
 			body:       `{"error":{"code":503,"message":"Backend unavailable","status":"UNAVAILABLE"}}`,
 			wantBadTok: false,
-			wantRemain: true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			reg := newMemRegistry()
-			fp := "SHA256:android-fp"
-			oldTok := "old-Token:1111"
-			newTok := "new-Token:2222"
+			mu.Lock()
+			respStatus, respBody = tc.status, tc.body
+			mu.Unlock()
 
-			_ = reg.PutPushEndpoint(store.PushEndpoint{
-				FP:       fp,
-				RoomID:   "room-1",
-				Platform: "android",
-				Env:      "prod",
-				Token:    oldTok,
-			})
-
-			fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.reregister {
-					_ = reg.PutPushEndpoint(store.PushEndpoint{
-						FP:       fp,
-						RoomID:   "room-1",
-						Platform: "android",
-						Env:      "prod",
-						Token:    newTok,
-					})
-				}
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(tc.body))
-			}))
-			defer fcmSrv.Close()
-
-			fcm, err := NewFCM(FCMConfig{
-				ServiceAccountJSON: saJSON,
-				BaseURL:            fcmSrv.URL,
-				TokenURL:           oauthSrv.URL,
-			})
-			if err != nil {
-				t.Fatal(err)
+			pushErr := fcm.Push(context.Background(), ep, env)
+			if pushErr == nil {
+				t.Fatal("Push: expected non-nil error")
+			}
+			if gotBad := errors.Is(pushErr, ErrBadToken); gotBad != tc.wantBadTok {
+				t.Fatalf("Push errors.Is(ErrBadToken) = %v, want %v (err=%v)", gotBad, tc.wantBadTok, pushErr)
 			}
 
-			// Direct Push error check.
-			ep := Endpoint{
-				FP:       fp,
-				Platform: "android",
-				Env:      "prod",
-				Token:    oldTok,
-				Room:     "room-1",
-				Node:     "gpu",
+			dismissErr := fcm.Dismiss(context.Background(), ep, dismiss)
+			if dismissErr == nil {
+				t.Fatal("Dismiss: expected non-nil error")
 			}
-			env := &proto.AlertEnvelope{
-				ID:   "id-1",
-				CT:   "ct",
-				Sig:  "sig",
-				Keys: map[string]string{fp: "dek"},
-			}
-			if !tc.reregister {
-				pushErr := fcm.Push(context.Background(), ep, env)
-				if pushErr == nil {
-					t.Fatal("expected non-nil error")
-				}
-				if gotBad := errors.Is(pushErr, ErrBadToken); gotBad != tc.wantBadTok {
-					t.Fatalf("errors.Is(err, ErrBadToken) = %v, want %v (err=%v)", gotBad, tc.wantBadTok, pushErr)
-				}
-			}
-
-			// Sender integration pruning check.
-			pushDone := make(chan struct{}, 1)
-			sender := NewSender(&doneProvider{inner: fcm, done: pushDone}, reg, SenderOptions{Workers: 1, QueueSize: 4})
-			defer sender.Close()
-
-			if !sender.Enqueue(ep, env) {
-				t.Fatal("Enqueue returned false")
-			}
-			select {
-			case <-pushDone:
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for FCM push to complete")
-			}
-			sender.Close()
-
-			got, found, err := reg.GetPushEndpoint(fp)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if found != tc.wantRemain {
-				t.Fatalf("found = %v, want %v (record=%+v)", found, tc.wantRemain, got)
-			}
-			if tc.reregister && got.Token != newTok {
-				t.Fatalf("stored token = %q, want %q", got.Token, newTok)
+			if gotBad := errors.Is(dismissErr, ErrBadToken); gotBad != tc.wantBadTok {
+				t.Fatalf("Dismiss errors.Is(ErrBadToken) = %v, want %v (err=%v)", gotBad, tc.wantBadTok, dismissErr)
 			}
 		})
 	}
@@ -765,125 +663,6 @@ func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
 	}
 }
 
-func TestFCMDismissUnregisteredPrunesViaSender(t *testing.T) {
-	t.Parallel()
-	_, pemStr := newTestRSAKeyPKCS8(t)
-	saJSON := makeServiceAccountJSON(t, "tunn-prod", "svc@tunn-prod.iam.gserviceaccount.com", pemStr, "")
-
-	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"ya29.tok","expires_in":3600}`))
-	}))
-	defer oauthSrv.Close()
-
-	const unregBody = `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}`
-
-	t.Run("prunes stale token on UNREGISTERED", func(t *testing.T) {
-		reg := newMemRegistry()
-		fp := "SHA256:android-dismiss-fp"
-		staleTok := "stale-fcm:token"
-		_ = reg.PutPushEndpoint(store.PushEndpoint{
-			FP:       fp,
-			RoomID:   "room-1",
-			Platform: "android",
-			Env:      "prod",
-			Token:    staleTok,
-		})
-
-		fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(unregBody))
-		}))
-		defer fcmSrv.Close()
-
-		fcm, err := NewFCM(FCMConfig{
-			ServiceAccountJSON: saJSON,
-			BaseURL:            fcmSrv.URL,
-			TokenURL:           oauthSrv.URL,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		ep := Endpoint{FP: fp, Platform: "android", Env: "prod", Token: staleTok, Room: "room-1", Node: "gpu"}
-		dismiss := &proto.AlertDismiss{ID: "alert-1", Sig: "sig-1"}
-
-		// Direct Dismiss returns ErrBadToken.
-		if err := fcm.Dismiss(context.Background(), ep, dismiss); !errors.Is(err, ErrBadToken) {
-			t.Fatalf("Dismiss err = %v, want ErrBadToken", err)
-		}
-
-		done := make(chan struct{}, 1)
-		sender := NewSender(&doneProvider{inner: fcm, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4})
-		if !sender.EnqueueDismiss(ep, dismiss) {
-			t.Fatal("EnqueueDismiss returned false")
-		}
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for FCM Dismiss delivery")
-		}
-		sender.Close()
-
-		if _, found, err := reg.GetPushEndpoint(fp); err != nil || found {
-			t.Fatalf("GetPushEndpoint after UNREGISTERED = (found=%v, err=%v), want (false, nil)", found, err)
-		}
-	})
-
-	t.Run("does not prune concurrently re-registered token", func(t *testing.T) {
-		reg := newMemRegistry()
-		fp := "SHA256:android-dismiss-rereg"
-		oldTok := "old-fcm:token"
-		newTok := "new-fcm:token"
-		_ = reg.PutPushEndpoint(store.PushEndpoint{
-			FP:       fp,
-			RoomID:   "room-1",
-			Platform: "android",
-			Env:      "prod",
-			Token:    oldTok,
-		})
-
-		fcmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_ = reg.PutPushEndpoint(store.PushEndpoint{
-				FP:       fp,
-				RoomID:   "room-1",
-				Platform: "android",
-				Env:      "prod",
-				Token:    newTok,
-			})
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(unregBody))
-		}))
-		defer fcmSrv.Close()
-
-		fcm, err := NewFCM(FCMConfig{
-			ServiceAccountJSON: saJSON,
-			BaseURL:            fcmSrv.URL,
-			TokenURL:           oauthSrv.URL,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		done := make(chan struct{}, 1)
-		sender := NewSender(&doneProvider{inner: fcm, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4})
-		if !sender.EnqueueDismiss(Endpoint{FP: fp, Platform: "android", Env: "prod", Token: oldTok, Room: "room-1", Node: "gpu"}, &proto.AlertDismiss{ID: "alert-1", Sig: "sig-1"}) {
-			t.Fatal("EnqueueDismiss returned false")
-		}
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for FCM Dismiss delivery")
-		}
-		sender.Close()
-
-		got, found, err := reg.GetPushEndpoint(fp)
-		if err != nil || !found || got.Token != newTok {
-			t.Fatalf("GetPushEndpoint = (%+v, found=%v, err=%v), want token=%q", got, found, err, newTok)
-		}
-	})
-}
-
 func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 	t.Parallel()
 	iosProv := &recordingProvider{}
@@ -897,14 +676,17 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 	env := &proto.AlertEnvelope{ID: "id", CT: "ct", Sig: "sig", Keys: map[string]string{fp: "dek"}}
 	dismiss := &proto.AlertDismiss{ID: "id", Sig: "sig"}
 
-	if err := router.Push(context.Background(), Endpoint{FP: fp, Platform: "ios", Token: "ios-tok"}, env); err != nil {
-		t.Fatalf("ios push: %v", err)
-	}
-	if err := router.Push(context.Background(), Endpoint{FP: fp, Platform: "", Token: "legacy-ios-tok"}, env); err != nil {
-		t.Fatalf("empty platform push: %v", err)
-	}
-	if err := router.Push(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, env); err != nil {
-		t.Fatalf("android push: %v", err)
+	for _, ep := range []Endpoint{
+		{FP: fp, Platform: "ios", Token: "ios-tok"},
+		{FP: fp, Platform: "", Token: "legacy-ios-tok"},
+		{FP: fp, Platform: "android", Token: "android-tok"},
+	} {
+		if err := router.Push(context.Background(), ep, env); err != nil {
+			t.Fatalf("router.Push(%q): %v", ep.Platform, err)
+		}
+		if err := router.Dismiss(context.Background(), ep, dismiss); err != nil {
+			t.Fatalf("router.Dismiss(%q): %v", ep.Platform, err)
+		}
 	}
 
 	if len(iosProv.calls) != 2 || iosProv.calls[0].Token != "ios-tok" || iosProv.calls[1].Token != "legacy-ios-tok" {
@@ -913,18 +695,6 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 	if len(androidProv.calls) != 1 || androidProv.calls[0].Token != "android-tok" {
 		t.Fatalf("android calls = %+v", androidProv.calls)
 	}
-
-	// Router.Dismiss mirrors Router.Push platform dispatch.
-	if err := router.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "ios", Token: "ios-tok"}, dismiss); err != nil {
-		t.Fatalf("ios dismiss: %v", err)
-	}
-	if err := router.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "", Token: "legacy-ios-tok"}, dismiss); err != nil {
-		t.Fatalf("empty platform dismiss: %v", err)
-	}
-	if err := router.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, dismiss); err != nil {
-		t.Fatalf("android dismiss: %v", err)
-	}
-
 	if len(iosProv.dismissCalls) != 2 || iosProv.dismissCalls[0].Token != "ios-tok" || iosProv.dismissCalls[1].Token != "legacy-ios-tok" {
 		t.Fatalf("ios dismissCalls = %+v", iosProv.dismissCalls)
 	}
@@ -932,112 +702,14 @@ func TestRouterDispatchAndMissingPlatform(t *testing.T) {
 		t.Fatalf("android dismissCalls = %+v", androidProv.dismissCalls)
 	}
 
-	// Unconfigured platform must return a non-ErrBadToken error and NOT prune via Sender.
+	// Unconfigured platform must return a non-ErrBadToken error.
 	iosOnly := NewRouter(map[string]Provider{"ios": iosProv})
-	err := iosOnly.Push(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, env)
-	if err == nil {
-		t.Fatal("expected error for unconfigured android platform")
+	if err := iosOnly.Push(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, env); err == nil || errors.Is(err, ErrBadToken) {
+		t.Fatalf("unconfigured platform Push err = %v, want non-ErrBadToken error", err)
 	}
-	if errors.Is(err, ErrBadToken) {
-		t.Fatalf("unconfigured platform error must not wrap ErrBadToken: %v", err)
+	if err := iosOnly.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, dismiss); err == nil || errors.Is(err, ErrBadToken) {
+		t.Fatalf("unconfigured platform Dismiss err = %v, want non-ErrBadToken error", err)
 	}
-	dismissErr := iosOnly.Dismiss(context.Background(), Endpoint{FP: fp, Platform: "android", Token: "android-tok"}, dismiss)
-	if dismissErr == nil {
-		t.Fatal("expected Dismiss error for unconfigured android platform")
-	}
-	if errors.Is(dismissErr, ErrBadToken) {
-		t.Fatalf("unconfigured platform Dismiss error must not wrap ErrBadToken: %v", dismissErr)
-	}
-
-	reg := newMemRegistry()
-	_ = reg.PutPushEndpoint(store.PushEndpoint{FP: fp, RoomID: "r", Platform: "android", Env: "prod", Token: "android-tok"})
-	pushDone := make(chan struct{}, 2)
-	sender := NewSender(&doneProvider{inner: iosOnly, done: pushDone}, reg, SenderOptions{Workers: 1, QueueSize: 4})
-	if !sender.Enqueue(Endpoint{FP: fp, Platform: "android", Env: "prod", Token: "android-tok"}, env) {
-		t.Fatal("Enqueue returned false")
-	}
-	<-pushDone
-	if !sender.EnqueueDismiss(Endpoint{FP: fp, Platform: "android", Env: "prod", Token: "android-tok"}, dismiss) {
-		t.Fatal("EnqueueDismiss returned false")
-	}
-	<-pushDone
-	sender.Close()
-	if _, found, _ := reg.GetPushEndpoint(fp); !found {
-		t.Fatal("Sender pruned valid android token when only APNs was configured")
-	}
-}
-
-func TestNewFromEnvCombinations(t *testing.T) {
-	_, apnsPEM := newTestP8Key(t)
-	_, fcmPEM := newTestRSAKeyPKCS8(t)
-	saJSON := makeServiceAccountJSON(t, "proj-1", "svc@proj-1.iam.gserviceaccount.com", fcmPEM, "")
-
-	clearAll := func() {
-		t.Setenv("TUNN_APNS_KEY_ID", "")
-		t.Setenv("TUNN_APNS_TEAM_ID", "")
-		t.Setenv("TUNN_APNS_BUNDLE_ID", "")
-		t.Setenv("TUNN_APNS_KEY_P8", "")
-		t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", "")
-		t.Setenv("TUNN_FCM_PROJECT_ID", "")
-	}
-
-	t.Run("APNs only", func(t *testing.T) {
-		clearAll()
-		t.Setenv("TUNN_APNS_KEY_ID", "KEY1")
-		t.Setenv("TUNN_APNS_TEAM_ID", "TEAM1")
-		t.Setenv("TUNN_APNS_BUNDLE_ID", "sh.tunn.app")
-		t.Setenv("TUNN_APNS_KEY_P8", apnsPEM)
-
-		prov, err := NewFromEnv()
-		if err != nil {
-			t.Fatalf("NewFromEnv: %v", err)
-		}
-		r, ok := prov.(*Router)
-		if !ok {
-			t.Fatalf("provider type = %T, want *Router", prov)
-		}
-		if got := r.Platforms(); !slices.Equal(got, []string{"ios"}) {
-			t.Fatalf("Platforms() = %v, want [ios]", got)
-		}
-	})
-
-	t.Run("FCM only", func(t *testing.T) {
-		clearAll()
-		t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", saJSON)
-
-		prov, err := NewFromEnv()
-		if err != nil {
-			t.Fatalf("NewFromEnv: %v", err)
-		}
-		r, ok := prov.(*Router)
-		if !ok {
-			t.Fatalf("provider type = %T, want *Router", prov)
-		}
-		if got := r.Platforms(); !slices.Equal(got, []string{"android"}) {
-			t.Fatalf("Platforms() = %v, want [android]", got)
-		}
-	})
-
-	t.Run("both APNs and FCM", func(t *testing.T) {
-		clearAll()
-		t.Setenv("TUNN_APNS_KEY_ID", "KEY1")
-		t.Setenv("TUNN_APNS_TEAM_ID", "TEAM1")
-		t.Setenv("TUNN_APNS_BUNDLE_ID", "sh.tunn.app")
-		t.Setenv("TUNN_APNS_KEY_P8", apnsPEM)
-		t.Setenv("TUNN_FCM_SERVICE_ACCOUNT_JSON", saJSON)
-
-		prov, err := NewFromEnv()
-		if err != nil {
-			t.Fatalf("NewFromEnv: %v", err)
-		}
-		r, ok := prov.(*Router)
-		if !ok {
-			t.Fatalf("provider type = %T, want *Router", prov)
-		}
-		if got := r.Platforms(); !slices.Equal(got, []string{"android", "ios"}) {
-			t.Fatalf("Platforms() = %v, want [android ios]", got)
-		}
-	})
 }
 
 func TestFCMPushLivePayloadAndRouterDispatch(t *testing.T) {
