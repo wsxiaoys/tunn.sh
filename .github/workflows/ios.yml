@@ -58,9 +58,10 @@ jobs:
         run: make dial-lib-ios
 
       # Headless macOS runners have no signed-in Xcode account and no GUI for
-      # keychain prompts. Importing the Apple Distribution cert with `-A -t cert`
-      # alongside the WWDR G3 intermediate and setting the key partition list
-      # lets `codesign` sign without blocking on a dialog.
+      # keychain prompts. Importing the Apple Distribution identity with
+      # `-A -f pkcs12 -T /usr/bin/codesign`, setting the key partition list, and
+      # pointing the user search list at that one keychain lets `codesign` sign
+      # without blocking on a dialog.
       - name: import Apple Distribution certificate into temporary keychain
         shell: bash
         env:
@@ -78,22 +79,41 @@ jobs:
           KC_PASS=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
           echo "::add-mask::$KC_PASS"
 
-          security create-keychain -p "$KC_PASS" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "$KC_PASS" build.keychain
-          security set-keychain-settings -lut 21600 build.keychain
-          security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
-          security import "$RUNNER_TEMP/dist.p12" -k build.keychain -P "$IOS_DIST_P12_PASS" -A -t cert -f pkcs12
-          security import "$RUNNER_TEMP/wwdr.cer" -k build.keychain -A -t cert
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" build.keychain
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
 
-          echo "KEYCHAIN_NAME=build.keychain" >> "$GITHUB_ENV"
+          security import "$RUNNER_TEMP/dist.p12" -k "$KEYCHAIN_PATH" -P "$IOS_DIST_P12_PASS" -A -f pkcs12 -T /usr/bin/codesign
+
+          # The runner image already trusts Apple's CAs, so re-importing the WWDR G3
+          # intermediate can be refused as an existing item; only that outcome is
+          # tolerated, and the identity import above is not.
+          if ! wwdr_out=$(security import "$RUNNER_TEMP/wwdr.cer" -k "$KEYCHAIN_PATH" -A -t cert 2>&1); then
+            case "$wwdr_out" in
+              *"already exists"*) echo "WWDR G3 already present on the runner image; continuing" ;;
+              *) echo "::error::WWDR G3 import failed: $wwdr_out"; exit 1 ;;
+            esac
+          fi
+
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          # Fail loudly if the identity did not actually land, so a silently-skipped
+          # import can never leave the job green.
+          if ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q "Apple Distribution"; then
+            echo "::error::the Apple Distribution identity is not in $KEYCHAIN_PATH"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
+            exit 1
+          fi
+
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
       - name: write the development team for the manual-signing path
         shell: bash
         run: |
           set -euo pipefail
-          team=$(security find-certificate -c "Apple Distribution" -p build.keychain \
+          team=$(security find-certificate -c "Apple Distribution" -p "$KEYCHAIN_PATH" \
             | openssl x509 -noout -subject \
             | sed -n 's/.*OU *= *\([A-Z0-9]*\).*/\1/p')
           if [ -z "$team" ]; then
@@ -154,6 +174,6 @@ jobs:
         if: always()
         shell: bash
         run: |
-          security delete-keychain "${KEYCHAIN_NAME:-build.keychain}" 2>/dev/null || true
+          security delete-keychain "${KEYCHAIN_PATH:-$RUNNER_TEMP/app-signing.keychain-db}" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/wwdr.cer"
           rm -f flutter/ios/Flutter/Signing.xcconfig
