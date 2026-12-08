@@ -242,16 +242,6 @@ main {
   opacity: 0.72;
 }
 
-.btn-disabled {
-  opacity: 0.58;
-  cursor: default;
-}
-
-.btn-disabled:hover {
-  border-color: var(--border-strong);
-  background: var(--surface);
-}
-
 .spec-strip {
   display: flex;
   flex-wrap: wrap;
