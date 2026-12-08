@@ -248,7 +248,6 @@ func runMain(args []string) int {
 		nodeProxy:  nodeProxy,
 		tunnBin:    absTunnBin,
 		relayAddr:  relayAddr,
-		stunAddr:   stunSrv.Addr(),
 		srv:        srv,
 		roomID:     room.ID,
 		scratchDir: scratchDir,

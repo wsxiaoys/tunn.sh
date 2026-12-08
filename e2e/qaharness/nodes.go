@@ -357,7 +357,6 @@ type auxController struct {
 	nodeProxy   *NetFaultProxy
 	tunnBin     string
 	relayAddr   string
-	stunAddr    string
 	srv         *server.Server
 	roomID      string
 	scratchDir  string

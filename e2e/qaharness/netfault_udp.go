@@ -70,6 +70,7 @@ type UDPFaultProxy struct {
 
 	mu             sync.Mutex
 	closed         bool
+	closedCh       chan struct{}
 	upstreamAddr   *net.UDPAddr
 	mode           UDPFaultMode
 	blackholeUntil time.Time
@@ -97,10 +98,11 @@ func StartUDPFaultProxy(upstream string, logFn func(netfaultEvent)) (*UDPFaultPr
 		return nil, fmt.Errorf("udp netfault listen: %w", err)
 	}
 	u := &UDPFaultProxy{
-		pc:    pc,
-		logFn: logFn,
-		mode:  UDPModeClean,
-		flows: make(map[netip.AddrPort]*udpFlow),
+		pc:       pc,
+		logFn:    logFn,
+		closedCh: make(chan struct{}),
+		mode:     UDPModeClean,
+		flows:    make(map[netip.AddrPort]*udpFlow),
 	}
 	if upstream != "" {
 		if err := u.SetUpstream(upstream); err != nil {
@@ -236,7 +238,6 @@ func (u *UDPFaultProxy) RebindUpstream() (int, error) {
 		newFlow := &udpFlow{
 			clientAddr: oldFlow.clientAddr,
 			upstream:   newUp,
-			blackholed: oldFlow.blackholed,
 		}
 		u.mu.Lock()
 		if u.closed {
@@ -245,6 +246,7 @@ func (u *UDPFaultProxy) RebindUpstream() (int, error) {
 			return rebound, nil
 		}
 		if cur, ok := u.flows[oldFlow.clientAddr]; ok && cur == oldFlow {
+			newFlow.blackholed = oldFlow.blackholed
 			u.flows[oldFlow.clientAddr] = newFlow
 			u.wg.Add(1)
 			u.mu.Unlock()
@@ -349,6 +351,7 @@ func (u *UDPFaultProxy) Close() error {
 	u.closeOnce.Do(func() {
 		u.mu.Lock()
 		u.closed = true
+		close(u.closedCh)
 		flows := make([]*udpFlow, 0, len(u.flows))
 		for _, f := range u.flows {
 			flows = append(flows, f)
@@ -419,6 +422,26 @@ func sampleUDPDelay(delayMS, jitterMS int64) time.Duration {
 	return time.Duration(ms * float64(time.Millisecond))
 }
 
+func (u *UDPFaultProxy) scheduleDelayed(d time.Duration, fn func()) {
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return
+	}
+	u.wg.Add(1)
+	u.mu.Unlock()
+	go func() {
+		defer u.wg.Done()
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			fn()
+		case <-u.closedCh:
+		}
+	}()
+}
+
 func (u *UDPFaultProxy) forwardC2S(flow *udpFlow, payload []byte) {
 	delayMS, jitterMS, lossPct := u.impairment()
 	if lossPct > 0 && rand.Float64()*100 < lossPct {
@@ -434,13 +457,7 @@ func (u *UDPFaultProxy) forwardC2S(flow *udpFlow, payload []byte) {
 	}
 	pkt := make([]byte, len(payload))
 	copy(pkt, payload)
-	time.AfterFunc(d, func() {
-		u.mu.Lock()
-		closed := u.closed
-		u.mu.Unlock()
-		if closed {
-			return
-		}
+	u.scheduleDelayed(d, func() {
 		if _, err := flow.upstream.Write(pkt); err == nil {
 			u.packetsC2S.Add(1)
 		}
@@ -462,13 +479,7 @@ func (u *UDPFaultProxy) forwardS2C(flow *udpFlow, payload []byte) {
 	}
 	pkt := make([]byte, len(payload))
 	copy(pkt, payload)
-	time.AfterFunc(d, func() {
-		u.mu.Lock()
-		closed := u.closed
-		u.mu.Unlock()
-		if closed {
-			return
-		}
+	u.scheduleDelayed(d, func() {
 		if _, err := u.pc.WriteToUDPAddrPort(pkt, flow.clientAddr); err == nil {
 			u.packetsS2C.Add(1)
 		}
