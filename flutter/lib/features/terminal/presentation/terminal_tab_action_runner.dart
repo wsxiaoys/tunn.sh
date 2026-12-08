@@ -1,0 +1,369 @@
+import 'dart:async';
+
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
+import 'package:conduit/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
+import 'package:conduit/features/terminal/presentation/terminal_tab_switch_tracker.dart';
+import 'package:flutter/foundation.dart';
+
+/// Executes optimistic muxer tab actions (`selectTab`, `newTab`, `closeTab`,
+/// `selectAdjacentTab`), tracks mutation epochs and in-flight counts so stale
+/// polls never overwrite local optimistic state, and rolls back on failure.
+class TerminalTabActionRunner {
+  TerminalTabActionRunner({
+    required this._cwdTracker,
+    required this._switchTracker,
+    required this._isConnected,
+    required this._isDisposed,
+    required this._getAux,
+    required this._getStatusEpoch,
+    required this._getMuxer,
+    required this._isCtrlDegraded,
+    required this._isUsingSnapshotTabs,
+    required this._getLiveTabs,
+    required this._getEffectiveTabs,
+    required this._getActiveTab,
+    required this._findTab,
+    required this._setLiveTabs,
+    required this._getExpectedBlockedTabId,
+    required this._setExpectedBlockedTabId,
+    required this._applyState,
+    required this._onCancelTabSwitch,
+    required this._onReconcileTabs,
+    required this._onNotifyStatus,
+    required this._emitEvent,
+  });
+
+  final TerminalOptimisticCwdTracker _cwdTracker;
+  final TerminalTabSwitchTracker _switchTracker;
+  final bool Function() _isConnected;
+  final bool Function() _isDisposed;
+  final SshSessionAux? Function() _getAux;
+  final int Function() _getStatusEpoch;
+  final String Function() _getMuxer;
+  final bool Function() _isCtrlDegraded;
+  final bool Function() _isUsingSnapshotTabs;
+  final List<TerminalTab> Function() _getLiveTabs;
+  final List<TerminalTab> Function() _getEffectiveTabs;
+  final TerminalTab? Function() _getActiveTab;
+  final TerminalTab? Function(String id) _findTab;
+  final void Function(List<TerminalTab> tabs) _setLiveTabs;
+  final String? Function() _getExpectedBlockedTabId;
+  final void Function(String? id) _setExpectedBlockedTabId;
+  final void Function(TermState state, {required bool applyTabs}) _applyState;
+  final VoidCallback _onCancelTabSwitch;
+  final VoidCallback _onReconcileTabs;
+  final VoidCallback _onNotifyStatus;
+  final void Function(String kind, Map<String, Object?> fields) _emitEvent;
+
+  // Bumped on every optimistic tab mutation (select / close / new), so a state
+  // poll that left before it cannot write the pre-mutation tab list back.
+  int _tabMutationEpoch = 0;
+  // Tab actions sent and not yet answered. While any is outstanding the tab
+  // list shown is the local optimistic one: neither a poll nor an earlier
+  // action's reply may overwrite it — only the last action's reply does.
+  int _inFlightTabActions = 0;
+  // Source of the local ids given to optimistic new tabs until the node's
+  // reply replaces them.
+  int _pendingTabSeq = 0;
+  List<TerminalTab>? _preOptimisticTabs;
+  String? _tabActionFailure;
+
+  int get mutationEpoch => _tabMutationEpoch;
+
+  int get inFlightCount => _inFlightTabActions;
+
+  String? get tabActionFailure => _tabActionFailure;
+
+  void clearFailure({required bool notify}) {
+    if (_tabActionFailure == null) {
+      return;
+    }
+    _tabActionFailure = null;
+    if (notify) {
+      _onNotifyStatus();
+    }
+  }
+
+  void resetMutations() {
+    _tabMutationEpoch += 1;
+    _inFlightTabActions = 0;
+    _preOptimisticTabs = null;
+    _cwdTracker.clearPreOptimisticCwd();
+  }
+
+  void _setOptimisticTabs(List<TerminalTab> nextTabs) {
+    if (_inFlightTabActions == 0) {
+      _preOptimisticTabs = _getLiveTabs();
+    }
+    _tabMutationEpoch += 1;
+    _setLiveTabs(List.unmodifiable(nextTabs));
+    _onNotifyStatus();
+  }
+
+  void _reportFailure(
+    TerminalTabAction action, {
+    required bool ctrlUnavailable,
+  }) {
+    if (_isDisposed()) {
+      return;
+    }
+    _tabActionFailure = formatTabActionFailure(
+      action,
+      ctrlUnavailable: ctrlUnavailable,
+    );
+    _onNotifyStatus();
+  }
+
+  Future<bool> selectTab(String id, {bool silentFailure = false}) async {
+    if (!_isConnected() || isPendingTerminalTabId(id)) {
+      if (_switchTracker.switchingTabId == id) {
+        _onCancelTabSwitch();
+      }
+      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
+      return false;
+    }
+    if (_getAux() == null) {
+      if (_switchTracker.switchingTabId == id) {
+        _onCancelTabSwitch();
+      }
+      if (!silentFailure) {
+        _reportFailure(TerminalTabAction.select, ctrlUnavailable: true);
+      }
+      _emitTabAction(TerminalTabAction.select, id: id, ok: false);
+      return false;
+    }
+    final expectedBlocked = _getExpectedBlockedTabId();
+    if (expectedBlocked != null && expectedBlocked != id) {
+      _setExpectedBlockedTabId(null);
+    }
+    final alreadyActive =
+        _getActiveTab()?.id == id &&
+        !_switchTracker.isSwitchingTab &&
+        _inFlightTabActions == 0;
+    if (!alreadyActive) {
+      _cwdTracker.capturePreOptimisticCwd();
+      _cwdTracker.clearPreserveOptimisticCwdOnEmpty();
+      _switchTracker.startSelect(
+        id,
+        tabTitle: tabTitleForId(id, _getEffectiveTabs()),
+      );
+      _cwdTracker.applyOptimisticDirectoryForTab(id, _findTab(id));
+    }
+    // Optimistically move the highlight so a swipe or tap feels instant; the
+    // node's reply (or the next poll) is the source of truth.
+    final liveTabs = _getLiveTabs();
+    if (liveTabs.any((tab) => tab.id == id)) {
+      _setOptimisticTabs([
+        for (final tab in liveTabs) tab.copyWith(active: tab.id == id),
+      ]);
+    } else if (!alreadyActive) {
+      _tabMutationEpoch += 1;
+      _onNotifyStatus();
+    }
+    return _runTabAction(
+      TerminalTabAction.select,
+      id: id,
+      silentFailure: silentFailure,
+    );
+  }
+
+  Future<bool> newTab({
+    String? cwd,
+    String? harness,
+    String? prompt,
+  }) async {
+    if (!_isConnected()) {
+      _emitTabAction(TerminalTabAction.newTab, ok: false);
+      return false;
+    }
+    if (_getAux() == null) {
+      _reportFailure(TerminalTabAction.newTab, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.newTab, ok: false);
+      return false;
+    }
+    _setExpectedBlockedTabId(null);
+    _cwdTracker.capturePreOptimisticCwd();
+    final hadSwitch = _switchTracker.clear(notify: false);
+    final dirChanged = _cwdTracker.applyOptimisticNewTabCwd(cwd);
+    if (_getMuxer().isNotEmpty) {
+      _pendingTabSeq += 1;
+      _setOptimisticTabs(
+        buildOptimisticNewTabList(
+          _getLiveTabs(),
+          pendingTabSeq: _pendingTabSeq,
+          cwd: cwd,
+          harness: harness,
+        ),
+      );
+    } else {
+      _tabMutationEpoch += 1;
+      if (dirChanged || hadSwitch) {
+        _onNotifyStatus();
+      }
+    }
+    return _runTabAction(
+      TerminalTabAction.newTab,
+      cwd: cwd,
+      harness: harness,
+      prompt: prompt,
+    );
+  }
+
+  Future<bool> closeTab(String id) async {
+    if (!_isConnected() || isPendingTerminalTabId(id)) {
+      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
+      return false;
+    }
+    if (_getAux() == null) {
+      _reportFailure(TerminalTabAction.close, ctrlUnavailable: true);
+      _emitTabAction(TerminalTabAction.close, id: id, ok: false);
+      return false;
+    }
+    if (_getExpectedBlockedTabId() == id) {
+      _setExpectedBlockedTabId(null);
+    }
+    final liveTabs = _getLiveTabs();
+    final index = liveTabs.indexWhere((tab) => tab.id == id);
+    if (index >= 0 && liveTabs[index].active) {
+      _cwdTracker.capturePreOptimisticCwd();
+    }
+    final hadSwitch = _switchTracker.clear(notify: false);
+    if (index >= 0) {
+      final result = buildOptimisticCloseTabList(liveTabs, index);
+      if (result.closedWasActive) {
+        _cwdTracker.clearPreserveOptimisticCwdOnEmpty();
+        final nextActive = result.nextActive;
+        if (nextActive != null) {
+          _cwdTracker.applyOptimisticDirectoryForTab(nextActive.id, nextActive);
+        } else {
+          _cwdTracker.clearOptimisticDirectory();
+        }
+      }
+      _setOptimisticTabs(result.remaining);
+    } else if (hadSwitch) {
+      _onNotifyStatus();
+    }
+    return _runTabAction(TerminalTabAction.close, id: id);
+  }
+
+  Future<bool> selectAdjacentTab(int offset) async {
+    final currentTabs = _getEffectiveTabs();
+    if (currentTabs.length < 2) {
+      return false;
+    }
+    final current = currentTabs.indexWhere((tab) => tab.active);
+    final from = current < 0 ? 0 : current;
+    final target = (from + offset).clamp(0, currentTabs.length - 1);
+    if (target == from) {
+      return false;
+    }
+    return selectTab(currentTabs[target].id);
+  }
+
+  Future<bool> _runTabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? cwd,
+    String? harness,
+    String? prompt,
+    bool silentFailure = false,
+  }) async {
+    final aux = _getAux();
+    if (aux == null || !_isConnected()) {
+      _emitTabAction(action, id: id, ok: false);
+      return false;
+    }
+    if (_isCtrlDegraded() || _isUsingSnapshotTabs()) {
+      // Explicit user action: bypass backoff and attempt control-channel
+      // recovery immediately.
+      aux.resetCtrlBackoff();
+    }
+    final epoch = _getStatusEpoch();
+    _inFlightTabActions += 1;
+    TermState? state;
+    var threw = false;
+    try {
+      state = await aux.tabAction(
+        action,
+        id: id,
+        cwd: cwd,
+        harness: harness,
+        prompt: prompt,
+      );
+    } catch (_) {
+      state = null;
+      threw = true;
+    }
+    if (_isDisposed() || !_isConnected() || epoch != _getStatusEpoch()) {
+      _emitTabAction(action, id: id, ok: false);
+      return false;
+    }
+    _inFlightTabActions -= 1;
+    // With more tab actions still unanswered, this reply predates their
+    // optimistic mutations: its tab list would flicker them back, so only the
+    // last reply to land carries the tabs.
+    final last = _inFlightTabActions == 0;
+    if (state == null) {
+      if (last) {
+        if (action == TerminalTabAction.select &&
+            _switchTracker.switchingTabId == id) {
+          _switchTracker.clear(notify: false);
+        }
+        if (action == TerminalTabAction.select &&
+            _getExpectedBlockedTabId() == id) {
+          _setExpectedBlockedTabId(null);
+        }
+        final rollback = _preOptimisticTabs;
+        _preOptimisticTabs = null;
+        if (rollback != null) {
+          _setLiveTabs(rollback);
+        }
+        _cwdTracker.rollbackOptimisticCwd();
+        if (!silentFailure) {
+          _reportFailure(
+            action,
+            ctrlUnavailable:
+                _isCtrlDegraded() || _isUsingSnapshotTabs() || threw,
+          );
+        } else {
+          _onNotifyStatus();
+        }
+        _onReconcileTabs();
+      }
+      _emitTabAction(action, id: id, ok: false);
+      return false;
+    }
+    if (last) {
+      _preOptimisticTabs = null;
+      _cwdTracker.clearOptimisticSnapshots();
+    }
+    _applyState(state, applyTabs: last);
+    if (last &&
+        action == TerminalTabAction.select &&
+        id != null &&
+        _switchTracker.switchingTabId == id) {
+      // The node accepted the switch and queued the muxer retarget; hold the
+      // scrim until the target tab's redraw bytes land on stdout (or the short
+      // grace timer expires for quiet/already-drawn tabs).
+      _switchTracker.armPostSelectRedraw(id);
+    }
+    _emitTabAction(action, id: id, ok: true);
+    return true;
+  }
+
+  void _emitTabAction(
+    TerminalTabAction action, {
+    String? id,
+    required bool ok,
+  }) {
+    _emitEvent('tab_action', {
+      'action': action.wireName,
+      'id': id,
+      'ok': ok,
+      'active_after': _getActiveTab()?.id,
+      'count_after': _getEffectiveTabs().length,
+    });
+  }
+}
