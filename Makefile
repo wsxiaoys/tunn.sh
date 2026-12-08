@@ -58,6 +58,19 @@ dist:
 	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; else shasum -a 256 tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; fi; }
 	@ls -lh $(DIST)
 
+## dist-clients: build just the tunn clients into dist/ (same five platforms as `dist`, minus the server)
+.PHONY: dist-clients
+dist-clients:
+	rm -rf $(DIST)
+	mkdir -p $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-linux-amd64 ./cmd/tunn
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-linux-arm64 ./cmd/tunn
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-darwin-arm64 ./cmd/tunn
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-windows-amd64.exe ./cmd/tunn
+	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-windows-arm64.exe ./cmd/tunn
+	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; else shasum -a 256 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS; fi; }
+	@ls -lh $(DIST)
+
 ## sign-clients: Developer ID-sign the macOS client in dist/ (no-op without CODESIGN_P12)
 .PHONY: sign-clients
 sign-clients:

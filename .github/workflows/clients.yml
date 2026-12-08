@@ -1,0 +1,109 @@
+name: clients
+
+# Rolling `latest` release of the tunn client binaries. Builds and signs the
+# macOS client on every push to master and republishes the release tagged
+# `latest`, so a client install always fetches the newest signed build. The
+# `tunn.sh` server binary and the container image are NOT built here — they
+# ride in the server image.
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'LICENSE'
+      - 'scripts/rec-tmux.sh'
+      - 'scripts/cast-to-gif.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: write # roll the `latest` tag and update its release
+
+concurrency:
+  group: clients-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: build + sign tunn, publish latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: build the tunn clients
+        run: make dist-clients
+
+      # rcodesign runs on Linux, so no macOS runner is needed. The signing
+      # certificate lives only in repo secrets and is written to $RUNNER_TEMP;
+      # the script honestly no-ops when CODESIGN_P12 is unset, so assert the
+      # secrets are present and fail loudly instead of publishing ad-hoc.
+      - name: sign the darwin client
+        env:
+          CODESIGN_P12_BASE64: ${{ secrets.CODESIGN_P12_BASE64 }}
+          CODESIGN_P12_PASS_FILE_BASE64: ${{ secrets.CODESIGN_P12_PASS_FILE_BASE64 }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: |
+          set -eu
+          : "${CODESIGN_P12_BASE64:?CODESIGN_P12_BASE64 secret is not set}"
+          : "${CODESIGN_P12_PASS_FILE_BASE64:?CODESIGN_P12_PASS_FILE_BASE64 secret is not set}"
+          p12="$RUNNER_TEMP/codesign.p12"
+          pass="$RUNNER_TEMP/codesign.pass"
+          printf '%s' "$CODESIGN_P12_BASE64" | base64 -d > "$p12"
+          printf '%s' "$CODESIGN_P12_PASS_FILE_BASE64" | base64 -d > "$pass"
+          CODESIGN_P12="$p12" CODESIGN_P12_PASS_FILE="$pass" \
+            scripts/sign-clients.sh dist/tunn-darwin-arm64
+          rm -f "$p12" "$pass"
+
+      # Prove the bytes carry the Developer ID signature before anything ships:
+      # the script would otherwise exit 0 having signed nothing.
+      - name: verify the darwin signature
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: |
+          set -eu
+          rc=$(find "$XDG_CACHE_HOME" -type f -name rcodesign | head -n1)
+          if [ -z "$rc" ]; then
+            echo "::error::rcodesign not found in the cache"
+            exit 1
+          fi
+          info=$("$rc" print-signature-info dist/tunn-darwin-arm64)
+          echo "$info"
+          echo "$info" | grep -q 'identifier: sh.tunn.client'
+          echo "$info" | grep -qE 'signature_verifies: true'
+
+      - name: refresh SHA256SUMS (the darwin bytes changed)
+        run: |
+          cd dist
+          sha256sum tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 \
+            tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      # `latest` is a moving tag, so move it to this commit and update the
+      # release in place rather than creating a new one each push.
+      - name: publish the rolling `latest` release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+          files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/SHA256SUMS"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest $files --clobber
+            gh release edit latest \
+              --title "latest" \
+              --notes "Rolling tunn client build from master @ ${GITHUB_SHA}"
+          else
+            gh release create latest \
+              --title "latest" \
+              --notes "Rolling tunn client build from master." \
+              --latest $files
+          fi
