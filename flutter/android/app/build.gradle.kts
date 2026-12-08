@@ -1,3 +1,6 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -8,6 +11,16 @@ plugins {
 // while keeping placeholder builds green before Firebase Console setup.
 if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
+}
+
+// Use release signing once an operator drops in android/key.properties,
+// while keeping placeholder builds green with the debug fallback.
+val keyPropertiesFile = rootProject.file("key.properties")
+val hasReleaseKeystore = keyPropertiesFile.exists()
+val keyProperties = Properties().apply {
+    if (hasReleaseKeystore) {
+        FileInputStream(keyPropertiesFile).use { load(it) }
+    }
 }
 
 android {
@@ -28,9 +41,32 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(requireNotNull(keyProperties.getProperty("storeFile")) {
+                    "storeFile is not set in key.properties"
+                })
+                storePassword = requireNotNull(keyProperties.getProperty("storePassword")) {
+                    "storePassword is not set in key.properties"
+                }
+                keyAlias = requireNotNull(keyProperties.getProperty("keyAlias")) {
+                    "keyAlias is not set in key.properties"
+                }
+                keyPassword = requireNotNull(keyProperties.getProperty("keyPassword")) {
+                    "keyPassword is not set in key.properties"
+                }
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

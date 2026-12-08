@@ -1,0 +1,6 @@
+# Copy to flutter/android/key.properties (gitignored) for signed release APKs.
+# storeFile must be an absolute path (Gradle resolves relative paths against flutter/android/app/).
+storeFile=/absolute/path/to/your-release.jks
+storePassword=REPLACE_WITH_STORE_PASSWORD
+keyAlias=REPLACE_WITH_KEY_ALIAS
+keyPassword=REPLACE_WITH_KEY_PASSWORD
