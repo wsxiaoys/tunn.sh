@@ -427,7 +427,7 @@ func TestInstallSnippetPS1(t *testing.T) {
 	}
 	// Only windows/* entries belong in the PowerShell checksum table.
 	if strings.Contains(s, "'linux/amd64'") {
-		t.Errorf("dialSnippetPS1 included non-windows platform:\n%s", s)
+		t.Errorf("installSnippetPS1 included non-windows platform:\n%s", s)
 	}
 
 	// POSIX connect bootstrapper must exclude windows/* (caller-only) from its

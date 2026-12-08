@@ -25,7 +25,7 @@ import (
 )
 
 // TestWindowsPS1InstallersLive exercises the real generated PowerShell
-// installers (`ssh-config --ps1`, `ssh-config --dial=false --ps1`, and
+// installers (`install --ps1`, `install --dial=false --ps1`, and
 // `skill --ps1`) against a live in-process tunn.sh SSH server using real
 // Win32-OpenSSH (`ssh.exe`), Windows PowerShell 5.1 (`powershell.exe`), and
 // PowerShell 7 (`pwsh.exe`) when present.
@@ -74,7 +74,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 	go func() { _ = srv.SSH.Serve(ln) }()
 
 	// Generate a throwaway caller SSH key and register it in a room so `skill`
-	// succeeds as well as `ssh-config` and `download`.
+	// succeeds as well as `install` and `download`.
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 				"TUNN_RUNTIME": runtimeDir,
 			})
 
-			// 1. Run `ssh-config --ps1 | Out-String | iex` and verify scope isolation,
+			// 1. Run `install --ps1 | Out-String | iex` and verify scope isolation,
 			//    raw binary download integrity, PATH update, and UTF-8 no-BOM config.
 			dialCmd := fmt.Sprintf(
 				`$ErrorActionPreference = 'Continue'; `+
@@ -236,7 +236,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 				t.Fatalf("_refresh-ssh-config broke Windows config:\n%s", refBytes)
 			}
 
-			// 2. Run `ssh-config --dial=false --ps1 | Out-String | iex` and verify
+			// 2. Run `install --dial=false --ps1 | Out-String | iex` and verify
 			//    ProxyJump replacement, no BOM, and scope isolation.
 			jumpCmd := fmt.Sprintf(
 				`$ErrorActionPreference = 'Continue'; `+

@@ -249,7 +249,7 @@ func TestIdentitySSHConfig(t *testing.T) {
 }
 
 // A machine that is not a node (no tunn binary, so `connect` never runs)
-// installs the same block from the server: `ssh tunn.sh ssh-config | sh`,
+// installs the same block from the server: `ssh tunn.sh install | sh`,
 // after which the short form works from the block alone.
 func TestSSHConfigInstaller(t *testing.T) {
 	m := newMesh(t)
