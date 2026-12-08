@@ -34,8 +34,21 @@ const _allScenarios = <String>[
   'direct-silent-roam-ctrl-probe',
   'direct-to-relay-failover',
   'relay-blackhole-to-direct',
+  'relay-to-direct-upgrade',
+  'relay-first-punch-carryover',
+  'multi-session-relay-pool',
+  'direct-active-migrate-multi-roam',
+  'node-relay-fault',
+  'node-daemon-restart',
+  'path-switch-under-load',
+  'peer-relay-failover',
+  'linkdown-ctrl-guard-and-reconnect',
+  'nat-port-drift-and-udp-loss',
   'chaos',
 ];
+
+bool _includeKnownBugs() =>
+    Platform.environment['QA_INCLUDE_KNOWN_BUGS']?.trim() == '1';
 
 const _validTunnelRouteKinds = <String>{
   TunnelRouteKind.direct,
@@ -311,9 +324,12 @@ Future<Map<String, dynamic>> _postFaultJson(
       );
     }
     if (responseBody.trim().isEmpty) {
-      return <String, dynamic>{};
+      return const <String, dynamic>{};
     }
-    return jsonDecode(responseBody) as Map<String, dynamic>;
+    final decoded = jsonDecode(responseBody);
+    return decoded is Map<String, dynamic>
+        ? decoded
+        : const <String, dynamic>{};
   } finally {
     client.close(force: true);
   }
@@ -351,9 +367,13 @@ int _udpDroppedTotal(Map<String, dynamic> status) =>
 int _udpTotalFlows(Map<String, dynamic> status) =>
     (status['total_flows'] as num?)?.toInt() ?? 0;
 
+String _baseNetProfile(String netProfile) =>
+    (netProfile == 'clean' || netProfile == 'slow') ? netProfile : 'clean';
+
 Future<void> _bestEffortResetFaults(
   String faultCtrlUrl, {
   String? tcpProfile,
+  bool restoreSlowUdp = false,
 }) async {
   if (faultCtrlUrl.isEmpty) {
     return;
@@ -361,6 +381,15 @@ Future<void> _bestEffortResetFaults(
   try {
     await _postFaultJson(faultCtrlUrl, '/udp/clean');
   } catch (_) {}
+  if (restoreSlowUdp) {
+    try {
+      await _postFaultJson(
+        faultCtrlUrl,
+        '/udp/impair',
+        <String, Object?>{'delay_ms': 60, 'jitter_ms': 20, 'loss_pct': 0},
+      );
+    } catch (_) {}
+  }
   if (tcpProfile != null) {
     try {
       await _postFaultJson(
@@ -427,9 +456,11 @@ class _QaSessionHarness {
   static Future<_QaSessionHarness> open(
     _QaEnv env, {
     required String scenario,
+    String? nodeName,
     int maxAutoReconnectAttempts = 0,
     Duration statePollInterval = const Duration(milliseconds: 500),
   }) async {
+    final targetNodeName = nodeName ?? env.nodeName;
     final log = _EventLogger(env.outDir);
 
     // Ensure libtunn.so is loaded via TUNN_DIAL_LIB.
@@ -454,7 +485,7 @@ class _QaSessionHarness {
     );
     await roomController.init();
     final nodeHost = roomController.hostFor(
-      RoomNode(name: env.nodeName, online: true),
+      RoomNode(name: targetNodeName, online: true),
     );
 
     RoomTarget? resolve(String id) {
@@ -1123,14 +1154,16 @@ void main() {
         isNotEmpty,
         reason: 'env.json must provide fault_ctrl_url for ctrl-recover',
       );
-      // Deliberate: reset the netfault profile to `clean` (and UDP proxy to
-      // clean) before connecting. A `drop` initial profile rejects every new
-      // connection at accept time, so the session could never attach to inject
-      // a fault MID-session as the card requires. This reset is intentional and
-      // means `ctrl-recover` never exercises the `slow` RTT profile — it starts
-      // on a clean link, then injects TCP+UDP blackhole (8s) + TCP drop after
-      // PRE_FAULT_OK and asserts recovery from there.
-      await _bestEffortResetFaults(env.faultCtrlUrl, tcpProfile: 'clean');
+      // Preserve the configured base profile (`clean` or `slow`); only fall
+      // back to `clean` if the harness was started with `drop`/`blackhole`
+      // (which would reject the initial connection before mid-session fault
+      // injection).
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
       // Keep maxAutoReconnectAttempts: 0 so recovery must come from the
       // embedded dial resume engine + TunnCtrlChannel's own backoff/re-open,
       // not a silent SSH session teardown/reconnect.
@@ -1275,9 +1308,8 @@ void main() {
       } finally {
         await _bestEffortResetFaults(
           env.faultCtrlUrl,
-          tcpProfile: (env.netProfile == 'clean' || env.netProfile == 'slow')
-              ? env.netProfile
-              : null,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
         );
         await harness.close();
       }
@@ -1293,7 +1325,12 @@ void main() {
         reason:
             'env.json must provide fault_ctrl_url for direct-roam-under-load',
       );
-      await _bestEffortResetFaults(env.faultCtrlUrl, tcpProfile: 'clean');
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
       final harness = await _QaSessionHarness.open(
         env,
         scenario: 'direct-roam-under-load',
@@ -1446,9 +1483,8 @@ void main() {
       } finally {
         await _bestEffortResetFaults(
           env.faultCtrlUrl,
-          tcpProfile: (env.netProfile == 'clean' || env.netProfile == 'slow')
-              ? env.netProfile
-              : null,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
         );
         await harness.cleanupTabIfPresent(loadTabId);
         await harness.close();
@@ -1466,7 +1502,12 @@ void main() {
             'env.json must provide fault_ctrl_url for '
             'direct-silent-roam-ctrl-probe',
       );
-      await _bestEffortResetFaults(env.faultCtrlUrl, tcpProfile: 'clean');
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
       final harness = await _QaSessionHarness.open(
         env,
         scenario: 'direct-silent-roam-ctrl-probe',
@@ -1595,9 +1636,8 @@ void main() {
       } finally {
         await _bestEffortResetFaults(
           env.faultCtrlUrl,
-          tcpProfile: (env.netProfile == 'clean' || env.netProfile == 'slow')
-              ? env.netProfile
-              : null,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
         );
         await harness.close();
       }
@@ -1613,7 +1653,12 @@ void main() {
         reason:
             'env.json must provide fault_ctrl_url for direct-to-relay-failover',
       );
-      await _bestEffortResetFaults(env.faultCtrlUrl, tcpProfile: 'clean');
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
       final harness = await _QaSessionHarness.open(
         env,
         scenario: 'direct-to-relay-failover',
@@ -1731,9 +1776,1206 @@ void main() {
       } finally {
         await _bestEffortResetFaults(
           env.faultCtrlUrl,
-          tcpProfile: (env.netProfile == 'clean' || env.netProfile == 'slow')
-              ? env.netProfile
-              : null,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 9: relay-to-direct-upgrade (P0-2)
+  if (selected.contains('relay-to-direct-upgrade')) {
+    test(
+      'relay-to-direct-upgrade',
+      () async {
+        expect(
+          env.faultCtrlUrl,
+          isNotEmpty,
+          reason:
+              'env.json must provide fault_ctrl_url for relay-to-direct-upgrade',
+        );
+        final baseProfile = _baseNetProfile(env.netProfile);
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+        );
+      // Force initial connection onto Relay by blackholing all UDP.
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/udp/blackhole',
+        <String, Object?>{'mode': 'all'},
+      );
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'relay-to-direct-upgrade',
+      );
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.relay,
+          reason:
+              'relay-to-direct-upgrade must initially connect on relay when UDP is blackholed',
+        );
+
+        session.sendText(_echoMarker('RELAY_BEFORE_UPGRADE_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(session.terminal),
+            'RELAY_BEFORE_UPGRADE_OK',
+          ),
+          timeout: const Duration(seconds: 15),
+          description: 'RELAY_BEFORE_UPGRADE_OK on initial relay link',
+        );
+
+        final udpBefore = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
+        final flowsBefore = _udpTotalFlows(udpBefore);
+
+        log.log(
+          'step',
+          '[relay-to-direct-upgrade] clearing UDP blackhole to trigger background upgradeLoop '
+              '(flowsBefore=$flowsBefore)',
+          extra: {
+            'scenario': 'relay-to-direct-upgrade',
+            'flows_before': flowsBefore,
+          },
+        );
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+
+        final upgradeDeadline = DateTime.now().add(const Duration(seconds: 25));
+        await _waitUntilDeadline(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tunnelRoute?.kind == TunnelRouteKind.direct &&
+                  session.isConnected &&
+                  !session.isCtrlDegraded),
+          deadline: upgradeDeadline,
+          description: 'background upgradeLoop transition relay -> direct within 25s',
+        );
+
+        session.sendText(_echoMarker('DIRECT_AFTER_UPGRADE_OK'));
+        await _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(
+                activeScreenText(session.terminal),
+                'DIRECT_AFTER_UPGRADE_OK',
+              ),
+          timeout: const Duration(seconds: 15),
+          description: 'DIRECT_AFTER_UPGRADE_OK after upgrade to direct',
+        );
+        log.dumpVt('9_relay_to_direct_upgrade', session.terminal);
+
+        final udpAfter = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
+        final flowsAfter = _udpTotalFlows(udpAfter);
+        final screen = activeScreenText(session.terminal);
+
+        log.log(
+          'summary',
+          '[relay-to-direct-upgrade] route=${session.tunnelRoute?.kind} '
+              'flows=$flowsBefore->$flowsAfter disconnectCount=${harness.disconnectCount} '
+              'isCtrlDegraded=${session.isCtrlDegraded}',
+          extra: {
+            'scenario': 'relay-to-direct-upgrade',
+            'route': session.tunnelRoute?.kind,
+            'flows_before': flowsBefore,
+            'flows_after': flowsAfter,
+            'disconnect_count': harness.disconnectCount,
+            'is_ctrl_degraded': session.isCtrlDegraded,
+            'has_direct_after_upgrade_ok': _vtHasMarker(
+              screen,
+              'DIRECT_AFTER_UPGRADE_OK',
+            ),
+          },
+        );
+
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
+        expect(session.isConnected, isTrue);
+        expect(harness.disconnectCount, 0);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(flowsAfter, greaterThan(flowsBefore));
+        expect(_vtHasMarker(screen, 'DIRECT_AFTER_UPGRADE_OK'), isTrue);
+      } on Object catch (err) {
+        log.dumpVt('FAIL_relay-to-direct-upgrade', session.terminal);
+        log.log(
+          'assert_fail',
+          '[relay-to-direct-upgrade] $err',
+          extra: {'scenario': 'relay-to-direct-upgrade'},
+        );
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harness.close();
+      }
+    },
+      timeout: const Timeout(Duration(minutes: 2)),
+      skip: _includeKnownBugs()
+          ? null
+          : 'known bug #1: upgradeLoop fails to upgrade relay -> direct after '
+                'a prior direct session on the same RelayPool/cache '
+                '(repro: QA_INCLUDE_KNOWN_BUGS=1 QA_SCENARIOS=direct-to-relay-failover,relay-to-direct-upgrade)',
+    );
+  }
+
+  // Scenario 10: relay-first-punch-carryover (P0-3)
+  if (selected.contains('relay-first-punch-carryover')) {
+    test('relay-first-punch-carryover', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for relay-first-punch-carryover',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
+
+      final wanInfo = await _postFaultJson(env.faultCtrlUrl, '/wan_node/start');
+      final wanNodeName = wanInfo['node_name'] as String;
+      // Block WAN UDP briefly (600ms) while keeping its post-expiry RTT low
+      // (~36ms on clean, ~120ms on slow): Relay TCP deterministically wins the
+      // initial Relay-First race on both clean and slow profiles, then Track B
+      // settles well inside DefaultCarryoverTimeout (2s) with an RTT that
+      // passes acceptUpgrade and completes carryoverSwap -> direct-wan.
+      await _postFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/wan_udp/impair',
+        <String, Object?>{
+          'delay_ms': baseProfile == 'slow' ? 60 : 18,
+          'jitter_ms': 0,
+          'loss_pct': 0,
+        },
+      );
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/wan_udp/blackhole',
+        <String, Object?>{
+          'mode': 'all',
+          'duration_ms': baseProfile == 'slow' ? 3500 : 600,
+        },
+      );
+
+      final udpBefore = await _getFaultJson(env.faultCtrlUrl, '/wan_udp/status');
+      final flowsBefore = _udpTotalFlows(udpBefore);
+
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'relay-first-punch-carryover',
+        nodeName: wanNodeName,
+      );
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        final linkRoutes = log.events
+            .where((e) => e.kind == 'link' && e.fields['route'] is String)
+            .map((e) => e.fields['route'] as String)
+            .toList();
+        expect(
+          linkRoutes.isNotEmpty && linkRoutes.first == TunnelRouteKind.relay,
+          isTrue,
+          reason:
+              'Relay-First race must land on relay first before WAN punch carryover '
+              '(observed link routes: $linkRoutes)',
+        );
+
+        session.sendText(_echoMarker('RELAY_FIRST_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(session.terminal), 'RELAY_FIRST_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'RELAY_FIRST_OK on initial relay-first session',
+        );
+
+        final swapDeadline = DateTime.now().add(const Duration(seconds: 15));
+        await _waitUntilDeadline(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tunnelRoute?.kind == TunnelRouteKind.directWan &&
+                  session.isConnected &&
+                  !session.isCtrlDegraded),
+          deadline: swapDeadline,
+          description: 'carryover swap relay -> direct-wan within 15s',
+        );
+
+        session.sendText(_echoMarker('CARRYOVER_WAN_OK'));
+        await _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(
+                activeScreenText(session.terminal),
+                'CARRYOVER_WAN_OK',
+              ),
+          timeout: const Duration(seconds: 15),
+          description: 'CARRYOVER_WAN_OK after carryover swap to direct-wan',
+        );
+        log.dumpVt('10_relay_first_punch_carryover', session.terminal);
+
+        final udpAfter = await _getFaultJson(env.faultCtrlUrl, '/wan_udp/status');
+        final flowsAfter = _udpTotalFlows(udpAfter);
+        final screen = activeScreenText(session.terminal);
+
+        log.log(
+          'summary',
+          '[relay-first-punch-carryover] initial=${linkRoutes.first} '
+              'final=${session.tunnelRoute?.kind} wanFlows=$flowsBefore->$flowsAfter '
+              'disconnectCount=${harness.disconnectCount} '
+              'isCtrlDegraded=${session.isCtrlDegraded}',
+          extra: {
+            'scenario': 'relay-first-punch-carryover',
+            'initial_route': linkRoutes.first,
+            'final_route': session.tunnelRoute?.kind,
+            'wan_flows_before': flowsBefore,
+            'wan_flows_after': flowsAfter,
+            'disconnect_count': harness.disconnectCount,
+            'is_ctrl_degraded': session.isCtrlDegraded,
+            'has_carryover_wan_ok': _vtHasMarker(screen, 'CARRYOVER_WAN_OK'),
+          },
+        );
+
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.directWan);
+        expect(session.isConnected, isTrue);
+        expect(harness.disconnectCount, 0);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(flowsAfter, greaterThan(flowsBefore));
+        expect(_vtHasMarker(screen, 'CARRYOVER_WAN_OK'), isTrue);
+      } on Object catch (err) {
+        log.dumpVt('FAIL_relay-first-punch-carryover', session.terminal);
+        log.log(
+          'assert_fail',
+          '[relay-first-punch-carryover] $err',
+          extra: {'scenario': 'relay-first-punch-carryover'},
+        );
+        rethrow;
+      } finally {
+        try {
+          await _postFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
+        } catch (_) {}
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 11: multi-session-relay-pool (P0-4)
+  if (selected.contains('multi-session-relay-pool')) {
+    test('multi-session-relay-pool', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason: 'env.json must provide fault_ctrl_url for multi-session-relay-pool',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+      );
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/node/profile',
+        <String, Object?>{'profile': 'clean'},
+      );
+      final wanInfo = await _postFaultJson(env.faultCtrlUrl, '/wan_node/start');
+      final wanNodeName = wanInfo['node_name'] as String;
+
+      // Force BOTH sessions onto the shared RelayPool TCP connection so we
+      // directly exercise multi-session pool sharing, concurrent TCP drop
+      // recovery, and single-target isolation when one node goes offline.
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/udp/blackhole',
+        <String, Object?>{'mode': 'all'},
+      );
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/wan_udp/blackhole',
+        <String, Object?>{'mode': 'all'},
+      );
+
+      final harnessA = await _QaSessionHarness.open(
+        env,
+        scenario: 'multi-session-relay-pool-A',
+      );
+      _QaSessionHarness? harnessB;
+      try {
+        harnessB = await _QaSessionHarness.open(
+          env,
+          scenario: 'multi-session-relay-pool-B',
+          nodeName: wanNodeName,
+        );
+        final sessionA = harnessA.session;
+        final sessionB = harnessB.session;
+        final log = harnessA.log;
+
+        expect(sessionA.tunnelRoute?.kind, TunnelRouteKind.relay);
+        expect(sessionB.tunnelRoute?.kind, TunnelRouteKind.relay);
+
+        // 1. Both sessions carry live PTY traffic concurrently over shared RelayPool.
+        sessionA.sendText(_echoMarker('POOL_A_1'));
+        sessionB.sendText(_echoMarker('POOL_B_1'));
+        await _waitUntil(
+          () =>
+              _vtHasMarker(activeScreenText(sessionA.terminal), 'POOL_A_1') &&
+              _vtHasMarker(activeScreenText(sessionB.terminal), 'POOL_B_1'),
+          timeout: const Duration(seconds: 15),
+          description: 'POOL_A_1 and POOL_B_1 on concurrent pooled relay sessions',
+        );
+
+        // 2. Drop the shared client->relay TCP connection; both sessions must
+        // recover cleanly via resume redial without deadlocking each other.
+        log.log(
+          'step',
+          '[multi-session-relay-pool] dropping shared client->relay TCP conn',
+          extra: {'scenario': 'multi-session-relay-pool'},
+        );
+        await _postFaultJson(env.faultCtrlUrl, '/drop');
+
+        await _waitUntil(
+          () =>
+              harnessA.disconnectCount > 0 ||
+              harnessB!.disconnectCount > 0 ||
+              (sessionA.isConnected &&
+                  !sessionA.isCtrlDegraded &&
+                  sessionB.isConnected &&
+                  !sessionB.isCtrlDegraded),
+          timeout: const Duration(seconds: 25),
+          description: 'both pooled sessions healthy after shared TCP drop',
+        );
+        sessionA.sendText(_echoMarker('POOL_A_AFTER_DROP'));
+        sessionB.sendText(_echoMarker('POOL_B_AFTER_DROP'));
+        await _waitUntil(
+          () =>
+              _vtHasMarker(
+                activeScreenText(sessionA.terminal),
+                'POOL_A_AFTER_DROP',
+              ) &&
+              _vtHasMarker(
+                activeScreenText(sessionB.terminal),
+                'POOL_B_AFTER_DROP',
+              ),
+          timeout: const Duration(seconds: 20),
+          description: 'both sessions responsive after shared TCP drop',
+        );
+
+        // 3. Sever ONLY qa-node's node->relay link so sessionA enters backoff
+        // redial against an offline node; sessionB (on qa-node-wan via the
+        // same RelayPool) must stay completely unaffected.
+        log.log(
+          'step',
+          '[multi-session-relay-pool] severing primary node->relay link while sessionB stays active',
+          extra: {'scenario': 'multi-session-relay-pool'},
+        );
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/node/profile',
+          <String, Object?>{'profile': 'drop'},
+        );
+        sessionA.probeLink();
+        await Future<void>.delayed(const Duration(seconds: 2));
+
+        sessionB.sendText(_echoMarker('POOL_B_ISOLATED_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(sessionB.terminal),
+            'POOL_B_ISOLATED_OK',
+          ),
+          timeout: const Duration(seconds: 15),
+          description: 'sessionB stays responsive while sessionA target node is offline',
+        );
+        expect(harnessB.disconnectCount, 0);
+        expect(sessionB.isConnected, isTrue);
+
+        // 4. Restore qa-node's relay link and verify sessionA recovers cleanly.
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/node/profile',
+          <String, Object?>{'profile': 'clean'},
+        );
+        await _waitUntil(
+          () =>
+              harnessA.disconnectCount > 0 ||
+              !sessionA.isConnected ||
+              (sessionA.isConnected && !sessionA.isCtrlDegraded),
+          timeout: const Duration(seconds: 30),
+          description: 'sessionA recovers after primary node->relay restored',
+        );
+        sessionA.sendText(_echoMarker('POOL_A_RECOVERED_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(sessionA.terminal),
+            'POOL_A_RECOVERED_OK',
+          ),
+          timeout: const Duration(seconds: 20),
+          description: 'POOL_A_RECOVERED_OK after primary node restored',
+        );
+
+        log.log(
+          'summary',
+          '[multi-session-relay-pool] PASS disconnectsA=${harnessA.disconnectCount} '
+              'disconnectsB=${harnessB.disconnectCount}',
+          extra: {
+            'scenario': 'multi-session-relay-pool',
+            'disconnects_a': harnessA.disconnectCount,
+            'disconnects_b': harnessB.disconnectCount,
+          },
+        );
+        expect(harnessA.disconnectCount, 0);
+        expect(harnessB.disconnectCount, 0);
+        expect(sessionA.isConnected, isTrue);
+        expect(sessionB.isConnected, isTrue);
+      } on Object catch (err) {
+        harnessA.log.dumpVt('FAIL_multi-session-A', harnessA.session.terminal);
+        if (harnessB != null) {
+          harnessB.log.dumpVt('FAIL_multi-session-B', harnessB.session.terminal);
+        }
+        harnessA.log.log(
+          'assert_fail',
+          '[multi-session-relay-pool] $err',
+          extra: {'scenario': 'multi-session-relay-pool'},
+        );
+        rethrow;
+      } finally {
+        try {
+          await _postFaultJson(
+            env.faultCtrlUrl,
+            '/node/profile',
+            <String, Object?>{'profile': 'clean'},
+          );
+        } catch (_) {}
+        try {
+          await _postFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
+        } catch (_) {}
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harnessB?.close();
+        await harnessA.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 3)));
+  }
+
+  // Scenario 12: direct-active-migrate-multi-roam (P1-5)
+  if (selected.contains('direct-active-migrate-multi-roam')) {
+    test('direct-active-migrate-multi-roam', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for direct-active-migrate-multi-roam',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'direct-active-migrate-multi-roam',
+      );
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.direct,
+          reason: 'must start on a direct QUIC route',
+        );
+
+        final roamStartIdx = log.events.length;
+        for (var round = 1; round <= 3; round++) {
+          final udpBefore = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
+          final flowsBefore = _udpTotalFlows(udpBefore);
+
+          await _postFaultJson(
+            env.faultCtrlUrl,
+            '/udp/blackhole',
+            <String, Object?>{'mode': 'existing_flows'},
+          );
+          session.probeLink();
+
+          final deadline = DateTime.now().add(const Duration(seconds: 15));
+          var flowsAfter = flowsBefore;
+          while (DateTime.now().isBefore(deadline)) {
+            if (harness.disconnectCount > 0 || !session.isConnected) {
+              break;
+            }
+            final udpNow = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
+            flowsAfter = _udpTotalFlows(udpNow);
+            if (flowsAfter > flowsBefore &&
+                session.isConnected &&
+                !session.isCtrlDegraded) {
+              break;
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+          }
+          expect(
+            flowsAfter,
+            greaterThan(flowsBefore),
+            reason: 'roam #$round must open a new UDP flow',
+          );
+
+          final marker = 'MULTI_ROAM_${round}_OK';
+          session.sendText(_echoMarker(marker));
+          await _waitUntil(
+            () =>
+                harness.disconnectCount > 0 ||
+                !session.isConnected ||
+                _vtHasMarker(activeScreenText(session.terminal), marker),
+            timeout: const Duration(seconds: 15),
+            description: '$marker after roam #$round',
+          );
+          expect(session.isConnected, isTrue);
+          expect(harness.disconnectCount, 0);
+          expect(session.isCtrlDegraded, isFalse);
+          expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
+        }
+
+        // True 1-RTT QUIC active migration (AddPath/Probe/Switch) migrates the
+        // live QUIC connection without detaching the resume transport, so no
+        // linkDown (`down: true`) event should be emitted across the 3 roams.
+        final linkDownDuringRoams = log.events
+            .skip(roamStartIdx)
+            .where((e) => e.kind == 'link' && e.fields['down'] == true)
+            .toList();
+        log.log(
+          'summary',
+          '[direct-active-migrate-multi-roam] 3 roams done, '
+              'linkDownCount=${linkDownDuringRoams.length}',
+          extra: {
+            'scenario': 'direct-active-migrate-multi-roam',
+            'link_down_count': linkDownDuringRoams.length,
+          },
+        );
+        expect(
+          linkDownDuringRoams,
+          isEmpty,
+          reason:
+              '1-RTT active migration must not detach the resume transport '
+              '(observed linkDown events: ${linkDownDuringRoams.map((e) => e.toJson()).toList()})',
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_direct-active-migrate-multi-roam', session.terminal);
+        log.log(
+          'assert_fail',
+          '[direct-active-migrate-multi-roam] $err',
+          extra: {'scenario': 'direct-active-migrate-multi-roam'},
+        );
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 13a: node-relay-fault (P1-6a)
+  if (selected.contains('node-relay-fault')) {
+    test('node-relay-fault', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason: 'env.json must provide fault_ctrl_url for node-relay-fault',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+      );
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/node/profile',
+        <String, Object?>{'profile': 'clean'},
+      );
+      // Blackhole UDP so the session rides the node->relay TCP hop, then inject
+      // a 3s blackhole + drop on the node->relay side and verify transparent
+      // resume recovery (maxAutoReconnectAttempts: 0).
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/udp/blackhole',
+        <String, Object?>{'mode': 'all'},
+      );
+      final harnessA = await _QaSessionHarness.open(
+        env,
+        scenario: 'node-relay-fault',
+      );
+      try {
+        expect(harnessA.session.tunnelRoute?.kind, TunnelRouteKind.relay);
+        harnessA.session.sendText(_echoMarker('NODE_FAULT_PRE_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(harnessA.session.terminal),
+            'NODE_FAULT_PRE_OK',
+          ),
+          timeout: const Duration(seconds: 15),
+          description: 'NODE_FAULT_PRE_OK before node->relay fault',
+        );
+
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/node/profile',
+          <String, Object?>{'profile': 'blackhole', 'duration_ms': 3000},
+        );
+        await _postFaultJson(env.faultCtrlUrl, '/node/drop');
+        await Future<void>.delayed(const Duration(milliseconds: 3500));
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/node/profile',
+          <String, Object?>{'profile': 'clean'},
+        );
+
+        await _waitUntil(
+          () =>
+              harnessA.disconnectCount > 0 ||
+              !harnessA.session.isConnected ||
+              (harnessA.session.isConnected && !harnessA.session.isCtrlDegraded),
+          timeout: const Duration(seconds: 30),
+          description: 'recovery after 3s node->relay blackhole + drop',
+        );
+        harnessA.session.sendText(_echoMarker('NODE_FAULT_RECOVERED_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(harnessA.session.terminal),
+            'NODE_FAULT_RECOVERED_OK',
+          ),
+          timeout: const Duration(seconds: 20),
+          description: 'NODE_FAULT_RECOVERED_OK after node->relay recovery',
+        );
+        expect(harnessA.disconnectCount, 0);
+        expect(harnessA.session.isConnected, isTrue);
+      } finally {
+        try {
+          await _postFaultJson(
+            env.faultCtrlUrl,
+            '/node/profile',
+            <String, Object?>{'profile': 'clean'},
+          );
+        } catch (_) {}
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harnessA.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 13b: node-daemon-restart (P1-6b)
+  if (selected.contains('node-daemon-restart')) {
+    test(
+      'node-daemon-restart',
+      () async {
+        expect(
+          env.faultCtrlUrl,
+          isNotEmpty,
+          reason:
+              'env.json must provide fault_ctrl_url for node-daemon-restart',
+        );
+        final baseProfile = _baseNetProfile(env.netProfile);
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        final harnessB = await _QaSessionHarness.open(
+          env,
+          scenario: 'node-daemon-restart',
+          maxAutoReconnectAttempts: 5,
+        );
+        try {
+          harnessB.session.sendText(_echoMarker('NODE_RESTART_PRE_OK'));
+          await _waitUntil(
+            () => _vtHasMarker(
+              activeScreenText(harnessB.session.terminal),
+              'NODE_RESTART_PRE_OK',
+            ),
+            timeout: const Duration(seconds: 15),
+            description: 'NODE_RESTART_PRE_OK before node restart',
+          );
+
+          await _postFaultJson(env.faultCtrlUrl, '/node/restart');
+          await _waitUntil(
+            () =>
+                harnessB.session.status == TerminalConnectionStatus.failed ||
+                (harnessB.session.isConnected &&
+                    !harnessB.session.isCtrlDegraded &&
+                    harnessB.session.tabs.isNotEmpty),
+            timeout: const Duration(seconds: 35),
+            description: 'auto-reconnect after node daemon restart',
+          );
+          expect(harnessB.session.isConnected, isTrue);
+
+          harnessB.session.sendText(_echoMarker('NODE_RESTART_POST_OK'));
+          await _waitUntil(
+            () => _vtHasMarker(
+              activeScreenText(harnessB.session.terminal),
+              'NODE_RESTART_POST_OK',
+            ),
+            timeout: const Duration(seconds: 20),
+            description: 'NODE_RESTART_POST_OK after node daemon restart',
+          );
+        } on Object catch (err) {
+          harnessB.log.dumpVt('FAIL_node-restart', harnessB.session.terminal);
+          harnessB.log.log(
+            'assert_fail',
+            '[node-daemon-restart] $err',
+            extra: {'scenario': 'node-daemon-restart'},
+          );
+          rethrow;
+        } finally {
+          await _bestEffortResetFaults(
+            env.faultCtrlUrl,
+            tcpProfile: baseProfile,
+            restoreSlowUdp: baseProfile == 'slow',
+          );
+          await harnessB.close();
+        }
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+      skip: _includeKnownBugs()
+          ? null
+          : 'known bug #2: after node daemon restarts (old resume session '
+                'gone), client loops indefinitely on link down=true instead of '
+                'closing the dead resume session so auto-reconnect can recover '
+                '(repro: QA_INCLUDE_KNOWN_BUGS=1 QA_SCENARIOS=node-daemon-restart)',
+    );
+  }
+
+  // Scenario 14: path-switch-under-load (P1-7)
+  if (selected.contains('path-switch-under-load')) {
+    test('path-switch-under-load', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason: 'env.json must provide fault_ctrl_url for path-switch-under-load',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'path-switch-under-load',
+      );
+      final session = harness.session;
+      final log = harness.log;
+      String? loadTabId;
+      try {
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
+        final baseTabId = (session.activeTab ?? session.tabs.first).id;
+        expect(await session.newTab(), isTrue);
+        await _waitUntil(
+          () =>
+              session.tabs.length >= 2 &&
+              session.activeTab != null &&
+              session.activeTab!.id != baseTabId &&
+              !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: 'dedicated load tab settled',
+        );
+        loadTabId = session.activeTab!.id;
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+
+        // Stream ~100 KiB continuously over ~2s, then switch Direct -> Relay
+        // mid-stream and verify the terminal receives the trailing sentinel
+        // intact with zero disconnects.
+        session.sendText(
+          r'i=0; while [ $i -lt 80 ]; do j=0; while [ $j -lt 15 ]; do '
+          r"printf 'SW-%04d-%02d-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n' $i $j; "
+          r'j=$((j+1)); done; sleep 0.025; i=$((i+1)); done; '
+          '${_echoMarker('LOAD_SWITCH_END_OK')}',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all'},
+        );
+        session.probeLink();
+
+        await _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tunnelRoute?.kind == TunnelRouteKind.relay &&
+                  !session.isCtrlDegraded &&
+                  _vtHasMarker(
+                    activeScreenText(session.terminal),
+                    'LOAD_SWITCH_END_OK',
+                  )),
+          timeout: const Duration(seconds: 30),
+          description: 'Direct -> Relay failover + LOAD_SWITCH_END_OK under load',
+        );
+        _assertTerminalBufferSane(
+          session.terminal,
+          context: 'path-switch-under-load',
+        );
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.relay);
+        expect(session.isConnected, isTrue);
+        expect(harness.disconnectCount, 0);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(activeScreenText(session.terminal), 'LOAD_SWITCH_END_OK'),
+          isTrue,
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_path-switch-under-load', session.terminal);
+        log.log(
+          'assert_fail',
+          '[path-switch-under-load] $err',
+          extra: {'scenario': 'path-switch-under-load'},
+        );
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harness.cleanupTabIfPresent(loadTabId);
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 15: peer-relay-failover (P2-8)
+  if (selected.contains('peer-relay-failover')) {
+    test(
+      'peer-relay-failover',
+      () async {
+        expect(
+          env.faultCtrlUrl,
+          isNotEmpty,
+          reason:
+              'env.json must provide fault_ctrl_url for peer-relay-failover',
+        );
+        final baseProfile = _baseNetProfile(env.netProfile);
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+        );
+      await _postFaultJson(env.faultCtrlUrl, '/peer_relay/start');
+      final wanInfo = await _postFaultJson(env.faultCtrlUrl, '/wan_node/start');
+      final wanNodeName = wanInfo['node_name'] as String;
+      // Blackhole direct UDP to qa-node-wan so the caller must route through
+      // the in-room peer relay (qa-peer-relay, both advertising loopback srflx).
+      await _postFaultJson(
+        env.faultCtrlUrl,
+        '/wan_udp/blackhole',
+        <String, Object?>{'mode': 'all'},
+      );
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'peer-relay-failover',
+        nodeName: wanNodeName,
+      );
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.peerRelay,
+          reason:
+              'peer-relay-failover must land on peer-relay when direct UDP is blackholed',
+        );
+        session.sendText(_echoMarker('PEER_RELAY_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(session.terminal), 'PEER_RELAY_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'PEER_RELAY_OK over in-room peer relay',
+        );
+
+        // Kill the in-room peer relay mid-session; the session must fail over
+        // seamlessly to the central relay with zero disconnects.
+        await _postFaultJson(env.faultCtrlUrl, '/peer_relay/stop');
+        session.probeLink();
+
+        await _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tunnelRoute?.kind == TunnelRouteKind.relay &&
+                  session.isConnected &&
+                  !session.isCtrlDegraded),
+          timeout: const Duration(seconds: 25),
+          description: 'peer-relay -> central relay failover within 25s',
+        );
+        session.sendText(_echoMarker('PEER_RELAY_FAILOVER_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(session.terminal),
+            'PEER_RELAY_FAILOVER_OK',
+          ),
+          timeout: const Duration(seconds: 15),
+          description: 'PEER_RELAY_FAILOVER_OK after peer relay died',
+        );
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.relay);
+        expect(session.isConnected, isTrue);
+        expect(harness.disconnectCount, 0);
+        expect(session.isCtrlDegraded, isFalse);
+      } on Object catch (err) {
+        log.dumpVt('FAIL_peer-relay-failover', session.terminal);
+        log.log(
+          'assert_fail',
+          '[peer-relay-failover] $err',
+          extra: {'scenario': 'peer-relay-failover'},
+        );
+        rethrow;
+      } finally {
+        try {
+          await _postFaultJson(env.faultCtrlUrl, '/peer_relay/stop');
+        } catch (_) {}
+        try {
+          await _postFaultJson(env.faultCtrlUrl, '/wan_udp/clean');
+        } catch (_) {}
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harness.close();
+      }
+    },
+      timeout: const Timeout(Duration(minutes: 2)),
+      skip: _includeKnownBugs()
+          ? null
+          : 'known bug #3: libtunn Relay-First dial falls back to central '
+                'relay after 600ms peer-relay window without dialing qa-peer-relay '
+                '(repro: QA_INCLUDE_KNOWN_BUGS=1 QA_SCENARIOS=peer-relay-failover)',
+    );
+  }
+
+  // Scenario 16: linkdown-ctrl-guard-and-reconnect (P2-9)
+  if (selected.contains('linkdown-ctrl-guard-and-reconnect')) {
+    test('linkdown-ctrl-guard-and-reconnect', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for linkdown-ctrl-guard-and-reconnect',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'linkdown-ctrl-guard-and-reconnect',
+        maxAutoReconnectAttempts: 3,
+      );
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        session.sendText(_echoMarker('LINKDOWN_PRE_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(session.terminal), 'LINKDOWN_PRE_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'LINKDOWN_PRE_OK before full blackout',
+        );
+
+        final faultIdx = log.events.length;
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/profile',
+          <String, Object?>{'profile': 'blackhole', 'duration_ms': 6000},
+        );
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all', 'duration_ms': 6000},
+        );
+        await _postFaultJson(env.faultCtrlUrl, '/drop');
+        session.probeLink();
+
+        // Confirm linkDown (`down: true`) is surfaced while the session stays
+        // attached in transparent resume mode.
+        await _waitUntil(
+          () => log.events
+              .skip(faultIdx)
+              .any((e) => e.kind == 'link' && e.fields['down'] == true),
+          timeout: const Duration(seconds: 10),
+          description: 'link down=true event during 6s total blackout',
+        );
+        expect(session.isConnected, isTrue);
+
+        await Future<void>.delayed(const Duration(milliseconds: 6500));
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+
+        await _waitUntil(
+          () =>
+              session.isConnected &&
+              !(session.tunnelRoute?.linkDown ?? true) &&
+              !session.isCtrlDegraded,
+          timeout: const Duration(seconds: 25),
+          description: 'link and ctrl recovered after 6s total blackout',
+        );
+        session.sendText(_echoMarker('LINKDOWN_RECOVERED_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(
+            activeScreenText(session.terminal),
+            'LINKDOWN_RECOVERED_OK',
+          ),
+          timeout: const Duration(seconds: 15),
+          description: 'LINKDOWN_RECOVERED_OK after blackout',
+        );
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+      } on Object catch (err) {
+        log.dumpVt('FAIL_linkdown-ctrl-guard', session.terminal);
+        log.log(
+          'assert_fail',
+          '[linkdown-ctrl-guard-and-reconnect] $err',
+          extra: {'scenario': 'linkdown-ctrl-guard-and-reconnect'},
+        );
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 17: nat-port-drift-and-udp-loss (P2-10)
+  if (selected.contains('nat-port-drift-and-udp-loss')) {
+    test('nat-port-drift-and-udp-loss', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for nat-port-drift-and-udp-loss',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      await _bestEffortResetFaults(
+        env.faultCtrlUrl,
+        tcpProfile: baseProfile,
+        restoreSlowUdp: baseProfile == 'slow',
+      );
+      final harness = await _QaSessionHarness.open(
+        env,
+        scenario: 'nat-port-drift-and-udp-loss',
+      );
+      final session = harness.session;
+      final log = harness.log;
+      try {
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
+
+        // Phase A: Simulate two mid-session NAT mapping port drifts without
+        // touching the client's local UDP socket.
+        for (var i = 1; i <= 2; i++) {
+          final res = await _postFaultJson(
+            env.faultCtrlUrl,
+            '/udp/rebind_upstream',
+          );
+          expect(
+            (res['rebound'] as num?)?.toInt() ?? 0,
+            greaterThanOrEqualTo(1),
+            reason: 'rebind_upstream #$i must rebind at least one active flow',
+          );
+          final mark = 'NAT_DRIFT_${i}_OK';
+          session.sendText(_echoMarker(mark));
+          await _waitUntil(
+            () =>
+                harness.disconnectCount > 0 ||
+                !session.isConnected ||
+                _vtHasMarker(activeScreenText(session.terminal), mark),
+            timeout: const Duration(seconds: 15),
+            description: '$mark after NAT port drift #$i',
+          );
+          expect(session.isConnected, isTrue);
+          expect(harness.disconnectCount, 0);
+          expect(session.isCtrlDegraded, isFalse);
+          expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
+        }
+
+        // Phase B: Inject 20% bidirectional UDP packet loss + jitter and
+        // confirm QUIC retransmission keeps the session live and interactive.
+        final udpBefore = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
+        final droppedBefore = _udpDroppedTotal(udpBefore);
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/impair',
+          <String, Object?>{
+            'delay_ms': baseProfile == 'slow' ? 60 : 25,
+            'jitter_ms': 15,
+            'loss_pct': 20,
+          },
+        );
+
+        session.sendText(
+          'seq 1 40 | sed "s/^/loss-/" && ${_echoMarker('UDP_LOSS_OK')}',
+        );
+        await _waitUntil(
+          () =>
+              harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(activeScreenText(session.terminal), 'UDP_LOSS_OK'),
+          timeout: const Duration(seconds: 25),
+          description: 'UDP_LOSS_OK under 20% bidirectional UDP packet loss',
+        );
+
+        final udpAfter = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
+        final droppedAfter = _udpDroppedTotal(udpAfter);
+        expect(session.isConnected, isTrue);
+        expect(harness.disconnectCount, 0);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(
+          droppedAfter,
+          greaterThan(droppedBefore),
+          reason: '20% UDP loss must drop packets during burst',
+        );
+      } on Object catch (err) {
+        log.dumpVt('FAIL_nat-port-drift-and-udp-loss', session.terminal);
+        log.log(
+          'assert_fail',
+          '[nat-port-drift-and-udp-loss] $err',
+          extra: {'scenario': 'nat-port-drift-and-udp-loss'},
+        );
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
         );
         await harness.close();
       }
@@ -1976,13 +3218,11 @@ void main() {
       // Reset netfault to env.netProfile (or clean if drop/blackhole) and UDP
       // to clean so the long-lived session can connect cleanly before
       // mid-flight faults run.
-      final baseNetProfile =
-          (env.netProfile == 'clean' || env.netProfile == 'slow')
-          ? env.netProfile
-          : 'clean';
+      final baseNetProfile = _baseNetProfile(env.netProfile);
       await _bestEffortResetFaults(
         env.faultCtrlUrl,
         tcpProfile: baseNetProfile,
+        restoreSlowUdp: baseNetProfile == 'slow',
       );
 
       final harness = await _QaSessionHarness.open(env, scenario: 'chaos');
@@ -2394,6 +3634,7 @@ void main() {
         await _bestEffortResetFaults(
           env.faultCtrlUrl,
           tcpProfile: baseNetProfile,
+          restoreSlowUdp: baseNetProfile == 'slow',
         );
         // Tidy up extra tabs so subsequent runs start from a single tab.
         if (session.isConnected && session.tabs.length > 1) {

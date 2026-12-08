@@ -1,0 +1,622 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"tunn.sh/internal/server"
+	"tunn.sh/internal/store"
+	"tunn.sh/internal/stun"
+)
+
+// localSTUN is a minimal in-process RFC 5389 Binding responder on 127.0.0.1:0
+// so clients can gather a loopback srflx candidate (and exercise Relay-First
+// WAN punch + carryover) without touching any external STUN server.
+type localSTUN struct {
+	pc        *net.UDPConn
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+func startLocalSTUN() (*localSTUN, error) {
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return nil, fmt.Errorf("local stun listen: %w", err)
+	}
+	s := &localSTUN{pc: pc}
+	s.wg.Add(1)
+	go s.serve()
+	return s, nil
+}
+
+func (s *localSTUN) Addr() string {
+	return s.pc.LocalAddr().String()
+}
+
+func (s *localSTUN) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		err = s.pc.Close()
+		s.wg.Wait()
+	})
+	return err
+}
+
+func (s *localSTUN) serve() {
+	defer s.wg.Done()
+	buf := make([]byte, 1500)
+	for {
+		n, addr, err := s.pc.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return
+		}
+		msg, err := stun.Decode(buf[:n])
+		if err != nil || msg.Type != stun.BindingRequest {
+			continue
+		}
+		mapped := netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+		resp := stun.EncodeBindingResponse(msg.TransactionID, mapped)
+		_, _ = s.pc.WriteToUDPAddrPort(resp, addr)
+	}
+}
+
+// managedNode wraps a `tunn daemon` subprocess so qaharness can restart the
+// primary node or lazily spawn auxiliary nodes (WAN srflx node, peer-relay
+// helper node) over the FaultCtrlURL HTTP API.
+type managedNode struct {
+	mu           sync.Mutex
+	name         string
+	tunnBin      string
+	relayAddr    string
+	shellCmd     string
+	peerRelay    bool
+	stunAddr     string
+	directPrefix string // "" or "srflx:"
+	udpProxy     *UDPFaultProxy
+	srv          *server.Server
+	roomID       string
+	scratchDir   string
+	logPath      string
+	logFile      *os.File
+	nodeKey      string
+	nodeSSHConf  string
+	nodeState    string
+	mux          *isolatedMuxer
+
+	cmd      *exec.Cmd
+	done     chan error
+	stopped  bool
+	exitDesc string
+}
+
+type managedNodeConfig struct {
+	Name         string
+	TunnBin      string
+	RelayAddr    string
+	ShellCmd     string
+	PeerRelay    bool
+	StunAddr     string
+	DirectPrefix string
+	UDPProxy     *UDPFaultProxy
+	Server       *server.Server
+	RoomID       string
+	ScratchDir   string
+	LogPath      string
+	Mux          *isolatedMuxer
+}
+
+func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
+	nodeDir := filepath.Join(cfg.ScratchDir, "node-"+cfg.Name)
+	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir node dir: %w", err)
+	}
+	nodeKey := filepath.Join(nodeDir, "node_ed25519")
+	if err := genSSHKey(nodeKey, cfg.Name+"@qa"); err != nil {
+		return nil, fmt.Errorf("gen node key %s: %w", cfg.Name, err)
+	}
+	nodePub, err := os.ReadFile(nodeKey + ".pub")
+	if err != nil {
+		return nil, fmt.Errorf("read node pub %s: %w", cfg.Name, err)
+	}
+	if _, err := cfg.Server.Mesh.AddMember(cfg.RoomID, string(trimBytes(nodePub)), cfg.Name, store.Access{Node: true}); err != nil {
+		return nil, fmt.Errorf("AddMember %s: %w", cfg.Name, err)
+	}
+
+	nodeSSHConf := filepath.Join(nodeDir, "node-ssh-config")
+	sshCfgBody := "Host *\n" +
+		"  IdentityFile " + nodeKey + "\n" +
+		"  IdentitiesOnly yes\n" +
+		"  StrictHostKeyChecking no\n" +
+		"  UserKnownHostsFile /dev/null\n" +
+		"  LogLevel ERROR\n" +
+		"  BatchMode yes\n" +
+		"  ConnectTimeout 10\n"
+	if err := os.WriteFile(nodeSSHConf, []byte(sshCfgBody), 0o600); err != nil {
+		return nil, fmt.Errorf("write node ssh config %s: %w", cfg.Name, err)
+	}
+
+	logFile, err := os.OpenFile(cfg.LogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", cfg.LogPath, err)
+	}
+
+	stateDir := filepath.Join(nodeDir, "state")
+	for _, sub := range []string{"cache", "state", "data", "rt"} {
+		_ = os.MkdirAll(filepath.Join(nodeDir, sub), 0o700)
+	}
+
+	return &managedNode{
+		name:         cfg.Name,
+		tunnBin:      cfg.TunnBin,
+		relayAddr:    cfg.RelayAddr,
+		shellCmd:     cfg.ShellCmd,
+		peerRelay:    cfg.PeerRelay,
+		stunAddr:     cfg.StunAddr,
+		directPrefix: cfg.DirectPrefix,
+		udpProxy:     cfg.UDPProxy,
+		srv:          cfg.Server,
+		roomID:       cfg.RoomID,
+		scratchDir:   nodeDir,
+		logPath:      cfg.LogPath,
+		logFile:      logFile,
+		nodeKey:      nodeKey,
+		nodeSSHConf:  nodeSSHConf,
+		nodeState:    stateDir,
+		mux:          cfg.Mux,
+	}, nil
+}
+
+func trimBytes(b []byte) []byte {
+	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r' || b[len(b)-1] == ' ') {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+func (m *managedNode) Start() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.startLocked()
+}
+
+func (m *managedNode) startLocked() error {
+	// Remove stale daemon.json before starting so waitNodeDirectPort observes
+	// the newly bound port rather than a previous incarnation's port.
+	_ = os.Remove(filepath.Join(m.nodeState, "daemon.json"))
+
+	args := []string{"daemon", "--relay", m.relayAddr}
+	if m.peerRelay {
+		args = append(args, "--peer-relay=true")
+	} else {
+		args = append(args, "--peer-relay=false")
+	}
+	if m.shellCmd != "" {
+		args = append(args, "--shell", m.shellCmd)
+	}
+
+	cmd := exec.Command(m.tunnBin, args...)
+	nodePath := os.Getenv("PATH")
+	var extraEnv, stripPrefixes []string
+	if m.mux != nil {
+		if m.mux.ExtraPath != "" {
+			nodePath = m.mux.ExtraPath + ":" + nodePath
+		}
+		extraEnv = m.mux.Env
+		stripPrefixes = m.mux.StripEnvPrefixes
+	}
+	stunEnv := "off"
+	if m.stunAddr != "" {
+		stunEnv = m.stunAddr
+	}
+	overrides := []string{
+		"PATH=" + nodePath,
+		"TUNN_SSH=ssh -F " + m.nodeSSHConf,
+		"TUNN_CACHE=" + filepath.Join(m.scratchDir, "cache"),
+		"TUNN_STATE=" + m.nodeState,
+		"TUNN_DATA=" + filepath.Join(m.scratchDir, "data"),
+		"TUNN_RUNTIME=" + filepath.Join(m.scratchDir, "rt"),
+		"TUNN_STUN=" + stunEnv,
+		"TUNN_STUN_SECONDARY=off",
+		"TUNN_SYNC=false",
+		"TUNN_DEBUG=1",
+	}
+	if m.udpProxy != nil {
+		overrides = append(overrides, "TUNN_DIRECT_ADVERTISE="+m.directPrefix+m.udpProxy.ListenAddr())
+	}
+	overrides = append(overrides, extraEnv...)
+	cmd.Env = mergeEnv(stripEnvPrefixes(os.Environ(), stripPrefixes...), overrides)
+	cmd.Stdout = m.logFile
+	cmd.Stderr = m.logFile
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start tunn node %s: %w", m.name, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	m.cmd = cmd
+	m.done = done
+	m.stopped = false
+	m.exitDesc = ""
+
+	if err := waitNodeOnline(m.srv, m.roomID, m.name, 20*time.Second); err != nil {
+		return err
+	}
+	if m.udpProxy != nil {
+		directPort, err := waitNodeDirectPort(filepath.Join(m.nodeState, "daemon.json"), 5*time.Second)
+		if err != nil {
+			return err
+		}
+		if err := m.udpProxy.SetUpstream(fmt.Sprintf("127.0.0.1:%d", directPort)); err != nil {
+			return fmt.Errorf("udpProxy.SetUpstream (%s): %w", m.name, err)
+		}
+	}
+	return nil
+}
+
+func (m *managedNode) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopLocked()
+}
+
+func (m *managedNode) stopLocked() {
+	if m.stopped || m.cmd == nil || m.cmd.Process == nil {
+		return
+	}
+	m.stopped = true
+	var waitErr error
+	select {
+	case waitErr = <-m.done:
+	default:
+		_ = m.cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case waitErr = <-m.done:
+		case <-time.After(3 * time.Second):
+			_ = m.cmd.Process.Kill()
+			waitErr = <-m.done
+		}
+	}
+	m.exitDesc = formatProcessExit(m.cmd.ProcessState, waitErr)
+}
+
+func (m *managedNode) Restart() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopLocked()
+	// Wait briefly for relay to mark the previous tunnel down before re-registering.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		online := false
+		for _, n := range m.srv.Mesh.Online(m.roomID) {
+			if n.Name == m.name {
+				online = true
+				break
+			}
+		}
+		if !online {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return m.startLocked()
+}
+
+func (m *managedNode) CloseLog() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.logFile != nil {
+		_ = m.logFile.Sync()
+		_ = m.logFile.Close()
+		m.logFile = nil
+	}
+}
+
+func (m *managedNode) SnapshotBeforeTeardown() (pid int, alive bool, fdCount int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cmd == nil || m.cmd.Process == nil {
+		return 0, false, -1
+	}
+	pid = m.cmd.Process.Pid
+	alive = true
+	select {
+	case err := <-m.done:
+		alive = false
+		m.stopped = true
+		m.exitDesc = formatProcessExit(m.cmd.ProcessState, err)
+	default:
+	}
+	fdCount = -1
+	if alive {
+		fdCount = openFDCount(pid)
+	}
+	return pid, alive, fdCount
+}
+
+func (m *managedNode) ExitDesc() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.exitDesc
+}
+
+// auxController manages on-demand auxiliary nodes (WAN srflx node, peer-relay
+// helper node) and primary-node restart/fault control endpoints mounted onto
+// the primary NetFaultProxy's HTTP control server.
+type auxController struct {
+	mu          sync.Mutex
+	primary     *managedNode
+	nodeProxy   *NetFaultProxy
+	tunnBin     string
+	relayAddr   string
+	stunAddr    string
+	srv         *server.Server
+	roomID      string
+	scratchDir  string
+	outDir      string
+	mux         *isolatedMuxer
+	logFn       func(netfaultEvent)
+
+	wanNode      *managedNode
+	wanUDPProxy  *UDPFaultProxy
+	peerNode     *managedNode
+	peerUDPProxy *UDPFaultProxy
+}
+
+func (a *auxController) Close() {
+	a.mu.Lock()
+	wan := a.wanNode
+	wanUDP := a.wanUDPProxy
+	peer := a.peerNode
+	peerUDP := a.peerUDPProxy
+	a.mu.Unlock()
+
+	if wan != nil {
+		wan.Stop()
+		wan.CloseLog()
+	}
+	if wanUDP != nil {
+		_ = wanUDP.Close()
+	}
+	if peer != nil {
+		peer.Stop()
+		peer.CloseLog()
+	}
+	if peerUDP != nil {
+		_ = peerUDP.Close()
+	}
+}
+
+func (a *auxController) Register(mux *http.ServeMux) {
+	mux.HandleFunc("/node/status", a.handleNodeStatus)
+	mux.HandleFunc("/node/profile", a.handleNodeProfile)
+	mux.HandleFunc("/node/drop", a.handleNodeDrop)
+	mux.HandleFunc("/node/restart", a.handleNodeRestart)
+	mux.HandleFunc("/wan_node/start", a.handleWANNodeStart)
+	mux.HandleFunc("/wan_udp/status", a.handleWANUDPStatus)
+	mux.HandleFunc("/wan_udp/blackhole", a.handleWANUDPBlackhole)
+	mux.HandleFunc("/wan_udp/clean", a.handleWANUDPClean)
+	mux.HandleFunc("/wan_udp/impair", a.handleWANUDPImpair)
+	mux.HandleFunc("/wan_udp/rebind_upstream", a.handleWANUDPRebind)
+	mux.HandleFunc("/peer_relay/start", a.handlePeerRelayStart)
+	mux.HandleFunc("/peer_relay/stop", a.handlePeerRelayStop)
+}
+
+func (a *auxController) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
+	a.nodeProxy.handleStatus(w, r)
+}
+
+func (a *auxController) handleNodeProfile(w http.ResponseWriter, r *http.Request) {
+	a.nodeProxy.handleProfile(w, r)
+}
+
+func (a *auxController) handleNodeDrop(w http.ResponseWriter, r *http.Request) {
+	a.nodeProxy.handleDrop(w, r)
+}
+
+func (a *auxController) handleNodeRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := a.primary.Restart(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"restarted": true, "node_name": a.primary.name})
+}
+
+func (a *auxController) handleWANNodeStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	a.mu.Lock()
+	if a.wanNode == nil {
+		udpProxy, err := StartUDPFaultProxy("", a.logFn)
+		if err != nil {
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mn, err := newManagedNode(managedNodeConfig{
+			Name:         "qa-node-wan",
+			TunnBin:      a.tunnBin,
+			RelayAddr:    a.relayAddr,
+			ShellCmd:     a.mux.ShellCmd,
+			PeerRelay:    false,
+			DirectPrefix: "srflx:",
+			UDPProxy:     udpProxy,
+			Server:       a.srv,
+			RoomID:       a.roomID,
+			ScratchDir:   a.scratchDir,
+			LogPath:      filepath.Join(a.outDir, "node-wan.log"),
+			Mux:          a.mux,
+		})
+		if err != nil {
+			_ = udpProxy.Close()
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := mn.Start(); err != nil {
+			mn.Stop()
+			mn.CloseLog()
+			_ = udpProxy.Close()
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.wanNode = mn
+		a.wanUDPProxy = udpProxy
+	}
+	nodeName := a.wanNode.name
+	udpAddr := a.wanUDPProxy.ListenAddr()
+	a.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"node_name":      nodeName,
+		"udp_proxy_addr": udpAddr,
+	})
+}
+
+func (a *auxController) wanUDP() *UDPFaultProxy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.wanUDPProxy
+}
+
+func (a *auxController) handleWANUDPStatus(w http.ResponseWriter, r *http.Request) {
+	u := a.wanUDP()
+	if u == nil {
+		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleStatus(w, r)
+}
+
+func (a *auxController) handleWANUDPBlackhole(w http.ResponseWriter, r *http.Request) {
+	u := a.wanUDP()
+	if u == nil {
+		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleBlackhole(w, r)
+}
+
+func (a *auxController) handleWANUDPClean(w http.ResponseWriter, r *http.Request) {
+	u := a.wanUDP()
+	if u == nil {
+		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleClean(w, r)
+}
+
+func (a *auxController) handleWANUDPImpair(w http.ResponseWriter, r *http.Request) {
+	u := a.wanUDP()
+	if u == nil {
+		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleImpair(w, r)
+}
+
+func (a *auxController) handleWANUDPRebind(w http.ResponseWriter, r *http.Request) {
+	u := a.wanUDP()
+	if u == nil {
+		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleRebindUpstream(w, r)
+}
+
+func (a *auxController) handlePeerRelayStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	a.mu.Lock()
+	if a.peerNode == nil {
+		udpProxy, err := StartUDPFaultProxy("", a.logFn)
+		if err != nil {
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		// Advertise qa-peer-relay as srflx immediately on hello so pickRelays
+		// matches it deterministically with qa-node-wan and the local-STUN
+		// caller without waiting for an async STUN gather.
+		mn, err := newManagedNode(managedNodeConfig{
+			Name:         "qa-peer-relay",
+			TunnBin:      a.tunnBin,
+			RelayAddr:    a.relayAddr,
+			ShellCmd:     "",
+			PeerRelay:    true,
+			DirectPrefix: "srflx:",
+			UDPProxy:     udpProxy,
+			Server:       a.srv,
+			RoomID:       a.roomID,
+			ScratchDir:   a.scratchDir,
+			LogPath:      filepath.Join(a.outDir, "node-peer-relay.log"),
+		})
+		if err != nil {
+			_ = udpProxy.Close()
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := mn.Start(); err != nil {
+			mn.Stop()
+			mn.CloseLog()
+			_ = udpProxy.Close()
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.peerNode = mn
+		a.peerUDPProxy = udpProxy
+	}
+	nodeName := a.peerNode.name
+	udpAddr := a.peerUDPProxy.ListenAddr()
+	a.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"node_name":      nodeName,
+		"udp_proxy_addr": udpAddr,
+	})
+}
+
+func (a *auxController) handlePeerRelayStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	a.mu.Lock()
+	peer := a.peerNode
+	peerUDP := a.peerUDPProxy
+	a.peerNode = nil
+	a.peerUDPProxy = nil
+	a.mu.Unlock()
+
+	if peer != nil {
+		peer.Stop()
+		peer.CloseLog()
+	}
+	if peerUDP != nil {
+		_ = peerUDP.Close()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"stopped": peer != nil})
+}
