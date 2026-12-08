@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="description" content="tunn.sh for iOS and Android — every shell you run, in your pocket. End-to-end encrypted SSH to your laptops, servers, containers, and sandboxes — no VPN app, no account, no dropped sessions.">
+<title>tunn.sh — mobile terminal</title>
+<link rel="stylesheet" href="/app/styles.css">
+</head>
+<body>
+<main>
+  <nav class="topnav" aria-label="Primary">
+    <div class="crumb">
+      <span class="mark" aria-hidden="true">&gt;_</span>
+      <a href="/">tunn.sh</a>
+      <span class="sep">/</span>
+      <span class="cur">app</span>
+    </div>
+    <div class="navlinks">
+      <a href="#screens">screens</a>
+      <a href="#how">how it works</a>
+      <a href="#pair">pair</a>
+    </div>
+  </nav>
+
+  <!-- Shown automatically on /pair or when #t=<secret> is present in the URL -->
+  <section id="pair-banner" class="pair-banner" hidden aria-live="polite">
+    <p class="pair-kicker">Device pairing</p>
+    <h2>Install tunn.sh to finish pairing this device.</h2>
+    <p>Once installed, scan the QR code again from <code>ssh tunn.sh</code> or paste this link into the app.</p>
+    <div class="pair-actions">
+      <a id="pair-install" class="btn btn-primary" href="#download">Get the app →</a>
+      <button id="pair-copy" class="btn" type="button">Copy pairing link</button>
+    </div>
+    <p class="pair-note"># the pairing secret stays in your browser #fragment — it is never sent to a server.</p>
+  </section>
+
+  <header class="hero" id="download">
+    <p class="eyebrow"><span class="dot" aria-hidden="true"></span>iOS &amp; Android</p>
+    <h1>Every shell you run, in your pocket.</h1>
+    <p class="lead">
+      End-to-end encrypted SSH to your laptops, servers, containers, and
+      sandboxes — no VPN app, no account, no dropped sessions.
+    </p>
+    <div class="downloads">
+      <a id="btn-ios" class="btn btn-primary" href="https://testflight.apple.com/join/xvuVGzX7" target="_blank" rel="noopener noreferrer">
+        <span>iOS · TestFlight</span>
+        <span class="meta">join beta →</span>
+      </a>
+      <span id="btn-android" class="btn btn-disabled" aria-disabled="true">
+        <span>Android</span>
+        <span class="meta">coming soon</span>
+      </span>
+    </div>
+    <ul class="spec-strip">
+      <li>vanilla SSH</li>
+      <li>e2e encrypted</li>
+      <li>no VPN</li>
+      <li>no account</li>
+      <li>apache-2.0</li>
+    </ul>
+  </header>
+
+  <section class="section" id="screens">
+    <h2 class="section-label"># -- screens</h2>
+    <div class="gallery">
+      <figure class="shot">
+        <button class="shot-frame" type="button" data-zoom="/app/assets/screen-terminal.webp" aria-label="Zoom terminal screenshot">
+          <img src="/app/assets/screen-terminal.webp" width="786" height="1704" alt="tunn.sh mobile terminal running Claude Code over a direct 14ms connection with bottom modifier keys" loading="eager">
+        </button>
+        <figcaption>
+          <span class="shot-title">TUI-first terminal</span>
+          <span class="shot-desc">Full PTY with quick modifier keys and native <code>herdr</code>, <code>zellij</code>, <code>rex</code>, and <code>hc</code> tab and pane switching — built for editors, multiplexers, and terminal coding agents.</span>
+        </figcaption>
+      </figure>
+
+      <figure class="shot">
+        <button class="shot-frame" type="button" data-zoom="/app/assets/screen-browser.webp" aria-label="Zoom private network browser screenshot">
+          <img src="/app/assets/screen-browser.webp" width="786" height="1704" alt="tunn.sh in-app browser opening http://dev-box.tunn:3000/checkout over the private *.tunn network with no VPN" loading="eager">
+        </button>
+        <figcaption>
+          <span class="shot-title">Private <code>*.tunn</code> browser</span>
+          <span class="shot-desc">Reach any node's loopback and internal web services at <code>http://&lt;node&gt;.tunn:&lt;port&gt;</code> right inside the app — dev servers, dashboards, and internal tools with no VPN or port forwarding.</span>
+        </figcaption>
+      </figure>
+
+      <figure class="shot">
+        <button class="shot-frame" type="button" data-zoom="/app/assets/screen-inbox.webp" aria-label="Zoom inbox screenshot">
+          <img src="/app/assets/screen-inbox.webp" width="786" height="1704" alt="tunn.sh Inbox showing agent approval prompts and finished runs with last-line terminal output previews across mac-mini and dev-box" loading="eager">
+        </button>
+        <figcaption>
+          <span class="shot-title">Agent inbox</span>
+          <span class="shot-desc">Approval prompts and finished runs from Claude Code, Codex, OpenCode, and Pi across your machines — preview the last lines of output and tap to jump straight into the shell.</span>
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="section" id="how">
+    <h2 class="section-label"># -- how it works</h2>
+    <div class="pillars">
+      <div class="pillar">
+        <p class="pillar-idx">01 / zero vpn</p>
+        <h3>Reaches anywhere, no VPN</h3>
+        <p>
+          Transport runs inside the app — racing direct QUIC, peer relay, and
+          encrypted relay fallback. It never claims your phone's VPN slot, and
+          reaches hosts, containers, and sandboxes with no root, no
+          <code>/dev/net/tun</code>, and no open firewall ports.
+        </p>
+      </div>
+      <div class="pillar">
+        <p class="pillar-idx">02 / session resume</p>
+        <h3>Survives sleep and roaming</h3>
+        <p>
+          Lock your phone, walk from Wi-Fi to 5G, or pass through a dead zone — the
+          SSH stream resumes in place with zero lost bytes and upgrades live to a
+          direct path whenever one opens.
+        </p>
+      </div>
+      <div class="pillar">
+        <p class="pillar-idx">03 / vanilla ssh</p>
+        <h3>Real SSH, end to end</h3>
+        <p>
+          Your device generates an Ed25519 key in Keychain / Keystore and speaks
+          standard SSH straight to the node — real PTY, real SFTP, pinned host keys.
+          The relay only carries ciphertext; no account, no cloud key sync.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="extras">
+    <h2 class="section-label"># -- also in the session</h2>
+    <ul class="extras">
+      <li>
+        <span class="k">muxer integration</span>
+        <span class="v">Native tab, pane, and workspace switching for <code>herdr</code>, <code>zellij</code>, <code>rex</code>, and <code>hc</code> — auto-reattaches to persistent sessions without wrestling prefix chords on touch.</span>
+      </li>
+      <li>
+        <span class="k">osc 7501 agent status</span>
+        <span class="v">Parses terminal <code>OSC 7501</code> status sequences from coding agents (Claude Code, Codex, OpenCode, Pi) to power live inbox alerts and push notifications without screen-scraping.</span>
+      </li>
+      <li>
+        <span class="k">biometric lock</span>
+        <span class="v">Lock room access behind Face ID, Touch ID, or Android biometrics.</span>
+      </li>
+    </ul>
+  </section>
+
+  <section class="section" id="pair">
+    <h2 class="section-label"># -- pair</h2>
+    <div class="terminal-box">
+      <span class="note"># 1. on your computer, open the tunn.sh TUI</span>
+      <span class="cmd"><span class="ps">$ </span>ssh tunn.sh</span>
+      <span class="note"># 2. add a paired app device</span>
+      <span class="cmd"><span class="ps">&gt; </span>[2] devices → a → [2] app</span>
+      <span class="note"># 3. scan the QR code with your phone and approve the key fingerprint in the TUI</span>
+    </div>
+  </section>
+
+  <footer>
+    <span># no account, no signup — your SSH key is the identity</span>
+    <div class="foot-links">
+      <a href="/">tunn.sh</a>
+      <a href="https://github.com/wsxiaoys/tunn.sh/blob/master/docs/guide.md">guide</a>
+      <a href="https://github.com/wsxiaoys/tunn.sh">github</a>
+      <span>apache-2.0</span>
+    </div>
+  </footer>
+</main>
+<dialog id="lightbox" class="lightbox" aria-label="Screenshot preview">
+  <img id="lightbox-img" alt="">
+</dialog>
+<script src="/app/app.js"></script>
+</body>
+</html>

@@ -173,6 +173,21 @@ loadtest: build
 preview:
 	@PREVIEW=1 $(GO) test ./internal/tui/ -run TestPreview -count=1 -v
 
+## web-app-dev: serve web/app locally (uses wrangler dev when installed, else python3 http.server)
+.PHONY: web-app-dev
+web-app-dev:
+	@if [ -x web/app/node_modules/.bin/wrangler ]; then \
+		cd web/app && npx wrangler dev; \
+	else \
+		echo "Preview: http://127.0.0.1:8787/app/  (pair: http://127.0.0.1:8787/app/#t=demo)"; \
+		python3 -m http.server 8787 --bind 127.0.0.1 --directory web/app/public; \
+	fi
+
+## deploy-web-app: deploy the web/app Cloudflare Worker
+.PHONY: deploy-web-app
+deploy-web-app:
+	cd web/app && npx wrangler deploy
+
 ## fmt: gofmt all Go files
 .PHONY: fmt
 fmt:
