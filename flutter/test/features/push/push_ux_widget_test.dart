@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/app/app_shell.dart';
 import 'package:conduit/core/domain/room_target.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
@@ -650,14 +651,14 @@ void main() {
         isFalse,
       );
 
-      // History entry is preserved in All with single-state origin pill 'Error'.
+      // History entry is preserved in All quietly (no status pill on resolved items).
       await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
       await tester.pumpAndSettle();
       final row = find.byKey(const ValueKey('inbox-item:workstation-a:tab-9'));
       expect(row, findsOneWidget);
       expect(
-        find.descendant(of: row, matching: find.text('Error')),
-        findsOneWidget,
+        find.descendant(of: row, matching: find.byType(TunnStatusPill)),
+        findsNothing,
       );
       expect(find.text('Error · Working'), findsNothing);
     },

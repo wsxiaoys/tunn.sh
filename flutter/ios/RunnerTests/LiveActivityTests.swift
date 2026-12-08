@@ -7,7 +7,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(working.urgency, .working)
     XCTAssertEqual(working.headline, "2 working")
     XCTAssertEqual(working.subtitle, "Agents running · Tap for Inbox")
-    XCTAssertEqual(working.pillLabel, "Working")
+    XCTAssertNil(working.pillLabel)
     XCTAssertEqual(working.compactText, "2")
     XCTAssertEqual(working.minimalText, "2")
 
@@ -37,7 +37,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(done.urgency, .done)
     XCTAssertEqual(done.headline, "All done")
     XCTAssertEqual(done.subtitle, "No active agents")
-    XCTAssertEqual(done.pillLabel, "Done")
+    XCTAssertNil(done.pillLabel)
     XCTAssertEqual(done.compactText, "✓")
     XCTAssertEqual(done.minimalText, "✓")
   }

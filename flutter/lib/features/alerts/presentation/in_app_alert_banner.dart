@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:conduit/core/domain/agent_display.dart';
-import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/agent_harness_icon.dart';
 import 'package:conduit/core/presentation/agent_status_dot.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
@@ -228,9 +227,9 @@ class _AlertBannerCard extends StatelessWidget {
       palette.borderFor(brightness),
     );
 
-    final targetLabel = _resolveBannerTargetLabel(alert);
-    final secondarySummary = _resolveBannerSecondarySummary(alert);
-    final pillLabel = alert.state == AgentState.error ? 'Error' : 'Blocked';
+    final primaryText = _resolveBannerPrimaryText(alert);
+    final location = _resolveBannerLocation(alert, primaryText);
+    final pillLabel = agentStatusPillLabel(alert.status);
 
     final leading = TunnIconWell(
       tint: statusColor,
@@ -277,47 +276,23 @@ class _AlertBannerCard extends StatelessWidget {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          Text(
+                            primaryText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: palette.foregroundFor(brightness),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
                           Row(
                             children: [
                               Expanded(
-                                child: LayoutBuilder(
-                                  builder: (context, constraints) {
-                                    final maxChipWidth = targetLabel.isEmpty
-                                        ? constraints.maxWidth
-                                        : constraints.maxWidth * 0.6;
-                                    return Row(
-                                      children: [
-                                        ConstrainedBox(
-                                          constraints: BoxConstraints(
-                                            maxWidth: maxChipWidth,
-                                          ),
-                                          child: NodeTagChip(
-                                            name: alert.nodeName,
-                                            onCard: true,
-                                          ),
-                                        ),
-                                        if (targetLabel.isNotEmpty) ...[
-                                          const SizedBox(width: 6),
-                                          Expanded(
-                                            child: Text(
-                                              targetLabel,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: theme.textTheme.titleSmall
-                                                  ?.copyWith(
-                                                    fontSize: 14,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: palette
-                                                        .foregroundFor(
-                                                          brightness,
-                                                        ),
-                                                  ),
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    );
-                                  },
+                                child: AgentLocationText(
+                                  nodeName: alert.nodeName,
+                                  location: location,
                                 ),
                               ),
                               const SizedBox(width: TunnSpace.sm),
@@ -326,27 +301,15 @@ class _AlertBannerCard extends StatelessWidget {
                                 child: FittedBox(
                                   fit: BoxFit.scaleDown,
                                   alignment: Alignment.centerRight,
-                                  child: _CompactAlertStatusPill(
+                                  child: TunnStatusPill(
                                     label: pillLabel,
                                     color: displayColor,
+                                    compact: true,
                                   ),
                                 ),
                               ),
                             ],
                           ),
-                          if (secondarySummary != null) ...[
-                            const SizedBox(height: 3),
-                            Text(
-                              secondarySummary,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: alert.state == AgentState.blocked
-                                    ? displayColor
-                                    : palette.mutedForegroundFor(brightness),
-                              ),
-                            ),
-                          ],
                         ],
                       ),
                     ),
@@ -361,15 +324,12 @@ class _AlertBannerCard extends StatelessWidget {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 52),
                 child: Material(
-                  color: Color.alphaBlend(
-                    displayColor.withValues(alpha: isDark ? 0.16 : 0.12),
-                    palette.panelFor(brightness),
-                  ),
+                  color: scheme.surfaceContainerHigh,
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(TunnRadius.pill),
+                    borderRadius: BorderRadius.circular(TunnRadius.well),
                     side: BorderSide(
-                      color: displayColor.withValues(alpha: 0.35),
-                      width: 1,
+                      color: scheme.outlineVariant.withValues(alpha: 0.7),
+                      width: 0.75,
                     ),
                   ),
                   clipBehavior: Clip.antiAlias,
@@ -379,16 +339,16 @@ class _AlertBannerCard extends StatelessWidget {
                     onTap: onTapOverflow,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 7,
+                        horizontal: 8,
+                        vertical: 6,
                       ),
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
                         child: Text(
                           '+$overflowCount',
                           style: theme.textTheme.labelMedium?.copyWith(
-                            color: displayColor,
-                            fontWeight: FontWeight.w700,
+                            color: scheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w600,
                             fontFeatures: const [FontFeature.tabularFigures()],
                           ),
                         ),
@@ -404,71 +364,38 @@ class _AlertBannerCard extends StatelessWidget {
   }
 }
 
-class _CompactAlertStatusPill extends StatelessWidget {
-  const _CompactAlertStatusPill({
-    required this.label,
-    required this.color,
-  });
-
-  final String label;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(TunnRadius.pill),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 5.5,
-            height: 5.5,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 5),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.2,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-String _resolveBannerTargetLabel(AgentAlertEvent alert) {
-  final trimmedTitle = alert.title.trim();
-  if (trimmedTitle.isNotEmpty && !isGenericAgentTitle(trimmedTitle, alert.app)) {
-    return trimmedTitle;
-  }
-  final location = resolveAgentLocationLabel(
-    workspaceLabel: alert.workspaceLabel,
-    cwdLabel: alert.cwdLabel,
-    primaryText: '',
-  );
-  if (location.isNotEmpty) {
-    return location;
-  }
-  if (trimmedTitle.isNotEmpty) {
-    return trimmedTitle;
-  }
-  return alert.tab;
-}
-
-String? _resolveBannerSecondarySummary(AgentAlertEvent alert) {
+String _resolveBannerPrimaryText(AgentAlertEvent alert) {
   final subtitle = agentStatusSubtitle(alert.status);
   if (subtitle != null && subtitle.isNotEmpty) {
     return subtitle;
   }
-  return null;
+  final display = resolveAgentRowDisplay(
+    title: alert.title,
+    app: alert.app,
+    status: alert.status,
+    fallbackId: alert.tab,
+    cwd: alert.cwd,
+    cwdLabel: alert.cwdLabel,
+    workspaceLabel: alert.workspaceLabel,
+  );
+  return display.primaryText;
+}
+
+String _resolveBannerLocation(AgentAlertEvent alert, String primaryText) {
+  final location = resolveAgentLocationLabel(
+    workspaceLabel: alert.workspaceLabel,
+    cwd: alert.cwd,
+    cwdLabel: alert.cwdLabel,
+    primaryText: primaryText,
+  );
+  if (location.isNotEmpty) {
+    return location;
+  }
+  final trimmedTitle = alert.title.trim();
+  if (trimmedTitle.isNotEmpty &&
+      trimmedTitle != primaryText &&
+      !isGenericAgentTitle(trimmedTitle, alert.app)) {
+    return trimmedTitle;
+  }
+  return '';
 }

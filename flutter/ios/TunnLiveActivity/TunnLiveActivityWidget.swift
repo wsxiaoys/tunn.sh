@@ -43,8 +43,10 @@ private enum TunnLivePalette {
   /// Glyph tint inside the dark `#161616` brand plate.
   static func glyphTint(for urgency: TunnLiveActivityUrgency) -> Color {
     switch urgency {
-    case .working, .done:
+    case .working:
       return mintDark
+    case .done:
+      return textDark
     case .blocked:
       return coralDark
     case .error:
@@ -78,6 +80,21 @@ private enum TunnLivePalette {
       return isDark ? dangerDark : dangerLight
     case .done:
       return isDark ? mintDark : mintLight
+    }
+  }
+
+  /// Status dot color for non-pill Lock Screen states (`.working` and `.done`).
+  static func dotColor(for urgency: TunnLiveActivityUrgency, scheme: ColorScheme) -> Color {
+    let isDark = scheme == .dark
+    switch urgency {
+    case .working:
+      return isDark ? textDark.opacity(0.45) : textLight.opacity(0.42)
+    case .done:
+      return isDark ? mintDark : mintLight
+    case .blocked:
+      return isDark ? coralDark : coralLight
+    case .error:
+      return isDark ? dangerDark : dangerLight
     }
   }
 
@@ -130,36 +147,30 @@ private struct TunnPromptGlyphShape: Shape {
 }
 
 private struct TunnLiveStatusPill: View {
-  let display: TunnLiveActivityDisplay
+  let label: String
+  let urgency: TunnLiveActivityUrgency
   @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    let color = TunnLivePalette.pillColor(for: display.urgency, scheme: colorScheme)
-    let subtle = display.urgency == .working
+    let color = TunnLivePalette.pillColor(for: urgency, scheme: colorScheme)
     HStack(spacing: 5) {
-      if display.urgency == .done {
-        Text("✓")
-          .font(.system(size: 10.5, weight: .bold))
-          .foregroundStyle(color)
-      } else {
-        Circle()
-          .fill(subtle ? color.opacity(0.78) : color)
-          .frame(width: 6, height: 6)
-      }
-      Text(display.pillLabel)
-        .font(.system(size: 11.5, weight: subtle ? .medium : .semibold))
+      Circle()
+        .fill(color)
+        .frame(width: 5.5, height: 5.5)
+      Text(label)
+        .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(color)
         .lineLimit(1)
     }
-    .padding(.horizontal, 9)
-    .padding(.vertical, 4)
+    .padding(.horizontal, 8)
+    .padding(.vertical, 2.5)
     .background(
       Capsule()
-        .fill(color.opacity(subtle ? 0.09 : 0.14))
+        .fill(color.opacity(0.14))
     )
     .overlay(
       Capsule()
-        .strokeBorder(color.opacity(subtle ? 0.22 : 0.35), lineWidth: subtle ? 0.75 : 1.0)
+        .strokeBorder(color.opacity(0.35), lineWidth: 1.0)
     )
   }
 }
@@ -187,7 +198,13 @@ private struct TunnLockScreenView: View {
           .lineLimit(1)
       }
       Spacer(minLength: 6)
-      TunnLiveStatusPill(display: display)
+      if let pillLabel = display.pillLabel {
+        TunnLiveStatusPill(label: pillLabel, urgency: display.urgency)
+      } else {
+        Circle()
+          .fill(TunnLivePalette.dotColor(for: display.urgency, scheme: colorScheme))
+          .frame(width: 8, height: 8)
+      }
     }
     .padding(.horizontal, 16)
     .padding(.vertical, 14)

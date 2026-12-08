@@ -1,5 +1,6 @@
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/agent_harness_icon.dart';
+import 'package:conduit/core/presentation/agent_status_dot.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
@@ -189,9 +190,15 @@ void main() {
       final blkPill = tester.widget<TunnStatusPill>(
         find.descendant(of: blkRow, matching: find.byType(TunnStatusPill)),
       );
-      expect(blkPill.label, 'Needs permission');
-      expect(blkPill.subtle, isFalse);
-      expect(blkPill.outlinedDot, isFalse);
+      expect(blkPill.label, 'Permission');
+      expect(blkPill.compact, isTrue);
+      expect(
+        find.descendant(
+          of: blkRow,
+          matching: find.byIcon(Icons.chevron_right_rounded),
+        ),
+        findsNothing,
+      );
       expect(
         find.descendant(of: blkRow, matching: find.text('12m')),
         findsOneWidget,
@@ -218,64 +225,37 @@ void main() {
       expect(find.byKey(const ValueKey('inbox-archive-read')), findsNothing);
 
       // Switch to All tab: live read done/error and resolved entries render
-      // dimmed (subtle + outlinedDot) with single-state origin pills only.
+      // dimmed with neutral icon wells and no status pills or trailing dots.
       await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
       await tester.pumpAndSettle();
 
-      final doneReadRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-done-read'),
-      );
-      expect(doneReadRow, findsOneWidget);
-      final doneReadPill = tester.widget<TunnStatusPill>(
-        find.descendant(of: doneReadRow, matching: find.byType(TunnStatusPill)),
-      );
-      expect(doneReadPill.label, 'Done');
-      expect(doneReadPill.subtle, isTrue);
-      expect(doneReadPill.outlinedDot, isTrue);
-
-      final errReadRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-err-read'),
-      );
-      expect(errReadRow, findsOneWidget);
-      final errReadPill = tester.widget<TunnStatusPill>(
-        find.descendant(of: errReadRow, matching: find.byType(TunnStatusPill)),
-      );
-      expect(errReadPill.label, 'Error');
-      expect(errReadPill.subtle, isTrue);
-      expect(errReadPill.outlinedDot, isTrue);
-
-      final resolvedRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-resolved'),
-      );
-      expect(resolvedRow, findsOneWidget);
-      final resolvedPill = tester.widget<TunnStatusPill>(
-        find.descendant(of: resolvedRow, matching: find.byType(TunnStatusPill)),
-      );
-      expect(resolvedPill.label, 'Done');
-      expect(resolvedPill.subtle, isTrue);
-      expect(resolvedPill.outlinedDot, isTrue);
-
-      final offlineRow = find.byKey(
-        const ValueKey('inbox-item:workstation-b:p-offline'),
-      );
-      expect(offlineRow, findsOneWidget);
-      final offlinePill = tester.widget<TunnStatusPill>(
-        find.descendant(of: offlineRow, matching: find.byType(TunnStatusPill)),
-      );
-      expect(offlinePill.label, 'Error');
-      expect(offlinePill.subtle, isTrue);
-      expect(offlinePill.outlinedDot, isTrue);
-
-      final closedRow = find.byKey(
-        const ValueKey('inbox-item:workstation-a:p-closed'),
-      );
-      expect(closedRow, findsOneWidget);
-      final closedPill = tester.widget<TunnStatusPill>(
-        find.descendant(of: closedRow, matching: find.byType(TunnStatusPill)),
-      );
-      expect(closedPill.label, 'Done');
-      expect(closedPill.subtle, isTrue);
-      expect(closedPill.outlinedDot, isTrue);
+      for (final key in const [
+        'inbox-item:workstation-a:p-done-read',
+        'inbox-item:workstation-a:p-err-read',
+        'inbox-item:workstation-a:p-resolved',
+        'inbox-item:workstation-b:p-offline',
+        'inbox-item:workstation-a:p-closed',
+      ]) {
+        final row = find.byKey(ValueKey(key));
+        expect(row, findsOneWidget);
+        final well = tester.widget<TunnIconWell>(
+          find.descendant(of: row, matching: find.byType(TunnIconWell)),
+        );
+        expect(well.tint, isNull);
+        expect(
+          find.descendant(of: row, matching: find.byType(TunnStatusPill)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: row,
+            matching: find.byIcon(Icons.chevron_right_rounded),
+          ),
+          findsNothing,
+        );
+      }
+      // Only the live blocked row carries a status pill.
+      expect(find.byType(TunnStatusPill), findsOneWidget);
 
       for (final forbidden in [
         'Done · Working',
@@ -596,32 +576,29 @@ void main() {
     final resolvedBlockedRow = find.byKey(
       const ValueKey('inbox-item:workstation-a-long-hostname:p-2'),
     );
-    final resolvedBlockedPill = tester.widget<TunnStatusPill>(
+    expect(
       find.descendant(
         of: resolvedBlockedRow,
         matching: find.byType(TunnStatusPill),
       ),
+      findsNothing,
     );
-    expect(resolvedBlockedPill.label, 'Needs input');
-    expect(resolvedBlockedPill.subtle, isTrue);
-    expect(resolvedBlockedPill.outlinedDot, isTrue);
 
     final offlineErrorRow = find.byKey(
       const ValueKey('inbox-item:workstation-b-long-hostname:p-3'),
     );
-    final offlineErrorPill = tester.widget<TunnStatusPill>(
+    expect(
       find.descendant(
         of: offlineErrorRow,
         matching: find.byType(TunnStatusPill),
       ),
+      findsNothing,
     );
-    expect(offlineErrorPill.label, 'Error');
-    expect(offlineErrorPill.subtle, isTrue);
-    expect(offlineErrorPill.outlinedDot, isTrue);
 
     expect(find.text('Blocked · Working'), findsNothing);
     expect(find.text('Error · Offline'), findsNothing);
-    expect(find.byType(TunnStatusPill), findsNWidgets(3));
+    // Only the live blocked row renders a compact chromatic status pill.
+    expect(find.byType(TunnStatusPill), findsOneWidget);
   });
 
   testWidgets(
@@ -686,11 +663,17 @@ void main() {
         findsNothing,
       );
       expect(
-        find.descendant(of: r1, matching: find.text('Needs permission')),
+        find.descendant(of: r1, matching: find.text('Permission')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: r1, matching: find.text('workstation-a:app')),
         findsOneWidget,
       );
       expect(find.descendant(of: r1, matching: find.text('5m')), findsOneWidget);
 
+      // Live done row uses neutral monochrome icon well, mint trailing dot,
+      // and NO pill (while keeping its unread dot beside the title).
       final r2 = find.byKey(const ValueKey('inbox-item:workstation-a:p-2'));
       expect(
         find.descendant(of: r2, matching: find.text('Refactor router')),
@@ -700,7 +683,23 @@ void main() {
         find.descendant(of: r2, matching: find.text('Updated 14 handlers')),
         findsOneWidget,
       );
-      expect(find.descendant(of: r2, matching: find.text('Done')), findsOneWidget);
+      expect(
+        tester
+            .widget<TunnIconWell>(
+              find.descendant(of: r2, matching: find.byType(TunnIconWell)),
+            )
+            .tint,
+        isNull,
+      );
+      expect(
+        find.descendant(of: r2, matching: find.byType(TunnStatusPill)),
+        findsNothing,
+      );
+      final doneDot = tester.widget<AgentStatusDot>(
+        find.descendant(of: r2, matching: find.byType(AgentStatusDot)),
+      );
+      expect(doneDot.color, AppPalette.catppuccin.success);
+      expect(doneDot.size, 8);
       expect(find.descendant(of: r2, matching: find.text('20m')), findsOneWidget);
     },
   );
@@ -745,7 +744,7 @@ void main() {
       expect(
         find.descendant(
           of: row,
-          matching: find.text('~/P/t/agent-cwd-fallback'),
+          matching: find.text('workstation-a:~/P/t/agent-cwd-fallback'),
         ),
         findsOneWidget,
       );
@@ -933,13 +932,12 @@ void main() {
         findsNothing,
       );
 
-      // Status pill keeps chromatic (non-subtle, filled-dot) Needs permission styling.
+      // Status pill keeps compact chromatic Permission styling.
       final pill = tester.widget<TunnStatusPill>(
         find.descendant(of: rowFinder, matching: find.byType(TunnStatusPill)),
       );
-      expect(pill.label, 'Needs permission');
-      expect(pill.subtle, isFalse);
-      expect(pill.outlinedDot, isFalse);
+      expect(pill.label, 'Permission');
+      expect(pill.compact, isTrue);
 
       // Swipe is disabled while live blocked, and key is filter-scoped.
       final dismissible = tester.widget<Dismissible>(

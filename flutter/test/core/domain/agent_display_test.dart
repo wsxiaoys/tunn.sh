@@ -3,6 +3,59 @@ import 'package:conduit/core/domain/agent_status.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  group('agentStatusPillLabel and human-readable status labels', () {
+    test('returns compact blocked pill labels while keeping subtitle/label human-readable', () {
+      const permission = AgentStatus(
+        state: AgentState.blocked,
+        kind: AgentBlockedKind.permission,
+      );
+      const question = AgentStatus(
+        state: AgentState.blocked,
+        kind: AgentBlockedKind.question,
+      );
+      const auth = AgentStatus(
+        state: AgentState.blocked,
+        kind: AgentBlockedKind.auth,
+      );
+      const genericBlocked = AgentStatus(state: AgentState.blocked);
+
+      expect(agentStatusPillLabel(permission), 'Permission');
+      expect(agentStatusSubtitle(permission), 'Needs permission');
+      expect(agentStatusLabel(permission), 'Needs permission');
+
+      expect(agentStatusPillLabel(question), 'Answer');
+      expect(agentStatusSubtitle(question), 'Needs answer');
+      expect(agentStatusLabel(question), 'Needs answer');
+
+      expect(agentStatusPillLabel(auth), 'Sign in');
+      expect(agentStatusSubtitle(auth), 'Needs sign-in');
+      expect(agentStatusLabel(auth), 'Needs sign-in');
+
+      expect(agentStatusPillLabel(genericBlocked), 'Blocked');
+      expect(agentStatusSubtitle(genericBlocked), 'Needs input');
+      expect(agentStatusLabel(genericBlocked), 'Needs input');
+
+      expect(
+        agentStatusPillLabel(const AgentStatus(state: AgentState.error)),
+        'Error',
+      );
+      expect(
+        agentStatusPillLabel(const AgentStatus(state: AgentState.done)),
+        'Done',
+      );
+      expect(
+        agentStatusPillLabel(
+          const AgentStatus(state: AgentState.working, progress: 45),
+        ),
+        'Working 45%',
+      );
+      expect(
+        agentStatusPillLabel(const AgentStatus(state: AgentState.idle)),
+        'Idle',
+      );
+    });
+  });
+
   group('resolveAgentRowDisplay', () {
     test('replaces generic harness title with cwd basename when no status line', () {
       final idleWithCwd = resolveAgentRowDisplay(
@@ -102,7 +155,7 @@ void main() {
           cwd: '~/Projects/tunn.sh',
           primaryText: 'tunn.sh',
         ),
-        '~/Projects/tunn.sh',
+        '~/P/tunn.sh',
       );
 
       expect(
@@ -135,7 +188,7 @@ void main() {
           cwd: '~/Projects/worker',
           primaryText: 'worker',
         ),
-        '~/Projects/worker',
+        '~/P/worker',
       );
     });
 

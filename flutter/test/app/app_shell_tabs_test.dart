@@ -439,17 +439,24 @@ void main() {
         isFalse,
       );
 
-      // Switch to All -> shows dimmed single-state origin pill 'Needs permission'.
+      // Switch to All -> resolved historical entry renders quietly without a
+      // status pill or tinted icon well.
       await tester.tap(find.byKey(const ValueKey('inbox-filter-all')));
       await settle(tester);
       final row = find.byKey(const ValueKey('inbox-item:workstation-a:p-blk'));
       expect(row, findsOneWidget);
-      final pill = tester.widget<TunnStatusPill>(
+      expect(
         find.descendant(of: row, matching: find.byType(TunnStatusPill)),
+        findsNothing,
       );
-      expect(pill.label, 'Needs permission');
-      expect(pill.subtle, isTrue);
-      expect(pill.outlinedDot, isTrue);
+      expect(
+        tester
+            .widget<TunnIconWell>(
+              find.descendant(of: row, matching: find.byType(TunnIconWell)),
+            )
+            .tint,
+        isNull,
+      );
       expect(find.text('Blocked · Working'), findsNothing);
     },
   );

@@ -13,17 +13,11 @@ void main() {
       expect(fishShortenPath('~///'), '~');
     });
 
-    test('preserves short paths within maxLength unchanged', () {
-      expect(fishShortenPath('~/Projects/tunn.sh'), '~/Projects/tunn.sh');
-      expect(fishShortenPath('  ~/Projects/tunn.sh/  '), '~/Projects/tunn.sh');
-      expect(fishShortenPath('/var/log/nginx'), '/var/log/nginx');
-      // Exactly 24 chars stays unchanged.
-      const exact24 = '~/Projects/abcd-efgh-ijk';
-      expect(exact24.length, 24);
-      expect(fishShortenPath(exact24), exact24);
-    });
-
-    test('abbreviates intermediate segments for long tilde and absolute paths', () {
+    test('always abbreviates intermediate segments including short paths', () {
+      expect(fishShortenPath('~/Projects/tunn.sh'), '~/P/tunn.sh');
+      expect(fishShortenPath('  ~/Projects/tunn.sh/  '), '~/P/tunn.sh');
+      expect(fishShortenPath('/var/log/nginx'), '/v/l/nginx');
+      expect(fishShortenPath('~/Projects/abcd-efgh-ijk'), '~/P/abcd-efgh-ijk');
       expect(
         fishShortenPath('~/Projects/tunn.sh.worktrees/agent-cwd-fallback'),
         '~/P/t/agent-cwd-fallback',
@@ -38,7 +32,9 @@ void main() {
       );
     });
 
-    test('preserves single long final segment without intermediate dirs', () {
+    test('preserves single final segment without intermediate dirs', () {
+      expect(fishShortenPath('~/tunn.sh'), '~/tunn.sh');
+
       const longSingleHome = '~/very-long-single-project-directory-name';
       expect(fishShortenPath(longSingleHome), longSingleHome);
 
@@ -47,6 +43,8 @@ void main() {
     });
 
     test('handles relative paths', () {
+      expect(fishShortenPath('a/b/c'), 'a/b/c');
+      expect(fishShortenPath('work/svc/api'), 'w/s/api');
       expect(
         fishShortenPath('workspace/services/backend/billing-api'),
         'w/s/b/billing-api',
@@ -54,6 +52,7 @@ void main() {
     });
 
     test('preserves leading dots on hidden intermediate segments and bare dot dirs', () {
+      expect(fishShortenPath('~/.config/foo'), '~/.c/foo');
       expect(
         fishShortenPath('~/.config/herdr/worktrees/agent-cwd-fallback'),
         '~/.c/h/w/agent-cwd-fallback',
@@ -72,17 +71,6 @@ void main() {
       expect(
         fishShortenPath('~/.🚀hidden/workspace/very-long-repo-name'),
         '~/.🚀/w/very-long-repo-name',
-      );
-    });
-
-    test('respects custom maxLength', () {
-      expect(
-        fishShortenPath('~/Projects/tunn.sh', maxLength: 10),
-        '~/P/tunn.sh',
-      );
-      expect(
-        fishShortenPath('~/Projects/tunn.sh.worktrees/feat', maxLength: 40),
-        '~/Projects/tunn.sh.worktrees/feat',
       );
     });
   });

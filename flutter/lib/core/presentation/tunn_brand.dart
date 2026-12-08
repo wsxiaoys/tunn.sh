@@ -152,68 +152,54 @@ class TunnStatusPill extends StatelessWidget {
     required this.color,
     super.key,
     this.icon,
-    this.subtle = false,
-    this.outlinedDot = false,
+    this.compact = false,
   });
 
   final String label;
   final Color color;
   final IconData? icon;
 
-  /// Softens fill, border, dot, and text weight so passive monochrome statuses
-  /// recede behind attention-worthy chromatic pills.
-  final bool subtle;
-
-  /// Renders the leading status dot as a hollow ring instead of a solid circle
-  /// (used for dormant states such as `idle`).
-  final bool outlinedDot;
+  /// Tighter padding, dot, and font size for inline agent rows and banners.
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
-    final fillColor = subtle
-        ? color.withValues(alpha: color.a * 0.09)
-        : color.withValues(alpha: 0.14);
-    final borderColor = subtle
-        ? color.withValues(alpha: color.a * 0.22)
-        : color.withValues(alpha: 0.35);
-    final dotColor = subtle ? color.withValues(alpha: color.a * 0.78) : color;
+    final dotSize = compact ? 5.5 : 6.0;
+    final horizontalPadding = compact
+        ? (icon == null ? 8.0 : 6.0)
+        : (icon == null ? 9.0 : 7.0);
+    final verticalPadding = compact ? 2.5 : 4.0;
     return Container(
       padding: EdgeInsets.symmetric(
-        horizontal: icon == null ? 9 : 7,
-        vertical: 4,
+        horizontal: horizontalPadding,
+        vertical: verticalPadding,
       ),
       decoration: BoxDecoration(
-        color: fillColor,
+        color: color.withValues(alpha: 0.14),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: borderColor, width: subtle ? 0.75 : 1),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (icon != null) ...[
-            Icon(icon, size: 12, color: color),
+            Icon(icon, size: compact ? 11 : 12, color: color),
             const SizedBox(width: 5),
           ] else ...[
             Container(
-              width: 6,
-              height: 6,
-              decoration: BoxDecoration(
-                color: outlinedDot ? Colors.transparent : dotColor,
-                shape: BoxShape.circle,
-                border: outlinedDot
-                    ? Border.all(color: dotColor, width: 1.2)
-                    : null,
-              ),
+              width: dotSize,
+              height: dotSize,
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
             ),
-            const SizedBox(width: 6),
+            SizedBox(width: compact ? 5 : 6),
           ],
           Text(
             label,
             style: TextStyle(
               color: color,
-              fontSize: 11.5,
-              fontWeight: subtle ? FontWeight.w500 : FontWeight.w600,
-              letterSpacing: subtle ? 0.2 : 0.3,
+              fontSize: compact ? 11 : 11.5,
+              fontWeight: FontWeight.w600,
+              letterSpacing: compact ? 0.2 : 0.3,
             ),
           ),
         ],

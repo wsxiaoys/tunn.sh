@@ -443,20 +443,24 @@ class _InboxEntryRow extends StatelessWidget {
       palette,
       theme.brightness,
     );
-    final mutedColor = scheme.onSurface.withValues(alpha: 0.56);
-    final Color? iconWellTint;
+    final isLiveUrgent =
+        isLiveHighlight &&
+        (entry.alertState == AgentState.blocked ||
+            entry.alertState == AgentState.error);
+    final isLiveDone = isLiveHighlight && entry.alertState == AgentState.done;
+    final Color? iconWellTint = isLiveUrgent ? alertColor : null;
     final Color iconColor;
-    if (isLiveHighlight) {
-      iconWellTint = alertColor;
-      iconColor = alertColor ?? mutedColor;
-    } else if (needsAttention && !isLive) {
-      iconWellTint = alertColor?.withValues(alpha: 0.30);
-      iconColor = alertColor?.withValues(alpha: 0.75) ?? mutedColor;
+    final Color leadingDotColor;
+    if (isLiveUrgent && alertColor != null) {
+      iconColor = alertColor;
+      leadingDotColor = alertColor;
+    } else if (isLiveDone) {
+      iconColor = scheme.onSurface.withValues(alpha: 0.65);
+      leadingDotColor = scheme.onSurface.withValues(alpha: 0.48);
     } else {
-      iconWellTint = alertColor?.withValues(alpha: 0.14);
-      iconColor = mutedColor;
+      iconColor = scheme.onSurface.withValues(alpha: 0.48);
+      leadingDotColor = scheme.onSurface.withValues(alpha: 0.34);
     }
-    final pillColor = isLiveHighlight ? (alertColor ?? mutedColor) : mutedColor;
 
     final display = resolveAgentRowDisplay(
       title: agent.title,
@@ -488,40 +492,49 @@ class _InboxEntryRow extends StatelessWidget {
         color: scheme.onSurface.withValues(alpha: 0.72),
         fontWeight: FontWeight.w500,
       );
-    } else if (display.primaryIsBlockedFallback && isLiveHighlight) {
+    } else if (display.primaryIsBlockedFallback &&
+        isLiveUrgent &&
+        alertColor != null) {
       titleStyle = baseTitleStyle?.copyWith(
-        color: pillColor,
+        color: alertColor,
         fontWeight: FontWeight.w600,
       );
     } else {
       titleStyle = baseTitleStyle?.copyWith(fontWeight: FontWeight.w600);
     }
 
-    final pillLabel = display.primaryIsBlockedFallback
-        ? 'Blocked'
-        : agentStatusPillLabel(agent.status);
-    final pill = TunnStatusPill(
-      label: pillLabel,
-      color: pillColor,
-      subtle: !isLiveHighlight,
-      outlinedDot: !isLiveHighlight,
-    );
+    final Widget? trailingStatus;
+    if (isLiveUrgent && alertColor != null) {
+      final pillLabel = display.primaryIsBlockedFallback
+          ? 'Blocked'
+          : agentStatusPillLabel(agent.status);
+      trailingStatus = fittedAccessory(
+        context,
+        TunnStatusPill(label: pillLabel, color: alertColor, compact: true),
+      );
+    } else if (isLiveDone) {
+      trailingStatus = Tooltip(
+        message: agentStatusLabel(agent.status),
+        child: AgentStatusDot(color: palette.success, size: 8),
+      );
+    } else {
+      trailingStatus = null;
+    }
 
     final leading = TunnIconWell(
       tint: iconWellTint,
       child: agent.app.isNotEmpty
           ? AgentHarnessIcon(harness: agent.app, color: iconColor, size: 18)
           : AgentStatusDot(
-              color: iconColor,
+              color: leadingDotColor,
               size: 10,
               outlined: !isLiveHighlight,
             ),
     );
 
-    final locationTag = WorkspaceNodeTag(
+    final locationTag = AgentLocationText(
       nodeName: entry.nodeName,
-      workspace: locationLabel,
-      onCard: true,
+      location: locationLabel,
     );
     final nodeOnline = item.liveNode?.online ?? false;
     final trimmedSnippet = entry.snippet.trim();
@@ -577,9 +590,10 @@ class _InboxEntryRow extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color:
-                        isLiveHighlight &&
-                            entry.alertState == AgentState.blocked
-                        ? pillColor
+                        isLiveUrgent &&
+                            entry.alertState == AgentState.blocked &&
+                            alertColor != null
+                        ? alertColor
                         : (needsAttention
                               ? scheme.onSurfaceVariant
                               : scheme.onSurfaceVariant.withValues(
@@ -592,23 +606,35 @@ class _InboxEntryRow extends StatelessWidget {
               Row(
                 children: [
                   Expanded(child: locationTag),
-                  const SizedBox(width: TunnSpace.sm),
-                  fittedAccessory(context, pill),
+                  if (trailingStatus != null) ...[
+                    const SizedBox(width: TunnSpace.sm),
+                    trailingStatus,
+                  ],
                 ],
               ),
             ],
           ),
         ),
-        const SizedBox(width: TunnSpace.xs),
-        Icon(
-          Icons.chevron_right_rounded,
-          size: 20,
-          color: nodeOnline
-              ? scheme.onSurfaceVariant
-              : scheme.onSurfaceVariant.withValues(alpha: 0.35),
-        ),
       ],
     );
+
+    final rowContent = trimmedSnippet.isEmpty
+        ? mainRow
+        : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              mainRow,
+              const SizedBox(height: 8),
+              _InboxSnippetShelf(
+                entryId: entry.id,
+                snippet: trimmedSnippet,
+                isLive: isLiveHighlight,
+                alertColor: alertColor,
+                palette: palette,
+              ),
+            ],
+          );
 
     final card = Card(
       key: ValueKey('inbox-item:${entry.nodeName}:${entry.tab}'),
@@ -622,32 +648,13 @@ class _InboxEntryRow extends StatelessWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: tunnRowMinHeight),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(
-              TunnSpace.md,
-              10,
-              TunnSpace.sm,
-              10,
+            padding: const EdgeInsets.symmetric(
+              horizontal: TunnSpace.md,
+              vertical: 10,
             ),
-            child: trimmedSnippet.isEmpty
-                ? mainRow
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      mainRow,
-                      const SizedBox(height: 8),
-                      Padding(
-                        padding: const EdgeInsets.only(right: TunnSpace.xs),
-                        child: _InboxSnippetShelf(
-                          entryId: entry.id,
-                          snippet: trimmedSnippet,
-                          isLive: isLiveHighlight,
-                          alertColor: alertColor,
-                          palette: palette,
-                        ),
-                      ),
-                    ],
-                  ),
+            child: nodeOnline
+                ? rowContent
+                : Opacity(opacity: 0.72, child: rowContent),
           ),
         ),
       ),
