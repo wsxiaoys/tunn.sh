@@ -3,12 +3,14 @@ import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
   private var hasPositioned = false
+  private let networkPathMonitor = TunnNetworkPathMonitor()
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     self.contentViewController = flutterViewController
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    networkPathMonitor.register(binaryMessenger: flutterViewController.engine.binaryMessenger)
 
     // `sh.tunn/external_url` (`lib/core/platform/external_url_opener.dart`):
     // hands a tapped terminal link to the default browser. Only http/https.

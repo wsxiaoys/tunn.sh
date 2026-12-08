@@ -287,6 +287,7 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				dw.rtt = rtt
 			}
 			r.setPathTier(tierForKind(dw.kind))
+			r.setActiveDirect(dw)
 			r.dbg("resume: upgraded to direct-wan (carryover)")
 			r.reportRoute(dw)
 			return
@@ -392,6 +393,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		// peer-relay → peer-relay swap still: no probe fires for
 		// upgradeCooldown (30s default), so two relays cannot oscillate.
 		r.setPathTier(tierForKind(w.kind))
+		r.setActiveDirect(w)
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
 		r.reportRoute(w)
 		backoff = 0

@@ -108,10 +108,16 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 		return ctx.Err()
 	}
 
+	// Record the tier and active direct link before starting the network-change
+	// watcher and upgrade loop so an immediate path change sees the live state.
+	r.setPathTier(tierForKind(w.kind))
+	r.setActiveDirect(w)
+	defer r.clearActiveDirect()
+
 	// A userspace network change or a wake from sleep can strand the live
-	// transport on a dead path: watch for one and probe the transport at once,
-	// so Run redials within the probe window instead of waiting the full
-	// DeadTimeout.
+	// transport on a dead path: watch for one and try 1-RTT QUIC active
+	// migration (when direct) or probe the transport at once, so Run redials
+	// within the probe window instead of waiting the full DeadTimeout.
 	go r.probeOnNetworkChange(rctx, cl)
 
 	// Report the link state to the caller for the life of the session via
@@ -169,9 +175,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 
 	// Always run the background path upgrade: a session that lands on direct
 	// stays idle, one on peer-relay upgrades to direct when it appears, and a
-	// later fall back to the relay re-arms the probe (redial kicks it). Record
-	// the tier the session actually landed on first.
-	r.setPathTier(tierForKind(w.kind))
+	// later fall back to the relay re-arms the probe (redial kicks it).
 	r.startUpgradeWithCarry(rctx, cl, carry)
 
 	// End the session if the caller's context is cancelled, so the byte pipe
@@ -276,6 +280,22 @@ func (p *quicPipe) CloseWrite() error {
 		return p.early.closeWrite()
 	}
 	return p.st.Close()
+}
+
+// activeConn returns the live QUIC connection backing this pipe. When the dial
+// attempted 0-RTT resumption, earlyLink may have transparently replaced the
+// connection on 0-RTT rejection, so it is read under early.mu.
+func (p *quicPipe) activeConn() *quic.Conn {
+	if p == nil {
+		return nil
+	}
+	if p.early != nil {
+		p.early.mu.Lock()
+		c := p.early.conn
+		p.early.mu.Unlock()
+		return c
+	}
+	return p.conn
 }
 
 // Close terminates both directions of the stream and the connection, so a

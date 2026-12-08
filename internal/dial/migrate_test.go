@@ -1,0 +1,436 @@
+package dial
+
+import (
+	"context"
+	"crypto/ed25519"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/resume"
+)
+
+// trackingPacketConn wraps a net.PacketConn to record packet activity,
+// optional blackholing (drops all outgoing packets and blocks reads until
+// closed), and close notifications.
+type trackingPacketConn struct {
+	net.PacketConn
+	blackhole atomic.Bool
+	writes    atomic.Int64
+	reads     atomic.Int64
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newTrackingPacketConn(pc net.PacketConn, blackhole bool) *trackingPacketConn {
+	t := &trackingPacketConn{
+		PacketConn: pc,
+		closed:     make(chan struct{}),
+	}
+	t.blackhole.Store(blackhole)
+	return t
+}
+
+func (c *trackingPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(p)
+		if err != nil {
+			return 0, nil, err
+		}
+		if c.blackhole.Load() {
+			continue
+		}
+		c.reads.Add(1)
+		return n, addr, nil
+	}
+}
+
+func (c *trackingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.blackhole.Load() {
+		return len(p), nil
+	}
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if err == nil {
+		c.writes.Add(1)
+	}
+	return n, err
+}
+
+func (c *trackingPacketConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.PacketConn.Close()
+}
+
+func (c *trackingPacketConn) isClosed() bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// TestActiveMigrateDirectSuccess proves that a Probe signal while on a live
+// direct QUIC path migrates the existing QUIC connection in 1-RTT onto a fresh
+// UDP socket with zero dropped bytes and zero redials, and cleans up the old
+// UDP socket once the connection closes.
+func TestActiveMigrateDirectSuccess(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	var (
+		mu        sync.Mutex
+		nodeConns []net.Conn
+		sockets   []*trackingPacketConn
+		learns    atomic.Int32
+	)
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		mu.Lock()
+		nodeConns = append(nodeConns, c)
+		mu.Unlock()
+		_ = mgr.Serve(c)
+	})
+
+	newSocket := func() (net.PacketConn, error) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		tc := newTrackingPacketConn(pc, false)
+		mu.Lock()
+		sockets = append(sockets, tc)
+		mu.Unlock()
+		return tc, nil
+	}
+	learnPeer := func(ctx context.Context) (peer, error) {
+		learns.Add(1)
+		return resumePeerSeam(key, node.port, true)(ctx)
+	}
+
+	probeCh := make(chan struct{})
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart:            3 * time.Second,
+			ActiveMigrateTimeout: 2 * time.Second,
+			Probe:                probeCh,
+			newSocket:            newSocket,
+			learnPeer:            learnPeer,
+			startRelayFn:         func(context.Context, chan<- *winner) {},
+		})
+	}()
+
+	if _, err := pw.Write([]byte("before-migrate\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before-migrate\n"), 6*time.Second) {
+		t.Fatalf("no initial echo; got %q", out.String())
+	}
+
+	// Trigger active migration on Probe.
+	select {
+	case probeCh <- struct{}{}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out sending probe signal")
+	}
+
+	// Wait until socket #2 is bound and carries QUIC traffic.
+	eventually(t, 4*time.Second, "second UDP socket bound and active", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(sockets) >= 2 && sockets[1].writes.Load() > 0 && sockets[1].reads.Load() > 0
+	})
+
+	mu.Lock()
+	sock1 := sockets[0]
+	sock2 := sockets[1]
+	connCount := len(nodeConns)
+	mu.Unlock()
+
+	if sock1.LocalAddr().String() == sock2.LocalAddr().String() {
+		t.Fatalf("migrated socket has identical address %s", sock1.LocalAddr())
+	}
+	// Old socket must NOT be closed yet while qconn is still alive.
+	if sock1.isClosed() {
+		t.Fatal("old UDP socket was closed while QUIC connection was still alive")
+	}
+
+	// Verify data continues flowing seamlessly on the migrated connection.
+	if _, err := pw.Write([]byte("after-migrate\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before-migrate\nafter-migrate\n"), 6*time.Second) {
+		t.Fatalf("no post-migrate echo; got %q", out.String())
+	}
+
+	// Zero redials and zero extra server connections.
+	if got := learns.Load(); got != 1 {
+		t.Fatalf("learnPeer called %d times, want 1 (zero redials)", got)
+	}
+	if connCount != 1 {
+		t.Fatalf("node accepted %d connections, want 1 (migrated in place)", connCount)
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+
+	// Shut down session; both old (retired) and new UDP sockets must close.
+	cancel()
+	<-done
+	eventually(t, 2*time.Second, "retired socket closed on teardown", sock1.isClosed)
+	eventually(t, 2*time.Second, "active socket closed on teardown", sock2.isClosed)
+}
+
+// TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack proves that if
+// active migration's Probe times out on a blackholed new socket, the existing
+// healthy QUIC connection is NOT destroyed, and rebindNeeded is set so a
+// subsequent transport drop rebinds a fresh working socket and recovers.
+func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	var (
+		mu        sync.Mutex
+		nodeConns []net.Conn
+		sockets   []*trackingPacketConn
+		sockNum   atomic.Int32
+		learns    atomic.Int32
+	)
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		mu.Lock()
+		nodeConns = append(nodeConns, c)
+		mu.Unlock()
+		_ = mgr.Serve(c)
+	})
+
+	newSocket := func() (net.PacketConn, error) {
+		n := sockNum.Add(1)
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		// Socket #2 (migration attempt) is a blackhole; sockets #1 and #3 work.
+		tc := newTrackingPacketConn(pc, n == 2)
+		mu.Lock()
+		sockets = append(sockets, tc)
+		mu.Unlock()
+		return tc, nil
+	}
+	learnPeer := func(ctx context.Context) (peer, error) {
+		learns.Add(1)
+		return resumePeerSeam(key, node.port, true)(ctx)
+	}
+
+	probeCh := make(chan struct{})
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart:            3 * time.Second,
+			ActiveMigrateTimeout: 150 * time.Millisecond,
+			Probe:                probeCh,
+			newSocket:            newSocket,
+			learnPeer:            learnPeer,
+			startRelayFn:         func(context.Context, chan<- *winner) {},
+		})
+	}()
+
+	if _, err := pw.Write([]byte("one\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("one\n"), 6*time.Second) {
+		t.Fatalf("no initial echo; got %q", out.String())
+	}
+
+	// Trigger active migration onto blackholed socket #2.
+	probeCh <- struct{}{}
+	eventually(t, 2*time.Second, "blackholed migration socket bound", func() bool {
+		return sockNum.Load() >= 2
+	})
+	// Wait past ActiveMigrateTimeout so Probe fails and retires socket #2.
+	time.Sleep(250 * time.Millisecond)
+
+	// Healthy qconn on socket #1 must STILL be alive (not destroyed by retiring
+	// socket #2) with zero redials.
+	if _, err := pw.Write([]byte("still-alive\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("one\nstill-alive\n"), 4*time.Second) {
+		t.Fatalf("healthy connection broke after failed migration probe; got %q", out.String())
+	}
+	if got := learns.Load(); got != 1 {
+		t.Fatalf("learnPeer called %d times, want 1 (healthy conn should survive probe timeout)", got)
+	}
+
+	// Now sever the live transport; because Probe failure set rebindNeeded,
+	// redial must rebind socket #3 and recover the same resume session.
+	mu.Lock()
+	first := nodeConns[0]
+	mu.Unlock()
+	_ = first.Close()
+
+	if _, err := pw.Write([]byte("recovered\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("one\nstill-alive\nrecovered\n"), 6*time.Second) {
+		t.Fatalf("did not recover after severing old path; got %q", out.String())
+	}
+	if sockNum.Load() < 3 {
+		t.Fatalf("expected rebind on redial (sockNum=%d, want >= 3)", sockNum.Load())
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+
+	cancel()
+	<-done
+	mu.Lock()
+	allSocks := append([]*trackingPacketConn(nil), sockets...)
+	mu.Unlock()
+	for i, s := range allSocks {
+		eventually(t, 2*time.Second, "socket closed on shutdown", s.isClosed)
+		_ = i
+	}
+}
+
+// TestActiveMigrateSkippedWhenNotDirect proves that a Probe signal while on
+// pathRelay skips active migration immediately without binding a new socket.
+func TestActiveMigrateSkippedWhenNotDirect(t *testing.T) {
+	t.Parallel()
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	var sockNum atomic.Int32
+	newSocket := func() (net.PacketConn, error) {
+		sockNum.Add(1)
+		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	}
+	startRelay := func(ctx context.Context, ch chan<- *winner) {
+		c1, c2 := net.Pipe()
+		go func() { _ = mgr.Serve(c2) }()
+		ch <- &winner{kind: "relay", rw: pipeDuplexResume{c1}}
+	}
+
+	probeCh := make(chan struct{})
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			Stdin: pr, Stdout: out, Log: io.Discard,
+			HeadStart:       10 * time.Millisecond,
+			UpgradeDelay:    time.Hour,
+			Probe:           probeCh,
+			newSocket:       newSocket,
+			learnPeer:       func(context.Context) (peer, error) { return peer{resume: true, cands: []proto.Candidate{}}, nil },
+			startRelayFn:    startRelay,
+		})
+	}()
+
+	if _, err := pw.Write([]byte("relay-hi\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("relay-hi\n"), 4*time.Second) {
+		t.Fatalf("no relay echo; got %q", out.String())
+	}
+
+	// Send two probe signals on the unbuffered channel so the first is
+	// guaranteed processed before we assert sockNum.
+	for i := 0; i < 2; i++ {
+		select {
+		case probeCh <- struct{}{}:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out sending probe %d", i+1)
+		}
+	}
+	if got := sockNum.Load(); got != 1 {
+		t.Fatalf("newSocket called %d times on pathRelay, want 1 (migration must be skipped)", got)
+	}
+
+	cancel()
+	<-done
+}
+
+// TestTeardownUDPCleansUpRetiredTransports proves that teardownUDP /
+// shutdownUDP closes all retired transports and clears r.retired without leaks.
+func TestTeardownUDPCleansUpRetiredTransports(t *testing.T) {
+	t.Parallel()
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+
+	r := &runner{
+		cfg: Config{
+			Log: io.Discard,
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := r.initUDP(ctx); err != nil {
+		t.Fatalf("initUDP: %v", err)
+	}
+
+	// Establish a real QUIC connection so qconn.Context().Done() stays open.
+	pub := key.Public().(ed25519.PublicKey)
+	qconn, err := r.currentTR().Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: node.port}, pinTLSDirect(pub, newToken(), 0), quicConfig())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer qconn.CloseWithError(0, "")
+
+	rawPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	tc := newTrackingPacketConn(rawPC, false)
+	r.retireUDP(qconn, nil, tc)
+
+	r.udpMu.RLock()
+	nRetired := len(r.retired)
+	r.udpMu.RUnlock()
+	if nRetired != 1 {
+		t.Fatalf("retired count = %d, want 1", nRetired)
+	}
+	if tc.isClosed() {
+		t.Fatal("retired socket closed prematurely while qconn is alive")
+	}
+
+	r.shutdownUDP()
+
+	r.udpMu.RLock()
+	nAfter := len(r.retired)
+	r.udpMu.RUnlock()
+	if nAfter != 0 {
+		t.Fatalf("retired count after shutdownUDP = %d, want 0", nAfter)
+	}
+	if !tc.isClosed() {
+		t.Fatal("retired socket was not closed by shutdownUDP")
+	}
+}

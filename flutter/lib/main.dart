@@ -46,9 +46,9 @@ import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
-import 'package:tunn_app/features/terminal/data/connectivity_plus_network.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
+import 'package:tunn_app/features/terminal/data/native_network_connectivity.dart';
 import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -159,7 +159,7 @@ void main() {
   );
   final workspaceController = TerminalWorkspaceController(
     terminalRepository,
-    connectivity: ConnectivityPlusNetwork(),
+    connectivity: NativeNetworkConnectivity(),
     eventSink: diagEventSink,
     latencyTracker: latencyTracker,
   );

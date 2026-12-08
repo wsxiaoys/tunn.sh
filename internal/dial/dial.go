@@ -71,6 +71,10 @@ const DefaultWanWindow = 700 * time.Millisecond
 // stage skips the wait entirely and the central relay starts at once.
 const DefaultPeerRelayWindow = 600 * time.Millisecond
 
+// DefaultActiveMigrateTimeout bounds the 1-RTT QUIC path probe during
+// make-before-break active connection migration on a network change.
+const DefaultActiveMigrateTimeout = 700 * time.Millisecond
+
 // maxPeerRelays is how many in-room relays the caller races in parallel: the
 // server signals up to this many and the first whose leg completes wins.
 const maxPeerRelays = 2
@@ -186,6 +190,10 @@ type Config struct {
 	// probe is due (0 = DefaultUpgradeCooldown).
 	UpgradeCooldown time.Duration
 
+	// ActiveMigrateTimeout bounds the 1-RTT QUIC path probe during active
+	// connection migration on a network change (0 = DefaultActiveMigrateTimeout).
+	ActiveMigrateTimeout time.Duration
+
 	// RelayTransport overrides the relay-side transport. Nil selects the
 	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
 	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.
@@ -283,6 +291,11 @@ type runner struct {
 	udpClosed   chan struct{}
 	udpCtx      context.Context
 	udpCancel   context.CancelFunc
+	retired     []*retiredUDP
+	// activeDirectMu guards activeDirect, the live pathDirect *quicPipe (nil
+	// when the session is on relay/peer-relay or detached).
+	activeDirectMu sync.Mutex
+	activeDirect   *quicPipe
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
