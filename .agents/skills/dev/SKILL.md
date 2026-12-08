@@ -12,8 +12,8 @@ description: >-
 # Developing tunn.sh
 
 The loop: **request → (optional milestone) → worktree → [implement subagent +
-visual checks → open/update PR → independent review subagent] until clean + QA
-gate → report PR.**
+visual checks → rebase & resolve conflicts → open/update PR → independent review
+subagent] until clean + QA gate → report PR.**
 
 ## 1. Accept the request
 
@@ -54,17 +54,21 @@ the worktree path) and let it run async; the parent does the review and the PR.
 
 Trivial edits — a doc line, a one-file fix — can be made inline.
 
-## 5. Visual checks & open pull request (the default)
+## 5. Rebase, visual checks & open pull request (the default)
 
 PR-first, unless the user explicitly says "commit and deploy" / "merge".
-Prepare visual evidence (when applicable) and **open the PR before launching
-the independent review subagent**, so the reviewer can inspect the entire PR —
-code diff, PR description, and before/after screenshots — together:
+Before opening or updating the PR for review, **rebase onto the latest `master`
+and resolve any conflicts first** (then re-run tests) so review never starts on
+a stale or conflicted branch. Prepare visual evidence (when applicable) and
+**open the PR before launching the independent review subagent**, so the
+reviewer can inspect the entire PR — code diff, PR description, and before/after
+screenshots — together:
 
 ```sh
 cd ../tunn.sh.worktrees/<name>
 git add -A && git commit -m "..."
-git push -u origin <branch>
+git fetch && git rebase origin/master   # use local master if ahead; resolve conflicts & re-test
+git push -u --force-with-lease origin <branch>
 gh pr create --base master --title "..." --body "..."
 ```
 
@@ -133,20 +137,22 @@ reporting it ready (or merging) — do not wait for the user to ask:
 
 ### Independent review subagent
 
-After unit tests pass, visual screenshots are captured (when applicable), and
-the PR is open, launch a **separate, fresh subagent** (not the implementer) and
-hand it the **entire PR** (PR number/URL, worktree diff `git diff master...HEAD`,
-and before/after screenshot paths/links). Ask it to review critically for
-correctness, regressions, visual issues, edge cases, boundary / dependency
-leaks, and missing tests.
+**Rebase onto the latest `master` and resolve all merge conflicts before
+starting review** — never send a conflicted or stale branch straight to review.
+After rebasing cleanly, unit tests pass, visual screenshots are captured (when
+applicable), and the PR is open and conflict-free, launch a **separate, fresh
+subagent** (not the implementer) and hand it the **entire PR** (PR number/URL,
+worktree diff `git diff origin/master...HEAD`, and before/after screenshot
+paths/links). Ask it to review critically for correctness, regressions, visual
+issues, edge cases, boundary / dependency leaks, and missing tests.
 
-**Treat `implement/fix → update PR & screenshots → review subagent` as a loop:**
+**Treat `implement/fix → rebase & resolve conflicts → update PR & screenshots → review subagent` as a loop:**
 if the review finds real code or visual issues, fix them (via the implementer or
-inline for small tweaks), re-run tests, refresh the PR (and before/after
-screenshots if visuals changed), and run another independent review pass. Repeat
-until the review comes back clean with no blocking findings — never report the
-PR ready or merge with unresolved review issues. Skip only for trivial doc or
-one-line edits.
+inline for small tweaks), rebase onto `master` again if it has moved, re-run
+tests, refresh the PR (and before/after screenshots if visuals changed), and run
+another independent review pass. Repeat until the review comes back clean with
+no blocking findings — never report the PR ready or merge with unresolved review
+issues. Skip only for trivial doc or one-line edits.
 
 ### Cross-stack QA (`qaharness`) decision
 
