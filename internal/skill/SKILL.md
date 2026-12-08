@@ -9,7 +9,7 @@ description: >-
   same target, a node's loopback service via `-L`. Use also when the user
   names a machine or mentions the room ({{room}}).
 metadata:
-  managed-by: tunn.sh   # served by the room; refreshed by `connect` or `ssh tunn.sh skill | sh`
+  managed-by: tunn.sh   # served by the room; refreshed by `install`, `connect`, or `ssh tunn.sh skill | sh`
 ---
 
 # tunn.sh — another machine is just another cwd

@@ -36,9 +36,6 @@ On **Windows (PowerShell)** — [Windows Terminal](https://aka.ms/terminal) reco
 # install tunn.exe dialer and managed ~/.ssh/config (or add --dial=false for relay-only)
 ssh tunn.sh install --ps1 | Out-String | iex
 ssh <node>.tunn
-
-# optional: install the coding agent skill
-ssh tunn.sh skill --ps1 | Out-String | iex
 ```
 
 For step-by-step setup, container patterns, access control, and troubleshooting,
@@ -60,9 +57,9 @@ see [the tunn.sh guide](docs/guide.md).
   and QR pairing from the TUI.
 - **Multiplexer auto-reattach** — choose `herdr` or `zellij` during
   node setup to create or reattach to a persistent session on interactive login.
-- **Built-in coding agent skill** — install with `ssh tunn.sh skill | sh` so
-  coding agents can discover room nodes and run commands or transfer files over
-  SSH.
+- **Built-in coding agent skill** — included in `install` and `connect` (or
+  standalone via `ssh tunn.sh skill | sh`) so coding agents can discover room
+  nodes and run commands or transfer files over SSH.
 - **Zero-privilege static binary** — prebuilt for `linux/amd64`, `linux/arm64`,
   `darwin/arm64`, `windows/amd64`, and `windows/arm64` (Windows is caller-only),
   auto-updated in place, with no root, `/dev/net/tun`, inbound firewall rules,
