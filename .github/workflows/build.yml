@@ -7,6 +7,8 @@ on:
       - 'docs/**'
       - 'README.md'
       - 'LICENSE'
+      - 'SECURITY.md'
+      - 'CONTRIBUTING.md'
       - 'scripts/rec-tmux.sh'
       - 'scripts/cast-to-gif.sh'
   workflow_dispatch:
@@ -19,9 +21,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Lightweight path filter on master pushes so Go-only commits skip Flutter,
-  # Flutter-only commits skip Go, and windows-latest (2x cost) runs only on
-  # Windows-touching commits or manual workflow_dispatch.
+  # Lightweight path filter on master pushes so Go-only commits skip Flutter
+  # and Flutter-only commits skip Go. Standard runners (ubuntu/macos/windows)
+  # are free on public repos, so Go changes test across Linux, macOS, and
+  # Windows together.
   changes:
     name: detect changes
     runs-on: ubuntu-latest
@@ -29,7 +32,7 @@ jobs:
     outputs:
       go: ${{ steps.filter.outputs.go }}
       flutter: ${{ steps.filter.outputs.flutter }}
-      windows: ${{ steps.filter.outputs.windows }}
+      pbxproj: ${{ steps.filter.outputs.pbxproj }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,7 +44,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "flutter=true" >> "$GITHUB_OUTPUT"
-            echo "windows=true" >> "$GITHUB_OUTPUT"
+            echo "pbxproj=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -55,34 +58,34 @@ jobs:
           echo "Changed files:"
           echo "$files"
 
-          # Safety fallback: if diff is empty (e.g. force-push/initial), run Linux checks.
+          # Safety fallback: if diff is empty (e.g. force-push/initial), run everything.
           if [ -z "$files" ]; then
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "flutter=true" >> "$GITHUB_OUTPUT"
-            echo "windows=false" >> "$GITHUB_OUTPUT"
+            echo "pbxproj=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           go_changed=false
           flutter_changed=false
-          win_changed=false
+          pbxproj_changed=false
 
-          if echo "$files" | grep -qEv '^(flutter|web/app)/' || echo "$files" | grep -qE '^flutter/tool/test_release_ios\.sh$'; then
+          if grep -qEv '^(flutter|web/app)/' <<< "$files" || grep -qE '^flutter/tool/test_release_ios\.sh$' <<< "$files"; then
             go_changed=true
           fi
-          if echo "$files" | grep -qE '^(flutter/|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)'; then
+          if grep -qE '^(flutter/|testdata/(envelopes|contracts)/|\.github/workflows/build\.yml$)' <<< "$files"; then
             flutter_changed=true
           fi
-          if echo "$files" | grep -qE '(_windows\.go$|^internal/(netwin|dial|clientsync|selfupdate|ssh443|sshconfig|skill|usersvc|sysproxy|webproxy)/|^internal/server/(bootstrap|sshconfig|skill|windows_ps1)|^cmd/tunn/|^\.github/workflows/build\.yml$)'; then
-            win_changed=true
+          if grep -qE '(project\.pbxproj$|^\.github/workflows/build\.yml$)' <<< "$files"; then
+            pbxproj_changed=true
           fi
 
           echo "go=$go_changed" >> "$GITHUB_OUTPUT"
           echo "flutter=$flutter_changed" >> "$GITHUB_OUTPUT"
-          echo "windows=$win_changed" >> "$GITHUB_OUTPUT"
+          echo "pbxproj=$pbxproj_changed" >> "$GITHUB_OUTPUT"
 
   test:
-    name: go test
+    name: go test (linux)
     needs: changes
     if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
@@ -108,12 +111,39 @@ jobs:
       - name: release-ios script tests
         run: sh flutter/tool/test_release_ios.sh
 
-  windows:
-    name: windows caller & ps1 test
+  macos:
+    name: go test & xcode lint (macos)
     needs: changes
-    if: needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.go == 'true' || needs.changes.outputs.pbxproj == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: lint Xcode project files
+        run: |
+          plutil -lint flutter/ios/Runner.xcodeproj/project.pbxproj
+          plutil -lint flutter/macos/Runner.xcodeproj/project.pbxproj
+      - uses: actions/setup-go@v7
+        if: needs.changes.outputs.go == 'true'
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet (macos)
+        if: needs.changes.outputs.go == 'true'
+        run: go vet ./...
+      - name: go test -race (macos)
+        if: needs.changes.outputs.go == 'true'
+        run: go test -race ./... -count=1
+      - name: build libtunn.dylib (cgo)
+        if: needs.changes.outputs.go == 'true'
+        run: CGO_ENABLED=1 go build -buildmode=c-shared -o /tmp/libtunn.dylib ./cmd/libtunn
+
+  windows:
+    name: go test & ps1 (windows)
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
