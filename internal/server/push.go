@@ -298,7 +298,13 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	if clearUpdateToken || (startToken != "" && startToken != prevStartToken) {
+	if clearUpdateToken {
+		if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
+			_ = claimer.ReleaseLiveStart(fp)
+		}
+		s.LivePush.ClearSubscriber(roomID, fp)
+		s.Mesh.NotifyLiveChanged(roomID, fp)
+	} else if startToken != "" && startToken != prevStartToken {
 		if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
 			_ = claimer.ReleaseLiveStart(fp)
 		}
