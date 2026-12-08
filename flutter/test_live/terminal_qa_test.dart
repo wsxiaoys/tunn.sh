@@ -42,6 +42,12 @@ const _allScenarios = <String>[
   'path-switch-under-load',
   'peer-relay-failover',
   'linkdown-ctrl-guard-and-reconnect',
+  'throttle-backpressure-ctrl-liveness',
+  'inflight-tab-op-during-roam',
+  'mid-handshake-connect-fault',
+  'dual-client-same-muxer',
+  'relay-server-restart',
+  'tcp-rst-vs-fin-recovery',
   'chaos',
 ];
 
@@ -2977,6 +2983,1010 @@ void main() {
           tcpProfile: (env.netProfile == 'clean' || env.netProfile == 'slow')
               ? env.netProfile
               : null,
+        );
+        if (harness != null) {
+          await harness.close();
+        }
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario W2-1: throttle-backpressure-ctrl-liveness
+  if (selected.contains('throttle-backpressure-ctrl-liveness')) {
+    test('throttle-backpressure-ctrl-liveness', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for throttle-backpressure-ctrl-liveness',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      _QaSessionHarness? harness;
+      String? tabBId;
+      String? tabCId;
+      try {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        // Force relay mode by blackholing UDP before connect.
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all'},
+        );
+
+        harness = await _QaSessionHarness.open(
+          env,
+          scenario: 'throttle-backpressure-ctrl-liveness',
+        );
+        final session = harness.session;
+        final log = harness.log;
+
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.relay,
+          reason:
+              'throttle-backpressure-ctrl-liveness must start on relay when UDP is blackholed',
+        );
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+
+        final tabAId = (session.activeTab ?? session.tabs.first).id;
+
+        // Open a temp tab (tabB) to absorb the ~64 KiB stream.
+        expect(
+          await session.newTab(),
+          isTrue,
+          reason: 'initial temp tabB creation must succeed',
+        );
+        await _waitUntil(
+          () =>
+              session.tabs.length == 2 &&
+              session.activeTab != null &&
+              session.activeTab!.id != tabAId &&
+              !TerminalSessionController.isPendingTabId(session.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: 'temp tabB settled before throttle',
+        );
+        tabBId = session.activeTab!.id;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+
+        // Apply 32 KiB/s per-direction TCP throttle.
+        final impairResp = await _postFaultJson(
+          env.faultCtrlUrl,
+          '/impair',
+          <String, Object?>{'rate_bps': 32768},
+        );
+        log.log(
+          'step',
+          '[throttle-backpressure-ctrl-liveness] enabled rate_bps=32768 resp=$impairResp',
+          extra: {
+            'scenario': 'throttle-backpressure-ctrl-liveness',
+            'impair': impairResp,
+          },
+        );
+
+        // Stream ~64 KiB of PTY output (1024 lines * 64 bytes = 65536 bytes).
+        final preStreamEventIdx = log.events.length;
+        session.sendText(
+          'seq 1 1024 | awk \'{printf "%063d\\n", \$1}\' && '
+          '${_echoMarker('THROTTLE_STREAM_DONE')}',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+
+        // Concurrently issue refreshState() and newTab() while the 64 KiB
+        // PTY burst is saturating the 32 KiB/s throttled relay link.
+        session.refreshState();
+        final createdC = await session.newTab();
+        expect(
+          createdC,
+          isTrue,
+          reason: 'newTab() during 32 KiB/s backpressure must succeed',
+        );
+
+        await _waitUntil(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tabs.length == 3 &&
+                  session.activeTab != null &&
+                  session.activeTab!.id != tabAId &&
+                  session.activeTab!.id != tabBId &&
+                  !TerminalSessionController.isPendingTabId(
+                    session.activeTab!.id,
+                  )),
+          timeout: const Duration(seconds: 25),
+          description: 'tabC settled under 32 KiB/s backpressure',
+        );
+        tabCId = session.activeTab!.id;
+
+        // Verify at least one ctrl_req(op=state, ok=true) succeeded during throttle.
+        await _waitUntil(
+          () => log.events.skip(preStreamEventIdx).any(
+                (e) =>
+                    e.kind == 'ctrl_req' &&
+                    e.fields['op'] == 'state' &&
+                    e.fields['ok'] == true,
+              ),
+          timeout: const Duration(seconds: 15),
+          description: 'ctrl_req(state, ok=true) during 32 KiB/s throttle',
+        );
+
+        // Switch back to tabA and verify interactive echo is intact.
+        expect(
+          await session.selectTab(tabAId),
+          isTrue,
+          reason: 'selectTab(tabA) under throttle must succeed',
+        );
+        await _waitUntil(
+          () => session.activeTab?.id == tabAId,
+          timeout: const Duration(seconds: 15),
+          description: 'switched back to tabA under throttle',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+
+        session.sendText(_echoMarker('THROTTLE_END_OK'));
+        await _waitUntil(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(activeScreenText(session.terminal), 'THROTTLE_END_OK'),
+          timeout: const Duration(seconds: 25),
+          description: 'THROTTLE_END_OK on tabA after backpressure',
+        );
+        log.dumpVt('w2_throttle_end', session.terminal);
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[throttle-backpressure-ctrl-liveness] tabs=${session.tabs.length} '
+              'disconnectCount=${harness.disconnectCount} '
+              'isCtrlDegraded=${session.isCtrlDegraded}',
+          extra: {
+            'scenario': 'throttle-backpressure-ctrl-liveness',
+            'tab_count': session.tabs.length,
+            'disconnect_count': harness.disconnectCount,
+            'is_ctrl_degraded': session.isCtrlDegraded,
+          },
+        );
+
+        expect(harness.disconnectCount, 0);
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(screen, 'THROTTLE_END_OK'),
+          isTrue,
+          reason: 'THROTTLE_END_OK must appear intact on tabA',
+        );
+      } on Object catch (err) {
+        if (harness != null) {
+          harness.log.dumpVt(
+            'FAIL_throttle-backpressure-ctrl-liveness',
+            harness.session.terminal,
+          );
+          harness.log.log(
+            'assert_fail',
+            '[throttle-backpressure-ctrl-liveness] $err',
+            extra: {'scenario': 'throttle-backpressure-ctrl-liveness'},
+          );
+        }
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        if (harness != null) {
+          await harness.cleanupTabIfPresent(tabCId);
+          await harness.cleanupTabIfPresent(tabBId);
+          await harness.close();
+        }
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario W2-2: inflight-tab-op-during-roam
+  if (selected.contains('inflight-tab-op-during-roam')) {
+    test('inflight-tab-op-during-roam', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for inflight-tab-op-during-roam',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      _QaSessionHarness? harness;
+      String? tabBId;
+      try {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+
+        harness = await _QaSessionHarness.open(
+          env,
+          scenario: 'inflight-tab-op-during-roam',
+        );
+        final session = harness.session;
+        final log = harness.log;
+
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.direct,
+          reason: 'inflight-tab-op-during-roam must start on direct',
+        );
+        final tabAId = (session.activeTab ?? session.tabs.first).id;
+
+        // Phase 1: Fire newTab() and immediately inject UDP existing_flows
+        // blackhole + probeLink() while the RPC is in flight.
+        log.log(
+          'step',
+          '[inflight-tab-op-during-roam] firing newTab() + UDP existing_flows blackhole + probeLink()',
+          extra: {'scenario': 'inflight-tab-op-during-roam'},
+        );
+        final newTabFuture = session.newTab();
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'existing_flows', 'duration_ms': 15000},
+        );
+        session.probeLink();
+        final created = await newTabFuture;
+        log.log(
+          'step',
+          '[inflight-tab-op-during-roam] newTab() returned $created tabs=${session.tabs.length} route=${session.tunnelRoute?.kind}',
+          extra: {
+            'scenario': 'inflight-tab-op-during-roam',
+            'created': created,
+            'tab_count': session.tabs.length,
+            'route': session.tunnelRoute?.kind,
+          },
+        );
+
+        await _waitUntil(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tabs.length == 2 &&
+                  session.activeTab != null &&
+                  session.tabs.every(
+                    (t) => !TerminalSessionController.isPendingTabId(t.id),
+                  )),
+          timeout: const Duration(seconds: 20),
+          description: 'settled 2 non-pending tabs after in-flight newTab during UDP roam',
+        );
+        tabBId = session.tabs.firstWhere((t) => t.id != tabAId).id;
+        expect(harness.disconnectCount, 0);
+        expect(session.isConnected, isTrue);
+        expect(session.tabs.length, 2);
+
+        // Phase 2: Fire selectTab(tabA) and immediately inject UDP all
+        // blackhole + probeLink() to force failover to relay mid-RPC.
+        log.log(
+          'step',
+          '[inflight-tab-op-during-roam] firing selectTab($tabAId) + UDP all blackhole + probeLink()',
+          extra: {'scenario': 'inflight-tab-op-during-roam', 'tab_a': tabAId},
+        );
+        final selectFuture = session.selectTab(tabAId);
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all'},
+        );
+        session.probeLink();
+        await selectFuture;
+
+        await _waitUntil(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tunnelRoute?.kind == TunnelRouteKind.relay &&
+                  session.activeTab?.id == tabAId &&
+                  !session.isCtrlDegraded &&
+                  session.tabs.every(
+                    (t) => !TerminalSessionController.isPendingTabId(t.id),
+                  )),
+          timeout: const Duration(seconds: 25),
+          description: 'failover to relay with settled active tabA',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+
+        session.sendText(_echoMarker('INFLIGHT_TAB_OK'));
+        await _waitUntil(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              _vtHasMarker(activeScreenText(session.terminal), 'INFLIGHT_TAB_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'INFLIGHT_TAB_OK on tabA after relay failover',
+        );
+        log.dumpVt('w2_inflight_tab_ok', session.terminal);
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[inflight-tab-op-during-roam] route=${session.tunnelRoute?.kind} '
+              'active=${session.activeTab?.id} tabs=${session.tabs.length} '
+              'disconnectCount=${harness.disconnectCount}',
+          extra: {
+            'scenario': 'inflight-tab-op-during-roam',
+            'route': session.tunnelRoute?.kind,
+            'active_tab': session.activeTab?.id,
+            'tab_count': session.tabs.length,
+            'disconnect_count': harness.disconnectCount,
+          },
+        );
+
+        expect(harness.disconnectCount, 0);
+        expect(session.isConnected, isTrue);
+        expect(session.tunnelRoute?.kind, TunnelRouteKind.relay);
+        expect(session.activeTab?.id, tabAId);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(screen, 'INFLIGHT_TAB_OK'),
+          isTrue,
+          reason: 'INFLIGHT_TAB_OK must appear in active conduit_vt screen',
+        );
+      } on Object catch (err) {
+        if (harness != null) {
+          harness.log.dumpVt(
+            'FAIL_inflight-tab-op-during-roam',
+            harness.session.terminal,
+          );
+          harness.log.log(
+            'assert_fail',
+            '[inflight-tab-op-during-roam] $err',
+            extra: {'scenario': 'inflight-tab-op-during-roam'},
+          );
+        }
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        if (harness != null) {
+          await harness.cleanupTabIfPresent(tabBId);
+          await harness.close();
+        }
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario W2-3: mid-handshake-connect-fault
+  if (selected.contains('mid-handshake-connect-fault')) {
+    test('mid-handshake-connect-fault', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for mid-handshake-connect-fault',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      _QaSessionHarness? harness;
+      try {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+
+        // Inject a 1.5s TCP + UDP blackout BEFORE calling open().
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/profile',
+          <String, Object?>{'profile': 'blackhole', 'duration_ms': 1500},
+        );
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all', 'duration_ms': 1500},
+        );
+
+        harness = await _QaSessionHarness.open(
+          env,
+          scenario: 'mid-handshake-connect-fault',
+          maxAutoReconnectAttempts: 3,
+        );
+        final session = harness.session;
+        final log = harness.log;
+
+        // Ensure base slow impairment is restored if running under slow net.
+        if (baseProfile == 'slow') {
+          await _bestEffortResetFaults(
+            env.faultCtrlUrl,
+            tcpProfile: baseProfile,
+            restoreSlowUdp: true,
+          );
+        }
+
+        session.sendText(_echoMarker('MID_HANDSHAKE_OK'));
+        await _waitUntil(
+          () =>
+              !session.isConnected ||
+              _vtHasMarker(activeScreenText(session.terminal), 'MID_HANDSHAKE_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'MID_HANDSHAKE_OK after mid-handshake connect fault',
+        );
+        log.dumpVt('w2_mid_handshake_ok', session.terminal);
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[mid-handshake-connect-fault] route=${session.tunnelRoute?.kind} '
+              'isConnected=${session.isConnected} '
+              'isCtrlDegraded=${session.isCtrlDegraded}',
+          extra: {
+            'scenario': 'mid-handshake-connect-fault',
+            'route': session.tunnelRoute?.kind,
+            'is_connected': session.isConnected,
+            'is_ctrl_degraded': session.isCtrlDegraded,
+          },
+        );
+
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(screen, 'MID_HANDSHAKE_OK'),
+          isTrue,
+          reason: 'MID_HANDSHAKE_OK must appear in conduit_vt after recovery',
+        );
+      } on Object catch (err) {
+        if (harness != null) {
+          harness.log.dumpVt(
+            'FAIL_mid-handshake-connect-fault',
+            harness.session.terminal,
+          );
+          harness.log.log(
+            'assert_fail',
+            '[mid-handshake-connect-fault] $err',
+            extra: {'scenario': 'mid-handshake-connect-fault'},
+          );
+        }
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        if (harness != null) {
+          await harness.close();
+        }
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario W2-4: dual-client-same-muxer
+  if (selected.contains('dual-client-same-muxer')) {
+    test('dual-client-same-muxer', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for dual-client-same-muxer',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      _QaSessionHarness? harnessA;
+      _QaSessionHarness? harnessB;
+      String? tabBId;
+      try {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+
+        // Open TWO TerminalSessionController instances concurrently to the SAME
+        // qa-node and SAME muxer.
+        final openA = _QaSessionHarness.open(
+          env,
+          scenario: 'dual-client-same-muxer-A',
+        );
+        final openB = _QaSessionHarness.open(
+          env,
+          scenario: 'dual-client-same-muxer-B',
+        );
+        final results = await Future.wait<_QaSessionHarness>([openA, openB]);
+        harnessA = results[0];
+        harnessB = results[1];
+        final sessionA = harnessA.session;
+        final sessionB = harnessB.session;
+        final log = harnessA.log;
+
+        final tabAId = (sessionA.activeTab ?? sessionA.tabs.first).id;
+
+        // harnessA creates a new tab and echoes a marker.
+        expect(
+          await sessionA.newTab(),
+          isTrue,
+          reason: 'harnessA.newTab() must succeed',
+        );
+        await _waitUntil(
+          () =>
+              sessionA.tabs.length == 2 &&
+              sessionA.activeTab != null &&
+              sessionA.activeTab!.id != tabAId &&
+              !TerminalSessionController.isPendingTabId(sessionA.activeTab!.id),
+          timeout: const Duration(seconds: 15),
+          description: 'harnessA tabB settled',
+        );
+        tabBId = sessionA.activeTab!.id;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+
+        sessionA.sendText(_echoMarker('DUAL_A_TAB2_OK'));
+        await _waitUntil(
+          () => _vtHasMarker(activeScreenText(sessionA.terminal), 'DUAL_A_TAB2_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'DUAL_A_TAB2_OK on harnessA',
+        );
+
+        // harnessB must converge to tab count == 2.
+        await _waitUntil(
+          () =>
+              sessionB.tabs.length == 2 &&
+              sessionB.tabs.any((t) => t.id == tabBId),
+          timeout: const Duration(seconds: 15),
+          description: 'harnessB converged to 2 tabs',
+        );
+
+        // Inject a UDP roam on qa-node and verify BOTH clients stay connected
+        // and interactive.
+        log.log(
+          'step',
+          '[dual-client-same-muxer] injecting UDP existing_flows roam',
+          extra: {'scenario': 'dual-client-same-muxer'},
+        );
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'existing_flows', 'duration_ms': 15000},
+        );
+        sessionA.probeLink();
+        sessionB.probeLink();
+
+        await _waitUntil(
+          () =>
+              harnessA!.disconnectCount > 0 ||
+              harnessB!.disconnectCount > 0 ||
+              (sessionA.isConnected &&
+                  sessionB.isConnected &&
+                  !(sessionA.tunnelRoute?.linkDown ?? false) &&
+                  !(sessionB.tunnelRoute?.linkDown ?? false) &&
+                  !sessionA.isCtrlDegraded &&
+                  !sessionB.isCtrlDegraded),
+          timeout: const Duration(seconds: 20),
+          description: 'both dual clients recovered after UDP roam',
+        );
+
+        sessionA.sendText(_echoMarker('DUAL_A_ROAM_OK'));
+        await _waitUntil(
+          () =>
+              harnessA!.disconnectCount > 0 ||
+              !sessionA.isConnected ||
+              _vtHasMarker(activeScreenText(sessionA.terminal), 'DUAL_A_ROAM_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'DUAL_A_ROAM_OK on harnessA',
+        );
+
+        sessionB.sendText(_echoMarker('DUAL_B_ROAM_OK'));
+        await _waitUntil(
+          () =>
+              harnessB!.disconnectCount > 0 ||
+              !sessionB.isConnected ||
+              _vtHasMarker(activeScreenText(sessionB.terminal), 'DUAL_B_ROAM_OK'),
+          timeout: const Duration(seconds: 15),
+          description: 'DUAL_B_ROAM_OK on harnessB',
+        );
+
+        log.log(
+          'summary',
+          '[dual-client-same-muxer] A(route=${sessionA.tunnelRoute?.kind}, '
+              'disconnects=${harnessA.disconnectCount}, tabs=${sessionA.tabs.length}) '
+              'B(route=${sessionB.tunnelRoute?.kind}, '
+              'disconnects=${harnessB.disconnectCount}, tabs=${sessionB.tabs.length})',
+          extra: {
+            'scenario': 'dual-client-same-muxer',
+            'a_route': sessionA.tunnelRoute?.kind,
+            'b_route': sessionB.tunnelRoute?.kind,
+            'a_disconnects': harnessA.disconnectCount,
+            'b_disconnects': harnessB.disconnectCount,
+          },
+        );
+
+        expect(harnessA.disconnectCount, 0);
+        expect(harnessB.disconnectCount, 0);
+        expect(sessionA.isConnected, isTrue);
+        expect(sessionB.isConnected, isTrue);
+        expect(sessionA.isCtrlDegraded, isFalse);
+        expect(sessionB.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(activeScreenText(sessionA.terminal), 'DUAL_A_ROAM_OK'),
+          isTrue,
+        );
+        expect(
+          _vtHasMarker(activeScreenText(sessionB.terminal), 'DUAL_B_ROAM_OK'),
+          isTrue,
+        );
+      } on Object catch (err) {
+        if (harnessA != null) {
+          harnessA.log.dumpVt(
+            'FAIL_dual-client-same-muxer_A',
+            harnessA.session.terminal,
+          );
+          harnessA.log.log(
+            'assert_fail',
+            '[dual-client-same-muxer] $err',
+            extra: {'scenario': 'dual-client-same-muxer'},
+          );
+        }
+        if (harnessB != null) {
+          harnessB.log.dumpVt(
+            'FAIL_dual-client-same-muxer_B',
+            harnessB.session.terminal,
+          );
+        }
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        if (harnessA != null) {
+          await harnessA.cleanupTabIfPresent(tabBId);
+          await harnessA.close();
+        }
+        if (harnessB != null) {
+          await harnessB.close();
+        }
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario W2-5: relay-server-restart
+  if (selected.contains('relay-server-restart')) {
+    test('relay-server-restart', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for relay-server-restart',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      _QaSessionHarness? harnessDirect;
+      _QaSessionHarness? harnessRelay;
+      try {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+
+        // Phase A (Direct): open on direct, restart relay, verify live Direct
+        // session is completely unaffected.
+        harnessDirect = await _QaSessionHarness.open(
+          env,
+          scenario: 'relay-server-restart-direct',
+        );
+        final directSession = harnessDirect.session;
+        final directLog = harnessDirect.log;
+
+        expect(
+          directSession.tunnelRoute?.kind,
+          TunnelRouteKind.direct,
+          reason: 'relay-server-restart Phase A must start on direct',
+        );
+
+        directLog.log(
+          'step',
+          '[relay-server-restart] Phase A: POST /relay/restart while on direct',
+          extra: {'scenario': 'relay-server-restart', 'phase': 'direct'},
+        );
+        final restartRespA = await _postFaultJson(
+          env.faultCtrlUrl,
+          '/relay/restart',
+        );
+        expect(restartRespA['restarted'], isTrue);
+
+        directSession.sendText(_echoMarker('RELAY_RESTART_DIRECT_OK'));
+        await _waitUntil(
+          () =>
+              harnessDirect!.disconnectCount > 0 ||
+              !directSession.isConnected ||
+              _vtHasMarker(
+                activeScreenText(directSession.terminal),
+                'RELAY_RESTART_DIRECT_OK',
+              ),
+          timeout: const Duration(seconds: 15),
+          description: 'RELAY_RESTART_DIRECT_OK after relay restart',
+        );
+        directLog.dumpVt('w2_relay_restart_direct', directSession.terminal);
+
+        expect(harnessDirect.disconnectCount, 0);
+        expect(directSession.isConnected, isTrue);
+        expect(directSession.tunnelRoute?.kind, TunnelRouteKind.direct);
+        expect(
+          _vtHasMarker(
+            activeScreenText(directSession.terminal),
+            'RELAY_RESTART_DIRECT_OK',
+          ),
+          isTrue,
+        );
+
+        await harnessDirect.close();
+        harnessDirect = null;
+
+        // Phase B (Relay): blackhole UDP so session rides relay, restart relay,
+        // verify Relay session recovers cleanly.
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all'},
+        );
+        harnessRelay = await _QaSessionHarness.open(
+          env,
+          scenario: 'relay-server-restart-relay',
+        );
+        final relaySession = harnessRelay.session;
+        final relayLog = harnessRelay.log;
+
+        expect(
+          relaySession.tunnelRoute?.kind,
+          TunnelRouteKind.relay,
+          reason: 'relay-server-restart Phase B must start on relay',
+        );
+
+        relayLog.log(
+          'step',
+          '[relay-server-restart] Phase B: POST /relay/restart while on relay',
+          extra: {'scenario': 'relay-server-restart', 'phase': 'relay'},
+        );
+        final restartRespB = await _postFaultJson(
+          env.faultCtrlUrl,
+          '/relay/restart',
+        );
+        expect(restartRespB['restarted'], isTrue);
+
+        await _waitUntil(
+          () =>
+              harnessRelay!.disconnectCount > 0 ||
+              !relaySession.isConnected ||
+              (relaySession.isConnected &&
+                  !(relaySession.tunnelRoute?.linkDown ?? false) &&
+                  !relaySession.isCtrlDegraded),
+          timeout: const Duration(seconds: 25),
+          description: 'relay session recovered after POST /relay/restart',
+        );
+
+        final postRestartIdx = relayLog.events.length;
+        relaySession.refreshState();
+        relaySession.sendText(_echoMarker('RELAY_RESTART_RELAY_OK'));
+        await _waitUntil(
+          () =>
+              harnessRelay!.disconnectCount > 0 ||
+              !relaySession.isConnected ||
+              (_vtHasMarker(
+                    activeScreenText(relaySession.terminal),
+                    'RELAY_RESTART_RELAY_OK',
+                  ) &&
+                  !relaySession.isCtrlDegraded &&
+                  relayLog.events.skip(postRestartIdx).any(
+                        (e) =>
+                            e.kind == 'ctrl_req' &&
+                            e.fields['op'] == 'state' &&
+                            e.fields['ok'] == true,
+                      )),
+          timeout: const Duration(seconds: 20),
+          description:
+              'RELAY_RESTART_RELAY_OK and post-restart ctrl_req(state, ok=true) after relay restart',
+        );
+        relayLog.dumpVt('w2_relay_restart_relay', relaySession.terminal);
+
+        relayLog.log(
+          'summary',
+          '[relay-server-restart] Phase B recovered route=${relaySession.tunnelRoute?.kind} '
+              'disconnectCount=${harnessRelay.disconnectCount} '
+              'isCtrlDegraded=${relaySession.isCtrlDegraded}',
+          extra: {
+            'scenario': 'relay-server-restart',
+            'route': relaySession.tunnelRoute?.kind,
+            'disconnect_count': harnessRelay.disconnectCount,
+            'is_ctrl_degraded': relaySession.isCtrlDegraded,
+          },
+        );
+
+        expect(harnessRelay.disconnectCount, 0);
+        expect(relaySession.isConnected, isTrue);
+        expect(relaySession.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(
+            activeScreenText(relaySession.terminal),
+            'RELAY_RESTART_RELAY_OK',
+          ),
+          isTrue,
+        );
+      } on Object catch (err) {
+        if (harnessDirect != null) {
+          harnessDirect.log.dumpVt(
+            'FAIL_relay-server-restart_direct',
+            harnessDirect.session.terminal,
+          );
+          harnessDirect.log.log(
+            'assert_fail',
+            '[relay-server-restart] $err',
+            extra: {'scenario': 'relay-server-restart', 'phase': 'direct'},
+          );
+        }
+        if (harnessRelay != null) {
+          harnessRelay.log.dumpVt(
+            'FAIL_relay-server-restart_relay',
+            harnessRelay.session.terminal,
+          );
+          harnessRelay.log.log(
+            'assert_fail',
+            '[relay-server-restart] $err',
+            extra: {'scenario': 'relay-server-restart', 'phase': 'relay'},
+          );
+        }
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        if (harnessDirect != null) {
+          await harnessDirect.close();
+        }
+        if (harnessRelay != null) {
+          await harnessRelay.close();
+        }
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario W2-6: tcp-rst-vs-fin-recovery
+  if (selected.contains('tcp-rst-vs-fin-recovery')) {
+    test('tcp-rst-vs-fin-recovery', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for tcp-rst-vs-fin-recovery',
+      );
+      final baseProfile = _baseNetProfile(env.netProfile);
+      _QaSessionHarness? harness;
+      try {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
+        );
+        // Force session onto relay.
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all'},
+        );
+
+        harness = await _QaSessionHarness.open(
+          env,
+          scenario: 'tcp-rst-vs-fin-recovery',
+        );
+        final session = harness.session;
+        final log = harness.log;
+
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.relay,
+          reason: 'tcp-rst-vs-fin-recovery must start on relay',
+        );
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+
+        // Inject an immediate TCP RST via POST /drop {"rst": true}.
+        final dropResp = await _postFaultJson(
+          env.faultCtrlUrl,
+          '/drop',
+          <String, Object?>{'rst': true},
+        );
+        log.log(
+          'step',
+          '[tcp-rst-vs-fin-recovery] injected TCP RST drop resp=$dropResp',
+          extra: {
+            'scenario': 'tcp-rst-vs-fin-recovery',
+            'drop_resp': dropResp,
+          },
+        );
+        expect(
+          (dropResp['dropped'] as num?)?.toInt() ?? 0,
+          greaterThanOrEqualTo(1),
+          reason: 'POST /drop {"rst": true} must drop at least 1 live TCP conn',
+        );
+        expect(dropResp['rst'], isTrue);
+
+        // Give transparent resume + RelayPool time to retire the reset socket
+        // and recover cleanly.
+        await _waitUntil(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.isConnected &&
+                  !(session.tunnelRoute?.linkDown ?? false) &&
+                  !session.isCtrlDegraded),
+          timeout: const Duration(seconds: 20),
+          description: 'session recovered after TCP RST',
+        );
+
+        final postRstIdx = log.events.length;
+        session.refreshState();
+        session.sendText(_echoMarker('TCP_RST_RECOVERED_OK'));
+        await _waitUntil(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (_vtHasMarker(
+                    activeScreenText(session.terminal),
+                    'TCP_RST_RECOVERED_OK',
+                  ) &&
+                  !session.isCtrlDegraded &&
+                  log.events.skip(postRstIdx).any(
+                        (e) =>
+                            e.kind == 'ctrl_req' &&
+                            e.fields['op'] == 'state' &&
+                            e.fields['ok'] == true,
+                      )),
+          timeout: const Duration(seconds: 20),
+          description: 'TCP_RST_RECOVERED_OK and ctrl_req(state, ok=true) after TCP RST',
+        );
+        log.dumpVt('w2_tcp_rst_recovered', session.terminal);
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[tcp-rst-vs-fin-recovery] route=${session.tunnelRoute?.kind} '
+              'disconnectCount=${harness.disconnectCount} '
+              'isCtrlDegraded=${session.isCtrlDegraded}',
+          extra: {
+            'scenario': 'tcp-rst-vs-fin-recovery',
+            'route': session.tunnelRoute?.kind,
+            'disconnect_count': harness.disconnectCount,
+            'is_ctrl_degraded': session.isCtrlDegraded,
+          },
+        );
+
+        expect(harness.disconnectCount, 0);
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(screen, 'TCP_RST_RECOVERED_OK'),
+          isTrue,
+          reason: 'TCP_RST_RECOVERED_OK must appear in active conduit_vt screen',
+        );
+      } on Object catch (err) {
+        if (harness != null) {
+          harness.log.dumpVt(
+            'FAIL_tcp-rst-vs-fin-recovery',
+            harness.session.terminal,
+          );
+          harness.log.log(
+            'assert_fail',
+            '[tcp-rst-vs-fin-recovery] $err',
+            extra: {'scenario': 'tcp-rst-vs-fin-recovery'},
+          );
+        }
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: baseProfile,
+          restoreSlowUdp: baseProfile == 'slow',
         );
         if (harness != null) {
           await harness.close();
