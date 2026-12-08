@@ -55,6 +55,10 @@ class TerminalSessionIoBridge {
   Timer? _resizeTimer;
   int _pendingColumns = 0;
   int _pendingRows = 0;
+  int? _lastSentColumns;
+  int? _lastSentRows;
+  int? _lastSentPixelWidth;
+  int? _lastSentPixelHeight;
   bool _pendingSilentReconnectReset = false;
   bool _resetOnFirstStdout = false;
   bool _wrotePreambleChunk = false;
@@ -131,6 +135,7 @@ class TerminalSessionIoBridge {
     _outputFilter.reset();
     terminal.resetParser();
     disarmSilentReconnectReset();
+    _clearLastSentResize();
   }
 
   void onSessionConnected(
@@ -154,7 +159,8 @@ class TerminalSessionIoBridge {
         '${terminal.viewWidth}x${terminal.viewHeight}',
       );
     }
-    session.resize(
+    _sendResize(
+      session,
       terminal.viewWidth,
       terminal.viewHeight,
       _pixelWidth,
@@ -163,24 +169,64 @@ class TerminalSessionIoBridge {
   }
 
   void forceResize() {
-    if (_getSession() == null || !_isConnected()) {
+    final session = _getSession();
+    if (session == null || !_isConnected()) {
       return;
     }
     _pendingColumns = terminal.viewWidth;
     _pendingRows = terminal.viewHeight;
     _resizeTimer?.cancel();
-    flushResize();
+    _sendResize(
+      session,
+      _pendingColumns,
+      _pendingRows,
+      _pixelWidth,
+      _pixelHeight,
+    );
   }
 
   void flushResize() {
     final session = _getSession();
     if (session == null) return;
+    if (_pendingColumns == _lastSentColumns &&
+        _pendingRows == _lastSentRows &&
+        _pixelWidth == _lastSentPixelWidth &&
+        _pixelHeight == _lastSentPixelHeight) {
+      return;
+    }
     if (kDebugMode) {
       debugPrint(
         '[term $hostName] -> server ${_pendingColumns}x$_pendingRows',
       );
     }
-    session.resize(_pendingColumns, _pendingRows, _pixelWidth, _pixelHeight);
+    _sendResize(
+      session,
+      _pendingColumns,
+      _pendingRows,
+      _pixelWidth,
+      _pixelHeight,
+    );
+  }
+
+  void _sendResize(
+    SshTerminalSession session,
+    int columns,
+    int rows,
+    int pixelWidth,
+    int pixelHeight,
+  ) {
+    _lastSentColumns = columns;
+    _lastSentRows = rows;
+    _lastSentPixelWidth = pixelWidth;
+    _lastSentPixelHeight = pixelHeight;
+    session.resize(columns, rows, pixelWidth, pixelHeight);
+  }
+
+  void _clearLastSentResize() {
+    _lastSentColumns = null;
+    _lastSentRows = null;
+    _lastSentPixelWidth = null;
+    _lastSentPixelHeight = null;
   }
 
   void cancelPendingResize() {
@@ -311,5 +357,6 @@ class TerminalSessionIoBridge {
   void dispose() {
     disarmSilentReconnectReset();
     cancelPendingResize();
+    terminal.resetParser();
   }
 }

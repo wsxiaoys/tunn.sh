@@ -484,6 +484,16 @@ class _TerminalDebuggerHandler implements EscapeHandler {
     onCommand('setUnknownDecMode($mode, $enabled)', error: true);
   }
 
+  @override
+  void requestMode(int mode) {
+    onCommand('requestMode($mode)');
+  }
+
+  @override
+  void requestDecMode(int mode) {
+    onCommand('requestDecMode($mode)');
+  }
+
   /* Select Graphic Rendition (SGR) */
 
   @override

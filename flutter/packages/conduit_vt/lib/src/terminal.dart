@@ -1,3 +1,4 @@
+import 'dart:async' show Timer;
 import 'dart:math' show max;
 import 'dart:ui' show Color;
 
@@ -80,6 +81,10 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   /// [Buffer.defaultWordSeparators] will be used.
   final Set<int>? wordSeparators;
 
+  /// Safety timeout for DEC Mode 2026 synchronized output blocks so a program
+  /// that opens `?2026h` without closing `?2026l` cannot freeze the viewport.
+  final Duration syncOutputTimeout;
+
   Terminal({
     this.maxLines = 1000,
     this.onBell,
@@ -93,6 +98,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     this.onPrivateOSC,
     this.reflowEnabled = true,
     this.wordSeparators,
+    this.syncOutputTimeout = const Duration(milliseconds: 200),
   });
 
   late final _parser = EscapeParser(this);
@@ -160,6 +166,14 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   static const _maxSynchronizedOutputBytes = 256 * 1024;
 
+  static final _syncStartPattern = RegExp(
+    r'\x1b\[\?(?:\d+;)*2026(?:;\d+)*h',
+  );
+
+  static final _syncEndPattern = RegExp(
+    r'\x1b\[\?(?:\d+;)*2026(?:;\d+)*l|\x1bc',
+  );
+
   bool _bracketedPasteMode = false;
 
   bool _synchronizedOutputMode = false;
@@ -167,6 +181,10 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   bool _syncDirty = false;
 
   int _syncBufferedBytes = 0;
+
+  final StringBuffer _syncBuffer = StringBuffer();
+
+  Timer? _syncTimeoutTimer;
 
   bool _inWrite = false;
 
@@ -256,39 +274,170 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   bool reflowEnabled;
 
-  /// Drops any buffered incomplete escape sequence in the VT parser queue.
+  /// Drops any buffered incomplete escape sequence in the VT parser queue and
+  /// cancels any pending synchronized-output buffer/timer.
   ///
   /// Call this at transport boundaries (e.g. before a new SSH connection starts
-  /// streaming) so a dropped session that ended mid-OSC or mid-CSI cannot
-  /// swallow or corrupt output from the replacement session.
-  void resetParser() => _parser.reset();
+  /// streaming) or on session teardown so a dropped session that ended mid-OSC,
+  /// mid-CSI, or mid-sync-frame cannot swallow or corrupt output from the
+  /// replacement session or leak timers.
+  void resetParser() {
+    _cancelSyncTimeout();
+    _syncBuffer.clear();
+    _synchronizedOutputMode = false;
+    _syncDirty = false;
+    _syncBufferedBytes = 0;
+    _parser.reset();
+  }
 
   /// Writes the data from the underlying program to the terminal. Calling this
   /// updates the states of the terminal and emits events such as [onBell] or
   /// [onTitleChange] when the escape sequences in [data] request it.
   void write(String data) {
+    if (data.isEmpty) {
+      return;
+    }
+
+    if (_synchronizedOutputMode) {
+      final prevLen = _syncBuffer.length;
+      _syncBuffer.write(data);
+      _syncBufferedBytes = _syncBuffer.length;
+      final scanStart = max(0, prevLen - 32);
+      final buffered = _syncBuffer.toString();
+      final hasEnd = _syncEndPattern.hasMatch(buffered.substring(scanStart));
+      if (!hasEnd && _syncBufferedBytes <= _maxSynchronizedOutputBytes) {
+        return;
+      }
+      _cancelSyncTimeout();
+      _syncBuffer.clear();
+      _syncBufferedBytes = 0;
+      _synchronizedOutputMode = false;
+      if (!hasEnd) {
+        // Exceeded byte cap without seeing `?2026l`: flush everything now.
+        _parseDirect(buffered);
+        _synchronizedOutputMode = false;
+        _syncDirty = false;
+        notifyListeners();
+        return;
+      }
+      _writeUnlocked(buffered);
+      return;
+    }
+
+    _writeUnlocked(data);
+  }
+
+  void _writeUnlocked(String data) {
+    final openSyncStart = _findUnclosedSyncStart(data);
+    if (openSyncStart != null) {
+      if (openSyncStart > 0) {
+        _parseDirect(data.substring(0, openSyncStart));
+        _synchronizedOutputMode = false;
+        _syncDirty = false;
+        notifyListeners();
+      }
+      final tail = data.substring(openSyncStart);
+      if (tail.length > _maxSynchronizedOutputBytes) {
+        _parseDirect(tail);
+        _synchronizedOutputMode = false;
+        _syncDirty = false;
+        notifyListeners();
+        return;
+      }
+      _synchronizedOutputMode = true;
+      _syncDirty = true;
+      _syncBuffer.write(tail);
+      _syncBufferedBytes = _syncBuffer.length;
+      _armSyncTimeout();
+      return;
+    }
+
+    _parseDirect(data);
+
+    if (_synchronizedOutputMode) {
+      // A split `?2026h` completed inside `_parser` across chunk boundaries.
+      _syncDirty = true;
+      _syncBufferedBytes += data.length;
+      if (_syncBufferedBytes > _maxSynchronizedOutputBytes) {
+        _cancelSyncTimeout();
+        _synchronizedOutputMode = false;
+        _syncDirty = false;
+        _syncBufferedBytes = 0;
+        notifyListeners();
+      } else {
+        _armSyncTimeout();
+      }
+      return;
+    }
+
+    _cancelSyncTimeout();
+    _syncDirty = false;
+    _syncBufferedBytes = 0;
+    notifyListeners();
+  }
+
+  void _parseDirect(String data) {
     _inWrite = true;
     try {
       _parser.write(data);
     } finally {
       _inWrite = false;
     }
+  }
 
-    if (_synchronizedOutputMode) {
-      _syncDirty = true;
-      _syncBufferedBytes += data.length;
-      if (_syncBufferedBytes > _maxSynchronizedOutputBytes) {
-        _synchronizedOutputMode = false;
-        _syncDirty = false;
-        _syncBufferedBytes = 0;
-        notifyListeners();
+  /// Returns the index in [data] of an unclosed `?2026h` synchronized-output
+  /// opener, or `null` if [data] contains no opener or every opener is closed
+  /// by a subsequent `?2026l` / `ESC c` within [data].
+  int? _findUnclosedSyncStart(String data) {
+    if (!data.contains('\x1b[?')) {
+      return null;
+    }
+    var pos = 0;
+    while (pos < data.length) {
+      final start = _syncStartPattern.firstMatch(data.substring(pos));
+      if (start == null) {
+        return null;
       }
+      final absStart = pos + start.start;
+      final afterStart = pos + start.end;
+      final end = _syncEndPattern.firstMatch(data.substring(afterStart));
+      if (end == null) {
+        return absStart;
+      }
+      pos = afterStart + end.end;
+    }
+    return null;
+  }
+
+  void _armSyncTimeout() {
+    if (_syncTimeoutTimer != null || syncOutputTimeout <= Duration.zero) {
       return;
     }
+    _syncTimeoutTimer = Timer(syncOutputTimeout, _flushSyncTimeout);
+  }
 
-    _syncDirty = false;
+  void _cancelSyncTimeout() {
+    _syncTimeoutTimer?.cancel();
+    _syncTimeoutTimer = null;
+  }
+
+  void _flushSyncTimeout() {
+    _syncTimeoutTimer = null;
+    if (!_synchronizedOutputMode) {
+      return;
+    }
+    final pending = _syncBuffer.toString();
+    _syncBuffer.clear();
     _syncBufferedBytes = 0;
-    notifyListeners();
+    _synchronizedOutputMode = false;
+    if (pending.isNotEmpty) {
+      _parseDirect(pending);
+      _synchronizedOutputMode = false;
+    }
+    if (_syncDirty || pending.isNotEmpty) {
+      _syncDirty = false;
+      notifyListeners();
+    }
   }
 
   /// Sends a key event to the underlying program.
@@ -434,15 +583,6 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
     _altBuffer.resetVerticalMargins();
     _mainBuffer.resetVerticalMargins();
-
-    if (_synchronizedOutputMode) {
-      _synchronizedOutputMode = false;
-      _syncBufferedBytes = 0;
-      if (_syncDirty) {
-        _syncDirty = false;
-        notifyListeners();
-      }
-    }
   }
 
   @override
@@ -558,6 +698,8 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     _reportFocusMode = false;
     _altBufferMouseScrollMode = false;
     _bracketedPasteMode = false;
+    _cancelSyncTimeout();
+    _syncBuffer.clear();
     _synchronizedOutputMode = false;
     _syncDirty = false;
     _syncBufferedBytes = 0;
@@ -944,6 +1086,42 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   void setUnknownDecMode(int mode, bool enabled) {
     // no-op
+  }
+
+  @override
+  void requestMode(int mode) {
+    final status = switch (mode) {
+      4 => _insertMode ? 1 : 2,
+      20 => _lineFeedMode ? 1 : 2,
+      _ => 0,
+    };
+    onOutput?.call(_emitter.modeReport(mode, status, isDecPrivate: false));
+  }
+
+  @override
+  void requestDecMode(int mode) {
+    final status = switch (mode) {
+      1 => _cursorKeysMode ? 1 : 2,
+      5 => _reverseDisplayMode ? 1 : 2,
+      6 => _originMode ? 1 : 2,
+      7 => _autoWrapMode ? 1 : 2,
+      12 => _cursorBlinkMode ? 1 : 2,
+      25 => _cursorVisibleMode ? 1 : 2,
+      47 || 1047 || 1049 => isUsingAltBuffer ? 1 : 2,
+      66 => _appKeypadMode ? 1 : 2,
+      1000 => _mouseMode == MouseMode.upDownScroll ? 1 : 2,
+      1002 => _mouseMode == MouseMode.upDownScrollDrag ? 1 : 2,
+      1003 => _mouseMode == MouseMode.upDownScrollMove ? 1 : 2,
+      1004 => _reportFocusMode ? 1 : 2,
+      1005 => _mouseReportMode == MouseReportMode.utf ? 1 : 2,
+      1006 => _mouseReportMode == MouseReportMode.sgr ? 1 : 2,
+      1007 => _altBufferMouseScrollMode ? 1 : 2,
+      1015 => _mouseReportMode == MouseReportMode.urxvt ? 1 : 2,
+      2004 => _bracketedPasteMode ? 1 : 2,
+      2026 => _synchronizedOutputMode ? 1 : 2,
+      _ => 0,
+    };
+    onOutput?.call(_emitter.modeReport(mode, status));
   }
 
   /* Select Graphic Rendition (SGR) */
