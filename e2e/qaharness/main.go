@@ -34,6 +34,7 @@ import (
 type EnvManifest struct {
 	RelayAddr     string `json:"relay_addr"`
 	ProxyAddr     string `json:"proxy_addr"`
+	UDPProxyAddr  string `json:"udp_proxy_addr,omitempty"`
 	CallerKeyPath string `json:"caller_key_path"`
 	NodeName      string `json:"node_name"`
 	Muxer         string `json:"muxer"`
@@ -179,7 +180,8 @@ func runMain(args []string) int {
 		return 1
 	}
 
-	// 3. Start userspace TCP netfault proxy in front of the relay hop.
+	// 3. Start userspace TCP netfault proxy in front of the relay hop, plus the
+	// userspace UDP fault proxy that qa-node advertises for Direct QUIC links.
 	netfaultLog := filepath.Join(absOutDir, "netfault.jsonl")
 	proxy, err := StartNetFaultProxy(relayAddr, profile, netfaultLog)
 	if err != nil {
@@ -187,6 +189,14 @@ func runMain(args []string) int {
 		return 1
 	}
 	defer proxy.Close()
+
+	udpProxy, err := StartUDPFaultProxy("", proxy.logEvent)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: StartUDPFaultProxy:", err)
+		return 1
+	}
+	defer udpProxy.Close()
+	proxy.AttachUDP(udpProxy)
 
 	// 4. Start isolated muxer (hc, rex, herdr, or tuios).
 	mux, err := startIsolatedMuxer(*muxerName)
@@ -245,6 +255,7 @@ func runMain(args []string) int {
 		"TUNN_RUNTIME=" + nodeRT,
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
+		"TUNN_DIRECT_ADVERTISE=" + udpProxy.ListenAddr(),
 		"TUNN_SYNC=false",
 		"TUNN_DEBUG=1",
 	}, mux.Env...)
@@ -287,12 +298,22 @@ func runMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "qaharness:", err)
 		return 1
 	}
+	directPort, err := waitNodeDirectPort(filepath.Join(nodeState, "daemon.json"), 5*time.Second)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness:", err)
+		return 1
+	}
+	if err := udpProxy.SetUpstream(fmt.Sprintf("127.0.0.1:%d", directPort)); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: udpProxy.SetUpstream:", err)
+		return 1
+	}
 	baselineFDs := openFDCount(nodeCmd.Process.Pid)
 
 	// 6. Write env.json manifest.
 	manifest := EnvManifest{
 		RelayAddr:     relayAddr,
 		ProxyAddr:     proxy.ListenAddr(),
+		UDPProxyAddr:  udpProxy.ListenAddr(),
 		CallerKeyPath: adminKey,
 		NodeName:      *nodeName,
 		Muxer:         *muxerName,
@@ -313,6 +334,11 @@ func runMain(args []string) int {
 	}
 
 	// 7. Either run the child command or block until signal.
+	clientCache := filepath.Join(scratchDir, "client-cache")
+	if err := os.MkdirAll(clientCache, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "qaharness: mkdir client-cache:", err)
+		return 1
+	}
 	exitCode := 0
 	if len(childCmd) > 0 {
 		c := exec.Command(childCmd[0], childCmd[1:]...)
@@ -324,6 +350,7 @@ func runMain(args []string) int {
 		c.Stdin = os.Stdin
 		c.Env = mergeEnv(os.Environ(), []string{
 			"TUNN_QA_ENV=" + envPath,
+			"TUNN_CACHE=" + clientCache,
 			"TUNN_STUN=off",
 			"TUNN_STUN_SECONDARY=off",
 			"TUNN_UPGRADE=false",
@@ -338,8 +365,8 @@ func runMain(args []string) int {
 			}
 		}
 	} else {
-		fmt.Printf("qaharness ready: env=%s relay=%s proxy=%s ctrl=%s muxer=%s net=%s\n",
-			envPath, relayAddr, proxy.ListenAddr(), proxy.ControlURL(), *muxerName, profile)
+		fmt.Printf("qaharness ready: env=%s relay=%s proxy=%s udp_proxy=%s ctrl=%s muxer=%s net=%s\n",
+			envPath, relayAddr, proxy.ListenAddr(), udpProxy.ListenAddr(), proxy.ControlURL(), *muxerName, profile)
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig
@@ -527,6 +554,22 @@ func waitNodeOnline(srv *server.Server, roomID, nodeName string, timeout time.Du
 		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("node %q did not come online in room %s within %s", nodeName, roomID, timeout)
+}
+
+func waitNodeDirectPort(daemonJSONPath string, timeout time.Duration) (int, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(daemonJSONPath); err == nil {
+			var st struct {
+				DirectPort int `json:"direct_port"`
+			}
+			if err := json.Unmarshal(b, &st); err == nil && st.DirectPort > 0 {
+				return st.DirectPort, nil
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return 0, fmt.Errorf("node did not write direct_port to %s within %s", daemonJSONPath, timeout)
 }
 
 func genSSHKey(path, comment string) error {

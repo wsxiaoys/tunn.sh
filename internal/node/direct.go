@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -275,10 +278,22 @@ func bindUDPPort() (net.PacketConn, int, error) {
 // candidates returns the node's direct candidates for its hello or a live
 // refresh: the machine's usable local addresses paired with the shared port,
 // plus the srflx mapping when known and not symmetric. Re-enumerated on every
-// call. Nil when the listener is absent.
+// call. When TUNN_DIRECT_ADVERTISE is set to a valid host:port (with port > 0),
+// it returns that single host candidate instead (used by fault-injection test
+// harnesses to steer direct QUIC traffic through a userspace UDP proxy). Nil
+// when the listener is absent.
 func (d *directLink) candidates() []proto.Candidate {
 	if d == nil {
 		return nil
+	}
+	if adv := strings.TrimSpace(os.Getenv("TUNN_DIRECT_ADVERTISE")); adv != "" {
+		if ap, err := netip.ParseAddrPort(adv); err == nil && ap.Port() > 0 {
+			return []proto.Candidate{{
+				Type: "host",
+				Host: ap.Addr().Unmap().String(),
+				Port: int(ap.Port()),
+			}}
+		}
 	}
 	addrs := netiface.List()
 	out := make([]proto.Candidate, 0, len(addrs)+1)
