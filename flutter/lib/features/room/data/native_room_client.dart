@@ -44,9 +44,8 @@ typedef RoomInfoInvoker =
 /// existing trust and never *adds* a weaker decision than the one already made
 /// for every terminal/SOCKS connection.
 class NativeRoomClient implements RoomClient {
-  NativeRoomClient({RoomInfoInvoker? invoke, String relayHostKey = ''})
-    : _invoke = invoke ?? isolateRoomInfo,
-      _relayHostKey = relayHostKey;
+  NativeRoomClient({RoomInfoInvoker? invoke, this._relayHostKey = ''})
+    : _invoke = invoke ?? isolateRoomInfo;
 
   final RoomInfoInvoker _invoke;
   final String _relayHostKey;

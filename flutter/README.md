@@ -141,10 +141,12 @@ Set these in `Signing.xcconfig`:
   `PRODUCT_BUNDLE_IDENTIFIER` from this variable). Use a reverse-DNS id you
   control. Automatic signing registers it under your team on first build.
 
-Signing uses Xcode's automatic signing (`CODE_SIGN_STYLE = Automatic`). The app
-requests no special entitlements, so `ios/Runner/Runner.entitlements` is an
-empty `<dict/>` — it is still referenced by `CODE_SIGN_ENTITLEMENTS`, which is
-why the file exists.
+Signing uses Xcode's automatic signing (`CODE_SIGN_STYLE = Automatic`).
+`ios/Runner/Runner.entitlements` (referenced by `CODE_SIGN_ENTITLEMENTS`)
+declares `aps-environment` (`$(APS_ENVIRONMENT)`) for push notifications and
+`keychain-access-groups` (`$(AppIdentifierPrefix)$(TUNN_BUNDLE_ID)` and
+`$(AppIdentifierPrefix)$(TUNN_BUNDLE_ID).shared`) for sharing credentials
+with the app extensions.
 
 If you prefer the Xcode UI instead of an xcconfig, open
 `ios/Runner.xcworkspace`, select the **Runner** target → **Signing &

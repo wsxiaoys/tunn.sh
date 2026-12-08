@@ -13,7 +13,7 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import '../../support/test_doubles.dart';
 
 void main() {
-  final fixedNow = DateTime.utc(2026, 12, 5, 12, 0, 0);
+  final fixedNow = DateTime.utc(2026, 12, 5, 12);
 
   Future<RoomController> readyController(List<RoomNode> nodes) async {
     final repository = InMemoryRoomRepository(paired: true);

@@ -1,5 +1,3 @@
-// ignore_for_file: prefer_initializing_formals
-
 import 'dart:async';
 
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
@@ -108,14 +106,13 @@ const Set<String> _tccFolderSkip = {'Desktop', 'Documents', 'Downloads'};
 /// anything else with a bounded walk.
 class TerminalFilesCache {
   TerminalFilesCache({
-    required Future<SftpSession> Function() openSftp,
-    required Future<ExecOutput> Function(String command) exec,
+    required this._openSftp,
+    required this._exec,
     this.browseTtl = const Duration(seconds: 10),
     this.gitTtl = const Duration(seconds: 10),
     this.docsTtl = const Duration(seconds: 60),
     this.nodePlatform = '',
-  }) : _openSftp = openSftp,
-       _exec = exec;
+  });
 
   final Future<SftpSession> Function() _openSftp;
   final Future<ExecOutput> Function(String command) _exec;

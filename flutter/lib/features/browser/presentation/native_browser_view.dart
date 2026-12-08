@@ -201,8 +201,7 @@ abstract interface class BrowserWebViewDriver {
 /// `viewId`; call [attach] with the view id the engine hands to the platform
 /// view's `onPlatformViewCreated`.
 class NativeBrowserController implements BrowserWebViewDriver {
-  NativeBrowserController({BinaryMessenger? binaryMessenger})
-    : _binaryMessenger = binaryMessenger {
+  NativeBrowserController({this._binaryMessenger}) {
     _flutterApiHandler = _NativeBrowserFlutterApiHandler(this);
   }
 

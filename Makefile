@@ -20,7 +20,7 @@ SIGN_CLIENTS ?=
 # scripts/release-ios.sh the same way: the App Store Connect key is only ever a
 # *path* (TUNN_ASC_KEY_FILE), and the script no-ops, exiting 0, when it is
 # unset.
-export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID DRY_RUN
+export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID TUNN_IOS_NSE_PROFILE_NAME TUNN_IOS_NSE_PROFILE_UUID TUNN_IOS_LA_PROFILE_NAME TUNN_IOS_LA_PROFILE_UUID DRY_RUN
 
 .DEFAULT_GOAL := help
 
@@ -82,11 +82,17 @@ test:
 ffi-exports:
 	$(GO) generate ./cmd/libtunn
 
-## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS)
+## pigeon: regenerate Pigeon platform bridges (browser + push) from flutter/pigeons/
+.PHONY: pigeon
+pigeon:
+	cd flutter && $(DART) run pigeon --input pigeons/browser_bridge.dart
+	cd flutter && $(DART) run pigeon --input pigeons/push_bridge.dart
+
+## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS; override GOARCH=...)
 .PHONY: dial-lib
 dial-lib:
 	@mkdir -p flutter/macos/Frameworks
-	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 $(GO) build -buildmode=c-shared -o flutter/macos/Frameworks/libtunn.dylib ./cmd/libtunn
+	CGO_ENABLED=1 GOOS=darwin GOARCH=$(if $(GOARCH),$(GOARCH),$$($(GO) env GOARCH)) $(GO) build -buildmode=c-shared -o flutter/macos/Frameworks/libtunn.dylib ./cmd/libtunn
 	@ls -lh flutter/macos/Frameworks/libtunn.dylib
 
 ## dial-lib-ios: build the embedded dial engine (TunnDial.xcframework) for the Flutter iOS app (run on macOS)
@@ -114,6 +120,7 @@ QA_SEED        ?=
 QA_CHAOS_STEPS ?=
 QA_OUT_ROOT    ?= /tmp/tunn-qa
 FLUTTER        ?= flutter
+DART           ?= dart
 PUB_CACHE      ?=
 
 ## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_RACE, QA_TUNN_BIN, QA_MUXERS, QA_NETS, QA_SCENARIOS, QA_SEED)

@@ -6,6 +6,7 @@ analyzer:
     - android/**
     - ios/**
     - macos/**
+    - packages/conduit_vt/**
   language:
     strict-casts: true
     strict-inference: true
