@@ -140,16 +140,16 @@ func (m setupModel) View() tea.View {
 	for i, item := range m.items {
 		cursor, label := "  ", item.label
 		if i == m.cursor {
-			cursor, label = pickCursor.Render("▸ "), pickSel.Render(item.label)
+			cursor, label = pickCursor.Render("❯ "), pickSel.Render(item.label)
 		}
-		box := pickDim.Render("[ ]")
+		box := "[ ]"
 		if item.checked {
-			box = pickGood.Render("[x]")
+			box = "[✓]"
 		}
 		pad := strings.Repeat(" ", width-lipgloss.Width(item.label))
 		b.WriteString(cursor + box + " " + label + pad + "  " + pickDim.Render(item.path) + "\n")
 		b.WriteString("      " + pickDim.Render(item.desc) + "\n\n")
 	}
-	b.WriteString(pickHint("↑/↓", "move", "space", "toggle", "enter", "continue", "esc", "cancel") + "\n")
+	b.WriteString(pickDim.Render("  ↑/↓ move   space toggle   enter continue   ctrl+c cancel") + "\n")
 	return tea.NewView(b.String())
 }

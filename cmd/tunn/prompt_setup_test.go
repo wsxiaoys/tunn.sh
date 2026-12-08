@@ -79,18 +79,14 @@ func TestSetupModelViewClaudeNote(t *testing.T) {
 	withClaude := newSetupModel(prefs.Default(), true).View().Content
 	for _, want := range []string{
 		"Set up on this machine",
-		"▸",
-		"[x]",
+		"[✓]",
 		"ssh config",
 		"~/.ssh/config",
 		"agent skill",
 		"~/.agents/skills/tunn (+ ~/.claude)",
 		"auto-update",
 		"~/.cache/tunn.sh/tunn",
-		"space",
-		"toggle",
-		"enter",
-		"continue",
+		"↑/↓ move   space toggle   enter continue   ctrl+c cancel",
 	} {
 		if !strings.Contains(withClaude, want) {
 			t.Errorf("view with claude missing %q:\n%s", want, withClaude)
