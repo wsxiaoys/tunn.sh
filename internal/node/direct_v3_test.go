@@ -443,7 +443,7 @@ func (c *delayConn) Close() error {
 // preface, pushing it over the one-RTT bound.
 func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 	t.Parallel()
-	const d = 70 * time.Millisecond
+	const d = 120 * time.Millisecond
 	rtt := 2 * d
 	bound := time.Duration(1.6 * float64(rtt))
 
