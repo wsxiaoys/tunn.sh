@@ -130,21 +130,21 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	return newTransportConn(w.rw), nil
 }
 
-// resetRace clears the per-race state so race can run again for a reconnect: the
-// previous attempt set is finished and its winner handed off, and the one-shot
-// counter is reset in place (its done channel already closed) for the new race.
+// resetRace clears the per-race state so race can run again for a reconnect.
+// Each race allocates its own counter, so late goroutines from an earlier race
+// can still finish safely without disturbing the new race's counter.
 func (r *runner) resetRace() {
 	r.mu.Lock()
+	// Bump the race sequence before clearing aborted/chosen so any late
+	// goroutine from an earlier race sees the new seq under r.mu and refuses
+	// to claim this race's r.chosen or publish a stale carryover winner.
+	r.raceSeq.Add(1)
 	r.attempts = nil
 	r.aborted = false
-	r.mu.Unlock()
+	r.relayErr = nil
 	r.chosen.Store(nil)
+	r.mu.Unlock()
 	r.earlyW = nil
-	r.count.reset()
-	// Bump the race sequence so any Relay-First direct track still winding down
-	// from the previous race (it outlives a relay win) refuses to claim this
-	// race's r.chosen or publish a stale carryover winner.
-	r.raceSeq.Add(1)
 }
 
 // takeEarlyWinner returns and clears any winner learnPeer established from the

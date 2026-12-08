@@ -1,13 +1,23 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/proto"
 )
 
 // stageDownload writes a payload and a stand-in `ssh` that cats it to stdout,
@@ -88,6 +98,158 @@ func TestDownloadSelfPreflight(t *testing.T) {
 				t.Errorf("$cache/tunn = %q, want the payload", got)
 			}
 		})
+	}
+}
+
+// TestDownloadSelfPassesFallbackProxyCommand verifies that downloadSelf passes
+// the :443 ProxyCommand option when cfg.sshFallback is set (or TUNN_SSH_443=always).
+func TestDownloadSelfPassesFallbackProxyCommand(t *testing.T) {
+	t.Setenv(ssh443Env, "auto")
+	t.Setenv(ssh443URLEnv, "")
+
+	dir := t.TempDir()
+	body := "#!/bin/sh\nexit 0\n"
+	payload := filepath.Join(dir, "payload")
+	if err := os.WriteFile(payload, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(dir, "ssh.args")
+	sshScript := filepath.Join(dir, "ssh")
+	script := "printf '%s\\n' \"$@\" > " + shQuote(argsFile) + "\ncat " + shQuote(payload) + "\n"
+	if err := os.WriteFile(sshScript, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "tunn")
+	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		Server:      "tunn.sh",
+		SSH:         []string{"/bin/sh", sshScript},
+		CacheDir:    dir,
+		sshFallback: true,
+	}
+	if err := downloadSelf(context.Background(), cfg, shaOf(body)); err != nil {
+		t.Fatalf("downloadSelf = %v", err)
+	}
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read ssh args: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	i := slices.IndexFunc(lines, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
+	if i <= 0 || lines[i-1] != "-o" {
+		t.Fatalf("downloadSelf ssh args missing -o ProxyCommand=...: %v", lines)
+	}
+	pc := strings.TrimPrefix(lines[i], "ProxyCommand=")
+	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
+		t.Fatalf("ProxyCommand = %q; want _ssh443 and wss://tunn.sh:443", pc)
+	}
+}
+
+// TestHandshakePropagatesFallbackToUpgrade verifies that handshake(..., fallback=true)
+// propagates cfg.sshFallback = true into upgradeOnWelcome -> downloadClient so
+// self-upgrade downloads use the :443 ProxyCommand fallback.
+func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
+	t.Setenv(ssh443Env, "auto")
+	t.Setenv(ssh443URLEnv, "")
+
+	cacheDir := t.TempDir()
+	bin := filepath.Join(cacheDir, "tunn")
+	if err := os.WriteFile(bin, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	clientSess, err := yamux.Client(c1, yamuxConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSess.Close()
+	serverSess, err := yamux.Server(c2, yamuxConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSess.Close()
+
+	gotCfgCh := make(chan Config, 1)
+	srv := newInnerServer(hostKey(t), "")
+	srv.log = &bytes.Buffer{}
+
+	cfg := Config{
+		Server:   "tunn.sh",
+		SSH:      []string{"ssh", "-i", "/keys/node"},
+		CacheDir: cacheDir,
+		StateDir: t.TempDir(),
+		DataDir:  dataDir,
+		Log:      &lockedBuf{},
+		hooks: &nodeHooks{
+			selfBuild:  func() string { return "aaaa" },
+			execPath:   func() (string, error) { return bin, nil },
+			ssh443Mode: func() string { return "auto" },
+			downloadClient: func(_ context.Context, got Config, _ string) error {
+				gotCfgCh <- got
+				return errors.New("stop after capturing cfg")
+			},
+		},
+	}
+
+	go func() {
+		st, err := serverSess.AcceptStream()
+		if err != nil {
+			return
+		}
+		ctrl := proto.NewConn(st)
+		if _, err := ctrl.Recv(); err != nil {
+			return
+		}
+		_ = ctrl.Send(proto.Msg{
+			Type:  proto.TypeWelcome,
+			Room:  "r1",
+			Name:  "node1",
+			Build: "bbbb",
+		})
+	}()
+
+	var connected bool
+	hsDone := make(chan error, 1)
+	go func() {
+		hsDone <- handshake(clientSess, cfg, srv, nil, &connected, true)
+	}()
+
+	var gotCfg Config
+	select {
+	case gotCfg = <-gotCfgCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("downloadClient was not invoked by handshake -> upgradeOnWelcome")
+	}
+	_ = serverSess.Close()
+	_ = clientSess.Close()
+	select {
+	case <-hsDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handshake did not exit after closing yamux session")
+	}
+
+	if !gotCfg.sshFallback {
+		t.Fatal("gotCfg.sshFallback = false, want true")
+	}
+	cmd := downloadCommand(gotCfg)
+	i := slices.IndexFunc(cmd, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
+	if i <= 0 || cmd[i-1] != "-o" {
+		t.Fatalf("downloadCommand(gotCfg) missing -o ProxyCommand=...: %v", cmd)
+	}
+	pc := strings.TrimPrefix(cmd[i], "ProxyCommand=")
+	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "wss://tunn.sh:443") {
+		t.Fatalf("ProxyCommand = %q; want _ssh443 and wss://tunn.sh:443", pc)
 	}
 }
 

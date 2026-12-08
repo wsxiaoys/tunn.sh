@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"net"
 
 	"golang.org/x/crypto/ssh"
@@ -85,11 +84,4 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 		return nil, nil, err
 	}
 	return ssh.NewClient(sc, chans, reqs), release, nil
-}
-
-// quietDialLogs silences the standard logger, which quic-go (inside
-// internal/dial) writes its buffer-size advisory to. It mirrors
-// internal/dialbridge: the embedding GUI's stderr is not a debug console.
-func quietDialLogs() {
-	log.SetOutput(io.Discard)
 }

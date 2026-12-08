@@ -1,0 +1,36 @@
+//go:build cgo
+
+package main
+
+import "testing"
+
+// TestCGoStringAndExportsAcceptNil verifies that cGoString(nil) returns "" and
+// calling C exports with nil *C.char pointers returns cleanly instead of
+// dereferencing NULL.
+func TestCGoStringAndExportsAcceptNil(t *testing.T) {
+	if got := cGoString(nil); got != "" {
+		t.Fatalf("cGoString(nil) = %q, want empty string", got)
+	}
+	for name, call := range map[string]func() string{
+		"tunn_dial_start":         func() string { p := tunn_dial_start(nil, nil, nil, nil, nil, nil, 0, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_ping":               func() string { p := tunn_ping(nil, nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_socks_start":        func() string { p := tunn_socks_start(nil, nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_socks_update_nodes": func() string { p := tunn_socks_update_nodes(nil, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_socks_reset":        func() string { p := tunn_socks_reset(nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_room_info":          func() string { p := tunn_room_info(nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_room_watch_start":   func() string { p := tunn_room_watch_start(nil, nil, nil, nil, 0, nil); defer tunn_dial_free(p); return cGoString(p) },
+		"tunn_relay_exec":         func() string { p := tunn_relay_exec(nil, nil, nil, nil, nil); defer tunn_dial_free(p); return cGoString(p) },
+	} {
+		if call() == "" {
+			t.Errorf("%s returned empty JSON reply", name)
+		}
+	}
+	if rc := tunn_dial_write(nil, nil, 0); rc != -1 {
+		t.Fatalf("tunn_dial_write(nil, nil, 0) = %d, want -1", rc)
+	}
+	tunn_dial_stop(nil)
+	tunn_dial_probe(nil)
+	tunn_socks_stop(nil)
+	tunn_room_watch_stop(nil)
+	tunn_dial_free(nil)
+}

@@ -154,7 +154,7 @@ func TestUpgradeLoopStopsOnContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &runner{cfg: Config{UpgradeDelay: time.Millisecond, Log: io.Discard, UpgradeCooldown: time.Millisecond}, count: newCounter()}
+	r := &runner{cfg: Config{UpgradeDelay: time.Millisecond, Log: io.Discard, UpgradeCooldown: time.Millisecond}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.upgradeLoop(ctx, cl); close(done) }()
@@ -178,7 +178,7 @@ func TestStartUpgradeDisabledByEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &runner{cfg: Config{UpgradeDelay: time.Millisecond, Log: io.Discard}, count: newCounter()}
+	r := &runner{cfg: Config{UpgradeDelay: time.Millisecond, Log: io.Discard}}
 	// A canceled context makes the loop exit at once if it were (wrongly) started.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

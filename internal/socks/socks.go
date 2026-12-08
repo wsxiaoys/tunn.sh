@@ -37,7 +37,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/env"
+	"tunn.sh/internal/dial"
 	"tunn.sh/internal/naming"
 )
 
@@ -161,9 +161,7 @@ func Start(cfg Config) (*Server, error) {
 		// even on a plain *net.UDPConn) is silenced unless TUNN_DEBUG is true,
 		// so the embedding GUI's stderr stays clean. Same treatment as
 		// internal/dialbridge, whose dial engine this package shares.
-		if !env.Bool("TUNN_DEBUG", false) {
-			quietDialLogs()
-		}
+		dial.QuietStdLog()
 		d = &dialer{
 			relay: cfg.Relay, user: sshUser(cfg.User),
 			signer: cfg.Signer, relayKey: cfg.RelayHostKey, relayKeyPin: cfg.RelayHostKeyPin, log: cfg.Log,

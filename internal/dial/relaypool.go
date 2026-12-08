@@ -656,43 +656,104 @@ func RelayExec(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, 
 	return out, err
 }
 
-func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, string, error) {
+func preparePooledCfg(cfg RelayClientConfig) (RelayClientConfig, string, error) {
 	if cfg.Pool == nil {
 		cfg.Pool = DefaultRelayPool()
 	}
 	if cfg.Signer == nil {
-		return nil, "", errors.New("relay: no caller key")
+		return cfg, "", errors.New("relay: no caller key")
 	}
-	key := relayPoolKey(cfg)
-	run := func() ([]byte, string, error) {
-		rc, err := cfg.Pool.get(ctx, cfg, key)
+	return cfg, relayPoolKey(cfg), nil
+}
+
+func execSessionErr(errb *syncBuffer, err error) error {
+	if msg := strings.TrimSpace(errb.String()); msg != "" {
+		return errors.New(msg)
+	}
+	return err
+}
+
+func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string) ([]byte, string, error) {
+	cfg, key, err := preparePooledCfg(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	run := func() (rc *relayConn, out []byte, hostKey string, err error) {
+		rc, err = cfg.Pool.get(ctx, cfg, key)
 		if err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
-		sess, err := rc.client.NewSession()
+		rc.acquire()
+		defer rc.release()
+
+		sess, err := openPooledSession(ctx, cfg.Pool, rc)
 		if err != nil {
-			return nil, "", err
+			return rc, nil, "", err
 		}
-		defer sess.Close()
+
+		stdout, err := sess.StdoutPipe()
+		if err != nil {
+			_ = sess.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return rc, nil, "", ctxErr
+			}
+			return rc, nil, "", err
+		}
 		errb := &syncBuffer{}
 		sess.Stderr = errb
-		out, err := sess.Output(cmd)
-		if err != nil {
+		if err := startPooledSession(ctx, cfg.Pool, rc, sess, cmd); err != nil {
+			if ctx.Err() != nil {
+				go func() { _ = sess.Close() }()
+			} else {
+				_ = sess.Close()
+			}
+			return rc, nil, "", err
+		}
+
+		// Read stdout and wait off the caller goroutine so cancelling ctx over a
+		// half-open socket returns immediately and drops rc.release() instead
+		// of stalling on SSH_MSG_CHANNEL_CLOSE / ch.pending.
+		type execOutcome struct {
+			out     []byte
+			readErr error
+			waitErr error
+		}
+		done := make(chan execOutcome, 1)
+		go func() {
+			out, readErr := io.ReadAll(stdout)
+			waitErr := sess.Wait()
+			done <- execOutcome{out: out, readErr: readErr, waitErr: waitErr}
+		}()
+
+		var res execOutcome
+		select {
+		case res = <-done:
+			_ = sess.Close()
+		case <-ctx.Done():
+			go func() { _ = sess.Close() }()
+			return rc, nil, "", ctx.Err()
+		}
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return rc, nil, "", ctxErr
+		}
+		if res.readErr != nil {
+			return rc, nil, "", execSessionErr(errb, res.readErr)
+		}
+		if res.waitErr != nil {
 			// A reason on stderr is the relay's own answer (e.g. an unknown
 			// room): surface it rather than the bare exit error.
-			if msg := strings.TrimSpace(errb.String()); msg != "" {
-				return nil, "", errors.New(msg)
-			}
-			return nil, "", err
+			return rc, nil, "", execSessionErr(errb, res.waitErr)
 		}
-		return out, rc.hostKey, nil
+		return rc, res.out, rc.hostKey, nil
 	}
-	out, hostKey, err := run()
-	if err != nil && relayConnDead(err) {
-		if rc := cfg.Pool.cached(key); rc != nil {
+	rc, out, hostKey, err := run()
+	if err != nil && ctx.Err() == nil && relayConnDead(err) {
+		cfg.Pool.drop(rc)
+		rc, out, hostKey, err = run()
+		if err != nil && ctx.Err() == nil && relayConnDead(err) {
 			cfg.Pool.drop(rc)
 		}
-		return run()
 	}
 	return out, hostKey, err
 }
@@ -700,12 +761,12 @@ func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string
 // roomWatchMaxLine bounds a single `info --json --watch` snapshot line.
 const roomWatchMaxLine = 4 * 1024 * 1024
 
-// openWatchSession runs rc.client.NewSession under pool.effectiveWatchSetupTimeout()
+// openPooledSession runs rc.client.NewSession under pool.effectiveWatchSetupTimeout()
 // without touching the shared pooled connection on a caller cancel. If ctx ends
 // while NewSession is in flight, it returns ctx.Err() immediately and closes
 // the session if it arrives later; only the setup timeout expiring with a
 // live ctx drops rc via pool.drop (matching RelayClient's setup invariant).
-func openWatchSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ssh.Session, error) {
+func openPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ssh.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -752,11 +813,11 @@ func openWatchSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ssh
 	}
 }
 
-// startWatchSession runs sess.Start under pool.effectiveWatchSetupTimeout()
-// with the same shared-connection invariant as openWatchSession: a caller
+// startPooledSession runs sess.Start under pool.effectiveWatchSetupTimeout()
+// with the same shared-connection invariant as openPooledSession: a caller
 // cancel maps to ctx.Err() without touching rc, while the setup timeout
 // expiring with a live ctx drops rc via pool.drop.
-func startWatchSession(ctx context.Context, pool *RelayPool, rc *relayConn, sess *ssh.Session, cmd string) error {
+func startPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn, sess *ssh.Session, cmd string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -790,13 +851,10 @@ func startWatchSession(ctx context.Context, pool *RelayPool, rc *relayConn, sess
 // nil, and retries once if the pooled connection was already dead before any
 // line arrived.
 func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []byte)) error {
-	if cfg.Pool == nil {
-		cfg.Pool = DefaultRelayPool()
+	cfg, key, err := preparePooledCfg(cfg)
+	if err != nil {
+		return err
 	}
-	if cfg.Signer == nil {
-		return errors.New("relay: no caller key")
-	}
-	key := relayPoolKey(cfg)
 	run := func() (rc *relayConn, gotLine bool, err error) {
 		rc, err = cfg.Pool.get(ctx, cfg, key)
 		if err != nil {
@@ -805,7 +863,7 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		rc.acquire()
 		defer rc.release()
 
-		sess, err := openWatchSession(ctx, cfg.Pool, rc)
+		sess, err := openPooledSession(ctx, cfg.Pool, rc)
 		if err != nil {
 			return rc, false, err
 		}
@@ -833,7 +891,7 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		}
 		errb := &syncBuffer{}
 		sess.Stderr = errb
-		if err := startWatchSession(ctx, cfg.Pool, rc, sess, "info --json --watch"); err != nil {
+		if err := startPooledSession(ctx, cfg.Pool, rc, sess, "info --json --watch"); err != nil {
 			return rc, false, err
 		}
 
@@ -864,20 +922,13 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 			return rc, gotLine, scanErr
 		}
 		if waitErr != nil {
-			if msg := strings.TrimSpace(errb.String()); msg != "" {
-				return rc, gotLine, errors.New(msg)
-			}
-			return rc, gotLine, waitErr
+			return rc, gotLine, execSessionErr(errb, waitErr)
 		}
 		return rc, gotLine, io.ErrUnexpectedEOF
 	}
 	rc, gotLine, err := run()
 	if err != nil && !gotLine && ctx.Err() == nil && relayConnDead(err) {
-		if rc != nil {
-			cfg.Pool.drop(rc)
-		} else if cached := cfg.Pool.cached(key); cached != nil {
-			cfg.Pool.drop(cached)
-		}
+		cfg.Pool.drop(rc)
 		_, _, err = run()
 	}
 	return err

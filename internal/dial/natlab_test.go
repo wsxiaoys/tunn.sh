@@ -445,7 +445,7 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 	t.Helper()
 	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, count: newCounter(), pc: ep}
+	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, pc: ep}
 	r.tr = &quic.Transport{Conn: ep}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)

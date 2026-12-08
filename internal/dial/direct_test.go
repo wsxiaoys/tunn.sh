@@ -433,7 +433,7 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 		StunPrimary:   primary,
 		StunSecondary: secondary,
 		NATCachePath:  filepath.Join(t.TempDir(), "nat.json"),
-	}, count: newCounter(), pc: pc}
+	}, pc: pc}
 	r.tr = &quic.Transport{Conn: pc}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)

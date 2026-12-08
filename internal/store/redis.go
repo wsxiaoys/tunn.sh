@@ -237,8 +237,9 @@ func (s *Redis) txn(ctx context.Context, fn func(*redis.Tx) error, keys ...strin
 // commitRoom commits r, as read under WATCH and changed, in one MULTI/EXEC:
 // r.Rev advances by one from the read revision (a new room's is 0), and the
 // room, its tunn:rooms entry and its room.changed event go together;
-// claim/release add and remove keys from the key index.
-func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, release []string) error {
+// claim/release add and remove keys from the key index, and dropPush deletes
+// orphaned push endpoints and live-start claims for removed/retyped apps.
+func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, release, dropPush []string) error {
 	r.Rev++
 	_, err := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		if err := setRoom(ctx, p, r); err != nil {
@@ -250,6 +251,7 @@ func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, re
 		for _, k := range release {
 			p.Del(ctx, redisKeyKey(k))
 		}
+		delPushKeys(ctx, p, dropPush)
 		p.HSet(ctx, redisRoomsKey, r.ID, r.Rev)
 		s.publishRoomChanged(ctx, p, r.ID, r.Rev, false)
 		return nil
@@ -258,6 +260,27 @@ func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, re
 		s.committed(*r, false)
 	}
 	return err
+}
+
+// delPushKeys queues deleting push endpoint and live-start claim keys for fps.
+func delPushKeys(ctx context.Context, p redis.Pipeliner, fps []string) {
+	for _, fp := range fps {
+		if fp != "" {
+			p.Del(ctx, redisPushKey(fp), redisLiveStartKey(fp))
+		}
+	}
+}
+
+// appPushFP returns m's fingerprint for push cleanup when m was a paired app
+// and is no longer one (stillApp == false).
+func appPushFP(m Member, stillApp bool) []string {
+	if m.Kind != KindApp || stillApp {
+		return nil
+	}
+	if fp := m.Fingerprint(); fp != "" {
+		return []string{fp}
+	}
+	return nil
 }
 
 func redisCtx() (context.Context, context.CancelFunc) {
@@ -397,7 +420,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 			r = &Room{ID: id, Created: now, Members: []Member{{
 				Name: name, Key: key, Access: Access{Kind: KindSSH}, Added: now,
 			}}}
-			return s.commitRoom(ctx, tx, r, []string{key}, nil)
+			return s.commitRoom(ctx, tx, r, []string{key}, nil, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
 		if errors.Is(err, errRoomIDTaken) {
 			continue
@@ -445,7 +468,7 @@ func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error
 		}
 		m = Member{Name: n, Key: key, Access: a, Added: time.Now().UTC()}
 		r.Members = append(r.Members, m)
-		return s.commitRoom(ctx, tx, r, []string{key}, nil)
+		return s.commitRoom(ctx, tx, r, []string{key}, nil, nil)
 	}, redisRoomKey(roomID), redisKeyKey(key))
 	if err != nil {
 		return Member{}, err
@@ -484,7 +507,7 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 		}
 		m = Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Kind: KindApp}, Added: time.Now().UTC()}
 		r.Members = append(r.Members, m)
-		return s.commitRoom(ctx, tx, r, []string{key}, nil)
+		return s.commitRoom(ctx, tx, r, []string{key}, nil, nil)
 	}, redisRoomKey(roomID), redisKeyKey(key))
 	if err != nil {
 		return Member{}, err
@@ -535,7 +558,7 @@ func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, er
 		}
 		m.Access = a
 		r.Members[idx] = m
-		return s.commitRoom(ctx, tx, r, nil, nil)
+		return s.commitRoom(ctx, tx, r, nil, nil, appPushFP(old, m.Kind == KindApp))
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Member{}, err
@@ -561,7 +584,7 @@ func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
 		m = r.Members[idx]
 		m.Note = note
 		r.Members[idx] = m
-		return s.commitRoom(ctx, tx, r, nil, nil)
+		return s.commitRoom(ctx, tx, r, nil, nil, nil)
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Member{}, err
@@ -597,15 +620,10 @@ func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 			return ErrLastDevice
 		}
 		r.Members = slices.Delete(r.Members, idx, idx+1)
-		return s.commitRoom(ctx, tx, r, nil, []string{m.Key})
+		return s.commitRoom(ctx, tx, r, nil, []string{m.Key}, appPushFP(m, false))
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Member{}, err
-	}
-	if m.Kind == KindApp {
-		if fp := m.Fingerprint(); fp != "" {
-			_ = s.DeletePushEndpoint(fp)
-		}
 	}
 	return m, nil
 }
@@ -627,6 +645,7 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 			p.Del(ctx, redisRoomKey(roomID))
 			for _, m := range r.Members {
 				p.Del(ctx, redisKeyKey(m.Key))
+				delPushKeys(ctx, p, appPushFP(m, false))
 			}
 			p.HDel(ctx, redisRoomsKey, roomID)
 			s.publishRoomChanged(ctx, p, roomID, r.Rev, true)
@@ -639,13 +658,6 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Room{}, err
-	}
-	for _, m := range r.Members {
-		if m.Kind == KindApp {
-			if fp := m.Fingerprint(); fp != "" {
-				_ = s.DeletePushEndpoint(fp)
-			}
-		}
 	}
 	return *r, nil
 }

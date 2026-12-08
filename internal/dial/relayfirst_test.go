@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
@@ -539,7 +542,6 @@ func TestRelayFirstRaceCancelAbortsDetachedRelay(t *testing.T) {
 	r := &runner{
 		cfg:        Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
 		transport:  tr,
-		count:      newCounter(),
 		resumeMode: true,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -568,5 +570,206 @@ func TestRelayFirstRaceCancelAbortsDetachedRelay(t *testing.T) {
 	case <-tr.ctxDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("detached DialRelay context was not cancelled when relayFirstRace context ended")
+	}
+}
+
+// TestRelayFirstPerRaceCounterAndSeqIsolation verifies that a delayed goroutine
+// from an earlier relayFirstRace finishing after resetRace() does not close
+// the new race's counter prematurely or claim r.chosen with a stale winner.
+func TestRelayFirstPerRaceCounterAndSeqIsolation(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+
+	call1 := &gatedRelayCall{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		exited:  make(chan struct{}),
+		err:     errors.New("late dial error"),
+	}
+	winC1, winC2 := net.Pipe()
+	defer winC1.Close()
+	defer winC2.Close()
+	win2 := pipeDuplexResume{winC1}
+	call2 := &gatedRelayCall{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		exited:  make(chan struct{}),
+		rw:      win2,
+	}
+
+	tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
+	r := &runner{
+		cfg:        Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+		transport:  tr,
+		resumeMode: true,
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, _, err := r.relayFirstRace(ctx1, peer{})
+		err1Ch <- err
+	}()
+	select {
+	case <-call1.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("race 1 DialRelay never started")
+	}
+	cancel1()
+	select {
+	case err := <-err1Ch:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("race 1 err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("race 1 did not exit on cancel")
+	}
+
+	r.resetRace()
+
+	type rfRes struct {
+		w   *winner
+		err error
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	res2Ch := make(chan rfRes, 1)
+	go func() {
+		w, _, err := r.relayFirstRace(ctx2, peer{})
+		res2Ch <- rfRes{w: w, err: err}
+	}()
+	select {
+	case <-call2.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("race 2 DialRelay never started")
+	}
+
+	close(call1.release)
+	select {
+	case <-call1.exited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("race 1 DialRelay did not exit")
+	}
+
+	select {
+	case res := <-res2Ch:
+		t.Fatalf("relayFirstRace 2 exited prematurely after late finish: w=%+v err=%v", res.w, res.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(call2.release)
+	select {
+	case res := <-res2Ch:
+		if res.err != nil {
+			t.Fatalf("relayFirstRace 2 err = %v, want nil", res.err)
+		}
+		if res.w == nil || res.w.rw != win2 {
+			t.Fatalf("relayFirstRace 2 winner = %+v, want race 2's own winner", res.w)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relayFirstRace 2 did not return its winner")
+	}
+}
+
+// TestDirectTrackAbortedOrLANWinnerClosesCarryover verifies that directTrack
+// closes its settled direct-wan winner rather than claiming r.chosen or queuing
+// onto carry when the race was aborted without a winner or already won by a
+// direct LAN path (or when ctx ended).
+func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		prep func(r *runner, cancel context.CancelFunc)
+	}{
+		{
+			name: "aborted_without_winner",
+			prep: func(r *runner, _ context.CancelFunc) {
+				r.mu.Lock()
+				r.aborted = true
+				r.mu.Unlock()
+			},
+		},
+		{
+			name: "lan_winner_does_not_drain_carry",
+			prep: func(r *runner, _ context.CancelFunc) {
+				r.chosen.Store(&winner{kind: "direct"})
+			},
+		},
+		{
+			name: "ended_ctx_after_relay_win",
+			prep: func(r *runner, cancel context.CancelFunc) {
+				r.chosen.Store(&winner{kind: "relay"})
+				cancel()
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key := testHostKey(t)
+			pub := key.Public().(ed25519.PublicKey)
+			sim := startSimV3(t, key, "tok-dt", true, 0, 5*time.Second, echoBackend, nil)
+			r := newProbeRunner(t, 0)
+
+			dialReady := make(chan *quic.Conn, 1)
+			releaseDial := make(chan struct{})
+			r.dialFn = func(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+				qcConn, err := r.tr.Dial(ctx, addr, tlsx, qc)
+				if err != nil {
+					return nil, err
+				}
+				dialReady <- qcConn
+				<-releaseDial
+				return qcConn, nil
+			}
+
+			ch := make(chan *winner, 1)
+			carry := make(chan *winner, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				r.directTrack(
+					ctx,
+					[]proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: sim.port}},
+					"tok-dt",
+					pinTLSDirect(pub, "tok-dt", 0),
+					r.raceSeq.Load(),
+					ch,
+					carry,
+				)
+			}()
+
+			var qcConn *quic.Conn
+			select {
+			case qcConn = <-dialReady:
+			case <-time.After(3 * time.Second):
+				t.Fatal("directTrack never dialed candidate")
+			}
+
+			tc.prep(r, cancel)
+			close(releaseDial)
+
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("directTrack did not finish")
+			}
+			select {
+			case <-qcConn.Context().Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("settled direct-wan connection was not closed")
+			}
+			if len(ch) != 0 {
+				t.Fatalf("ch unexpectedly received %d winner(s)", len(ch))
+			}
+			if len(carry) != 0 {
+				t.Fatalf("carry unexpectedly received %d winner(s)", len(carry))
+			}
+			if tc.name == "aborted_without_winner" && r.chosen.Load() != nil {
+				t.Fatalf("aborted race claimed r.chosen = %+v, want nil", r.chosen.Load())
+			}
+		})
 	}
 }

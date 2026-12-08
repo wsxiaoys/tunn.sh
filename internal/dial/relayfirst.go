@@ -117,10 +117,11 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		close(carry)
 		close(directDone)
 	}
+	cnt := newCounter()
 	seq := r.raceSeq.Load()
 
 	for _, c := range orderCandidates(lan) {
-		r.launchProbe(raceCtx, c, "direct", ch, token, tlsx)
+		r.launchProbe(raceCtx, c, "direct", ch, token, tlsx, cnt, seq)
 	}
 
 	// Track C's signaling is fired immediately — before the LAN head start and
@@ -170,7 +171,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		if !peerRelay {
 			// Peer relay disabled: the central relay starts at once, exactly as
 			// before Relay-First had a peer-relay track.
-			r.startRelay(raceCtx, ch)
+			r.startRelay(raceCtx, ch, cnt, seq)
 			trackB()
 			return
 		}
@@ -183,7 +184,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 			// No relay offered: start the central relay at once, exactly as
 			// before (this keeps TestRelayFirstInstantRelay's <100 ms property),
 			// then run the WAN direct track.
-			r.startRelay(raceCtx, ch)
+			r.startRelay(raceCtx, ch, cnt, seq)
 			trackB()
 			return
 		}
@@ -192,14 +193,14 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		// central relay so a working peer relay wins the initial race
 		// deterministically instead of racing an already-connected relay.
 		trackB()
-		r.dialPeerRelays(raceCtx, offers, ch)
+		r.dialPeerRelays(raceCtx, offers, ch, cnt, seq)
 		r.holdPeerRelay(raceCtx, deadline)
 		if raceCtx.Err() != nil || r.chosen.Load() != nil {
 			// A peer relay (or the direct track) already won; Track A never
 			// starts, so the central relay's data plane stays untouched.
 			return
 		}
-		r.startRelay(raceCtx, ch)
+		r.startRelay(raceCtx, ch, cnt, seq)
 	}()
 
 	select {
@@ -215,7 +216,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 			return w, carry, nil
 		}
 		return w, nil, nil
-	case <-r.count.done:
+	case <-cnt.done:
 		// All LAN + relay attempts finished without winning. If Track B
 		// (direct-wan) is still running, wait for it to either win on ch or
 		// finish on directDone before declaring no path.
@@ -263,7 +264,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 // directTrack deliberately dials 1-RTT (allow0RTT=false): every winner has a
 // completed QUIC handshake and a real 1-RTT sample for acceptUpgrade, avoiding
 // 0-RTT false-win swaps and rejected-0-RTT stalls. It also never touches
-// r.count because it may outlive relayFirstRace after a relay win.
+// the race counter because it may outlive relayFirstRace after a relay win.
 func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, seq uint64, ch, carry chan<- *winner) {
 	if len(cands) == 0 {
 		return
@@ -303,13 +304,25 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 		return
 	}
 	// A later race may have reset the shared state (the session reconnected
-	// while this track was still dialing): refuse to claim r.chosen or publish
-	// a carryover winner into a race that no longer owns it.
-	if r.raceSeq.Load() != seq {
+	// while this track was still dialing), or this race was already aborted
+	// without a winner: refuse to claim r.chosen or publish a carryover winner.
+	r.mu.Lock()
+	cur := r.chosen.Load()
+	if r.raceSeq.Load() != seq || (r.aborted && cur == nil) {
+		r.mu.Unlock()
 		_ = first.rw.Close()
 		return
 	}
-	if r.chosen.CompareAndSwap(nil, first) {
+	won := r.chosen.CompareAndSwap(nil, first)
+	if !won {
+		cur = r.chosen.Load()
+	}
+	r.mu.Unlock()
+	if won {
+		if ctx.Err() != nil {
+			_ = first.rw.Close()
+			return
+		}
 		// The direct path won the session race before the relay settled.
 		select {
 		case ch <- first:
@@ -318,7 +331,13 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 		}
 		return
 	}
-	// The relay (or a LAN path) already won: publish the settled winner so the
+	// Only relay / peer-relay wins consume carry; a direct LAN win or ended
+	// ctx means nobody reads carry, so close first.rw instead of leaking it.
+	if cur != nil && cur.kind != "relay" && cur.kind != "peer-relay" || ctx.Err() != nil {
+		_ = first.rw.Close()
+		return
+	}
+	// The relay (or a peer-relay) already won: publish the settled winner so the
 	// live session can be handed over to it.
 	select {
 	case carry <- first:

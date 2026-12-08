@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
@@ -766,7 +769,6 @@ func TestRedialEarlyWinnerReportsRoute(t *testing.T) {
 				return peer{resume: true}, nil
 			},
 		},
-		count:       newCounter(),
 		upgradeKick: make(chan struct{}, 1),
 	}
 	defer r.shutdownUDP()
@@ -839,7 +841,6 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 			},
 		},
 		transport:   rcTransport,
-		count:       newCounter(),
 		upgradeKick: make(chan struct{}, 1),
 	}
 	defer r.shutdownUDP()
@@ -913,4 +914,285 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	if freshRetired || freshClosed {
 		t.Fatalf("fresh pooled conn state: retired=%v closed=%v, want false/false", freshRetired, freshClosed)
 	}
+}
+
+type gatedRelayCall struct {
+	entered chan struct{}
+	release chan struct{}
+	exited  chan struct{}
+	rw      duplex
+	err     error
+}
+
+type gatedRelayTransport struct {
+	mu    sync.Mutex
+	calls []*gatedRelayCall
+	idx   int
+}
+
+func (g *gatedRelayTransport) DialRelay(context.Context) (duplex, error) {
+	g.mu.Lock()
+	i := g.idx
+	g.idx++
+	call := g.calls[i]
+	g.mu.Unlock()
+	close(call.entered)
+	<-call.release
+	close(call.exited)
+	return call.rw, call.err
+}
+
+func (g *gatedRelayTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return nil, errors.New("unused")
+}
+
+func (g *gatedRelayTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay"}, nil
+}
+
+// TestRacePerRaceCounterAndSeqIsolation proves that a delayed goroutine from an
+// earlier race finishing after resetRace() neither closes the new race's counter
+// prematurely ("no path") nor steals r.chosen with a stale winner.
+func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+
+	for _, lateWin := range []bool{false, true} {
+		name := "late_finish_error"
+		if lateWin {
+			name = "late_winner_rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			lateC1, lateC2 := net.Pipe()
+			defer lateC1.Close()
+			defer lateC2.Close()
+			winC1, winC2 := net.Pipe()
+			defer winC1.Close()
+			defer winC2.Close()
+
+			call1 := &gatedRelayCall{
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				exited:  make(chan struct{}),
+				err:     errors.New("late dial error"),
+			}
+			if lateWin {
+				call1.rw = pipeDuplexResume{lateC1}
+				call1.err = nil
+			}
+			win2 := pipeDuplexResume{winC1}
+			call2 := &gatedRelayCall{
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+				exited:  make(chan struct{}),
+				rw:      win2,
+			}
+
+			tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
+			r := &runner{
+				cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+				transport: tr,
+			}
+
+			// Race 1 enters DialRelay (launched=1, relayStarted=true), then cancels.
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			err1Ch := make(chan error, 1)
+			go func() {
+				_, err := r.race(ctx1, peer{})
+				err1Ch <- err
+			}()
+			select {
+			case <-call1.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 1 DialRelay never started")
+			}
+			cancel1()
+			select {
+			case err := <-err1Ch:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("race 1 err = %v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 1 did not exit on cancel")
+			}
+
+			// Reset for Race 2 while Race 1's DialRelay goroutine is still blocked.
+			r.resetRace()
+
+			type raceRes struct {
+				w   *winner
+				err error
+			}
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel2()
+			res2Ch := make(chan raceRes, 1)
+			go func() {
+				w, err := r.race(ctx2, peer{})
+				res2Ch <- raceRes{w: w, err: err}
+			}()
+			select {
+			case <-call2.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 2 DialRelay never started")
+			}
+
+			// Release Race 1's delayed goroutine after Race 2 has fired relayStarted()
+			// and has its own attempt in flight.
+			close(call1.release)
+			select {
+			case <-call1.exited:
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 1 DialRelay did not exit")
+			}
+
+			// Race 2 must NOT exit prematurely with "no path" or accept the stale winner.
+			select {
+			case res := <-res2Ch:
+				t.Fatalf("race 2 exited prematurely after late finish: w=%+v err=%v", res.w, res.err)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			if lateWin {
+				// Late winner from race 1 must have been closed on seq mismatch.
+				closedCh := make(chan error, 1)
+				go func() {
+					var b [1]byte
+					_, err := lateC2.Read(b[:])
+					closedCh <- err
+				}()
+				select {
+				case err := <-closedCh:
+					if err == nil {
+						t.Fatal("expected late winner from race 1 to be closed")
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("late winner from race 1 was not closed")
+				}
+			}
+
+			close(call2.release)
+			select {
+			case res := <-res2Ch:
+				if res.err != nil {
+					t.Fatalf("race 2 err = %v, want nil", res.err)
+				}
+				if res.w == nil || res.w.rw != win2 {
+					t.Fatalf("race 2 winner = %+v, want race 2's own winner", res.w)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("race 2 did not return its winner")
+			}
+		})
+	}
+
+	t.Run("late_relay_err_does_not_clobber", func(t *testing.T) {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		trQUIC := &quic.Transport{Conn: pc}
+		t.Cleanup(func() {
+			_ = trQUIC.Close()
+			_ = pc.Close()
+		})
+
+		probeEntered := make(chan struct{})
+		probeRelease := make(chan struct{})
+		call1 := &gatedRelayCall{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			exited:  make(chan struct{}),
+			err:     context.Canceled,
+		}
+		call2 := &gatedRelayCall{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			exited:  make(chan struct{}),
+			err:     errors.New("target offline"),
+		}
+		tr := &gatedRelayTransport{calls: []*gatedRelayCall{call1, call2}}
+		r := &runner{
+			cfg:       Config{Target: "gpu.tunn", Log: io.Discard, HeadStart: 10 * time.Millisecond},
+			transport: tr,
+			pc:        pc,
+			tr:        trQUIC,
+			tlsx:      &tls.Config{},
+			dialFn: func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error) {
+				close(probeEntered)
+				<-probeRelease
+				return nil, errors.New("probe failed")
+			},
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err := r.race(ctx1, peer{})
+			err1Ch <- err
+		}()
+		select {
+		case <-call1.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("race 1 DialRelay never started")
+		}
+		cancel1()
+		select {
+		case err := <-err1Ch:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("race 1 err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("race 1 did not exit on cancel")
+		}
+
+		r.resetRace()
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		err2Ch := make(chan error, 1)
+		go func() {
+			_, err := r.race(ctx2, peer{cands: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}}})
+			err2Ch <- err
+		}()
+
+		select {
+		case <-probeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("race 2 probe never started")
+		}
+		select {
+		case <-call2.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("race 2 DialRelay never started")
+		}
+
+		// Race 2's DialRelay fails first with "target offline" while its probe is
+		// still in flight; wait briefly for recordRelayErrIfSeq to store it.
+		close(call2.release)
+		select {
+		case <-call2.exited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("race 2 DialRelay did not exit")
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		// Now Race 1's delayed DialRelay exits with context.Canceled: it must not
+		// clobber Race 2's "target offline" error.
+		close(call1.release)
+		select {
+		case <-call1.exited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("race 1 DialRelay did not exit")
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		close(probeRelease)
+		select {
+		case err := <-err2Ch:
+			if err == nil || err.Error() != "target offline" {
+				t.Fatalf("race 2 err = %v, want %q", err, "target offline")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("race 2 did not finish")
+		}
+	})
 }
