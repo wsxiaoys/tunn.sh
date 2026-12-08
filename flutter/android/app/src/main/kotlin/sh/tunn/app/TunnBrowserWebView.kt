@@ -651,7 +651,7 @@ private class TunnBrowserPlatformView(
     // MARK: - TunnBrowserHostApi
 
     override fun loadUrl(url: String) {
-        if (url.isEmpty()) return
+        if (disposed || url.isEmpty()) return
         if (!proxyReady) {
             pendingLoadUrl = url
         } else {
@@ -660,23 +660,30 @@ private class TunnBrowserPlatformView(
     }
 
     override fun goBack() {
+        if (disposed) return
         if (webView.canGoBack()) webView.goBack()
     }
 
     override fun goForward() {
+        if (disposed) return
         if (webView.canGoForward()) webView.goForward()
     }
 
     override fun reload() {
+        if (disposed) return
         webView.reload()
     }
 
     override fun stopLoading() {
+        if (disposed) return
         webView.stopLoading()
         swipeRefreshLayout.isRefreshing = false
     }
 
     override suspend fun findInPage(query: String, forward: Boolean): BridgeBrowserFindResult {
+        if (disposed) {
+            return BridgeBrowserFindResult(activeMatch = 0L, totalMatches = 0L)
+        }
         if (query.isEmpty()) {
             activeFindQuery = null
             completePendingFind()
@@ -706,17 +713,20 @@ private class TunnBrowserPlatformView(
     }
 
     override suspend fun clearFindInPage() {
+        if (disposed) return
         activeFindQuery = null
         completePendingFind()
         webView.clearMatches()
     }
 
     override fun setPageZoom(zoom: Double) {
+        if (disposed) return
         pageZoom = zoom.coerceIn(0.5, 3.0)
         webView.settings.textZoom = (pageZoom * 100.0).toInt()
     }
 
     override suspend fun clearSiteData() {
+        if (disposed) return
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
         WebStorage.getInstance().deleteAllData()
@@ -724,6 +734,7 @@ private class TunnBrowserPlatformView(
     }
 
     override suspend fun updateProxy(proxy: BridgeBrowserProxyConfig) {
+        if (disposed) return
         proxyHost = proxy.host
         proxyPort = proxy.port.toInt()
         proxyUser = proxy.user
