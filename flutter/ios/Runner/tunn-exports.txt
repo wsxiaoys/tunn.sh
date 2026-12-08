@@ -1,3 +1,6 @@
+# Code generated from cmd/libtunn/export.go by `make ffi-exports`
+# (`go generate ./cmd/libtunn`). DO NOT EDIT BY HAND.
+#
 # Linker symbols the iOS Runner binary must EXPORT — not merely link — so the
 # embedded dial engine resolves at runtime.
 #
@@ -8,8 +11,9 @@
 #
 #   * the symbols must be in the export trie, and still be there in the artifact
 #     that ships. `-force_load` (see the Runner target's OTHER_LDFLAGS) pulls the
-#     archive in and `-Wl,-u,<sym>` roots each function so the linker keeps it;
-#     this file pins the set the finished binary exports
+#     archive in and `$(TUNN_EXPORT_LDFLAGS)` (from Flutter/TunnExports.xcconfig,
+#     passing `-Wl,-u,<sym>`) roots each function so the linker keeps it; this
+#     file pins the set the finished binary exports
 #     (`-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt`), so a
 #     future link or strip configuration cannot silently drop one.
 #   * the ARCHIVE must not strip them away again — this is the half that actually
@@ -17,33 +21,34 @@
 #     archive/Install step then runs a full `strip` on the main executable *after*
 #     linking, which empties its symbol table and its export trie no matter what
 #     the linker was told: measured on this tree, an unstripped
-#     `flutter build ios --release` binary exports all nine, the archive of the
-#     same commit exports none. `flutter build ios --release` never strips, which
-#     is why a device or simulator run looks fine while the TestFlight build
-#     cannot resolve the engine and the Browser shows "Browsing is unavailable".
-#     The Runner target therefore sets `STRIP_STYLE = non-global` (strips local
-#     symbols, keeps the exported globals). What was *not* isolated is whether
-#     this list is still needed on top of `non-global` — it is kept because it
-#     states the contract in one place, not because that was measured.
+#     `flutter build ios --release` binary exports the engine symbols, while the
+#     archive of the same commit exports none. `flutter build ios --release` never
+#     strips, which is why a device or simulator run looks fine while the
+#     TestFlight build cannot resolve the engine and the Browser shows "Browsing
+#     is unavailable". The Runner target therefore sets `STRIP_STYLE = non-global`
+#     (strips local symbols, keeps the exported globals). What was *not* isolated
+#     is whether this list is still needed on top of `non-global` — it is kept
+#     because it states the contract in one place, not because that was measured.
 #
 # One symbol per line, in ld64's `-exported_symbols_list` format (the linker
-# name carries a leading underscore). Keep in sync with cmd/libtunn/export.go;
+# name carries a leading underscore). Regenerate with `make ffi-exports` after
+# changing `//export` declarations in cmd/libtunn/export.go;
 # scripts/release-ios.sh fails the upload when the finished binary is missing
 # any of them, and flutter/tool/build_tunn_dial_ios.sh checks the archive
 # defines them.
+_tunn_dial_free
+_tunn_dial_probe
 _tunn_dial_start
 _tunn_dial_stop
 _tunn_dial_write
-_tunn_dial_probe
-_tunn_dial_free
 _tunn_netcheck
 _tunn_ping
+_tunn_relay_exec
+_tunn_relay_reset
 _tunn_room_info
 _tunn_room_watch_start
 _tunn_room_watch_stop
-_tunn_relay_exec
-_tunn_relay_reset
-_tunn_socks_start
-_tunn_socks_update_nodes
 _tunn_socks_reset
+_tunn_socks_start
 _tunn_socks_stop
+_tunn_socks_update_nodes

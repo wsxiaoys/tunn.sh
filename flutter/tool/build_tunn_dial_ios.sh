@@ -6,18 +6,19 @@
 #
 # Unlike macOS (which loads a side-loaded libtunn.dylib at runtime), iOS links
 # the engine statically into Runner.app and resolves the exported C symbols
-# (tunn_dial_start / tunn_dial_stop / tunn_dial_write / tunn_dial_probe /
-# tunn_netcheck / tunn_dial_free / tunn_socks_*) at runtime through
+# (declared via `//export` in cmd/libtunn/export.go) at runtime through
 # DynamicLibrary.process() —
 # see lib/core/native/tunn_native_library.dart. Runner.xcodeproj is
 # what makes that work, in two parts (the second is the one that is easy to
 # miss):
 #
 #   * force-load the matching slice's libtunn.a and root every symbol with
-#     -Wl,-u,<sym>, so the linker neither drops the archive nor dead-strips the
+#     $(TUNN_EXPORT_LDFLAGS) (from ios/Flutter/TunnExports.xcconfig, passing
+#     -Wl,-u,<sym>), so the linker neither drops the archive nor dead-strips the
 #     functions, and *export* them (-Wl,-exported_symbols_list,
 #     ios/Runner/tunn-exports.txt) so the main executable's export trie states
-#     the set it carries. DynamicLibrary.process() is dlsym against that trie,
+#     the set it carries (both derived from cmd/libtunn/export.go via
+#     `make ffi-exports`). DynamicLibrary.process() is dlsym against that trie,
 #     and -Wl,-u only *roots* a symbol — the list is what pins the contract;
 #   * keep the archive's Install step from wiping them again: Xcode's Release
 #     strip style is `all`, and on a main executable that is a full `strip`
@@ -33,6 +34,17 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$script_dir/../.." && pwd)"
 out="$root/flutter/ios/Frameworks/TunnDial.xcframework"
 work="$root/flutter/ios/Frameworks/.build"
+
+exports_src="$root/cmd/libtunn/export.go"
+if [ ! -f "$exports_src" ]; then
+  echo "build_tunn_dial_ios: $exports_src: missing" >&2
+  exit 1
+fi
+want_symbols="$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)"
+if [ -z "$want_symbols" ]; then
+  echo "build_tunn_dial_ios: no //export symbols found in $exports_src" >&2
+  exit 1
+fi
 
 # Rebuild from scratch so a stale slice never rides into the xcframework.
 rm -rf "$out" "$work"
@@ -71,17 +83,18 @@ slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
 # see the header comment. Check the definitions here, where the archive is still
 # at hand: a weaker check than scripts/release-ios.sh's on the finished binary,
 # which is the gate that refuses an upload.
-want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_probe tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
 defined=$(nm -gU "$work/device/libtunn.a")
 missing=""
+sym_count=0
 for sym in $want_symbols; do
+	sym_count=$((sym_count + 1))
 	printf '%s\n' "$defined" | grep -qE "[[:space:]]_${sym}$" || missing="$missing $sym"
 done
 if [ -n "$missing" ]; then
 	echo "build_tunn_dial_ios: $work/device/libtunn.a does not define:$missing" >&2
 	exit 1
 fi
-echo "checked: $work/device/libtunn.a defines all sixteen tunn_* symbols"
+echo "checked: $work/device/libtunn.a defines all $sym_count exported tunn_* symbols"
 
 # The simulator slice is best-effort: it needs the iPhoneSimulator SDK, which a
 # device-only Xcode install may lack. It is fat (arm64 + x86_64) because

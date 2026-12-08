@@ -3,8 +3,8 @@
 # proxy engine (libtunn.so) for Android ABIs (arm64-v8a + x86_64) into
 # flutter/android/app/src/main/jniLibs/<abi>/libtunn.so.
 #
-# Checks both the 16 exported tunn_* C symbols and 16KB ELF LOAD alignment
-# required by Google Play.
+# Checks both the exported tunn_* C symbols (from cmd/libtunn/export.go) and
+# 16KB ELF LOAD alignment required by Google Play.
 set -eu
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -33,7 +33,20 @@ toolchain="$ndk/toolchains/llvm/prebuilt/$host_tag/bin"
 api_level="${ANDROID_API_LEVEL:-24}"
 abis="${ANDROID_ABIS:-arm64-v8a x86_64}"
 
-want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_probe tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+exports_src="$root/cmd/libtunn/export.go"
+if [ ! -f "$exports_src" ]; then
+  echo "build_tunn_dial_android: $exports_src: missing" >&2
+  exit 1
+fi
+want_symbols="$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)"
+if [ -z "$want_symbols" ]; then
+  echo "build_tunn_dial_android: no //export symbols found in $exports_src" >&2
+  exit 1
+fi
+sym_count=0
+for _ in $want_symbols; do
+  sym_count=$((sym_count + 1))
+done
 
 cd "$root"
 
@@ -56,7 +69,7 @@ build_abi() {
     go build -buildmode=c-shared -trimpath -ldflags "-s -w" -o "$so" ./cmd/libtunn
   rm -f "$dest/libtunn.h"
 
-  # Check all 16 exported C symbols.
+  # Check all exported C symbols.
   defined="$("$toolchain/llvm-nm" -D --defined-only "$so")"
   missing=""
   for sym in $want_symbols; do
@@ -91,7 +104,7 @@ build_abi() {
     exit 1
   fi
 
-  echo "checked: $so (16 symbols, 16KB aligned, $(du -h "$so" | cut -f1))"
+  echo "checked: $so ($sym_count symbols, 16KB aligned, $(du -h "$so" | cut -f1))"
 }
 
 for abi in $abis; do

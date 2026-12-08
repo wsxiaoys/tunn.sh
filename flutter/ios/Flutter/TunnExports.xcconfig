@@ -1,0 +1,12 @@
+// Code generated from cmd/libtunn/export.go by `make ffi-exports`
+// (`go generate ./cmd/libtunn`). DO NOT EDIT BY HAND.
+//
+// Linker -Wl,-u,_<sym> flags that root every exported libtunn C symbol in the
+// iOS Runner binary so dead-stripping cannot drop them from libtunn.a.
+//
+// This file defines TUNN_EXPORT_LDFLAGS instead of OTHER_LDFLAGS directly
+// because Debug.xcconfig and Release.xcconfig are also included by the
+// NotificationService and TunnLiveActivity app extensions, which do not link
+// libtunn.a. Only the Runner target's OTHER_LDFLAGS[sdk=...] blocks reference
+// $(TUNN_EXPORT_LDFLAGS).
+TUNN_EXPORT_LDFLAGS = -Wl,-u,_tunn_dial_free -Wl,-u,_tunn_dial_probe -Wl,-u,_tunn_dial_start -Wl,-u,_tunn_dial_stop -Wl,-u,_tunn_dial_write -Wl,-u,_tunn_netcheck -Wl,-u,_tunn_ping -Wl,-u,_tunn_relay_exec -Wl,-u,_tunn_relay_reset -Wl,-u,_tunn_room_info -Wl,-u,_tunn_room_watch_start -Wl,-u,_tunn_room_watch_stop -Wl,-u,_tunn_socks_reset -Wl,-u,_tunn_socks_start -Wl,-u,_tunn_socks_stop -Wl,-u,_tunn_socks_update_nodes

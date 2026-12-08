@@ -503,16 +503,43 @@ fi
 # `strip` on the main executable: Xcode's Release default (STRIP_STYLE = all) is
 # a full strip that empties the symbol table and the export trie *after* the
 # link, taking the engine's exports with it. So assert both halves in the tree
-# the release will build: the export list that puts the fourteen symbols in the trie
-# and a strip style that keeps exported globals.
+# the release will build: the export list + xcconfig derived from
+# cmd/libtunn/export.go (`make ffi-exports`) and a strip style that keeps
+# exported globals.
 pbxproj=$repo/flutter/ios/Runner.xcodeproj/project.pbxproj
+exports_src=$repo/cmd/libtunn/export.go
 exports_list=$repo/flutter/ios/Runner/tunn-exports.txt
+exports_xcconfig=$xcconfig_dir/TunnExports.xcconfig
+if [ ! -f "$exports_src" ]; then
+	bad "$exports_src is missing"
+	expected_symbols=
+else
+	expected_symbols=$(sed -n 's|^//export[[:space:]]\{1,\}\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*$|\1|p' "$exports_src" | LC_ALL=C sort)
+fi
+if [ -n "$expected_symbols" ]; then
+	ok "cmd/libtunn/export.go declares exported symbols"
+else
+	bad "no //export symbols found in $exports_src"
+fi
 # shellcheck disable=SC2016 # $(PROJECT_DIR) is the Xcode build-setting reference, not shell
 n_engine_configs=$(grep -cF 'exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt' "$pbxproj" || true)
 if [ "$n_engine_configs" = 6 ]; then
 	ok "all six Runner SDK/configuration link blocks (3 configs x 2 SDKs) export the engine"
 else
 	bad "expected 6 exported_symbols_list entries in the Runner target, found $n_engine_configs"
+fi
+# shellcheck disable=SC2016 # $(TUNN_EXPORT_LDFLAGS) is the Xcode build-setting reference, not shell
+n_export_ldflags=$(grep -cF '"$(TUNN_EXPORT_LDFLAGS)"' "$pbxproj" || true)
+if [ "$n_export_ldflags" = 6 ]; then
+	ok 'all six Runner SDK/configuration link blocks reference "$(TUNN_EXPORT_LDFLAGS)"'
+else
+	bad "expected 6 \"\$(TUNN_EXPORT_LDFLAGS)\" entries in project.pbxproj, found $n_export_ldflags"
+fi
+n_hardcoded_u=$(grep -cF -- '-Wl,-u,_tunn_' "$pbxproj" || true)
+if [ "$n_hardcoded_u" = 0 ]; then
+	ok "no hardcoded -Wl,-u,_tunn_ entries in project.pbxproj"
+else
+	bad "expected 0 hardcoded -Wl,-u,_tunn_ entries in project.pbxproj, found $n_hardcoded_u"
 fi
 n_strip=$(grep -c 'STRIP_STYLE = non-global;' "$pbxproj" || true)
 if [ "$n_strip" = 3 ]; then
@@ -525,11 +552,29 @@ if grep -q 'STRIP_STYLE = all;' "$pbxproj"; then
 else
 	ok "no STRIP_STYLE = all in the Runner project"
 fi
-n_symbols=$(grep -c '^_tunn_' "$exports_list" || true)
-if [ "$n_symbols" = 16 ]; then
-	ok "tunn-exports.txt lists the sixteen engine symbols"
+for cfg in Debug.xcconfig Release.xcconfig; do
+	if grep -qF '#include "TunnExports.xcconfig"' "$xcconfig_dir/$cfg"; then
+		ok "$cfg includes TunnExports.xcconfig"
+	else
+		bad "$cfg does not include TunnExports.xcconfig"
+	fi
+done
+want_ldflags="TUNN_EXPORT_LDFLAGS ="
+for sym in $expected_symbols; do
+	want_ldflags="$want_ldflags -Wl,-u,_$sym"
+done
+got_ldflags=$(grep -E '^[[:space:]]*TUNN_EXPORT_LDFLAGS[[:space:]]*=' "$exports_xcconfig" 2>/dev/null || true)
+if [ "$got_ldflags" = "$want_ldflags" ]; then
+	ok "TunnExports.xcconfig defines TUNN_EXPORT_LDFLAGS matching cmd/libtunn/export.go"
 else
-	bad "tunn-exports.txt lists $n_symbols tunn_ symbols, expected 16"
+	bad "TunnExports.xcconfig TUNN_EXPORT_LDFLAGS does not match cmd/libtunn/export.go (run make ffi-exports)"
+fi
+want_exports_lines=$(printf '%s\n' "$expected_symbols" | sed 's/^/_/')
+got_exports_lines=$(grep -v '^[[:space:]]*#' "$exports_list" | grep -v '^[[:space:]]*$' || true)
+if [ "$got_exports_lines" = "$want_exports_lines" ]; then
+	ok "tunn-exports.txt lists the exact sorted set of symbols from cmd/libtunn/export.go"
+else
+	bad "tunn-exports.txt does not match cmd/libtunn/export.go (run make ffi-exports)"
 fi
 
 # --- 5. the macOS-only guard ------------------------------------------------
@@ -563,8 +608,9 @@ fi
 
 gate=$work/gate
 gatebin=$work/gatebin
-mkdir -p "$gate/scripts" "$gate/flutter/ios/Frameworks/TunnDial.xcframework" "$gatebin"
+mkdir -p "$gate/scripts" "$gate/cmd/libtunn" "$gate/flutter/ios/Frameworks/TunnDial.xcframework" "$gatebin"
 cp "$script" "$gate/scripts/release-ios.sh"
+cp "$repo/cmd/libtunn/export.go" "$gate/cmd/libtunn/export.go"
 cp "$repo/flutter/ios/ExportOptions.plist" "$gate/flutter/ios/ExportOptions.plist"
 printf 'version: 1.4.14+424\n' > "$gate/flutter/pubspec.yaml"
 
@@ -603,9 +649,7 @@ chmod +x "$gatebin"/*
 exports_all=$work/exports-all.txt
 exports_short=$work/exports-short.txt
 : > "$exports_all"
-for s in tunn_dial_start tunn_dial_stop tunn_dial_write tunn_dial_probe tunn_dial_free tunn_netcheck \
-	tunn_ping tunn_room_info tunn_room_watch_start tunn_room_watch_stop tunn_relay_exec tunn_relay_reset \
-	tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop; do
+for s in $expected_symbols; do
 	printf '0x100004000  _%s\n' "$s" >> "$exports_all"
 done
 # The shape of the bug: the binary exports no tunn_* symbol but one, so the
@@ -657,10 +701,12 @@ if run_gate "$exports_short" > "$work/gate-bad.out" 2>&1; then
 else
 	ok "a release whose binary does not export the engine exits non-zero"
 fi
-if grep -q "missing: tunn_dial_stop" "$work/gate-bad.out"; then
-	ok "the engine failure names the missing symbol(s)"
+missing_line=$(grep 'missing:' "$work/gate-bad.out" || true)
+if printf '%s\n' "$missing_line" | grep -q 'tunn_dial_stop' && \
+	! printf '%s\n' "$missing_line" | grep -q 'tunn_dial_start'; then
+	ok "the engine failure names the missing symbol(s) without listing present ones"
 else
-	bad "the engine failure did not name the missing symbol(s)"
+	bad "the engine failure did not name the expected missing symbol(s): $missing_line"
 fi
 if grep -q "dyld_info -exports" "$work/gate-bad.out"; then
 	ok "the engine failure prints the dyld_info command"
@@ -672,6 +718,32 @@ if grep -q "uploaded" "$work/gate-bad.out"; then
 else
 	ok "the release does not upload without the engine"
 fi
+
+# Missing or empty cmd/libtunn/export.go must fail the export gate rather than
+# silently passing with an empty expected-symbol list.
+rm -f "$gate/cmd/libtunn/export.go"
+if run_gate "$exports_all" > "$work/gate-no-exportgo.out" 2>&1; then
+	bad "missing cmd/libtunn/export.go still exited 0"
+else
+	ok "missing cmd/libtunn/export.go exits non-zero"
+fi
+if grep -q "missing (cannot determine expected FFI exports)" "$work/gate-no-exportgo.out"; then
+	ok "missing cmd/libtunn/export.go reports the expected error"
+else
+	bad "missing cmd/libtunn/export.go failed with unexpected output"
+fi
+printf 'package main\n' > "$gate/cmd/libtunn/export.go"
+if run_gate "$exports_all" > "$work/gate-empty-exportgo.out" 2>&1; then
+	bad "cmd/libtunn/export.go with no //export still exited 0"
+else
+	ok "cmd/libtunn/export.go with no //export exits non-zero"
+fi
+if grep -q "no //export symbols found" "$work/gate-empty-exportgo.out"; then
+	ok "cmd/libtunn/export.go with no //export reports the expected error"
+else
+	bad "cmd/libtunn/export.go with no //export failed with unexpected output"
+fi
+cp "$repo/cmd/libtunn/export.go" "$gate/cmd/libtunn/export.go"
 
 # --- 7. dial engine preflight check -----------------------------------------
 

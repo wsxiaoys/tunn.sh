@@ -8,4 +8,6 @@
 // stub remains.
 package main
 
+//go:generate go run gen_exports.go
+
 func main() {}

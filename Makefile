@@ -73,6 +73,11 @@ docker:
 test:
 	$(GO) test ./... -count=1
 
+## ffi-exports: regenerate iOS export list and xcconfig from cmd/libtunn/export.go
+.PHONY: ffi-exports
+ffi-exports:
+	$(GO) generate ./cmd/libtunn
+
 ## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS)
 .PHONY: dial-lib
 dial-lib:
