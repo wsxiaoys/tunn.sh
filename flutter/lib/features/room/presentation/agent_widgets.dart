@@ -188,7 +188,7 @@ class AgentListRow extends StatelessWidget {
       );
     } else if (isDone) {
       trailingStatus = Tooltip(
-        message: agentStatusLabel(agent.status),
+        message: agentStatusPillLabel(agent.status),
         child: AgentStatusDot(color: palette.success, size: 8),
       );
     } else if (isWorking) {
@@ -198,7 +198,7 @@ class AgentListRow extends StatelessWidget {
         size: 8,
       );
       trailingStatus = Tooltip(
-        message: agentStatusLabel(agent.status),
+        message: agentStatusPillLabel(agent.status),
         child: progress != null
             ? Row(
                 mainAxisSize: MainAxisSize.min,

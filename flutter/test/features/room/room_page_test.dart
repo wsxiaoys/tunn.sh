@@ -7,6 +7,7 @@ import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -1351,6 +1352,165 @@ void main() {
         );
         expect(
           find.descendant(of: workRow, matching: find.text('Claude Code')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'dot tooltips announce structured state rather than free-text msg, and blocked fallback uses Blocked pill',
+      (tester) async {
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-blk-fallback',
+                title: 'Claude Code',
+                app: 'claude',
+                cwd: '~/Projects/tunn.sh',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+              ),
+              RoomAgent(
+                tab: 't-done-msg',
+                title: 'Refactor auth',
+                app: 'claude',
+                status: AgentStatus(
+                  state: AgentState.done,
+                  msg: 'Updated 14 handlers',
+                ),
+              ),
+              RoomAgent(
+                tab: 't-work-msg',
+                title: 'Run CI suite',
+                app: 'codex',
+                status: AgentStatus(
+                  state: AgentState.working,
+                  progress: 45,
+                  msg: 'Compiling integration tests',
+                ),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        // Generic title + blocked with empty msg promotes 'Needs permission'
+        // to primary text and uses 'Blocked' in the compact pill.
+        final blkRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-blk-fallback'),
+        );
+        expect(
+          find.descendant(of: blkRow, matching: find.text('Needs permission')),
+          findsOneWidget,
+        );
+        final blkPill = tester.widget<TunnStatusPill>(
+          find.descendant(of: blkRow, matching: find.byType(TunnStatusPill)),
+        );
+        expect(blkPill.label, 'Blocked');
+
+        // Done dot tooltip announces 'Done', not free-text msg.
+        final doneRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-done-msg'),
+        );
+        final doneTooltip = tester.widget<Tooltip>(
+          find.descendant(of: doneRow, matching: find.byType(Tooltip)),
+        );
+        expect(doneTooltip.message, 'Done');
+
+        // Working dot tooltip announces 'Working 45%', not free-text msg.
+        final workRow = find.byKey(
+          const ValueKey('room-agent-row:workstation-a:t-work-msg'),
+        );
+        final workTooltip = tester.widget<Tooltip>(
+          find.descendant(of: workRow, matching: find.byType(Tooltip)),
+        );
+        expect(workTooltip.message, 'Working 45%');
+      },
+    );
+
+    testWidgets(
+      'AgentLocationText handles empty nodeName, empty location, and both empty without stray colons',
+      (tester) async {
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Scaffold(
+              body: Column(
+                children: [
+                  SizedBox(
+                    key: ValueKey('loc-both'),
+                    child: AgentLocationText(
+                      nodeName: 'workstation-a',
+                      location: '~/P/tunn.sh',
+                    ),
+                  ),
+                  SizedBox(
+                    key: ValueKey('loc-host-only'),
+                    child: AgentLocationText(nodeName: 'build-box'),
+                  ),
+                  SizedBox(
+                    key: ValueKey('loc-path-only'),
+                    child: AgentLocationText(
+                      nodeName: '',
+                      location: '~/P/tunn.sh',
+                    ),
+                  ),
+                  SizedBox(
+                    key: ValueKey('loc-empty'),
+                    child: AgentLocationText(nodeName: '  ', location: '  '),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('loc-both')),
+            matching: find.text('workstation-a:~/P/tunn.sh'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('loc-host-only')),
+            matching: find.text('build-box'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('loc-host-only')),
+            matching: find.textContaining(':'),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('loc-path-only')),
+            matching: find.text('~/P/tunn.sh'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('loc-path-only')),
+            matching: find.textContaining(':'),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('loc-empty')),
+            matching: find.byType(Text),
+          ),
           findsNothing,
         );
       },

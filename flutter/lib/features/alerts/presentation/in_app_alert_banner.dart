@@ -296,16 +296,12 @@ class _AlertBannerCard extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(width: TunnSpace.sm),
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 96),
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerRight,
-                                  child: TunnStatusPill(
-                                    label: pillLabel,
-                                    color: displayColor,
-                                    compact: true,
-                                  ),
+                              fittedAccessory(
+                                context,
+                                TunnStatusPill(
+                                  label: pillLabel,
+                                  color: displayColor,
+                                  compact: true,
                                 ),
                               ),
                             ],
@@ -324,11 +320,14 @@ class _AlertBannerCard extends StatelessWidget {
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 52),
                 child: Material(
-                  color: scheme.surfaceContainerHigh,
+                  color: Color.alphaBlend(
+                    scheme.onSurface.withValues(alpha: isDark ? 0.08 : 0.06),
+                    surfaceColor,
+                  ),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(TunnRadius.well),
                     side: BorderSide(
-                      color: scheme.outlineVariant.withValues(alpha: 0.7),
+                      color: palette.borderFor(brightness),
                       width: 0.75,
                     ),
                   ),

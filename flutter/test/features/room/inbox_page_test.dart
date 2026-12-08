@@ -1051,4 +1051,97 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'live done dot tooltip announces Done (not msg), blocked fallback uses Blocked pill, and offline node dims to 0.72',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(
+          name: 'workstation-a',
+          online: true,
+          agents: [
+            RoomAgent(
+              tab: 'p-blk-fallback',
+              title: 'Claude Code',
+              app: 'claude',
+              cwd: '~/Projects/tunn.sh',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                since: '2026-12-05T11:55:00Z',
+              ),
+              since: '2026-12-05T11:55:00Z',
+            ),
+            RoomAgent(
+              tab: 'p-done-msg',
+              title: 'Refactor router',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.done,
+                msg: 'Updated 14 handlers',
+                since: '2026-12-05T11:50:00Z',
+              ),
+              since: '2026-12-05T11:50:00Z',
+            ),
+          ],
+        ),
+        RoomNode(name: 'build-box', online: false),
+      ]);
+      addTearDown(controller.dispose);
+
+      final entries = [
+        ...reconcileInboxWithRoom(const [], controller.room!, now: fixedNow),
+        InboxEntry(
+          id: 'build-box:p-off:error:2026-12-05T11:40:00Z',
+          nodeName: 'build-box',
+          tab: 'p-off',
+          alertState: AgentState.error,
+          title: 'offline-build',
+          since: '2026-12-05T11:40:00Z',
+          receivedAt: DateTime.utc(2026, 12, 5, 11, 40),
+        ),
+      ];
+
+      await tester.pumpWidget(
+        wrap(controller, entries: entries, initialFilter: InboxFilter.all),
+      );
+      await tester.pumpAndSettle();
+
+      // Generic title + blocked with empty msg promotes 'Needs permission'
+      // to primary line and uses 'Blocked' in the compact pill.
+      final blkRow = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-blk-fallback'),
+      );
+      expect(
+        find.descendant(of: blkRow, matching: find.text('Needs permission')),
+        findsOneWidget,
+      );
+      final blkPill = tester.widget<TunnStatusPill>(
+        find.descendant(of: blkRow, matching: find.byType(TunnStatusPill)),
+      );
+      expect(blkPill.label, 'Blocked');
+
+      // Live done dot tooltip announces 'Done', not free-text msg.
+      final doneRow = find.byKey(
+        const ValueKey('inbox-item:workstation-a:p-done-msg'),
+      );
+      final doneTooltip = tester.widget<Tooltip>(
+        find.descendant(of: doneRow, matching: find.byType(Tooltip)),
+      );
+      expect(doneTooltip.message, 'Done');
+
+      // Offline node row dims its content to 0.72 opacity without a chevron.
+      final offlineRow = find.byKey(
+        const ValueKey('inbox-item:build-box:p-off'),
+      );
+      final offlineOpacity = tester.widget<Opacity>(
+        find.descendant(of: offlineRow, matching: find.byType(Opacity)),
+      );
+      expect(offlineOpacity.opacity, 0.72);
+      expect(
+        find.descendant(of: doneRow, matching: find.byType(Opacity)),
+        findsNothing,
+      );
+    },
+  );
 }
