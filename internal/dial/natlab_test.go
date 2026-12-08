@@ -803,6 +803,209 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 	<-done
 }
 
+// TestNatlabNATPortDriftAndHighLoss proves that a live direct QUIC resume
+// session survives repeated mid-session NAT mapping drifts (callerEP.Rebind)
+// and sustained 20% bidirectional UDP packet loss + jitter without dropping
+// bytes or rebuilding the session.
+func TestNatlabNATPortDriftAndHighLoss(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(41)
+	key := testHostKey(t)
+
+	callerEP := w.Add("caller", natlab.Cone)
+	nodeEP := w.Add("node", natlab.Public)
+	defer callerEP.Close()
+	defer nodeEP.Close()
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			HeadStart: 200 * time.Millisecond,
+			Stdin:     pr, Stdout: out, Log: io.Discard,
+			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{
+					resume:  true,
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+				}, nil
+			},
+			startRelayFn: func(context.Context, chan<- *winner) {},
+		})
+	}()
+
+	var want strings.Builder
+	sendAndWait := func(msg string) {
+		t.Helper()
+		if _, err := pw.Write([]byte(msg)); err != nil {
+			t.Fatalf("write %q: %v", msg, err)
+		}
+		want.WriteString(msg)
+		if !out.waitFor(want.Len(), 15*time.Second) {
+			t.Fatalf("timed out waiting for %q; got %q", want.String(), out.String())
+		}
+	}
+
+	sendAndWait("baseline\n")
+
+	// Phase A: Two mid-session NAT mapping drifts without closing the client socket.
+	for i := 1; i <= 2; i++ {
+		callerEP.Rebind()
+		sendAndWait(fmt.Sprintf("nat-drift-%d\n", i))
+	}
+
+	// Phase B: Sustained 20% bidirectional UDP packet loss + latency/jitter.
+	imp := natlab.Impairment{
+		Latency:  25 * time.Millisecond,
+		Jitter:   15 * time.Millisecond,
+		LossRate: 0.20,
+	}
+	callerEP.SetImpairment(imp)
+	nodeEP.SetImpairment(imp)
+
+	var burst strings.Builder
+	for i := range 20 {
+		fmt.Fprintf(&burst, "loss-line-%02d\n", i)
+	}
+	sendAndWait(burst.String())
+
+	if got := out.String(); got != want.String() {
+		t.Fatalf("byte stream mismatch after NAT drift + 20%% loss: got %d bytes, want %d", len(got), want.Len())
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+	cancel()
+	<-done
+}
+
+// TestNatlabActiveMigrateMultiRoam proves that 3 consecutive interface roams on
+// a direct QUIC session complete via 1-RTT active migration (binding a fresh
+// UDP socket each time) without ever detaching the resume transport (zero
+// OnLink(false) notifications) and without rebuilding the server session.
+func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(42)
+	key := testHostKey(t)
+
+	nodeEP := w.Add("node", natlab.Public)
+	defer nodeEP.Close()
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) { _ = mgr.Serve(softClose{c}) })
+
+	var (
+		epMu   sync.Mutex
+		eps    []*natlab.Endpoint
+		linkMu sync.Mutex
+		downs  int
+	)
+	newEP := func() (net.PacketConn, error) {
+		epMu.Lock()
+		defer epMu.Unlock()
+		ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
+		eps = append(eps, ep)
+		return ep, nil
+	}
+	t.Cleanup(func() {
+		epMu.Lock()
+		defer epMu.Unlock()
+		for _, ep := range eps {
+			_ = ep.Close()
+		}
+	})
+
+	probeCh := make(chan struct{}, 4)
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir: t.TempDir(), StunPrimary: "off",
+			HeadStart: 200 * time.Millisecond,
+			Probe:     probeCh,
+			OnLink: func(up bool) {
+				if !up {
+					linkMu.Lock()
+					downs++
+					linkMu.Unlock()
+				}
+			},
+			Stdin:     pr, Stdout: out, Log: io.Discard,
+			newSocket: newEP,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{
+					resume:  true,
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands:   []proto.Candidate{candOf("host", nodeEP.PublicAddr())},
+				}, nil
+			},
+			startRelayFn: func(context.Context, chan<- *winner) {},
+		})
+	}()
+
+	var want strings.Builder
+	sendAndWait := func(msg string) {
+		t.Helper()
+		if _, err := pw.Write([]byte(msg)); err != nil {
+			t.Fatalf("write %q: %v", msg, err)
+		}
+		want.WriteString(msg)
+		if !out.waitFor(want.Len(), 15*time.Second) {
+			t.Fatalf("timed out waiting for %q; got %q", want.String(), out.String())
+		}
+	}
+
+	sendAndWait("pre-roam\n")
+
+	for round := 1; round <= 3; round++ {
+		epMu.Lock()
+		prev := eps[len(eps)-1]
+		beforeCount := len(eps)
+		epMu.Unlock()
+
+		prev.Blackhole(true)
+		probeCh <- struct{}{}
+
+		sendAndWait(fmt.Sprintf("roam-%d\n", round))
+
+		epMu.Lock()
+		afterCount := len(eps)
+		epMu.Unlock()
+		if afterCount <= beforeCount {
+			t.Fatalf("roam #%d did not bind a new UDP socket (count stayed %d)", round, afterCount)
+		}
+	}
+
+	linkMu.Lock()
+	downCount := downs
+	linkMu.Unlock()
+	if downCount != 0 {
+		t.Fatalf("observed %d OnLink(false) events during 3 active migrations, want 0", downCount)
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+	cancel()
+	<-done
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 // stunRunnerOn wires a runner's STUN client onto a natlab endpoint, so
