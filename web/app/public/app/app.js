@@ -9,6 +9,12 @@
   const isAndroid = /Android/i.test(ua);
 
   const iosBtn = document.getElementById("btn-ios");
+  const androidBtn = document.getElementById("btn-android");
+
+  if (isAndroid && androidBtn && iosBtn) {
+    iosBtn.classList.remove("btn-primary");
+    androidBtn.classList.add("btn-primary");
+  }
 
   // Show the pairing banner on /pair or whenever a #t= token is present.
   const banner = document.getElementById("pair-banner");
@@ -17,13 +23,11 @@
 
     const primaryInstall = document.getElementById("pair-install");
     if (primaryInstall) {
-      if (isAndroid) {
-        primaryInstall.textContent = "Android · coming soon";
-        primaryInstall.classList.remove("btn-primary");
-        primaryInstall.classList.add("btn-disabled");
-        primaryInstall.removeAttribute("href");
-        primaryInstall.setAttribute("aria-disabled", "true");
-      } else if (iosBtn) {
+      if (isAndroid && androidBtn) {
+        primaryInstall.textContent = "Download Android APK ↓";
+        primaryInstall.setAttribute("href", androidBtn.getAttribute("href") || "#download");
+        primaryInstall.setAttribute("rel", "noopener noreferrer");
+      } else if (isIOS && iosBtn) {
         primaryInstall.textContent = "Join iOS TestFlight →";
         primaryInstall.setAttribute("href", iosBtn.getAttribute("href") || "#download");
         primaryInstall.setAttribute("target", "_blank");
