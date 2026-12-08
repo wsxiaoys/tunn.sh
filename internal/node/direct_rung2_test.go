@@ -662,3 +662,56 @@ func TestDirectCandidates(t *testing.T) {
 		t.Error("a missing listener must report no candidates")
 	}
 }
+
+func TestDirectCandidatesAdvertiseOverride(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	srflx := &proto.Candidate{Type: "srflx", Host: "198.51.100.10", Port: 44444}
+	dl.setSrflx(srflx)
+
+	t.Run("valid IPv4 override", func(t *testing.T) {
+		t.Setenv("TUNN_DIRECT_ADVERTISE", " 127.0.0.1:41234 ")
+		got := dl.candidates()
+		want := []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41234}}
+		if len(got) != 1 || got[0] != want[0] {
+			t.Fatalf("candidates() = %+v, want %+v", got, want)
+		}
+		var nilLink *directLink
+		if nilLink.candidates() != nil {
+			t.Fatal("nil directLink must still return nil when TUNN_DIRECT_ADVERTISE is set")
+		}
+	})
+
+	t.Run("valid IPv4-mapped IPv6 unmaps", func(t *testing.T) {
+		t.Setenv("TUNN_DIRECT_ADVERTISE", "[::ffff:127.0.0.1]:41235")
+		got := dl.candidates()
+		want := []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 41235}}
+		if len(got) != 1 || got[0] != want[0] {
+			t.Fatalf("candidates() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("valid IPv6 override", func(t *testing.T) {
+		t.Setenv("TUNN_DIRECT_ADVERTISE", "[::1]:41236")
+		got := dl.candidates()
+		want := []proto.Candidate{{Type: "host", Host: "::1", Port: 41236}}
+		if len(got) != 1 || got[0] != want[0] {
+			t.Fatalf("candidates() = %+v, want %+v", got, want)
+		}
+	})
+
+	for _, bad := range []string{"not-an-addr", "127.0.0.1:0", "127.0.0.1"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			t.Setenv("TUNN_DIRECT_ADVERTISE", bad)
+			got := dl.candidates()
+			if !containsCandidate(got, *srflx) {
+				t.Fatalf("invalid override %q did not fall back to normal candidates: %+v", bad, got)
+			}
+			for _, c := range got {
+				if c.Type == "host" && c.Port != dl.port {
+					t.Errorf("fallback host candidate port = %d, want %d", c.Port, dl.port)
+				}
+			}
+		})
+	}
+}

@@ -65,6 +65,7 @@ type NetFaultProxy struct {
 	profile        NetProfile
 	blackholeUntil time.Time
 	conns          map[int64]*proxiedConn
+	udp            *UDPFaultProxy
 
 	nextConnID atomic.Int64
 	totalConns atomic.Int64
@@ -127,6 +128,9 @@ func StartNetFaultProxy(upstream string, initial NetProfile, logPath string) (*N
 	mux.HandleFunc("/status", p.handleStatus)
 	mux.HandleFunc("/profile", p.handleProfile)
 	mux.HandleFunc("/drop", p.handleDrop)
+	mux.HandleFunc("/udp/status", p.handleUDPStatus)
+	mux.HandleFunc("/udp/blackhole", p.handleUDPBlackhole)
+	mux.HandleFunc("/udp/clean", p.handleUDPClean)
 	p.ctrlSrv = &http.Server{Handler: mux}
 
 	p.logEvent(netfaultEvent{
@@ -148,6 +152,20 @@ func StartNetFaultProxy(upstream string, initial NetProfile, logPath string) (*N
 
 func (p *NetFaultProxy) ListenAddr() string { return p.ln.Addr().String() }
 func (p *NetFaultProxy) ControlURL() string { return "http://" + p.ctrlLn.Addr().String() }
+
+// AttachUDP exposes a UDPFaultProxy's control endpoints (/udp/*) on this
+// proxy's HTTP control server.
+func (p *NetFaultProxy) AttachUDP(u *UDPFaultProxy) {
+	p.mu.Lock()
+	p.udp = u
+	p.mu.Unlock()
+}
+
+func (p *NetFaultProxy) udpProxy() *UDPFaultProxy {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.udp
+}
 
 func (p *NetFaultProxy) Close() error {
 	p.cancel()
@@ -283,6 +301,33 @@ func (p *NetFaultProxy) handleDrop(w http.ResponseWriter, r *http.Request) {
 	dropped := p.dropAllConns("http_drop")
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"dropped": dropped})
+}
+
+func (p *NetFaultProxy) handleUDPStatus(w http.ResponseWriter, r *http.Request) {
+	u := p.udpProxy()
+	if u == nil {
+		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleStatus(w, r)
+}
+
+func (p *NetFaultProxy) handleUDPBlackhole(w http.ResponseWriter, r *http.Request) {
+	u := p.udpProxy()
+	if u == nil {
+		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleBlackhole(w, r)
+}
+
+func (p *NetFaultProxy) handleUDPClean(w http.ResponseWriter, r *http.Request) {
+	u := p.udpProxy()
+	if u == nil {
+		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
+		return
+	}
+	u.handleClean(w, r)
 }
 
 func (p *NetFaultProxy) acceptLoop() {
