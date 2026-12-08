@@ -1785,3 +1785,165 @@ func TestReconnectStateDiagnostics(t *testing.T) {
 		t.Fatalf("final state = %+v, want zero ReconnectState", last)
 	}
 }
+
+// blockingWriteConn wraps a net.Conn so that once armed, Write blocks until
+// release is closed — deliberately ignoring Close(), simulating a transport
+// whose Write does not unblock promptly on Close (e.g. QUIC flow control
+// against a dead peer after a network switch).
+type blockingWriteConn struct {
+	net.Conn
+	armed        atomic.Bool
+	writeBlocked chan struct{}
+	blockedOnce  sync.Once
+	release      chan struct{}
+}
+
+func (c *blockingWriteConn) Write(p []byte) (int, error) {
+	if c.armed.Load() {
+		c.blockedOnce.Do(func() { close(c.writeBlocked) })
+		<-c.release
+		return 0, io.ErrClosedPipe
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blockingWriteConn) Close() error {
+	// Intentionally leave a blocked Write parked until release is closed;
+	// only unblock Read on the underlying pipe.
+	return c.Conn.Close()
+}
+
+// TestReattachNotBlockedByStalledPrevGenWrite verifies that a reattached gen-2
+// transport immediately delivers PONG and frameData end-to-end even while
+// gen-1's writeLoop is still blocked inside Write() on a dead transport.
+func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ServerDefaults())
+	defer m.Close()
+
+	srvCh := make(chan *VirtualConn, 1)
+	go func() {
+		if vc, err := m.Accept(); err == nil {
+			srvCh <- vc
+		}
+	}()
+
+	release := make(chan struct{})
+	defer close(release)
+
+	var (
+		mu       sync.Mutex
+		dialNum  int
+		gen1Srv  *blockingWriteConn
+		gen1Cli  net.Conn
+		gen2Done = make(chan struct{})
+	)
+	dial := func() (net.Conn, error) {
+		cc, sc := net.Pipe()
+		mu.Lock()
+		dialNum++
+		n := dialNum
+		if n == 1 {
+			bw := &blockingWriteConn{
+				Conn:         sc,
+				writeBlocked: make(chan struct{}),
+				release:      release,
+			}
+			gen1Srv = bw
+			gen1Cli = cc
+			mu.Unlock()
+			go m.Serve(bw)
+			return cc, nil
+		}
+		if n == 2 {
+			close(gen2Done)
+		}
+		mu.Unlock()
+		go m.Serve(sc)
+		return cc, nil
+	}
+
+	ccfg := ClientDefaults()
+	ccfg.Backoff = []time.Duration{15 * time.Millisecond}
+	cl, err := NewClient(dial, ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- cl.Run(ctx) }()
+	defer func() {
+		cancel()
+		_ = cl.Close()
+		<-runDone
+	}()
+
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	var srv *VirtualConn
+	select {
+	case srv = <-srvCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never accepted session")
+	}
+
+	// Confirm gen-1 is flowing normally first.
+	if _, err := srv.Write([]byte("before-")); err != nil {
+		t.Fatalf("srv initial write: %v", err)
+	}
+	if got := string(readN(t, cl.Conn(), len("before-"))); got != "before-" {
+		t.Fatalf("initial read = %q, want %q", got, "before-")
+	}
+
+	// Arm gen-1 server Write to block indefinitely (ignoring Close), then write
+	// from the server so gen-1's writeLoop enters Write() and parks there.
+	mu.Lock()
+	bw := gen1Srv
+	c1 := gen1Cli
+	mu.Unlock()
+	bw.armed.Store(true)
+
+	if _, err := srv.Write([]byte("during-stall-")); err != nil {
+		t.Fatalf("srv write while arming stall: %v", err)
+	}
+	select {
+	case <-bw.writeBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("gen-1 writeLoop never entered blocked Write")
+	}
+
+	// Cut client gen-1 so the client redials and reattaches on gen-2 while
+	// gen-1's server-side Write() is still blocked.
+	_ = c1.Close()
+
+	select {
+	case <-gen2Done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never dialed gen-2 transport")
+	}
+
+	// Gen-2 must answer PING with PONG promptly without waiting on gen-1.
+	sampleCtx, sampleCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer sampleCancel()
+	if _, ok := cl.SampleRTT(sampleCtx); !ok {
+		t.Fatal("gen-2 SampleRTT (PING/PONG) blocked behind gen-1 Write")
+	}
+
+	// Gen-2 must also replay the in-flight bytes and deliver fresh frameData
+	// while gen-1's Write() is still blocked.
+	if _, err := srv.Write([]byte("after-reattach")); err != nil {
+		t.Fatalf("srv post-reattach write: %v", err)
+	}
+	want := "during-stall-after-reattach"
+	_ = cl.Conn().SetReadDeadline(time.Now().Add(3 * time.Second))
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(cl.Conn(), got); err != nil {
+		t.Fatalf("gen-2 data read blocked behind gen-1 Write: %v (partial=%q)", err, string(got))
+	}
+	if string(got) != want {
+		t.Fatalf("gen-2 data = %q, want %q", string(got), want)
+	}
+}

@@ -144,3 +144,39 @@ func TestPrefixOf(t *testing.T) {
 		t.Errorf("prefixOf(v6) = %v (addr %v), %v", p, p.Addr(), ok)
 	}
 }
+
+// buildMonitor retains CGNAT (100.64.0.0/10) unicast addresses used by cellular
+// and VPN/TUN interfaces while build (used by List) still excludes them, and
+// both drop loopback, link-local, unspecified, multicast, and down interfaces.
+func TestBuildMonitorIncludesCGNAT(t *testing.T) {
+	t.Parallel()
+	raw := []rawIface{
+		{Name: "en0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.20/24")}},
+		{Name: "pdp_ip0", Up: true, Addrs: []netip.Prefix{pfx(t, "100.64.12.34/10")}}, // cellular CGNAT
+		{Name: "utun3", Up: true, Addrs: []netip.Prefix{pfx(t, "100.100.1.2/32")}},    // VPN/Tailscale CGNAT
+		{Name: "lo", Up: true, Addrs: []netip.Prefix{pfx(t, "127.0.0.1/8"), pfx(t, "::1/128")}},
+		{Name: "en1", Up: true, Addrs: []netip.Prefix{pfx(t, "169.254.1.1/16"), pfx(t, "fe80::1/64")}},
+		{Name: "en2", Up: true, Addrs: []netip.Prefix{pfx(t, "0.0.0.0/32"), pfx(t, "224.0.0.1/32")}},
+		{Name: "utun4", Up: false, Addrs: []netip.Prefix{pfx(t, "100.64.99.9/32")}}, // down
+	}
+
+	dialable := build(raw, "en0")
+	if len(dialable) != 1 || dialable[0].IP.String() != "192.168.1.20" {
+		t.Fatalf("build (List) kept %+v, want only 192.168.1.20 (CGNAT excluded)", dialable)
+	}
+
+	mon := buildMonitor(raw, "en0")
+	want := []string{"192.168.1.20", "100.64.12.34", "100.100.1.2"}
+	var got []string
+	for _, a := range mon {
+		got = append(got, a.IP.String())
+	}
+	if len(got) != len(want) {
+		t.Fatalf("buildMonitor kept %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("buildMonitor = %v, want %v", got, want)
+		}
+	}
+}

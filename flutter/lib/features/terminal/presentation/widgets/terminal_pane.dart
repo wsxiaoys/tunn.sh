@@ -145,12 +145,11 @@ class TerminalPane extends StatelessWidget {
                     left: 0,
                     right: 0,
                     child: TunnTransientBanner(
-                      child: IgnorePointer(
-                        child: TerminalCtrlDegradedNotice(
-                          palette: palette,
-                          brightness: brightness,
-                          usingSnapshotTabs: usingSnapshotTabs,
-                        ),
+                      child: TerminalCtrlDegradedNotice(
+                        palette: palette,
+                        brightness: brightness,
+                        usingSnapshotTabs: usingSnapshotTabs,
+                        onReconnect: () => unawaited(session.reconnect()),
                       ),
                     ),
                   ),

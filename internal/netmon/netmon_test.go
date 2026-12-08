@@ -213,6 +213,33 @@ func TestFingerprint(t *testing.T) {
 	if fingerprint(a) == fingerprint(b) {
 		t.Fatal("prefix-length change must change the fingerprint")
 	}
+	// Interface name is included when non-empty, so moving the same IP/prefix
+	// onto a different interface (e.g. en0 -> en1 or VPN) changes the fingerprint.
+	en0 := []netiface.Addr{{
+		Iface:  "en0",
+		IP:     netip.MustParseAddr("192.168.1.5"),
+		Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+	}}
+	en1 := []netiface.Addr{{
+		Iface:  "en1",
+		IP:     netip.MustParseAddr("192.168.1.5"),
+		Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+	}}
+	if got := fingerprint(en0); got != "en0:192.168.1.5/24;" {
+		t.Fatalf("en0 fingerprint = %q, want %q", got, "en0:192.168.1.5/24;")
+	}
+	if fingerprint(en0) == fingerprint(en1) {
+		t.Fatal("interface name change must change the fingerprint")
+	}
+	// CGNAT/VPN interface coming up changes the fingerprint.
+	withVPN := append(append([]netiface.Addr(nil), en0...), netiface.Addr{
+		Iface:  "utun3",
+		IP:     netip.MustParseAddr("100.64.0.5"),
+		Prefix: netip.MustParsePrefix("100.64.0.0/10"),
+	})
+	if fingerprint(en0) == fingerprint(withVPN) {
+		t.Fatal("adding CGNAT/VPN address must change the fingerprint")
+	}
 }
 
 // ── shared Subscribe fan-out ────────────────────────────────────────────────

@@ -82,6 +82,16 @@ type RelayClient struct {
 // SetResumeFallback implements resumeFallbackTransport.
 func (c *RelayClient) SetResumeFallback(v bool) { c.resumeFallback = v }
 
+// ResetPool implements poolResetter: it retires stale pooled relay connections
+// so a resume redial after a network switch dials fresh instead of stalling on
+// a half-open TCP socket. Active streams on other sessions keep running until
+// they close or detach on their own.
+func (c *RelayClient) ResetPool() {
+	if c.cfg.Pool != nil {
+		c.cfg.Pool.Reset()
+	}
+}
+
 // NewRelayClient builds the in-process transport. A nil HostKey accepts any
 // relay host key: the embedded app must supply a pinned callback (it already
 // pins the relay as a trusted host) or this leg is unauthenticated.

@@ -8,11 +8,12 @@ import (
 	"time"
 )
 
-// sendFrame writes one frame to tr under the write mutex, refusing to write to
-// a transport that has been superseded by a newer generation.
+// sendFrame writes one frame to tr, refusing to write to a transport that has
+// been superseded by a newer generation. Each transport generation has its own
+// net.Conn and single writeLoop goroutine, so writes do not share a mutex
+// across generations (a stalled old generation must never block a reattached
+// one).
 func (s *session) sendFrame(tr net.Conn, gen uint64, typ byte, payload []byte) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	s.mu.Lock()
 	stale := s.gen != gen || (typ != frameClose && s.closed)
 	s.mu.Unlock()

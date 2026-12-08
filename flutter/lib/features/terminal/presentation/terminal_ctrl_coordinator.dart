@@ -26,6 +26,7 @@ class TerminalCtrlCoordinator {
     required this._onCwdChanged,
     required this._emitEvent,
     this._onTabSwitchReady,
+    this._onCtrlDegraded,
     List<RoomAgent> snapshotAgents = const [],
   }) {
     _snapshotTabs = snapshotTabsFromRoomAgents(snapshotAgents);
@@ -80,6 +81,7 @@ class TerminalCtrlCoordinator {
   final void Function(String kind, Map<String, Object?> fields) _emitEvent;
   final void Function(String tabId, String reason, int elapsedMs)?
   _onTabSwitchReady;
+  final VoidCallback? _onCtrlDegraded;
 
   late final TerminalOptimisticCwdTracker _cwdTracker;
   late final TerminalTabSwitchTracker _switchTracker;
@@ -427,6 +429,10 @@ class TerminalCtrlCoordinator {
       _expectedBlockedTabId = null;
     }
     _ctrlDegraded = true;
+    if (!wasDegraded &&
+        (_hasLiveState || _muxer.isNotEmpty || _snapshotTabs.isNotEmpty)) {
+      _onCtrlDegraded?.call();
+    }
     if (!wasUsingSnapshot && isUsingSnapshotTabs) {
       _emitStateApplied();
     }

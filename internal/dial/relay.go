@@ -58,6 +58,12 @@ type RelayTransport interface {
 // target directly.
 type resumeFallbackTransport interface{ SetResumeFallback(bool) }
 
+// poolResetter is implemented by a RelayTransport backed by a shared RelayPool
+// (RelayClient). Calling ResetPool retires stale pooled connections without
+// interrupting active streams on other sessions, so a resume redial after a
+// network switch dials fresh instead of stalling on a half-open TCP socket.
+type poolResetter interface{ ResetPool() }
+
 // DiagTransport is the optional relay-side capability the diagnostic runner
 // (`tunn ping`) needs beyond RelayTransport: a per-node metadata lookup and the
 // central-relay diagnostic stream. Both the desktop sshCLI and the embedded

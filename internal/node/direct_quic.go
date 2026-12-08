@@ -223,11 +223,16 @@ func (c *quicStreamConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 // the peer's direction. It is the splice's half-close; Close resets both.
 func (c *quicStreamConn) CloseWrite() error { return c.Stream.Close() }
 
-// Close terminates both directions of the QUIC stream (quic.Stream.Close alone
-// only closes the write side, leaving a blocked Read open against a stalled
-// revoked peer).
+// Close terminates both directions of the QUIC stream. quic.Stream.Close alone
+// only closes the write side (leaving a blocked Read open against a stalled
+// revoked peer) and does not wake a goroutine blocked in Write waiting on flow
+// control against a dead peer. Setting an expired write deadline wakes
+// SendStream.writeChan immediately without sending RESET_STREAM, so
+// already-buffered bytes (such as frameInvalid + FIN) are still delivered
+// cleanly on live connections.
 func (c *quicStreamConn) Close() error {
 	c.Stream.CancelRead(0)
+	_ = c.Stream.SetWriteDeadline(time.Now())
 	return c.Stream.Close()
 }
 
