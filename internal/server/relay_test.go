@@ -570,9 +570,9 @@ func assertNoRelayLeak(t *testing.T, s *Server, adminPK ssh.PublicKey) {
 // second candidate is still setting up; the abandoned branch's goroutines must
 // finish once that peer answers, not pile up round after round. The slow peer's
 // ack is bounded (a delay, not the 5s relayTimeout), so no package var is
-// mutated and the test is race-free.
+// mutated and the test is race-free. Not t.Parallel(): assertNoRelayLeak reads
+// process-wide runtime.NumGoroutine(), so concurrent tests would skew the count.
 func TestSetupRelaysNoGoroutineLeakOnEarlyReturn(t *testing.T) {
-	t.Parallel()
 	s, sessB, adminPK, relays := relayPairServer(t, "relay-fast", "relay-slow")
 	serveRelayNode(sessB, nil)
 	serveRelayNode(relays["relay-fast"], nil)
@@ -582,9 +582,9 @@ func TestSetupRelaysNoGoroutineLeakOnEarlyReturn(t *testing.T) {
 
 // TestSetupRelaysNoGoroutineLeakOnRelayFailure: R refuses at once while the
 // target B is still in flight, so setupRelay returns false immediately and B's
-// leg finishes on its own bound; repeated failures must not accumulate.
+// leg finishes on its own bound; repeated failures must not accumulate. Not
+// t.Parallel() for the same process-wide NumGoroutine reason as above.
 func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
-	t.Parallel()
 	s, sessB, adminPK, relays := relayPairServer(t, "relay-refuse")
 	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
 	serveRelayNodeHook(relays["relay-refuse"], nil, func(proto.RelayControl) relayNodeAck { return relayAckRefuse })
