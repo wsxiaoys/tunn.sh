@@ -1008,8 +1008,11 @@ func TestLiveCoordinatorNoClaimerNoUpdateTokenCycleDedup(t *testing.T) {
 		expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
 	}
 
-	// 3. After StartCooldown expires, a new LiveEventStart IS allowed.
+	// 3. After StartCooldown expires, a new idle -> active cycle allows a fresh
+	// LiveEventStart.
 	advance(2 * time.Hour) // total 8h elapsed
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
 	setCounts(LiveSummary{Working: 1})
 	coord.Sync(roomID)
 	rec = recvLivePush(t, iosProv.ch)
@@ -1025,6 +1028,142 @@ func TestLiveCoordinatorNoClaimerNoUpdateTokenCycleDedup(t *testing.T) {
 	rec = recvLivePush(t, iosProv.ch)
 	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-noclaimer" {
 		t.Fatalf("unexpected start after ClearSubscriber: %+v", rec)
+	}
+}
+
+func TestLiveCoordinatorNegativeStartCooldownDisablesCrossCycleDedup(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-neg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:             fp,
+		RoomID:         roomID,
+		Platform:       "ios",
+		Env:            "prod",
+		Token:          "dev-neg",
+		LiveEnabled:    true,
+		LiveStartToken: "start-neg",
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:      20 * time.Millisecond,
+		StartCooldown: -1,
+	})
+	t.Cleanup(coord.Close)
+
+	// 1. First active -> sends LiveEventStart.
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-neg" {
+		t.Fatalf("unexpected first start: %+v", rec)
+	}
+
+	// 2. Staying active within the same burst still suppresses duplicate start.
+	setCounts(LiveSummary{Working: 2})
+	coord.Sync(roomID)
+	expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
+
+	// 3. Idle -> active with StartCooldown < 0 allows a fresh LiveEventStart.
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-neg" {
+		t.Fatalf("unexpected start after idle->active with negative StartCooldown: %+v", rec)
+	}
+}
+
+func TestLiveCoordinatorRedisClaimReleaseWithoutClearSubscriber(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:             fp,
+		RoomID:         roomID,
+		Platform:       "ios",
+		Env:            "prod",
+		Token:          "dev-release",
+		LiveEnabled:    true,
+		LiveStartToken: "start-release",
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:      20 * time.Millisecond,
+		StartCooldown: 8 * time.Hour,
+	})
+	t.Cleanup(coord.Close)
+
+	// 1. Seed a claim as if another edge sent LiveEventStart; this edge loses
+	// the claim and records startSent in memory.
+	if ok, err := st.ClaimLiveStart(fp, "start-release", 8*time.Hour); err != nil || !ok {
+		t.Fatalf("seed ClaimLiveStart = (%v, %v)", ok, err)
+	}
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
+
+	// 2. Peer edge releases the Redis claim without NotifyLiveChanged; on the
+	// next idle -> active cycle this edge consults Redis and sends LiveEventStart.
+	if err := st.ReleaseLiveStart(fp); err != nil {
+		t.Fatal(err)
+	}
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-release" {
+		t.Fatalf("unexpected start after peer ReleaseLiveStart: %+v", rec)
 	}
 }
 

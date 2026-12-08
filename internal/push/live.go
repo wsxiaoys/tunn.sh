@@ -40,9 +40,11 @@ type LiveOptions struct {
 	// "All done" state before an immediate-dismissal `end` push is sent.
 	// Zero uses DefaultLiveEndLinger (90s); negative disables lingering.
 	EndLinger time.Duration
-	// StartCooldown bounds the push-to-start dedup cooldown (both the
-	// cross-edge claim TTL and per-edge in-memory suppression).
-	// Zero uses DefaultLiveStartCooldown (8h); negative disables claiming.
+	// StartCooldown bounds the push-to-start dedup cooldown (cross-edge claim
+	// TTL when the store implements LiveStartClaimer, or per-edge in-memory
+	// suppression across idle -> active cycles when no claimer is present).
+	// Zero uses DefaultLiveStartCooldown (8h); negative disables claiming and
+	// cross-cycle cooldown suppression.
 	StartCooldown time.Duration
 	// Now returns the current time. Zero uses time.Now.
 	Now func() time.Time
@@ -321,7 +323,7 @@ func (c *LiveCoordinator) releaseStartClaim(fp string) {
 func (c *LiveCoordinator) clearUpdateTokenAndReleaseClaim(fp, expectedToken string) {
 	if cur, found, err := c.reg.GetPushEndpoint(fp); err == nil && found && cur.LiveUpdateToken == expectedToken {
 		cur.LiveUpdateToken = ""
-		cur.UpdatedAt = time.Now().UTC()
+		cur.UpdatedAt = c.now().UTC()
 		_ = c.reg.PutPushEndpoint(cur)
 	}
 	c.releaseStartClaim(fp)
@@ -576,7 +578,11 @@ func (c *LiveCoordinator) flush(roomID string) {
 					}
 				} else if ep.LiveStartToken != "" {
 					if hasPrev && prev.startSent && prev.startToken == ep.LiveStartToken {
-						if c.startCooldown <= 0 || prev.startSentAt.IsZero() || c.now().Before(prev.startSentAt.Add(c.startCooldown)) {
+						if prev.active {
+							continue
+						}
+						if c.claimer == nil && c.startCooldown > 0 &&
+							(prev.startSentAt.IsZero() || c.now().Before(prev.startSentAt.Add(c.startCooldown))) {
 							continue
 						}
 					}
@@ -637,7 +643,8 @@ func (c *LiveCoordinator) flush(roomID string) {
 					}
 				}
 			} else {
-				if ep.LiveUpdateToken != "" {
+				deadUpdate := hasPrev && prev.ended && ep.LiveUpdateToken != "" && prev.updateToken == ep.LiveUpdateToken
+				if ep.LiveUpdateToken != "" && !deadUpdate {
 					if hasPrev && prev.lingering && prev.updateToken == ep.LiveUpdateToken {
 						continue
 					}
@@ -693,15 +700,25 @@ func (c *LiveCoordinator) flush(roomID string) {
 					}
 				} else {
 					c.stopEndTimer(roomID, fp)
-					if hasPrev && prev.startSent {
-						c.setState(roomID, fp, liveDispatchState{
+					if hasPrev && prev.startSent && c.claimer == nil && c.startCooldown > 0 {
+						next := liveDispatchState{
 							active:      false,
 							startSent:   true,
 							startToken:  prev.startToken,
 							startSentAt: prev.startSentAt,
-						})
-					} else if hasPrev && (prev.active || prev.lingering) {
-						c.setState(roomID, fp, liveDispatchState{active: false})
+						}
+						if deadUpdate {
+							next.updateToken = ep.LiveUpdateToken
+							next.ended = true
+						}
+						c.setState(roomID, fp, next)
+					} else if hasPrev && (prev.active || prev.startSent || prev.lingering) {
+						next := liveDispatchState{active: false}
+						if deadUpdate {
+							next.updateToken = ep.LiveUpdateToken
+							next.ended = true
+						}
+						c.setState(roomID, fp, next)
 					}
 				}
 			}
