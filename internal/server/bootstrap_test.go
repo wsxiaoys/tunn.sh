@@ -185,7 +185,8 @@ func TestParseConnectArgs(t *testing.T) {
 // a regular file, replacing a legacy symlink, and prunes the older
 // tunn-<sha256> copies there (each was a distinct app to macOS's TCC).
 func TestBootstrapStableInstall(t *testing.T) {
-	t.Parallel()
+	// Keep sequential: writes and execs fakeSSH / $cache/tunn, which can hit
+	// Linux ETXTBSY (golang/go#22315) if a sibling parallel test forks concurrently.
 	dir := t.TempDir()
 	payload := []byte("#!/bin/sh\nprintf connected > \"$MARKER\"\n")
 	clientBin := filepath.Join(dir, "client")

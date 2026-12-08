@@ -93,7 +93,8 @@ func TestFileSHA256(t *testing.T) {
 }
 
 func TestPreflight(t *testing.T) {
-	t.Parallel()
+	// Keep sequential: writes and directly execs temp scripts, which can hit
+	// Linux ETXTBSY (golang/go#22315) if a sibling parallel test forks concurrently.
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX #!/bin/sh scripts; Windows preflight is exercised via live tunn.exe")
 	}
@@ -227,7 +228,7 @@ func TestReplaceFileFallbackAndRestore(t *testing.T) {
 }
 
 func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
-	t.Parallel()
+	// Keep sequential: Download writes and directly execs a temp binary (ETXTBSY).
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
@@ -261,7 +262,7 @@ func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
 }
 
 func TestDownloadSuccessAndMismatch(t *testing.T) {
-	t.Parallel()
+	// Keep sequential: Download writes and directly execs a temp binary (ETXTBSY).
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
@@ -364,7 +365,7 @@ func TestReplaceFileWithStaleOld(t *testing.T) {
 }
 
 func TestDownloadCleansStaleOld(t *testing.T) {
-	t.Parallel()
+	// Keep sequential: Download writes and directly execs a temp binary (ETXTBSY).
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
