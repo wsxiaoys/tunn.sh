@@ -397,3 +397,80 @@ func TestRunParallel(t *testing.T) {
 		t.Fatal("/healthz was never probed")
 	}
 }
+
+func TestExternalV6JSONAndHuman(t *testing.T) {
+	t.Parallel()
+	r := Result{
+		NAT:        stun.NATSymmetric,
+		External:   "198.51.100.10:41000",
+		ExternalV6: "[2001:db8::10]:55000",
+		Relay:      Relay{Host: "tunn.sh", RTTMs: 20, Region: "sjc"},
+	}
+	var jbuf strings.Builder
+	if err := r.WriteJSON(&jbuf); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	if !strings.Contains(jbuf.String(), `"external_v6":"[2001:db8::10]:55000"`) {
+		t.Fatalf("JSON missing external_v6: %s", jbuf.String())
+	}
+	var hbuf strings.Builder
+	r.WriteHuman(&hbuf)
+	if !strings.Contains(hbuf.String(), "external v6  [2001:db8::10]:55000\n") {
+		t.Fatalf("WriteHuman missing external v6 line:\n%s", hbuf.String())
+	}
+
+	// Omitted when empty.
+	r2 := Result{NAT: stun.NATCone, Relay: Relay{Host: "tunn.sh"}}
+	jbuf.Reset()
+	if err := r2.WriteJSON(&jbuf); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	if strings.Contains(jbuf.String(), "external_v6") {
+		t.Fatalf("JSON should omit empty external_v6: %s", jbuf.String())
+	}
+	hbuf.Reset()
+	r2.WriteHuman(&hbuf)
+	if strings.Contains(hbuf.String(), "external v6") {
+		t.Fatalf("WriteHuman should omit empty external v6:\n%s", hbuf.String())
+	}
+}
+
+func TestClassifyDualStackV6(t *testing.T) {
+	v6PC, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = v6PC.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = stun.Serve(ctx, v6PC) }()
+
+	v4PC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen v4: %v", err)
+	}
+	t.Cleanup(func() { _ = v4PC.Close() })
+	go func() { _ = stun.Serve(ctx, v4PC) }()
+
+	orig := hasPublicIPv6
+	hasPublicIPv6 = func() bool { return true }
+	t.Cleanup(func() { hasPublicIPv6 = orig })
+
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("listen dual-stack: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	var r Result
+	classify(ctx, pc, v4PC.LocalAddr().String(), v6PC.LocalAddr().String(), &r)
+	if r.External == "" {
+		t.Fatalf("External empty (notes=%v)", r.Notes)
+	}
+	if r.ExternalV6 == "" {
+		t.Fatalf("ExternalV6 empty (notes=%v)", r.Notes)
+	}
+	if !strings.HasPrefix(r.ExternalV6, "[::1]:") {
+		t.Fatalf("ExternalV6 = %q, want [::1]:<port>", r.ExternalV6)
+	}
+}
