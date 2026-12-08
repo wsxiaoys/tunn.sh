@@ -112,7 +112,13 @@ flutter build apk --debug
 flutter run -d <device-id>
 ```
 
+For signed release APKs and Firebase/FCM push notifications, configure
+`flutter/android/key.properties` and `flutter/android/app/google-services.json`
+(see "Signing" below) before running `flutter build apk --release`.
+
 ## Signing
+
+### iOS / macOS
 
 No team id or bundle id override is committed. `ios/Flutter/Signing.xcconfig` is untracked
 (gitignored) and included by the checked-in `Debug.xcconfig` / `Release.xcconfig`
@@ -145,6 +151,29 @@ If you prefer the Xcode UI instead of an xcconfig, open
 Capabilities**, pick your team, and change the bundle identifier there (note that
 this writes the team into the tracked `project.pbxproj`, which is why the
 xcconfig route is preferred).
+
+### Android
+
+No keystore or Firebase config is committed. Both files are gitignored and
+picked up automatically by `flutter/android/app/build.gradle.kts` when present:
+
+```
+flutter/android/key.properties.example           # committed: signing template
+flutter/android/key.properties                   # yours, gitignored (beside build.gradle.kts)
+flutter/android/app/google-services.json.example # committed: Firebase template
+flutter/android/app/google-services.json         # yours, gitignored
+```
+
+- **Release signing** — copy `flutter/android/key.properties.example` to
+  `flutter/android/key.properties` and place your release `.jks` keystore
+  beside `flutter/android/build.gradle.kts` (or at any operator-local path).
+  Set `storeFile` to an **absolute** path (Gradle resolves relative paths
+  against `flutter/android/app/`), along with `storePassword`, `keyAlias`, and
+  `keyPassword`. Without `key.properties`, `flutter build apk --release` falls
+  back to the debug key.
+- **Firebase / FCM** — copy your Firebase Console `google-services.json` to
+  `flutter/android/app/google-services.json`. The `com.google.gms.google-services`
+  plugin is applied only when that file exists.
 
 ## Verify on a physical iPhone
 
