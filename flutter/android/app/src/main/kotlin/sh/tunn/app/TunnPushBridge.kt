@@ -16,39 +16,21 @@ import androidx.core.content.ContextCompat
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.MethodCall
-import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.BinaryMessenger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * Bridges FCM registration, Android notification permissions/taps, and
- * encrypted local push keychain/inbox storage over the `sh.tunn/push`
- * MethodChannel, mirroring iOS `TunnPushBridge` 1-to-1.
- *
- * Dart -> Native methods:
- * - `requestPermission()` -> `{"granted": Bool, "status": String}`
- * - `getStatus()` -> `{"status": String, "env": "prod", "platform": "android", "token"?: String}`
- * - `getInitialNotification()` -> `Map<String, Any>?` (one-shot consume of cold-launch tap)
- * - `syncSharedPushKeychain(args)` -> `Bool`
- * - `clearSharedPushKeychain()` -> `Bool`
- * - `drainDeliveredAlerts()` -> `List<Map<String, Any>>`
- * - `drainDismissedAlerts()` -> `List<Map<String, Any>>`
- * - `clearDeliveredNotifications(args?)` -> `null`
- * - `reconcileDeliveredNotifications(args)` -> `null`
- * - `clearBadge()` -> `null`
- * - `openSettings()` -> `Bool`
- * - `isLiveActivitySupported()` -> `Bool`
- * - `setLiveActivityEnabled(args)` -> `null`
- * - `syncLiveActivity(args)` -> `null`
- * - `endLiveActivity(args)` -> `null`
- * - `getInitialDeepLink()` -> `String?`
- *
- * Native -> Dart callbacks:
- * - `onToken({"token": String, "env": "prod", "platform": "android"})`
- * - `onNotificationTap(payloadMap)`
- * - `onAlertDismiss({"id": String, "room": String, "node": String, "dismissed_at": String})`
- * - `onDeepLink("tunn://inbox")`
+ * encrypted local push keychain/inbox storage over the Pigeon-generated
+ * `TunnPushHostApi` / `TunnPushFlutterApi` contract, mirroring iOS
+ * `TunnPushBridge` 1-to-1.
  */
-class TunnPushBridge(private val activity: Activity) {
+class TunnPushBridge(private val activity: Activity) : TunnPushHostApi {
     private val appContext: Context = activity.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pushKeyStore = PushKeyStore(appContext)
@@ -56,31 +38,43 @@ class TunnPushBridge(private val activity: Activity) {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    private var channel: MethodChannel? = null
-    private var pendingInitialNotification: Map<String, Any>? = null
+    private var binaryMessenger: BinaryMessenger? = null
+    private var flutterApi: TunnPushFlutterApi? = null
+    private var bridgeScope: CoroutineScope? = null
+    private var pendingInitialNotification: BridgePushTapPayload? = null
     private var initialNotificationConsumed = false
     private var pendingInitialDeepLink: String? = null
     private var initialDeepLinkConsumed = false
-    private var pendingPermissionResult: MethodChannel.Result? = null
+    private var pendingPermissionCallback: ((Result<BridgePushPermissionResult>) -> Unit)? = null
 
     fun register(flutterEngine: FlutterEngine) {
         TunnNotificationHelper.ensureChannel(appContext)
         TunnNotificationHelper.ensureLiveChannel(appContext)
-        val methodChannel = MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            CHANNEL_NAME,
-        )
-        methodChannel.setMethodCallHandler { call, result ->
-            handleMethodCall(call, result)
-        }
-        channel = methodChannel
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        binaryMessenger = messenger
+        bridgeScope?.cancel()
+        bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        TunnPushHostApi.setUp(messenger, this)
+        flutterApi = TunnPushFlutterApi(messenger)
         activeBridge = this
     }
 
     fun detach() {
-        pendingPermissionResult = null
-        channel?.setMethodCallHandler(null)
-        channel = null
+        val pending = pendingPermissionCallback
+        pendingPermissionCallback = null
+        pending?.invoke(
+            Result.success(
+                BridgePushPermissionResult(
+                    granted = false,
+                    status = BridgePushAuthorizationStatus.UNKNOWN,
+                )
+            )
+        )
+        bridgeScope?.cancel()
+        bridgeScope = null
+        binaryMessenger?.let { TunnPushHostApi.setUp(it, null) }
+        binaryMessenger = null
+        flutterApi = null
         if (activeBridge === this) {
             activeBridge = null
         }
@@ -90,10 +84,11 @@ class TunnPushBridge(private val activity: Activity) {
         val deepLink = TunnNotificationHelper.extractDeepLink(intent)
         if (deepLink != null) {
             TunnNotificationHelper.clearDeepLinkExtras(intent)
-            val ch = channel
-            if (initialDeepLinkConsumed && ch != null) {
-                mainHandler.post {
-                    ch.invokeMethod("onDeepLink", deepLink)
+            val api = flutterApi
+            val scope = bridgeScope
+            if (initialDeepLinkConsumed && api != null && scope != null) {
+                scope.launch {
+                    runCatching { api.onDeepLink(deepLink) }
                 }
             } else {
                 pendingInitialDeepLink = deepLink
@@ -104,10 +99,11 @@ class TunnPushBridge(private val activity: Activity) {
         val payload = TunnNotificationHelper.extractTapPayload(intent) ?: return
         TunnNotificationHelper.clearTapExtras(intent)
 
-        val ch = channel
-        if (initialNotificationConsumed && ch != null) {
-            mainHandler.post {
-                ch.invokeMethod("onNotificationTap", payload)
+        val api = flutterApi
+        val scope = bridgeScope
+        if (initialNotificationConsumed && api != null && scope != null) {
+            scope.launch {
+                runCatching { api.onNotificationTap(payload) }
             }
         } else {
             pendingInitialNotification = payload
@@ -119,8 +115,8 @@ class TunnPushBridge(private val activity: Activity) {
         grantResults: IntArray,
     ): Boolean {
         if (requestCode != REQUEST_CODE_POST_NOTIFICATIONS) return false
-        val pending = pendingPermissionResult
-        pendingPermissionResult = null
+        val pending = pendingPermissionCallback
+        pendingPermissionCallback = null
 
         val granted = grantResults.isNotEmpty() &&
             grantResults[0] == PackageManager.PERMISSION_GRANTED &&
@@ -130,123 +126,30 @@ class TunnPushBridge(private val activity: Activity) {
             fetchFcmToken()
         }
 
-        val status = if (granted) "authorized" else "denied"
-        pending?.success(
-            mapOf(
-                "granted" to granted,
-                "status" to status,
+        val status = if (granted) {
+            BridgePushAuthorizationStatus.AUTHORIZED
+        } else {
+            BridgePushAuthorizationStatus.DENIED
+        }
+        pending?.invoke(
+            Result.success(
+                BridgePushPermissionResult(
+                    granted = granted,
+                    status = status,
+                )
             )
         )
         return true
     }
 
-    private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
-        when (call.method) {
-            "requestPermission" -> requestPermission(result)
-            "getStatus" -> getStatus(result)
-            "getInitialNotification" -> {
-                initialNotificationConsumed = true
-                val payload = pendingInitialNotification
-                pendingInitialNotification = null
-                result.success(payload)
-            }
-            "syncSharedPushKeychain" -> syncSharedPushKeychain(call.arguments, result)
-            "clearSharedPushKeychain" -> {
-                val ok = pushKeyStore.clearAll()
-                if (ok) {
-                    result.success(true)
-                } else {
-                    result.error(
-                        "keychain_clear_failed",
-                        "Failed to clear encrypted push keychain",
-                        null,
-                    )
-                }
-            }
-            "drainDeliveredAlerts" -> {
-                val alerts = pushKeyStore.drainAll()
-                result.success(alerts.map { it.toWireMap() })
-            }
-            "drainDismissedAlerts" -> {
-                val dismissed = pushKeyStore.drainAllDismissed()
-                result.success(dismissed.map { it.toWireMap() })
-            }
-            "clearDeliveredNotifications" -> clearDeliveredNotifications(call.arguments, result)
-            "reconcileDeliveredNotifications" -> reconcileDeliveredNotifications(call.arguments, result)
-            "clearBadge" -> result.success(null)
-            "openSettings" -> openSettings(result)
-            "isLiveActivitySupported" -> result.success(true)
-            "setLiveActivityEnabled" -> setLiveActivityEnabled(call.arguments, result)
-            "syncLiveActivity" -> syncLiveActivity(call.arguments, result)
-            "endLiveActivity" -> endLiveActivity(call.arguments, result)
-            "getInitialDeepLink" -> {
-                initialDeepLinkConsumed = true
-                val deepLink = pendingInitialDeepLink
-                pendingInitialDeepLink = null
-                result.success(deepLink)
-            }
-            else -> result.notImplemented()
-        }
-    }
+    // MARK: - TunnPushHostApi
 
-    private fun setLiveActivityEnabled(arguments: Any?, result: MethodChannel.Result) {
-        val args = arguments as? Map<*, *>
-        val enabled = args?.get("enabled") == true
-        pushKeyStore.setLiveActivityEnabled(enabled)
-        if (!enabled) {
-            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
-        }
-        result.success(null)
-    }
-
-    private fun syncLiveActivity(arguments: Any?, result: MethodChannel.Result) {
-        if (!pushKeyStore.isLiveActivityEnabled()) {
-            result.success(null)
-            return
-        }
-        val args = arguments as? Map<*, *>
-        val working = (args?.get("working") as? Number)?.toInt() ?: 0
-        val blocked = (args?.get("blocked") as? Number)?.toInt() ?: 0
-        val error = (args?.get("error") as? Number)?.toInt() ?: 0
-        val done = (args?.get("done") as? Number)?.toInt() ?: 0
-        TunnNotificationHelper.showLiveSummaryNotification(
-            context = appContext,
-            working = working,
-            blocked = blocked,
-            error = error,
-            done = done,
-            isEnd = false,
-        )
-        result.success(null)
-    }
-
-    private fun endLiveActivity(arguments: Any?, result: MethodChannel.Result) {
-        val args = arguments as? Map<*, *>
-        val dismissImmediately = args?.get("dismiss_immediately") == true
-        if (dismissImmediately || !pushKeyStore.isLiveActivityEnabled()) {
-            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
-        } else {
-            TunnNotificationHelper.showLiveSummaryNotification(
-                context = appContext,
-                working = 0,
-                blocked = 0,
-                error = 0,
-                done = 1,
-                isEnd = true,
-            )
-        }
-        result.success(null)
-    }
-
-    private fun requestPermission(result: MethodChannel.Result) {
+    override suspend fun requestPermission(): BridgePushPermissionResult {
         if (!isFirebaseConfigured(appContext)) {
-            result.success(
-                mapOf(
-                    "granted" to false,
-                    "status" to "unknown",
-                )
+            return BridgePushPermissionResult(
+                granted = false,
+                status = BridgePushAuthorizationStatus.UNKNOWN,
             )
-            return
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -259,152 +162,194 @@ class TunnPushBridge(private val activity: Activity) {
                 if (enabled) {
                     fetchFcmToken()
                 }
-                result.success(
-                    mapOf(
-                        "granted" to enabled,
-                        "status" to if (enabled) "authorized" else "denied",
-                    )
+                return BridgePushPermissionResult(
+                    granted = enabled,
+                    status = if (enabled) {
+                        BridgePushAuthorizationStatus.AUTHORIZED
+                    } else {
+                        BridgePushAuthorizationStatus.DENIED
+                    },
                 )
-                return
             }
 
             prefs.edit().putBoolean(KEY_PERMISSION_REQUESTED, true).apply()
-            pendingPermissionResult?.success(
-                mapOf(
-                    "granted" to false,
-                    "status" to computeAuthorizationStatus(),
+            val previous = pendingPermissionCallback
+            pendingPermissionCallback = null
+            previous?.invoke(
+                Result.success(
+                    BridgePushPermissionResult(
+                        granted = false,
+                        status = computeAuthorizationStatus(),
+                    )
                 )
             )
-            pendingPermissionResult = result
-            ActivityCompat.requestPermissions(
-                activity,
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                REQUEST_CODE_POST_NOTIFICATIONS,
-            )
+
+            return suspendCancellableCoroutine { continuation ->
+                val callback: (Result<BridgePushPermissionResult>) -> Unit = { res ->
+                    if (continuation.isActive) {
+                        continuation.resumeWith(res)
+                    }
+                }
+                pendingPermissionCallback = callback
+                continuation.invokeOnCancellation {
+                    if (pendingPermissionCallback === callback) {
+                        pendingPermissionCallback = null
+                    }
+                }
+                ActivityCompat.requestPermissions(
+                    activity,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQUEST_CODE_POST_NOTIFICATIONS,
+                )
+            }
         } else {
             val enabled = NotificationManagerCompat.from(appContext).areNotificationsEnabled()
             if (enabled) {
                 fetchFcmToken()
             }
-            result.success(
-                mapOf(
-                    "granted" to enabled,
-                    "status" to if (enabled) "authorized" else "denied",
-                )
+            return BridgePushPermissionResult(
+                granted = enabled,
+                status = if (enabled) {
+                    BridgePushAuthorizationStatus.AUTHORIZED
+                } else {
+                    BridgePushAuthorizationStatus.DENIED
+                },
             )
         }
     }
 
-    private fun getStatus(result: MethodChannel.Result) {
+    override suspend fun getStatus(): BridgePushStatus {
         if (!isFirebaseConfigured(appContext)) {
-            result.success(
-                mapOf(
-                    "status" to "unknown",
-                    "env" to PUSH_ENV,
-                    "platform" to PLATFORM,
-                )
+            return BridgePushStatus(
+                status = BridgePushAuthorizationStatus.UNKNOWN,
+                platform = PLATFORM,
+                env = PUSH_ENV,
+                token = null,
             )
-            return
         }
 
         val status = computeAuthorizationStatus()
-        val response = LinkedHashMap<String, Any>(4)
-        response["status"] = status
-        response["env"] = PUSH_ENV
-        response["platform"] = PLATFORM
-
-        val token = cachedToken
-        if (!token.isNullOrEmpty()) {
-            response["token"] = token
-        } else if (status == "authorized") {
+        val token = cachedToken?.takeIf { it.isNotEmpty() }
+        if (token == null && status == BridgePushAuthorizationStatus.AUTHORIZED) {
             fetchFcmToken()
         }
-        result.success(response)
+        return BridgePushStatus(
+            status = status,
+            platform = PLATFORM,
+            env = PUSH_ENV,
+            token = token,
+        )
     }
 
-    private fun computeAuthorizationStatus(): String {
-        val enabled = NotificationManagerCompat.from(appContext).areNotificationsEnabled()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                appContext,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (granted) {
-                return if (enabled) "authorized" else "denied"
-            }
-            val alreadyRequested = prefs.getBoolean(KEY_PERMISSION_REQUESTED, false)
-            return if (alreadyRequested) "denied" else "notDetermined"
-        }
-        return if (enabled) "authorized" else "denied"
+    override fun getInitialNotification(): BridgePushTapPayload? {
+        initialNotificationConsumed = true
+        val payload = pendingInitialNotification
+        pendingInitialNotification = null
+        return payload
     }
 
-    private fun fetchFcmToken() {
-        if (!isFirebaseConfigured(appContext)) return
-        runCatching {
-            FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-                if (!token.isNullOrEmpty()) {
-                    handleNewToken(token)
-                }
-            }
-        }
-    }
-
-    private fun syncSharedPushKeychain(arguments: Any?, result: MethodChannel.Result) {
-        val payloadBytes = SharedPushKeychain.normalizeKeychainBlob(arguments)
-        if (payloadBytes == null || payloadBytes.isEmpty()) {
-            result.error(
-                "invalid_arguments",
-                "Expected shared push keychain JSON payload",
-                null,
+    override fun syncSharedPushKeychain(keychain: BridgeSharedPushKeychain): Boolean {
+        if (keychain.x25519Priv.isEmpty() || keychain.roomId.isEmpty()) {
+            throw PushBridgeError(
+                code = "invalid_arguments",
+                message = "Expected non-empty x25519Priv and roomId in shared push keychain",
+                details = null,
             )
-            return
         }
-
+        val payloadBytes = SharedPushKeychain(
+            x25519Priv = keychain.x25519Priv,
+            roomId = keychain.roomId,
+            nodes = keychain.nodes,
+        ).encodeBytes()
         if (pushKeyStore.writeKeychainData(payloadBytes)) {
-            result.success(true)
-        } else {
-            result.error(
-                "keychain_write_failed",
-                "Failed to persist encrypted push keychain",
-                null,
+            return true
+        }
+        throw PushBridgeError(
+            code = "keychain_write_failed",
+            message = "Failed to persist encrypted push keychain",
+            details = null,
+        )
+    }
+
+    override fun clearSharedPushKeychain(): Boolean {
+        if (pushKeyStore.clearAll()) {
+            return true
+        }
+        throw PushBridgeError(
+            code = "keychain_clear_failed",
+            message = "Failed to clear encrypted push keychain",
+            details = null,
+        )
+    }
+
+    override fun drainDeliveredAlerts(): List<BridgeDeliveredPushAlert> {
+        return pushKeyStore.drainAll().map { alert ->
+            BridgeDeliveredPushAlert(
+                id = alert.id,
+                room = alert.room,
+                node = alert.node,
+                tab = alert.tab,
+                state = alert.state,
+                kind = alert.kind?.takeIf { it.isNotEmpty() },
+                title = alert.title,
+                app = alert.app,
+                workspace = alert.workspace,
+                workspaceLabel = alert.workspaceLabel,
+                cwd = alert.cwd,
+                cwdLabel = alert.cwdLabel,
+                msg = alert.msg,
+                snippet = alert.snippet,
+                since = alert.since,
+                receivedAt = alert.receivedAt,
             )
         }
     }
 
-    private fun clearDeliveredNotifications(arguments: Any?, result: MethodChannel.Result) {
-        val args = arguments as? Map<*, *>
-        val node = (args?.get("node") as? String)?.takeIf { it.isNotEmpty() }
-        val tab = (args?.get("tab") as? String)?.takeIf { it.isNotEmpty() }
-        TunnNotificationHelper.clearDeliveredNotifications(appContext, node, tab)
-        result.success(null)
+    override fun drainDismissedAlerts(): List<BridgePushAlertDismissEvent> {
+        return pushKeyStore.drainAllDismissed().map { record ->
+            BridgePushAlertDismissEvent(
+                id = record.id,
+                room = record.room,
+                node = record.node,
+                dismissedAt = record.dismissedAt,
+            )
+        }
     }
 
-    private fun reconcileDeliveredNotifications(arguments: Any?, result: MethodChannel.Result) {
-        val args = arguments as? Map<*, *>
-        val roomId = (args?.get("room") as? String)?.takeIf { it.isNotEmpty() }
-        val onlineNodes = (args?.get("online_nodes") as? List<*>)
-            ?.mapNotNull { (it as? String)?.takeIf { s -> s.isNotEmpty() } }
-            ?.toSet()
-            .orEmpty()
-        if (roomId == null || onlineNodes.isEmpty()) {
-            result.success(null)
+    override suspend fun clearDeliveredNotifications(node: String?, tab: String?) {
+        val normalizedNode = node?.takeIf { it.isNotEmpty() }
+        val normalizedTab = tab?.takeIf { it.isNotEmpty() }
+        TunnNotificationHelper.clearDeliveredNotifications(
+            appContext,
+            normalizedNode,
+            normalizedTab,
+        )
+    }
+
+    override suspend fun reconcileDeliveredNotifications(
+        roomId: String,
+        onlineNodes: List<String>,
+        activeAlertIds: List<String>,
+    ) {
+        val normalizedNodes = onlineNodes.filter { it.isNotEmpty() }.toSet()
+        if (roomId.isEmpty() || normalizedNodes.isEmpty()) {
             return
         }
-        val activeAlertIds = (args?.get("active_alert_ids") as? List<*>)
-            ?.mapNotNull { (it as? String)?.takeIf { s -> s.isNotEmpty() } }
-            ?.toSet()
-            .orEmpty()
+        val normalizedAlerts = activeAlertIds.filter { it.isNotEmpty() }.toSet()
         TunnNotificationHelper.reconcileDeliveredNotifications(
             context = appContext,
             roomId = roomId,
-            onlineNodes = onlineNodes,
-            activeAlertIds = activeAlertIds,
+            onlineNodes = normalizedNodes,
+            activeAlertIds = normalizedAlerts,
         )
-        result.success(null)
     }
 
-    private fun openSettings(result: MethodChannel.Result) {
-        val opened = try {
+    override suspend fun clearBadge() {
+        // Android manages notification badges automatically from active notifications.
+    }
+
+    override suspend fun openSettings(): Boolean {
+        return try {
             val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                     putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
@@ -432,57 +377,132 @@ class TunnPushBridge(private val activity: Activity) {
                 false
             }
         }
-        result.success(opened)
+    }
+
+    override fun isLiveActivitySupported(): Boolean = true
+
+    override fun setLiveActivityEnabled(enabled: Boolean) {
+        pushKeyStore.setLiveActivityEnabled(enabled)
+        if (!enabled) {
+            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
+        }
+    }
+
+    override fun syncLiveActivity(counts: BridgeLiveActivityCounts) {
+        if (!pushKeyStore.isLiveActivityEnabled()) {
+            return
+        }
+        TunnNotificationHelper.showLiveSummaryNotification(
+            context = appContext,
+            working = counts.working.toInt(),
+            blocked = counts.blocked.toInt(),
+            error = counts.error.toInt(),
+            done = counts.done.toInt(),
+            isEnd = false,
+        )
+    }
+
+    override fun endLiveActivity(dismissImmediately: Boolean) {
+        if (dismissImmediately || !pushKeyStore.isLiveActivityEnabled()) {
+            TunnNotificationHelper.cancelLiveSummaryNotification(appContext)
+        } else {
+            TunnNotificationHelper.showLiveSummaryNotification(
+                context = appContext,
+                working = 0,
+                blocked = 0,
+                error = 0,
+                done = 1,
+                isEnd = true,
+            )
+        }
+    }
+
+    override fun getInitialDeepLink(): String? {
+        initialDeepLinkConsumed = true
+        val deepLink = pendingInitialDeepLink
+        pendingInitialDeepLink = null
+        return deepLink
+    }
+
+    // MARK: - Helpers
+
+    private fun computeAuthorizationStatus(): BridgePushAuthorizationStatus {
+        val enabled = NotificationManagerCompat.from(appContext).areNotificationsEnabled()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                return if (enabled) {
+                    BridgePushAuthorizationStatus.AUTHORIZED
+                } else {
+                    BridgePushAuthorizationStatus.DENIED
+                }
+            }
+            val alreadyRequested = prefs.getBoolean(KEY_PERMISSION_REQUESTED, false)
+            return if (alreadyRequested) {
+                BridgePushAuthorizationStatus.DENIED
+            } else {
+                BridgePushAuthorizationStatus.NOT_DETERMINED
+            }
+        }
+        return if (enabled) {
+            BridgePushAuthorizationStatus.AUTHORIZED
+        } else {
+            BridgePushAuthorizationStatus.DENIED
+        }
+    }
+
+    private fun fetchFcmToken() {
+        if (!isFirebaseConfigured(appContext)) return
+        runCatching {
+            FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
+                if (!token.isNullOrEmpty()) {
+                    handleNewToken(token)
+                }
+            }
+        }
     }
 
     private fun emitToken(token: String) {
-        val ch = channel ?: return
-        val payload = mapOf(
-            "token" to token,
-            "env" to PUSH_ENV,
-            "platform" to PLATFORM,
+        val api = flutterApi ?: return
+        val scope = bridgeScope ?: return
+        val event = BridgePushTokenEvent(
+            token = token,
+            env = PUSH_ENV,
+            platform = PLATFORM,
         )
-        mainHandler.post {
-            ch.invokeMethod("onToken", payload)
+        scope.launch {
+            runCatching { api.onToken(event) }
         }
     }
 
     fun emitAlertDismiss(record: DismissedPushAlert) {
         mainHandler.post {
             if (!isAppForeground) return@post
-            val ch = channel ?: return@post
-            ch.invokeMethod(
-                "onAlertDismiss",
-                record.toWireMap(),
-                object : MethodChannel.Result {
-                    override fun success(result: Any?) {
-                        if (result == true) {
-                            pushKeyStore.removeDismissed(
-                                id = record.id,
-                                node = record.node,
-                                room = record.room,
-                            )
-                        }
-                    }
-
-                    override fun error(
-                        errorCode: String,
-                        errorMessage: String?,
-                        errorDetails: Any?,
-                    ) {
-                        // Leave tombstone queued for next foreground drain.
-                    }
-
-                    override fun notImplemented() {
-                        // Leave tombstone queued for next foreground drain.
-                    }
-                },
+            val api = flutterApi ?: return@post
+            val scope = bridgeScope ?: return@post
+            val event = BridgePushAlertDismissEvent(
+                id = record.id,
+                room = record.room,
+                node = record.node,
+                dismissedAt = record.dismissedAt,
             )
+            scope.launch {
+                val acknowledged = runCatching { api.onAlertDismiss(event) }.getOrDefault(false)
+                if (acknowledged) {
+                    pushKeyStore.removeDismissed(
+                        id = record.id,
+                        node = record.node,
+                        room = record.room,
+                    )
+                }
+            }
         }
     }
 
     companion object {
-        const val CHANNEL_NAME = "sh.tunn/push"
         private const val PREFS_NAME = "sh_tunn_push_prefs"
         private const val KEY_PERMISSION_REQUESTED = "permission_requested"
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 10421

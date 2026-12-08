@@ -1,0 +1,577 @@
+{
+  "version": 1,
+  "dismiss_matching": [
+    {
+      "name": "exact_match",
+      "notif_id": "alert-id-1",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": true
+    },
+    {
+      "name": "missing_room_and_node_matches_by_id",
+      "notif_id": "alert-id-1",
+      "notif_room": null,
+      "notif_node": null,
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": true
+    },
+    {
+      "name": "missing_id_rejected",
+      "notif_id": null,
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": false
+    },
+    {
+      "name": "empty_id_rejected",
+      "notif_id": "",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": false
+    },
+    {
+      "name": "mismatched_id_rejected",
+      "notif_id": "alert-id-2",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": false
+    },
+    {
+      "name": "mismatched_room_rejected",
+      "notif_id": "alert-id-1",
+      "notif_room": "other-room",
+      "notif_node": "workstation-a",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": false
+    },
+    {
+      "name": "mismatched_node_rejected",
+      "notif_id": "alert-id-1",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-b",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": false
+    },
+    {
+      "name": "room_only_match",
+      "notif_id": "alert-id-1",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": null,
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": true
+    },
+    {
+      "name": "room_only_mismatch",
+      "notif_id": "alert-id-1",
+      "notif_room": "other-room",
+      "notif_node": null,
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": false
+    },
+    {
+      "name": "node_only_match",
+      "notif_id": "alert-id-1",
+      "notif_room": null,
+      "notif_node": "workstation-a",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": true
+    },
+    {
+      "name": "node_only_mismatch",
+      "notif_id": "alert-id-1",
+      "notif_room": null,
+      "notif_node": "workstation-b",
+      "dismiss": {
+        "id": "alert-id-1",
+        "room": "hazy-gecko-59",
+        "node": "workstation-a"
+      },
+      "expected": false
+    }
+  ],
+  "room_reconcile": [
+    {
+      "name": "online_resolved_removed",
+      "notif_id": "alert-id-old",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": true
+    },
+    {
+      "name": "online_active_kept",
+      "notif_id": "alert-id-new",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "offline_node_kept",
+      "notif_id": "alert-id-offline",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-b",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "other_room_kept",
+      "notif_id": "alert-id-other",
+      "notif_room": "other-room",
+      "notif_node": "workstation-a",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "missing_id_kept",
+      "notif_id": null,
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "empty_id_kept",
+      "notif_id": "",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "missing_room_kept",
+      "notif_id": "alert-id-old",
+      "notif_room": null,
+      "notif_node": "workstation-a",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "missing_node_kept",
+      "notif_id": "alert-id-old",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": null,
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "empty_room_id_kept",
+      "notif_id": "alert-id-old",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "room_id": "",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": ["alert-id-new"],
+      "expected": false
+    },
+    {
+      "name": "empty_active_alert_ids_removed",
+      "notif_id": "alert-id-old",
+      "notif_room": "hazy-gecko-59",
+      "notif_node": "workstation-a",
+      "room_id": "hazy-gecko-59",
+      "online_nodes": ["workstation-a"],
+      "active_alert_ids": [],
+      "expected": true
+    }
+  ],
+  "alert_presentation": [
+    {
+      "name": "app_present_permission_concatenates_msg_and_trimmed_snippet",
+      "node": "workstation-a",
+      "id": "alert-perm-1",
+      "agent": {
+        "tab": "pane-1",
+        "title": "deploy api",
+        "app": "claude",
+        "workspace": "ws-api",
+        "state": "blocked",
+        "kind": "permission",
+        "msg": "Allow shell command?",
+        "since": "2026-12-08T10:00:00Z"
+      },
+      "snippet": "  Bash: make test\n1. Yes\n2. No  \n",
+      "expected": {
+        "title": "workstation-a · claude",
+        "subtitle": "Permission required",
+        "body": "Allow shell command?\nBash: make test\n1. Yes\n2. No",
+        "thread_id": "workstation-a:pane-1",
+        "snippet": "Bash: make test\n1. Yes\n2. No",
+        "target": {
+          "id": "alert-perm-1",
+          "node": "workstation-a",
+          "tab": "pane-1",
+          "state": "blocked",
+          "since": "2026-12-08T10:00:00Z",
+          "snippet": "Bash: make test\n1. Yes\n2. No"
+        }
+      }
+    },
+    {
+      "name": "app_absent_question_deduplicates_msg_case_insensitively",
+      "node": "workstation-b",
+      "id": "alert-q-1",
+      "agent": {
+        "tab": "pane-2",
+        "title": "db migrate",
+        "app": null,
+        "workspace": "ws-db",
+        "state": "blocked",
+        "kind": "question",
+        "msg": "approve migration?",
+        "since": "2026-12-08T10:05:00Z"
+      },
+      "snippet": "\n  Approve migration?\n1. Yes\n2. No  ",
+      "expected": {
+        "title": "workstation-b",
+        "subtitle": "Question",
+        "body": "Approve migration?\n1. Yes\n2. No",
+        "thread_id": "workstation-b:pane-2",
+        "snippet": "Approve migration?\n1. Yes\n2. No",
+        "target": {
+          "id": "alert-q-1",
+          "node": "workstation-b",
+          "tab": "pane-2",
+          "state": "blocked",
+          "since": "2026-12-08T10:05:00Z",
+          "snippet": "Approve migration?\n1. Yes\n2. No"
+        }
+      }
+    },
+    {
+      "name": "auth_kind_snippet_without_msg",
+      "node": "workstation-a",
+      "id": "alert-auth-1",
+      "agent": {
+        "tab": "pane-3",
+        "title": "login",
+        "app": "codex",
+        "workspace": "ws-cli",
+        "state": "blocked",
+        "kind": "auth",
+        "msg": null,
+        "since": "2026-12-08T10:10:00Z"
+      },
+      "snippet": "  Complete SSO sign-in in browser  ",
+      "expected": {
+        "title": "workstation-a · codex",
+        "subtitle": "Auth required",
+        "body": "Complete SSO sign-in in browser",
+        "thread_id": "workstation-a:pane-3",
+        "snippet": "Complete SSO sign-in in browser",
+        "target": {
+          "id": "alert-auth-1",
+          "node": "workstation-a",
+          "tab": "pane-3",
+          "state": "blocked",
+          "since": "2026-12-08T10:10:00Z",
+          "snippet": "Complete SSO sign-in in browser"
+        }
+      }
+    },
+    {
+      "name": "whitespace_only_snippet_nullified_and_error_falls_back_to_msg",
+      "node": "workstation-a",
+      "id": "alert-err-1",
+      "agent": {
+        "tab": "pane-4",
+        "title": "unit tests",
+        "app": "claude",
+        "workspace": "ws-core",
+        "state": "error",
+        "kind": null,
+        "msg": "Process exited with status 1",
+        "since": "2026-12-08T10:15:00Z"
+      },
+      "snippet": "   \t\n  ",
+      "expected": {
+        "title": "workstation-a · claude",
+        "subtitle": "Error",
+        "body": "Process exited with status 1",
+        "thread_id": "workstation-a:pane-4",
+        "snippet": null,
+        "target": {
+          "id": "alert-err-1",
+          "node": "workstation-a",
+          "tab": "pane-4",
+          "state": "error",
+          "since": "2026-12-08T10:15:00Z"
+        }
+      }
+    },
+    {
+      "name": "unknown_kind_blocked_falls_back_to_title",
+      "node": "workstation-c",
+      "id": "alert-blk-1",
+      "agent": {
+        "tab": "pane-5",
+        "title": "Refactor bridge",
+        "app": "",
+        "workspace": "ws-mobile",
+        "state": "blocked",
+        "kind": "unexpected_kind",
+        "msg": null,
+        "since": "2026-12-08T10:20:00Z"
+      },
+      "snippet": null,
+      "expected": {
+        "title": "workstation-c",
+        "subtitle": "Needs attention",
+        "body": "Refactor bridge",
+        "thread_id": "workstation-c:pane-5",
+        "snippet": null,
+        "target": {
+          "id": "alert-blk-1",
+          "node": "workstation-c",
+          "tab": "pane-5",
+          "state": "blocked",
+          "since": "2026-12-08T10:20:00Z"
+        }
+      }
+    },
+    {
+      "name": "fallback_to_workspace_when_msg_and_title_empty",
+      "node": "workstation-a",
+      "id": "alert-ws-1",
+      "agent": {
+        "tab": "pane-6",
+        "title": "",
+        "app": null,
+        "workspace": "ws-backend",
+        "state": "blocked",
+        "kind": null,
+        "msg": "",
+        "since": "2026-12-08T10:25:00Z"
+      },
+      "snippet": null,
+      "expected": {
+        "title": "workstation-a",
+        "subtitle": "Needs attention",
+        "body": "ws-backend",
+        "thread_id": "workstation-a:pane-6",
+        "snippet": null,
+        "target": {
+          "id": "alert-ws-1",
+          "node": "workstation-a",
+          "tab": "pane-6",
+          "state": "blocked",
+          "since": "2026-12-08T10:25:00Z"
+        }
+      }
+    },
+    {
+      "name": "fallback_to_empty_body_and_empty_since_when_all_optional_fields_absent",
+      "node": "workstation-a",
+      "id": "alert-empty-1",
+      "agent": {
+        "tab": "pane-7",
+        "title": null,
+        "app": null,
+        "workspace": null,
+        "state": "error",
+        "kind": null,
+        "msg": null,
+        "since": null
+      },
+      "snippet": null,
+      "expected": {
+        "title": "workstation-a",
+        "subtitle": "Error",
+        "body": "",
+        "thread_id": "workstation-a:pane-7",
+        "snippet": null,
+        "target": {
+          "id": "alert-empty-1",
+          "node": "workstation-a",
+          "tab": "pane-7",
+          "state": "error",
+          "since": ""
+        }
+      }
+    }
+  ],
+  "live_summary": [
+    {
+      "name": "done_all_zero",
+      "working": 0,
+      "blocked": 0,
+      "error": 0,
+      "done": 0,
+      "expected_title": "All done",
+      "expected_subtitle": "No active agents",
+      "expected_ongoing": false,
+      "expected_urgency": "done"
+    },
+    {
+      "name": "done_only",
+      "working": 0,
+      "blocked": 0,
+      "error": 0,
+      "done": 2,
+      "expected_title": "All done",
+      "expected_subtitle": "No active agents",
+      "expected_ongoing": false,
+      "expected_urgency": "done"
+    },
+    {
+      "name": "working_only",
+      "working": 3,
+      "blocked": 0,
+      "error": 0,
+      "done": 0,
+      "expected_title": "3 working",
+      "expected_subtitle": "Agents running · Tap for Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "working"
+    },
+    {
+      "name": "blocked_only",
+      "working": 0,
+      "blocked": 2,
+      "error": 0,
+      "done": 0,
+      "expected_title": "2 blocked",
+      "expected_subtitle": "Input needed · Tap to open Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "blocked"
+    },
+    {
+      "name": "blocked_and_working",
+      "working": 2,
+      "blocked": 1,
+      "error": 0,
+      "done": 0,
+      "expected_title": "1 blocked · 2 working",
+      "expected_subtitle": "Input needed · Tap to open Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "blocked"
+    },
+    {
+      "name": "error_only",
+      "working": 0,
+      "blocked": 0,
+      "error": 1,
+      "done": 0,
+      "expected_title": "1 error",
+      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "error"
+    },
+    {
+      "name": "error_and_working",
+      "working": 4,
+      "blocked": 0,
+      "error": 2,
+      "done": 0,
+      "expected_title": "2 error · 4 working",
+      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "error"
+    },
+    {
+      "name": "error_and_blocked",
+      "working": 0,
+      "blocked": 3,
+      "error": 1,
+      "done": 0,
+      "expected_title": "1 error · 3 blocked",
+      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "error"
+    },
+    {
+      "name": "error_blocked_and_working",
+      "working": 3,
+      "blocked": 2,
+      "error": 1,
+      "done": 5,
+      "expected_title": "1 error · 2 blocked · 3 working",
+      "expected_subtitle": "Attention required · Tap for Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "error"
+    },
+    {
+      "name": "negative_counts_clamped_to_done",
+      "working": -2,
+      "blocked": -1,
+      "error": -3,
+      "done": -4,
+      "expected_title": "All done",
+      "expected_subtitle": "No active agents",
+      "expected_ongoing": false,
+      "expected_urgency": "done"
+    },
+    {
+      "name": "negative_counts_clamped_preserving_positive_blocked",
+      "working": -5,
+      "blocked": 2,
+      "error": -1,
+      "done": 0,
+      "expected_title": "2 blocked",
+      "expected_subtitle": "Input needed · Tap to open Inbox",
+      "expected_ongoing": true,
+      "expected_urgency": "blocked"
+    }
+  ]
+}

@@ -9,9 +9,9 @@ import WebKit
 /// The stock `webview_flutter` plugin does not surface
 /// `WKWebsiteDataStore.proxyConfigurations`, so the browser view is built here
 /// directly: one `WKWebView` per Flutter view id, a `ProxyConfiguration`
-/// carrying the loopback SOCKS5 endpoint and its per-run credentials, and a
-/// per-view method channel (`sh.tunn/browser_webview_<id>`) for navigation
-/// commands and events.
+/// carrying the loopback SOCKS5 endpoint and its per-run credentials, and
+/// per-view Pigeon channels (`TunnBrowserHostApi` / `TunnBrowserFlutterApi`
+/// suffixed by `viewId`) for navigation commands and events.
 enum TunnBrowserWebView {
   /// The factory id the Dart side asks for.
   static let viewType = "sh.tunn/browser_webview"
@@ -55,7 +55,60 @@ final class TunnBrowserViewFactory: NSObject, FlutterPlatformViewFactory {
   }
 }
 
-/// Owns one `WKWebView` and the method channel that drives it.
+/// Weak forwarding adapter so `TunnBrowserHostApiSetup.setUp`'s strong capture
+/// of `api` does not retain `TunnBrowserPlatformView` and prevent `deinit`.
+private final class WeakBrowserHostApiAdapter: TunnBrowserHostApi {
+  weak var target: TunnBrowserPlatformView?
+
+  init(target: TunnBrowserPlatformView) {
+    self.target = target
+  }
+
+  func loadUrl(url: String) throws {
+    try target?.loadUrl(url: url)
+  }
+
+  func goBack() throws {
+    target?.goBack()
+  }
+
+  func goForward() throws {
+    target?.goForward()
+  }
+
+  func reload() throws {
+    target?.reload()
+  }
+
+  func stopLoading() throws {
+    target?.stopLoading()
+  }
+
+  func findInPage(query: String, forward: Bool) async throws -> BridgeBrowserFindResult {
+    guard let target = target else {
+      return BridgeBrowserFindResult(activeMatch: 0, totalMatches: 0)
+    }
+    return try await target.findInPage(query: query, forward: forward)
+  }
+
+  func clearFindInPage() async throws {
+    await target?.clearFindInPage()
+  }
+
+  func setPageZoom(zoom: Double) throws {
+    target?.setPageZoom(zoom: zoom)
+  }
+
+  func clearSiteData() async throws {
+    await target?.clearSiteData()
+  }
+
+  func updateProxy(proxy: BridgeBrowserProxyConfig) async throws {
+    try await target?.updateProxy(proxy: proxy)
+  }
+}
+
+/// Owns one `WKWebView` and the Pigeon channels that drive it.
 final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   init(
     frame: CGRect,
@@ -80,9 +133,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
 
     webView = WKWebView(frame: frame, configuration: configuration)
     dataStore = store
-    channel = FlutterMethodChannel(
-      name: "sh.tunn/browser_webview_\(viewId)",
-      binaryMessenger: messenger
+    self.messenger = messenger
+    self.viewId = viewId
+    flutterApi = TunnBrowserFlutterApi(
+      binaryMessenger: messenger,
+      messageChannelSuffix: "\(viewId)"
     )
 
     super.init()
@@ -115,9 +170,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     observeNavigation()
     observeScroll()
 
-    channel.setMethodCallHandler { [weak self] call, result in
-      self?.handle(call, result: result)
-    }
+    TunnBrowserHostApiSetup.setUp(
+      binaryMessenger: messenger,
+      api: WeakBrowserHostApiAdapter(target: self),
+      messageChannelSuffix: "\(viewId)"
+    )
 
     if let initialUrl = params["initialUrl"] as? String,
       let url = URL(string: initialUrl)
@@ -128,7 +185,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   }
 
   deinit {
-    channel.setMethodCallHandler(nil)
+    TunnBrowserHostApiSetup.setUp(
+      binaryMessenger: messenger,
+      api: nil,
+      messageChannelSuffix: "\(viewId)"
+    )
     observations.forEach { $0.invalidate() }
     observations.removeAll()
     scrollObservation?.invalidate()
@@ -138,7 +199,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   }
 
   private let webView: WKWebView
-  private let channel: FlutterMethodChannel
+  private let messenger: FlutterBinaryMessenger
+  private let viewId: Int64
+  private let flutterApi: TunnBrowserFlutterApi
 
   /// The data store the web view was built with. WebKit reads
   /// `proxyConfigurations` from it when a load starts, so re-pointing it here
@@ -200,17 +263,34 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   /// when no proxy was supplied (the view then dials directly).
   private static func socksProxy(from params: [String: Any]) -> ProxyConfiguration? {
     guard let host = params["proxyHost"] as? String,
-      let portNumber = params["proxyPort"] as? Int,
-      let port = NWEndpoint.Port(rawValue: UInt16(portNumber))
+      let portNumber = params["proxyPort"] as? Int
+    else {
+      return nil
+    }
+    return socksProxy(
+      host: host,
+      portNumber: portNumber,
+      user: params["proxyUser"] as? String,
+      password: params["proxyPass"] as? String
+    )
+  }
+
+  private static func socksProxy(
+    host: String,
+    portNumber: Int,
+    user: String?,
+    password: String?
+  ) -> ProxyConfiguration? {
+    guard !host.isEmpty,
+      let rawPort = UInt16(exactly: portNumber),
+      let port = NWEndpoint.Port(rawValue: rawPort)
     else {
       return nil
     }
     let configuration = ProxyConfiguration(
       socksv5Proxy: NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
     )
-    if let user = params["proxyUser"] as? String,
-      let password = params["proxyPass"] as? String
-    {
+    if let user = user, let password = password {
       configuration.applyCredential(username: user, password: password)
     }
     return configuration
@@ -236,17 +316,18 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   }
 
   private func emitNavigationState() {
-    channel.invokeMethod(
-      "onNavigationState",
-      arguments: [
-        "url": webView.url?.absoluteString ?? "",
-        "title": webView.title ?? "",
-        "canGoBack": webView.canGoBack,
-        "canGoForward": webView.canGoForward,
-        "isLoading": webView.isLoading,
-        "progress": webView.estimatedProgress,
-      ]
+    let api = flutterApi
+    let state = BridgeBrowserNavigationState(
+      url: webView.url?.absoluteString ?? "",
+      title: webView.title ?? "",
+      canGoBack: webView.canGoBack,
+      canGoForward: webView.canGoForward,
+      isLoading: webView.isLoading,
+      progress: webView.estimatedProgress
     )
+    Task { @MainActor in
+      try? await api.onNavigationState(state: state)
+    }
   }
 
   /// Watches the web view's scroll offset so a downward scroll collapses the
@@ -308,7 +389,10 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       return
     }
     chromeCollapsed = collapsed
-    channel.invokeMethod("onChromeCollapsed", arguments: ["collapsed": collapsed])
+    let api = flutterApi
+    Task { @MainActor in
+      try? await api.onChromeCollapsed(collapsed: collapsed)
+    }
   }
 
   /// The URL a load failure is attributed to: the URL WebKit names in the
@@ -335,24 +419,31 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     if nsError.code == NSURLErrorCancelled {
       return
     }
-    channel.invokeMethod(
-      "onLoadError",
-      arguments: [
-        "url": url,
-        "code": nsError.code,
-        "message": nsError.localizedDescription,
-      ]
+    let api = flutterApi
+    let payload = BridgeBrowserLoadError(
+      url: url,
+      code: Int64(nsError.code),
+      message: nsError.localizedDescription
     )
+    Task { @MainActor in
+      try? await api.onLoadError(error: payload)
+    }
   }
 
-  /// Pushes the current page's favicon up to Dart as `onFavicon`
-  /// (`{"iconDataUrl": String}`), or null (`nil` arguments) when the page has
-  /// no usable icon.
+  /// Pushes the current page's favicon up to Dart as `onFavicon`, or `nil`
+  /// when the page has no usable icon.
   private func emitFavicon(_ iconDataUrl: String?) {
-    channel.invokeMethod(
-      "onFavicon",
-      arguments: iconDataUrl.map { ["iconDataUrl": $0] }
-    )
+    let api = flutterApi
+    Task { @MainActor in
+      try? await api.onFavicon(iconDataUrl: iconDataUrl)
+    }
+  }
+
+  private func emitOpenNewTab(_ urlString: String) {
+    let api = flutterApi
+    Task { @MainActor in
+      try? await api.onOpenNewTab(url: urlString)
+    }
   }
 
   /// Probes the freshly loaded page for its favicon and pushes it up as
@@ -382,7 +473,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   }
 
   /// The probe's result when it is an inlined `data:image/` URI, else nil (so an
-  /// `NSNull` from a JS `null` never reaches the standard message codec).
+  /// `NSNull` from a JS `null` never reaches the Pigeon codec).
   private static func faviconDataUrl(_ value: Any?) -> String? {
     guard let value = value as? String, value.hasPrefix("data:image/") else {
       return nil
@@ -398,121 +489,119 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     sender.endRefreshing()
   }
 
-  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    switch call.method {
-    case "loadUrl":
-      guard let args = call.arguments as? [String: Any],
-        let urlString = args["url"] as? String,
-        let url = URL(string: urlString)
-      else {
-        result(
-          FlutterError(
-            code: "bad-url",
-            message: "loadUrl needs a {\"url\": String} argument.",
-            details: nil
-          )
-        )
-        return
-      }
-      lastRequestedURL = urlString
-      webView.load(URLRequest(url: url))
-      result(nil)
-    case "goBack":
-      webView.goBack()
-      result(nil)
-    case "goForward":
-      webView.goForward()
-      result(nil)
-    case "reload":
-      webView.reload()
-      result(nil)
-    case "stopLoading":
-      webView.scrollView.refreshControl?.endRefreshing()
-      webView.stopLoading()
-      result(nil)
-    case "findInPage":
-      guard let args = call.arguments as? [String: Any],
-        let query = args["query"] as? String
-      else {
-        result(
-          FlutterError(
-            code: "bad-query",
-            message: "findInPage needs a {\"query\": String} argument.",
-            details: nil
-          )
-        )
-        return
-      }
-      findInPage(query: query, forward: args["forward"] as? Bool ?? true, result: result)
-    case "clearFindInPage":
-      webView.evaluateJavaScript(Self.findClearCall) { _, _ in result(nil) }
-    case "setPageZoom":
-      let zoom = (call.arguments as? [String: Any])?["zoom"] as? Double ?? 1.0
-      webView.pageZoom = CGFloat(zoom)
-      result(nil)
-    case "clearSiteData":
-      WKWebsiteDataStore.default().removeData(
-        ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-        modifiedSince: .distantPast
-      ) {
-        result(nil)
-      }
-    case "updateProxy":
-      // The room's SOCKS5 engine re-bound its loopback listener on a foreground
-      // resume and the port may have changed; re-point this view at the new
-      // endpoint. WebKit reads the proxy when a load starts, so the new port
-      // takes effect on the next navigation (or reload).
-      guard let args = call.arguments as? [String: Any],
-        let proxy = Self.socksProxy(from: args)
-      else {
-        result(
-          FlutterError(
-            code: "bad-proxy",
-            message: "updateProxy needs {proxyHost: String, proxyPort: Int}.",
-            details: nil
-          )
-        )
-        return
-      }
-      dataStore.proxyConfigurations = [proxy]
-      result(nil)
-    default:
-      result(FlutterMethodNotImplemented)
+  // MARK: - Host API commands (invoked via WeakBrowserHostApiAdapter)
+
+  fileprivate func loadUrl(url urlString: String) throws {
+    guard let url = URL(string: urlString) else {
+      throw BrowserBridgeError(
+        code: "bad-url",
+        message: "loadUrl needs a valid URL string.",
+        details: nil
+      )
     }
+    lastRequestedURL = urlString
+    webView.load(URLRequest(url: url))
+  }
+
+  fileprivate func goBack() {
+    webView.goBack()
+  }
+
+  fileprivate func goForward() {
+    webView.goForward()
+  }
+
+  fileprivate func reload() {
+    webView.reload()
+  }
+
+  fileprivate func stopLoading() {
+    webView.scrollView.refreshControl?.endRefreshing()
+    webView.stopLoading()
   }
 
   /// Runs the find helper against [query], stepping [forward] or back, and
-  /// resolves `result` with `{"activeMatch": Int, "totalMatches": Int}`.
-  private func findInPage(
+  /// returns `BridgeBrowserFindResult`.
+  @MainActor
+  fileprivate func findInPage(
     query: String,
-    forward: Bool,
-    result: @escaping FlutterResult
-  ) {
+    forward: Bool
+  ) async throws -> BridgeBrowserFindResult {
     guard
       let data = try? JSONSerialization.data(withJSONObject: [query, forward]),
       let arguments = String(data: data, encoding: .utf8)
     else {
-      result(["activeMatch": 0, "totalMatches": 0])
-      return
+      return BridgeBrowserFindResult(activeMatch: 0, totalMatches: 0)
     }
     let script = "\(Self.findHelperScript)\nwindow.__tunnFind.search.apply(null, \(arguments));"
-    webView.evaluateJavaScript(script) { value, error in
-      if let error = error {
-        result(
-          FlutterError(
-            code: "find-failed",
-            message: error.localizedDescription,
-            details: nil
+    return try await withCheckedThrowingContinuation { continuation in
+      webView.evaluateJavaScript(script) { value, error in
+        if let error = error {
+          continuation.resume(
+            throwing: BrowserBridgeError(
+              code: "find-failed",
+              message: error.localizedDescription,
+              details: nil
+            )
+          )
+          return
+        }
+        let reply = value as? [String: Any]
+        continuation.resume(
+          returning: BridgeBrowserFindResult(
+            activeMatch: (reply?["activeMatch"] as? NSNumber)?.int64Value ?? 0,
+            totalMatches: (reply?["totalMatches"] as? NSNumber)?.int64Value ?? 0
           )
         )
-        return
       }
-      let reply = value as? [String: Any]
-      result([
-        "activeMatch": (reply?["activeMatch"] as? NSNumber)?.intValue ?? 0,
-        "totalMatches": (reply?["totalMatches"] as? NSNumber)?.intValue ?? 0,
-      ])
     }
+  }
+
+  @MainActor
+  fileprivate func clearFindInPage() async {
+    await withCheckedContinuation { continuation in
+      webView.evaluateJavaScript(Self.findClearCall) { _, _ in
+        continuation.resume()
+      }
+    }
+  }
+
+  fileprivate func setPageZoom(zoom: Double) {
+    let clamped = min(max(zoom, 0.5), 3.0)
+    webView.pageZoom = CGFloat(clamped)
+  }
+
+  @MainActor
+  fileprivate func clearSiteData() async {
+    await withCheckedContinuation { continuation in
+      WKWebsiteDataStore.default().removeData(
+        ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+        modifiedSince: .distantPast
+      ) {
+        continuation.resume()
+      }
+    }
+  }
+
+  @MainActor
+  fileprivate func updateProxy(proxy: BridgeBrowserProxyConfig) throws {
+    // The room's SOCKS5 engine re-bound its loopback listener on a foreground
+    // resume and the port may have changed; re-point this view at the new
+    // endpoint. WebKit reads the proxy when a load starts, so the new port
+    // takes effect on the next navigation (or reload).
+    guard let proxyConfig = Self.socksProxy(
+      host: proxy.host,
+      portNumber: Int(proxy.port),
+      user: proxy.user,
+      password: proxy.password
+    ) else {
+      throw BrowserBridgeError(
+        code: "bad-proxy",
+        message: "updateProxy needs a valid host and port.",
+        details: nil
+      )
+    }
+    dataStore.proxyConfigurations = [proxyConfig]
   }
 
   /// The self-contained find-in-page helper. It is idempotent: the first call
@@ -824,7 +913,7 @@ extension TunnBrowserPlatformView: WKUIDelegate {
   ) -> WKWebView? {
     if navigationAction.targetFrame == nil {
       if let url = navigationAction.request.url {
-        channel.invokeMethod("onOpenNewTab", arguments: ["url": url.absoluteString])
+        emitOpenNewTab(url.absoluteString)
       } else {
         webView.load(navigationAction.request)
       }
@@ -853,10 +942,7 @@ extension TunnBrowserPlatformView: WKUIDelegate {
         title: "Open in New Tab",
         image: UIImage(systemName: "plus.square.on.square")
       ) { _ in
-        self?.channel.invokeMethod(
-          "onOpenNewTab",
-          arguments: ["url": url.absoluteString]
-        )
+        self?.emitOpenNewTab(url.absoluteString)
       }
       let copyLink = UIAction(
         title: "Copy Link",

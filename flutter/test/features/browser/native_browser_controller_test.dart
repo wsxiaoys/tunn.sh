@@ -1,54 +1,109 @@
+import 'package:conduit/core/platform/browser_bridge.g.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-
-const _codec = StandardMethodCodec();
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
-  /// Feeds one platform -> Dart event into [channel] as the native view would.
-  Future<void> emit(int viewId, String method, Map<String, Object?>? args) {
+  String hostChannel(int viewId, String method) =>
+      'dev.flutter.pigeon.conduit.TunnBrowserHostApi.$method.$viewId';
+
+  String flutterChannel(int viewId, String method) =>
+      'dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.$method.$viewId';
+
+  /// Feeds one platform -> Dart Pigeon event into the view's FlutterApi channel.
+  Future<void> emit(int viewId, String method, List<Object?> args) {
     return messenger.handlePlatformMessage(
-      nativeBrowserChannelName(viewId),
-      _codec.encodeMethodCall(MethodCall(method, args)),
+      flutterChannel(viewId, method),
+      TunnBrowserFlutterApi.pigeonChannelCodec.encodeMessage(args),
       (_) {},
     );
   }
 
+  /// Registers mock handlers for all 10 `TunnBrowserHostApi` channels for [viewId].
+  void registerHostRecorder(
+    int viewId,
+    List<(String method, List<Object?>? args)> calls, {
+    BridgeBrowserFindResult Function()? findReply,
+  }) {
+    const methods = <String>[
+      'loadUrl',
+      'goBack',
+      'goForward',
+      'reload',
+      'stopLoading',
+      'findInPage',
+      'clearFindInPage',
+      'setPageZoom',
+      'clearSiteData',
+      'updateProxy',
+    ];
+    for (final method in methods) {
+      messenger.setMockMessageHandler(hostChannel(viewId, method), (
+        message,
+      ) async {
+        final decoded = message == null
+            ? null
+            : TunnBrowserHostApi.pigeonChannelCodec.decodeMessage(message)
+                  as List<Object?>?;
+        calls.add((method, decoded));
+        if (method == 'findInPage') {
+          final result =
+              findReply?.call() ??
+              BridgeBrowserFindResult(activeMatch: 0, totalMatches: 0);
+          return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            result,
+          ]);
+        }
+        return TunnBrowserHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+          null,
+        ]);
+      });
+    }
+  }
+
+  void clearHostRecorder(int viewId) {
+    const methods = <String>[
+      'loadUrl',
+      'goBack',
+      'goForward',
+      'reload',
+      'stopLoading',
+      'findInPage',
+      'clearFindInPage',
+      'setPageZoom',
+      'clearSiteData',
+      'updateProxy',
+    ];
+    for (final method in methods) {
+      messenger.setMockMessageHandler(hostChannel(viewId, method), null);
+    }
+  }
+
   group('NativeBrowserController commands', () {
     late NativeBrowserController controller;
-    late List<MethodCall> calls;
+    late List<(String method, List<Object?>? args)> calls;
 
     setUp(() {
       controller = NativeBrowserController();
-      calls = <MethodCall>[];
+      calls = <(String, List<Object?>?)>[];
     });
 
     tearDown(() {
       controller.dispose();
-      messenger.setMockMethodCallHandler(
-        MethodChannel(nativeBrowserChannelName(7)),
-        null,
-      );
+      clearHostRecorder(7);
     });
 
     void attachWithRecorder() {
-      messenger.setMockMethodCallHandler(
-        MethodChannel(nativeBrowserChannelName(7)),
-        (call) async {
-          calls.add(call);
-          return null;
-        },
-      );
+      registerHostRecorder(7, calls);
       controller.attach(7);
     }
 
-    test('loadUrl/goBack/goForward/reload/stopLoading reach the view channel',
-        () async {
+    test('loadUrl/goBack/goForward/reload/stopLoading reach the view channels', () async {
       attachWithRecorder();
 
       await controller.loadUrl('http://laptop.tunn:8080');
@@ -57,15 +112,15 @@ void main() {
       await controller.reload();
       await controller.stopLoading();
 
-      expect(calls.map((call) => call.method), [
+      expect(calls.map((c) => c.$1), [
         'loadUrl',
         'goBack',
         'goForward',
         'reload',
         'stopLoading',
       ]);
-      expect(calls.first.arguments, {'url': 'http://laptop.tunn:8080'});
-      expect(calls[1].arguments, isNull);
+      expect(calls.first.$2, ['http://laptop.tunn:8080']);
+      expect(calls[1].$2, isNull);
     });
 
     test('commands before attach are inert', () async {
@@ -102,7 +157,8 @@ void main() {
       expect(controller.viewId, 7);
 
       await controller.loadUrl('http://gpu.tunn:3000');
-      expect(calls.single.arguments, {'url': 'http://gpu.tunn:3000'});
+      expect(calls.single.$1, 'loadUrl');
+      expect(calls.single.$2, ['http://gpu.tunn:3000']);
     });
   });
 
@@ -116,21 +172,20 @@ void main() {
 
     tearDown(() {
       controller.dispose();
-      messenger.setMockMethodCallHandler(
-        MethodChannel(nativeBrowserChannelName(7)),
-        null,
-      );
+      clearHostRecorder(7);
     });
 
     test('an onNavigationState event updates the navigation notifier', () async {
-      await emit(7, 'onNavigationState', {
-        'url': 'http://laptop.tunn:8080/login',
-        'title': 'Sign in',
-        'canGoBack': true,
-        'canGoForward': false,
-        'isLoading': false,
-        'progress': 1.0,
-      });
+      await emit(7, 'onNavigationState', [
+        BridgeBrowserNavigationState(
+          url: 'http://laptop.tunn:8080/login',
+          title: 'Sign in',
+          canGoBack: true,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        ),
+      ]);
 
       final state = controller.navigation.value!;
       expect(state.url, 'http://laptop.tunn:8080/login');
@@ -142,11 +197,13 @@ void main() {
     });
 
     test('an onLoadError event updates the error notifier', () async {
-      await emit(7, 'onLoadError', {
-        'url': 'http://gpu.tunn:3000',
-        'code': -1004,
-        'message': 'Could not connect to the server.',
-      });
+      await emit(7, 'onLoadError', [
+        BridgeBrowserLoadError(
+          url: 'http://gpu.tunn:3000',
+          code: -1004,
+          message: 'Could not connect to the server.',
+        ),
+      ]);
 
       final failure = controller.error.value!;
       expect(failure.url, 'http://gpu.tunn:3000');
@@ -154,35 +211,16 @@ void main() {
       expect(failure.message, contains('connect'));
     });
 
-    test('a malformed event payload is ignored', () async {
-      await emit(7, 'onNavigationState', {'url': 42});
-      expect(controller.navigation.value, isNull);
-
-      await emit(7, 'onLoadError', {'code': 'nope'});
-      expect(controller.error.value, isNull);
-    });
-
     test('an onOpenNewTab event emits the URL on the stream', () async {
       final urls = <String>[];
       final subscription = controller.openNewTab.listen(urls.add);
       addTearDown(subscription.cancel);
 
-      await emit(7, 'onOpenNewTab', {'url': 'http://api.tunn:8080'});
+      await emit(7, 'onOpenNewTab', ['http://api.tunn:8080']);
+      await emit(7, 'onOpenNewTab', ['']);
       await pumpEventQueue();
 
       expect(urls, ['http://api.tunn:8080']);
-    });
-
-    test('a malformed onOpenNewTab payload is ignored', () async {
-      final urls = <String>[];
-      final subscription = controller.openNewTab.listen(urls.add);
-      addTearDown(subscription.cancel);
-
-      await emit(7, 'onOpenNewTab', {'url': 42});
-      await emit(7, 'onOpenNewTab', {'nope': true});
-      await pumpEventQueue();
-
-      expect(urls, isEmpty);
     });
 
     test('an onChromeCollapsed event emits the state on the stream', () async {
@@ -190,117 +228,114 @@ void main() {
       final subscription = controller.chromeCollapsed.listen(states.add);
       addTearDown(subscription.cancel);
 
-      await emit(7, 'onChromeCollapsed', {'collapsed': true});
-      await emit(7, 'onChromeCollapsed', {'collapsed': false});
+      await emit(7, 'onChromeCollapsed', [true]);
+      await emit(7, 'onChromeCollapsed', [false]);
       await pumpEventQueue();
 
       expect(states, [true, false]);
     });
 
-    test('a malformed onChromeCollapsed payload is ignored', () async {
-      final states = <bool>[];
-      final subscription = controller.chromeCollapsed.listen(states.add);
-      addTearDown(subscription.cancel);
-
-      await emit(7, 'onChromeCollapsed', {'collapsed': 'yes'});
-      await emit(7, 'onChromeCollapsed', {'nope': true});
-      await pumpEventQueue();
-
-      expect(states, isEmpty);
-      expect(
-        NativeBrowserController.chromeCollapsedFlag({'collapsed': true}),
-        isTrue,
-      );
-      expect(NativeBrowserController.chromeCollapsedFlag(null), isNull);
-    });
-
     test('a finished navigation clears a stale load error', () async {
-      await emit(7, 'onLoadError', {
-        'url': 'http://gpu.tunn:3000',
-        'code': -1004,
-        'message': 'Could not connect to the server.',
-      });
+      await emit(7, 'onLoadError', [
+        BridgeBrowserLoadError(
+          url: 'http://gpu.tunn:3000',
+          code: -1004,
+          message: 'Could not connect to the server.',
+        ),
+      ]);
       expect(controller.error.value, isNotNull);
 
-      await emit(7, 'onNavigationState', {
-        'url': 'http://laptop.tunn:8080',
-        'title': 'home',
-        'canGoBack': false,
-        'canGoForward': false,
-        'isLoading': false,
-        'progress': 1.0,
-      });
+      await emit(7, 'onNavigationState', [
+        BridgeBrowserNavigationState(
+          url: 'http://laptop.tunn:8080',
+          title: 'home',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        ),
+      ]);
 
       expect(controller.error.value, isNull);
     });
 
-    test('an in-flight navigation keeps the error until it finishes',
-        () async {
-      await emit(7, 'onLoadError', {
-        'url': 'http://gpu.tunn:3000',
-        'code': -1004,
-        'message': 'Could not connect to the server.',
-      });
+    test('an in-flight navigation keeps the error until it finishes', () async {
+      await emit(7, 'onLoadError', [
+        BridgeBrowserLoadError(
+          url: 'http://gpu.tunn:3000',
+          code: -1004,
+          message: 'Could not connect to the server.',
+        ),
+      ]);
 
-      await emit(7, 'onNavigationState', {
-        'url': 'http://laptop.tunn:8080',
-        'title': 'home',
-        'canGoBack': false,
-        'canGoForward': false,
-        'isLoading': true,
-        'progress': 0.2,
-      });
+      await emit(7, 'onNavigationState', [
+        BridgeBrowserNavigationState(
+          url: 'http://laptop.tunn:8080',
+          title: 'home',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: true,
+          progress: 0.2,
+        ),
+      ]);
 
       expect(controller.error.value, isNotNull);
     });
 
     test('detach clears the state and stops listening', () async {
-      await emit(7, 'onNavigationState', {
-        'url': 'http://laptop.tunn:8080',
-        'title': 'home',
-        'canGoBack': false,
-        'canGoForward': false,
-        'isLoading': true,
-        'progress': 0.4,
-      });
+      await emit(7, 'onNavigationState', [
+        BridgeBrowserNavigationState(
+          url: 'http://laptop.tunn:8080',
+          title: 'home',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: true,
+          progress: 0.4,
+        ),
+      ]);
       expect(controller.navigation.value, isNotNull);
 
       controller.detach();
       expect(controller.navigation.value, isNull);
       expect(controller.error.value, isNull);
       expect(controller.viewId, isNull);
+
+      await emit(7, 'onNavigationState', [
+        BridgeBrowserNavigationState(
+          url: 'http://laptop.tunn:8080/after-detach',
+          title: 'after',
+          canGoBack: false,
+          canGoForward: false,
+          isLoading: false,
+          progress: 1.0,
+        ),
+      ]);
+      expect(controller.navigation.value, isNull);
     });
 
     test('an onFavicon event updates the favicon', () async {
-      await emit(7, 'onFavicon', {
-        'iconDataUrl': 'data:image/png;base64,AAAA',
-      });
+      await emit(7, 'onFavicon', ['data:image/png;base64,AAAA']);
 
       expect(controller.favicon.value, 'data:image/png;base64,AAAA');
     });
 
-    test('a null, malformed or non-raster onFavicon event clears it', () async {
-      await emit(7, 'onFavicon', {'iconDataUrl': 'data:image/png;base64,AAAA'});
+    test('a null or non-raster onFavicon event clears it', () async {
+      await emit(7, 'onFavicon', ['data:image/png;base64,AAAA']);
       expect(controller.favicon.value, isNotNull);
 
-      await emit(7, 'onFavicon', null);
+      await emit(7, 'onFavicon', [null]);
       expect(controller.favicon.value, isNull);
 
-      await emit(7, 'onFavicon', {'iconDataUrl': 'data:image/png;base64,AAAA'});
-      await emit(7, 'onFavicon', {'nope': true});
+      await emit(7, 'onFavicon', ['data:image/png;base64,AAAA']);
+      await emit(7, 'onFavicon', ['data:image/svg+xml;base64,AAAA']);
       expect(controller.favicon.value, isNull);
 
-      await emit(7, 'onFavicon', {
-        'iconDataUrl': 'data:image/svg+xml;base64,AAAA',
-      });
-      expect(controller.favicon.value, isNull);
-
-      await emit(7, 'onFavicon', {'iconDataUrl': 'https://a.tunn/favicon.ico'});
+      await emit(7, 'onFavicon', ['https://a.tunn/favicon.ico']);
       expect(controller.favicon.value, isNull);
     });
 
     test('detach clears the favicon', () async {
-      await emit(7, 'onFavicon', {'iconDataUrl': 'data:image/png;base64,AAAA'});
+      await emit(7, 'onFavicon', ['data:image/png;base64,AAAA']);
       expect(controller.favicon.value, isNotNull);
 
       controller.detach();
@@ -310,73 +345,73 @@ void main() {
 
   group('NativeBrowserController page actions', () {
     late NativeBrowserController controller;
-    late List<MethodCall> calls;
-    Object? findReply;
+    late List<(String method, List<Object?>? args)> calls;
+    BridgeBrowserFindResult? findReply;
 
     setUp(() {
       controller = NativeBrowserController();
-      calls = <MethodCall>[];
+      calls = <(String, List<Object?>?)>[];
       findReply = null;
     });
 
     tearDown(() {
       controller.dispose();
-      messenger.setMockMethodCallHandler(
-        MethodChannel(nativeBrowserChannelName(7)),
-        null,
-      );
+      clearHostRecorder(7);
     });
 
     void attachWithRecorder() {
-      messenger.setMockMethodCallHandler(
-        MethodChannel(nativeBrowserChannelName(7)),
-        (call) async {
-          calls.add(call);
-          return call.method == 'findInPage' ? findReply : null;
-        },
+      registerHostRecorder(
+        7,
+        calls,
+        findReply: () =>
+            findReply ??
+            BridgeBrowserFindResult(activeMatch: 0, totalMatches: 0),
       );
       controller.attach(7);
     }
 
-    test('findInPage sends the query and parses the native counters', () async {
-      findReply = {'activeMatch': 2, 'totalMatches': 5};
+    test('findInPage sends the query and returns the typed counters', () async {
+      findReply = BridgeBrowserFindResult(activeMatch: 2, totalMatches: 5);
       attachWithRecorder();
 
       final result = await controller.findInPage('log', forward: false);
 
-      expect(calls.single.method, 'findInPage');
-      expect(calls.single.arguments, {'query': 'log', 'forward': false});
+      expect(calls.single.$1, 'findInPage');
+      expect(calls.single.$2, ['log', false]);
       expect(result, const BrowserFindResult(activeMatch: 2, totalMatches: 5));
       expect(result.label, '2/5');
     });
 
-    test('findInPage defaults to forward and reports 0/0 for a bad reply',
-        () async {
-      findReply = 'not-a-map';
+    test('findInPage defaults to forward', () async {
       attachWithRecorder();
 
       final result = await controller.findInPage('log');
 
-      expect(calls.single.arguments, {'query': 'log', 'forward': true});
+      expect(calls.single.$2, ['log', true]);
       expect(result, BrowserFindResult.none);
     });
 
-    test('clearFindInPage, setPageZoom and clearSiteData reach the channel',
-        () async {
+    test('clearFindInPage, setPageZoom (clamped), and clearSiteData reach the channels', () async {
       attachWithRecorder();
 
       await controller.clearFindInPage();
       await controller.setPageZoom(1.25);
+      await controller.setPageZoom(0.1);
+      await controller.setPageZoom(5.0);
       await controller.clearSiteData();
 
-      expect(calls.map((call) => call.method), [
+      expect(calls.map((c) => c.$1), [
         'clearFindInPage',
+        'setPageZoom',
+        'setPageZoom',
         'setPageZoom',
         'clearSiteData',
       ]);
-      expect(calls[0].arguments, isNull);
-      expect(calls[1].arguments, {'zoom': 1.25});
-      expect(calls[2].arguments, isNull);
+      expect(calls[0].$2, isNull);
+      expect(calls[1].$2, [1.25]);
+      expect(calls[2].$2, [0.5]);
+      expect(calls[3].$2, [3.0]);
+      expect(calls[4].$2, isNull);
     });
 
     test('the page-action commands are inert before attach', () async {
@@ -388,7 +423,7 @@ void main() {
       expect(calls, isEmpty);
     });
 
-    test('updateProxy sends the new loopback endpoint to the view', () async {
+    test('updateProxy sends the typed loopback endpoint to the view', () async {
       attachWithRecorder();
 
       await controller.updateProxy(
@@ -398,13 +433,15 @@ void main() {
         password: 'p',
       );
 
-      expect(calls.single.method, 'updateProxy');
-      expect(calls.single.arguments, {
-        'proxyHost': '127.0.0.1',
-        'proxyPort': 60000,
-        'proxyUser': 'u',
-        'proxyPass': 'p',
-      });
+      expect(calls.single.$1, 'updateProxy');
+      expect(calls.single.$2, [
+        BridgeBrowserProxyConfig(
+          host: '127.0.0.1',
+          port: 60000,
+          user: 'u',
+          password: 'p',
+        ),
+      ]);
     });
 
     test('updateProxy is inert before attach', () async {
@@ -419,62 +456,8 @@ void main() {
     });
   });
 
-  group('BrowserFindResult parsing', () {
-    test('reads a well-formed reply', () {
-      final result = BrowserFindResult.tryParse({
-        'activeMatch': 1,
-        'totalMatches': 3,
-      });
-      expect(result, const BrowserFindResult(activeMatch: 1, totalMatches: 3));
-    });
-
-    test('rejects a malformed reply', () {
-      expect(BrowserFindResult.tryParse(null), isNull);
-      expect(BrowserFindResult.tryParse('nope'), isNull);
-      expect(BrowserFindResult.tryParse({'activeMatch': 1}), isNull);
-      expect(
-        BrowserFindResult.tryParse({'activeMatch': '1', 'totalMatches': 3}),
-        isNull,
-      );
-    });
-  });
-
-  group('BrowserNavigationState/BrowserLoadError parsing', () {
-    test('reads a well-formed navigation payload', () {
-      final state = BrowserNavigationState.tryParse({
-        'url': 'http://x.tunn',
-        'title': 'x',
-        'canGoBack': true,
-        'canGoForward': true,
-        'isLoading': false,
-        'progress': 0.5,
-      });
-      expect(state, isNotNull);
-      expect(state!.progress, 0.5);
-    });
-
-    test('rejects an incomplete navigation payload', () {
-      expect(BrowserNavigationState.tryParse(null), isNull);
-      expect(BrowserNavigationState.tryParse('nope'), isNull);
-      expect(BrowserNavigationState.tryParse({'url': 'http://x.tunn'}), isNull);
-    });
-
-    test('reads a well-formed load-error payload and rejects others', () {
-      final failure = BrowserLoadError.tryParse({
-        'url': 'http://x.tunn',
-        'code': -999,
-        'message': 'cancelled',
-      });
-      expect(failure, isNotNull);
-      expect(failure!.code, -999);
-
-      expect(BrowserLoadError.tryParse({'url': 'http://x.tunn'}), isNull);
-      expect(BrowserLoadError.tryParse(null), isNull);
-    });
-  });
-
   group('NativeBrowserView', () {
-    testWidgets('renders a placeholder off iOS', (tester) async {
+    testWidgets('renders a placeholder off iOS/Android', (tester) async {
       final controller = NativeBrowserController();
       addTearDown(controller.dispose);
 
@@ -487,6 +470,7 @@ void main() {
             proxyUser: 'u',
             proxyPass: 'p',
             isIOS: false,
+            isAndroid: false,
           ),
         ),
       );

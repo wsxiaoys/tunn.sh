@@ -2,42 +2,18 @@ import Flutter
 import UIKit
 import UserNotifications
 
-/// Bridges APNs registration, notification presentation/taps, and shared
-/// keychain writes over the `sh.tunn/push` MethodChannel.
-///
-/// Dart -> Native methods:
-/// - `requestPermission()` -> `{"granted": Bool, "status": String}`
-/// - `getStatus()` -> `{"status": String, "env": "sandbox"|"prod", "token"?: String}`
-/// - `getInitialNotification()` -> `[String: Any]?` (one-shot consume of cold-launch tap)
-/// - `syncSharedPushKeychain(args)` -> `Bool` (writes JSON blob to shared keychain)
-/// - `clearSharedPushKeychain()` -> `Bool`
-/// - `clearDeliveredNotifications(args?)` -> `nil` (optional `node` / `tab` filters)
-/// - `reconcileDeliveredNotifications(args)` -> `nil` (removes stale delivered notifications for online nodes)
-/// - `drainDeliveredAlerts()` -> `[[String: Any]]` (drains shared keychain inbox queue)
-/// - `drainDismissedAlerts()` -> `[[String: Any]]` (drains shared keychain dismissed queue)
-/// - `clearBadge()` -> `nil`
-/// - `openSettings()` -> `Bool`
-/// - `isLiveActivitySupported()` -> `Bool`
-/// - `setLiveActivityEnabled(args)` -> `nil`
-/// - `syncLiveActivity(args)` -> `nil`
-/// - `endLiveActivity(args)` -> `nil`
-/// - `getInitialDeepLink()` -> `String?`
-///
-/// Native -> Dart callbacks:
-/// - `onToken({"token": String, "env": "sandbox"|"prod"})`
-/// - `onNotificationTap(payload)`
-/// - `onAlertDismiss({"id": String, "room": String, "node": String, "dismissed_at": String})`
-/// - `onLiveActivityToken({"kind": "start"|"update"|"clear_update", "token"?: String, "env": "sandbox"|"prod"})`
-/// - `onDeepLink("tunn://inbox")`
-final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
+/// Bridges APNs registration, notification presentation/taps, ActivityKit Live
+/// Activity tokens, and shared Keychain writes over the Pigeon-generated
+/// `TunnPushHostApi` / `TunnPushFlutterApi` contract.
+final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate, TunnPushHostApi {
   private struct PendingLiveActivityTokenEvent {
-    let kind: String
+    let kind: BridgeLiveActivityTokenKind
     let token: String?
   }
 
-  private var channel: FlutterMethodChannel?
+  private var flutterApi: TunnPushFlutterApi?
   private var cachedToken: String?
-  private var pendingInitialNotification: [String: Any]?
+  private var pendingInitialNotification: BridgePushTapPayload?
   private var initialNotificationConsumed = false
   private var pendingInitialDeepLink: String?
   private var initialDeepLinkConsumed = false
@@ -68,9 +44,9 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       return false
     }
     let normalized = "tunn://inbox"
-    if initialDeepLinkConsumed, let channel = channel {
-      DispatchQueue.main.async {
-        channel.invokeMethod("onDeepLink", arguments: normalized)
+    if initialDeepLinkConsumed, let api = flutterApi {
+      Task { @MainActor in
+        try? await api.onDeepLink(url: normalized)
       }
     } else {
       pendingInitialDeepLink = normalized
@@ -78,24 +54,38 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     return true
   }
 
-  private func emitLiveActivityToken(kind: String, token: String?) {
+  private func liveActivityTokenKind(from raw: String) -> BridgeLiveActivityTokenKind? {
+    switch raw {
+    case "start":
+      return .start
+    case "update":
+      return .update
+    case "clear_update":
+      return .clearUpdate
+    default:
+      return nil
+    }
+  }
+
+  private func emitLiveActivityToken(kind rawKind: String, token: String?) {
+    guard let kind = liveActivityTokenKind(from: rawKind) else { return }
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       self.beginTokenSyncBackgroundTaskIfNeeded()
-      guard let channel = self.channel else {
+      guard let api = self.flutterApi else {
         let event = PendingLiveActivityTokenEvent(kind: kind, token: token)
-        if kind == "start" {
+        if kind == .start {
           self.pendingStartTokenEvent = event
         } else {
           self.pendingUpdateTokenEvent = event
         }
         return
       }
-      self.invokeLiveActivityToken(on: channel, kind: kind, token: token)
+      self.invokeLiveActivityToken(on: api, kind: kind, token: token)
     }
   }
 
-  private func flushPendingLiveActivityTokens(on channel: FlutterMethodChannel) {
+  private func flushPendingLiveActivityTokens(on api: TunnPushFlutterApi) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
       let startEvent = self.pendingStartTokenEvent
@@ -107,14 +97,14 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
       }
       if let startEvent = startEvent {
         self.invokeLiveActivityToken(
-          on: channel,
+          on: api,
           kind: startEvent.kind,
           token: startEvent.token
         )
       }
       if let updateEvent = updateEvent {
         self.invokeLiveActivityToken(
-          on: channel,
+          on: api,
           kind: updateEvent.kind,
           token: updateEvent.token
         )
@@ -123,18 +113,19 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
   }
 
   private func invokeLiveActivityToken(
-    on channel: FlutterMethodChannel,
-    kind: String,
+    on api: TunnPushFlutterApi,
+    kind: BridgeLiveActivityTokenKind,
     token: String?
   ) {
-    var payload: [String: Any] = [
-      "kind": kind,
-      "env": apnsEnvironment,
-    ]
-    if let token = token, !token.isEmpty {
-      payload["token"] = token
+    let normalizedToken = (token?.isEmpty == false) ? token : nil
+    let event = BridgeLiveActivityTokenEvent(
+      kind: kind,
+      token: normalizedToken,
+      env: apnsEnvironment
+    )
+    Task { @MainActor in
+      try? await api.onLiveActivityToken(event: event)
     }
-    channel.invokeMethod("onLiveActivityToken", arguments: payload)
   }
 
   private func beginTokenSyncBackgroundTaskIfNeeded() {
@@ -202,27 +193,24 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     guard let registrar = registry.registrar(forPlugin: "TunnPush") else {
       return
     }
-    let channel = FlutterMethodChannel(
-      name: "sh.tunn/push",
-      binaryMessenger: registrar.messenger()
-    )
-    self.channel = channel
-    channel.setMethodCallHandler { [weak self] call, result in
-      self?.handleMethodCall(call, result: result)
-    }
-    flushPendingLiveActivityTokens(on: channel)
+    let messenger = registrar.messenger()
+    TunnPushHostApiSetup.setUp(binaryMessenger: messenger, api: self)
+    let api = TunnPushFlutterApi(binaryMessenger: messenger)
+    self.flutterApi = api
+    flushPendingLiveActivityTokens(on: api)
   }
 
   func handleDeviceToken(_ deviceToken: Data) {
     let hexToken = deviceToken.map { String(format: "%02x", $0) }.joined()
     cachedToken = hexToken
-    guard let channel = channel else { return }
-    let payload: [String: String] = [
-      "token": hexToken,
-      "env": apnsEnvironment,
-    ]
-    DispatchQueue.main.async {
-      channel.invokeMethod("onToken", arguments: payload)
+    guard let api = flutterApi else { return }
+    let event = BridgePushTokenEvent(
+      token: hexToken,
+      env: apnsEnvironment,
+      platform: "ios"
+    )
+    Task { @MainActor in
+      try? await api.onToken(event: event)
     }
   }
 
@@ -254,23 +242,27 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     _ = PushDismissedQueueStore.enqueue(record)
     _ = PushInboxQueueStore.remove(id: dismiss.id, node: dismiss.node, room: dismiss.room)
 
-    // Only deliver live over the MethodChannel (and remove the tombstone on
-    // ack) when the app is actively foregrounded; while backgrounded/inactive,
-    // leave the tombstone in PushDismissedQueueStore so foreground resume
-    // drains and persists it deterministically without suspension loss.
-    if let channel = self.channel {
-      DispatchQueue.main.async {
+    // Only deliver live over the bridge (and remove the tombstone on ack) when
+    // the app is actively foregrounded; while backgrounded/inactive, leave the
+    // tombstone in PushDismissedQueueStore so foreground resume drains and
+    // persists it deterministically without suspension loss.
+    if let api = self.flutterApi {
+      let event = BridgePushAlertDismissEvent(
+        id: record.id,
+        room: record.room,
+        node: record.node,
+        dismissedAt: record.dismissedAt
+      )
+      Task { @MainActor in
         guard application.applicationState == .active else {
           return
         }
-        channel.invokeMethod("onAlertDismiss", arguments: record.toWireDictionary()) { result in
-          if (result as? Bool) == true {
-            _ = PushDismissedQueueStore.remove(
-              id: record.id,
-              node: record.node,
-              room: record.room
-            )
-          }
+        if (try? await api.onAlertDismiss(event: event)) == true {
+          _ = PushDismissedQueueStore.remove(
+            id: record.id,
+            node: record.node,
+            room: record.room
+          )
         }
       }
     }
@@ -335,360 +327,312 @@ final class TunnPushBridge: NSObject, UNUserNotificationCenterDelegate {
     else {
       return
     }
-    if initialNotificationConsumed, let channel = channel {
-      DispatchQueue.main.async {
-        channel.invokeMethod("onNotificationTap", arguments: payload)
+    if initialNotificationConsumed, let api = flutterApi {
+      Task { @MainActor in
+        try? await api.onNotificationTap(payload: payload)
       }
     } else {
       pendingInitialNotification = payload
     }
   }
 
-  // MARK: - MethodChannel dispatch
+  // MARK: - TunnPushHostApi
 
-  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    switch call.method {
-    case "requestPermission":
-      requestPermission(result: result)
-    case "getStatus":
-      getStatus(result: result)
-    case "getInitialNotification":
-      initialNotificationConsumed = true
-      let payload = pendingInitialNotification
-      pendingInitialNotification = nil
-      result(payload)
-    case "syncSharedPushKeychain":
-      syncSharedPushKeychain(arguments: call.arguments, result: result)
-    case "clearSharedPushKeychain":
-      let status = PushKeychainStore.clear()
-      _ = PushInboxQueueStore.clear()
-      _ = PushDismissedQueueStore.clear()
-      if status == errSecSuccess {
-        result(true)
-      } else {
-        result(
-          FlutterError(
-            code: "keychain_clear_failed",
-            message: "SecItemDelete failed with status \(status)",
-            details: Int(status)
-          )
-        )
-      }
-    case "drainDeliveredAlerts":
-      let alerts = PushInboxQueueStore.drainAll()
-      result(alerts.map { $0.toWireDictionary() })
-    case "drainDismissedAlerts":
-      let dismissed = PushDismissedQueueStore.drainAll()
-      result(dismissed.map { $0.toWireDictionary() })
-    case "clearDeliveredNotifications":
-      clearDeliveredNotifications(arguments: call.arguments, result: result)
-    case "reconcileDeliveredNotifications":
-      reconcileDeliveredNotifications(arguments: call.arguments, result: result)
-    case "clearBadge":
-      clearBadge(result: result)
-    case "openSettings":
-      openSettings(result: result)
-    case "isLiveActivitySupported":
-      result(liveActivityManager.isSupported)
-    case "setLiveActivityEnabled":
-      let args = call.arguments as? [String: Any]
-      let enabled = (args?["enabled"] as? Bool) ?? false
-      liveActivityManager.setEnabled(enabled)
-      result(nil)
-    case "syncLiveActivity":
-      let args = call.arguments as? [String: Any]
-      let working = (args?["working"] as? NSNumber)?.intValue ?? 0
-      let blocked = (args?["blocked"] as? NSNumber)?.intValue ?? 0
-      let error = (args?["error"] as? NSNumber)?.intValue ?? 0
-      let done = (args?["done"] as? NSNumber)?.intValue ?? 0
-      liveActivityManager.sync(
-        working: working,
-        blocked: blocked,
-        error: error,
-        done: done
-      )
-      result(nil)
-    case "endLiveActivity":
-      let args = call.arguments as? [String: Any]
-      let dismissImmediately = (args?["dismiss_immediately"] as? Bool) ?? false
-      liveActivityManager.end(dismissImmediately: dismissImmediately)
-      result(nil)
-    case "getInitialDeepLink":
-      initialDeepLinkConsumed = true
-      let deepLink = pendingInitialDeepLink
-      pendingInitialDeepLink = nil
-      result(deepLink)
-    default:
-      result(FlutterMethodNotImplemented)
-    }
-  }
-
-  private func requestPermission(result: @escaping FlutterResult) {
+  func requestPermission() async throws -> BridgePushPermissionResult {
     let center = UNUserNotificationCenter.current()
-    center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
-      if let error = error {
-        DispatchQueue.main.async {
-          result(
-            FlutterError(
-              code: "permission_error",
-              message: error.localizedDescription,
-              details: nil
-            )
-          )
-        }
-        return
-      }
-      if granted {
-        DispatchQueue.main.async {
-          UIApplication.shared.registerForRemoteNotifications()
-        }
-      }
-      center.getNotificationSettings { settings in
-        let response: [String: Any] = [
-          "granted": granted,
-          "status": self.authorizationStatusString(settings.authorizationStatus),
-        ]
-        DispatchQueue.main.async {
-          result(response)
-        }
-      }
-    }
-  }
-
-  private func getStatus(result: @escaping FlutterResult) {
-    UNUserNotificationCenter.current().getNotificationSettings { settings in
-      var response: [String: Any] = [
-        "status": self.authorizationStatusString(settings.authorizationStatus),
-        "env": self.apnsEnvironment,
-      ]
-      if let token = self.cachedToken {
-        response["token"] = token
-      }
-      DispatchQueue.main.async {
-        result(response)
-      }
-    }
-  }
-
-  private func syncSharedPushKeychain(arguments: Any?, result: @escaping FlutterResult) {
-    let data: Data?
-    if let jsonString = arguments as? String {
-      data = jsonString.data(using: .utf8)
-    } else if let typed = arguments as? FlutterStandardTypedData {
-      data = typed.data
-    } else if let map = arguments as? [String: Any], let blob = map["blob"] as? String {
-      data = blob.data(using: .utf8)
-    } else {
-      data = TunnPushBridge.normalizeKeychainBlob(arguments as Any)
-    }
-
-    guard let payloadData = data, !payloadData.isEmpty else {
-      result(
-        FlutterError(
-          code: "invalid_arguments",
-          message: "Expected shared push keychain JSON payload",
-          details: nil
-        )
+    let granted: Bool
+    do {
+      granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+    } catch {
+      throw PushBridgeError(
+        code: "permission_error",
+        message: error.localizedDescription,
+        details: nil
       )
-      return
     }
+    if granted {
+      await MainActor.run {
+        UIApplication.shared.registerForRemoteNotifications()
+      }
+    }
+    let settings = await center.notificationSettings()
+    return BridgePushPermissionResult(
+      granted: granted,
+      status: authorizationStatus(settings.authorizationStatus)
+    )
+  }
 
+  func getStatus() async throws -> BridgePushStatus {
+    let settings = await UNUserNotificationCenter.current().notificationSettings()
+    return BridgePushStatus(
+      status: authorizationStatus(settings.authorizationStatus),
+      platform: "ios",
+      env: apnsEnvironment,
+      token: cachedToken
+    )
+  }
+
+  func getInitialNotification() throws -> BridgePushTapPayload? {
+    initialNotificationConsumed = true
+    let payload = pendingInitialNotification
+    pendingInitialNotification = nil
+    return payload
+  }
+
+  func syncSharedPushKeychain(keychain: BridgeSharedPushKeychain) throws -> Bool {
+    guard !keychain.x25519Priv.isEmpty, !keychain.roomId.isEmpty else {
+      throw PushBridgeError(
+        code: "invalid_arguments",
+        message: "Expected non-empty x25519Priv and roomId in shared push keychain",
+        details: nil
+      )
+    }
+    let model = SharedPushKeychain(
+      x25519Priv: keychain.x25519Priv,
+      roomID: keychain.roomId,
+      nodes: keychain.nodes
+    )
+    guard let payloadData = model.encode(), !payloadData.isEmpty else {
+      throw PushBridgeError(
+        code: "invalid_arguments",
+        message: "Expected shared push keychain JSON payload",
+        details: nil
+      )
+    }
     let status = PushKeychainStore.writeData(payloadData)
     if status == errSecSuccess {
-      result(true)
-    } else {
-      result(
-        FlutterError(
-          code: "keychain_write_failed",
-          message: "SecItem write failed with status \(status)",
-          details: Int(status)
-        )
+      return true
+    }
+    throw PushBridgeError(
+      code: "keychain_write_failed",
+      message: "SecItem write failed with status \(status)",
+      details: Int(status)
+    )
+  }
+
+  func clearSharedPushKeychain() throws -> Bool {
+    let status = PushKeychainStore.clear()
+    _ = PushInboxQueueStore.clear()
+    _ = PushDismissedQueueStore.clear()
+    if status == errSecSuccess {
+      return true
+    }
+    throw PushBridgeError(
+      code: "keychain_clear_failed",
+      message: "SecItemDelete failed with status \(status)",
+      details: Int(status)
+    )
+  }
+
+  func drainDeliveredAlerts() throws -> [BridgeDeliveredPushAlert] {
+    PushInboxQueueStore.drainAll().map { alert in
+      BridgeDeliveredPushAlert(
+        id: alert.id,
+        room: alert.room,
+        node: alert.node,
+        tab: alert.tab,
+        state: alert.state,
+        kind: alert.kind.flatMap { $0.isEmpty ? nil : $0 },
+        title: alert.title,
+        app: alert.app,
+        workspace: alert.workspace,
+        workspaceLabel: alert.workspaceLabel,
+        cwd: alert.cwd,
+        cwdLabel: alert.cwdLabel,
+        msg: alert.msg,
+        snippet: alert.snippet,
+        since: alert.since,
+        receivedAt: alert.receivedAt
       )
     }
   }
 
-  private func clearDeliveredNotifications(arguments: Any?, result: @escaping FlutterResult) {
-    let args = arguments as? [String: Any]
-    let node = (args?["node"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-    let tab = (args?["tab"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+  func drainDismissedAlerts() throws -> [BridgePushAlertDismissEvent] {
+    PushDismissedQueueStore.drainAll().map { record in
+      BridgePushAlertDismissEvent(
+        id: record.id,
+        room: record.room,
+        node: record.node,
+        dismissedAt: record.dismissedAt
+      )
+    }
+  }
+
+  func clearDeliveredNotifications(node rawNode: String?, tab rawTab: String?) async throws {
+    let node = rawNode.flatMap { $0.isEmpty ? nil : $0 }
+    let tab = rawTab.flatMap { $0.isEmpty ? nil : $0 }
     let center = UNUserNotificationCenter.current()
 
     if node == nil && tab == nil {
       center.removeAllDeliveredNotifications()
-      result(nil)
       return
     }
 
-    center.getDeliveredNotifications { notifications in
-      let matchingIDs = notifications.compactMap { notification -> String? in
-        let content = notification.request.content
-        let target = content.userInfo["tunn_target"] as? [String: Any]
-        let targetNode = target?["node"] as? String
-        let targetTab = target?["tab"] as? String
-        let threadID = content.threadIdentifier
+    let notifications = await center.deliveredNotifications()
+    let matchingIDs = notifications.compactMap { notification -> String? in
+      let content = notification.request.content
+      let target = content.userInfo["tunn_target"] as? [String: Any]
+      let targetNode = target?["node"] as? String
+      let targetTab = target?["tab"] as? String
+      let threadID = content.threadIdentifier
 
-        if let node = node, let tab = tab {
-          if (targetNode == node && targetTab == tab) || threadID == "\(node):\(tab)" {
-            return notification.request.identifier
-          }
-          return nil
-        }
-        if let node = node {
-          if targetNode == node || threadID.hasPrefix("\(node):") {
-            return notification.request.identifier
-          }
-          return nil
-        }
-        if let tab = tab {
-          if targetTab == tab {
-            return notification.request.identifier
-          }
-          return nil
+      if let node = node, let tab = tab {
+        if (targetNode == node && targetTab == tab) || threadID == "\(node):\(tab)" {
+          return notification.request.identifier
         }
         return nil
       }
-      if !matchingIDs.isEmpty {
-        center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+      if let node = node {
+        if targetNode == node || threadID.hasPrefix("\(node):") {
+          return notification.request.identifier
+        }
+        return nil
       }
-      DispatchQueue.main.async {
-        result(nil)
+      if let tab = tab {
+        if targetTab == tab {
+          return notification.request.identifier
+        }
+        return nil
       }
+      return nil
+    }
+    if !matchingIDs.isEmpty {
+      center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
     }
   }
 
-  private func reconcileDeliveredNotifications(arguments: Any?, result: @escaping FlutterResult) {
-    guard let args = arguments as? [String: Any],
-          let roomID = args["room"] as? String,
-          !roomID.isEmpty,
-          let onlineNodesList = args["online_nodes"] as? [String],
-          !onlineNodesList.isEmpty
-    else {
-      result(nil)
-      return
-    }
+  func reconcileDeliveredNotifications(
+    roomId: String,
+    onlineNodes onlineNodesList: [String],
+    activeAlertIds activeAlertIDsList: [String]
+  ) async throws {
+    guard !roomId.isEmpty else { return }
     let onlineNodes = Set(onlineNodesList.filter { !$0.isEmpty })
-    guard !onlineNodes.isEmpty else {
-      result(nil)
-      return
-    }
-    let activeAlertIDsList = args["active_alert_ids"] as? [String] ?? []
+    guard !onlineNodes.isEmpty else { return }
     let activeAlertIDs = Set(activeAlertIDsList.filter { !$0.isEmpty })
     let center = UNUserNotificationCenter.current()
 
-    center.getDeliveredNotifications { notifications in
-      let matchingIDs = notifications.compactMap { notification -> String? in
-        let request = notification.request
-        if deliveredNotificationShouldRemoveForRoomReconcile(
-          userInfo: request.content.userInfo,
-          requestIdentifier: request.identifier,
-          roomID: roomID,
-          onlineNodes: onlineNodes,
-          activeAlertIDs: activeAlertIDs
-        ) {
-          return request.identifier
-        }
-        return nil
+    let notifications = await center.deliveredNotifications()
+    let matchingIDs = notifications.compactMap { notification -> String? in
+      let request = notification.request
+      if deliveredNotificationShouldRemoveForRoomReconcile(
+        userInfo: request.content.userInfo,
+        requestIdentifier: request.identifier,
+        roomID: roomId,
+        onlineNodes: onlineNodes,
+        activeAlertIDs: activeAlertIDs
+      ) {
+        return request.identifier
       }
-      guard !matchingIDs.isEmpty else {
-        DispatchQueue.main.async {
-          result(nil)
-        }
-        return
-      }
-      center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
-      let remainingCount = max(0, notifications.count - matchingIDs.count)
-      DispatchQueue.main.async {
-        let currentBadge = UIApplication.shared.applicationIconBadgeNumber
-        if let targetBadge = desiredBadgeCountAfterRemoval(
-          currentBadge: currentBadge,
-          removedCount: matchingIDs.count,
-          remainingCount: remainingCount
-        ) {
-          center.setBadgeCount(targetBadge) { _ in
-            DispatchQueue.main.async {
-              result(nil)
-            }
-          }
-        } else {
-          result(nil)
-        }
-      }
+      return nil
+    }
+    guard !matchingIDs.isEmpty else { return }
+    center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+    let remainingCount = max(0, notifications.count - matchingIDs.count)
+    let currentBadge = await MainActor.run {
+      UIApplication.shared.applicationIconBadgeNumber
+    }
+    if let targetBadge = desiredBadgeCountAfterRemoval(
+      currentBadge: currentBadge,
+      removedCount: matchingIDs.count,
+      remainingCount: remainingCount
+    ) {
+      try? await center.setBadgeCount(targetBadge)
     }
   }
 
-  private func clearBadge(result: @escaping FlutterResult) {
-    UNUserNotificationCenter.current().setBadgeCount(0) { _ in
-      DispatchQueue.main.async {
-        result(nil)
-      }
-    }
+  func clearBadge() async throws {
+    try? await UNUserNotificationCenter.current().setBadgeCount(0)
   }
 
-  private func openSettings(result: @escaping FlutterResult) {
+  func openSettings() async throws -> Bool {
     guard let url = URL(string: UIApplication.openSettingsURLString) else {
-      result(false)
-      return
+      return false
     }
-    DispatchQueue.main.async {
-      UIApplication.shared.open(url, options: [:]) { opened in
-        result(opened)
-      }
-    }
+    return await openURLOnMainActor(url)
   }
 
-  private func extractTapPayload(from userInfo: [AnyHashable: Any]) -> [String: Any]? {
+  @MainActor
+  private func openURLOnMainActor(_ url: URL) async -> Bool {
+    await UIApplication.shared.open(url, options: [:])
+  }
+
+  func isLiveActivitySupported() throws -> Bool {
+    liveActivityManager.isSupported
+  }
+
+  func setLiveActivityEnabled(enabled: Bool) throws {
+    liveActivityManager.setEnabled(enabled)
+  }
+
+  func syncLiveActivity(counts: BridgeLiveActivityCounts) throws {
+    liveActivityManager.sync(
+      working: Int(counts.working),
+      blocked: Int(counts.blocked),
+      error: Int(counts.error),
+      done: Int(counts.done)
+    )
+  }
+
+  func endLiveActivity(dismissImmediately: Bool) throws {
+    liveActivityManager.end(dismissImmediately: dismissImmediately)
+  }
+
+  func getInitialDeepLink() throws -> String? {
+    initialDeepLinkConsumed = true
+    let deepLink = pendingInitialDeepLink
+    pendingInitialDeepLink = nil
+    return deepLink
+  }
+
+  // MARK: - Helpers
+
+  private func extractTapPayload(from userInfo: [AnyHashable: Any]) -> BridgePushTapPayload? {
     if let target = userInfo["tunn_target"] as? [String: Any] {
-      return target
+      return BridgePushTapPayload(
+        node: target["node"] as? String,
+        tab: target["tab"] as? String,
+        state: target["state"] as? String,
+        since: target["since"] as? String,
+        snippet: target["snippet"] as? String,
+        room: target["room"] as? String,
+        id: target["id"] as? String
+      )
     }
     if let tunn = userInfo["tunn"] as? [String: Any] {
-      var fallback: [String: Any] = [:]
-      if let room = tunn["room"] as? String { fallback["room"] = room }
-      if let node = tunn["node"] as? String { fallback["node"] = node }
-      if let id = tunn["id"] as? String { fallback["id"] = id }
-      return fallback.isEmpty ? nil : fallback
+      let room = tunn["room"] as? String
+      let node = tunn["node"] as? String
+      let id = tunn["id"] as? String
+      if room == nil && node == nil && id == nil {
+        return nil
+      }
+      return BridgePushTapPayload(
+        node: node,
+        tab: nil,
+        state: nil,
+        since: nil,
+        snippet: nil,
+        room: room,
+        id: id
+      )
     }
     return nil
   }
 
-  /// Accepts the shared-keychain blob in any of the shapes a Dart caller may
-  /// send and returns the canonical JSON bytes the extension decodes:
-  /// - a positional `[x25519Priv, roomId, nodes]` list (Dart's
-  ///   `syncSharedPushKeychain(x25519Priv, roomId, nodes)`),
-  /// - a map with camelCase (`x25519Priv` / `roomId`) or the canonical
-  ///   snake_case (`x25519_priv` / `room_id`) keys.
-  private static func normalizeKeychainBlob(_ object: Any) -> Data? {
-    if let list = object as? [Any], list.count == 3,
-      let x25519Priv = list[0] as? String,
-      let roomID = list[1] as? String,
-      let nodes = list[2] as? [String: String]
-    {
-      return try? JSONSerialization.data(withJSONObject: [
-        "x25519_priv": x25519Priv,
-        "room_id": roomID,
-        "nodes": nodes,
-      ])
-    }
-    guard var map = object as? [String: Any] else { return nil }
-    if let value = map.removeValue(forKey: "x25519Priv") { map["x25519_priv"] = value }
-    if let value = map.removeValue(forKey: "roomId") { map["room_id"] = value }
-    guard JSONSerialization.isValidJSONObject(map) else { return nil }
-    return try? JSONSerialization.data(withJSONObject: map)
-  }
-
-  private func authorizationStatusString(_ status: UNAuthorizationStatus) -> String {
+  private func authorizationStatus(_ status: UNAuthorizationStatus) -> BridgePushAuthorizationStatus {
     switch status {
     case .notDetermined:
-      return "notDetermined"
+      return .notDetermined
     case .denied:
-      return "denied"
+      return .denied
     case .authorized:
-      return "authorized"
+      return .authorized
     case .provisional:
-      return "provisional"
+      return .provisional
     case .ephemeral:
-      return "ephemeral"
+      return .ephemeral
     @unknown default:
-      return "unknown"
+      return .unknown
     }
   }
 }

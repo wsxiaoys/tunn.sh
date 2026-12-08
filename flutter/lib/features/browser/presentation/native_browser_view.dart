@@ -1,21 +1,16 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:conduit/core/platform/browser_bridge.g.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// The view type the iOS `WKWebView` PlatformView factory registers
-/// (`AppDelegate.swift`).
+/// The view type the native WebView PlatformView factory registers
+/// (`AppDelegate.swift` on iOS, `MainActivity.kt` on Android).
 const String nativeBrowserViewType = 'sh.tunn/browser_webview';
 
-/// The per-view method channel a platform view's Dart side talks to: the
-/// `WKWebView` at [viewId] handles commands on it and pushes navigation events
-/// back.
-String nativeBrowserChannelName(int viewId) =>
-    'sh.tunn/browser_webview_$viewId';
-
-/// The navigation state a `WKWebView` reports, pushed up on `onNavigationState`.
+/// The navigation state a native WebView reports, pushed up on `onNavigationState`.
 @immutable
 class BrowserNavigationState {
   const BrowserNavigationState({
@@ -37,37 +32,8 @@ class BrowserNavigationState {
   final bool canGoForward;
   final bool isLoading;
 
-  /// `WKWebView.estimatedProgress`, 0..1.
+  /// Estimated page load progress, 0..1.
   final double progress;
-
-  /// Reads a state out of an `onNavigationState` payload, or null when the
-  /// payload is not one (so a malformed event is ignored, not a crash).
-  static BrowserNavigationState? tryParse(Object? arguments) {
-    if (arguments is! Map) {
-      return null;
-    }
-    final url = arguments['url'];
-    final title = arguments['title'];
-    final canGoBack = arguments['canGoBack'];
-    final canGoForward = arguments['canGoForward'];
-    final isLoading = arguments['isLoading'];
-    if (url is! String ||
-        title is! String ||
-        canGoBack is! bool ||
-        canGoForward is! bool ||
-        isLoading is! bool) {
-      return null;
-    }
-    final progress = arguments['progress'];
-    return BrowserNavigationState(
-      url: url,
-      title: title,
-      canGoBack: canGoBack,
-      canGoForward: canGoForward,
-      isLoading: isLoading,
-      progress: progress is num ? progress.toDouble() : 0,
-    );
-  }
 
   @override
   bool operator ==(Object other) =>
@@ -87,7 +53,7 @@ class BrowserNavigationState {
   String toString() => 'BrowserNavigationState($url, loading: $isLoading)';
 }
 
-/// A page-load failure a `WKWebView` reports, pushed up on `onLoadError`. A
+/// A page-load failure a native WebView reports, pushed up on `onLoadError`. A
 /// cancelled navigation (`NSURLErrorCancelled`, -999) is never reported.
 @immutable
 class BrowserLoadError {
@@ -99,24 +65,9 @@ class BrowserLoadError {
 
   final String url;
 
-  /// The `NSError` code (e.g. `-1004` for "cannot connect to host").
+  /// The platform error code (e.g. `-1004` on iOS for "cannot connect to host").
   final int code;
   final String message;
-
-  /// Reads an error out of an `onLoadError` payload, or null when the payload
-  /// is not one.
-  static BrowserLoadError? tryParse(Object? arguments) {
-    if (arguments is! Map) {
-      return null;
-    }
-    final url = arguments['url'];
-    final code = arguments['code'];
-    final message = arguments['message'];
-    if (url is! String || code is! int || message is! String) {
-      return null;
-    }
-    return BrowserLoadError(url: url, code: code, message: message);
-  }
 
   @override
   bool operator ==(Object other) =>
@@ -156,20 +107,6 @@ class BrowserFindResult {
 
   /// The `active/total` counter the find bar shows, e.g. `2/5`.
   String get label => '$activeMatch/$totalMatches';
-
-  /// Reads a result out of a `findInPage` reply, or null when the reply is not
-  /// one (so a malformed native answer reads as "no matches", not a crash).
-  static BrowserFindResult? tryParse(Object? value) {
-    if (value is! Map) {
-      return null;
-    }
-    final active = value['activeMatch'];
-    final total = value['totalMatches'];
-    if (active is! int || total is! int) {
-      return null;
-    }
-    return BrowserFindResult(activeMatch: active, totalMatches: total);
-  }
 
   @override
   bool operator ==(Object other) =>
@@ -239,9 +176,10 @@ abstract interface class BrowserWebViewDriver {
   /// Removes the find-in-page highlights and selection.
   Future<void> clearFindInPage();
 
-  /// Sets the page zoom factor the web view renders at (`WKWebView.pageZoom`),
-  /// where `1.0` is the site's natural size. The page keeps its scroll
-  /// position; the change is not a reload.
+  /// Sets the page zoom factor the web view renders at, where `1.0` is the
+  /// site's natural size. Clamped to `[0.5, 3.0]` so iOS and Android enforce
+  /// identical bounds. The page keeps its scroll position; the change is not a
+  /// reload.
   Future<void> setPageZoom(double zoom);
 
   /// Clears every site's cookies, cache, and local storage.
@@ -258,15 +196,24 @@ abstract interface class BrowserWebViewDriver {
   });
 }
 
-/// Drives one native `WKWebView` platform view and observes its navigation
-/// state. The controller talks to the view over the per-view method channel
-/// [nativeBrowserChannelName]; call [attach] with the view id the engine hands
-/// to the platform view's `onPlatformViewCreated`.
+/// Drives one native WebView platform view and observes its navigation state.
+/// The controller talks to the view over per-view Pigeon channels suffixed by
+/// `viewId`; call [attach] with the view id the engine hands to the platform
+/// view's `onPlatformViewCreated`.
 class NativeBrowserController implements BrowserWebViewDriver {
-  NativeBrowserController();
+  NativeBrowserController({BinaryMessenger? binaryMessenger})
+    : _binaryMessenger = binaryMessenger {
+    _flutterApiHandler = _NativeBrowserFlutterApiHandler(this);
+  }
 
-  MethodChannel? _channel;
+  final BinaryMessenger? _binaryMessenger;
+  late final _NativeBrowserFlutterApiHandler _flutterApiHandler;
+  TunnBrowserHostApi? _hostApi;
   int? _viewId;
+
+  /// Minimum and maximum page zoom bounds enforced across iOS and Android.
+  static const double minPageZoom = 0.5;
+  static const double maxPageZoom = 3.0;
 
   /// The latest navigation state the native view reported, or null until the
   /// first report (or after [detach]).
@@ -307,16 +254,30 @@ class NativeBrowserController implements BrowserWebViewDriver {
   void attach(int viewId) {
     detach();
     _viewId = viewId;
-    final channel = MethodChannel(nativeBrowserChannelName(viewId));
-    channel.setMethodCallHandler(_handleCall);
-    _channel = channel;
+    final suffix = '$viewId';
+    _hostApi = TunnBrowserHostApi(
+      binaryMessenger: _binaryMessenger,
+      messageChannelSuffix: suffix,
+    );
+    TunnBrowserFlutterApi.setUp(
+      _flutterApiHandler,
+      binaryMessenger: _binaryMessenger,
+      messageChannelSuffix: suffix,
+    );
   }
 
   /// Unbinds the controller from its view and clears the last navigation state.
   /// Safe to call when nothing is attached.
   void detach() {
-    _channel?.setMethodCallHandler(null);
-    _channel = null;
+    final currentViewId = _viewId;
+    if (currentViewId != null) {
+      TunnBrowserFlutterApi.setUp(
+        null,
+        binaryMessenger: _binaryMessenger,
+        messageChannelSuffix: '$currentViewId',
+      );
+    }
+    _hostApi = null;
     _viewId = null;
     navigation.value = null;
     error.value = null;
@@ -326,29 +287,47 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// Loads [url]. A no-op before [attach]. Clears any stale load error first, so
   /// a recovered navigation does not leave the banner over a working page.
   @override
-  Future<void> loadUrl(String url) {
+  Future<void> loadUrl(String url) async {
     error.value = null;
     // A new navigation starts from a clean slate: the previous page's icon
     // must not be pinned onto the next page.
     favicon.value = null;
-    return _invoke('loadUrl', {'url': url});
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.loadUrl(url);
   }
 
   /// Goes back one history entry. A no-op before [attach].
   @override
-  Future<void> goBack() => _invoke('goBack');
+  Future<void> goBack() async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.goBack();
+  }
 
   /// Goes forward one history entry. A no-op before [attach].
   @override
-  Future<void> goForward() => _invoke('goForward');
+  Future<void> goForward() async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.goForward();
+  }
 
   /// Reloads the current page. A no-op before [attach].
   @override
-  Future<void> reload() => _invoke('reload');
+  Future<void> reload() async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.reload();
+  }
 
   /// Stops the in-flight load. A no-op before [attach].
   @override
-  Future<void> stopLoading() => _invoke('stopLoading');
+  Future<void> stopLoading() async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.stopLoading();
+  }
 
   /// Clears the last load failure.
   @override
@@ -357,31 +336,47 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// Highlights every [query] match, scrolls the active one into view, and
   /// reports it. A no-op returning [BrowserFindResult.none] before [attach].
   @override
-  Future<BrowserFindResult> findInPage(String query, {bool forward = true}) async {
-    final channel = _channel;
-    if (channel == null) {
+  Future<BrowserFindResult> findInPage(
+    String query, {
+    bool forward = true,
+  }) async {
+    final hostApi = _hostApi;
+    if (hostApi == null) {
       return BrowserFindResult.none;
     }
-    final reply = await channel.invokeMethod<Object?>('findInPage', {
-      'query': query,
-      'forward': forward,
-    });
-    return BrowserFindResult.tryParse(reply) ?? BrowserFindResult.none;
+    final result = await hostApi.findInPage(query, forward);
+    return BrowserFindResult(
+      activeMatch: result.activeMatch,
+      totalMatches: result.totalMatches,
+    );
   }
 
   /// Removes the find-in-page highlights. A no-op before [attach].
   @override
-  Future<void> clearFindInPage() => _invoke('clearFindInPage');
+  Future<void> clearFindInPage() async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.clearFindInPage();
+  }
 
-  /// Sets the page zoom factor and leaves the page where it is. A no-op before
-  /// [attach].
+  /// Sets the page zoom factor (clamped to `[0.5, 3.0]`) and leaves the page
+  /// where it is. A no-op before [attach].
   @override
-  Future<void> setPageZoom(double zoom) => _invoke('setPageZoom', {'zoom': zoom});
+  Future<void> setPageZoom(double zoom) async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    final clamped = zoom.clamp(minPageZoom, maxPageZoom).toDouble();
+    await hostApi.setPageZoom(clamped);
+  }
 
   /// Clears every site's cookies, cache, and local storage. A no-op before
   /// [attach].
   @override
-  Future<void> clearSiteData() => _invoke('clearSiteData');
+  Future<void> clearSiteData() async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.clearSiteData();
+  }
 
   /// Re-points the view's data store at a new loopback proxy endpoint (the port
   /// changed on a foreground resume). A no-op before [attach].
@@ -391,12 +386,18 @@ class NativeBrowserController implements BrowserWebViewDriver {
     required int port,
     required String user,
     required String password,
-  }) => _invoke('updateProxy', {
-    'proxyHost': host,
-    'proxyPort': port,
-    'proxyUser': user,
-    'proxyPass': password,
-  });
+  }) async {
+    final hostApi = _hostApi;
+    if (hostApi == null) return;
+    await hostApi.updateProxy(
+      BridgeBrowserProxyConfig(
+        host: host,
+        port: port,
+        user: user,
+        password: password,
+      ),
+    );
+  }
 
   /// Releases the channel, the notifiers, and the new-tab event stream.
   void dispose() {
@@ -408,91 +409,90 @@ class NativeBrowserController implements BrowserWebViewDriver {
     favicon.dispose();
   }
 
-  Future<void> _invoke(String method, [Map<String, Object?>? arguments]) async {
-    final channel = _channel;
-    if (channel == null) {
-      return;
+  void _handleNavigationState(BridgeBrowserNavigationState raw) {
+    final state = BrowserNavigationState(
+      url: raw.url,
+      title: raw.title,
+      canGoBack: raw.canGoBack,
+      canGoForward: raw.canGoForward,
+      isLoading: raw.isLoading,
+      progress: raw.progress,
+    );
+    navigation.value = state;
+    // A committed or finished navigation means the previous failure no longer
+    // applies; drop the stale error so the banner does not stick over a page
+    // that has since loaded.
+    if (!state.isLoading && state.url.isNotEmpty) {
+      error.value = null;
     }
-    await channel.invokeMethod<void>(method, arguments);
   }
 
-  Future<Object?> _handleCall(MethodCall call) async {
-    switch (call.method) {
-      case 'onNavigationState':
-        final state = BrowserNavigationState.tryParse(call.arguments);
-        if (state != null) {
-          navigation.value = state;
-          // A committed or finished navigation means the previous failure no
-          // longer applies; drop the stale error so the banner does not stick
-          // over a page that has since loaded.
-          if (!state.isLoading && state.url.isNotEmpty) {
-            error.value = null;
-          }
-        }
-      case 'onLoadError':
-        final failure = BrowserLoadError.tryParse(call.arguments);
-        if (failure != null) {
-          error.value = failure;
-        }
-      case 'onOpenNewTab':
-        final url = _openNewTabUrl(call.arguments);
-        if (url != null && url.isNotEmpty) {
-          _openNewTab.add(url);
-        }
-      case 'onChromeCollapsed':
-        final collapsed = chromeCollapsedFlag(call.arguments);
-        if (collapsed != null) {
-          _chromeCollapsed.add(collapsed);
-        }
-      case 'onFavicon':
-        // A null (or malformed) payload means the page has no usable icon.
-        favicon.value = faviconDataUrl(call.arguments);
-    }
-    return null;
+  void _handleLoadError(BridgeBrowserLoadError raw) {
+    error.value = BrowserLoadError(
+      url: raw.url,
+      code: raw.code,
+      message: raw.message,
+    );
   }
 
-  /// Reads the `{"iconDataUrl": String}` payload of an `onFavicon` event, or
-  /// null when it is not one or the URI is not a raster `data:image/` (SVG is
-  /// dropped — Flutter cannot decode it).
-  static String? faviconDataUrl(Object? arguments) {
-    if (arguments is! Map) {
-      return null;
+  void _handleOpenNewTab(String url) {
+    if (url.isNotEmpty && !_openNewTab.isClosed) {
+      _openNewTab.add(url);
     }
-    final value = arguments['iconDataUrl'];
-    if (value is! String ||
-        !value.startsWith('data:image/') ||
-        value.startsWith('data:image/svg')) {
-      return null;
-    }
-    return value;
   }
 
-  /// Reads the `{"collapsed": Bool}` payload of an `onChromeCollapsed` event, or
-  /// null when the payload is not one (so a malformed event is ignored, not a
-  /// crash).
-  static bool? chromeCollapsedFlag(Object? arguments) {
-    if (arguments is! Map) {
-      return null;
+  void _handleChromeCollapsed(bool collapsed) {
+    if (!_chromeCollapsed.isClosed) {
+      _chromeCollapsed.add(collapsed);
     }
-    final collapsed = arguments['collapsed'];
-    return collapsed is bool ? collapsed : null;
   }
 
-  static String? _openNewTabUrl(Object? arguments) {
-    if (arguments is! Map) {
+  void _handleFavicon(String? iconDataUrl) {
+    favicon.value = faviconDataUrl(iconDataUrl);
+  }
+
+  /// Validates an inlined `onFavicon` URI, returning null when it is absent or
+  /// not a raster `data:image/` (SVG is dropped — Flutter cannot decode it).
+  static String? faviconDataUrl(String? iconDataUrl) {
+    if (iconDataUrl == null ||
+        !iconDataUrl.startsWith('data:image/') ||
+        iconDataUrl.startsWith('data:image/svg')) {
       return null;
     }
-    final url = arguments['url'];
-    return url is String ? url : null;
+    return iconDataUrl;
   }
 }
 
-/// Embeds the native `WKWebView` platform view, configured to route through the
+class _NativeBrowserFlutterApiHandler implements TunnBrowserFlutterApi {
+  _NativeBrowserFlutterApiHandler(this._controller);
+
+  final NativeBrowserController _controller;
+
+  @override
+  void onNavigationState(BridgeBrowserNavigationState state) =>
+      _controller._handleNavigationState(state);
+
+  @override
+  void onLoadError(BridgeBrowserLoadError error) =>
+      _controller._handleLoadError(error);
+
+  @override
+  void onOpenNewTab(String url) => _controller._handleOpenNewTab(url);
+
+  @override
+  void onChromeCollapsed(bool collapsed) =>
+      _controller._handleChromeCollapsed(collapsed);
+
+  @override
+  void onFavicon(String? iconDataUrl) => _controller._handleFavicon(iconDataUrl);
+}
+
+/// Embeds the native WebView platform view, configured to route through the
 /// room's SOCKS5 proxy ([proxyHost]:[proxyPort] with [proxyUser]/[proxyPass]).
 ///
-/// It renders a `UiKitView` on iOS; on any other platform it renders a
-/// placeholder, so a widget test (or a desktop build without the view
-/// registered) degrades instead of failing.
+/// It renders a `UiKitView` on iOS and an `AndroidView` on Android; on any
+/// other platform it renders a placeholder, so a widget test (or a desktop
+/// build without the view registered) degrades instead of failing.
 class NativeBrowserView extends StatelessWidget {
   const NativeBrowserView({
     super.key,
@@ -560,7 +560,7 @@ class NativeBrowserView extends StatelessWidget {
   }
 }
 
-/// Rendered where no native `WKWebView` platform view is registered.
+/// Rendered where no native WebView platform view is registered.
 class _UnsupportedBrowserPlaceholder extends StatelessWidget {
   const _UnsupportedBrowserPlaceholder();
 

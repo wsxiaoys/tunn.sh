@@ -38,14 +38,19 @@ import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
-import io.flutter.plugin.common.MethodCall
-import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 object TunnBrowserWebView {
     const val VIEW_TYPE = "sh.tunn/browser_webview"
@@ -71,14 +76,18 @@ private class TunnBrowserViewFactory(
 @SuppressLint("SetJavaScriptEnabled")
 private class TunnBrowserPlatformView(
     private val context: Context,
-    messenger: BinaryMessenger,
-    viewId: Int,
+    private val messenger: BinaryMessenger,
+    private val viewId: Int,
     params: Map<String, Any?>
-) : PlatformView, MethodChannel.MethodCallHandler {
+) : PlatformView, TunnBrowserHostApi {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { runnable -> mainHandler.post(runnable) }
-    private val channel = MethodChannel(messenger, "sh.tunn/browser_webview_$viewId")
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val flutterApi = TunnBrowserFlutterApi(
+        binaryMessenger = messenger,
+        messageChannelSuffix = "$viewId",
+    )
 
     private var proxyHost: String = (params["proxyHost"] as? String).orEmpty()
     private var proxyPort: Int = (params["proxyPort"] as? Number)?.toInt() ?: 0
@@ -91,7 +100,7 @@ private class TunnBrowserPlatformView(
     private var currentProgress: Double = 0.0
     private var mainFrameLoadFailed: Boolean = false
     private var activeFindQuery: String? = null
-    private var pendingFindResult: MethodChannel.Result? = null
+    private var pendingFindCallback: ((Result<BridgeBrowserFindResult>) -> Unit)? = null
     private var pageZoom: Double = 1.0
     private var disposed: Boolean = false
 
@@ -127,7 +136,7 @@ private class TunnBrowserPlatformView(
     }
 
     init {
-        channel.setMethodCallHandler(this)
+        TunnBrowserHostApi.setUp(messenger, this, messageChannelSuffix = "$viewId")
         applyProxy()
     }
 
@@ -195,9 +204,7 @@ private class TunnBrowserPlatformView(
                     consecutiveProxyAuthFailures = 0
                     isLoadingPage = true
                     currentProgress = 0.1
-                    if (!disposed) {
-                        channel.invokeMethod("onFavicon", mapOf("iconDataUrl" to null))
-                    }
+                    emitFavicon(null)
                     pushNavigationState()
                 }
 
@@ -223,14 +230,14 @@ private class TunnBrowserPlatformView(
                     swipeRefreshLayout.isRefreshing = false
                     pushNavigationState()
                     if (!disposed) {
-                        channel.invokeMethod(
-                            "onLoadError",
-                            mapOf(
-                                "url" to (request.url?.toString() ?: ""),
-                                "code" to error.errorCode,
-                                "message" to (error.description?.toString() ?: "Load failed")
-                            )
+                        val payload = BridgeBrowserLoadError(
+                            url = request.url?.toString() ?: "",
+                            code = error.errorCode.toLong(),
+                            message = error.description?.toString() ?: "Load failed",
                         )
+                        bridgeScope.launch {
+                            runCatching { flutterApi.onLoadError(payload) }
+                        }
                     }
                 }
 
@@ -261,16 +268,13 @@ private class TunnBrowserPlatformView(
                 override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
                     if (disposed) return
                     if (icon == null) {
-                        channel.invokeMethod("onFavicon", mapOf("iconDataUrl" to null))
+                        emitFavicon(null)
                         return
                     }
                     val out = ByteArrayOutputStream()
                     if (icon.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                         val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                        channel.invokeMethod(
-                            "onFavicon",
-                            mapOf("iconDataUrl" to "data:image/png;base64,$b64")
-                        )
+                        emitFavicon("data:image/png;base64,$b64")
                     }
                 }
 
@@ -283,7 +287,7 @@ private class TunnBrowserPlatformView(
                     val hit = view?.hitTestResult
                     val url = hit?.extra
                     if (!url.isNullOrEmpty() && !disposed) {
-                        channel.invokeMethod("onOpenNewTab", mapOf("url" to url))
+                        emitOpenNewTab(url)
                         return true
                     }
                     return false
@@ -458,10 +462,10 @@ private class TunnBrowserPlatformView(
                 if (nextCollapsed != chromeCollapsed) {
                     chromeCollapsed = nextCollapsed
                     if (!disposed) {
-                        channel.invokeMethod(
-                            "onChromeCollapsed",
-                            mapOf("collapsed" to chromeCollapsed)
-                        )
+                        val collapsed = chromeCollapsed
+                        bridgeScope.launch {
+                            runCatching { flutterApi.onChromeCollapsed(collapsed) }
+                        }
                     }
                 }
             }
@@ -469,12 +473,14 @@ private class TunnBrowserPlatformView(
     }
 
     private fun completePendingFind(active: Int = 0, total: Int = 0) {
-        val pending = pendingFindResult ?: return
-        pendingFindResult = null
-        pending.success(
-            mapOf(
-                "activeMatch" to active,
-                "totalMatches" to total
+        val pending = pendingFindCallback ?: return
+        pendingFindCallback = null
+        pending(
+            Result.success(
+                BridgeBrowserFindResult(
+                    activeMatch = active.toLong(),
+                    totalMatches = total.toLong(),
+                )
             )
         )
     }
@@ -541,7 +547,7 @@ private class TunnBrowserPlatformView(
             .setItems(items) { _, which ->
                 if (disposed) return@setItems
                 when (which) {
-                    0 -> channel.invokeMethod("onOpenNewTab", mapOf("url" to url))
+                    0 -> emitOpenNewTab(url)
                     1 -> {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("URL", url))
@@ -613,98 +619,123 @@ private class TunnBrowserPlatformView(
         )
     }
 
-    private fun pushNavigationState() {
+    private fun emitFavicon(iconDataUrl: String?) {
         if (disposed) return
-        channel.invokeMethod(
-            "onNavigationState",
-            mapOf(
-                "url" to (webView.url ?: ""),
-                "title" to (webView.title ?: ""),
-                "canGoBack" to webView.canGoBack(),
-                "canGoForward" to webView.canGoForward(),
-                "isLoading" to isLoadingPage,
-                "progress" to currentProgress
-            )
-        )
+        bridgeScope.launch {
+            runCatching { flutterApi.onFavicon(iconDataUrl) }
+        }
     }
 
-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
-        when (call.method) {
-            "loadUrl" -> {
-                val url = call.argument<String>("url")
-                if (!url.isNullOrEmpty()) {
-                    if (!proxyReady) {
-                        pendingLoadUrl = url
-                    } else {
-                        webView.loadUrl(url)
-                    }
+    private fun emitOpenNewTab(url: String) {
+        if (disposed) return
+        bridgeScope.launch {
+            runCatching { flutterApi.onOpenNewTab(url) }
+        }
+    }
+
+    private fun pushNavigationState() {
+        if (disposed) return
+        val state = BridgeBrowserNavigationState(
+            url = webView.url ?: "",
+            title = webView.title ?: "",
+            canGoBack = webView.canGoBack(),
+            canGoForward = webView.canGoForward(),
+            isLoading = isLoadingPage,
+            progress = currentProgress,
+        )
+        bridgeScope.launch {
+            runCatching { flutterApi.onNavigationState(state) }
+        }
+    }
+
+    // MARK: - TunnBrowserHostApi
+
+    override fun loadUrl(url: String) {
+        if (url.isEmpty()) return
+        if (!proxyReady) {
+            pendingLoadUrl = url
+        } else {
+            webView.loadUrl(url)
+        }
+    }
+
+    override fun goBack() {
+        if (webView.canGoBack()) webView.goBack()
+    }
+
+    override fun goForward() {
+        if (webView.canGoForward()) webView.goForward()
+    }
+
+    override fun reload() {
+        webView.reload()
+    }
+
+    override fun stopLoading() {
+        webView.stopLoading()
+        swipeRefreshLayout.isRefreshing = false
+    }
+
+    override suspend fun findInPage(query: String, forward: Boolean): BridgeBrowserFindResult {
+        if (query.isEmpty()) {
+            activeFindQuery = null
+            completePendingFind()
+            webView.clearMatches()
+            return BridgeBrowserFindResult(activeMatch = 0L, totalMatches = 0L)
+        }
+        completePendingFind()
+        return suspendCancellableCoroutine { continuation ->
+            val callback: (Result<BridgeBrowserFindResult>) -> Unit = { res ->
+                if (continuation.isActive) {
+                    continuation.resumeWith(res)
                 }
-                result.success(null)
             }
-            "goBack" -> {
-                if (webView.canGoBack()) webView.goBack()
-                result.success(null)
-            }
-            "goForward" -> {
-                if (webView.canGoForward()) webView.goForward()
-                result.success(null)
-            }
-            "reload" -> {
-                webView.reload()
-                result.success(null)
-            }
-            "stopLoading" -> {
-                webView.stopLoading()
-                swipeRefreshLayout.isRefreshing = false
-                result.success(null)
-            }
-            "findInPage" -> {
-                val query = call.argument<String>("query").orEmpty()
-                val forward = call.argument<Boolean>("forward") ?: true
-                if (query.isEmpty()) {
-                    activeFindQuery = null
-                    completePendingFind()
-                    webView.clearMatches()
-                    result.success(mapOf("activeMatch" to 0, "totalMatches" to 0))
-                    return
-                }
-                completePendingFind()
-                pendingFindResult = result
-                if (query != activeFindQuery) {
-                    activeFindQuery = query
-                    webView.findAllAsync(query)
-                } else {
-                    webView.findNext(forward)
+            pendingFindCallback = callback
+            continuation.invokeOnCancellation {
+                if (pendingFindCallback === callback) {
+                    pendingFindCallback = null
                 }
             }
-            "clearFindInPage" -> {
-                activeFindQuery = null
-                completePendingFind()
-                webView.clearMatches()
-                result.success(null)
+            if (query != activeFindQuery) {
+                activeFindQuery = query
+                webView.findAllAsync(query)
+            } else {
+                webView.findNext(forward)
             }
-            "setPageZoom" -> {
-                pageZoom = (call.argument<Number>("zoom")?.toDouble() ?: 1.0).coerceIn(0.5, 3.0)
-                webView.settings.textZoom = (pageZoom * 100.0).toInt()
-                result.success(null)
+        }
+    }
+
+    override suspend fun clearFindInPage() {
+        activeFindQuery = null
+        completePendingFind()
+        webView.clearMatches()
+    }
+
+    override fun setPageZoom(zoom: Double) {
+        pageZoom = zoom.coerceIn(0.5, 3.0)
+        webView.settings.textZoom = (pageZoom * 100.0).toInt()
+    }
+
+    override suspend fun clearSiteData() {
+        CookieManager.getInstance().removeAllCookies(null)
+        CookieManager.getInstance().flush()
+        WebStorage.getInstance().deleteAllData()
+        webView.clearCache(true)
+    }
+
+    override suspend fun updateProxy(proxy: BridgeBrowserProxyConfig) {
+        proxyHost = proxy.host
+        proxyPort = proxy.port.toInt()
+        proxyUser = proxy.user
+        proxyPass = proxy.password
+        consecutiveProxyAuthFailures = 0
+        proxyReady = false
+        suspendCancellableCoroutine { continuation ->
+            applyProxy {
+                if (continuation.isActive) {
+                    continuation.resume(Unit)
+                }
             }
-            "clearSiteData" -> {
-                CookieManager.getInstance().removeAllCookies(null)
-                CookieManager.getInstance().flush()
-                WebStorage.getInstance().deleteAllData()
-                webView.clearCache(true)
-                result.success(null)
-            }
-            "updateProxy" -> {
-                proxyHost = call.argument<String>("proxyHost").orEmpty()
-                proxyPort = call.argument<Number>("proxyPort")?.toInt() ?: 0
-                proxyUser = call.argument<String>("proxyUser").orEmpty()
-                proxyPass = call.argument<String>("proxyPass").orEmpty()
-                consecutiveProxyAuthFailures = 0
-                proxyReady = false
-                applyProxy { result.success(null) }
-            }
-            else -> result.notImplemented()
         }
     }
 
@@ -716,7 +747,8 @@ private class TunnBrowserPlatformView(
         completePendingFind()
         activeDialog?.dismiss()
         activeDialog = null
-        channel.setMethodCallHandler(null)
+        bridgeScope.cancel()
+        TunnBrowserHostApi.setUp(messenger, null, messageChannelSuffix = "$viewId")
         swipeRefreshLayout.removeAllViews()
         webView.stopLoading()
         webView.destroy()

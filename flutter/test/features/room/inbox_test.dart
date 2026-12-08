@@ -1,7 +1,9 @@
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/domain/alert_id.dart';
 import 'package:conduit/core/domain/delivered_push_alert.dart';
+import 'package:conduit/core/platform/push_bridge.g.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/push/data/pigeon_push_service.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/room/data/inbox_repository.dart';
 import 'package:conduit/features/room/domain/inbox.dart';
@@ -1334,21 +1336,27 @@ void main() {
     const sampleSnippet =
         'Bash: git push --force origin feat/auth\n❯ 1. Yes\n2. Yes, allow during this session\n3. No';
 
-    test('DeliveredPushAlert.fromWire preserves multiline snippet and trims outer whitespace', () {
-      final alert = DeliveredPushAlert.fromWire(<String, Object?>{
-        'id': 'env-snip-1',
-        'room': 'room-1',
-        'node': 'workstation-a',
-        'tab': 'p1',
-        'state': 'blocked',
-        'kind': 'permission',
-        'title': 'fix auth',
-        'app': 'claude',
-        'msg': 'Allow push?',
-        'snippet': '  $sampleSnippet\n  ',
-        'since': '2026-12-05T11:50:00Z',
-        'received_at': '2026-12-05T11:50:01Z',
-      });
+    test('PigeonPushService.mapDeliveredPushAlert preserves multiline snippet and trims outer whitespace', () {
+      final alert = PigeonPushService.mapDeliveredPushAlert(
+        BridgeDeliveredPushAlert(
+          id: 'env-snip-1',
+          room: 'room-1',
+          node: 'workstation-a',
+          tab: 'p1',
+          state: 'blocked',
+          kind: 'permission',
+          title: 'fix auth',
+          app: 'claude',
+          workspace: '',
+          workspaceLabel: '',
+          cwd: '',
+          cwdLabel: '',
+          msg: 'Allow push?',
+          snippet: '  $sampleSnippet\n  ',
+          since: '2026-12-05T11:50:00Z',
+          receivedAt: '2026-12-05T11:50:01Z',
+        ),
+      );
       expect(alert, isNotNull);
       expect(alert!.snippet, sampleSnippet);
     });

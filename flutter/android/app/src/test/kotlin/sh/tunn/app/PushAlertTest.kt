@@ -22,11 +22,11 @@ import java.io.File
 
 class PushAlertTest {
 
-    private fun loadVectors(): JSONObject {
+    private fun loadFixture(relativePath: String): JSONObject {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
         var fixture: File? = null
         while (dir != null) {
-            val candidate = File(dir, "testdata/envelopes/vectors.json")
+            val candidate = File(dir, relativePath)
             if (candidate.isFile) {
                 fixture = candidate
                 break
@@ -34,11 +34,16 @@ class PushAlertTest {
             dir = dir.parentFile
         }
         assertNotNull(
-            "Could not locate testdata/envelopes/vectors.json from user.dir=${System.getProperty("user.dir")}",
+            "Could not locate $relativePath from user.dir=${System.getProperty("user.dir")}",
             fixture,
         )
         return JSONObject(fixture!!.readText(Charsets.UTF_8))
     }
+
+    private fun loadVectors(): JSONObject = loadFixture("testdata/envelopes/vectors.json")
+
+    private fun loadBehaviorVectors(): JSONObject =
+        loadFixture("testdata/envelopes/behavior_vectors.json")
 
     private fun makeKeychain(vectors: JSONObject): SharedPushKeychain {
         val identities = vectors.getJSONObject("identities")
@@ -319,7 +324,7 @@ class PushAlertTest {
     }
 
     @Test
-    fun testDeliveredPushAlertToWireMapAndJsonRoundTrip() {
+    fun testDeliveredPushAlertJsonRoundTrip() {
         val envelope = PushAlertEnvelope(
             room = "hazy-gecko-59",
             node = "workstation-a",
@@ -349,24 +354,24 @@ class PushAlertTest {
             snippet = snippet,
             receivedAtMillis = receivedAtMillis,
         )
-        val wire = delivered.toWireMap()
+        val json = JSONObject(delivered.toJson())
 
-        assertEquals("alert-1", wire["id"])
-        assertEquals("hazy-gecko-59", wire["room"])
-        assertEquals("workstation-a", wire["node"])
-        assertEquals("pane-2", wire["tab"])
-        assertEquals("blocked", wire["state"])
-        assertEquals("question", wire["kind"])
-        assertEquals("db migrate", wire["title"])
-        assertEquals("claude", wire["app"])
-        assertEquals("ws-2", wire["workspace"])
-        assertEquals("backend", wire["workspace_label"])
-        assertEquals("/srv/api", wire["cwd"])
-        assertEquals("api", wire["cwd_label"])
-        assertEquals("Approve migration?", wire["msg"])
-        assertEquals(snippet, wire["snippet"])
-        assertEquals("2026-12-04T12:05:00Z", wire["since"])
-        assertEquals(DeliveredPushAlert.formatTimestamp(receivedAtMillis), wire["received_at"])
+        assertEquals("alert-1", json.getString("id"))
+        assertEquals("hazy-gecko-59", json.getString("room"))
+        assertEquals("workstation-a", json.getString("node"))
+        assertEquals("pane-2", json.getString("tab"))
+        assertEquals("blocked", json.getString("state"))
+        assertEquals("question", json.getString("kind"))
+        assertEquals("db migrate", json.getString("title"))
+        assertEquals("claude", json.getString("app"))
+        assertEquals("ws-2", json.getString("workspace"))
+        assertEquals("backend", json.getString("workspace_label"))
+        assertEquals("/srv/api", json.getString("cwd"))
+        assertEquals("api", json.getString("cwd_label"))
+        assertEquals("Approve migration?", json.getString("msg"))
+        assertEquals(snippet, json.getString("snippet"))
+        assertEquals("2026-12-04T12:05:00Z", json.getString("since"))
+        assertEquals(DeliveredPushAlert.formatTimestamp(receivedAtMillis), json.getString("received_at"))
         assertEquals(receivedAtMillis, DeliveredPushAlert.parseTimestampMillis(delivered.receivedAt))
 
         // JSON persistence round-trip
@@ -379,7 +384,7 @@ class PushAlertTest {
         assertNotNull(legacyRestored)
         assertEquals("", legacyRestored!!.snippet)
 
-        // Omitting empty/null kind in wire map
+        // Omitting empty/null kind in persisted JSON
         val agentNoKind = PushAlertAgent(
             tab = "pane-3",
             state = "error",
@@ -390,13 +395,14 @@ class PushAlertTest {
             agent = agentNoKind,
             receivedAtMillis = receivedAtMillis,
         )
-        assertFalse(deliveredNoKind.toWireMap().containsKey("kind"))
-        assertEquals("", deliveredNoKind.toWireMap()["snippet"])
+        val noKindJson = JSONObject(deliveredNoKind.toJson())
+        assertFalse(noKindJson.has("kind"))
+        assertEquals("", noKindJson.getString("snippet"))
         assertEquals(deliveredNoKind, DeliveredPushAlert.fromJson(deliveredNoKind.toJson()))
     }
 
     @Test
-    fun testSharedPushKeychainNormalizeKeychainBlob() {
+    fun testSharedPushKeychainEncodeDecodeRoundTrip() {
         val priv = "887af58a36202e05c4c1cfec5bf6c61fad66bca851536004074b31f1b56e4ac9"
         val room = "hazy-gecko-59"
         val nodes = mapOf(
@@ -404,55 +410,13 @@ class PushAlertTest {
         )
         val expected = SharedPushKeychain(x25519Priv = priv, roomId = room, nodes = nodes)
 
-        // 1. Canonical snake_case map
-        val snakeMap = mapOf("x25519_priv" to priv, "room_id" to room, "nodes" to nodes)
-        assertEquals(
-            expected,
-            SharedPushKeychain.normalizeKeychainBlob(snakeMap)?.let { SharedPushKeychain.decode(it) },
-        )
+        assertEquals(expected, SharedPushKeychain.decode(expected.encode()))
+        assertEquals(expected, SharedPushKeychain.decode(expected.encodeBytes()))
 
-        // 2. camelCase map
-        val camelMap = mapOf("x25519Priv" to priv, "roomId" to room, "nodes" to nodes)
-        assertEquals(
-            expected,
-            SharedPushKeychain.normalizeKeychainBlob(camelMap)?.let { SharedPushKeychain.decode(it) },
-        )
-
-        // 3. JSON string
-        val jsonStr = expected.encode()
-        assertEquals(
-            expected,
-            SharedPushKeychain.normalizeKeychainBlob(jsonStr)?.let { SharedPushKeychain.decode(it) },
-        )
-
-        // 4. Raw UTF-8 ByteArray
-        val rawBytes = jsonStr.toByteArray(Charsets.UTF_8)
-        assertEquals(
-            expected,
-            SharedPushKeychain.normalizeKeychainBlob(rawBytes)?.let { SharedPushKeychain.decode(it) },
-        )
-
-        // 5. {"blob": "..."} wrapper map
-        val blobMap = mapOf("blob" to jsonStr)
-        assertEquals(
-            expected,
-            SharedPushKeychain.normalizeKeychainBlob(blobMap)?.let { SharedPushKeychain.decode(it) },
-        )
-
-        // 6. Positional 3-element list [x25519Priv, roomId, nodes]
-        val listArg = listOf<Any>(priv, room, nodes)
-        assertEquals(
-            expected,
-            SharedPushKeychain.normalizeKeychainBlob(listArg)?.let { SharedPushKeychain.decode(it) },
-        )
-
-        // 7. Invalid inputs return null
-        assertNull(SharedPushKeychain.normalizeKeychainBlob(null))
-        assertNull(SharedPushKeychain.normalizeKeychainBlob(""))
-        assertNull(SharedPushKeychain.normalizeKeychainBlob("not json"))
-        assertNull(SharedPushKeychain.normalizeKeychainBlob(ByteArray(0)))
-        assertNull(SharedPushKeychain.normalizeKeychainBlob(listOf(priv, room)))
-        assertNull(SharedPushKeychain.normalizeKeychainBlob(emptyMap<String, Any>()))
+        assertNull(SharedPushKeychain.decode(""))
+        assertNull(SharedPushKeychain.decode("not json"))
+        assertNull(SharedPushKeychain.decode(ByteArray(0)))
+        assertNull(SharedPushKeychain.decode("""{"x25519_priv":"$priv","room_id":"$room"}"""))
     }
 
     @Test
@@ -604,7 +568,7 @@ class PushAlertTest {
     }
 
     @Test
-    fun testDismissedPushAlertToWireMapAndJsonRoundTrip() {
+    fun testDismissedPushAlertJsonRoundTrip() {
         val dismiss = PushAlertDismiss(
             action = "dismiss",
             id = "alert-42",
@@ -614,13 +578,13 @@ class PushAlertTest {
         )
         val dismissedAtMillis = 1796385900456L
         val record = DismissedPushAlert.from(dismiss, dismissedAtMillis)
-        val wire = record.toWireMap()
+        val json = JSONObject(record.toJson())
 
-        assertEquals("alert-42", wire["id"])
-        assertEquals("hazy-gecko-59", wire["room"])
-        assertEquals("workstation-a", wire["node"])
-        assertEquals(DeliveredPushAlert.formatTimestamp(dismissedAtMillis), wire["dismissed_at"])
-        assertEquals(4, wire.size)
+        assertEquals("alert-42", json.getString("id"))
+        assertEquals("hazy-gecko-59", json.getString("room"))
+        assertEquals("workstation-a", json.getString("node"))
+        assertEquals(DeliveredPushAlert.formatTimestamp(dismissedAtMillis), json.getString("dismissed_at"))
+        assertEquals(4, json.length())
 
         val restored = DismissedPushAlert.fromJson(record.toJson())
         assertEquals(record, restored)
@@ -957,5 +921,119 @@ class PushAlertTest {
             ),
             formatLiveSummaryNotification(3, 0, 0, 0, isEnd = false),
         )
+    }
+
+    @Test
+    fun testSharedCrossPlatformBehaviorVectors() {
+        val vectors = loadBehaviorVectors()
+        assertEquals(1, vectors.getInt("version"))
+
+        // 1. dismiss_matching
+        val dismissCases = vectors.getJSONArray("dismiss_matching")
+        assertTrue("expected dismiss_matching vectors", dismissCases.length() >= 10)
+        for (i in 0 until dismissCases.length()) {
+            val c = dismissCases.getJSONObject(i)
+            val name = c.getString("name")
+            val d = c.getJSONObject("dismiss")
+            val dismiss = PushAlertDismiss(
+                action = "dismiss",
+                id = d.getString("id"),
+                room = d.getString("room"),
+                node = d.getString("node"),
+                sig = "c2ln",
+            )
+            val actual = deliveredNotificationMatchesDismiss(
+                notifId = c.optStringOrNull("notif_id"),
+                notifRoom = c.optStringOrNull("notif_room"),
+                notifNode = c.optStringOrNull("notif_node"),
+                dismiss = dismiss,
+            )
+            assertEquals("dismiss_matching[$name]", c.getBoolean("expected"), actual)
+        }
+
+        // 2. room_reconcile
+        val reconcileCases = vectors.getJSONArray("room_reconcile")
+        assertTrue("expected room_reconcile vectors", reconcileCases.length() >= 9)
+        for (i in 0 until reconcileCases.length()) {
+            val c = reconcileCases.getJSONObject(i)
+            val name = c.getString("name")
+            val onlineArr = c.getJSONArray("online_nodes")
+            val onlineNodes = LinkedHashSet<String>()
+            for (j in 0 until onlineArr.length()) {
+                onlineNodes.add(onlineArr.getString(j))
+            }
+            val activeArr = c.getJSONArray("active_alert_ids")
+            val activeAlertIds = LinkedHashSet<String>()
+            for (j in 0 until activeArr.length()) {
+                activeAlertIds.add(activeArr.getString(j))
+            }
+            val actual = deliveredNotificationShouldRemoveForRoomReconcile(
+                notifId = c.optStringOrNull("notif_id"),
+                notifRoom = c.optStringOrNull("notif_room"),
+                notifNode = c.optStringOrNull("notif_node"),
+                roomId = c.getString("room_id"),
+                onlineNodes = onlineNodes,
+                activeAlertIds = activeAlertIds,
+            )
+            assertEquals("room_reconcile[$name]", c.getBoolean("expected"), actual)
+        }
+
+        // 3. alert_presentation
+        val presCases = vectors.getJSONArray("alert_presentation")
+        assertTrue("expected alert_presentation vectors", presCases.length() >= 7)
+        for (i in 0 until presCases.length()) {
+            val c = presCases.getJSONObject(i)
+            val name = c.getString("name")
+            val agentObj = c.getJSONObject("agent")
+            val agent = PushAlertAgent(
+                tab = agentObj.getString("tab"),
+                title = agentObj.optStringOrNull("title"),
+                app = agentObj.optStringOrNull("app"),
+                workspace = agentObj.optStringOrNull("workspace"),
+                state = agentObj.getString("state"),
+                kind = agentObj.optStringOrNull("kind"),
+                msg = agentObj.optStringOrNull("msg"),
+                since = agentObj.optStringOrNull("since"),
+            )
+            val actual = buildPushAlertPresentation(
+                node = c.getString("node"),
+                id = c.getString("id"),
+                agent = agent,
+                snippet = c.optStringOrNull("snippet"),
+            )
+            val expected = c.getJSONObject("expected")
+            assertEquals("alert_presentation[$name].title", expected.getString("title"), actual.title)
+            assertEquals("alert_presentation[$name].subtitle", expected.getString("subtitle"), actual.subtitle)
+            assertEquals("alert_presentation[$name].body", expected.getString("body"), actual.body)
+            assertEquals("alert_presentation[$name].thread_id", expected.getString("thread_id"), actual.threadIdentifier)
+            assertEquals("alert_presentation[$name].snippet", expected.optStringOrNull("snippet"), actual.snippet)
+
+            val expectedTargetObj = expected.getJSONObject("target")
+            val expectedTarget = LinkedHashMap<String, String>()
+            val keys = expectedTargetObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                expectedTarget[k] = expectedTargetObj.getString(k)
+            }
+            assertEquals("alert_presentation[$name].target", expectedTarget, actual.target)
+        }
+
+        // 4. live_summary
+        val liveCases = vectors.getJSONArray("live_summary")
+        assertTrue("expected live_summary vectors", liveCases.length() >= 10)
+        for (i in 0 until liveCases.length()) {
+            val c = liveCases.getJSONObject(i)
+            val name = c.getString("name")
+            val actual = formatLiveSummaryNotification(
+                working = c.getInt("working"),
+                blocked = c.getInt("blocked"),
+                error = c.getInt("error"),
+                done = c.getInt("done"),
+                isEnd = false,
+            )
+            assertEquals("live_summary[$name].title", c.getString("expected_title"), actual.title)
+            assertEquals("live_summary[$name].subtitle", c.getString("expected_subtitle"), actual.text)
+            assertEquals("live_summary[$name].ongoing", c.getBoolean("expected_ongoing"), actual.ongoing)
+        }
     }
 }

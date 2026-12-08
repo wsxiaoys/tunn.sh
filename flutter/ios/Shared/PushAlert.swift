@@ -213,15 +213,6 @@ struct DismissedPushAlert: Codable, Equatable {
     case node
     case dismissedAt = "dismissed_at"
   }
-
-  func toWireDictionary() -> [String: Any] {
-    [
-      "id": id,
-      "room": room,
-      "node": node,
-      "dismissed_at": dismissedAt,
-    ]
-  }
 }
 
 /// Decrypted v1 alert payload (`{"v":1,"agent":{...},"snippet":"..."}`).
@@ -392,30 +383,6 @@ struct DeliveredPushAlert: Codable, Equatable {
       since: agent.since ?? "",
       receivedAt: formatTimestamp(receivedAt)
     )
-  }
-
-  func toWireDictionary() -> [String: Any] {
-    var dict: [String: Any] = [
-      "id": id,
-      "room": room,
-      "node": node,
-      "tab": tab,
-      "state": state,
-      "title": title,
-      "app": app,
-      "workspace": workspace,
-      "workspace_label": workspaceLabel,
-      "cwd": cwd,
-      "cwd_label": cwdLabel,
-      "msg": msg,
-      "snippet": snippet,
-      "since": since,
-      "received_at": receivedAt,
-    ]
-    if let kind = kind, !kind.isEmpty {
-      dict["kind"] = kind
-    }
-    return dict
   }
 
   static func formatTimestamp(_ date: Date) -> String {
@@ -682,12 +649,27 @@ func openAlert(
     return nil
   }
 
-  let agent = payload.agent
+  return buildPushAlertPresentation(
+    node: envelope.node,
+    id: envelope.id,
+    agent: payload.agent,
+    snippet: payload.snippet
+  )
+}
+
+/// Pure presentation formatter shared across `openAlert` and cross-platform
+/// behavioral vector tests.
+func buildPushAlertPresentation(
+  node: String,
+  id: String,
+  agent: PushAlertAgent,
+  snippet rawSnippet: String?
+) -> PushAlertPresentation {
   let title: String
   if let app = nonEmpty(agent.app) {
-    title = "\(envelope.node) · \(app)"
+    title = "\(node) · \(app)"
   } else {
-    title = envelope.node
+    title = node
   }
 
   let subtitle: String
@@ -703,7 +685,7 @@ func openAlert(
   }
 
   let snippet = nonEmpty(
-    payload.snippet?.trimmingCharacters(in: .whitespacesAndNewlines)
+    rawSnippet?.trimmingCharacters(in: .whitespacesAndNewlines)
   )
 
   let body: String
@@ -724,10 +706,10 @@ func openAlert(
       ?? ""
   }
 
-  let threadIdentifier = "\(envelope.node):\(agent.tab)"
+  let threadIdentifier = "\(node):\(agent.tab)"
   var target: [String: String] = [
-    "id": envelope.id,
-    "node": envelope.node,
+    "id": id,
+    "node": node,
     "tab": agent.tab,
     "state": agent.state,
     "since": agent.since ?? "",
