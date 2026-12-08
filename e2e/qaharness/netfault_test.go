@@ -128,3 +128,113 @@ func TestNetFaultCleanAndSlowAndDrop(t *testing.T) {
 		}
 	}
 }
+
+func TestNetFaultTCPBlackholeExistingConns(t *testing.T) {
+	echoAddr := startEchoServer(t)
+	logPath := filepath.Join(t.TempDir(), "netfault.jsonl")
+
+	p, err := StartNetFaultProxy(echoAddr, ProfileClean, logPath)
+	if err != nil {
+		t.Fatalf("StartNetFaultProxy: %v", err)
+	}
+	defer p.Close()
+
+	// 1. Open existing connection c1 and verify it echoes cleanly.
+	c1, err := net.DialTimeout("tcp", p.ListenAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer c1.Close()
+
+	buf := make([]byte, 64)
+	if _, err := c1.Write([]byte("before-bh")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := c1.Read(buf)
+	if err != nil || string(buf[:n]) != "before-bh" {
+		t.Fatalf("c1 pre-blackhole echo: n=%d err=%v got=%q", n, err, string(buf[:n]))
+	}
+
+	// 2. Blackhole existing connections for 25s without closing them.
+	reqBody := bytes.NewBufferString(`{"mode":"existing_conns","duration_ms":25000}`)
+	resp, err := http.Post(p.ControlURL()+"/tcp/blackhole", "application/json", reqBody)
+	if err != nil {
+		t.Fatalf("POST /tcp/blackhole: %v", err)
+	}
+	var bhOut struct {
+		Mode            string `json:"mode"`
+		BlackholedConns int    `json:"blackholed_conns"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&bhOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /tcp/blackhole status = %d", resp.StatusCode)
+	}
+	if bhOut.BlackholedConns != 1 {
+		t.Fatalf("blackholed_conns = %d, want 1", bhOut.BlackholedConns)
+	}
+
+	// 3. Writes on c1 must stall (timeout, not EOF/RST).
+	if _, err := c1.Write([]byte("during-bh")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	n, err = c1.Read(buf)
+	if err == nil {
+		t.Fatalf("expected c1 read timeout during blackhole, got %q", string(buf[:n]))
+	}
+	if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("expected timeout error on blackholed c1, got %v", err)
+	}
+
+	// 4. A new TCP connection c2 must pass cleanly while c1 is blackholed.
+	c2, err := net.DialTimeout("tcp", p.ListenAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer c2.Close()
+
+	if _, err := c2.Write([]byte("fresh-conn")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = c2.Read(buf)
+	if err != nil || string(buf[:n]) != "fresh-conn" {
+		t.Fatalf("c2 echo during c1 blackhole: n=%d err=%v got=%q", n, err, string(buf[:n]))
+	}
+
+	// 5. Resetting profile to clean must unblock c1 immediately (well under 25s).
+	resetStart := time.Now()
+	resp, err = http.Post(p.ControlURL()+"/profile", "application/json", bytes.NewBufferString(`{"profile":"clean"}`))
+	if err != nil {
+		t.Fatalf("POST /profile clean: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /profile clean status = %d", resp.StatusCode)
+	}
+
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = c1.Read(buf)
+	if err != nil || string(buf[:n]) != "during-bh" {
+		t.Fatalf("c1 echo after clean reset: n=%d err=%v got=%q", n, err, string(buf[:n]))
+	}
+	if d := time.Since(resetStart); d > 1*time.Second {
+		t.Fatalf("c1 took too long to unblock after clean reset: %v", d)
+	}
+
+	// 6. Verify netfault.jsonl recorded tcp_blackhole event.
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{`"event":"tcp_blackhole"`, `"note":"blackholed_conns=1"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("netfault.jsonl missing %s:\n%s", want, text)
+		}
+	}
+}

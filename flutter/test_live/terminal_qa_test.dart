@@ -33,6 +33,7 @@ const _allScenarios = <String>[
   'direct-roam-under-load',
   'direct-silent-roam-ctrl-probe',
   'direct-to-relay-failover',
+  'relay-blackhole-to-direct',
   'chaos',
 ];
 
@@ -285,7 +286,7 @@ Future<void> _waitUntil(
   poll: poll,
 );
 
-Future<void> _postFaultJson(
+Future<Map<String, dynamic>> _postFaultJson(
   String baseUrl,
   String path, [
   Map<String, Object?>? body,
@@ -309,6 +310,10 @@ Future<void> _postFaultJson(
         uri: uri,
       );
     }
+    if (responseBody.trim().isEmpty) {
+      return <String, dynamic>{};
+    }
+    return jsonDecode(responseBody) as Map<String, dynamic>;
   } finally {
     client.close(force: true);
   }
@@ -1731,6 +1736,229 @@ void main() {
               : null,
         );
         await harness.close();
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+  }
+
+  // Scenario 9: relay-blackhole-to-direct
+  if (selected.contains('relay-blackhole-to-direct')) {
+    test('relay-blackhole-to-direct', () async {
+      expect(
+        env.faultCtrlUrl,
+        isNotEmpty,
+        reason:
+            'env.json must provide fault_ctrl_url for relay-blackhole-to-direct',
+      );
+      _QaSessionHarness? harness;
+      try {
+        await _bestEffortResetFaults(env.faultCtrlUrl, tcpProfile: 'clean');
+        // Block UDP before connecting so the session starts on relay.
+        await _postFaultJson(
+          env.faultCtrlUrl,
+          '/udp/blackhole',
+          <String, Object?>{'mode': 'all'},
+        );
+
+        harness = await _QaSessionHarness.open(
+          env,
+          scenario: 'relay-blackhole-to-direct',
+        );
+        final session = harness.session;
+        final log = harness.log;
+
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.relay,
+          reason:
+              'relay-blackhole-to-direct must start on relay when UDP is blackholed',
+        );
+        expect(session.isConnected, isTrue);
+        expect(session.isCtrlDegraded, isFalse);
+
+        final tcpStatusBefore = await _getFaultJson(
+          env.faultCtrlUrl,
+          '/status',
+        );
+        final faultStart = DateTime.now();
+        final deadline = faultStart.add(const Duration(seconds: 15));
+
+        // Simulate VPN-off: blackhole existing relay TCP sockets for 25s
+        // without sending FIN/RST while unblocking Direct QUIC and allowing
+        // new TCP dials.
+        final bhResp = await _postFaultJson(
+          env.faultCtrlUrl,
+          '/tcp/blackhole',
+          <String, Object?>{'mode': 'existing_conns', 'duration_ms': 25000},
+        );
+        await _postFaultJson(env.faultCtrlUrl, '/udp/clean');
+
+        final blackholedConns =
+            (bhResp['blackholed_conns'] as num?)?.toInt() ?? 0;
+        log.log(
+          'step',
+          '[relay-blackhole-to-direct] injected TCP existing_conns blackhole '
+              '(25s, blackholed_conns=$blackholedConns) + UDP clean '
+              '(tcpBefore=$tcpStatusBefore)',
+          extra: {
+            'scenario': 'relay-blackhole-to-direct',
+            'blackholed_conns': blackholedConns,
+            'tcp_before': tcpStatusBefore,
+          },
+        );
+        expect(
+          blackholedConns,
+          greaterThanOrEqualTo(1),
+          reason:
+              'POST /tcp/blackhole must blackhole at least one live relay TCP '
+              'connection (resp=$bhResp)',
+        );
+
+        // Give background upgradeLoop up to 6s to upgrade relay -> direct on
+        // its own; if still on relay (e.g. slow initial connect), nudge once
+        // via probeLink().
+        final autoUpgradeDeadline = faultStart.add(const Duration(seconds: 6));
+        while (DateTime.now().isBefore(autoUpgradeDeadline)) {
+          if (harness.disconnectCount > 0 ||
+              !session.isConnected ||
+              session.tunnelRoute?.kind == TunnelRouteKind.direct) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        var probedManually = false;
+        if (session.isConnected &&
+            harness.disconnectCount == 0 &&
+            session.tunnelRoute?.kind != TunnelRouteKind.direct) {
+          probedManually = true;
+          log.log(
+            'step',
+            '[relay-blackhole-to-direct] still on ${session.tunnelRoute?.kind} '
+                'after 6s; calling probeLink()',
+            extra: {'scenario': 'relay-blackhole-to-direct'},
+          );
+          session.probeLink();
+        }
+
+        // Strict 15s deadline from fault injection (well under 25s TCP
+        // blackhole, so the old channelPipe deadlock would always time out).
+        await _waitUntilDeadline(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (session.tunnelRoute?.kind == TunnelRouteKind.direct &&
+                  session.isConnected &&
+                  !session.isCtrlDegraded),
+          deadline: deadline,
+          description:
+              'upgrade from blackholed relay to TunnelRouteKind.direct within 15s',
+        );
+
+        final postUpgradeEventIndex = log.events.length;
+        bool hasPostUpgradeCtrlStateOk() => log.events
+            .skip(postUpgradeEventIndex)
+            .any(
+              (e) =>
+                  e.kind == 'ctrl_req' &&
+                  e.fields['op'] == 'state' &&
+                  e.fields['ok'] == true,
+            );
+
+        session.refreshState();
+        session.sendText(_echoMarker('RELAY_BLACKHOLE_DIRECT_OK'));
+        await _waitUntilDeadline(
+          () =>
+              harness!.disconnectCount > 0 ||
+              !session.isConnected ||
+              (_vtHasMarker(
+                    activeScreenText(session.terminal),
+                    'RELAY_BLACKHOLE_DIRECT_OK',
+                  ) &&
+                  hasPostUpgradeCtrlStateOk()),
+          deadline: deadline,
+          description:
+              'RELAY_BLACKHOLE_DIRECT_OK in conduit_vt and post-upgrade '
+              'ctrl_req(state, ok=true) within 15s',
+        );
+
+        final elapsedMs = DateTime.now().difference(faultStart).inMilliseconds;
+        log.dumpVt('9_relay_blackhole_to_direct', session.terminal);
+
+        final screen = activeScreenText(session.terminal);
+        log.log(
+          'summary',
+          '[relay-blackhole-to-direct] route=${session.tunnelRoute?.kind} '
+              'elapsed_ms=$elapsedMs probed_manually=$probedManually '
+              'blackholed_conns=$blackholedConns '
+              'disconnectCount=${harness.disconnectCount} '
+              'isCtrlDegraded=${session.isCtrlDegraded} '
+              'ctrlStateOk=${hasPostUpgradeCtrlStateOk()}',
+          extra: {
+            'scenario': 'relay-blackhole-to-direct',
+            'route': session.tunnelRoute?.kind,
+            'elapsed_ms': elapsedMs,
+            'probed_manually': probedManually,
+            'blackholed_conns': blackholedConns,
+            'disconnect_count': harness.disconnectCount,
+            'is_ctrl_degraded': session.isCtrlDegraded,
+            'ctrl_state_ok': hasPostUpgradeCtrlStateOk(),
+            'has_relay_blackhole_direct_ok': _vtHasMarker(
+              screen,
+              'RELAY_BLACKHOLE_DIRECT_OK',
+            ),
+          },
+        );
+        // ignore: avoid_print
+        print(
+          '[relay-blackhole-to-direct] route=${session.tunnelRoute?.kind} '
+          'elapsed=${elapsedMs}ms probed_manually=$probedManually '
+          'blackholed_conns=$blackholedConns',
+        );
+
+        expect(
+          session.tunnelRoute?.kind,
+          TunnelRouteKind.direct,
+          reason:
+              'session must upgrade from blackholed relay to direct within 15s',
+        );
+        expect(session.isConnected, isTrue);
+        expect(harness.disconnectCount, 0);
+        expect(session.isCtrlDegraded, isFalse);
+        expect(
+          _vtHasMarker(screen, 'RELAY_BLACKHOLE_DIRECT_OK'),
+          isTrue,
+          reason:
+              'RELAY_BLACKHOLE_DIRECT_OK must appear in active conduit_vt screen',
+        );
+        expect(
+          hasPostUpgradeCtrlStateOk(),
+          isTrue,
+          reason:
+              'post-upgrade ctrl_req (op=state, ok=true) must succeed after '
+              'relay -> direct upgrade',
+        );
+      } on Object catch (err) {
+        if (harness != null) {
+          harness.log.dumpVt(
+            'FAIL_relay-blackhole-to-direct',
+            harness.session.terminal,
+          );
+          harness.log.log(
+            'assert_fail',
+            '[relay-blackhole-to-direct] $err',
+            extra: {'scenario': 'relay-blackhole-to-direct'},
+          );
+        }
+        rethrow;
+      } finally {
+        await _bestEffortResetFaults(
+          env.faultCtrlUrl,
+          tcpProfile: (env.netProfile == 'clean' || env.netProfile == 'slow')
+              ? env.netProfile
+              : null,
+        );
+        if (harness != null) {
+          await harness.close();
+        }
       }
     }, timeout: const Timeout(Duration(minutes: 2)));
   }
