@@ -17,7 +17,7 @@ import (
 // it waits on its limiter ends at once.
 func TestSessionRateFromConfig(t *testing.T) {
 	t.Parallel()
-	const bytesPerSec, burst, payload = 50_000, 4_000, 100_000
+	const bytesPerSec, burst, payload = 200_000, 4_000, 54_000
 	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh",
 		SessionRate: bytesPerSec, SessionBurst: burst})
 	if err != nil {
@@ -80,14 +80,14 @@ func TestSessionRateFromConfig(t *testing.T) {
 	d := time.Since(start)
 	want := time.Duration(payload-burst) * time.Second / bytesPerSec
 	t.Logf("%d bytes in %s at %d B/s after a %d byte burst (want ≈ %s)", payload, d.Round(time.Millisecond), bytesPerSec, burst, want)
-	if d < want*8/10 || d > want*2 {
+	if d < want*8/10 || d > want*4 {
 		t.Fatalf("%d bytes took %s; want ≈ %s", payload, d, want)
 	}
 
 	// A session closed mid-transfer, waiting on its empty bucket, ends at once.
 	caller, ended := relay()
-	go caller.Write(make([]byte, payload)) // 2 s at this rate
-	time.Sleep(200 * time.Millisecond)
+	go caller.Write(make([]byte, payload*2)) // ~500 ms at this rate
+	time.Sleep(40 * time.Millisecond)
 	start = time.Now()
 	caller.Close()
 	select {

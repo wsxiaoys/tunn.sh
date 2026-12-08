@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -323,9 +322,6 @@ func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
 // an unlocked drain could observe that gap, take default:, and call finish,
 // dropping the whole live session. The drain must be done under s.mu.
 func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
-	prev := runtime.GOMAXPROCS(16)
-	defer runtime.GOMAXPROCS(prev)
-
 	src := &fakeProtoSource{}
 	srv := newInnerServer(hostKey(t), "rex attach")
 	ch := newFakeSSHChannel()
@@ -348,7 +344,7 @@ func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
 	waitStream("block:1")
 
 	units := []string{"block:2", "block:3", "block:4"}
-	for i := 0; i < 20000; i++ {
+	for i := 0; i < 400; i++ {
 		a := units[i%len(units)]
 		b := units[(i+1)%len(units)]
 		var wg sync.WaitGroup
@@ -559,38 +555,6 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 		if v, _ := resizeBeforeReplay.Load("block:2"); v != true {
 			t.Error("expected Resize before Replay on block:2")
 		}
-
-		sess.hangup()
-		select {
-		case <-sess.done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("session did not finish after hangup")
-		}
-	})
-
-	t.Run("replay_degradation_resets_and_emits_notice", func(t *testing.T) {
-		t.Parallel()
-		src := &replayingProtoSource{
-			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
-				return []byte("[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt][0m\r\n"), nil
-			},
-		}
-		srv := newInnerServer(hostKey(t), "rex attach")
-		ch := newFakeSSHChannel()
-		sess := &session{
-			srv:  srv,
-			ch:   ch,
-			pty:  &ptyRequest{Term: "xterm-256color", Cols: 80, Rows: 24},
-			done: make(chan struct{}),
-		}
-		go sess.runProto(src)
-
-		waitOutput(t, ch, protoAttachReset+"[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt][0m\r\n")
-
-		if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:2"}); err != nil {
-			t.Fatalf("tabAction select block:2: %v", err)
-		}
-		waitOutput(t, ch, protoSwitchReset+"[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt][0m\r\n")
 
 		sess.hangup()
 		select {

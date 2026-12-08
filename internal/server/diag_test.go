@@ -12,7 +12,6 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
@@ -80,14 +79,15 @@ func (duplex) Close() error { return nil }
 // node's answer). The remaining methods are stubbed as punchSession does.
 type diagSession struct {
 	ssh.Session
-	pk ssh.PublicKey
-	r  io.Reader
-	w  io.Writer
+	pk     ssh.PublicKey
+	r      io.Reader
+	w      io.Writer
+	stderr bytes.Buffer
 }
 
 func (s *diagSession) Read(p []byte) (int, error)  { return s.r.Read(p) }
 func (s *diagSession) Write(p []byte) (int, error) { return s.w.Write(p) }
-func (s *diagSession) Stderr() io.ReadWriter       { return &bytes.Buffer{} }
+func (s *diagSession) Stderr() io.ReadWriter       { return &s.stderr }
 func (s *diagSession) PublicKey() ssh.PublicKey    { return s.pk }
 func (s *diagSession) Close() error                { return nil }
 
@@ -193,8 +193,8 @@ func TestCmdDiagErrors(t *testing.T) {
 	if code := s.cmdDiag(stranger, []string{"gpu"}); code == 0 {
 		t.Fatal("diag by a key in no room succeeded")
 	}
-	if !strings.Contains(mesh.ErrDenied.Error(), "denied") {
-		t.Fatalf("unexpected denied error text %q", mesh.ErrDenied.Error())
+	if !strings.Contains(strings.ToLower(stranger.stderr.String()), "denied") {
+		t.Fatalf("unexpected denied stderr %q", stranger.stderr.String())
 	}
 
 	if code := s.cmdDiag(caller, nil); code != 2 {

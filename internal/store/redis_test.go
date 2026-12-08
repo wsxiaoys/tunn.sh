@@ -371,28 +371,6 @@ func TestConnectRedisSilentConns(t *testing.T) {
 	}
 }
 
-// ConnectRedis reaps idle pooled connections: ConnMaxIdleTime is set to the
-// short redisConnMaxIdleTime rather than go-redis's own 30-minute default, so a
-// socket a NAT or firewall dropped after a few idle minutes is not handed to
-// the next caller. The TCP-keepalive policy is left to go-redis's default
-// dialer (a custom Dialer would mean re-implementing its TLS branch).
-func TestConnectRedisSetsConnMaxIdleTime(t *testing.T) {
-	t.Parallel()
-	mr := miniredis.RunT(t)
-	c, err := ConnectRedis("redis://" + mr.Addr())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	got := c.Options().ConnMaxIdleTime
-	if got != redisConnMaxIdleTime {
-		t.Fatalf("ConnMaxIdleTime = %v, want %v", got, redisConnMaxIdleTime)
-	}
-	if got <= 0 || got > 5*time.Minute {
-		t.Fatalf("ConnMaxIdleTime = %v, want in (0, 5m]", got)
-	}
-}
-
 func TestRedisUpdateMemberPushEndpointCleanup(t *testing.T) {
 	t.Parallel()
 

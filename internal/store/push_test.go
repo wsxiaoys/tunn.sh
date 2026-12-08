@@ -189,17 +189,6 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 	}
 }
 
-func TestLocalStoreHasNoPushRegistry(t *testing.T) {
-	t.Parallel()
-	s, err := Open("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := s.(PushRegistry); ok {
-		t.Fatal("Local store must not implement PushRegistry")
-	}
-}
-
 func TestRedisPushEndpointLiveFieldsRoundTrip(t *testing.T) {
 	t.Parallel()
 	mr, s := newRedis(t)

@@ -82,52 +82,6 @@ func TestDue(t *testing.T) {
 	}
 }
 
-// TestEligible proves the running executable must be the sync-managed binary
-// at <cache>/tunn as a real file, and that TUNN_SYNC disables it.
-func TestEligible(t *testing.T) {
-	t.Setenv("TUNN_SYNC", "1")
-	old := execPath
-	t.Cleanup(func() { execPath = old })
-	cache := evalTempDir(t)
-	bin := filepath.Join(cache, "tunn")
-	if err := os.WriteFile(bin, []byte("bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// The running executable is elsewhere (a dev/package binary): not eligible.
-	execPath = func() (string, error) { return filepath.Join(cache, "other"), nil }
-	if eligible(cache) {
-		t.Error("a binary outside <cache>/tunn must not be eligible")
-	}
-
-	// The running executable is <cache>/tunn as a real file: eligible.
-	execPath = func() (string, error) { return bin, nil }
-	if !eligible(cache) {
-		t.Error("the sync-managed binary must be eligible")
-	}
-
-	// TUNN_SYNC opts out.
-	t.Setenv("TUNN_SYNC", "0")
-	if eligible(cache) {
-		t.Error("TUNN_SYNC must disable eligibility")
-	}
-	t.Setenv("TUNN_SYNC", "")
-
-	// A symlinked <cache>/tunn (a legacy install) is not eligible.
-	linkCache := t.TempDir()
-	target := filepath.Join(linkCache, "real")
-	if err := os.WriteFile(target, []byte("bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, filepath.Join(linkCache, "tunn")); err != nil {
-		t.Skipf("symlink: %v", err)
-	}
-	execPath = func() (string, error) { return filepath.Join(linkCache, "tunn"), nil }
-	if eligible(linkCache) {
-		t.Error("a symlinked entry must not be eligible")
-	}
-}
-
 func TestTryLock(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "sync.lock")

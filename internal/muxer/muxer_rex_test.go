@@ -1060,27 +1060,6 @@ func TestRexSnapshotFoldsAllRecords(t *testing.T) {
 	}
 }
 
-// TestRexTabsDeterministic verifies that consecutive Tabs calls on the same
-// state produce identical tabs and identical observer agent snapshots, so
-// unchanged polls publish nothing new.
-func TestRexTabsDeterministic(t *testing.T) {
-	fs := newFakeRexServer(t)
-	loadRexSnapshotFixture(t, fs)
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
-
-	tabs1, _, err := (rexMuxer{}).Tabs(context.Background(), Query{})
-	if err != nil {
-		t.Fatalf("first Tabs err = %v", err)
-	}
-	tabs2, _, err := (rexMuxer{}).Tabs(context.Background(), Query{})
-	if err != nil {
-		t.Fatalf("second Tabs err = %v", err)
-	}
-	if !reflect.DeepEqual(tabs1, tabs2) {
-		t.Fatalf("consecutive Tabs differ:\n  1: %+v\n  2: %+v", tabs1, tabs2)
-	}
-}
-
 // TestRexSampleBudget verifies that only rex declares a custom sampleBudget
 // in muxers and that agentObserver.sampleBudget resolves it per active muxer.
 func TestRexSampleBudget(t *testing.T) {

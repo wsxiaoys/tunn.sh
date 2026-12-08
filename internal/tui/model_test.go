@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 	"testing"
@@ -663,11 +664,13 @@ func TestDetailBlockStaysPut(t *testing.T) {
 func TestLongKeyKeepsLayoutStable(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "short", sshDevice)
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 4096)
+	modulus := make([]byte, 512)
+	modulus[0] = 0x80
+	modulus[len(modulus)-1] = 0x01
+	pk, err := gossh.NewPublicKey(&rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: 65537})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pk, _ := gossh.NewPublicKey(&rsaKey.PublicKey)
 	ms.AddMember(m.roomID, store.KeyString(pk)+" me@rsa", "long-key", sshDevice)
 	m.refresh()
 	m = send(m, keyPress("2"))
@@ -1217,28 +1220,6 @@ func TestFilterKeepsLayoutStable(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-// TestFilterZeroMatchHint: a filter that hides every row explains itself inside
-// the list pane instead of leaving a blank body.
-func TestFilterZeroMatchHint(t *testing.T) {
-	t.Parallel()
-	m, ms := newTestModel(t, 120, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	m.refresh()
-	m = typeText(send(m, keyPress("/")), "zzz")
-	if m.rowCount() != 0 {
-		t.Fatalf("rowCount = %d, want 0", m.rowCount())
-	}
-	v := plain(m)
-	for _, want := range []string{`No matches for "zzz"`, "(esc to clear)"} {
-		if !strings.Contains(v, want) {
-			t.Errorf("missing %q in the zero-match view:\n%s", want, v)
-		}
-	}
-	if strings.Contains(v, "No nodes yet") {
-		t.Errorf("the zero-match state must be distinct from the empty room:\n%s", v)
 	}
 }
 

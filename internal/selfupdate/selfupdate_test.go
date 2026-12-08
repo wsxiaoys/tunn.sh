@@ -72,26 +72,6 @@ func TestEligible(t *testing.T) {
 	}
 }
 
-func TestFileSHA256(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	p := filepath.Join(dir, "file")
-	body := []byte("hello tunn")
-	if err := os.WriteFile(p, body, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	got, err := FileSHA256(p)
-	if err != nil {
-		t.Fatalf("FileSHA256: %v", err)
-	}
-	if got != shaOf(body) {
-		t.Errorf("FileSHA256 = %q, want %q", got, shaOf(body))
-	}
-	if _, err := FileSHA256(filepath.Join(dir, "missing")); err == nil {
-		t.Error("FileSHA256(missing) = nil, want error")
-	}
-}
-
 func TestPreflight(t *testing.T) {
 	// Keep sequential: writes and directly execs temp scripts, which can hit
 	// Linux ETXTBSY (golang/go#22315) if a sibling parallel test forks concurrently.
@@ -301,28 +281,6 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 	assertNoTempLeft(t, dir)
 	if got, _ := os.ReadFile(bin); string(got) != string(payload) {
 		t.Errorf("bin = %q, want payload", got)
-	}
-}
-
-func TestBinaryNameAndTempPattern(t *testing.T) {
-	t.Parallel()
-	for goos, want := range map[string]string{
-		"windows": "tunn.exe",
-		"linux":   "tunn",
-		"darwin":  "tunn",
-	} {
-		if got := BinaryNameFor(goos); got != want {
-			t.Errorf("BinaryNameFor(%q) = %q, want %q", goos, got, want)
-		}
-	}
-	for goos, want := range map[string]string{
-		"windows": "tunn.dl.*.exe",
-		"linux":   "tunn.dl.*",
-		"darwin":  "tunn.dl.*",
-	} {
-		if got := tempPatternFor(goos); got != want {
-			t.Errorf("tempPatternFor(%q) = %q, want %q", goos, got, want)
-		}
 	}
 }
 

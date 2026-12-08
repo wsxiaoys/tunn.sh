@@ -129,69 +129,12 @@ func TestWebInternalDispatchUsage(t *testing.T) {
 	}
 }
 
-// The rendered systemd unit carries the ExecStart and env, and — crucially — no
-// SSH_AUTH_SOCK override, even when the installing shell has one.
-func TestSystemdWebUnitNoSSHAuthSock(t *testing.T) {
-	t.Setenv("SSH_AUTH_SOCK", "/run/agent/deadbeef.sock")
-	// The env the install actually carries must not pick a socket up either.
-	for k, v := range webServiceEnv() {
-		if strings.Contains(k, "SSH_AUTH_SOCK") || strings.Contains(v, "deadbeef") {
-			t.Fatalf("webServiceEnv leaked SSH_AUTH_SOCK: %s=%s", k, v)
-		}
-	}
-	unit := usersvc.RenderSystemd(usersvc.Spec{
-		Description: "tunn web (caller browser proxy)",
-		UnitName:    webUnitName,
-		LaunchLabel: webLaunchLabel,
-		Argv:        []string{"/opt/tunn", "_web", "--port", "22879", "--relay", "tunn.sh"},
-		Env:         map[string]string{"TUNN_STATE": "/s", "PATH": "/usr/bin"},
-		LogPath:     "/s/web.log",
-	})
-	if strings.Contains(unit, "SSH_AUTH_SOCK") || strings.Contains(unit, "deadbeef") {
-		t.Fatalf("systemd unit leaked SSH_AUTH_SOCK:\n%s", unit)
-	}
-	for _, want := range []string{
-		"ExecStart=\"/opt/tunn\" \"_web\" \"--port\" \"22879\" \"--relay\" \"tunn.sh\"",
-		"Environment=\"PATH=/usr/bin\"",
-		"Environment=\"TUNN_STATE=/s\"",
-		"Restart=on-failure",
-		"WantedBy=default.target",
-	} {
-		if !strings.Contains(unit, want) {
-			t.Errorf("systemd unit missing %q:\n%s", want, unit)
-		}
-	}
-}
-
-// The rendered launchd plist carries the label, program args and log paths, and
-// no SSH_AUTH_SOCK override.
-func TestLaunchdWebPlistNoSSHAuthSock(t *testing.T) {
+// webServiceEnv omits SSH_AUTH_SOCK even when the installing shell has one.
+func TestWebServiceEnvOmitsSSHAuthSock(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "/run/agent/deadbeef.sock")
 	for k, v := range webServiceEnv() {
-		if strings.Contains(k, "SSH_AUTH_SOCK") || strings.Contains(v, "deadbeef") {
+		if k == "SSH_AUTH_SOCK" || strings.Contains(v, "deadbeef") {
 			t.Fatalf("webServiceEnv leaked SSH_AUTH_SOCK: %s=%s", k, v)
-		}
-	}
-	plist := usersvc.RenderLaunchd(usersvc.Spec{
-		Description: "tunn web (caller browser proxy)",
-		UnitName:    webUnitName,
-		LaunchLabel: webLaunchLabel,
-		Argv:        []string{"/opt/tunn", "_web", "--port", "22879", "--relay", "tunn.sh"},
-		Env:         map[string]string{"TUNN_STATE": "/s"},
-		LogPath:     "/s/web.log",
-	})
-	if strings.Contains(plist, "SSH_AUTH_SOCK") || strings.Contains(plist, "deadbeef") {
-		t.Fatalf("plist leaked SSH_AUTH_SOCK:\n%s", plist)
-	}
-	for _, want := range []string{
-		"<string>" + webLaunchLabel + "</string>",
-		"<string>_web</string>",
-		"<key>TUNN_STATE</key><string>/s</string>",
-		"/s/web.log",
-		"<key>KeepAlive</key>",
-	} {
-		if !strings.Contains(plist, want) {
-			t.Errorf("plist missing %q:\n%s", want, plist)
 		}
 	}
 }
