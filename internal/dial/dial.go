@@ -286,6 +286,11 @@ type runner struct {
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
+	// detachAt holds the UnixNano timestamp when the current detached reconnect
+	// cycle began (0 while connected), so repeated backoff redials against an
+	// offline node do not retire a healthy relay connection dialed after the
+	// detach.
+	detachAt atomic.Int64
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
 	waiter punchWaiter

@@ -785,11 +785,14 @@ func TestRedialEarlyWinnerReportsRoute(t *testing.T) {
 	}
 }
 
-// TestRedialAlwaysRebindsUDPAndResetsRelayPool proves that runner.redial always
-// rebinds the UDP socket even when no Probe/netmon signal preceded it, and
-// retires stale pooled relay connections via RelayClient.ResetPool (closing
-// idle entries while keeping active streams on other sessions alive).
-func TestRedialAlwaysRebindsUDPAndResetsRelayPool(t *testing.T) {
+// TestRedialRebindsUDPAndRetiresStaleRelayPool proves that runner.redial:
+//  1. Always rebinds the UDP socket even when no Probe/netmon signal preceded it.
+//  2. Retires a stale pooled relay connection for this client's key (created
+//     before the detach cycle), closing it when idle.
+//  3. Leaves other pool keys untouched, does NOT cancel in-flight relay dials
+//     (so concurrent tabs coalesce onto one fresh dial), and does NOT retire a
+//     freshly dialed connection created after the detach cutoff on backoff retries.
+func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 	t.Parallel()
 	pool := &RelayPool{}
 	defer pool.Close()
@@ -799,11 +802,16 @@ func TestRedialAlwaysRebindsUDPAndResetsRelayPool(t *testing.T) {
 		Target: "gpu.tunn",
 		Pool:   pool,
 	})
-	idleRC := &relayConn{pool: pool, key: rcTransport.key}
-	activeRC := &relayConn{pool: pool, key: "other-key", activeRefs: 1}
+	staleCreated := time.Now().Add(-time.Minute)
+	staleRC := &relayConn{pool: pool, key: rcTransport.key, createdAt: staleCreated}
+	otherRC := &relayConn{pool: pool, key: "other-key", createdAt: staleCreated}
+	inflightCtx, inflightCancel := context.WithCancel(context.Background())
+	defer inflightCancel()
+	inflightCall := &dialCall{done: make(chan struct{}), cancel: inflightCancel}
 	pool.mu.Lock()
-	pool.conns()[idleRC.key] = idleRC
-	pool.conns()[activeRC.key] = activeRC
+	pool.conns()[staleRC.key] = staleRC
+	pool.conns()[otherRC.key] = otherRC
+	pool.inflights()[rcTransport.key] = inflightCall
 	pool.mu.Unlock()
 
 	var sockCount atomic.Int32
@@ -857,19 +865,52 @@ func TestRedialAlwaysRebindsUDPAndResetsRelayPool(t *testing.T) {
 	if got := sockCount.Load(); got != 2 {
 		t.Fatalf("sockCount after redial without Probe = %d, want 2 (UDP must always rebind)", got)
 	}
-	if pool.cached(idleRC.key) != nil || pool.cached(activeRC.key) != nil {
-		t.Fatal("expected RelayPool entries to be cleared on redial")
+	if pool.cached(staleRC.key) != nil {
+		t.Fatal("expected stale pooled conn for this key to be retired on redial")
 	}
-	idleRC.mu.Lock()
-	idleRetired, idleClosed := idleRC.retired, idleRC.closed
-	idleRC.mu.Unlock()
-	if !idleRetired || !idleClosed {
-		t.Fatalf("idle pooled conn state: retired=%v closed=%v, want true/true", idleRetired, idleClosed)
+	staleRC.mu.Lock()
+	staleRetired, staleClosed := staleRC.retired, staleRC.closed
+	staleRC.mu.Unlock()
+	if !staleRetired || !staleClosed {
+		t.Fatalf("stale idle pooled conn state: retired=%v closed=%v, want true/true", staleRetired, staleClosed)
 	}
-	activeRC.mu.Lock()
-	activeRetired, activeClosed := activeRC.retired, activeRC.closed
-	activeRC.mu.Unlock()
-	if !activeRetired || activeClosed {
-		t.Fatalf("active pooled conn state: retired=%v closed=%v, want true/false (must not disrupt active streams)", activeRetired, activeClosed)
+
+	// Other pool keys must remain untouched.
+	if pool.cached(otherRC.key) != otherRC {
+		t.Fatal("redial unexpectedly retired another pool key's connection")
+	}
+	otherRC.mu.Lock()
+	otherRetired, otherClosed := otherRC.retired, otherRC.closed
+	otherRC.mu.Unlock()
+	if otherRetired || otherClosed {
+		t.Fatalf("other key pooled conn state: retired=%v closed=%v, want false/false", otherRetired, otherClosed)
+	}
+
+	// Concurrent in-flight dial must NOT be cancelled.
+	if err := inflightCtx.Err(); err != nil {
+		t.Fatalf("redial cancelled concurrent in-flight relay dial: %v", err)
+	}
+
+	// A freshly dialed conn created after the detach cutoff must survive
+	// subsequent backoff redials in the same detach cycle.
+	freshRC := &relayConn{pool: pool, key: rcTransport.key, createdAt: time.Now().Add(time.Millisecond)}
+	pool.mu.Lock()
+	pool.conns()[freshRC.key] = freshRC
+	pool.mu.Unlock()
+
+	conn2, err := r.redial(ctx)
+	if err != nil {
+		t.Fatalf("second redial in same detach cycle: %v", err)
+	}
+	defer conn2.Close()
+
+	if pool.cached(freshRC.key) != freshRC {
+		t.Fatal("backoff retry retired a freshly dialed relay conn created after detach")
+	}
+	freshRC.mu.Lock()
+	freshRetired, freshClosed := freshRC.retired, freshRC.closed
+	freshRC.mu.Unlock()
+	if freshRetired || freshClosed {
+		t.Fatalf("fresh pooled conn state: retired=%v closed=%v, want false/false", freshRetired, freshClosed)
 	}
 }

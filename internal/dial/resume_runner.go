@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
@@ -47,20 +48,34 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 	}
 }
 
+// ensureDetachTime returns the cutoff timestamp for the current detached
+// reconnect cycle, latching time.Now() once if OnTransport(false) has not
+// already recorded it (e.g. direct redial calls in unit tests).
+func (r *runner) ensureDetachTime() time.Time {
+	if ns := r.detachAt.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	now := time.Now()
+	if r.detachAt.CompareAndSwap(0, now.UnixNano()) {
+		return now
+	}
+	return time.Unix(0, r.detachAt.Load())
+}
+
 // redial acquires a fresh transport for a resume reconnect: always rebinding
 // the UDP socket (cheap, and ensures recovery even when a network switch was
-// missed by netmon/Probe), retiring stale pooled relay connections so
-// StartPunch/DialRelay do not stall on a half-open TCP socket, then a new
-// punch (so the node issues a new one-time token and current candidates) and a
-// fresh race.
+// missed by netmon/Probe), retiring this target's stale pooled relay connection
+// (created before this detach cycle, without cancelling in-flight dials or
+// touching other pool keys), then a new punch (so the node issues a new
+// one-time token and current candidates) and a fresh race.
 func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	r.dbg("resume: transport dropped; reconnecting")
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
 	r.rebindNeeded.Store(false)
 	r.rebindUDP(ctx)
-	if pr, ok := r.transport.(poolResetter); ok {
-		pr.ResetPool()
+	if pr, ok := r.transport.(stalePoolRetirer); ok {
+		pr.RetireStalePool(r.ensureDetachTime())
 	}
 	r.token = newToken()
 	r.resetRace()

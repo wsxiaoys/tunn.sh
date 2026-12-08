@@ -140,7 +140,7 @@ class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
 
 class _RoamingControllableAuxSession extends _ControllableAuxSession
     implements RoamingTerminalSession {
-  _RoamingControllableAuxSession({super.state});
+  _RoamingControllableAuxSession({super.state, super.route});
 
   int rehomeCalls = 0;
 
@@ -1091,6 +1091,31 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(plainController.isCtrlDegraded, isTrue);
         expect(plainRoaming.rehomeCalls, 0);
+
+        // When the resume link is already detached (linkDown == true), ctrl
+        // degradation does not invoke rehome() (avoiding resetting resume
+        // reconnect backoff while redial is already underway).
+        final downRoute = ValueNotifier<TunnelRoute?>(
+          const TunnelRoute(
+            kind: TunnelRouteKind.direct,
+            rtt: Duration(milliseconds: 20),
+            link: TunnelLink.down,
+          ),
+        );
+        addTearDown(downRoute.dispose);
+        final detachedRoaming = _RoamingControllableAuxSession(route: downRoute);
+        final detachedController = TerminalSessionController(
+          host: buildHost('detached-node'),
+          repository: ImmediateTerminalRepository(detachedRoaming),
+          statePollInterval: const Duration(minutes: 5),
+          snapshotAgents: _sampleAgents,
+        );
+        addTearDown(detachedController.dispose);
+
+        await detachedController.connect();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(detachedController.isCtrlDegraded, isTrue);
+        expect(detachedRoaming.rehomeCalls, 0);
       },
     );
 
