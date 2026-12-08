@@ -365,7 +365,7 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
 		signal:    sig,

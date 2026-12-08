@@ -21,14 +21,14 @@ func stageDownload(t *testing.T, body string) (Config, string) {
 		t.Fatal(err)
 	}
 	ssh := filepath.Join(dir, "ssh")
-	if err := os.WriteFile(ssh, []byte("#!/bin/sh\ncat "+shQuote(payload)+"\n"), 0o755); err != nil {
+	if err := os.WriteFile(ssh, []byte("cat "+shQuote(payload)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("OLD-CACHE-BINARY"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return Config{Server: "tunn.sh", SSH: []string{ssh}, CacheDir: dir}, bin
+	return Config{Server: "tunn.sh", SSH: []string{"/bin/sh", ssh}, CacheDir: dir}, bin
 }
 
 // shaOf is the hex sha256 of a payload's bytes.
@@ -55,7 +55,9 @@ func assertNoTempLeft(t *testing.T, dir string) {
 // rejected before the rename, leaving the existing $cache/tunn untouched. A
 // working binary passes.
 func TestDownloadSelfPreflight(t *testing.T) {
-	t.Parallel()
+	// Keep sequential: selfupdate.Download writes and directly execs a fresh
+	// temp binary, which can hit Linux ETXTBSY (golang/go#22315) if a sibling
+	// parallel test forks concurrently while the file is open for writing.
 	cases := []struct {
 		name    string
 		body    string
@@ -68,7 +70,6 @@ func TestDownloadSelfPreflight(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			cfg, bin := stageDownload(t, tc.body)
 			err := downloadSelf(context.Background(), cfg, shaOf(tc.body))
 			if tc.wantErr && err == nil {

@@ -14,29 +14,29 @@ import (
 // at once, regardless of its args. It models a short-lived `ssh -W` relay (or
 // `ssh <relay> diag`) whose remote side closes the stream immediately — the
 // shape that races the background reaper against the caller's drain.
-func exitFakeSSH(t *testing.T, payload string) string {
+func exitFakeSSH(t *testing.T, payload string) []string {
 	t.Helper()
 	dir := t.TempDir()
-	ssh := filepath.Join(dir, "ssh")
-	body := "#!/bin/sh\nprintf '%s' " + shQuote(payload) + "\nexit 0\n"
-	if err := os.WriteFile(ssh, []byte(body), 0o755); err != nil {
+	ssh := filepath.Join(dir, "ssh.sh")
+	body := "printf '%s' " + shQuote(payload) + "\nexit 0\n"
+	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return ssh
+	return []string{"/bin/sh", ssh}
 }
 
 // stderrFakeSSH writes a stand-in ssh that prints msg to stderr and exits 1 with
 // no stdout — the shape of a refused `ssh -W` (an unknown/offline/denied target),
 // whose only useful output is the server's own line.
-func stderrFakeSSH(t *testing.T, msg string) string {
+func stderrFakeSSH(t *testing.T, msg string) []string {
 	t.Helper()
 	dir := t.TempDir()
-	ssh := filepath.Join(dir, "ssh")
-	body := "#!/bin/sh\nprintf '%s\\n' " + shQuote(msg) + " >&2\nexit 1\n"
-	if err := os.WriteFile(ssh, []byte(body), 0o755); err != nil {
+	ssh := filepath.Join(dir, "ssh.sh")
+	body := "printf '%s\\n' " + shQuote(msg) + " >&2\nexit 1\n"
+	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return ssh
+	return []string{"/bin/sh", ssh}
 }
 
 // drain bounds the read so a hang (a stream that never reaches EOF) fails the
@@ -70,7 +70,7 @@ func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
 	t.Parallel()
 	payload := "hello\nworld\n"
 	ssh := exitFakeSSH(t, payload)
-	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu.tunn", port: "22"}
+	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
 	// A resume caller offers the stream without the banner peek, so DialRelay
 	// returns at once and every byte is drained here — the exact window the
 	// running client hits.
@@ -108,7 +108,7 @@ func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
 	t.Parallel()
 	payload := "diag\nbytes\n"
 	ssh := exitFakeSSH(t, payload)
-	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu.tunn", port: "22"}
+	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -142,7 +142,7 @@ func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
 	t.Parallel()
 	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
 	ssh := stderrFakeSSH(t, msg)
-	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu2.tunn", port: "22"}
+	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu2.tunn", port: "22"}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -409,8 +409,8 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 
 	// A stand-in ssh that outlives the test: the proxy holds its upstream open
 	// until the netmon event tears it down.
-	script := filepath.Join(t.TempDir(), "ssh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+	script := filepath.Join(t.TempDir(), "ssh.sh")
+	if err := os.WriteFile(script, []byte("exec sleep 30\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -418,7 +418,7 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 	relay := "netchange.example"
 	cfg := SignalProxyConfig{
 		Relay:           relay,
-		SSH:             []string{script},
+		SSH:             []string{"/bin/sh", script},
 		runtimeDir:      rtDir,
 		subscribeNetmon: fw.subscribe,
 		disableSSH443:   true,
@@ -570,7 +570,7 @@ func TestRunSignalProxyPersistentReconnects(t *testing.T) {
 	relay := "127.0.0.1:9"
 	cfg := SignalProxyConfig{
 		Relay:          relay,
-		SSH:            []string{script},
+		SSH:            []string{"/bin/sh", script},
 		Log:            io.Discard,
 		runtimeDir:     rtDir,
 		reconnectDelay: 20 * time.Millisecond,
@@ -608,9 +608,9 @@ func TestRunSignalProxyPersistentReconnects(t *testing.T) {
 // supervisor's teardown kills it outright (no orphaned sleep child).
 func signalStub(t *testing.T, logPath, sleepFor string) string {
 	t.Helper()
-	script := filepath.Join(t.TempDir(), "ssh")
-	body := "#!/bin/sh\nprintf '%s\\n' start >> " + shQuote(logPath) + "\nexec sleep " + sleepFor + "\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	script := filepath.Join(t.TempDir(), "ssh.sh")
+	body := "printf '%s\\n' start >> " + shQuote(logPath) + "\nexec sleep " + sleepFor + "\n"
+	if err := os.WriteFile(script, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return script
@@ -671,7 +671,7 @@ func TestRunSignalProxyPersistentRebuildsNowOnNetChange(t *testing.T) {
 	relay := "127.0.0.1:9"
 	cfg := SignalProxyConfig{
 		Relay:           relay,
-		SSH:             []string{script},
+		SSH:             []string{"/bin/sh", script},
 		runtimeDir:      rtDir,
 		reconnectDelay:  10 * time.Second,
 		subscribeNetmon: fw.subscribe,
@@ -732,7 +732,7 @@ func TestRunSignalProxyPersistentWaitsAfterRealFailure(t *testing.T) {
 	relay := "127.0.0.1:9"
 	cfg := SignalProxyConfig{
 		Relay:          relay,
-		SSH:            []string{script},
+		SSH:            []string{"/bin/sh", script},
 		runtimeDir:     rtDir,
 		reconnectDelay: delay,
 		disableSSH443:  true,

@@ -101,11 +101,11 @@ func TestIdentityFile(t *testing.T) {
 	}
 	fake := filepath.Join(dir, "ssh")
 	writeFakeSSH(t, fake, "identityfile /nope/missing", "identityfile "+key)
-	if got := identityFile([]string{fake}, "tunn.sh", "22"); got != key {
+	if got := identityFile([]string{"/bin/sh", fake}, "tunn.sh", "22"); got != key {
 		t.Fatalf("identityFile = %q, want %q", got, key)
 	}
 	writeFakeSSH(t, fake, "identityfile /nope/missing")
-	if got := identityFile([]string{fake}, "tunn.sh", "22"); got != "/nope/missing" {
+	if got := identityFile([]string{"/bin/sh", fake}, "tunn.sh", "22"); got != "/nope/missing" {
 		t.Fatalf("fallback identityFile = %q", got)
 	}
 	if got := identityFile(nil, "tunn.sh", "22"); got != "" {
@@ -120,7 +120,7 @@ func writeFakeSSH(t *testing.T, path string, lines ...string) {
 	for _, l := range lines {
 		b.WriteString("echo '" + l + "'\n")
 	}
-	if err := os.WriteFile(path, []byte(b.String()), 0o755); err != nil {
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

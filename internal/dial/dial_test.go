@@ -38,7 +38,7 @@ func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log st
 		body += "    printf 'SSH-2.0-fake\\r\\n'\n    cat\n    exit 0\n"
 	}
 	body += "    exit 1\n  fi\ndone\nexit 1\n"
-	if err := os.WriteFile(ssh, []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sig = &signalClient{
@@ -108,7 +108,7 @@ func TestRunDirect(t *testing.T) {
 	start := time.Now()
 	err := Run(context.Background(), Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 3 * time.Second,
 		signal:    sig,
@@ -140,7 +140,7 @@ func TestRunFallback(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
 		signal:    sig,
@@ -166,7 +166,7 @@ func TestRunNoPath(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		SSH: []string{"/bin/sh", ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond,
 		signal:    sig,

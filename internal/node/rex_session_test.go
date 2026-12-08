@@ -100,6 +100,21 @@ func TestSessionProtoSourcePumpResizeAndRetarget(t *testing.T) {
 	sess.ch = ch
 	go sess.runProto(src)
 
+	// Wait for runProto to attach block:1 before sending input (otherwise the
+	// reader goroutine can read "hello" while s.proto is still nil and drop it).
+	eventually(t, 2*time.Second, "runProto to attach block:1", func() bool {
+		src.mu.Lock()
+		st := src.streams["block:1"]
+		src.mu.Unlock()
+		if st == nil {
+			return false
+		}
+		sess.mu.Lock()
+		attached := sess.proto == st
+		sess.mu.Unlock()
+		return attached
+	})
+
 	// Send input to block:1 and verify echoed output.
 	ch.feedInput("hello")
 	waitOutput(t, ch, "[block:1]hello")
@@ -120,12 +135,18 @@ func TestSessionProtoSourcePumpResizeAndRetarget(t *testing.T) {
 	if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:2"}); err != nil {
 		t.Fatalf("tabAction select: %v", err)
 	}
-	// Wait for runProto to open block:2.
+	// Wait for runProto to attach block:2.
 	eventually(t, 2*time.Second, "runProto to open block:2", func() bool {
 		src.mu.Lock()
-		_, ok := src.streams["block:2"]
+		st := src.streams["block:2"]
 		src.mu.Unlock()
-		return ok
+		if st == nil {
+			return false
+		}
+		sess.mu.Lock()
+		attached := sess.proto == st
+		sess.mu.Unlock()
+		return attached
 	})
 	ch.feedInput("world")
 	waitOutput(t, ch, "[block:2]world")
@@ -259,14 +280,20 @@ func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
 	}
 	close(src.release)
 
-	// Wait for runProto to discard the stale block:1 stream and open block:2.
+	// Wait for runProto to discard the stale block:1 stream and attach block:2.
 	var st1, st2 *fakeProtoStream
 	eventually(t, 2*time.Second, "runProto to retarget to block:2", func() bool {
 		src.mu.Lock()
 		st1 = src.streams["block:1"]
 		st2 = src.streams["block:2"]
 		src.mu.Unlock()
-		return st2 != nil
+		if st2 == nil {
+			return false
+		}
+		sess.mu.Lock()
+		attached := sess.proto == st2
+		sess.mu.Unlock()
+		return attached
 	})
 
 	ch.feedInput("ping")
