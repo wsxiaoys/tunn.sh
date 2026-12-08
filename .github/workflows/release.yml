@@ -23,50 +23,76 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Every publishing job hangs off this gate: a release may only run for
-  # master's current HEAD, because the `latest` tag push is refused by GitHub
-  # (the `workflow` permission, not grantable to GITHUB_TOKEN) the moment the
-  # tagged commit's `.github/workflows/` stops matching a branch tip. A stale
-  # `workflow_run` -- an older build completing after newer commits landed --
-  # skips here (green) instead of failing at the tag push, and the tip's own
-  # run publishes.
+  # Every publishing job hangs off this gate: prevent rolling `latest`
+  # backwards or publishing a commit no longer on `origin/master`, while still
+  # publishing a valid green build even if newer commits (including
+  # paths-ignored doc edits or a later commit whose build fails) landed after
+  # `build` completed. A stale `workflow_run` skips here (green) before
+  # spending ~9m in `build + sign dist`.
   guard:
-    name: guard (target is master HEAD)
+    name: guard (prevent rollback)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      is_tip: ${{ steps.check.outputs.is_tip }}
+      should_release: ${{ steps.check.outputs.should_release }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
+          fetch-tags: true
 
       - id: check
         env:
+          GH_TOKEN: ${{ github.token }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -eu
           if [ "$GITHUB_EVENT_NAME" != "workflow_run" ]; then
-            echo "is_tip=true" >> "$GITHUB_OUTPUT"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          master_sha=$(git rev-parse origin/master)
-          if [ "$TARGET_SHA" = "$master_sha" ]; then
-            echo "is_tip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Skipping release: $TARGET_SHA is behind origin/master ($master_sha)"
-            echo "is_tip=false" >> "$GITHUB_OUTPUT"
+
+          # Never publish an orphaned commit that is no longer on origin/master.
+          if ! git merge-base --is-ancestor "$TARGET_SHA" origin/master; then
+            echo "::notice::Skipping release: $TARGET_SHA is not an ancestor of origin/master"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          # Never roll `latest` backwards or re-publish an already-published
+          # commit. Check both the `latest` git tag and the SHA recorded in the
+          # release notes (the git tag can lag by a commit if an earlier run
+          # could not push a workflow-file diff with GITHUB_TOKEN).
+          if git rev-parse --verify --quiet "refs/tags/latest^{commit}" >/dev/null; then
+            tag_sha=$(git rev-parse "refs/tags/latest^{commit}")
+            if git merge-base --is-ancestor "$TARGET_SHA" "$tag_sha"; then
+              echo "::notice::Skipping release: $TARGET_SHA is already at or behind tag latest ($tag_sha)"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          release_body=$(gh release view latest --json body --jq .body 2>/dev/null || true)
+          published_sha=$(printf '%s\n' "$release_body" | sed -nE 's/.*master @ ([0-9a-f]{40}).*/\1/p' | head -n1)
+          if [ -n "$published_sha" ] && git cat-file -e "${published_sha}^{commit}" 2>/dev/null; then
+            if git merge-base --is-ancestor "$TARGET_SHA" "$published_sha"; then
+              echo "::notice::Skipping release: $TARGET_SHA is already at or behind published release latest ($published_sha)"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
 
   build:
     name: build + sign dist
     needs: guard
-    if: >-
-      needs.guard.outputs.is_tip == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.conclusion == 'success'))
+    if: needs.guard.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -225,34 +251,41 @@ jobs:
           cat SHA256SUMS
 
       # `latest` is a moving tag: move it to this commit and update the release
-      # in place rather than creating a new one each push.
+      # in place rather than creating a new one each push. If master moved
+      # ahead mid-build with a workflow edit, GitHub refuses pushing the tag
+      # with GITHUB_TOKEN (`workflows` permission); keep going so the already
+      # built-and-signed release assets and notes still ship in lockstep with
+      # `image`, and the next tip run catches the git tag back up.
       - name: publish the rolling `latest` release
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           set -eu
-          # Re-check at the last moment: master can advance during the build,
-          # and pushing the tag for a commit whose workflow files no longer
-          # match the tip is refused by GitHub. If it moved, the newer commit's
-          # own run publishes instead of this one failing.
-          master_sha=$(git rev-parse origin/master)
-          if [ "$TARGET_SHA" != "$master_sha" ]; then
-            echo "::notice::Skipping publish: $TARGET_SHA is no longer origin/master ($master_sha); the newer commit's run will publish."
-            exit 0
-          fi
-          git tag -f latest "$TARGET_SHA"
-          git push -f origin refs/tags/latest
           files="dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 dist/tunn-windows-amd64.exe dist/tunn-windows-arm64.exe dist/tunn-android.apk dist/SHA256SUMS"
+          git tag -f latest "$TARGET_SHA"
           if gh release view latest >/dev/null 2>&1; then
+            push_err=$(mktemp)
+            trap 'rm -f "$push_err"' EXIT
+            if git push -f origin refs/tags/latest 2>"$push_err"; then
+              cat "$push_err" >&2
+            else
+              cat "$push_err" >&2
+              if grep -Eq "without ['\`\"]?workflows['\`\"]? permission" "$push_err"; then
+                echo "::notice::Could not advance git tag latest to $TARGET_SHA (GitHub refused workflow-file diff via GITHUB_TOKEN while master is ahead); updating release assets and notes anyway."
+              else
+                exit 1
+              fi
+            fi
             gh release upload latest $files --clobber
             gh release edit latest \
               --title "latest" \
               --notes "Rolling tunn client build from master @ ${TARGET_SHA}"
           else
+            git push -f origin refs/tags/latest
             gh release create latest \
               --title "latest" \
-              --notes "Rolling tunn client build from master." \
+              --notes "Rolling tunn client build from master @ ${TARGET_SHA}" \
               --latest $files
           fi
 
@@ -265,45 +298,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-          fetch-depth: 0
-
-      - id: tip
-        name: ensure target is still master HEAD
-        env:
-          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-        run: |
-          set -eu
-          # Re-check after the build job finishes so `ghcr :latest` stays in
-          # lockstep with `clients` and never pushes a superseded commit if
-          # master advanced mid-build.
-          master_sha=$(git rev-parse origin/master)
-          if [ "$TARGET_SHA" != "$master_sha" ]; then
-            echo "::notice::Skipping image push: $TARGET_SHA is no longer origin/master ($master_sha); the newer commit's run will publish."
-            echo "is_tip=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_tip=true" >> "$GITHUB_OUTPUT"
-          fi
 
       # The Dockerfile is package-only: it COPYs dist/ and ships whatever
       # signature the darwin client already carries from the build job.
-      - if: steps.tip.outputs.is_tip == 'true'
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist
 
-      - if: steps.tip.outputs.is_tip == 'true'
-        uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v3
 
-      - if: steps.tip.outputs.is_tip == 'true'
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - if: steps.tip.outputs.is_tip == 'true'
-        uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
