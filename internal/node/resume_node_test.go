@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -190,17 +191,45 @@ func TestResumeSSHOverStreamSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	stdout, err := s.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start("head -c 300000 /dev/zero | tr '\\0' z"); err != nil {
+		t.Fatal(err)
+	}
 	const n = 300000
 	type res struct {
 		b   []byte
 		err error
 	}
+	started := make(chan struct{})
 	ch := make(chan res, 1)
 	go func() {
-		b, err := s.Output("head -c 300000 /dev/zero | tr '\\0' z")
-		ch <- res{b, err}
+		var buf bytes.Buffer
+		first := make([]byte, 4096)
+		k, rerr := stdout.Read(first)
+		if k > 0 {
+			buf.Write(first[:k])
+		}
+		close(started)
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			ch <- res{nil, rerr}
+			return
+		}
+		if rerr == nil {
+			if _, cerr := io.Copy(&buf, stdout); cerr != nil {
+				ch <- res{nil, cerr}
+				return
+			}
+		}
+		ch <- res{buf.Bytes(), s.Wait()}
 	}()
-	time.Sleep(25 * time.Millisecond) // let the command start streaming
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("large command never started streaming")
+	}
 	d.cut()
 
 	select {
@@ -333,7 +362,9 @@ func TestRevokeDetachedResumeSession(t *testing.T) {
 	// Detach and keep it detached: cut the transport and refuse to reconnect.
 	d.setOffline(true)
 	d.cut()
-	time.Sleep(300 * time.Millisecond) // let the session detach
+	eventually(t, 5*time.Second, "resume session to detach", func() bool {
+		return srv.idle()
+	})
 
 	srv.setKeys(nil) // revoke the key
 
@@ -352,6 +383,7 @@ func TestRevokeDetachedResumeSession(t *testing.T) {
 // TestServeStreamBareSSHResumeEnabled proves an ordinary relayed SSH stream (no
 // resume preface) is served unchanged when resume is enabled.
 func TestServeStreamBareSSHResumeEnabled(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), `printf ok`)
 	srv.enableResume()
 	defer srv.closeResume()
@@ -393,6 +425,7 @@ func TestServeStreamBareSSHResumeEnabled(t *testing.T) {
 // TestPunchAdvertisesResume checks the PunchResp.Resume capability is set only
 // when the node actually serves resumed sessions.
 func TestPunchAdvertisesResume(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "no-resume"}); r.Resume {
@@ -410,6 +443,7 @@ func TestPunchAdvertisesResume(t *testing.T) {
 // waiting for the node's banner for readiness) is served on a plain StreamSSH
 // with no preface sniff — the node's sshd writes the banner first, immediately.
 func TestServeStreamSilentClientServed(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	srv.enableResume()
 	defer srv.closeResume()

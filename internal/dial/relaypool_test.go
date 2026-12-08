@@ -23,9 +23,10 @@ import (
 // *ssh.Client — the embedded equivalent of the desktop ControlMaster's warm
 // connection — so the second client opens no new TCP/SSH connection.
 func TestRelayPoolSharesOneConnection(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
-	pool := &RelayPool{}
+	pool := newTestPool(t)
 	signer := testSigner(t)
 
 	mk := func(target string) *RelayClient {
@@ -63,9 +64,10 @@ func TestRelayPoolSharesOneConnection(t *testing.T) {
 // session on the shared connection (the relay sees a single session), instead
 // of one session per op.
 func TestRelayPoolSignalMultiplex(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
 	fr.answerRelay.Store(true)
-	pool := &RelayPool{}
+	pool := newTestPool(t)
 	c := NewRelayClient(RelayClientConfig{
 		Relay: fr.addr, Target: "gpu.tunn", Port: "22",
 		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
@@ -117,9 +119,10 @@ func TestRelayPoolSignalMultiplex(t *testing.T) {
 // TestRelayPoolResetDropsConnections: Reset severs every pooled connection, so
 // the next operation dials fresh (the foreground-resume / network-switch path).
 func TestRelayPoolResetDropsConnections(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
-	pool := &RelayPool{}
+	pool := newTestPool(t)
 	c := NewRelayClient(RelayClientConfig{
 		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
 		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
@@ -156,8 +159,9 @@ func TestRelayPoolResetDropsConnections(t *testing.T) {
 // TestRelayPoolKeyDiscriminatesIdentity: a different caller key (or relay) must
 // not share a pooled connection.
 func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
-	pool := &RelayPool{}
+	pool := newTestPool(t)
 	mk := func(s ssh.Signer, relay string) *RelayClient {
 		return NewRelayClient(RelayClientConfig{
 			Relay: relay, Target: "gpu.tunn", Port: "22",
@@ -182,6 +186,7 @@ func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
 // pooled connection instead of missing the pool and paying a second cold
 // handshake.
 func TestRelayPoolKeyNormalizesDefaults(t *testing.T) {
+	t.Parallel()
 	signer := testSigner(t)
 	mk := func(relay, user string) string {
 		return relayPoolKey(RelayClientConfig{Relay: relay, User: user, Signer: signer})
@@ -214,9 +219,10 @@ func TestRelayPoolKeyNormalizesDefaults(t *testing.T) {
 // user; a bracketed vs bare host) actually share one pooled *ssh.Client, so the
 // second opens no new TCP/SSH connection.
 func TestRelayPoolNormalizedConfigsShareOneConnection(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
-	pool := &RelayPool{}
+	pool := newTestPool(t)
 	signer := testSigner(t)
 	host, port, err := net.SplitHostPort(proxy.addr)
 	if err != nil {
@@ -261,9 +267,10 @@ func TestRelayPoolNormalizedConfigsShareOneConnection(t *testing.T) {
 // TestRelayPoolConcurrentGetIsSingleDial: many goroutines racing to connect the
 // same key still dial exactly one connection.
 func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
-	pool := &RelayPool{}
+	pool := newTestPool(t)
 	signer := testSigner(t)
 
 	var wg sync.WaitGroup
@@ -291,6 +298,7 @@ func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
 // over the pooled relay connection, delivers each newline-delimited JSON line,
 // and exits cleanly when ctx is cancelled.
 func TestRoomWatchStreamsLines(t *testing.T) {
+	t.Parallel()
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -300,6 +308,9 @@ func TestRoomWatchStreamsLines(t *testing.T) {
 
 	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
 	srvCfg.AddHostKey(hostSigner)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 
 	go func() {
 		for {
@@ -341,7 +352,7 @@ func TestRoomWatchStreamsLines(t *testing.T) {
 							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
 							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
 							// Keep stream open until client cancels.
-							_, _ = io.Copy(io.Discard, ch)
+							<-ctx.Done()
 							return
 						}
 					}()
@@ -350,10 +361,7 @@ func TestRoomWatchStreamsLines(t *testing.T) {
 		}
 	}()
 
-	pool := &RelayPool{}
-	t.Cleanup(pool.Reset)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	pool := newTestPool(t)
 
 	got := make(chan string, 4)
 	done := make(chan error, 1)
@@ -395,11 +403,10 @@ func TestRoomWatchStreamsLines(t *testing.T) {
 
 // TestRoomWatchSurvivesIdleReap verifies that an open RoomWatch pins its pooled
 // relay connection against RelayPool.sweep even when the room is quiet for
-// longer than relayPoolIdle, and that subsequent lines still arrive.
+// longer than idleTimeout, and that subsequent lines still arrive.
 func TestRoomWatchSurvivesIdleReap(t *testing.T) {
-	orig := relayPoolIdle
-	relayPoolIdle = 40 * time.Millisecond
-	t.Cleanup(func() { relayPoolIdle = orig })
+	t.Parallel()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -469,8 +476,11 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 		}
 	}()
 
-	pool := &RelayPool{}
-	t.Cleanup(pool.Reset)
+	pool := &RelayPool{
+		idleTimeout: 5 * time.Minute,
+		now:         clock.Now,
+	}
+	t.Cleanup(func() { _ = pool.Close() })
 
 	cfg := RelayClientConfig{
 		Relay:   ln.Addr().String(),
@@ -498,8 +508,8 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 		t.Fatal("timed out waiting for first line")
 	}
 
-	// Stay quiet well past relayPoolIdle, then trigger the idle reaper.
-	time.Sleep(160 * time.Millisecond)
+	// Advance the fake clock well past idleTimeout, then trigger the idle reaper.
+	clock.Advance(10 * time.Minute)
 	pool.sweep()
 
 	if rc := pool.cached(poolKey); rc == nil {
@@ -527,8 +537,8 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 		t.Fatal("RoomWatch did not stop on cancel")
 	}
 
-	// Once the watch ends, an idle sweep reaps the connection normally.
-	time.Sleep(60 * time.Millisecond)
+	// Once the watch ends, an idle sweep after idleTimeout reaps the connection normally.
+	clock.Advance(6 * time.Minute)
 	pool.sweep()
 	if rc := pool.cached(poolKey); rc != nil {
 		t.Fatal("pooled connection was not reaped after RoomWatch ended")
@@ -539,6 +549,7 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 // stream end (exit status 0) while ctx is still live returns io.ErrUnexpectedEOF
 // so callers know to reconnect rather than treating it as a silent success.
 func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
+	t.Parallel()
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -596,8 +607,7 @@ func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
 		}
 	}()
 
-	pool := &RelayPool{}
-	t.Cleanup(pool.Reset)
+	pool := newTestPool(t)
 
 	var lines []string
 	err = RoomWatch(t.Context(), RelayClientConfig{
@@ -622,6 +632,7 @@ func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
 // pooled connection) interrupts RoomWatch immediately instead of lingering for
 // the transport timeout, without closing or poisoning the cached connection.
 func TestRoomWatchCancelDuringSessionSetup(t *testing.T) {
+	t.Parallel()
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -657,8 +668,7 @@ func TestRoomWatchCancelDuringSessionSetup(t *testing.T) {
 		}
 	}()
 
-	pool := &RelayPool{}
-	t.Cleanup(pool.Reset)
+	pool := newTestPool(t)
 
 	cfg := RelayClientConfig{
 		Relay:   ln.Addr().String(),
@@ -711,6 +721,7 @@ func TestRoomWatchCancelDuringSessionSetup(t *testing.T) {
 // late-arriving abandoned session is closed cleanly, and the pooled entry stays
 // live.
 func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
+	t.Parallel()
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -815,8 +826,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 		}
 	}()
 
-	pool := &RelayPool{}
-	t.Cleanup(pool.Reset)
+	pool := newTestPool(t)
 	signer := testSigner(t)
 	cfg := RelayClientConfig{
 		Relay:   ln.Addr().String(),
@@ -956,13 +966,11 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 }
 
 // TestRoomWatchSetupTimeoutDropsStalledConn verifies that when NewSession
-// stalls past roomWatchSetupTimeout with a live ctx, RoomWatch drops the
+// stalls past watchSetupTimeout with a live ctx, RoomWatch drops the
 // stalled connection via pool.drop (never leaving a closed entry poisoned in
 // pool.entries) and retries once on a fresh connection.
 func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
-	orig := roomWatchSetupTimeout
-	roomWatchSetupTimeout = 80 * time.Millisecond
-	t.Cleanup(func() { roomWatchSetupTimeout = orig })
+	t.Parallel()
 
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -973,6 +981,9 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 
 	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
 	srvCfg.AddHostKey(hostSigner)
+
+	testDone := make(chan struct{})
+	t.Cleanup(func() { close(testDone) })
 
 	var connNum atomic.Int32
 	go func() {
@@ -1008,7 +1019,7 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 							}
 							_ = r.Reply(true, nil)
 							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-							_, _ = io.Copy(io.Discard, ch)
+							<-testDone
 							return
 						}
 					}()
@@ -1017,8 +1028,8 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 		}
 	}()
 
-	pool := &RelayPool{}
-	t.Cleanup(pool.Reset)
+	pool := &RelayPool{watchSetupTimeout: 80 * time.Millisecond}
+	t.Cleanup(func() { _ = pool.Close() })
 	cfg := RelayClientConfig{
 		Relay:   ln.Addr().String(),
 		User:    "tunn",
@@ -1072,6 +1083,7 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 // sess.Start("info --json --watch") is in flight returns context.Canceled (not
 // a raw SSH/EOF error) and keeps the shared pooled connection alive.
 func TestRoomWatchCancelDuringStart(t *testing.T) {
+	t.Parallel()
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1123,8 +1135,7 @@ func TestRoomWatchCancelDuringStart(t *testing.T) {
 		}
 	}()
 
-	pool := &RelayPool{}
-	t.Cleanup(pool.Reset)
+	pool := newTestPool(t)
 	cfg := RelayClientConfig{
 		Relay:   ln.Addr().String(),
 		User:    "tunn",
@@ -1168,17 +1179,19 @@ func TestRoomWatchCancelDuringStart(t *testing.T) {
 
 // TestRelayPoolDialRelaySurvivesIdleReap verifies that an active DialRelay
 // direct-tcpip stream pins its pooled relay connection against RelayPool.sweep
-// even past relayPoolIdle, and that once the stream closes, sweep reaps it.
+// even past idleTimeout, and that once the stream closes, sweep reaps it.
 func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
-	orig := relayPoolIdle
-	relayPoolIdle = 40 * time.Millisecond
-	t.Cleanup(func() { relayPoolIdle = orig })
+	t.Parallel()
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
 
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(c net.Conn) {
 		defer c.Close()
 		_, _ = io.Copy(c, c)
 	})
-	pool := &RelayPool{}
+	pool := &RelayPool{
+		idleTimeout: 5 * time.Minute,
+		now:         clock.Now,
+	}
 	t.Cleanup(func() { _ = pool.Close() })
 
 	c := NewRelayClient(RelayClientConfig{
@@ -1197,9 +1210,9 @@ func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
 		t.Fatalf("DialRelay: %v", err)
 	}
 
-	// Wait well past relayPoolIdle and run sweep: the active stream must keep
-	// the pooled connection alive.
-	time.Sleep(100 * time.Millisecond)
+	// Advance the fake clock well past idleTimeout and run sweep: the active
+	// stream must keep the pooled connection alive.
+	clock.Advance(10 * time.Minute)
 	pool.sweep()
 	if pool.cached(c.key) == nil {
 		t.Fatal("pooled connection was reaped while DialRelay stream was active")
@@ -1222,7 +1235,7 @@ func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
 	_ = stream.Close()
 
 	// Once the stream is closed and the idle window elapses, sweep reaps it.
-	time.Sleep(60 * time.Millisecond)
+	clock.Advance(6 * time.Minute)
 	pool.sweep()
 	if pool.cached(c.key) != nil {
 		t.Fatal("pooled connection was not reaped after DialRelay stream closed")
@@ -1234,6 +1247,7 @@ func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
 // key B and Reset() both complete immediately, and a dial that finishes after
 // Reset() is closed instead of being inserted into the pool.
 func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
+	t.Parallel()
 	// Stalling listener for key A: accepts TCP and never sends an SSH banner.
 	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1388,6 +1402,7 @@ func TestRelayPoolSlowDialDoesNotBlockOtherKeysOrReset(t *testing.T) {
 // in the pool, so a mismatched second pin is rejected rather than reusing the
 // first connection.
 func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	wrongPub := testSigner(t).PublicKey()
 	pool := &RelayPool{}
@@ -1431,6 +1446,7 @@ func TestRelayPoolHostKeyPinPreventsCollision(t *testing.T) {
 // idle reaper goroutine, closes all pooled connections, is idempotent, and
 // rejects subsequent get calls.
 func TestRelayPoolCloseStopsReaperAndClosesConns(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	pool := &RelayPool{}
 	c := NewRelayClient(RelayClientConfig{
@@ -1488,6 +1504,7 @@ func TestRelayPoolCloseStopsReaperAndClosesConns(t *testing.T) {
 // server's host key on both TOFU (nil HostKey) and pinned (FixedHostKey)
 // connections, and rejects a mismatched host key.
 func TestRoomInfoWithHostKey(t *testing.T) {
+	t.Parallel()
 	hostSigner := testSigner(t)
 	wantHostKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
 	wrongSigner := testSigner(t)
@@ -1609,6 +1626,7 @@ func TestRoomInfoWithHostKey(t *testing.T) {
 // callers dial a fresh relay connection, and the retired connection closes as
 // soon as its last active stream releases it.
 func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
+	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(c net.Conn) {
 		defer c.Close()
 		_, _ = io.Copy(c, c)

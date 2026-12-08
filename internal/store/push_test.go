@@ -8,6 +8,7 @@ import (
 )
 
 func TestRedisPushEndpointRegistry(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	reg, ok := s.(PushRegistry)
 	if !ok {
@@ -100,6 +101,7 @@ func TestRedisPushEndpointRegistry(t *testing.T) {
 }
 
 func TestRedisRemoveMemberCleansUpPushEndpoint(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	reg := s.(PushRegistry)
 
@@ -136,6 +138,7 @@ func TestRedisRemoveMemberCleansUpPushEndpoint(t *testing.T) {
 }
 
 func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	reg := s.(PushRegistry)
 
@@ -180,6 +183,7 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 }
 
 func TestLocalStoreHasNoPushRegistry(t *testing.T) {
+	t.Parallel()
 	s, err := Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -190,6 +194,7 @@ func TestLocalStoreHasNoPushRegistry(t *testing.T) {
 }
 
 func TestRedisPushEndpointLiveFieldsRoundTrip(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	reg := s.(PushRegistry)
 

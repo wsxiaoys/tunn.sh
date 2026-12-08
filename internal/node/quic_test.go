@@ -9,6 +9,7 @@ import (
 // The node's listener and its dial-out both use the shared QUIC windows, so a
 // high-BDP link is not throttled by either end.
 func TestQUICConfigWindows(t *testing.T) {
+	t.Parallel()
 	c := quicConfig()
 	if c.MaxIdleTimeout != netwin.QUICIdleTimeout {
 		t.Errorf("MaxIdleTimeout = %s, want %s", c.MaxIdleTimeout, netwin.QUICIdleTimeout)
@@ -46,6 +47,7 @@ func TestQUICConfigWindows(t *testing.T) {
 // flood, and unidirectional streams are disabled. It otherwise mirrors the
 // dialer's windows.
 func TestQUICListenerConfigCaps(t *testing.T) {
+	t.Parallel()
 	l := quicListenerConfig()
 	if l.MaxIncomingStreams != netwin.QUICMaxIncomingStreams {
 		t.Errorf("listener MaxIncomingStreams = %d, want %d", l.MaxIncomingStreams, netwin.QUICMaxIncomingStreams)

@@ -10,6 +10,7 @@ import (
 )
 
 func TestResolveTabTitlePipeline(t *testing.T) {
+	t.Parallel()
 	home := filepath.Join(t.TempDir(), "dev")
 	repo := filepath.Join(home, "projects", "api")
 
@@ -271,6 +272,7 @@ func TestResolveTabTitlePipeline(t *testing.T) {
 }
 
 func TestResolveTabApp(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   tabLabelInput
@@ -332,6 +334,7 @@ func TestResolveTabApp(t *testing.T) {
 }
 
 func TestRexTitleStaleness(t *testing.T) {
+	t.Parallel()
 	// Shell (pid 100) wrote the title before launching agy (pid 200) -> stale.
 	shellToAgent := rexSnapshotBlock{
 		BlockID:    "block:1",

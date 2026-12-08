@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
@@ -213,6 +214,11 @@ type directLink struct {
 	// into $state/daemon.json so `tunn status` reflects the live direct path.
 	// nil in a bare unit-test listener.
 	status *statusWriter
+
+	// subscribeNetmon overrides netmon.Subscribe for keepaliveLoop; set by Run
+	// from cfg.hooks.netmon() (or directly by tests). Nil falls back to
+	// netmon.Subscribe.
+	subscribeNetmon func(context.Context) (<-chan netmon.Change, func())
 
 	closed    chan struct{}
 	closeOnce sync.Once

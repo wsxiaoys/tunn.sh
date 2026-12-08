@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"net"
-	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -82,48 +82,55 @@ type signalFakeProxy struct {
 	lns    []net.Listener
 }
 
-// install swaps signalSpawnFn for a fake that serves one proxy per socket,
-// answering resolves from the identity captured by HOME at spawn time. allow
-// returns true when the spawning identity is permitted to reach the node.
-func (f *signalFakeProxy) install(t *testing.T, allow func(home string) bool) {
+// client returns a signalClient configured for one identity (rtDir, home,
+// sshCmd) whose spawnFn serves an in-process proxy that grants or denies
+// resolves according to allow(home).
+func (f *signalFakeProxy) client(t *testing.T, rtDir, home, sshCmd string, allow func(home string) bool) signalClient {
 	t.Helper()
-	old := signalSpawnFn
 	t.Cleanup(func() {
-		signalSpawnFn = old
 		f.mu.Lock()
 		for _, ln := range f.lns {
 			_ = ln.Close()
 		}
+		f.lns = nil
 		f.mu.Unlock()
 	})
-	signalSpawnFn = func(relay, sock string) error {
-		granted := allow(os.Getenv("HOME"))
-		ln, err := net.Listen("unix", sock)
-		if err != nil {
-			return err
-		}
-		f.mu.Lock()
-		f.spawns++
-		f.socks = append(f.socks, sock)
-		f.lns = append(f.lns, ln)
-		f.mu.Unlock()
-		upLocal, upRemote := net.Pipe()
-		go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
-		go func() {
-			br := bufio.NewReader(upRemote)
-			for {
-				var r proto.SignalReq
-				if err := proto.ReadSignalReq(br, &r); err != nil {
-					return
-				}
-				resp := proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"gpu","candidates":[],"host_key":"ssh-ed25519 AAA"}`)}
-				if !granted {
-					resp = proto.SignalResp{ID: r.ID, Error: proto.ErrDenied, Code: proto.ErrCodeDenied}
-				}
-				_ = proto.WriteSignalResp(upRemote, resp)
+	return signalClient{
+		runtimeDir: rtDir,
+		sshCmd:     strings.Fields(sshCmd),
+		home:       home,
+		hasHome:    true,
+		hasAgent:   true,
+		spawnFn: func(relay, sock string) error {
+			granted := allow(home)
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				return err
 			}
-		}()
-		return nil
+			f.mu.Lock()
+			f.spawns++
+			f.socks = append(f.socks, sock)
+			f.lns = append(f.lns, ln)
+			f.mu.Unlock()
+			upLocal, upRemote := net.Pipe()
+			t.Cleanup(func() { _ = upRemote.Close() })
+			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go func() {
+				br := bufio.NewReader(upRemote)
+				for {
+					var r proto.SignalReq
+					if err := proto.ReadSignalReq(br, &r); err != nil {
+						return
+					}
+					resp := proto.SignalResp{ID: r.ID, OK: true, Payload: []byte(`{"name":"gpu","candidates":[],"host_key":"ssh-ed25519 AAA"}`)}
+					if !granted {
+						resp = proto.SignalResp{ID: r.ID, Error: proto.ErrDenied, Code: proto.ErrCodeDenied}
+					}
+					_ = proto.WriteSignalResp(upRemote, resp)
+				}
+			}()
+			return nil
+		},
 	}
 }
 
@@ -139,25 +146,25 @@ func (f *signalFakeProxy) count() int {
 // stream and B is handed A's grant (a wrong grant — the direction that matters).
 // After the fix B has its own proxy and is denied.
 func TestSignalProxyPerIdentity(t *testing.T) {
-	shortRuntimeDir(t)
-	t.Setenv("TUNN_SSH_443", "off")
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigrt")
 
 	const homeA, homeB = "/tmp/identA", "/tmp/identB"
 	fake := &signalFakeProxy{}
-	fake.install(t, func(home string) bool { return home == homeA })
+	allow := func(home string) bool { return home == homeA }
+	sigA := fake.client(t, rtDir, homeA, "ssh -i /tmp/identA/key", allow)
+	sigB := fake.client(t, rtDir, homeB, "ssh -i /tmp/identB/key", allow)
 
 	relay := "tunn.sh"
 
 	// Identity A dials: its proxy grants the resolve.
-	setIdentity(t, homeA, "ssh -i /tmp/identA/key")
-	if resp, err := signalRequest(context.Background(), relay, proto.SignalOpResolve, "gpu", nil); err != nil || !resp.OK {
+	if resp, err := sigA.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil); err != nil || !resp.OK {
 		t.Fatalf("identity A resolve: %+v, err=%v; want granted", resp, err)
 	}
 
 	// Identity B dials the same relay: it must get B's own answer (denied), not
 	// borrow A's grant.
-	setIdentity(t, homeB, "ssh -i /tmp/identB/key")
-	resp, err := signalRequest(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+	resp, err := sigB.request(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
 	if err != nil {
 		t.Fatalf("identity B resolve: %v", err)
 	}
@@ -178,15 +185,14 @@ func TestSignalProxyPerIdentity(t *testing.T) {
 // one identity dialing twice reuses a single warm proxy and stream — it does not
 // pay a fresh spawn (and handshake) per op.
 func TestSignalProxyReuseSameIdentity(t *testing.T) {
-	shortRuntimeDir(t)
-	t.Setenv("TUNN_SSH_443", "off")
+	t.Parallel()
+	rtDir := shortTempDir(t, "sigrt")
 
 	fake := &signalFakeProxy{}
-	fake.install(t, func(string) bool { return true })
+	sig := fake.client(t, rtDir, "/tmp/identA", "ssh -i /tmp/identA/key", func(string) bool { return true })
 
-	setIdentity(t, "/tmp/identA", "ssh -i /tmp/identA/key")
 	for i := 0; i < 3; i++ {
-		resp, err := signalRequest(context.Background(), "tunn.sh", proto.SignalOpResolve, "gpu", nil)
+		resp, err := sig.request(context.Background(), "tunn.sh", proto.SignalOpResolve, "gpu", nil)
 		if err != nil || !resp.OK {
 			t.Fatalf("resolve %d: %+v, err=%v", i, resp, err)
 		}

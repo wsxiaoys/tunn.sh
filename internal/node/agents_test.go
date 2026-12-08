@@ -111,6 +111,7 @@ func openTestBlob(t *testing.T, blob *proto.AgentsBlob, hostPub ed25519.PublicKe
 }
 
 func TestAgentObserverSnapshotAndSince(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
@@ -183,6 +184,7 @@ func TestAgentObserverSnapshotAndSince(t *testing.T) {
 }
 
 func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -204,7 +206,7 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 		copy(cp, current)
 		return cp, nil
 	}
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -309,7 +311,7 @@ func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
 		return now
 	}
 	withTabStatusClock(t, obs.now)
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -430,7 +432,7 @@ func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
 		return now
 	}
 	withTabStatusClock(t, obs.now)
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -504,6 +506,7 @@ func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
 }
 
 func TestSealAgentsBlobRoundTripAndDegenerateKey(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
 	const roomID = "calm-otter-42"
@@ -570,6 +573,7 @@ func TestSealAgentsBlobRoundTripAndDegenerateKey(t *testing.T) {
 }
 
 func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -598,7 +602,7 @@ func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
 		return []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}, nil
 	}
 	srv.agents = obs
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -660,6 +664,7 @@ func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
 }
 
 func TestSealAgentsBlobFitsCapAndTrimsPrefix(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	const roomID = "calm-otter-42"
 
@@ -728,6 +733,7 @@ func TestSealAgentsBlobFitsCapAndTrimsPrefix(t *testing.T) {
 }
 
 func TestSealAgentsBlobPreservesUrgentAgentsWhenTrimmingForCap(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
 	const roomID = "calm-otter-42"
@@ -838,6 +844,7 @@ func TestSealAgentsBlobPreservesUrgentAgentsWhenTrimmingForCap(t *testing.T) {
 }
 
 func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -873,7 +880,7 @@ func TestSealAgentsBlobExceedsCapWithManyRecipients(t *testing.T) {
 	obs.sample = func(context.Context) ([]Tab, error) {
 		return []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}, nil
 	}
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -1030,6 +1037,7 @@ func TestSampleMuxerTabsWorkspaceFallback(t *testing.T) {
 }
 
 func TestAgentObserverProgressDeduplication(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -1055,7 +1063,7 @@ func TestAgentObserverProgressDeduplication(t *testing.T) {
 			Status: &AgentStatus{State: "working", Msg: "Compiling", Progress: &v},
 		}}, nil
 	}
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -1106,6 +1114,7 @@ func TestAgentObserverProgressDeduplication(t *testing.T) {
 }
 
 func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
 	if err != nil {
 		t.Fatalf("read golden vectors: %v", err)
@@ -1186,6 +1195,7 @@ func TestSealAgentsBlobMatchesGoldenVectors(t *testing.T) {
 }
 
 func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -1205,7 +1215,7 @@ func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 			{ID: "p6", Title: "idle-1", Status: &AgentStatus{State: "idle"}},
 		}, nil
 	}
-	go obs.serve(ctx)
+	startObserver(t, ctx, cancel, obs)
 
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -1279,4 +1289,19 @@ func TestAgentObserverLiveCountsOptInAndToggle(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for TypeAgents after setLiveCounts(false)")
 	}
+}
+
+// startObserver runs obs.serve(ctx) in a goroutine and waits for it to exit on
+// cleanup before earlier t.Cleanup hooks (such as muxer seam restorations) run.
+func startObserver(t *testing.T, ctx context.Context, cancel context.CancelFunc, obs *agentObserver) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		obs.serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 }

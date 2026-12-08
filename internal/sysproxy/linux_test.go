@@ -17,6 +17,7 @@ func kdeEnv(extra map[string]string) func(string) string {
 
 // TestLinuxGNOMEApplyFresh configures a clean GNOME session and records state.
 func TestLinuxGNOMEApplyFresh(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	g := &fakeGSettings{mode: "none"}
 
@@ -38,6 +39,7 @@ func TestLinuxGNOMEApplyFresh(t *testing.T) {
 
 // TestLinuxGNOMEConflictManual refuses to overwrite a manual proxy.
 func TestLinuxGNOMEConflictManual(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	g := &fakeGSettings{mode: "manual", url: ""}
 
@@ -58,6 +60,7 @@ func TestLinuxGNOMEConflictManual(t *testing.T) {
 
 // TestLinuxGNOMEConflictOtherPAC refuses to clobber a different PAC.
 func TestLinuxGNOMEConflictOtherPAC(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	g := &fakeGSettings{mode: "auto", url: "http://corp.example/proxy.pac"}
 
@@ -72,6 +75,7 @@ func TestLinuxGNOMEConflictOtherPAC(t *testing.T) {
 
 // TestLinuxGNOMEIdempotent re-applies over tunn's own GNOME PAC.
 func TestLinuxGNOMEIdempotent(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	g := &fakeGSettings{mode: "auto", url: testPAC}
 
@@ -86,6 +90,7 @@ func TestLinuxGNOMEIdempotent(t *testing.T) {
 
 // TestLinuxGNOMERestore clears our own PAC and skips a repointed one.
 func TestLinuxGNOMERestore(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	writeStateFile(t, statePath, State{PACURL: testPAC, Modified: []string{gnomeProxySchema}, Backend: "gnome"})
 
@@ -118,6 +123,7 @@ func TestLinuxGNOMERestore(t *testing.T) {
 // TestLinuxKDEApplySyncsGSettings writes the Plasma config and mirrors it into
 // gsettings when the binary is present.
 func TestLinuxKDEApplySyncsGSettings(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	k := &fakeKDE{ptype: "0"}
 
@@ -147,6 +153,7 @@ func TestLinuxKDEApplySyncsGSettings(t *testing.T) {
 
 // TestLinuxKDE6SelectsTools uses the Plasma 6 binaries when the session says so.
 func TestLinuxKDE6SelectsTools(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	k := &fakeKDE{ptype: "0"}
 
@@ -169,6 +176,7 @@ func TestLinuxKDE6SelectsTools(t *testing.T) {
 
 // TestLinuxKDEConflictManualAndPAC refuses manual and other-PAC configurations.
 func TestLinuxKDEConflictManualAndPAC(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 
 	manual := &fakeKDE{ptype: "1"}
@@ -196,6 +204,7 @@ func TestLinuxKDEConflictManualAndPAC(t *testing.T) {
 // TestLinuxKDEWithoutGSettings skips the GTK/Chromium mirror when gsettings is
 // absent, still writing the Plasma config.
 func TestLinuxKDEWithoutGSettings(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	k := &fakeKDE{ptype: "0"}
 
@@ -212,6 +221,7 @@ func TestLinuxKDEWithoutGSettings(t *testing.T) {
 
 // TestLinuxKDERestore clears our own Plasma PAC and skips a repointed one.
 func TestLinuxKDERestore(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	writeStateFile(t, statePath, State{PACURL: testPAC, Modified: []string{kdeCfg}, Backend: "kde5"})
 
@@ -247,6 +257,7 @@ func TestLinuxKDERestore(t *testing.T) {
 // TestLinuxUnsupportedDesktop reports Unsupported, without error, for a desktop
 // with no PAC backend (standalone WM / headless).
 func TestLinuxUnsupportedDesktop(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	for _, desktop := range []string{"", "sway", "i3", "Hyprland"} {
 		g := &fakeGSettings{mode: "none"}

@@ -30,6 +30,7 @@ func sameTab(a, b Tab) bool {
 }
 
 func TestNestingEnv(t *testing.T) {
+	t.Parallel()
 	drop := []string{"TUNN_SSH", "TUNN_CACHE", "TERM",
 		"HERDR_SOCKET_PATH", "HERDR_ANYTHING",
 		"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"}
@@ -53,6 +54,7 @@ func TestNestingEnv(t *testing.T) {
 // neither detected nor offered as a --shell choice. The name is spelled in
 // two pieces so this file does not carry the literal the node no longer has.
 func TestMuxersDropScreen(t *testing.T) {
+	t.Parallel()
 	const dropped = "scr" + "een"
 	for _, m := range muxers {
 		if m.Name() == dropped || ProgramName(m.AttachCmd()) == dropped {
@@ -66,6 +68,7 @@ func TestMuxersDropScreen(t *testing.T) {
 // implement it; zellij (`attach -c`) and herdr already create on attach and
 // must NOT implement it.
 func TestAttachUnitEnsurerRegistry(t *testing.T) {
+	t.Parallel()
 	want := map[string]bool{
 		"hc":     true,
 		"tuios":  true,
@@ -98,6 +101,7 @@ func TestAttachUnitEnsurerRegistry(t *testing.T) {
 // ProtoSource: rex and hc open in-process framed streams; herdr/zellij/tuios
 // exec their interactive TUI clients on a PTY.
 func TestProtoSourceRegistry(t *testing.T) {
+	t.Parallel()
 	want := map[string]bool{
 		"hc":     true,
 		"rex":    true,
@@ -131,6 +135,7 @@ func TestProtoSourceRegistry(t *testing.T) {
 // surviving unit when the attached one closes; herdr/zellij/tuios manage focus
 // inside their TUI.
 func TestUnitFallbackerRegistry(t *testing.T) {
+	t.Parallel()
 	want := map[string]bool{
 		"hc":     true,
 		"herdr":  false,
@@ -160,6 +165,7 @@ func TestUnitFallbackerRegistry(t *testing.T) {
 }
 
 func TestNeighbourUnit(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		ids    []string
@@ -244,6 +250,7 @@ func TestMuxerCwdMuxerFailureFallsThrough(t *testing.T) {
 }
 
 func TestHerdrPaneCwd(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	out := []byte(`{"id":"cli:pane:current","result":{"pane":{"cwd":"/nope","foreground_cwd":` +
 		strconv.Quote(work) + `,"focused":true},"type":"pane_current"}}`)
@@ -256,6 +263,7 @@ func TestHerdrPaneCwd(t *testing.T) {
 }
 
 func TestZellijPaneCwd(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	other := t.TempDir()
 	out := []byte(`{"panes":[{"is_focused":false,"pane_cwd":` + strconv.Quote(other) +
@@ -281,6 +289,7 @@ func withRunLog(t *testing.T, fn func(name string, args []string) ([]byte, error
 }
 
 func TestHerdrTabsParse(t *testing.T) {
+	t.Parallel()
 	out := []byte(`{"result":{"tabs":[` +
 		`{"tab_id":"w1:t1","workspace_id":"w1","number":1,"label":"agents","focused":true,"pane_count":1},` +
 		`{"tab_id":"w1:t2","workspace_id":"w1","number":2,"label":"logs","focused":false,"pane_count":1}]}}`)
@@ -334,6 +343,7 @@ func TestHerdrTabs(t *testing.T) {
 // `herdr workspace list`, a workspace herdr reports without a label leaves
 // the tab's label empty, and an unparseable listing is not an error.
 func TestHerdrWorkspaceLabels(t *testing.T) {
+	t.Parallel()
 	labels := herdrWorkspacesParse([]byte(`{"result":{"workspaces":[` +
 		`{"workspace_id":"w1","label":"backend"},` +
 		`{"workspace_id":"w2","label":""},` +
@@ -453,6 +463,7 @@ func TestNewTabHarness(t *testing.T) {
 // TestNormalizeHarness pins the muxer-label → canonical-vocabulary mapping,
 // including Antigravity, whose label may be the product name or the launcher.
 func TestNormalizeHarness(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"claude":          harnessClaude,
 		"claude-code":     harnessClaude,
@@ -477,6 +488,7 @@ func TestNormalizeHarness(t *testing.T) {
 }
 
 func TestZellijTabsParse(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	// A bare array (current zellij): panes of two tabs, the focused one in the
 	// second; tab order follows first sighting, panes collapse into one tab.
@@ -558,6 +570,7 @@ func TestMuxerTabActionErrors(t *testing.T) {
 // a herdr tab carries its workspace_label, an unlabelled tab omits it, and a
 // tab action request reads harness off both control channels.
 func TestTabWireFields(t *testing.T) {
+	t.Parallel()
 	b, err := json.Marshal(Tab{ID: "w1F:t1", Title: "agents", Workspace: "w1F", WorkspaceLabel: "backend", Active: true})
 	if err != nil {
 		t.Fatal(err)
@@ -605,6 +618,7 @@ func keys(m map[string]json.RawMessage) []string {
 // seen in: a nested status object, flat fields, a bare agent_status string,
 // and per-pane records nested in the tab (rolled up by priority).
 func TestHerdrTabStatusParse(t *testing.T) {
+	t.Parallel()
 	out := []byte(`{"result":{"tabs":[` +
 		// Nested status object on the tab.
 		`{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true,` +
@@ -650,6 +664,7 @@ func TestHerdrTabStatusParse(t *testing.T) {
 // TestHerdrStatusTolerantShapes: an unknown state, or an unknown agent_status,
 // yields no status rather than a guessed one.
 func TestHerdrStatusTolerantShapes(t *testing.T) {
+	t.Parallel()
 	out := []byte(`{"result":{"tabs":[` +
 		`{"tab_id":"w1:t1","label":"unknown","agent_status":"unknown"},` +
 		`{"tab_id":"w1:t2","label":"bogus","status":{"state":"thinking"}},` +
@@ -722,6 +737,7 @@ func TestHerdrPaneListStatus(t *testing.T) {
 // TestZellijTabStatusParse rolls a tab's panes up by priority, and reports no
 // status when the zellij version exposes none.
 func TestZellijTabStatusParse(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	out := []byte(`[` +
 		`{"tab_id":0,"tab_name":"Tab #1","is_focused":false,"pane_cwd":"/nope",` +
@@ -757,6 +773,7 @@ func TestZellijTabStatusParse(t *testing.T) {
 // ── Zellij 0.46+ alignment & session targeting ───────────────────────────────
 
 func TestZellijSession(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"zellij attach -c tunn":                 "tunn",
 		"zellij attach tunn":                    "tunn",
@@ -822,6 +839,7 @@ func TestZellijSessionPropagation(t *testing.T) {
 // entries roll up by priority, and harness detection uses program_status[].app
 // first, falling back to pane_command when no PID is reported.
 func TestZellij046Fixture(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	pluginDir := t.TempDir()
 	out := []byte(`[
@@ -917,6 +935,7 @@ func TestZellij046Fixture(t *testing.T) {
 }
 
 func TestZellijTabsPaneCwd(t *testing.T) {
+	t.Parallel()
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	dirC := t.TempDir()
@@ -1249,6 +1268,7 @@ func TestHerdrCwdLabelAndApp(t *testing.T) {
 }
 
 func TestTildePath(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		dir  string
 		home string

@@ -144,6 +144,7 @@ func quicSSH(t *testing.T, conn *quic.Conn, hostPub ssh.PublicKey, key ssh.Signe
 // caller pins the node's cert, an authorized key is served and a stranger is
 // not.
 func TestDirectQUICSSHSession(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), `printf ok`)
 	good := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
@@ -179,6 +180,7 @@ func TestDirectQUICSSHSession(t *testing.T) {
 
 // An unknown or empty punch token is refused during the TLS handshake.
 func TestDirectQUICRejectsBadToken(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	for _, tok := range []string{"", "not-a-recorded-token"} {
@@ -191,6 +193,7 @@ func TestDirectQUICRejectsBadToken(t *testing.T) {
 // A direct session is revoked on the node: setKeys closes an active QUIC SSH
 // connection whose caller key is no longer authorized.
 func TestDirectQUICRevocation(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
@@ -218,6 +221,7 @@ func TestDirectQUICRevocation(t *testing.T) {
 // The QUIC server certificate carries the node's ed25519 host key, so a caller
 // can pin it against the host_key learned over the relay.
 func TestSelfSignedCertMatchesHostKey(t *testing.T) {
+	t.Parallel()
 	priv := hostKey(t)
 	cert, err := selfSignedCert(priv)
 	if err != nil {
@@ -236,6 +240,7 @@ func TestSelfSignedCertMatchesHostKey(t *testing.T) {
 // servePunch records the token, answers with the host key and candidates, and
 // sprays a UDP ping at the caller's candidate that the caller can answer.
 func TestPunchReplyAndSpray(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -285,6 +290,7 @@ func TestPunchReplyAndSpray(t *testing.T) {
 // goroutine runs, so a probe answered the instant after startSpray is honored
 // and the spray stops cleanly instead of living out its full window.
 func TestStartSprayEarlySignalStops(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -311,6 +317,7 @@ func TestStartSprayEarlySignalStops(t *testing.T) {
 // channel is deregistered far sooner than punchSprayDuration (1.5s), so no
 // spray goroutine lingers.
 func TestServePunchWriteErrorCancelsSpray(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -336,6 +343,7 @@ func TestServePunchWriteErrorCancelsSpray(t *testing.T) {
 // probes land well within 150ms, which the previous 100ms ticker could not do
 // (its third probe would not arrive until ~200ms).
 func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -379,20 +387,14 @@ func sprayRegistered(d *directLink, token string) bool {
 // channel, failing if it is still registered after within.
 func waitSprayGone(t *testing.T, d *directLink, token string, within time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(within)
-	for {
-		if !sprayRegistered(d, token) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("spray for token %q still registered after %v", token, within)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, within, "spray for token "+token+" to deregister", func() bool {
+		return !sprayRegistered(d, token)
+	})
 }
 
 // An empty token gets an explicit refusal rather than a link.
 func TestPunchEmptyTokenRefused(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	startDirect2(t, srv, StunConfig{Primary: "off"})
 	resp := punch(t, srv, proto.PunchReq{Token: ""})
@@ -404,6 +406,7 @@ func TestPunchEmptyTokenRefused(t *testing.T) {
 // A change to the srflx candidate pushes a "candidates" control message over
 // the active control stream, and an unchanged one does not.
 func TestCandidatesRefresh(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -452,6 +455,7 @@ func TestCandidatesRefresh(t *testing.T) {
 // A STUN-disabled listener reports NATDisabled from the start (before any
 // gather), and a STUN-driven NAT change counts as a publish-worthy change.
 func TestNATClass(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if got := dl.natClass(); got != stun.NATDisabled {
@@ -471,6 +475,7 @@ func TestNATClass(t *testing.T) {
 // The STUN client view of the shared socket gets its Binding responses: a Bind
 // through the demux learns the socket's own mapped address.
 func TestStunBindThroughDemux(t *testing.T) {
+	t.Parallel()
 	stunPC, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -497,6 +502,7 @@ func TestStunBindThroughDemux(t *testing.T) {
 // srflxCandidate drops a symmetric NAT and a non-public mapping, and keeps a
 // public one.
 func TestSrflxCandidate(t *testing.T) {
+	t.Parallel()
 	public := netip.MustParseAddrPort("203.0.113.7:40000")
 	private := netip.MustParseAddrPort("192.168.1.5:40000")
 
@@ -516,6 +522,7 @@ func TestSrflxCandidate(t *testing.T) {
 // the STUN client view, a punch probe to the probe handler, and anything else
 // (which quic.Transport would itself have decoded as QUIC) is ignored.
 func TestClassifyNonQUIC(t *testing.T) {
+	t.Parallel()
 	stunReq := stun.EncodeBindingRequest([12]byte{1, 2, 3})
 	if got := classifyNonQUIC(stunReq); got != packetSTUN {
 		t.Errorf("STUN request classified as %d, want packetSTUN", got)
@@ -538,6 +545,7 @@ func TestClassifyNonQUIC(t *testing.T) {
 // stunKeepalive tick (25s): the LAN host candidates are what a subnet move
 // changes, and they must reach the caller at once.
 func TestNetmonPublishesCandidates(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
 	if dl == nil {
@@ -546,10 +554,9 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 	defer dl.Close()
 
 	changes := make(chan netmon.Change, 1)
-	restore := swapSubscribeNetmon(func(context.Context) (<-chan netmon.Change, func()) {
+	dl.subscribeNetmon = func(context.Context) (<-chan netmon.Change, func()) {
 		return changes, func() {}
-	})
-	defer restore()
+	}
 
 	nodeSide, peerSide := net.Pipe()
 	dl.setControl(proto.NewConn(nodeSide))
@@ -586,6 +593,7 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 
 // The punch token table admits a token once, expires it, and stays bounded.
 func TestTokenTable(t *testing.T) {
+	t.Parallel()
 	tt := newTokenTable(80*time.Millisecond, 2)
 	tt.add("a")
 	if !tt.valid("a") {
@@ -614,10 +622,12 @@ func TestTokenTable(t *testing.T) {
 	}
 
 	tt.add("exp")
-	time.Sleep(120 * time.Millisecond)
-	if tt.valid("exp") {
-		t.Fatal("an expired token must not be valid")
+	if !tt.valid("exp") {
+		t.Fatal("freshly added token should be valid")
 	}
+	eventually(t, 2*time.Second, "token to expire", func() bool {
+		return !tt.valid("exp")
+	})
 }
 
 func containsCandidate(list []proto.Candidate, want proto.Candidate) bool {
@@ -632,6 +642,7 @@ func containsCandidate(list []proto.Candidate, want proto.Candidate) bool {
 // candidates carry the listener's port and only addresses a peer could dial,
 // re-enumerated from the host's interfaces; a nil listener reports none.
 func TestDirectCandidates(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	for _, c := range dl.candidates() {

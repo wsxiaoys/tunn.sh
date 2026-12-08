@@ -12,6 +12,7 @@ import (
 // The daemon's state-dir file set shares one prefix — daemon.pid, daemon.log,
 // daemon.json — so the runtime status file is $state/daemon.json.
 func TestStatusFilePathName(t *testing.T) {
+	t.Parallel()
 	if got, want := statusFilePath("/state"), filepath.Join("/state", "daemon.json"); got != want {
 		t.Fatalf("statusFilePath = %q, want %q", got, want)
 	}
@@ -20,6 +21,7 @@ func TestStatusFilePathName(t *testing.T) {
 // A write lands on daemon.json itself, and nothing else is left in the state
 // dir beside it.
 func TestStatusWriterFileName(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	w := newStatusWriter(dir)
 	w.connected(liveStatus{Node: "n"})
@@ -55,6 +57,7 @@ func readStatusFile(t *testing.T, dir string) liveStatus {
 
 // connected() records a full live status and clears the reconnect error fields.
 func TestStatusWriterConnected(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	w := newStatusWriter(dir)
 	since := time.Now().Add(-2 * time.Hour)
@@ -100,6 +103,7 @@ func TestStatusWriterConnected(t *testing.T) {
 // reconnecting() records the failure and, being built from a fresh struct,
 // clears the previous connection's identity and direct fields.
 func TestStatusWriterReconnecting(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	w := newStatusWriter(dir)
 	w.connected(liveStatus{Room: "r", Node: "n", Relay: "tunn.sh", Transport: ":22", NAT: "cone", DirectPort: 1})
@@ -125,6 +129,7 @@ func TestStatusWriterReconnecting(t *testing.T) {
 // updateDirect only refreshes the direct fields while a connection is recorded,
 // and only when something actually changed.
 func TestStatusWriterUpdateDirect(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	w := newStatusWriter(dir)
 
@@ -152,6 +157,7 @@ func TestStatusWriterUpdateDirect(t *testing.T) {
 
 // remove() deletes the file, and readLiveStatus reports absence cleanly.
 func TestStatusWriterRemove(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	w := newStatusWriter(dir)
 	w.connected(liveStatus{Node: "n"})

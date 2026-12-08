@@ -10,6 +10,7 @@ import (
 )
 
 func TestInviteTakenKeyErrorCopy(t *testing.T) {
+	t.Parallel()
 	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
 	if err != nil {
 		t.Fatal(err)

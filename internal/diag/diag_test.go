@@ -37,6 +37,7 @@ func serve(t *testing.T) *Conn {
 
 // Ping echoes the payload back and returns a plausible round-trip time.
 func TestPingEcho(t *testing.T) {
+	t.Parallel()
 	c := serve(t)
 	for _, size := range []int{0, 1, 1000, MaxPayload - 4} {
 		payload := make([]byte, size)
@@ -55,6 +56,7 @@ func TestPingEcho(t *testing.T) {
 
 // An over-large ping payload is refused without hitting the wire.
 func TestPingPayloadTooLarge(t *testing.T) {
+	t.Parallel()
 	c := serve(t)
 	if _, err := c.Ping(make([]byte, MaxPayload)); err == nil {
 		t.Fatal("a payload over the frame cap was accepted")
@@ -64,6 +66,7 @@ func TestPingPayloadTooLarge(t *testing.T) {
 // A bandwidth upload streams bytes and the node reports a positive count and
 // duration; the phase is bounded by the requested length.
 func TestBwUp(t *testing.T) {
+	t.Parallel()
 	c := serve(t)
 	res, err := c.BwUp(80 * time.Millisecond)
 	if err != nil {
@@ -82,6 +85,7 @@ func TestBwUp(t *testing.T) {
 
 // A bandwidth download streams zero-filled chunks and the caller counts them.
 func TestBwDown(t *testing.T) {
+	t.Parallel()
 	c := serve(t)
 	res, err := c.BwDown(80 * time.Millisecond)
 	if err != nil {
@@ -98,6 +102,7 @@ func TestBwDown(t *testing.T) {
 // Bye ends the session cleanly: the node's handler returns and the stream is
 // usable only until then.
 func TestBye(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +143,7 @@ func TestBye(t *testing.T) {
 
 // A closing caller ends the handler with a clean EOF, not a hang.
 func TestCallerCloseEndsServe(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +181,7 @@ func TestCallerCloseEndsServe(t *testing.T) {
 // phaseDuration enforces the caps: a request over MaxPhase is clamped, a
 // zero/absent request falls back to DefaultPhase, and a small one is honored.
 func TestPhaseDuration(t *testing.T) {
+	t.Parallel()
 	if got := phaseDuration(nil); got != DefaultPhase {
 		t.Errorf("no arg = %v, want %v", got, DefaultPhase)
 	}
@@ -193,6 +200,7 @@ func TestPhaseDuration(t *testing.T) {
 // An unknown frame fails the handler rather than being ignored, so a desynced
 // stream is not mistaken for a live session.
 func TestServeRejectsUnknownFrame(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -228,6 +236,7 @@ func TestServeRejectsUnknownFrame(t *testing.T) {
 
 // A frame that claims to be over the payload cap is rejected before allocating.
 func TestReadFrameCap(t *testing.T) {
+	t.Parallel()
 	buf := []byte{'d', 0x7f, 0xff, 0xff, 0xff} // length = 2^31-1
 	if _, _, err := readFrame(newByteReader(buf)); err == nil {
 		t.Fatal("an over-cap frame length was accepted")
@@ -236,6 +245,7 @@ func TestReadFrameCap(t *testing.T) {
 
 // Summarize reports min/avg/p95 and the loss count without mutating its input.
 func TestSummarize(t *testing.T) {
+	t.Parallel()
 	rtts := []time.Duration{10, 30, 20, 40, 50} // ms-ish
 	s := Summarize(rtts, 2)
 	if s.Count != 5 || s.Lost != 2 {

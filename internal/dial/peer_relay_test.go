@@ -84,6 +84,7 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 // (the signaling answers !OK) must not spend the peer-relay window — the
 // central relay starts at once (the 1-RTT fast-fail).
 func TestRaceFallsToRelayWithoutPeerRelays(t *testing.T) {
+	t.Parallel()
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay available"}}
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond}, tr)
 	relayCh := make(chan struct{}, 1)
@@ -132,6 +133,7 @@ func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
 // leg never answers (an unreachable candidate), the central relay waits out the
 // peer-relay window first.
 func TestRaceHoldsWindowWhenRelayOffered(t *testing.T) {
+	t.Parallel()
 	off := proto.RelayOffer{
 		Name:       "r1",
 		HostKey:    authKeyLine(t, testHostKey(t)),
@@ -158,6 +160,7 @@ func TestRaceHoldsWindowWhenRelayOffered(t *testing.T) {
 // TestRaceDelaysSignalingAnswerStillFalls: when the signaling is slower than the
 // window, the stage gives up and the central relay starts.
 func TestRaceDelaysSignalingAnswerStillFalls(t *testing.T) {
+	t.Parallel()
 	tr := &prTransport{delay: time.Second, resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{Name: "r", Token: "t"}}}}
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 10 * time.Millisecond, PeerRelayWindow: 200 * time.Millisecond}, tr)
 	relayCh := make(chan struct{}, 1)
@@ -174,6 +177,7 @@ func TestRaceDelaysSignalingAnswerStillFalls(t *testing.T) {
 // TestRunPeerRelayWins: an in-room relay that answers the caller's leg wins the
 // race over the central relay, and the bytes flow through it (echo end to end).
 func TestRunPeerRelayWins(t *testing.T) {
+	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
 	off := proto.RelayOffer{
 		Name:       "r1",
@@ -188,7 +192,7 @@ func TestRunPeerRelayWins(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-		StunPrimary: "off", Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
+		CacheDir: t.TempDir(), StunPrimary: "off", Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 		RelayTransport: tr,
 		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
@@ -205,6 +209,7 @@ func TestRunPeerRelayWins(t *testing.T) {
 // TestRunPeerRelayTop2Racing: the top relays are dialed in parallel and the
 // first reachable one wins even when an earlier offer is dead.
 func TestRunPeerRelayTop2Racing(t *testing.T) {
+	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokB", echoBackend)
 	dead := proto.RelayOffer{
 		Name:       "dead",
@@ -225,7 +230,7 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
-		StunPrimary: "off", Stdin: strings.NewReader("two\n"), Stdout: &out, Log: io.Discard,
+		CacheDir: t.TempDir(), StunPrimary: "off", Stdin: strings.NewReader("two\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
 		RelayTransport: tr,
 		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
@@ -245,6 +250,7 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 // peer with no LAN candidate and no srflx (the symmetric-NAT case) skips both
 // waits, but the signaling must already be in flight either way.
 func TestRaceSignalsPeerRelayImmediately(t *testing.T) {
+	t.Parallel()
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay available"}}
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 2 * time.Second, WanWindow: 2 * time.Second}, tr)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
@@ -254,14 +260,10 @@ func TestRaceSignalsPeerRelayImmediately(t *testing.T) {
 	start := time.Now()
 	go func() { _, _ = r.race(ctx, peer{}) }()
 
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for tr.calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if tr.calls.Load() == 0 {
-		t.Fatal("the peer-relay signaling never fired")
-	}
-	if d := time.Since(start); d > 300*time.Millisecond {
+	eventually(t, time.Second, "peer-relay signaling to fire", func() bool {
+		return tr.calls.Load() > 0
+	})
+	if d := time.Since(start); d > 500*time.Millisecond {
 		t.Errorf("peer-relay signaling fired after %s; want it immediate, before the 2s head start/window", d)
 	}
 }
@@ -272,6 +274,7 @@ func TestRaceSignalsPeerRelayImmediately(t *testing.T) {
 // advertises no public IP) — so an unreachable cone-NAT relay fails fast rather
 // than stalling ~4.4s.
 func TestPeerRelayTargetTimeoutFastFail(t *testing.T) {
+	t.Parallel()
 	far := proto.Candidate{Type: "srflx", Host: "198.51.100.7", Port: 9}
 	coneR := []proto.Candidate{far} // R advertises no host candidate
 	callerSrflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.1", Port: 1}
@@ -302,6 +305,7 @@ func TestPeerRelayTargetTimeoutFastFail(t *testing.T) {
 // routePeer gives up at once (the srflx dial is skipped) instead of stalling the
 // full candidate timeout.
 func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{
 		Name:       "coneR",
 		HostKey:    testHostKeyLine(t),

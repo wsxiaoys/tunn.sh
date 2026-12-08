@@ -133,6 +133,7 @@ func verifyRS256JWT(t *testing.T, tok string, pub *rsa.PublicKey, wantEmail, wan
 }
 
 func TestFCMPush200DataOnlyPayloadAndOAuthJWT(t *testing.T) {
+	t.Parallel()
 	key, pemStr := newTestRSAKeyPKCS8(t)
 	clientEmail := "fcm-sender@tunn-prod.iam.gserviceaccount.com"
 
@@ -274,6 +275,7 @@ func TestFCMPush200DataOnlyPayloadAndOAuthJWT(t *testing.T) {
 }
 
 func TestFCMOAuthCachingAnd401Invalidation(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestRSAKeyPKCS1(t) // also exercises PKCS#1 private key parsing
 	saJSON := makeServiceAccountJSON(t, "proj-cache", "svc@proj-cache.iam.gserviceaccount.com", pemStr, "")
 
@@ -418,6 +420,7 @@ func TestNewFCMFromEnv(t *testing.T) {
 }
 
 func TestFCMNoPlaintextLeakInRequest(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestRSAKeyPKCS8(t)
 	saJSON := makeServiceAccountJSON(t, "tunn-prod", "svc@tunn-prod.iam.gserviceaccount.com", pemStr, "")
 
@@ -508,6 +511,7 @@ func TestFCMNoPlaintextLeakInRequest(t *testing.T) {
 }
 
 func TestFCMErrorMappingAndSenderPruning(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestRSAKeyPKCS8(t)
 	saJSON := makeServiceAccountJSON(t, "tunn-prod", "svc@tunn-prod.iam.gserviceaccount.com", pemStr, "")
 
@@ -713,6 +717,7 @@ func (r *recordingProvider) PushLive(_ context.Context, ep Endpoint, _ LiveSumma
 }
 
 func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestRSAKeyPKCS8(t)
 	saJSON := makeServiceAccountJSON(t, "tunn-prod", "fcm-sender@tunn-prod.iam.gserviceaccount.com", pemStr, "")
 
@@ -844,6 +849,7 @@ func TestFCMDismiss200DataOnlyPayloadAndCollapseKey(t *testing.T) {
 }
 
 func TestFCMDismissUnregisteredPrunesViaSender(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestRSAKeyPKCS8(t)
 	saJSON := makeServiceAccountJSON(t, "tunn-prod", "svc@tunn-prod.iam.gserviceaccount.com", pemStr, "")
 
@@ -962,6 +968,7 @@ func TestFCMDismissUnregisteredPrunesViaSender(t *testing.T) {
 }
 
 func TestRouterDispatchAndMissingPlatform(t *testing.T) {
+	t.Parallel()
 	iosProv := &recordingProvider{}
 	androidProv := &recordingProvider{}
 	router := NewRouter(map[string]Provider{
@@ -1117,6 +1124,7 @@ func TestNewFromEnvCombinations(t *testing.T) {
 }
 
 func TestFCMPushLivePayloadAndRouterDispatch(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestRSAKeyPKCS8(t)
 	saJSON := makeServiceAccountJSON(t, "tunn-prod", "fcm-sender@tunn-prod.iam.gserviceaccount.com", pemStr, "")
 	now := time.Unix(1770000123, 0).UTC()

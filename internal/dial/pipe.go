@@ -277,10 +277,11 @@ func (p *quicPipe) Close() error {
 // explicit os.Pipe read end (not cmd.StdoutPipe) so the child's reaper never
 // closes it, and Close closes it here.
 type relayPipe struct {
-	br   *bufio.Reader
-	w    io.WriteCloser
-	rd   io.ReadCloser
-	proc *process
+	br     *bufio.Reader
+	w      io.WriteCloser
+	rd     io.ReadCloser
+	proc   *process
+	waited <-chan struct{}
 }
 
 func (p *relayPipe) Read(b []byte) (int, error)  { return p.br.Read(b) }

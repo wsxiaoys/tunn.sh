@@ -22,6 +22,7 @@ import (
 )
 
 func TestWriteInfo(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
@@ -67,6 +68,7 @@ mac   offline
 // The node note is an extra column: online rows show platform + note
 // + command, offline rows show offline + note.
 func TestWriteInfoNotes(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	gpu := store.Member{Name: "gpu-1", Key: "g", Access: store.Access{Node: true}, Note: "gpu: training"}
@@ -90,6 +92,7 @@ mac     offline       laptop: light work
 // A note longer than the inline column moves onto its own wrapped line, so
 // the ssh command keeps its place on the node's line.
 func TestWriteInfoLongNoteWraps(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true},
@@ -111,6 +114,7 @@ tinybox   linux/amd64   ssh tinybox.tunn
 
 // A note up to store.MaxNote (240) is shown in full, wrapped under its node.
 func TestWriteInfoMaxLengthNote(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	note := strings.Repeat("x", store.MaxNote)
@@ -147,6 +151,7 @@ func (f *fakeSession) Stderr() io.ReadWriter       { return &f.err }
 // tunn dial agent), the ProxyJump block with --dial=false, and rejects an
 // unknown flag or a stray argument with a usage error on exit 2.
 func TestCmdSSHConfig(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	fake := &fakeSession{}
 	if code := s.cmdSSHConfig(fake, nil); code != 0 {
@@ -213,6 +218,7 @@ func TestCmdSSHConfig(t *testing.T) {
 // set as one JSON object, online nodes carrying platform and host key, and the
 // full note. A caller with no reachable node prints an empty list, never null.
 func TestWriteInfoJSON(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
@@ -256,6 +262,7 @@ func TestWriteInfoJSON(t *testing.T) {
 // A node that reported no NAT classification omits the field entirely, so an
 // older node's info line is unchanged.
 func TestWriteInfoJSONOmitsEmptyNAT(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
@@ -274,6 +281,7 @@ func TestWriteInfoJSONOmitsEmptyNAT(t *testing.T) {
 // A node that advertised no shell omits the field entirely, so a plain shell
 // carries no multiplexer key and no stray JSON key.
 func TestWriteInfoJSONOmitsEmptyShell(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
@@ -292,6 +300,7 @@ func TestWriteInfoJSONOmitsEmptyShell(t *testing.T) {
 // A note up to store.MaxNote is shown in full in JSON — the plain table wraps
 // it, the JSON never truncates it.
 func TestWriteInfoJSONFullNote(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	note := strings.Repeat("x", store.MaxNote)
@@ -317,6 +326,7 @@ func TestWriteInfoJSONFullNote(t *testing.T) {
 // cmdInfo parses its argument: --json selects JSON, a plain info is unchanged,
 // and an unknown flag or extra argument is a usage error (exit 2).
 func TestCmdInfoFlags(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -369,6 +379,7 @@ func TestCmdInfoFlags(t *testing.T) {
 // long it has been up. An offline node leaves its cell blank so the note
 // column stays aligned with the online rows.
 func TestWriteInfoNetColumn(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	gpu := store.Member{Name: "gpu-1", Key: "g", Access: store.Access{Node: true}, Note: "training box"}
@@ -399,6 +410,7 @@ mini      offline                                  home server
 // just `nat · up`; and when no online node reports any of region/NAT/uptime,
 // the column is omitted so no stray blank gap appears.
 func TestWriteInfoNetColumnOmitted(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	box := store.Member{Name: "box", Key: "b", Access: store.Access{Node: true}}
@@ -429,6 +441,7 @@ box   linux/amd64      ssh box.tunn
 
 // formatUptime renders the coarse, human-sized durations the net column shows.
 func TestFormatUptime(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		d    time.Duration
 		want string
@@ -453,6 +466,7 @@ func TestFormatUptime(t *testing.T) {
 // omits both on offline nodes, so a programmatic caller can render edge and
 // uptime without a second lookup.
 func TestWriteInfoJSONRegionAndSince(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
@@ -495,6 +509,7 @@ func TestWriteInfoJSONRegionAndSince(t *testing.T) {
 // caller's single key entry, omits `blob` entirely when the caller has no entry
 // or the node is offline, and never includes `nodes[].agents`.
 func TestWriteInfoAndJSONAgents(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	adminKey := testKey(t)
 	otherKey := testKey(t)

@@ -31,6 +31,7 @@ var (
 )
 
 func TestRoomLifecycle(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "data")
 	s, err := Open(dir)
 	if err != nil {
@@ -111,6 +112,7 @@ func TestRoomLifecycle(t *testing.T) {
 
 // A node's free-text note round-trips through the room file and is capped.
 func TestSetNote(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s, _ := Open(dir)
 	room, _ := s.CreateRoom(newKey(t))
@@ -143,6 +145,7 @@ func TestSetNote(t *testing.T) {
 }
 
 func TestNormalizeNote(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"  gpu:  training \n": "gpu: training",
 		"a\tb\rc":             "a b c",
@@ -250,6 +253,7 @@ func testDerivedNames(t *testing.T, s Store) {
 // Members with neither node nor device (e.g. the legacy {"role": "box"}
 // format) are skipped with a warning rather than migrated.
 func TestInvalidMembersWarn(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	k1, k2 := newKey(t), newKey(t)
 	os.WriteFile(filepath.Join(dir, RoomFile("old-room-01")), []byte(`{"id":"old-room-01","members":[
@@ -273,6 +277,7 @@ func TestInvalidMembersWarn(t *testing.T) {
 // A device (a paired app) is not a node, persists, and is named after its
 // label.
 func TestDevices(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s, _ := Open(dir)
 	room, _ := s.CreateRoom(newKey(t))

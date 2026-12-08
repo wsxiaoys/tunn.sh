@@ -18,17 +18,26 @@ import (
 	"tunn.sh/internal/resume"
 )
 
-// bufWriter is a mutex-guarded sink the test can poll for expected output
+// bufWriter is a mutex-guarded sink the test can wait on for expected output
 // without racing the copy goroutine.
 type bufWriter struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	notify chan struct{}
 }
 
 func (w *bufWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.Write(p)
+	n, err := w.buf.Write(p)
+	ch := w.notify
+	w.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
 }
 
 func (w *bufWriter) String() string {
@@ -43,17 +52,29 @@ func (w *bufWriter) len() int {
 	return w.buf.Len()
 }
 
-// waitFor polls until at least n bytes have arrived or d elapses.
+// waitFor blocks until at least n bytes have arrived or d elapses.
 func (w *bufWriter) waitFor(n int, d time.Duration) bool {
-	deadline := time.Now().Add(d)
+	w.mu.Lock()
+	if w.buf.Len() >= n {
+		w.mu.Unlock()
+		return true
+	}
+	if w.notify == nil {
+		w.notify = make(chan struct{}, 1)
+	}
+	ch := w.notify
+	w.mu.Unlock()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	for {
 		if w.len() >= n {
 			return true
 		}
-		if time.Now().After(deadline) {
-			return false
+		select {
+		case <-ch:
+		case <-timer.C:
+			return w.len() >= n
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -111,6 +132,7 @@ func echoAndOwn(m *resume.Manager, owner string) {
 // the raced transport) and the node's resume engine echoes them back. It proves
 // the wiring from PunchResp.Resume to resume.Client to the byte pipe.
 func TestRunResumeEcho(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
@@ -146,6 +168,7 @@ func TestRunResumeEcho(t *testing.T) {
 // caller reattaches the SAME resume session over a fresh transport: output
 // keeps flowing and the node's manager still holds exactly one session.
 func TestRunResumeReconnect(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
@@ -153,9 +176,13 @@ func TestRunResumeReconnect(t *testing.T) {
 
 	var mu sync.Mutex
 	var conns []net.Conn
+	reattached := make(chan struct{})
 	node := startTestNode(t, key, "", func(c net.Conn) {
 		mu.Lock()
 		conns = append(conns, c)
+		if len(conns) == 2 {
+			close(reattached)
+		}
 		mu.Unlock()
 		_ = mgr.Serve(c)
 	})
@@ -195,8 +222,12 @@ func TestRunResumeReconnect(t *testing.T) {
 	}
 	_ = first.Close()
 
-	// Give the client time to notice the drop and reattach before writing again.
-	time.Sleep(700 * time.Millisecond)
+	// Wait deterministically for the client to open the replacement transport.
+	select {
+	case <-reattached:
+	case <-time.After(8 * time.Second):
+		t.Fatal("client did not open a replacement transport after disconnect")
+	}
 	if _, err := pw.Write([]byte("second\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +275,7 @@ func TestRunResumeDisabled(t *testing.T) {
 // REATTACH is rejected with INVALID_SESSION, which is fatal — Run returns
 // instead of retrying until the grace window.
 func TestRunResumeReattachRevoked(t *testing.T) {
+	t.Parallel()
 	const owner = "ssh:revoked"
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
@@ -347,6 +379,7 @@ func (failingRelayTransport) Relay(context.Context, proto.RelayReq) (proto.Relay
 // fresh UDP socket via newSocket and reattaches the same resume session over
 // direct QUIC instead of staying wedged on the broken socket forever.
 func TestRunResumeRebindsBrokenUDPSocketOnRedial(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
@@ -504,6 +537,7 @@ func (pipeDuplexResume) CloseWrite() error { return nil }
 // detach on its own quickly, and requires an explicit Probe trigger to sever
 // within ProbeTimeout (~2s) and reattach well under DeadTimeout (15s).
 func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
@@ -608,6 +642,7 @@ func TestRunResumeBlackholeRecoveryWithProbe(t *testing.T) {
 // to bind a fresh UDP socket during redial, runner leaves r.pc/r.tr nil safely
 // (no nil-pointer panic) and falls back to the relay cleanly.
 func TestRunResumeRebindUDPFailsFallsBackToRelay(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()

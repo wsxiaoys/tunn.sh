@@ -13,6 +13,7 @@ import (
 // TestHCProviderRegistry pins hc's registration as a speak-a-core ProtoSource
 // provider, its install-picker command, and its nesting-env stripping.
 func TestHCProviderRegistry(t *testing.T) {
+	t.Parallel()
 	var found *Provider
 	for i := range muxers {
 		if muxers[i].Name() == "hc" {

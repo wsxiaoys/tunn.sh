@@ -16,16 +16,10 @@ import (
 // waitGone polls until path no longer exists, failing if it lingers.
 func waitGone(t *testing.T, path string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s still present after the session closed", path)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 5*time.Second, path+" to be removed after session closed", func() bool {
+		_, err := os.Stat(path)
+		return os.IsNotExist(err)
+	})
 }
 
 // serveEchoAgent answers every auth-agent@openssh.com channel the node opens

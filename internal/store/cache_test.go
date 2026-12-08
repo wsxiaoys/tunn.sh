@@ -147,6 +147,7 @@ func wantCmds(t *testing.T, step string, got []string, want ...string) {
 // even with the backing room corrupted behind its back. Out of service
 // (unsubscribed), the same reads go to Redis.
 func TestCacheServesReadsFromRAM(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	e := newCacheEdge(t, mr, "a")
 	admin := newKey(t)
@@ -182,6 +183,7 @@ func TestCacheServesReadsFromRAM(t *testing.T) {
 // A room returned by the cache is a copy: changing it changes nothing
 // cached.
 func TestCacheReturnsCopies(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	e := newCacheEdge(t, mr, "a")
 	room, err := e.CreateRoom(newKey(t))
@@ -198,17 +200,21 @@ func TestCacheReturnsCopies(t *testing.T) {
 // The cached store keeps the store's rules (store_test.go).
 func TestCacheNodes(t *testing.T) { testNodes(t, newCacheEdge(t, miniredis.RunT(t), "a")) }
 func TestCacheUpdateMember(t *testing.T) {
+	t.Parallel()
 	testUpdateMember(t, newCacheEdge(t, miniredis.RunT(t), "a"))
 }
 func TestCacheDerivedNames(t *testing.T) {
+	t.Parallel()
 	testDerivedNames(t, newCacheEdge(t, miniredis.RunT(t), "a"))
 }
 func TestCacheRevIncrements(t *testing.T) {
+	t.Parallel()
 	testRevIncrements(t, newCacheEdge(t, miniredis.RunT(t), "a"))
 }
 
 // The 2-instance test: two edges with caches on one Redis.
 func TestCacheTwoInstances(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
 	admin, box := newKey(t), newKey(t)
@@ -362,6 +368,7 @@ func TestCacheTwoInstances(t *testing.T) {
 // (ApplyRoomChanged closed=true), not a synchronous revalidation. A close the
 // cache never hears of is caught by reading through while out of service.
 func TestCacheRevalidationSeesClose(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
 	admin := newKey(t)
@@ -411,6 +418,7 @@ func TestCacheRevalidationSeesClose(t *testing.T) {
 // A read through that began before an event was applied does not warm the
 // cache: it may have read the room from before that event.
 func TestCacheReadThroughRacingEventDoesNotWarm(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	e := newCacheEdge(t, mr, "a")
 	room, err := e.CreateRoom(newKey(t))
@@ -437,6 +445,7 @@ func TestCacheReadThroughRacingEventDoesNotWarm(t *testing.T) {
 // keeps refusing a browser whose key was just re-authorized (or, in the other
 // order, keeps accepting a key just revoked) until the room changes again.
 func TestCacheRevisionNeverGoesBack(t *testing.T) {
+	t.Parallel()
 	c := NewCache(NewRedis(nil, "a"))
 	at := func(rev uint64) Room {
 		return Room{ID: "r", Rev: rev, Members: []Member{{Name: "admin", Key: "k", Access: Access{Kind: KindSSH}}}}
@@ -456,6 +465,7 @@ func TestCacheRevisionNeverGoesBack(t *testing.T) {
 // A closed room cannot be resurrected by a late read of the revision before
 // it: the close raises the floor past every revision that may still arrive.
 func TestCacheCloseBlocksStaleWarm(t *testing.T) {
+	t.Parallel()
 	c := NewCache(NewRedis(nil, "a"))
 	stale := Room{ID: "r", Rev: 3, Members: []Member{{Name: "admin", Key: "k", Access: Access{Kind: KindSSH}}}}
 	c.ApplyRoomChanged("r", 4, true) // the room is gone
@@ -468,6 +478,7 @@ func TestCacheCloseBlocksStaleWarm(t *testing.T) {
 // The cache holds at most cacheMaxRooms rooms, evicting the least recently
 // used with its keys; a room at revision 0 is never cached.
 func TestCacheBounds(t *testing.T) {
+	t.Parallel()
 	c := NewCache(NewRedis(nil, "a"))
 	room := func(i int) Room {
 		return Room{ID: fmt.Sprintf("room-%d", i), Rev: 1, Members: []Member{{Key: fmt.Sprintf("key-%d", i)}}}
@@ -503,6 +514,7 @@ func TestCacheBounds(t *testing.T) {
 // fails closed with ErrUnavailable, never a hit or a miss, and caches nothing
 // of the failure: with Redis back the key is found.
 func TestCacheUnavailable(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	e := newCacheEdge(t, mr, "a")
 	admin := newKey(t)

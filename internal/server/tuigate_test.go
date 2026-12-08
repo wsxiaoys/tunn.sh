@@ -73,6 +73,7 @@ func openTUIShell(t *testing.T, addr string, signer gossh.Signer) (string, strin
 // "app"), or a key that is both a device and a node — may open the TUI, the
 // room's manage surface. A node-only key may not.
 func TestTUIEntryGate(t *testing.T) {
+	t.Parallel()
 	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
 	if err != nil {
 		t.Fatal(err)

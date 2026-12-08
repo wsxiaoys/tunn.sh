@@ -12,6 +12,7 @@ import (
 // for a symmetric node (no node srflx), a caller that has no srflx without being
 // symmetric (STUN off/failed), and a node that advertised no candidates.
 func TestWanDirectUsable(t *testing.T) {
+	t.Parallel()
 	srflx := proto.Candidate{Type: "srflx", Host: "198.51.100.7", Port: 40000}
 	host := proto.Candidate{Type: "host", Host: "10.0.0.9", Port: 40000}
 	mySrflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.5", Port: 5000}
@@ -33,6 +34,7 @@ func TestWanDirectUsable(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if got := wanDirectUsable(tc.nodeCands, tc.srflx, tc.symmetric); got != tc.want {
 				t.Fatalf("wanDirectUsable(%v, %v, sym=%v) = %v, want %v",
 					tc.nodeCands, tc.srflx, tc.symmetric, got, tc.want)

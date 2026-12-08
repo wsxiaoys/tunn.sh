@@ -26,6 +26,7 @@ import (
 )
 
 func TestRexControlRevisionNegotiation(t *testing.T) {
+	t.Parallel()
 	helloBytes, err := rexEncodeControlHello("1.2.3")
 	if err != nil {
 		t.Fatalf("rexEncodeControlHello: %v", err)
@@ -74,6 +75,7 @@ func TestRexControlRevisionNegotiation(t *testing.T) {
 }
 
 func TestRexControlRPCSkipsInterleavedEvents(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			Subprotocols: []string{rexControlSubprotocol},
@@ -166,6 +168,7 @@ func TestRexControlRPCSkipsInterleavedEvents(t *testing.T) {
 // parsers over real binary frames captured from the live rex server under
 // testdata/rex/ (data_welcome.bin and data_snapshot.bin).
 func TestRexDataFramesFromCapturedFixtures(t *testing.T) {
+	t.Parallel()
 	// 1. Binary HELLO encoding: [0x01] + 16 raw ticket bytes.
 	rawTicket := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 	b64Ticket := base64.RawURLEncoding.EncodeToString(rawTicket)
@@ -272,6 +275,7 @@ func TestRexDataFramesFromCapturedFixtures(t *testing.T) {
 }
 
 func TestRexAPCStripper(t *testing.T) {
+	t.Parallel()
 	const nonce uint64 = 1522098169694160576
 	rexAPC := "\x1b_rex1;1522098169694160576;{\"type\":\"resize\",\"cols\":92,\"rows\":28}\x1b\\"
 	kittyAPC := "\x1b_Ga=T,f=32;AAAA\x1b\\"
@@ -298,6 +302,7 @@ func TestRexAPCStripper(t *testing.T) {
 }
 
 func TestRexSocketEnvResolution(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in   string
 		want string
@@ -383,6 +388,7 @@ func TestRexSocketPathDarwinApplicationSupport(t *testing.T) {
 
 // fakeProtoStream is an in-memory ProtoStream for testing session.runProto.
 func TestRexStreamWriteUTF8NoAliasing(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		received []string
@@ -605,6 +611,7 @@ func TestRexCaptureDoesNotClobberCommittedFixtures(t *testing.T) {
 }
 
 func TestRexStreamReplayFallbackNotice(t *testing.T) {
+	t.Parallel()
 	t.Run("nil_ctrl_returns_fallback_notice", func(t *testing.T) {
 		var stream ProtoStream = &rexStream{}
 		replayer, ok := stream.(ProtoReplayer)
@@ -676,6 +683,7 @@ func TestRexStreamReplayFallbackNotice(t *testing.T) {
 }
 
 func TestRexLeadingModePrefix(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string
@@ -762,6 +770,7 @@ func dialFakeRexControl(t *testing.T, handler func(method string, payload map[st
 }
 
 func TestRexReplayBlock(t *testing.T) {
+	t.Parallel()
 	t.Run("single_chunk", func(t *testing.T) {
 		want := "\x1b[?2004h\x1b[0mhello\r\n\x1b[2;1H\x1b[0m"
 		var seenArgs map[string]any
@@ -881,6 +890,7 @@ func TestRexReplayBlock(t *testing.T) {
 }
 
 func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
+	t.Parallel()
 	largeBody := strings.Repeat("X", 200*1024)
 	pingErrCh := make(chan error, 1)
 
@@ -990,6 +1000,7 @@ func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
 // updates from resize APCs, bare focus-out (\x1b[O) not stealing ownership,
 // real input taking ownership, Focus/Blur, and Close disowning before detach.
 func TestRexStreamDynamicOwnership(t *testing.T) {
+	t.Parallel()
 	fs := newFakeRexServer(t)
 	fs.addSession(&fakeRexSession{
 		SessionID: "session:1",
@@ -1085,13 +1096,9 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 
 	// In-stream resize APC announcing desktop retook ownership updates owning to false.
 	apcCh <- "\x1b_rex1;1234567890;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && stream.isOwning() {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if stream.isOwning() {
-		t.Fatal("resize APC from client:desktop did not clear owning")
-	}
+	eventually(t, 2*time.Second, "resize APC from client:desktop to clear owning", func() bool {
+		return !stream.isOwning()
+	})
 
 	// Focus() calls own_block(take); Blur() calls disown_block.
 	fs.clearCalls()
@@ -1131,6 +1138,7 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 // TestRexStreamResizePixels verifies ResizePixels sends cell_width_px and
 // cell_height_px when non-zero, and session forwards pixel cell sizes.
 func TestRexStreamResizePixels(t *testing.T) {
+	t.Parallel()
 	fs := newFakeRexServer(t)
 	fs.addSession(&fakeRexSession{
 		SessionID: "session:1",
@@ -1165,6 +1173,7 @@ func TestRexStreamResizePixels(t *testing.T) {
 // block upon taking ownership, and blurred viewport changes update the
 // remembered geometry for the next Focus.
 func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
+	t.Parallel()
 	fs := newFakeRexServer(t)
 	fs.addSession(&fakeRexSession{
 		SessionID: "session:1",
@@ -1251,13 +1260,9 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 	// 3. Desktop retakes ownership via resize APC -> real input Write() calls
 	// own_block(take) -> resize -> write in order.
 	apcCh <- "\x1b_rex1;42424242;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"client:desktop\"}\x1b\\"
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && stream.isOwning() {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if stream.isOwning() {
-		t.Fatal("resize APC from client:desktop did not clear owning")
-	}
+	eventually(t, 2*time.Second, "resize APC from client:desktop to clear owning", func() bool {
+		return !stream.isOwning()
+	})
 
 	fs.clearCalls()
 	if _, err := stream.Write([]byte("ls\r")); err != nil {
@@ -1354,13 +1359,9 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 		t.Fatalf("blurred ResizePixels 60x20: %v", err)
 	}
 	apcCh <- "\x1b_rex1;42424242;{\"type\":\"resize\",\"cols\":120,\"rows\":40,\"owner\":\"" + stream.clientID + "\"}\x1b\\"
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !stream.isOwning() {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !stream.isOwning() {
-		t.Fatal("auto-promotion resize APC did not set owning=true")
-	}
+	eventually(t, 2*time.Second, "auto-promotion resize APC to set owning=true", func() bool {
+		return stream.isOwning()
+	})
 
 	fs.clearCalls()
 	if err := stream.Focus(); err != nil {
@@ -1391,6 +1392,7 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 // initial resize APC, discards live bytes buffered before format finishes, and
 // preserves live bytes arriving after format finishes.
 func TestRexStreamReplayDeduplication(t *testing.T) {
+	t.Parallel()
 	fs := newFakeRexServer(t)
 	fs.addSession(&fakeRexSession{
 		SessionID: "session:1",
@@ -1466,6 +1468,7 @@ func TestRexStreamReplayDeduplication(t *testing.T) {
 // TestRexStreamChunkedWrite verifies large UTF-8 + control-byte inputs are
 // split into safe JSON-encoded chunks without splitting multi-byte runes.
 func TestRexStreamChunkedWrite(t *testing.T) {
+	t.Parallel()
 	// Build >200 KiB of mixed multi-byte UTF-8 ('€', '😀') and ESC sequences.
 	unit := "\x1b[31m€😀"
 	large := strings.Repeat(unit, 20000)
@@ -1497,6 +1500,7 @@ func TestRexStreamChunkedWrite(t *testing.T) {
 // returns io.EOF immediately without resuming, and an unexpected drop triggers
 // the 0x02 binary RESUME handshake with the saved token and bytesReceived.
 func TestRexStreamClose4000AndResume(t *testing.T) {
+	t.Parallel()
 	t.Run("close_4000_returns_eof_without_resume", func(t *testing.T) {
 		fs := newFakeRexServer(t)
 		fs.addSession(&fakeRexSession{

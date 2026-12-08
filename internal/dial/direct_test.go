@@ -314,6 +314,7 @@ func (f *filteredConn) SetWriteDeadline(t time.Time) error { return f.u.SetWrite
 // pinhole toward the node, the node's spray opens its pinhole toward the caller,
 // and the QUIC direct link completes end to end with bytes echoed back.
 func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 
@@ -353,10 +354,11 @@ func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
 // a node whose certificate does not match the host key learned over the relay:
 // the direct leg is rejected and the relay fallback is used.
 func TestHostKeyPinRejectsImpostor(t *testing.T) {
+	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
 	impostorKey := testHostKey(t) // a key the node does NOT have
 	resp := punchRespJSON(authKeyLine(t, impostorKey), "host", "127.0.0.1", node.port)
-	ssh, log := writeFakeSSH(t, resp, true)
+	ssh, log, sig := writeFakeSSH(t, resp, true)
 
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -366,6 +368,7 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
+		signal:    sig,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -384,6 +387,7 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 // per-destination NAT) yields symmetric=true and no srflx candidate, so the
 // caller skips WAN punching; agreeing servers yield a srflx.
 func TestGatherStunSymmetric(t *testing.T) {
+	t.Parallel()
 	a := startLyingStun(t)
 	b := startLyingStun(t)
 
@@ -416,17 +420,20 @@ func TestGatherStunSymmetric(t *testing.T) {
 // the given servers.
 func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	t.Helper()
-	// Keep this real-STUN test off the user's NAT cache: gatherStun writes a
-	// classification on a miss, and the test must not touch (or be affected by)
-	// $XDG_CACHE_HOME/tunn/nat.json.
-	t.Setenv("TUNN_NAT_CACHE", "off")
+	// Keep this real-STUN test off the user's NAT cache without mutating env:
+	// an isolated temp path ensures gatherStun never touches or reads
+	// $XDG_CACHE_HOME/tunn.sh/nat.json.
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, count: newCounter(), pc: pc}
+	r := &runner{cfg: Config{
+		StunPrimary:   primary,
+		StunSecondary: secondary,
+		NATCachePath:  filepath.Join(t.TempDir(), "nat.json"),
+	}, count: newCounter(), pc: pc}
 	r.tr = &quic.Transport{Conn: pc}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
@@ -514,7 +521,9 @@ func (p *runnerWakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) 
 		}
 	}
 	if p.t.respDelay > 0 {
-		time.Sleep(p.t.respDelay)
+		timer := time.NewTimer(p.t.respDelay)
+		defer timer.Stop()
+		<-timer.C
 	}
 	p.t.respReturned.Store(true)
 	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil

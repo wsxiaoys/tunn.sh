@@ -13,6 +13,7 @@ import (
 // /healthz, which is what `tunn netcheck` reads to report the landing region.
 // No platform proxy sits in front here, so this is the off-platform path too.
 func TestHealthzRegionWiring(t *testing.T) {
+	t.Parallel()
 	for _, region := range []string{"", "sin"} {
 		dir := t.TempDir()
 		s, err := New(Config{

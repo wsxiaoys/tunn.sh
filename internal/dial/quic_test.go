@@ -9,6 +9,7 @@ import (
 // The caller's direct and peer-relay dials use the shared QUIC windows, so the
 // caller does not throttle what the node's listener is prepared to send.
 func TestQUICConfigWindows(t *testing.T) {
+	t.Parallel()
 	c := quicConfig()
 	if c.MaxIdleTimeout != netwin.QUICIdleTimeout {
 		t.Errorf("MaxIdleTimeout = %s, want %s", c.MaxIdleTimeout, netwin.QUICIdleTimeout)

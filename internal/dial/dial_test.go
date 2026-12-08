@@ -21,12 +21,12 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-// writeFakeSSH writes a stand-in `ssh` (for `-W` relay fallback) and installs
-// an in-process signal proxy (via signalSpawnFn) that answers `punch` with
-// punchResp and logs every invocation.
-func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log string) {
+// writeFakeSSH writes a stand-in `ssh` (for `-W` relay fallback) and builds an
+// isolated signalClient backed by an in-process signal proxy that answers
+// `punch` with punchResp and logs every invocation.
+func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log string, sig *signalClient) {
 	t.Helper()
-	shortRuntimeDir(t)
+	rtDir := shortTempDir(t, "sigrt")
 	dir := t.TempDir()
 	ssh = filepath.Join(dir, "ssh")
 	log = filepath.Join(dir, "log")
@@ -41,49 +41,50 @@ func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log st
 	if err := os.WriteFile(ssh, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	oldSpawn := signalSpawnFn
-	t.Cleanup(func() { signalSpawnFn = oldSpawn })
-	signalSpawnFn = func(relay, sock string) error {
-		ln, err := net.Listen("unix", sock)
-		if err != nil {
-			return err
-		}
-		upLocal, upRemote := net.Pipe()
-		t.Cleanup(func() {
-			_ = upRemote.Close()
-			_ = ln.Close()
-		})
-		go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
-		go func() {
-			br := bufio.NewReader(upRemote)
-			for {
-				var req proto.SignalReq
-				if err := proto.ReadSignalReq(br, &req); err != nil {
-					return
-				}
-				f, _ := os.OpenFile(log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-				if f != nil {
-					_, _ = fmt.Fprintf(f, "signal %s %s\n", req.Op, req.Target)
-					_ = f.Close()
-				}
-				if req.Op == proto.SignalOpPunch {
-					_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
-						ID:      req.ID,
-						OK:      true,
-						Payload: json.RawMessage(punchResp),
-					})
-					continue
-				}
-				_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
-					ID:    req.ID,
-					OK:    false,
-					Error: "unsupported op in fake ssh",
-				})
+	sig = &signalClient{
+		runtimeDir: rtDir,
+		spawnFn: func(relay, sock string) error {
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				return err
 			}
-		}()
-		return nil
+			upLocal, upRemote := net.Pipe()
+			t.Cleanup(func() {
+				_ = upRemote.Close()
+				_ = ln.Close()
+			})
+			go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
+			go func() {
+				br := bufio.NewReader(upRemote)
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
+						return
+					}
+					f, _ := os.OpenFile(log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+					if f != nil {
+						_, _ = fmt.Fprintf(f, "signal %s %s\n", req.Op, req.Target)
+						_ = f.Close()
+					}
+					if req.Op == proto.SignalOpPunch {
+						_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
+							ID:      req.ID,
+							OK:      true,
+							Payload: json.RawMessage(punchResp),
+						})
+						continue
+					}
+					_ = proto.WriteSignalResp(upRemote, proto.SignalResp{
+						ID:    req.ID,
+						OK:    false,
+						Error: "unsupported op in fake ssh",
+					})
+				}
+			}()
+			return nil
+		},
 	}
-	return ssh, log
+	return ssh, log, sig
 }
 
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -98,9 +99,10 @@ func readLog(t *testing.T, path string) string {
 // the rung-2 preface, the bytes are echoed back over the QUIC stream and the
 // relay `ssh -W` is never invoked (zero relay bytes).
 func TestRunDirect(t *testing.T) {
+	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
 	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", node.port)
-	ssh, log := writeFakeSSH(t, resp, true)
+	ssh, log, sig := writeFakeSSH(t, resp, true)
 
 	var out bytes.Buffer
 	start := time.Now()
@@ -109,6 +111,7 @@ func TestRunDirect(t *testing.T) {
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 3 * time.Second,
+		signal:    sig,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -127,9 +130,10 @@ func TestRunDirect(t *testing.T) {
 // TestRunFallback proves an unreachable candidate falls back to the relay: the
 // `ssh -W` leg is used and the node's banner plus the echoed bytes come back.
 func TestRunFallback(t *testing.T) {
+	t.Parallel()
 	node := startTestNode(t, testHostKey(t), "", echoBackend)
 	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", 1) // an unreachable port
-	ssh, log := writeFakeSSH(t, resp, true)
+	ssh, log, sig := writeFakeSSH(t, resp, true)
 
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -139,6 +143,7 @@ func TestRunFallback(t *testing.T) {
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
+		signal:    sig,
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -154,7 +159,8 @@ func TestRunFallback(t *testing.T) {
 // TestRunNoPath: a refused punch and a relay that dies makes Run return an
 // error instead of hanging.
 func TestRunNoPath(t *testing.T) {
-	ssh, _ := writeFakeSSH(t, `{"ok":false,"error":"no such node"}`, false)
+	t.Parallel()
+	ssh, _, sig := writeFakeSSH(t, `{"ok":false,"error":"no such node"}`, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -163,6 +169,7 @@ func TestRunNoPath(t *testing.T) {
 		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond,
+		signal:    sig,
 	})
 	if err == nil {
 		t.Fatal("Run with no path returned nil")
@@ -172,6 +179,7 @@ func TestRunNoPath(t *testing.T) {
 // TestOrderCandidates: a candidate on a local subnet is ranked before a remote
 // one, and an unparsable host last.
 func TestOrderCandidates(t *testing.T) {
+	t.Parallel()
 	local := netiface.List()
 	cands := []proto.Candidate{
 		{Type: "host", Host: "203.0.113.5", Port: 22},
@@ -196,6 +204,7 @@ func TestOrderCandidates(t *testing.T) {
 // getopt stops parsing flags at the host), whereas the punch remote command
 // must follow the host.
 func TestSSHArgOrder(t *testing.T) {
+	t.Parallel()
 	c := &sshCLI{relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
 
 	rel := c.relayArgs()
@@ -241,21 +250,22 @@ func TestStunServer(t *testing.T) {
 // unavailable, the race goes straight to the relay (no extra wait) instead of
 // probing the srflx.
 func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
-	r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond}, count: newCounter()}
+	t.Parallel()
+	r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond, WanWindow: 700 * time.Millisecond}, count: newCounter()}
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
 	p := peer{wan: false, cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
 	go func() { _, _ = r.race(ctx, p) }()
 	select {
 	case <-relayCh:
-		if d := time.Since(start); d > 200*time.Millisecond {
+		if d := time.Since(start); d > 400*time.Millisecond {
 			t.Errorf("relay started after %s; a non-punchable node should skip the WAN window", d)
 		}
-	case <-time.After(400 * time.Millisecond):
+	case <-time.After(1 * time.Second):
 		t.Fatal("relay was not started; WAN window was not skipped")
 	}
 }
@@ -264,6 +274,7 @@ func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
 // candidate, the relay is deferred until the WAN window elapses (so the punch
 // gets its chance).
 func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
+	t.Parallel()
 	r := &runner{cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond}, count: newCounter()}
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
@@ -288,7 +299,8 @@ func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 // advertises private host addresses, but none shares a subnet with the caller,
 // so the race must not spend the head start before escalating to the relay.
 func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
-	r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}, count: newCounter()}
+	t.Parallel()
+	r := &runner{cfg: Config{Target: "x", HeadStart: 600 * time.Millisecond}, count: newCounter()}
 	relayCh := make(chan struct{}, 1)
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
@@ -300,8 +312,8 @@ func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
 	go func() { _, _ = r.race(ctx, p) }()
 	select {
 	case <-relayCh:
-		if d := time.Since(start); d > 100*time.Millisecond {
-			t.Errorf("relay started after %s; a non-local LAN candidate must not get the 300ms head start", d)
+		if d := time.Since(start); d > 300*time.Millisecond {
+			t.Errorf("relay started after %s; a non-local LAN candidate must not get the 600ms head start", d)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("relay was never started")
@@ -312,12 +324,14 @@ func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
 // any candidate on a local subnet, keep the full head start so a reachable LAN
 // path wins the race before the relay is ever started.
 func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
+	t.Parallel()
 	hosts := []string{"127.0.0.1"}
 	if local := netiface.List(); len(local) > 0 {
 		hosts = append(hosts, local[0].IP.String())
 	}
 	for _, host := range hosts {
 		t.Run(host, func(t *testing.T) {
+			t.Parallel()
 			r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}, count: newCounter()}
 			relayCh := make(chan struct{}, 1)
 			r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
@@ -342,6 +356,7 @@ func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
 // TestIsLocalCandidate: loopback counts as local even though netiface.List omits
 // it, a same-subnet address counts, and an off-subnet private address does not.
 func TestIsLocalCandidate(t *testing.T) {
+	t.Parallel()
 	local := []netiface.Addr{{
 		IP:     netip.MustParseAddr("192.168.1.10"),
 		Prefix: netip.MustParsePrefix("192.168.1.0/24"),

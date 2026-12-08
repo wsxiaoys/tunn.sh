@@ -9,6 +9,7 @@ import (
 )
 
 func TestAllRegisteredMuxersImplementScreenCapturer(t *testing.T) {
+	t.Parallel()
 	for _, p := range All() {
 		if _, ok := p.Muxer.(ScreenCapturer); !ok {
 			t.Errorf("registered muxer %q does not implement ScreenCapturer", p.Name())
@@ -21,6 +22,7 @@ func TestAllRegisteredMuxersImplementScreenCapturer(t *testing.T) {
 }
 
 func TestCleanScreenSnippetClaudeCodePermission(t *testing.T) {
+	t.Parallel()
 	raw := "" +
 		"\x1b[2m╭────────────────────────────────────────────────────────────╮\x1b[0m\r\n" +
 		"\x1b[1m│ Bash command                                              │\x1b[0m\r\n" +
@@ -52,6 +54,7 @@ func TestCleanScreenSnippetClaudeCodePermission(t *testing.T) {
 }
 
 func TestCleanScreenSnippetClaudeMultiChoiceQuestion(t *testing.T) {
+	t.Parallel()
 	raw := "\x1b]0;claude\x07" +
 		"────────────────────────────────────────\n" +
 		"Which migration strategy should we use?\n" +
@@ -75,6 +78,7 @@ func TestCleanScreenSnippetClaudeMultiChoiceQuestion(t *testing.T) {
 }
 
 func TestCleanScreenSnippetCodexPiOpenCodeFootersAndANSI(t *testing.T) {
+	t.Parallel()
 	raw := "" +
 		"\x1b[31mFAIL\x1b[0m internal/node/alert_test.go:84\n" +
 		"expected envelope size <= 8192, got 9042\n" +
@@ -96,6 +100,7 @@ func TestCleanScreenSnippetCodexPiOpenCodeFootersAndANSI(t *testing.T) {
 }
 
 func TestCleanScreenSnippetPreservesRealErrorWithPercent(t *testing.T) {
+	t.Parallel()
 	raw := "Error: 42% packet loss on eth0\nRetry connection? [y/N]\n"
 	got := CleanScreenSnippet(raw, 5, 300)
 	want := "Error: 42% packet loss on eth0\nRetry connection? [y/N]"
@@ -105,6 +110,7 @@ func TestCleanScreenSnippetPreservesRealErrorWithPercent(t *testing.T) {
 }
 
 func TestCleanScreenSnippetUTF8TruncationCJKAndEmoji(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"🚀 部署确认：是否执行生产环境数据库迁移脚本？",
 		"1. 确认执行生产环境迁移脚本（包含回滚快照）",
@@ -127,6 +133,7 @@ func TestCleanScreenSnippetUTF8TruncationCJKAndEmoji(t *testing.T) {
 }
 
 func TestCleanScreenSnippetEmptyAndPureBorders(t *testing.T) {
+	t.Parallel()
 	cases := []string{
 		"",
 		"   \n\t\r\n   ",
@@ -395,6 +402,7 @@ func TestRexCaptureScreenSingleAndLargeTailWindow(t *testing.T) {
 }
 
 func TestHerdrPaneReadParseRejectsNullTextAndErrorJSON(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   string
@@ -431,6 +439,7 @@ func TestHerdrPaneReadParseRejectsNullTextAndErrorJSON(t *testing.T) {
 }
 
 func TestRexTrimPartialLeadingLineMultiByteWithoutNewline(t *testing.T) {
+	t.Parallel()
 	// Slice in the middle of a 3-byte Chinese rune ("中" = 0xE4 0xB8 0xAD) with no newline.
 	raw := "中" + "确认部署"
 	mid := raw[1:] // starts on UTF-8 continuation bytes 0xB8 0xAD
@@ -444,6 +453,7 @@ func TestRexTrimPartialLeadingLineMultiByteWithoutNewline(t *testing.T) {
 }
 
 func TestCleanScreenSnippetPreservesErrorWithTokensAndLongCommandChoices(t *testing.T) {
+	t.Parallel()
 	// Error line containing separator + "tokens" must NOT be mistaken for a status bar.
 	errScreen := "Running request...\nError: 401 | invalid tokens\n"
 	gotErr := CleanScreenSnippet(errScreen, 5, 300)

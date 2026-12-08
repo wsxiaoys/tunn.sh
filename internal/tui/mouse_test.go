@@ -13,6 +13,7 @@ import (
 // the one thing an admin must select out of the TUI is the pairing link. A
 // dialog has nothing to scroll, so it gives the mouse back.
 func TestMouseOnlyOnTheList(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, 100, 40)
 	m = m.WithPairing(pair.New(), func(s string) string { return "https://app.example/pair#t=" + s }).
 		WithBrowser(true)

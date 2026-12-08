@@ -68,6 +68,7 @@ func TestSSH443ProxyPolicy(t *testing.T) {
 
 // baseArgs adds the ProxyCommand to every relay ssh invocation when set.
 func TestBaseArgsCarriesProxy(t *testing.T) {
+	t.Parallel()
 	tc := &sshCLI{relay: "tunn.sh", proxyCmd: "tunn _ssh443 wss://tunn.sh:443"}
 	args := tc.baseArgs(true)
 	if !slices.Contains(args, "ProxyCommand=tunn _ssh443 wss://tunn.sh:443") {

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -127,7 +128,11 @@ func (d *directLink) spray(token string, cands []proto.Candidate, seen chan stru
 // process-wide netmon.Subscribe, so this listener shares one poll loop with
 // every other consumer in the process.
 func (d *directLink) keepaliveLoop(ctx context.Context) {
-	changes, unsub := netmonSubscribe()(ctx)
+	sub := d.subscribeNetmon
+	if sub == nil {
+		sub = netmon.Subscribe
+	}
+	changes, unsub := sub(ctx)
 	if unsub != nil {
 		defer unsub()
 	}

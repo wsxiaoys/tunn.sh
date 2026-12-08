@@ -139,6 +139,7 @@ func punchServer(t *testing.T) (s *Server, roomID string, adminPK ssh.PublicKey)
 // An authorized caller punches a same-edge node: the PunchReq reaches the
 // node and the PunchResp comes back as one JSON line on the caller's stdout.
 func TestCmdPunchSameEdge(t *testing.T) {
+	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
 	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {

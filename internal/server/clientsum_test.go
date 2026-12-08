@@ -9,6 +9,7 @@ import (
 // The server must advertise, per platform, the sha256 of the client it serves,
 // so a node learns in its welcome that a newer build exists.
 func TestServerAdvertisesClientBuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	client := filepath.Join(dir, "tunn-linux-amd64")
 	if err := os.WriteFile(client, []byte("fake tunn client\n"), 0o755); err != nil {

@@ -7,6 +7,7 @@ import (
 )
 
 func TestPairLink(t *testing.T) {
+	t.Parallel()
 	t.Run("hosted default omits relay", func(t *testing.T) {
 		s, err := New(Config{
 			HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),

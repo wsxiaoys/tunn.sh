@@ -21,6 +21,7 @@ type syncReply struct {
 // platform and the room's agent skill — the payload the caller's background
 // sync applies.
 func TestCmdSync(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +75,7 @@ func TestCmdSync(t *testing.T) {
 // A key that is in no room is refused, exactly as cmdSkill/cmdDownload refuse
 // it; a bad argument count is a usage error.
 func TestCmdSyncAuth(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +92,7 @@ func TestCmdSyncAuth(t *testing.T) {
 }
 
 func TestCmdSyncUsage(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)

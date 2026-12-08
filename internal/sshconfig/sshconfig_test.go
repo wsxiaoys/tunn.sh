@@ -10,6 +10,7 @@ import (
 )
 
 func TestBlockVariants(t *testing.T) {
+	t.Parallel()
 	full := Block("tunn.sh", "2222", "~/.ssh/id")
 	for _, want := range []string{
 		BlockStart,
@@ -48,6 +49,7 @@ func TestBlockVariants(t *testing.T) {
 }
 
 func TestReplace(t *testing.T) {
+	t.Parallel()
 	user := "Host myserver\n  HostName example.com\n"
 	block := Block("tunn.sh", "22", "~/.ssh/id")
 	got := Replace(user, block)
@@ -72,6 +74,7 @@ func TestReplace(t *testing.T) {
 // The served snippet installs the block and is idempotent: running it twice
 // leaves exactly one managed block.
 func TestSnippetIdempotent(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	script := Snippet("tunn.sh", "22", "~/.ssh/id")
 	runSnippet(t, home, script)
@@ -101,6 +104,7 @@ func TestSnippetIdempotent(t *testing.T) {
 
 // The snippet strips an old block and preserves the rest of the file.
 func TestSnippetPreservesUserConfig(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	cfg := filepath.Join(home, ".ssh", "config")
 	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
@@ -125,6 +129,7 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 // DialBlock writes the ProxyCommand mode, whose guard falls back to `ssh -W`
 // when the tunn client is missing, and whose installer is idempotent.
 func TestDialBlock(t *testing.T) {
+	t.Parallel()
 	block := DialBlock("tunn.sh", "22", "~/.ssh/id")
 	for _, want := range []string{
 		BlockStart,
@@ -163,6 +168,7 @@ func TestDialBlock(t *testing.T) {
 // any IdentityFile/Port the old block pinned. It is a no-op when the block is
 // absent and idempotent once current.
 func TestRefresh(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
 
@@ -218,6 +224,7 @@ func TestRefresh(t *testing.T) {
 // Refresh carries an existing IdentityFile and Port from the old managed
 // block into the fresh dial block (a dual-role node/caller machine).
 func TestRefreshPreservesIdentityAndPort(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
 	old := Block("tunn.sh", "2222", "~/.ssh/id")
@@ -248,6 +255,7 @@ func TestRefreshPreservesIdentityAndPort(t *testing.T) {
 // Refresh upgrades a pre-migration managed block (`Host tunn.sh+*`) in place
 // to `Host *.tunn` while preserving its pinned Port and IdentityFile.
 func TestRefreshUpgradesLegacyPlusBlock(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
 	legacy := strings.Join([]string{
@@ -305,6 +313,7 @@ func runSnippet(t *testing.T, home, script string) {
 }
 
 func TestDialBlockForWindows(t *testing.T) {
+	t.Parallel()
 	blk := DialBlockFor("windows", "tunn.sh", "2222", "~/.ssh/id", `C:\Users\dev user\.cache\tunn.sh\tunn.exe`)
 	for _, want := range []string{
 		BlockStart,
@@ -330,6 +339,7 @@ func TestDialBlockForWindows(t *testing.T) {
 }
 
 func TestInstallAndRefreshWindows(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, ".ssh", "config")
 	bin := `C:\Users\dev\.cache\tunn.sh\tunn.exe`
@@ -393,6 +403,7 @@ func TestInstallAndRefreshWindows(t *testing.T) {
 }
 
 func TestSnippetPS1(t *testing.T) {
+	t.Parallel()
 	s := SnippetPS1("tunn.sh", "2222", "")
 	for _, want := range []string{
 		"\n& {\n",

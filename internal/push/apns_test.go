@@ -122,6 +122,7 @@ func (r *memRegistry) DeletePushEndpoint(fp string) error {
 }
 
 func TestAPNsPush200HeadersBodyAndBase64Key(t *testing.T) {
+	t.Parallel()
 	key, pemStr := newTestP8Key(t)
 	b64Key := base64.StdEncoding.EncodeToString([]byte(pemStr))
 
@@ -265,6 +266,7 @@ func (d *doneProvider) PushLive(ctx context.Context, ep Endpoint, summary LiveSu
 }
 
 func TestAPNsPruneOn410And400BadDeviceToken(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestP8Key(t)
 
 	cases := []struct {
@@ -396,6 +398,7 @@ func TestAPNsPruneOn410And400BadDeviceToken(t *testing.T) {
 }
 
 func TestSenderPerTokenRateLimitDropsOverBudget(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestP8Key(t)
 
 	var hits atomic.Int32
@@ -471,6 +474,7 @@ func TestSenderPerTokenRateLimitDropsOverBudget(t *testing.T) {
 }
 
 func TestAPNsJWTRotation(t *testing.T) {
+	t.Parallel()
 	key, pemStr := newTestP8Key(t)
 
 	var mu sync.Mutex
@@ -531,6 +535,7 @@ func TestAPNsJWTRotation(t *testing.T) {
 }
 
 func TestAPNsNoPlaintextLeakInRequest(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestP8Key(t)
 
 	// Seal a realistic alert payload containing sensitive title/tab/workspace/msg.
@@ -690,6 +695,7 @@ func (b *blockingProvider) PushLive(ctx context.Context, _ Endpoint, _ LiveSumma
 }
 
 func TestSenderBoundedQueueBackpressure(t *testing.T) {
+	t.Parallel()
 	bp := &blockingProvider{
 		started: make(chan struct{}, 1),
 		release: make(chan struct{}),
@@ -728,6 +734,7 @@ func TestSenderBoundedQueueBackpressure(t *testing.T) {
 }
 
 func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
+	t.Parallel()
 	key, pemStr := newTestP8Key(t)
 
 	var gotPath string
@@ -852,6 +859,7 @@ func TestAPNsDismissHeadersBodyCollapseIDAndNoPlaintext(t *testing.T) {
 }
 
 func TestSenderDismissPruneAndIndependentRateLimit(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestP8Key(t)
 
 	// 1. 410 Unregistered on Dismiss prunes the stale token.
@@ -967,6 +975,7 @@ func TestSenderDismissPruneAndIndependentRateLimit(t *testing.T) {
 }
 
 func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestP8Key(t)
 	now := time.Unix(1770000000, 0).UTC()
 
@@ -1126,6 +1135,7 @@ func TestAPNsPushLiveStartUpdateEndPayloadsAndHeaders(t *testing.T) {
 }
 
 func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
+	t.Parallel()
 	_, pemStr := newTestP8Key(t)
 	reg := newMemRegistry()
 
@@ -1161,21 +1171,27 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{}, 8)
-	sender := NewSender(&doneProvider{inner: apnsBad, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
-	defer sender.Close()
+	sendBadAndDrain := func(label string, ep Endpoint, sum LiveSummary) {
+		t.Helper()
+		done := make(chan struct{}, 1)
+		sender := NewSender(&doneProvider{inner: apnsBad, done: done}, reg, SenderOptions{Workers: 1, QueueSize: 4, LiveBurst: 10})
+		if !sender.EnqueueLive(ep, sum) {
+			sender.Close()
+			t.Fatalf("EnqueueLive(%s) returned false", label)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			sender.Close()
+			t.Fatalf("timed out waiting for %s delivery", label)
+		}
+		sender.Close()
+	}
 
 	// 1. ErrBadToken on live_start clears ONLY LiveStartToken, keeping Token, LiveEnabled, and LiveUpdateToken.
-	if !sender.EnqueueLive(Endpoint{
+	sendBadAndDrain("live_start", Endpoint{
 		FP: fp, Platform: "ios", Env: "prod", Token: "starttok01", TokenKind: TokenKindLiveStart, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventStart, Working: 1}) {
-		t.Fatal("EnqueueLive(start) returned false")
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for live_start delivery")
-	}
+	}, LiveSummary{Event: LiveEventStart, Working: 1})
 	got, ok, err := reg.GetPushEndpoint(fp)
 	if err != nil || !ok {
 		t.Fatalf("endpoint unexpectedly deleted on live_start ErrBadToken: ok=%v err=%v", ok, err)
@@ -1185,16 +1201,9 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	}
 
 	// 2. ErrBadToken on live_update clears ONLY LiveUpdateToken, keeping Token and LiveEnabled.
-	if !sender.EnqueueLive(Endpoint{
+	sendBadAndDrain("live_update", Endpoint{
 		FP: fp, Platform: "ios", Env: "prod", Token: "updatetok01", TokenKind: TokenKindLiveUpdate, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventUpdate, Working: 1}) {
-		t.Fatal("EnqueueLive(update) returned false")
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for live_update delivery")
-	}
+	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
 	got, ok, err = reg.GetPushEndpoint(fp)
 	if err != nil || !ok {
 		t.Fatalf("endpoint unexpectedly deleted on live_update ErrBadToken: ok=%v err=%v", ok, err)
@@ -1208,16 +1217,9 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	if err := reg.PutPushEndpoint(got); err != nil {
 		t.Fatal(err)
 	}
-	if !sender.EnqueueLive(Endpoint{
+	sendBadAndDrain("stale live_update", Endpoint{
 		FP: fp, Platform: "ios", Env: "prod", Token: "oldupdatetok", TokenKind: TokenKindLiveUpdate, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventUpdate, Working: 1}) {
-		t.Fatal("EnqueueLive(stale update) returned false")
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for stale live_update delivery")
-	}
+	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
 	got, ok, err = reg.GetPushEndpoint(fp)
 	if err != nil || !ok || got.LiveUpdateToken != "newupdatetok02" {
 		t.Fatalf("stale live_update cleared rotated token: %+v (ok=%v err=%v)", got, ok, err)
@@ -1236,16 +1238,9 @@ func TestSenderLivePruneSelectiveAndRateLimitIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !sender.EnqueueLive(Endpoint{
+	sendBadAndDrain("android live", Endpoint{
 		FP: androidFP, Platform: "android", Env: "prod", Token: "fcm-tok-bad", TokenKind: TokenKindDevice, Room: "hazy-gecko-59",
-	}, LiveSummary{Event: LiveEventUpdate, Working: 1}) {
-		t.Fatal("EnqueueLive(android) returned false")
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for android live delivery")
-	}
+	}, LiveSummary{Event: LiveEventUpdate, Working: 1})
 	if _, ok, err := reg.GetPushEndpoint(androidFP); err != nil || ok {
 		t.Fatalf("android endpoint still exists after device token ErrBadToken: ok=%v err=%v", ok, err)
 	}

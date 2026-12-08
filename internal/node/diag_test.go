@@ -26,6 +26,7 @@ func openDiagStream(t *testing.T, dl *directLink, tok string) *diag.Conn {
 // A direct QUIC diagnostic stream is served by the node's diagnostic handler:
 // the caller pings and runs a bounded bandwidth phase, never an SSH session.
 func TestDirectQUICDiag(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -51,6 +52,7 @@ func TestDirectQUICDiag(t *testing.T) {
 // DirectFlagDiag, R copies it into the ack it sends B, and B routes its leg to
 // the diagnostic handler — so the echo pings come back through the splice.
 func TestPeerRelayDiag(t *testing.T) {
+	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
 	b := newInnerServer(hostKey(t), "")

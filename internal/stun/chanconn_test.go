@@ -33,6 +33,7 @@ func newTestChanConn(ch <-chan Datagram, closed <-chan struct{}) (*ChanConn, *ne
 // A queued datagram is delivered with its source address, and a datagram
 // longer than the read buffer is truncated (a datagram socket's behaviour).
 func TestChanConnReadFromDelivery(t *testing.T) {
+	t.Parallel()
 	ch := make(chan Datagram, 2)
 	from := testAddr("203.0.113.7:1234")
 	ch <- Datagram{Data: []byte("hello"), Addr: from}
@@ -56,6 +57,7 @@ func TestChanConnReadFromDelivery(t *testing.T) {
 // A past read deadline makes ReadFrom return os.ErrDeadlineExceeded rather than
 // block for a datagram that never arrives.
 func TestChanConnReadDeadline(t *testing.T) {
+	t.Parallel()
 	c, _, _ := newTestChanConn(make(chan Datagram), make(chan struct{}))
 	if err := c.SetReadDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
@@ -84,6 +86,7 @@ func TestChanConnReadDeadline(t *testing.T) {
 
 // Closing the closed channel makes a parked ReadFrom return net.ErrClosed.
 func TestChanConnClosed(t *testing.T) {
+	t.Parallel()
 	closed := make(chan struct{})
 	c, _, _ := newTestChanConn(make(chan Datagram), closed)
 
@@ -108,6 +111,7 @@ func TestChanConnClosed(t *testing.T) {
 // WriteTo delegates to the transport's write function and LocalAddr to the
 // shared socket; Close is a no-op (the socket belongs to the caller).
 func TestChanConnWriteToAndLocalAddr(t *testing.T) {
+	t.Parallel()
 	c, wrote, payload := newTestChanConn(make(chan Datagram), make(chan struct{}))
 	to := testAddr("198.51.100.4:3478")
 	n, err := c.WriteTo([]byte("ping"), to)

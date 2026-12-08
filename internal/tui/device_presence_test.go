@@ -9,6 +9,7 @@ import (
 // lives on the libtunn SSH path after pairing (the pairing socket closes right
 // after welcome), and an ssh device is online while its TUI session is open.
 func TestDevicePresenceFromSSH(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	mem, err := ms.AddDevice(m.roomID, newKey(t, ""), "app")
 	if err != nil {

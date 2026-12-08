@@ -27,6 +27,7 @@ func testBlob(ct, sig string) *proto.AgentsBlob {
 }
 
 func TestLocalDirectoryAgentsParity(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -201,6 +202,7 @@ func TestRedisAgentsCASTTLRefreshCleanupAndWake(t *testing.T) {
 }
 
 func TestRedisAgentsRefreshEpochGuardedAndPutClearsOlder(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	edgeA := f.edge(t, "edge-a")
 	edgeB := f.edge(t, "edge-b")

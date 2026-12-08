@@ -32,6 +32,7 @@ func seedPeerCache(t *testing.T, path, relay, target string, e peerCacheEntry) {
 }
 
 func TestPeerCachePutGetTTL(t *testing.T) {
+	t.Parallel()
 	c := &peerCache{path: filepath.Join(t.TempDir(), "pc.json")}
 	e := peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 4000}},
@@ -55,6 +56,7 @@ func TestPeerCachePutGetTTL(t *testing.T) {
 // A clock that moved backwards (updated_at in the future) is a miss, not a
 // never-expiring hit.
 func TestPeerCacheClockSkewMiss(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "pc.json")
 	b, err := json.Marshal(peerCacheFile{Entries: map[string]peerCacheEntry{"k": {
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 4000}},
@@ -74,6 +76,7 @@ func TestPeerCacheClockSkewMiss(t *testing.T) {
 }
 
 func TestPeerCachePutPreservesOtherEntries(t *testing.T) {
+	t.Parallel()
 	c := &peerCache{path: filepath.Join(t.TempDir(), "pc.json")}
 	c.put("a", peerCacheEntry{Candidates: []proto.Candidate{{Type: "srflx", Host: "1.2.3.4", Port: 1}}})
 	c.put("b", peerCacheEntry{Candidates: []proto.Candidate{{Type: "srflx", Host: "5.6.7.8", Port: 2}}})
@@ -86,6 +89,7 @@ func TestPeerCachePutPreservesOtherEntries(t *testing.T) {
 }
 
 func TestPeerCacheFilePerms(t *testing.T) {
+	t.Parallel()
 	c := &peerCache{path: filepath.Join(t.TempDir(), "pc.json")}
 	c.put("k", peerCacheEntry{Candidates: []proto.Candidate{{Type: "srflx", Host: "1.2.3.4", Port: 1}}})
 	info, err := os.Stat(c.path)
@@ -100,6 +104,7 @@ func TestPeerCacheFilePerms(t *testing.T) {
 // A corrupt cache file degrades to an empty cache: a get misses and a put still
 // succeeds, never failing a dial.
 func TestPeerCacheCorruptFileDegrades(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "pc.json")
 	if err := os.WriteFile(path, []byte("not json {{{"), 0o600); err != nil {
 		t.Fatal(err)
@@ -118,6 +123,7 @@ func TestPeerCacheCorruptFileDegrades(t *testing.T) {
 // so a token (which authorizes exactly one relay-mediated punch) can never leak
 // from disk.
 func TestPeerCacheNeverStoresToken(t *testing.T) {
+	t.Parallel()
 	c := &peerCache{path: filepath.Join(t.TempDir(), "pc.json")}
 	c.put("k", peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 4000}},
@@ -136,6 +142,7 @@ func TestPeerCacheNeverStoresToken(t *testing.T) {
 // usablePeerCacheEntry accepts an entry with a host OR srflx candidate and a
 // parseable host key; it rejects a candidate-less or key-less entry.
 func TestUsablePeerCacheEntry(t *testing.T) {
+	t.Parallel()
 	good := peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 4000}},
 		HostKey:    authKeyLine(t, testHostKey(t)),

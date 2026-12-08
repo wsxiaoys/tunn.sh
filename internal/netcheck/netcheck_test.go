@@ -57,6 +57,7 @@ func blackholeUDP(t *testing.T) *net.UDPAddr {
 // cone and its mapped endpoint is reported, alongside the local candidates and
 // a relay RTT.
 func TestRunCone(t *testing.T) {
+	t.Parallel()
 	mapped := netip.MustParseAddrPort("203.0.113.7:40000")
 	primary := stunResponder(t, mapped)
 	secondary := stunResponder(t, mapped)
@@ -121,6 +122,7 @@ func TestRunCone(t *testing.T) {
 // TestRunSymmetric: the two servers see different mappings, so the NAT is
 // symmetric — the case that leaves an empty srflx today with no explanation.
 func TestRunSymmetric(t *testing.T) {
+	t.Parallel()
 	primary := stunResponder(t, netip.MustParseAddrPort("203.0.113.7:40000"))
 	secondary := stunResponder(t, netip.MustParseAddrPort("203.0.113.7:40001"))
 	res := Run(context.Background(), Config{
@@ -136,6 +138,7 @@ func TestRunSymmetric(t *testing.T) {
 // TestRunDisabled: TUNN_STUN off short-circuits to the disabled class, and the
 // check still returns a report (with local candidates) instead of failing.
 func TestRunDisabled(t *testing.T) {
+	t.Parallel()
 	res := Run(context.Background(), Config{Relay: "127.0.0.1:1", StunPrimary: "off"})
 	if res.NAT != stun.NATDisabled {
 		t.Fatalf("nat = %q, want %q", res.NAT, stun.NATDisabled)
@@ -148,6 +151,7 @@ func TestRunDisabled(t *testing.T) {
 // local black hole too, so the test does not depend on reaching the default
 // public secondary.
 func TestRunOffline(t *testing.T) {
+	t.Parallel()
 	primary := blackholeUDP(t)
 	secondary := blackholeUDP(t)
 	res := Run(context.Background(), Config{
@@ -169,6 +173,7 @@ func TestRunOffline(t *testing.T) {
 // TestRegionFromHeader pins the region extraction: the edge's own header is
 // the only source, trimmed, and a response without it yields "".
 func TestRegionFromHeader(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		header http.Header

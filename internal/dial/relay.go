@@ -132,6 +132,10 @@ type sshCLI struct {
 	// without reading the node's banner (a resume caller speaks first, and the
 	// node never speaks first on a resume stream).
 	resumeFallback bool
+
+	// signal configures the caller-side `_signal` proxy client. Zero value uses
+	// production defaults.
+	signal signalClient
 }
 
 // SetResumeFallback implements resumeFallbackTransport.
@@ -144,6 +148,9 @@ func newSSHCLI(cfg Config, port string) *sshCLI {
 		sshCmd = []string{"ssh"}
 	}
 	t := &sshCLI{sshCmd: sshCmd, relay: cfg.Relay, target: cfg.Target, port: port}
+	if cfg.signal != nil {
+		t.signal = *cfg.signal
+	}
 	// When :22 is blocked (or the policy forces it), tunnel the relay ssh
 	// through the :443 WebSocket endpoint instead.
 	if pc, ok := ssh443Proxy(cfg); ok {
@@ -165,7 +172,7 @@ type signalRelayPunch struct {
 }
 
 func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	resp, err := signalRequest(p.ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
+	resp, err := p.t.signal.request(p.ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
 	if err != nil {
 		return proto.PunchResp{}, err
 	}
@@ -186,7 +193,7 @@ const relaySignalTimeout = 8 * time.Second
 
 // Relay runs the in-room peer-relay signaling over the warm `_signal` proxy.
 func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
-	resp, err := signalRequest(ctx, t.relay, proto.SignalOpRelay, t.target, req)
+	resp, err := t.signal.request(ctx, t.relay, proto.SignalOpRelay, t.target, req)
 	if err != nil {
 		return proto.RelayResp{}, err
 	}
@@ -267,7 +274,7 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 		}
 		_ = pr.SetReadDeadline(time.Time{})
 	}
-	return &relayPipe{br: br, w: stdin, rd: pr, proc: p}, nil
+	return &relayPipe{br: br, w: stdin, rd: pr, proc: p, waited: waited}, nil
 }
 
 // baseArgs builds the common ssh flags shared by punch and the relay fallback,
@@ -333,7 +340,7 @@ func (t *sshCLI) diagArgs() []string {
 
 // Resolve asks the relay for the target's metadata over the warm `_signal` proxy.
 func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
-	resp, err := signalRequest(ctx, t.relay, proto.SignalOpResolve, t.target, nil)
+	resp, err := t.signal.request(ctx, t.relay, proto.SignalOpResolve, t.target, nil)
 	if err != nil {
 		return proto.ResolveInfo{}, err
 	}
@@ -372,8 +379,9 @@ func (t *sshCLI) DialDiag(ctx context.Context) (DiagStream, error) {
 		return nil, err
 	}
 	_ = pw.Close()
-	go func() { _ = cmd.Wait() }()
-	return &diagProcess{stdin: stdin, stdout: pr, errb: errb, proc: &process{cmd: cmd}}, nil
+	waited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waited) }()
+	return &diagProcess{stdin: stdin, stdout: pr, errb: errb, proc: &process{cmd: cmd}, waited: waited}, nil
 }
 
 // diagProcess is the desktop central-relay diagnostic stream: the `ssh <relay>
@@ -383,6 +391,7 @@ type diagProcess struct {
 	stdout io.ReadCloser
 	errb   *syncBuffer
 	proc   *process
+	waited <-chan struct{}
 }
 
 func (d *diagProcess) Read(b []byte) (int, error)  { return d.stdout.Read(b) }

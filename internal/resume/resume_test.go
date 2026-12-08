@@ -277,6 +277,7 @@ func attemptReattach(t *testing.T, m *Manager, sid SID, peerRecv uint64, tag []b
 // --- tests ------------------------------------------------------------------
 
 func TestMagicIsolation(t *testing.T) {
+	t.Parallel()
 	if !IsMagic([]byte("tunnres!")) {
 		t.Fatal("8-byte peek of our own prefix not detected")
 	}
@@ -298,6 +299,7 @@ func TestMagicIsolation(t *testing.T) {
 }
 
 func TestParseSID(t *testing.T) {
+	t.Parallel()
 	id, err := newSID()
 	if err != nil {
 		t.Fatal(err)
@@ -318,6 +320,7 @@ func TestParseSID(t *testing.T) {
 }
 
 func TestStreamingBothWays(t *testing.T) {
+	t.Parallel()
 	_, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 
@@ -339,6 +342,7 @@ func TestStreamingBothWays(t *testing.T) {
 }
 
 func TestCloseFromServer(t *testing.T) {
+	t.Parallel()
 	_, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 	sc.Close()
@@ -351,6 +355,7 @@ func TestCloseFromServer(t *testing.T) {
 }
 
 func TestCloseFromClient(t *testing.T) {
+	t.Parallel()
 	_, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 	cc.Close()
@@ -365,6 +370,7 @@ func TestCloseFromClient(t *testing.T) {
 // TestDropResumeByteExact drops the transport mid-session, in both directions,
 // and checks that every byte arrives exactly once and in order.
 func TestDropResumeByteExact(t *testing.T) {
+	t.Parallel()
 	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 
@@ -448,6 +454,7 @@ func TestDropResumeByteExact(t *testing.T) {
 // TestLargeCatchup replays a large tail in both directions at once to prove the
 // concurrent catchup exchange cannot deadlock.
 func TestLargeCatchup(t *testing.T) {
+	t.Parallel()
 	scfg := ServerDefaults()
 	ccfg := ClientDefaults()
 	ccfg.MaxBackup = 4 << 20
@@ -502,6 +509,7 @@ func TestLargeCatchup(t *testing.T) {
 // TestBackpressureAndRevive fills the disconnect buffer, proves the writer
 // blocks, then reconnects and proves delivery resumes and the buffer is trimmed.
 func TestBackpressureAndRevive(t *testing.T) {
+	t.Parallel()
 	ccfg := ClientDefaults()
 	ccfg.MaxBackup = 1024
 	ccfg.DisconnectBuf = 4096
@@ -557,6 +565,7 @@ func TestBackpressureAndRevive(t *testing.T) {
 // TestAuthRejected checks that a bad HMAC and an unknown sid are both rejected
 // and that neither disturbs the live session.
 func TestAuthRejected(t *testing.T) {
+	t.Parallel()
 	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 	sid := cl.SID()
@@ -585,6 +594,7 @@ func TestAuthRejected(t *testing.T) {
 }
 
 func TestCloseByOwnerActive(t *testing.T) {
+	t.Parallel()
 	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 
 	if !h.m.AttachOwner(cl.SID(), "keyA") {
@@ -607,6 +617,7 @@ func TestCloseByOwnerActive(t *testing.T) {
 }
 
 func TestCloseByOwnerDetached(t *testing.T) {
+	t.Parallel()
 	h, cl, _, _ := connect(t, ServerDefaults(), ClientDefaults())
 
 	if !h.m.AttachOwner(cl.SID(), "keyB") {
@@ -631,6 +642,7 @@ func TestCloseByOwnerDetached(t *testing.T) {
 // TestHeartbeatDeadLink proves a silently dead transport is detected and the
 // session reconnects.
 func TestHeartbeatDeadLink(t *testing.T) {
+	t.Parallel()
 	ccfg := ClientDefaults()
 	ccfg.PingInterval = 40 * time.Millisecond
 	ccfg.DeadTimeout = 120 * time.Millisecond
@@ -656,6 +668,7 @@ func TestHeartbeatDeadLink(t *testing.T) {
 // DeadTimeout: the transport goes silently dead (reads block, writes are
 // dropped, the sockets stay open) and only ProbeNow may sever it.
 func TestProbeNowSeverDeadLink(t *testing.T) {
+	t.Parallel()
 	ccfg := ClientDefaults()
 	ccfg.PingInterval = time.Hour // no periodic ping: only the probe acts
 	ccfg.DeadTimeout = time.Hour  // the watchdog must not be what severs it
@@ -689,6 +702,7 @@ func TestProbeNowSeverDeadLink(t *testing.T) {
 // the PING is answered within the window, so no reconnect happens and the
 // session keeps serving.
 func TestProbeNowHealthyNoDisrupt(t *testing.T) {
+	t.Parallel()
 	ccfg := ClientDefaults()
 	ccfg.PingInterval = time.Hour
 	ccfg.DeadTimeout = time.Hour
@@ -721,6 +735,7 @@ func TestProbeNowHealthyNoDisrupt(t *testing.T) {
 // TestGraceTTLExpiry checks that a detached session is reaped after its grace
 // window and that a blocked writer is released.
 func TestGraceTTLExpiry(t *testing.T) {
+	t.Parallel()
 	scfg := ServerDefaults()
 	scfg.GraceTTL = 800 * time.Millisecond
 	scfg.ReapInterval = 20 * time.Millisecond
@@ -772,6 +787,7 @@ func TestGraceTTLExpiry(t *testing.T) {
 // fresh transport mid-transfer and every byte arrives exactly once, in order,
 // with the logical session never closing.
 func TestSwapTransportByteExact(t *testing.T) {
+	t.Parallel()
 	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 
@@ -844,6 +860,7 @@ func TestSwapTransportByteExact(t *testing.T) {
 // the candidate transport and leaves the live session completely undisturbed:
 // the session keeps delivering bytes afterwards.
 func TestSwapTransportFailureKeepsLiveTransport(t *testing.T) {
+	t.Parallel()
 	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
 	cc := cl.Conn()
 
@@ -873,6 +890,7 @@ func TestSwapTransportFailureKeepsLiveTransport(t *testing.T) {
 // TestSampleRTTAndLastRTT proves the PING/PONG round-trip is measured and
 // exposed both as an on-demand sample and as the last recorded value.
 func TestSampleRTTAndLastRTT(t *testing.T) {
+	t.Parallel()
 	_, cl, _, _ := connect(t, ServerDefaults(), ClientDefaults())
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -890,6 +908,7 @@ func TestSampleRTTAndLastRTT(t *testing.T) {
 // single frame), and that once the reader resumes every byte arrives intact and
 // in order.
 func TestIncomingBackpressureBounded(t *testing.T) {
+	t.Parallel()
 	ccfg := ClientDefaults()
 	ccfg.MaxInbuf = 64 << 10
 	_, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
@@ -983,6 +1002,7 @@ func TestBackpressureKeepsSessionAlive(t *testing.T) {
 // its peak allocation: after the queue drains, an oversized backing array is
 // released, and the queue stays usable.
 func TestInbufReleasesOversizedBackingArray(t *testing.T) {
+	t.Parallel()
 	var b inbuf
 	burst := pattern(0, 1<<20)
 	b.push(burst)
@@ -1022,6 +1042,7 @@ func TestInbufReleasesOversizedBackingArray(t *testing.T) {
 // initial OPEN → OK round trip (before any keepalive ping) and again on each
 // periodic PING → PONG.
 func TestOnRTTReportsOpenAndPing(t *testing.T) {
+	t.Parallel()
 	samples := make(chan time.Duration, 16)
 	ccfg := ClientDefaults()
 	ccfg.PingInterval = 25 * time.Millisecond
@@ -1055,6 +1076,7 @@ func TestOnRTTReportsOpenAndPing(t *testing.T) {
 // disturbing the live session, while an accepted candidate installs the new
 // transport and updates LastRTT without firing OnRTT.
 func TestSwapTransportIfGate(t *testing.T) {
+	t.Parallel()
 	rttCh := make(chan time.Duration, 8)
 	ccfg := ClientDefaults()
 	ccfg.PingInterval = time.Hour // isolate handshake samples from periodic pings
@@ -1134,6 +1156,7 @@ func TestSwapTransportIfGate(t *testing.T) {
 // client rotates its SID before retrying OPEN instead of looping on duplicate
 // SID rejections for the entire grace window.
 func TestOpenRetryRotatesSIDAfterAmbiguousDrop(t *testing.T) {
+	t.Parallel()
 	cfg := Config{
 		GraceTTL:         5 * time.Second,
 		PingInterval:     time.Second,
@@ -1213,6 +1236,7 @@ func (d *dropAfterReadConn) Write(p []byte) (int, error) {
 // detaches: registration on a live transport reports "up" at once, a detach
 // reports "down", and the reattach reports "up" again.
 func TestVirtualConnOnTransport(t *testing.T) {
+	t.Parallel()
 	h, _, vc, _ := connect(t, ServerDefaults(), ClientDefaults())
 
 	events := make(chan bool, 16)
@@ -1241,6 +1265,7 @@ func TestVirtualConnOnTransport(t *testing.T) {
 //  3. Passing nil to setConnCallback / setConnCallbackWithState fences any
 //     in-flight callback before returning and prevents any later invocation.
 func TestOnTransportSerializedOrderingAndUnregisterFence(t *testing.T) {
+	t.Parallel()
 	id, err := newSID()
 	if err != nil {
 		t.Fatal(err)

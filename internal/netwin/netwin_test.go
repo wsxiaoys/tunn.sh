@@ -8,6 +8,7 @@ import (
 // The flow-control windows are tunables, not design decisions: pin the exact
 // values so an accidental edit is caught here rather than on a WAN link.
 func TestWindowValues(t *testing.T) {
+	t.Parallel()
 	if QUICStreamWindowInitial != 2<<20 {
 		t.Errorf("QUICStreamWindowInitial = %d, want %d", QUICStreamWindowInitial, 2<<20)
 	}
@@ -38,6 +39,7 @@ func TestWindowValues(t *testing.T) {
 // at least as large as a single stream's, or quic-go clamps them and the
 // intended sizes silently do not apply.
 func TestWindowSanity(t *testing.T) {
+	t.Parallel()
 	if QUICStreamWindowInitial > QUICStreamWindowMax {
 		t.Errorf("initial stream window %d exceeds max %d", QUICStreamWindowInitial, QUICStreamWindowMax)
 	}

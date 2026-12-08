@@ -158,6 +158,7 @@ func TestInterEdgeTwoServers(t *testing.T) {
 // Without --edge-addr there is no listener, no peer pool and no advertised
 // address: the lease names the edge only, and tunn:edge:<id> is absent.
 func TestNoEdgeAddrNoListener(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	s := newRedisServer(t, mr, "")
 	if s.InterEdge != nil || s.Peers != nil {
@@ -186,6 +187,7 @@ func TestNoEdgeAddrNoListener(t *testing.T) {
 // A wildcard inter-edge address stops startup: the listener is
 // unauthenticated by design, so it binds only a given address.
 func TestEdgeAddrWildcardRefused(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	for _, addr := range []string{"0.0.0.0:7443", "[::]:7443", ":7443"} {
 		_, err := New(Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: addr,
@@ -208,6 +210,7 @@ func TestEdgeAddrNeedsRedis(t *testing.T) {
 // auto with the local store stops startup too, before
 // any interface is read.
 func TestEdgeAddrAutoNeedsRedis(t *testing.T) {
+	t.Parallel()
 	_, err := New(Config{RoomsDir: t.TempDir(), EdgeAddr: "auto", Public: "tunn.sh"})
 	if err == nil || !strings.Contains(err.Error(), "TUNN_REDIS_URL") {
 		t.Fatalf("EdgeAddr auto with the local store: err = %v; want refused", err)

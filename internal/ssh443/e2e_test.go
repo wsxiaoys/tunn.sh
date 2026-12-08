@@ -151,6 +151,7 @@ func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
 // reached with ssh443.Dial, carries a real ssh.NewClientConn, a session exec
 // and a multi-MiB bidirectional transfer.
 func TestDialEndToEnd(t *testing.T) {
+	t.Parallel()
 	key := testSigner(t)
 	addr, hostKey := startRelay(t, key)
 
@@ -214,6 +215,7 @@ func TestDialEndToEnd(t *testing.T) {
 // An unknown caller key is refused by the relay's upgrade auth, and the proxy
 // can tell that apart from a transport failure.
 func TestDialUnknownKeyRejected(t *testing.T) {
+	t.Parallel()
 	admin := testSigner(t)
 	stranger := testSigner(t)
 	addr, _ := startRelay(t, admin)

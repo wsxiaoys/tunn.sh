@@ -43,6 +43,7 @@ func localAddrPort(t *testing.T, pc net.PacketConn) netip.AddrPort {
 // startup, serves real Binding requests, and shuts the listener down on Drain
 // without hanging.
 func TestSTUNServerLifecycle(t *testing.T) {
+	t.Parallel()
 	s := newStunTestServer(t, "127.0.0.1:0")
 	if s.StunAddr == "" {
 		t.Fatal("StunAddr is empty, want the bound UDP address")
@@ -71,6 +72,7 @@ func TestSTUNServerLifecycle(t *testing.T) {
 // TestSTUNServerDisabled: with STUNAddr empty no socket is bound and Serve is
 // not started.
 func TestSTUNServerDisabled(t *testing.T) {
+	t.Parallel()
 	s := newStunTestServer(t, "")
 	if s.StunAddr != "" {
 		t.Errorf("StunAddr = %q, want empty when disabled", s.StunAddr)
@@ -81,6 +83,7 @@ func TestSTUNServerDisabled(t *testing.T) {
 // TestSTUNServerBadAddr: a bad STUN address fails startup rather than being
 // discovered at first use.
 func TestSTUNServerBadAddr(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	_, err := New(Config{
 		Addr:        "127.0.0.1:0",

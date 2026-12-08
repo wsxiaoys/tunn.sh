@@ -272,6 +272,7 @@ func buildTermStateContract() termStateContractDoc {
 }
 
 func TestTermStateGolden(t *testing.T) {
+	t.Parallel()
 	doc := buildTermStateContract()
 	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

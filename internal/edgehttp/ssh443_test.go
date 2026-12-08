@@ -58,6 +58,7 @@ func upgradeRequest() *http.Request {
 // TestSSHUpgradeAuth: the root upgrade credential (M-ssh-443) accepts only a
 // fresh signature by a key the room knows and that is not a browser device.
 func TestSSHUpgradeAuth(t *testing.T) {
+	t.Parallel()
 	st, _ := store.Open("")
 	m := mesh.New(st)
 	admin := signer(t)
@@ -145,6 +146,7 @@ func TestSSHUpgradeAuth(t *testing.T) {
 // carries bytes both ways; an invalid one is an ordinary GET / (200), never a
 // 101.
 func TestSSHUpgradeSplice(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -236,6 +238,7 @@ func TestSSHUpgradeSplice(t *testing.T) {
 // Sec-WebSocket-Protocol token (a browser cannot set headers), and the server
 // must echo the selected subprotocol or a browser drops the connection.
 func TestSSHUpgradeSubprotocol(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

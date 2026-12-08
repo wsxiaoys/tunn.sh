@@ -15,6 +15,7 @@ import (
 // TestOnRouteReportsDirectWinner: the race reports the winning path through
 // Config.OnRoute, with the measured RTT, so a caller can surface the live route.
 func TestOnRouteReportsDirectWinner(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
@@ -56,6 +57,7 @@ func TestOnRouteReportsDirectWinner(t *testing.T) {
 // the live route before a swap actually lands (TestOnRouteFlipsOnBackgroundUpgrade
 // covers the report after the swap).
 func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
@@ -90,6 +92,7 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 // relay and is then upgraded to a direct path reports the relay first, then the
 // upgraded kind, so the UI can move the badge when the swap lands.
 func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()

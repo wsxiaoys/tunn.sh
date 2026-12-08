@@ -9,6 +9,7 @@ import (
 // The edge's node-tunnel yamux session uses the raised stream window, matching
 // the node's dial-out client, so neither side caps the tunnel at window/RTT.
 func TestYamuxConfigWindow(t *testing.T) {
+	t.Parallel()
 	cfg := yamuxConfig()
 	if cfg.MaxStreamWindowSize != netwin.SessionStreamWindow {
 		t.Errorf("MaxStreamWindowSize = %d, want %d", cfg.MaxStreamWindowSize, netwin.SessionStreamWindow)

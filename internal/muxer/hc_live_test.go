@@ -81,16 +81,10 @@ func startDisposableHCServer(t *testing.T) (sockPath string, hcEnv []string) {
 		_ = os.RemoveAll(tmpDir)
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if info, err := os.Stat(sockPath); err != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("hc server socket %s did not appear", sockPath)
-	}
+	eventually(t, 5*time.Second, fmt.Sprintf("hc server socket %s to appear", sockPath), func() bool {
+		info, err := os.Stat(sockPath)
+		return err == nil && info.Mode()&os.ModeSocket != 0
+	})
 
 	withEnviron(t, hcEnv)
 	return sockPath, hcEnv
@@ -137,17 +131,10 @@ func hcLiveGetSize(t *testing.T, conn *hcConn, tid string) (uint16, uint16) {
 
 func waitHCSize(t *testing.T, conn *hcConn, tid string, wantCols, wantRows uint16) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	eventually(t, 3*time.Second, fmt.Sprintf("terminal %s size %dx%d", tid, wantCols, wantRows), func() bool {
 		c, r := hcLiveGetSize(t, conn, tid)
-		if c == wantCols && r == wantRows {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("terminal %s size = %dx%d, want %dx%d", tid, c, r, wantCols, wantRows)
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
+		return c == wantCols && r == wantRows
+	})
 }
 
 func TestHCLiveHubAndEvents(t *testing.T) {
@@ -177,33 +164,20 @@ func TestHCLiveHubAndEvents(t *testing.T) {
 	)
 	tEv := hcLiveRunTerminal(t, sockPath, workDir, []string{"/bin/sh", "-c", cmd})
 
-	deadline := time.Now().Add(5 * time.Second)
-	var gotTab *Tab
-	var gotCwd string
-	for {
+	eventually(t, 5*time.Second, fmt.Sprintf("live events on %s (title=live-title blocked/permission cwd=%q)", tEv, subDir), func() bool {
 		tabs, cwd, err := (hcMuxer{}).Tabs(ctx, Query{Shell: "hc attach", Unit: tEv, NeedCwd: true})
 		if err != nil {
 			t.Fatalf("Tabs: %v", err)
 		}
-		gotTab = nil
 		for i := range tabs {
 			if tabs[i].ID == tEv {
-				cp := tabs[i]
-				gotTab = &cp
-				break
+				return tabs[i].Title == "live-title" &&
+					tabs[i].Status != nil && tabs[i].Status.State == "blocked" && tabs[i].Status.Kind == "permission" &&
+					cwd == subDir
 			}
 		}
-		gotCwd = cwd
-		if gotTab != nil && gotTab.Title == "live-title" &&
-			gotTab.Status != nil && gotTab.Status.State == "blocked" && gotTab.Status.Kind == "permission" &&
-			gotCwd == subDir {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for live events on %s: tab=%+v cwd=%q (want title=live-title blocked/permission cwd=%q)", tEv, gotTab, gotCwd, subDir)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return false
+	})
 
 	// CloseTab kills tEv and returns surviving neighbour tNew.
 	next, err := (hcMuxer{}).CloseTab(ctx, Query{Shell: "hc attach", Unit: tEv}, tEv)

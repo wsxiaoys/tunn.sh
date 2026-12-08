@@ -16,6 +16,7 @@ import (
 // An inline host key (TUNN_HOST_KEY) must boot a server with no key file on
 // disk, presenting exactly the supplied key.
 func TestHostKeyFromPEM(t *testing.T) {
+	t.Parallel()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -56,6 +57,7 @@ func TestHostKeyFromPEM(t *testing.T) {
 // A path and inline text are two sources for one identity: refuse rather than
 // pick one silently.
 func TestHostKeyBothSourcesRejected(t *testing.T) {
+	t.Parallel()
 	_, err := New(Config{
 		RoomsDir:    t.TempDir(),
 		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"),

@@ -47,6 +47,7 @@ func waitOnlineNames(t *testing.T, m *Mesh, room string, want ...string) {
 // host key, platform, shell, stream kinds — under its room name, next to A's
 // own nodes; a clean disconnect (node.offline) takes it out of A's view.
 func TestPresenceRemoteNodeOnline(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gpu, mac := newKey(t), newKey(t)
@@ -85,6 +86,7 @@ func TestPresenceRemoteNodeOnline(t *testing.T) {
 // A key that is no longer a member of the room is not shown, even while the
 // other edge's node.offline has not arrived: membership gates the view.
 func TestPresenceRevokedMemberDisappears(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gpu := newKey(t)
@@ -110,6 +112,7 @@ func TestPresenceRevokedMemberDisappears(t *testing.T) {
 // the resync on subscribe (no replay on pub/sub), and a resync drops an
 // entry whose lease is gone: an edge that died without node.offline.
 func TestPresenceResyncFromLeases(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	b := f.edge(t, "b")
 	gpu := newKey(t)
@@ -148,6 +151,7 @@ func TestPresenceResyncFromLeases(t *testing.T) {
 // inter-edge address keeps no view (such a node is offline there),
 // and a node held by an edge without one is not shown elsewhere.
 func TestPresenceNeedsInterEdgeAddresses(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b, noAddr := f.edge(t, "a"), f.edge(t, "b"), f.edgeAt(t, "n", "")
 	gpu, mac := newKey(t), newKey(t)
@@ -172,6 +176,7 @@ func TestPresenceNeedsInterEdgeAddresses(t *testing.T) {
 // A node that moves from edge B to edge A is shown once on A, from its local
 // tunnel, and stays online there when B's late node.offline arrives.
 func TestPresenceNodeMovesHere(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gpu := newKey(t)
@@ -197,6 +202,7 @@ func TestPresenceNodeMovesHere(t *testing.T) {
 
 // The in-process backend has no other edges: Online is the local tunnels.
 func TestPresenceLocalBackend(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
@@ -208,6 +214,7 @@ func TestPresenceLocalBackend(t *testing.T) {
 // A splice the holding edge answers offline drops the node from the caller
 // edge's view: the moment this edge learns its entry is a phantom.
 func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	gpu := newKey(t)
@@ -235,6 +242,7 @@ func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
 // node (still in flight when the node reconnected here) is not recorded, so
 // it cannot resurface as a phantom once the local tunnel ends.
 func TestPresenceIgnoresOlderRegistrationThanLocal(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	gpu := newKey(t)
@@ -255,6 +263,7 @@ func TestPresenceIgnoresOlderRegistrationThanLocal(t *testing.T) {
 // node held by an edge without a region shows none, and its lease has no
 // "region" field at all.
 func TestPresenceLeaseCarriesRegion(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edgeIn(t, "a", "a.internal:7443", "")
 	b := f.edgeIn(t, "b", "b.internal:7443", "sin")

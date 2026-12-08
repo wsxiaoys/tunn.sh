@@ -10,6 +10,7 @@ import (
 )
 
 func TestPercentUsed(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		total, avail uint64
 		want         int
@@ -29,6 +30,7 @@ func TestPercentUsed(t *testing.T) {
 }
 
 func TestParseProcStat(t *testing.T) {
+	t.Parallel()
 	s, ok := parseProcStat("cpu  10 20 30 40 50 60 70 80 90 100")
 	if !ok {
 		t.Fatal("valid line rejected")
@@ -47,6 +49,7 @@ func TestParseProcStat(t *testing.T) {
 }
 
 func TestParseIostatCPU(t *testing.T) {
+	t.Parallel()
 	out := "              disk0       cpu    load average\n" +
 		"    KB/t  tps  MB/s  us sy id   1m   5m   15m\n" +
 		"    8.50  382  3.17   8  5 87  4.62 3.14 3.05\n" +
@@ -68,6 +71,7 @@ func TestParseIostatCPU(t *testing.T) {
 }
 
 func TestParseVMStat(t *testing.T) {
+	t.Parallel()
 	out := "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" +
 		"Pages free:                                   305318.\n" +
 		"Pages active:                                2725685.\n" +

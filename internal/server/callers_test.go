@@ -30,6 +30,7 @@ func testCallerSession(c *callerSessions, room, caller, node string) *atomic.Boo
 // A paired device reaches every node, so only its own revocation, the node's
 // removal, or the room's close ends its session.
 func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +113,7 @@ func (unavailableStore) Lookup(string) (store.Room, store.Member, bool, error) {
 // A re-check that cannot read the store closes nothing: an outage is no
 // answer about the caller.
 func TestCallerSessionsRecheckKeepsSessionsOnOutage(t *testing.T) {
+	t.Parallel()
 	c := newCallerSessions(unavailableStore{})
 	s := testCallerSession(c, "room", testKey(t), testKey(t))
 	c.recheck("room")
@@ -126,6 +128,7 @@ func TestCallerSessionsRecheckKeepsSessionsOnOutage(t *testing.T) {
 
 // A session that ended is no longer re-checked.
 func TestCallerSessionsRemove(t *testing.T) {
+	t.Parallel()
 	c := newCallerSessions(unavailableStore{})
 	remove := c.add("room", &callerSession{caller: "k", node: "n", close: func() {}})
 	remove()
@@ -143,6 +146,7 @@ const testSweepInterval = 20 * time.Millisecond
 // closed by the next sweep, and an admitted session is left alone. (This is
 // the bound, not a reproduction of that interleaving.)
 func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -284,6 +288,7 @@ func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
 // A session whose caller is still admitted ended for some other reason (the
 // caller disconnected): the close path leaves it alone.
 func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -314,6 +319,7 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // A sweep that cannot read the store closes nothing.
 func TestCallerSessionsSweepKeepsSessionsOnOutage(t *testing.T) {
+	t.Parallel()
 	c := newCallerSessions(unavailableStore{})
 	s := testCallerSession(c, "room", testKey(t), testKey(t))
 	stop := c.sweep(testSweepInterval)

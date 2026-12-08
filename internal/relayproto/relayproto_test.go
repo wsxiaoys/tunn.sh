@@ -45,6 +45,7 @@ func sshEd25519Blob(pub ed25519.PublicKey) []byte {
 }
 
 func TestSignInVectors(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "relayproto", "vectors.json"))
 	if err != nil {
 		t.Fatal(err)

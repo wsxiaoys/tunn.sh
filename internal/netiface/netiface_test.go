@@ -27,6 +27,7 @@ func addr(t *testing.T, s string) netip.Addr {
 // Usable keeps RFC1918 / ULA / global and drops exactly the objectively
 // unusable classes (loopback, link-local, multicast, unspecified, CGNAT).
 func TestUsable(t *testing.T) {
+	t.Parallel()
 	keep := []string{
 		"192.168.1.20", // RFC1918
 		"10.0.0.5",     // RFC1918
@@ -69,6 +70,7 @@ func TestUsable(t *testing.T) {
 // build keeps docker0/veth (deprioritized but reported) and drops down
 // interfaces and unusable addresses; the default-route interface sorts first.
 func TestBuildFilteringAndPriority(t *testing.T) {
+	t.Parallel()
 	raw := []rawIface{
 		{Name: "eth0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.20/24")}},
 		{Name: "enp3s0", Up: true, Addrs: []netip.Prefix{pfx(t, "10.9.1.1/24")}}, // physical
@@ -112,6 +114,7 @@ func TestBuildFilteringAndPriority(t *testing.T) {
 
 // SameSubnet matches a remote address against the local interfaces' subnets.
 func TestSameSubnet(t *testing.T) {
+	t.Parallel()
 	addrs := []Addr{
 		{IP: addr(t, "192.168.1.20"), Prefix: pfx(t, "192.168.1.0/24"), Iface: "eth0"},
 		{IP: addr(t, "10.8.0.3"), Prefix: pfx(t, "10.8.0.0/24"), Iface: "eth1"},
@@ -129,6 +132,7 @@ func TestSameSubnet(t *testing.T) {
 }
 
 func TestPrefixOf(t *testing.T) {
+	t.Parallel()
 	// A 4-byte IPv4 net and a 16-byte IPv6 net both convert, keeping the
 	// interface's own address (not the masked network).
 	v4 := &net.IPNet{IP: net.IP{192, 168, 1, 20}, Mask: net.CIDRMask(24, 32)}

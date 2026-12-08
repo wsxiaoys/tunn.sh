@@ -140,6 +140,7 @@ func startDelayedResponder(t *testing.T, delay time.Duration, fixed netip.AddrPo
 // a real Bind, and on loopback the mapped address is the client's own socket —
 // the server-reflexive address, here with nothing in between.
 func TestServeAndBindLoopback(t *testing.T) {
+	t.Parallel()
 	srv := startServe(t, t.Context())
 	pc := clientSocket(t)
 
@@ -156,6 +157,7 @@ func TestServeAndBindLoopback(t *testing.T) {
 // and a wrong-cookie STUN-shaped packet must not crash or stall the server — a
 // valid Bind after them still succeeds.
 func TestServeIgnoresJunk(t *testing.T) {
+	t.Parallel()
 	srv := startServe(t, t.Context())
 	pc := clientSocket(t)
 
@@ -180,6 +182,7 @@ func TestServeIgnoresJunk(t *testing.T) {
 // TestBindIgnoresWrongTransactionID: a reply tagged with the wrong ID is
 // skipped, and the correct reply that follows still resolves.
 func TestBindIgnoresWrongTransactionID(t *testing.T) {
+	t.Parallel()
 	want := netip.MustParseAddrPort("198.51.100.7:54321")
 	srv := startResponder(t, fixedReply(want, true))
 	pc := clientSocket(t)
@@ -196,6 +199,7 @@ func TestBindIgnoresWrongTransactionID(t *testing.T) {
 // TestBindTimeout: a server that never replies yields an error, bounded by the
 // client's timeout/retry budget.
 func TestBindTimeout(t *testing.T) {
+	t.Parallel()
 	blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -212,6 +216,7 @@ func TestBindTimeout(t *testing.T) {
 
 // TestBindContextCancel: a canceled context ends the wait promptly.
 func TestBindContextCancel(t *testing.T) {
+	t.Parallel()
 	blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -231,6 +236,7 @@ func TestBindContextCancel(t *testing.T) {
 // mapping across both servers (not symmetric), different mapping (symmetric),
 // and a missing second server (degrade to non-symmetric).
 func TestDetectSymmetric(t *testing.T) {
+	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
 	farIP := netip.MustParseAddrPort("203.0.113.99:50000")
@@ -335,6 +341,7 @@ func testClient() client {
 
 // TestServeStopsOnCancel: canceling the context returns Serve without an error.
 func TestServeStopsOnCancel(t *testing.T) {
+	t.Parallel()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -357,6 +364,7 @@ func TestServeStopsOnCancel(t *testing.T) {
 // TestServeStopsOnClose: closing the socket (the server's own shutdown path)
 // also returns Serve cleanly.
 func TestServeStopsOnClose(t *testing.T) {
+	t.Parallel()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -376,6 +384,7 @@ func TestServeStopsOnClose(t *testing.T) {
 
 // TestListenAndServeBindError: an unusable address fails fast.
 func TestListenAndServeBindError(t *testing.T) {
+	t.Parallel()
 	if err := ListenAndServe(t.Context(), "127.0.0.1:99999"); err == nil {
 		t.Fatal("ListenAndServe on a bad port: err = nil, want error")
 	}
@@ -399,6 +408,7 @@ func (errWriteConn) SetReadDeadline(time.Time) error { return nil }
 // (stun-timeout), a primary that cannot be written to (udp-blocked), and an
 // unreachable secondary (unknown — the primary answer cannot be confirmed).
 func TestDetectNAT(t *testing.T) {
+	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
 
@@ -512,6 +522,7 @@ func TestDetectNAT(t *testing.T) {
 // answer must complete in one round trip (<350ms), not their sum (>=400ms),
 // while still classifying cone and symmetric correctly.
 func TestDetectNATParallel(t *testing.T) {
+	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
 	// A timeout longer than the server delay, so each exchange resolves on its
@@ -565,6 +576,7 @@ func TestDetectNATParallel(t *testing.T) {
 // with a live secondary still returns the secondary's mapping instead of losing
 // the srflx entirely.
 func TestDetectNATPrimaryDownFallback(t *testing.T) {
+	t.Parallel()
 	mapped := netip.MustParseAddrPort("203.0.113.7:41000")
 	primary := blackholeAddr(t)
 	secondary := startResponder(t, fixedReply(mapped, false))
@@ -587,6 +599,7 @@ func TestDetectNATPrimaryDownFallback(t *testing.T) {
 // TestValidNAT pins the taxonomy so a value on the wire that is not one of the
 // known classes is rejected.
 func TestValidNAT(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{NATCone, NATSymmetric, NATUDPBlocked, NATStunTimeout, NATDisabled, NATUnknown} {
 		if !ValidNAT(s) {
 			t.Errorf("ValidNAT(%q) = false, want true", s)

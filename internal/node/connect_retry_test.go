@@ -32,20 +32,17 @@ func (l *lockedBuf) String() string {
 	return l.b.String()
 }
 
-// swapRetrySeams replaces Run's connect seam and the initial retry backoff for
-// one test, restoring both on cleanup. Neither is safe under t.Parallel, and
-// neither test in this file uses it.
-func swapRetrySeams(t *testing.T, backoff time.Duration, attempt func(context.Context, Config, *innerServer, *directLink, *bool, bool) error) {
+// retryConfig builds a Config that touches no network: a loopback relay string
+// with STUN disabled, :443 fallback off, and fresh on-disk dirs, wired with
+// the given test hooks so retry tests run safely under t.Parallel.
+func retryConfig(t *testing.T, log io.Writer, hooks *nodeHooks) Config {
 	t.Helper()
-	prevOnce, prevBackoff := connectOnce, initialBackoff
-	connectOnce, initialBackoff = attempt, backoff
-	t.Cleanup(func() { connectOnce, initialBackoff = prevOnce, prevBackoff })
-}
-
-// retryConfig is a Config that touches no network: a loopback relay string with
-// STUN disabled, and fresh on-disk dirs.
-func retryConfig(t *testing.T, log io.Writer) Config {
-	t.Helper()
+	if hooks == nil {
+		hooks = &nodeHooks{}
+	}
+	if hooks.ssh443Mode == nil {
+		hooks.ssh443Mode = func() string { return "off" }
+	}
 	return Config{
 		Server:        "tunn.sh",
 		StateDir:      t.TempDir(),
@@ -54,6 +51,7 @@ func retryConfig(t *testing.T, log io.Writer) Config {
 		StunPrimary:   "off",
 		StunSecondary: "off",
 		Log:           log,
+		hooks:         hooks,
 	}
 }
 
@@ -63,34 +61,38 @@ func retryConfig(t *testing.T, log io.Writer) Config {
 // supervisor to restart `tunn daemon`, the old exit-on-first-failure killed the
 // node permanently on a startup DNS/network blip.
 func TestRunRetriesTransientInitialConnect(t *testing.T) {
-	t.Setenv(ssh443Env, "off") // stay on the retry path; no :443 probe
-	var attempts, connectedCount int32
-	swapRetrySeams(t, time.Millisecond, func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
-		n := atomic.AddInt32(&attempts, 1)
-		if n <= 2 {
-			return errors.New("dial tcp 203.0.113.7:22: network is unreachable")
-		}
-		if atomic.AddInt32(&connectedCount, 1) == 1 {
+	t.Parallel()
+	var attempts int32
+	connectedCh := make(chan struct{}, 1)
+	cfg := retryConfig(t, &lockedBuf{}, &nodeHooks{
+		initialBackoff: time.Millisecond,
+		connectOnce: func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
+			n := atomic.AddInt32(&attempts, 1)
+			if n <= 2 {
+				return errors.New("dial tcp 203.0.113.7:22: network is unreachable")
+			}
 			*connected = true
-		}
-		// Hold the "connection" open until the test cancels, as a live
-		// handshake would.
-		<-ctx.Done()
-		return ctx.Err()
+			select {
+			case connectedCh <- struct{}{}:
+			default:
+			}
+			// Hold the "connection" open until the test cancels, as a live
+			// handshake would.
+			<-ctx.Done()
+			return ctx.Err()
+		},
 	})
+	log := cfg.Log.(*lockedBuf)
 
-	log := &lockedBuf{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, retryConfig(t, log)) }()
+	go func() { done <- Run(ctx, cfg) }()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for atomic.LoadInt32(&connectedCount) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("Run never retried to a connection (attempts=%d):\n%s", atomic.LoadInt32(&attempts), log.String())
-		}
-		time.Sleep(2 * time.Millisecond)
+	select {
+	case <-connectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Run never retried to a connection (attempts=%d):\n%s", atomic.LoadInt32(&attempts), log.String())
 	}
 	if got := atomic.LoadInt32(&attempts); got < 3 {
 		t.Fatalf("connected after %d attempts, want >=3 (two transient failures first)", got)
@@ -113,16 +115,19 @@ func TestRunRetriesTransientInitialConnect(t *testing.T) {
 // first connect still returns immediately — a revoked key or a closed room is
 // not worth retrying.
 func TestRunDoesNotRetryFatalError(t *testing.T) {
-	t.Setenv(ssh443Env, "off")
+	t.Parallel()
 	var attempts int32
-	swapRetrySeams(t, time.Millisecond, func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
-		atomic.AddInt32(&attempts, 1)
-		return &FatalError{Msg: "not authorized"}
+	cfg := retryConfig(t, &lockedBuf{}, &nodeHooks{
+		initialBackoff: time.Millisecond,
+		connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+			atomic.AddInt32(&attempts, 1)
+			return &FatalError{Msg: "not authorized"}
+		},
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := Run(ctx, retryConfig(t, &lockedBuf{}))
+	err := Run(ctx, cfg)
 	var fatal *FatalError
 	if !errors.As(err, &fatal) {
 		t.Fatalf("Run returned %v, want *FatalError", err)
@@ -134,26 +139,25 @@ func TestRunDoesNotRetryFatalError(t *testing.T) {
 
 // TestRunCancelDuringInitialBackoff: cancelling the context while Run sleeps in
 // its initial-retry backoff returns nil at once — the sleep must be bounded by
-// ctx.Done, not a plain time.Sleep. The backoff is set far longer than the
-// deadline below, so a non-interruptible sleep fails the test.
+// ctx.Done, not an uninterruptible wait. The backoff is set far longer than the
+// deadline below, so a non-interruptible wait fails the test.
 func TestRunCancelDuringInitialBackoff(t *testing.T) {
-	t.Setenv(ssh443Env, "off")
-	swapRetrySeams(t, 30*time.Second, func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
-		return errors.New("dial tcp 203.0.113.7:22: network is unreachable")
+	t.Parallel()
+	log := &lockedBuf{}
+	cfg := retryConfig(t, log, &nodeHooks{
+		initialBackoff: 30 * time.Second,
+		connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+			return errors.New("dial tcp 203.0.113.7:22: network is unreachable")
+		},
 	})
 
-	log := &lockedBuf{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, retryConfig(t, log)) }()
+	go func() { done <- Run(ctx, cfg) }()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(log.String(), "retrying in") {
-		if time.Now().After(deadline) {
-			t.Fatalf("Run never reached the initial-retry backoff:\n%s", log.String())
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	eventually(t, 5*time.Second, "Run to reach the initial-retry backoff", func() bool {
+		return strings.Contains(log.String(), "retrying in")
+	})
 	cancel()
 	select {
 	case err := <-done:
@@ -169,10 +173,7 @@ func TestRunCancelDuringInitialBackoff(t *testing.T) {
 // $state/daemon.json as "reconnecting" (carrying the error and the retry delay),
 // and removes it on a clean exit.
 func TestRunPublishesLiveStatus(t *testing.T) {
-	t.Setenv(ssh443Env, "off")
-	swapRetrySeams(t, time.Hour, func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
-		return errors.New("dial tcp 203.0.113.7:22: connection refused")
-	})
+	t.Parallel()
 	dir := t.TempDir()
 	cfg := Config{
 		Server:        "tunn.sh",
@@ -182,6 +183,13 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 		StunPrimary:   "off",
 		StunSecondary: "off",
 		Log:           &lockedBuf{},
+		hooks: &nodeHooks{
+			initialBackoff: time.Hour,
+			ssh443Mode:     func() string { return "off" },
+			connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+				return errors.New("dial tcp 203.0.113.7:22: connection refused")
+			},
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -190,19 +198,13 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 
 	path := statusFilePath(dir)
 	var ls liveStatus
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	eventually(t, 5*time.Second, "Run to publish a reconnecting status", func() bool {
 		b, err := os.ReadFile(path)
-		if err == nil {
-			if jerr := json.Unmarshal(b, &ls); jerr == nil && ls.State == stateReconnecting {
-				break
-			}
+		if err != nil {
+			return false
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Run never published a reconnecting status (read err %v)", err)
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+		return json.Unmarshal(b, &ls) == nil && ls.State == stateReconnecting
+	})
 	if ls.LastError == "" || ls.RetryIn == "" {
 		t.Fatalf("reconnecting status missing error/retry: %+v", ls)
 	}
@@ -229,10 +231,7 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 // the key callers pin in their known_hosts. The data dir is created 0700 and
 // the key 0600.
 func TestRunKeepsHostKeyInDataDir(t *testing.T) {
-	t.Setenv(ssh443Env, "off")
-	swapRetrySeams(t, time.Hour, func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
-		return errors.New("dial tcp 203.0.113.7:22: connection refused")
-	})
+	t.Parallel()
 	base := t.TempDir()
 	state := filepath.Join(base, "state")
 	data := filepath.Join(base, "data") // must be created by Run
@@ -244,6 +243,13 @@ func TestRunKeepsHostKeyInDataDir(t *testing.T) {
 		StunPrimary:   "off",
 		StunSecondary: "off",
 		Log:           &lockedBuf{},
+		hooks: &nodeHooks{
+			initialBackoff: time.Hour,
+			ssh443Mode:     func() string { return "off" },
+			connectOnce: func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+				return errors.New("dial tcp 203.0.113.7:22: connection refused")
+			},
+		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -283,6 +289,7 @@ func TestRunKeepsHostKeyInDataDir(t *testing.T) {
 // Run refuses to start without a resolvable data dir rather than falling back
 // to $state (or a relative path): the identity has exactly one home.
 func TestRunRefusesWithoutDataDir(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	err := Run(context.Background(), Config{
 		Server:        "tunn.sh",

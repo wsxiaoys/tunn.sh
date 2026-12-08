@@ -31,6 +31,7 @@ func TestResolveEnv(t *testing.T) {
 // TestPrimaryDefault pins the relay-derived primary: "<host>:3478" for a routable
 // relay, "off" for an empty or loopback one.
 func TestPrimaryDefault(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ host, want string }{
 		{"tunn.sh", "tunn.sh:3478"},
 		{"edge.example.net", "edge.example.net:3478"},
@@ -49,6 +50,7 @@ func TestPrimaryDefault(t *testing.T) {
 // TestIsLoopbackHost pins loopback detection for the names and literals a caller
 // might hand us.
 func TestIsLoopbackHost(t *testing.T) {
+	t.Parallel()
 	for _, host := range []string{"localhost", "127.0.0.1", "127.1.2.3", "::1"} {
 		if !IsLoopbackHost(host) {
 			t.Errorf("IsLoopbackHost(%q) = false, want true", host)

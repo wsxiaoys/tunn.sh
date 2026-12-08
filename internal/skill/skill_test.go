@@ -12,6 +12,7 @@ import (
 )
 
 func TestMarkdown(t *testing.T) {
+	t.Parallel()
 	md := Markdown("hazy-gecko-59")
 	for _, want := range []string{
 		"name: tunn",
@@ -181,6 +182,7 @@ func TestInstall(t *testing.T) {
 }
 
 func TestSnippetPS1(t *testing.T) {
+	t.Parallel()
 	s := SnippetPS1("hazy-gecko-59")
 	wantB64 := base64.StdEncoding.EncodeToString([]byte(Markdown("hazy-gecko-59")))
 	for _, want := range []string{

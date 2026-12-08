@@ -18,6 +18,7 @@ import (
 // unless it is dramatically slower, a peer relay wins only when it is at least
 // as fast as the live relay, and with no relay sample any answer is accepted.
 func TestAcceptUpgradePolicy(t *testing.T) {
+	t.Parallel()
 	const rtt = 40 * time.Millisecond
 	cases := []struct {
 		name      string
@@ -50,6 +51,7 @@ func TestAcceptUpgradePolicy(t *testing.T) {
 // candidate and returns it (kind direct) with a measured RTT, without starting
 // the central relay.
 func TestProbeUpgradeFindsDirect(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
@@ -88,6 +90,7 @@ func TestProbeUpgradeFindsDirect(t *testing.T) {
 // TestProbeUpgradeFindsPeerRelay: with no direct candidate the probe races the
 // in-room peer relay the signaling offers and returns it (kind peer-relay).
 func TestProbeUpgradeFindsPeerRelay(t *testing.T) {
+	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
 	off := proto.RelayOffer{
 		Name:       "r1",
@@ -121,6 +124,7 @@ func TestProbeUpgradeFindsPeerRelay(t *testing.T) {
 // TestProbeUpgradeNoPath: with no reachable candidate and no peer relay, the
 // probe gives up at the upgrade window instead of blocking on the relay.
 func TestProbeUpgradeNoPath(t *testing.T) {
+	t.Parallel()
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 50 * time.Millisecond,
@@ -143,6 +147,7 @@ func TestProbeUpgradeNoPath(t *testing.T) {
 // TestUpgradeLoopStopsOnContext proves the upgrade goroutine shuts down cleanly
 // when the session ends, before it has found anything to swap to.
 func TestUpgradeLoopStopsOnContext(t *testing.T) {
+	t.Parallel()
 	cl, err := resume.NewClient(func() (net.Conn, error) {
 		return nil, errors.New("no transport")
 	}, resume.ClientDefaults())
@@ -153,7 +158,11 @@ func TestUpgradeLoopStopsOnContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.upgradeLoop(ctx, cl); close(done) }()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("upgradeLoop exited before context cancellation")
+	case <-time.After(30 * time.Millisecond):
+	}
 	cancel()
 	select {
 	case <-done:
@@ -180,6 +189,7 @@ func TestStartUpgradeDisabledByEnv(t *testing.T) {
 // to probe: a direct/WAN path is the top tier, a peer relay the middle one, and
 // everything else (the central relay) the fallback.
 func TestTierForKind(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		kind string
 		want pathTier
@@ -244,6 +254,7 @@ func loopbackResumeClient(t *testing.T) (*resume.Client, *resume.Manager) {
 // send upgrade probes at all — the loop sleeps idle until a drop falls back to a
 // slower tier.
 func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
+	t.Parallel()
 	cl, _ := loopbackResumeClient(t)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 
@@ -264,7 +275,7 @@ func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
 	go r.upgradeLoop(ctx, cl)
 
 	// Several cooldown cycles: a direct-riding session must stay silent.
-	time.Sleep(200 * time.Millisecond)
+	<-time.After(150 * time.Millisecond)
 	if n := probes.Load(); n != 0 {
 		t.Fatalf("upgradeLoop sent %d probes while riding direct; want 0", n)
 	}
@@ -276,6 +287,7 @@ func TestUpgradeLoopIdlesOnDirect(t *testing.T) {
 // On direct the loop idles; the fall back (setPathTier(pathRelay) + kickUpgrade,
 // exactly what redial does) must wake it at once and swap back onto direct.
 func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	cl, mgr := loopbackResumeClient(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
@@ -339,6 +351,7 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 // (the lateral-upgrade change), so the offer here is unreachable: the stage
 // fires but can never win, and direct is the path that lands.
 func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	cl, mgr := loopbackResumeClient(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
@@ -387,7 +400,7 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 			}
 			// Now on direct: the loop must idle, sending no further probes.
 			before := probes.Load()
-			time.Sleep(200 * time.Millisecond)
+			<-time.After(150 * time.Millisecond)
 			if n := probes.Load(); n != before {
 				t.Fatalf("loop kept probing after reaching direct: %d → %d", before, n)
 			}
@@ -404,6 +417,7 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 // PeerRelayLateralMinRatio (20%) faster than the live path, and never without a
 // live RTT sample. Direct upgrades from a peer relay keep the old policy.
 func TestPeerRelayLateralHysteresis(t *testing.T) {
+	t.Parallel()
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 	cases := []struct {
 		name    string
@@ -508,6 +522,7 @@ func loopbackResumeClientDelayed(t *testing.T, delay time.Duration) (*resume.Cli
 // on the loopback relay; the candidate is a real node on loopback, so the swap
 // only fires when the live path really is slower by the required margin.
 func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
+	t.Parallel()
 	run := func(t *testing.T, liveDelay time.Duration, wantSwap bool) {
 		t.Helper()
 		cl, mgr := loopbackResumeClientDelayed(t, liveDelay)
@@ -537,7 +552,11 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 		defer cancel()
 		go r.upgradeLoop(ctx, cl)
 
-		deadline := time.After(6 * time.Second)
+		wait := 6 * time.Second
+		if !wantSwap {
+			wait = 600 * time.Millisecond
+		}
+		deadline := time.After(wait)
 		for {
 			select {
 			case rt := <-routes:
@@ -569,8 +588,14 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 		}
 	}
 
-	t.Run("materially-faster-swaps", func(t *testing.T) { run(t, 50*time.Millisecond, true) })
-	t.Run("within-margin-stays", func(t *testing.T) { run(t, 0, false) })
+	t.Run("materially-faster-swaps", func(t *testing.T) {
+		t.Parallel()
+		run(t, 50*time.Millisecond, true)
+	})
+	t.Run("within-margin-stays", func(t *testing.T) {
+		t.Parallel()
+		run(t, 0, false)
+	})
 }
 
 // TestPeerRelayUpgradeMeasuresEndToEndRTT pins the regression where a peer
@@ -582,7 +607,9 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 //     the swap MUST report the real end-to-end RTT (including R ↔ target),
 //     not the ~1ms caller ↔ R DirectAck time.
 func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
+	t.Parallel()
 	t.Run("rejects-near-relay-with-slow-target-hop", func(t *testing.T) {
+		t.Parallel()
 		// Fast live relay (~1ms); peer relay answers DirectAck immediately on
 		// loopback, but its R ↔ target leg adds 60ms per read/write (~120ms RTT).
 		cl, mgr := loopbackResumeClientDelayed(t, 0)
@@ -625,6 +652,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 	})
 
 	t.Run("reports-end-to-end-rtt-including-target-hop", func(t *testing.T) {
+		t.Parallel()
 		// Slow live relay (~240ms RTT); peer relay answers DirectAck immediately
 		// on loopback, and its R ↔ target leg adds 40ms per read/write (~80ms RTT).
 		cl, mgr := loopbackResumeClientDelayed(t, 120*time.Millisecond)

@@ -8,6 +8,7 @@ import (
 // A run's wait grows to the cap: the jitter's upper bound doubles from Min to
 // Max and stays there, and the wait never exceeds Max.
 func TestBackoffGrowsToCap(t *testing.T) {
+	t.Parallel()
 	clock := time.Unix(0, 0)
 	p := Policy{Min: time.Second, Max: 8 * time.Second, Window: time.Hour}
 	b := p.New()
@@ -31,6 +32,7 @@ func TestBackoffGrowsToCap(t *testing.T) {
 // A wait is a full-jitter draw inside [0, cap]: never negative, never above
 // Max, and never above the cap that has grown so far.
 func TestBackoffWaitsAreWithinCap(t *testing.T) {
+	t.Parallel()
 	p := Policy{Min: 100 * time.Millisecond, Max: 3 * time.Second, Window: time.Hour}
 	b := p.New()
 	for i := 0; i < 1000; i++ {
@@ -46,6 +48,7 @@ func TestBackoffWaitsAreWithinCap(t *testing.T) {
 
 // A run gives up once its total window has elapsed, and Reset starts it over.
 func TestBackoffGivesUpAtWindow(t *testing.T) {
+	t.Parallel()
 	clock := time.Unix(0, 0)
 	p := Policy{Min: time.Second, Max: 8 * time.Second, Window: 30 * time.Second}
 	b := p.New()
@@ -72,6 +75,7 @@ func TestBackoffGivesUpAtWindow(t *testing.T) {
 // are independently jittered, so the schedules diverge. (The waits are random,
 // but a run's worth of them matching by chance is negligible.)
 func TestTwoEdgesDoNotRetryTogether(t *testing.T) {
+	t.Parallel()
 	p := Policy{Min: time.Second, Max: 30 * time.Second, Window: time.Hour}
 	a, b := p.New(), p.New()
 	const n = 8
@@ -99,6 +103,7 @@ func TestTwoEdgesDoNotRetryTogether(t *testing.T) {
 
 // Jitter keeps a healthy cadence inside [d/2, d).
 func TestJitterBelowInterval(t *testing.T) {
+	t.Parallel()
 	const d = 10 * time.Second
 	for i := 0; i < 1000; i++ {
 		got := Jitter(d)

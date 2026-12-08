@@ -11,6 +11,7 @@ import (
 // TestFormatRules pins the ready-to-paste Clash and Surge snippets for the
 // fallback path when a system proxy conflict leaves the PAC slot alone.
 func TestFormatRules(t *testing.T) {
+	t.Parallel()
 	got := FormatRules("127.0.0.1", 22879)
 	wants := []string{
 		"{name: tunn-local, type: http, server: 127.0.0.1, port: 22879}",
@@ -33,6 +34,7 @@ func TestFormatRules(t *testing.T) {
 // TestLoadState covers the three cases callers distinguish: no state (tunn
 // owns nothing), a valid state file, and a corrupt one.
 func TestLoadState(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "web-pac.json")
 
@@ -63,6 +65,7 @@ func TestLoadState(t *testing.T) {
 // TestExecRunnerPinsLocale proves the production runner exports LC_ALL=C, which
 // both the macOS networksetup parsing and the Linux tool output rely on.
 func TestExecRunnerPinsLocale(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("sh is not available on Windows")
 	}
@@ -78,6 +81,7 @@ func TestExecRunnerPinsLocale(t *testing.T) {
 // TestApplyPacOther documents that an unsupported platform is a result, not an
 // error, so the caller can print the fallback rules.
 func TestApplyPacOther(t *testing.T) {
+	t.Parallel()
 	res, err := applyPacOther("freebsd")
 	if err != nil {
 		t.Fatalf("applyPacOther: %v", err)
@@ -89,6 +93,7 @@ func TestApplyPacOther(t *testing.T) {
 
 // TestRestorePACUnknownBackend drops stale state it cannot map to a backend.
 func TestRestorePACUnknownBackend(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "web-pac.json")
 	writeStateFile(t, path, State{PACURL: "http://x", Modified: []string{"y"}, Backend: "plan9"})
 

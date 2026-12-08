@@ -156,6 +156,7 @@ func TestVectors(t *testing.T) {
 // TestVectorsRoundTrip decodes the recorded handshake frames back through the
 // engine's own reader, so the vectors cannot drift from readFrame either.
 func TestVectorsRoundTrip(t *testing.T) {
+	t.Parallel()
 	v := buildVectors(t)
 	for name, h := range v.Case.Frames {
 		raw, err := hex.DecodeString(h)

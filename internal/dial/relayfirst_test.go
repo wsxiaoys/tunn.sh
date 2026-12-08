@@ -60,6 +60,7 @@ func TestRelayFirstEnabled(t *testing.T) {
 // under 100ms — no 700ms + 600ms sequential stall — and a non-nil carry channel
 // is handed back for the in-flight direct attempt.
 func TestRelayFirstInstantRelay(t *testing.T) {
+	t.Parallel()
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond,
@@ -81,7 +82,7 @@ func TestRelayFirstInstantRelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("relayFirstRace: %v", err)
 	}
-	if d := time.Since(start); d > 100*time.Millisecond {
+	if d := time.Since(start); d > 300*time.Millisecond {
 		t.Errorf("relay won after %s; Relay-First must not wait out the WAN (700ms) + peer-relay (600ms) windows", d)
 	}
 	if w == nil || w.kind != "relay" {
@@ -96,6 +97,7 @@ func TestRelayFirstInstantRelay(t *testing.T) {
 // reachable same-host (loopback) LAN candidate wins on direct, and the relay is
 // never dialed.
 func TestRelayFirstLanWinsWithoutRelay(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
@@ -131,6 +133,7 @@ func TestRelayFirstLanWinsWithoutRelay(t *testing.T) {
 // resume.Client.SwapTransport — one punch cycle only (learnPeer called once), one
 // node session, and byte-for-byte integrity across a mid-stream swap.
 func TestRelayFirstCarryover(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
@@ -294,16 +297,9 @@ func TestRelayFirstShortSessionNoLeak(t *testing.T) {
 	}
 
 	// The direct track's goroutines must wind down after the cancellation.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		if runtime.NumGoroutine() <= base+2 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("goroutines did not settle after cancellation: base=%d now=%d", base, runtime.NumGoroutine())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "goroutines to settle after cancellation", func() bool {
+		return runtime.NumGoroutine() <= base+2
+	})
 }
 
 // TestRelayFirstPeerRelayWins: an in-room relay the signaling offers and that
@@ -311,6 +307,7 @@ func TestRelayFirstShortSessionNoLeak(t *testing.T) {
 // peer-relay, and the central relay is NEVER started — the peer relay must win
 // the initial race deterministically, not just the later background upgrade.
 func TestRelayFirstPeerRelayWins(t *testing.T) {
+	t.Parallel()
 	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
 	off := proto.RelayOffer{
 		Name:       "r1",
@@ -352,6 +349,7 @@ func TestRelayFirstPeerRelayWins(t *testing.T) {
 // peer relay" the central relay starts at once — the peer-relay window must not
 // be spent (the instant-relay property behind TestRelayFirstInstantRelay).
 func TestRelayFirstNoOfferStartsRelayImmediately(t *testing.T) {
+	t.Parallel()
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
@@ -382,6 +380,7 @@ func TestRelayFirstNoOfferStartsRelayImmediately(t *testing.T) {
 // leg never answers (an unreachable candidate) still gets its full window; the
 // central relay starts only after it.
 func TestRelayFirstOfferedButDeadWaitsWindow(t *testing.T) {
+	t.Parallel()
 	off := proto.RelayOffer{
 		Name:       "r1",
 		HostKey:    authKeyLine(t, testHostKey(t)),
@@ -449,8 +448,8 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	nodeEP := w.Add("node", natlab.Public)
 	defer callerEP.Close()
 	defer nodeEP.Close()
-	callerEP.SetImpairment(natlab.Impairment{Latency: 15 * time.Millisecond})
-	nodeEP.SetImpairment(natlab.Impairment{Latency: 15 * time.Millisecond})
+	callerEP.SetImpairment(natlab.Impairment{Latency: 8 * time.Millisecond})
+	nodeEP.SetImpairment(natlab.Impairment{Latency: 8 * time.Millisecond})
 	primary, secondary := natStunServers(w)
 
 	mgr := resume.NewManager(resume.ServerDefaults())

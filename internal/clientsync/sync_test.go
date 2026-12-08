@@ -39,6 +39,7 @@ func writeSyncSSH(t *testing.T, dir, body string) string {
 }
 
 func TestSyncInterval(t *testing.T) {
+	t.Parallel()
 	cases := map[int]time.Duration{
 		0: 6 * time.Hour,
 		1: 15 * time.Minute,
@@ -54,6 +55,7 @@ func TestSyncInterval(t *testing.T) {
 }
 
 func TestDue(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_000_000, 0)
 	// No stamp: immediately due.
 	if !due(stamp{}, now) {
@@ -125,6 +127,7 @@ func TestEligible(t *testing.T) {
 }
 
 func TestTryLock(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "sync.lock")
 	unlock, ok := tryLock(path)
 	if !ok {
@@ -143,6 +146,7 @@ func TestTryLock(t *testing.T) {
 
 // When a sync holds the lock, Run bows out without touching the relay.
 func TestRunFlockConcurrency(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
@@ -161,6 +165,7 @@ func TestRunFlockConcurrency(t *testing.T) {
 
 // A recent success keeps Run from calling the relay (the cooldown).
 func TestRunCooldown(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
@@ -307,6 +312,7 @@ esac`)
 }
 
 func TestSyncBaseArgsForOS(t *testing.T) {
+	t.Parallel()
 	unixArgs := strings.Join(syncBaseArgsFor("linux", "tunn.sh:2222"), " ")
 	for _, want := range []string{
 		"ControlMaster=auto",

@@ -31,6 +31,7 @@ func testKey(t *testing.T) string {
 // Two servers on one Redis (TUNN_REDIS_URL) share their rooms: a room created
 // on A resolves on B, and a member added on B is visible on A.
 func TestTwoServersShareRedis(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	newServer := func() *Server {
 		s, err := New(Config{RedisURL: "redis://" + mr.Addr(), HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
@@ -64,6 +65,7 @@ func TestTwoServersShareRedis(t *testing.T) {
 // change feed. With either still in-process, B would not know the link and
 // would never see A's change.
 func TestTwoServersShareLiveMesh(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	newServer := func() *Server {
 		s, err := New(Config{RedisURL: "redis://" + mr.Addr(), HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
@@ -135,6 +137,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // RoomsDir and RedisURL are two sources for the rooms: refuse rather than
 // pick one silently.
 func TestRoomsAndRedisRejected(t *testing.T) {
+	t.Parallel()
 	_, err := New(Config{RoomsDir: t.TempDir(), RedisURL: "redis://127.0.0.1:1", Public: "tunn.sh"})
 	if err == nil || !strings.Contains(err.Error(), "RedisURL") {
 		t.Fatalf("RoomsDir + RedisURL: err = %v; want an error naming the conflict", err)

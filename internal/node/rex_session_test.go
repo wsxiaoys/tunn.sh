@@ -78,6 +78,7 @@ func (s *fakeProtoSource) Source(_ context.Context, _ muxer.Query, id string) (m
 }
 
 func TestSessionProtoSourcePumpResizeAndRetarget(t *testing.T) {
+	t.Parallel()
 	src := &fakeProtoSource{}
 	// Swap rexMuxer temporarily? Better: drive session.runProto directly over a
 	// real SSH channel so we test the exact pump, resize, retarget, and hangup
@@ -119,17 +120,13 @@ func TestSessionProtoSourcePumpResizeAndRetarget(t *testing.T) {
 	if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: "block:2"}); err != nil {
 		t.Fatalf("tabAction select: %v", err)
 	}
-	// Wait briefly for runProto to open block:2.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	// Wait for runProto to open block:2.
+	eventually(t, 2*time.Second, "runProto to open block:2", func() bool {
 		src.mu.Lock()
 		_, ok := src.streams["block:2"]
 		src.mu.Unlock()
-		if ok {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return ok
+	})
 	ch.feedInput("world")
 	waitOutput(t, ch, "[block:2]world")
 
@@ -205,14 +202,9 @@ func (c *fakeSSHChannel) Stderr() io.ReadWriter {
 
 func waitOutput(t *testing.T, ch *fakeSSHChannel, want string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(ch.output(), want) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %q; got %q", want, ch.output())
+	eventually(t, 2*time.Second, "output containing "+want, func() bool {
+		return strings.Contains(ch.output(), want)
+	})
 }
 
 // TestRexStreamWriteUTF8NoAliasing regresses a slice-aliasing bug in
@@ -238,6 +230,7 @@ func (b *blockingProtoSource) Source(ctx context.Context, q muxer.Query, id stri
 // tabAction("select") queues a retarget while runProto is blocked in
 // src.Source(...) and s.proto is still nil.
 func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
+	t.Parallel()
 	src := &blockingProtoSource{
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
@@ -267,22 +260,14 @@ func TestSessionRunProtoRetargetDuringSource(t *testing.T) {
 	close(src.release)
 
 	// Wait for runProto to discard the stale block:1 stream and open block:2.
-	deadline := time.Now().Add(2 * time.Second)
 	var st1, st2 *fakeProtoStream
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "runProto to retarget to block:2", func() bool {
 		src.mu.Lock()
 		st1 = src.streams["block:1"]
 		st2 = src.streams["block:2"]
 		src.mu.Unlock()
-		if st2 != nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if st2 == nil {
-		sess.hangup()
-		t.Fatal("runProto did not retarget to block:2 after select landed during src.source")
-	}
+		return st2 != nil
+	})
 
 	ch.feedInput("ping")
 	waitOutput(t, ch, "[block:2]ping")
@@ -326,17 +311,12 @@ func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
 	go sess.runProto(src)
 
 	waitStream := func(id string) {
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
+		eventually(t, 2*time.Second, "stream "+id, func() bool {
 			src.mu.Lock()
 			_, ok := src.streams[id]
 			src.mu.Unlock()
-			if ok {
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for stream %s", id)
+			return ok
+		})
 	}
 	waitStream("block:1")
 
@@ -390,7 +370,9 @@ func (s *ctxBlockingProtoSource) Source(ctx context.Context, _ muxer.Query, _ st
 // the context passed to src.Source(...) so an in-flight Rex WebSocket dial or
 // handshake aborts immediately instead of blocking forever.
 func TestRunProtoHangupCancelsSourceContext(t *testing.T) {
+	t.Parallel()
 	t.Run("during_source", func(t *testing.T) {
+		t.Parallel()
 		src := &ctxBlockingProtoSource{
 			entered: make(chan struct{}),
 			ctxErr:  make(chan error, 1),
@@ -431,6 +413,7 @@ func TestRunProtoHangupCancelsSourceContext(t *testing.T) {
 	})
 
 	t.Run("before_runProto", func(t *testing.T) {
+		t.Parallel()
 		src := &ctxBlockingProtoSource{
 			entered: make(chan struct{}),
 			ctxErr:  make(chan error, 1),
@@ -492,7 +475,9 @@ func (s *replayingProtoSource) Source(ctx context.Context, q muxer.Query, id str
 }
 
 func TestSessionRunProtoReplayAndReset(t *testing.T) {
+	t.Parallel()
 	t.Run("attach_and_switch_replay_without_notice", func(t *testing.T) {
+		t.Parallel()
 		var resizeBeforeReplay sync.Map
 		src := &replayingProtoSource{
 			replayFor: func(id string, st *fakeProtoStream) ([]byte, error) {
@@ -557,6 +542,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 	})
 
 	t.Run("replay_degradation_resets_and_emits_notice", func(t *testing.T) {
+		t.Parallel()
 		src := &replayingProtoSource{
 			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
 				return []byte("[2m[tunn.sh: attached to existing rex block — press Enter for a fresh prompt][0m\r\n"), nil
@@ -588,6 +574,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 	})
 
 	t.Run("replay_error_resets_without_dropping_session", func(t *testing.T) {
+		t.Parallel()
 		src := &replayingProtoSource{
 			replayFor: func(id string, _ *fakeProtoStream) ([]byte, error) {
 				return nil, errors.New("format unsupported")
@@ -619,6 +606,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 	})
 
 	t.Run("retarget_during_replay_skips_stale_output", func(t *testing.T) {
+		t.Parallel()
 		enteredB2 := make(chan struct{})
 		releaseB2 := make(chan struct{})
 		src := &replayingProtoSource{
@@ -676,6 +664,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 	})
 
 	t.Run("reset_modes_disable_synchronized_output", func(t *testing.T) {
+		t.Parallel()
 		const disableSyncOutput = "\x1b[?2026l"
 		if !strings.Contains(protoResetModes, disableSyncOutput) {
 			t.Errorf("protoResetModes missing %q: %q", disableSyncOutput, protoResetModes)
@@ -843,8 +832,27 @@ func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 				src.mu.Unlock()
 				if st != nil {
 					_ = st.pw.Close()
+					// Wait until runProto observes EOF and closes st before
+					// returning the RPC reply, deterministically exercising the
+					// EOF-before-RPC-response ordering.
+					ticker := time.NewTicker(time.Millisecond)
+					defer ticker.Stop()
+					timer := time.NewTimer(500 * time.Millisecond)
+					defer timer.Stop()
+					for {
+						st.mu.Lock()
+						done := st.closed
+						st.mu.Unlock()
+						if done {
+							break
+						}
+						select {
+						case <-ticker.C:
+						case <-timer.C:
+							return false, nil, nil
+						}
+					}
 				}
-				time.Sleep(40 * time.Millisecond)
 			}
 			return false, nil, nil
 		})
@@ -1060,6 +1068,7 @@ func (s *focusingProtoSource) Source(_ context.Context, _ muxer.Query, id string
 // switches while focused also focus the new stream, and that tab switches after
 // blur do not focus the new stream.
 func TestSessionRunProtoFocusLifecycle(t *testing.T) {
+	t.Parallel()
 	src := &focusingProtoSource{}
 	srv := newInnerServer(hostKey(t), "rex attach")
 	ch := newFakeSSHChannel()
@@ -1156,6 +1165,7 @@ func (s *blockingResizeProtoSource) Source(_ context.Context, _ muxer.Query, _ s
 // session.blur() landing while runProto is inside initial Resize prevents
 // runProto from calling Focus() after Blur().
 func TestSessionRunProtoBlurDuringInitialResizePreventsFocus(t *testing.T) {
+	t.Parallel()
 	st := &blockingResizeFocusingStream{
 		focusingProtoStream: &focusingProtoStream{
 			fakeProtoStream: newFakeProtoStream("block:1"),

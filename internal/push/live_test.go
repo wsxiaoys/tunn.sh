@@ -88,6 +88,7 @@ func newTestRedisStore(t *testing.T) (*store.Redis, string) {
 }
 
 func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
+	t.Parallel()
 	st, roomID := newTestRedisStore(t)
 
 	iosOptIn, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-live")
@@ -258,6 +259,7 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 }
 
 func TestLiveCoordinatorOrphanedIOSUpdateTokenGuardedByReportedCounts(t *testing.T) {
+	t.Parallel()
 	st, roomID := newTestRedisStore(t)
 	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-orphan")
 	if err != nil {
@@ -304,6 +306,7 @@ func TestLiveCoordinatorOrphanedIOSUpdateTokenGuardedByReportedCounts(t *testing
 }
 
 func TestLiveCoordinatorNilAndCloseSafety(t *testing.T) {
+	t.Parallel()
 	var nilCoord *LiveCoordinator
 	nilCoord.Schedule("room-1")
 	nilCoord.Sync("room-1")
@@ -334,6 +337,7 @@ func TestLiveCoordinatorNilAndCloseSafety(t *testing.T) {
 }
 
 func TestLiveEndClearsIOSUpdateTokenAndFreshEdgeStartsNewActivity(t *testing.T) {
+	t.Parallel()
 	st, roomID := newTestRedisStore(t)
 	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-end")
 	if err != nil {
@@ -441,6 +445,7 @@ func (s *casInterceptStore) GetPushEndpoint(fp string) (store.PushEndpoint, bool
 }
 
 func TestLiveEndClearDoesNotClobberConcurrentUpdateToken(t *testing.T) {
+	t.Parallel()
 	st, roomID := newTestRedisStore(t)
 	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-cas")
 	if err != nil {

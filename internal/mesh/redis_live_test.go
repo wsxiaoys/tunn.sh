@@ -20,6 +20,7 @@ import (
 // subscription and fires onUnsubscribed, so the cache is taken out of service
 // within seconds.
 func TestRedisBusWatchdogFailsClosedOnSilentRedis(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	p := newBlackHoleProxy(t, mr.Addr())
 	c, err := store.ConnectRedis("redis://" + p.addr)
@@ -99,6 +100,7 @@ func (g *gatedRoomStore) Room(id string) (store.Room, bool, error) {
 // invalidation of the next room's event is applied inline, while the
 // reconciliation runs on the worker.
 func TestRoomReconcilerKeepsTheReaderFree(t *testing.T) {
+	t.Parallel()
 	g := &gatedRoomStore{room: "slow", entered: make(chan struct{}, 1), release: make(chan struct{})}
 	m := New(g)
 	m.reconcile = newRoomReconciler(t.Context(), m)
@@ -154,6 +156,7 @@ func TestRoomReconcilerKeepsTheReaderFree(t *testing.T) {
 // the lease in Redis on a miss, when the view is out of service, and after a
 // splice answered offline (forget) so a node that moved edges self-heals.
 func TestRedisDirectoryHolderServesFromRAM(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	c, err := store.ConnectRedis("redis://" + mr.Addr())
 	if err != nil {

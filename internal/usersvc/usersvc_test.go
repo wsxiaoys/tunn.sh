@@ -119,6 +119,7 @@ func webSpec() Spec {
 }
 
 func TestRenderSystemdGolden(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		spec Spec
@@ -134,6 +135,7 @@ func TestRenderSystemdGolden(t *testing.T) {
 }
 
 func TestRenderLaunchdGolden(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		spec Spec
@@ -151,6 +153,7 @@ func TestRenderLaunchdGolden(t *testing.T) {
 // systemd specifiers ("%") and variable expansion ("$") in an ExecStart word or
 // an env value must reach the process verbatim, and words are double-quoted.
 func TestRenderSystemdQuotesAndEscapes(t *testing.T) {
+	t.Parallel()
 	spec := nodeSpec()
 	spec.Argv = []string{"/cache/tunn", "daemon", "--shell", `herdr --session "a b"`, "echo $HOME 100%"}
 	spec.Env = map[string]string{"PATH": "/usr/bin:/bin", "TUNN_SSH": "echo $HOME 100%"}
@@ -168,6 +171,7 @@ func TestRenderSystemdQuotesAndEscapes(t *testing.T) {
 // The unit is rendered from a map, so its env block must come out sorted (and
 // therefore identical between two installs of the same inputs).
 func TestRenderSystemdEnvSorted(t *testing.T) {
+	t.Parallel()
 	first := nodeSpec()
 	first.Env = map[string]string{"B": "2", "A": "1", "C": "3"}
 	second := nodeSpec()
@@ -185,6 +189,7 @@ func TestRenderSystemdEnvSorted(t *testing.T) {
 // AlwaysKeepAlive swaps both policies: systemd Restart=always, launchd
 // KeepAlive=true (the unconditional form, with no SuccessfulExit exception).
 func TestAlwaysKeepAliveVariants(t *testing.T) {
+	t.Parallel()
 	spec := nodeSpec()
 	spec.AlwaysKeepAlive = true
 	unit := RenderSystemd(spec)
@@ -200,6 +205,7 @@ func TestAlwaysKeepAliveVariants(t *testing.T) {
 // XML metacharacters in an argument, an env key/value and the log path are
 // escaped, so a value can never break out of its element.
 func TestRenderLaunchdEscapesXML(t *testing.T) {
+	t.Parallel()
 	spec := webSpec()
 	spec.Argv = []string{"/opt/tunn", `--shell`, `a&b<c>d"e'f`}
 	spec.Env = map[string]string{"A&B": `x<y>"z`}
@@ -220,6 +226,7 @@ func TestRenderLaunchdEscapesXML(t *testing.T) {
 // The unit/plist/task XML paths are the per-platform conventions both callers
 // and `tunn status` look for.
 func TestPaths(t *testing.T) {
+	t.Parallel()
 	if got, want := filepath.ToSlash(UnitPath("/home/u", "tunn")), "/home/u/.config/systemd/user/tunn.service"; got != want {
 		t.Errorf("UnitPath = %q, want %q", got, want)
 	}
@@ -252,6 +259,7 @@ func (f *fakeRun) run(name string, args ...string) ([]byte, error) {
 // --user show-environment` and `launchctl print gui/<uid>`, whose failure means
 // no user manager / no GUI domain (and so no unit must be written).
 func TestReachabilityProbes(t *testing.T) {
+	t.Parallel()
 	ok := &fakeRun{}
 	if !SystemdReachable(ok.run) {
 		t.Error("SystemdReachable = false on a working runner")
@@ -277,6 +285,7 @@ func TestReachabilityProbes(t *testing.T) {
 }
 
 func TestInstallSystemdFirstInstall(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	run := &fakeRun{}
 	var log strings.Builder
@@ -305,6 +314,7 @@ func TestInstallSystemdFirstInstall(t *testing.T) {
 // With KeepUnchanged an identical unit is left entirely alone — no write, no
 // verb — which is what makes `tunn connect` re-installs unable to cycle a node.
 func TestInstallSystemdUnchangedKeptInPlace(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	run := &fakeRun{}
 	var log strings.Builder
@@ -327,6 +337,7 @@ func TestInstallSystemdUnchangedKeptInPlace(t *testing.T) {
 // Without KeepUnchanged an identical unit is still rewritten and re-enabled,
 // which is the `tunn web on` contract.
 func TestInstallSystemdUnchangedRewritten(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	run := &fakeRun{}
 	opt := Options{Run: run.run}
@@ -347,6 +358,7 @@ func TestInstallSystemdUnchangedRewritten(t *testing.T) {
 // and handed to the detached hook, whose script runs the service manager's own
 // restart verb after the delay.
 func TestInstallSystemdChangedDetached(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	run := &fakeRun{}
 	var log strings.Builder
@@ -388,6 +400,7 @@ func TestInstallSystemdChangedDetached(t *testing.T) {
 }
 
 func TestInstallLaunchdFirstInstall(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	run := &fakeRun{}
 	path, err := InstallLaunchd(home, nodeSpec(), Options{Run: run.run, KeepUnchanged: true})
@@ -417,6 +430,7 @@ func TestInstallLaunchdFirstInstall(t *testing.T) {
 // bootstrap → kickstart -k sequence (including the kill) runs there, after the
 // delay.
 func TestInstallLaunchdChangedDetached(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	run := &fakeRun{}
 	var detached []string
@@ -456,6 +470,7 @@ func TestInstallLaunchdChangedDetached(t *testing.T) {
 // The synchronous loader retries the bootstrap while launchd reports the old
 // job is still going away, then reports the last failure.
 func TestInstallLaunchdRetriesBootstrap(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	opt := Options{Run: nil}
 	attempts := 0
@@ -482,6 +497,7 @@ func TestInstallLaunchdRetriesBootstrap(t *testing.T) {
 }
 
 func TestUninstallSystemd(t *testing.T) {
+	t.Parallel()
 	t.Run("reachable", func(t *testing.T) {
 		home := t.TempDir()
 		path := UnitPath(home, "tunn")
@@ -547,6 +563,7 @@ func TestUninstallSystemd(t *testing.T) {
 }
 
 func TestUninstallLaunchd(t *testing.T) {
+	t.Parallel()
 	t.Run("reachable", func(t *testing.T) {
 		home := t.TempDir()
 		path := PlistPath(home, "sh.tunn.client")
@@ -622,6 +639,7 @@ func decodeUTF16LEBOM(t *testing.T, b []byte) string {
 }
 
 func TestSchtasksReachable(t *testing.T) {
+	t.Parallel()
 	ok := &fakeRun{}
 	if !SchtasksReachable(ok.run) {
 		t.Error("SchtasksReachable = false on a working runner")
@@ -637,6 +655,7 @@ func TestSchtasksReachable(t *testing.T) {
 }
 
 func TestRenderSchtasksXML(t *testing.T) {
+	t.Parallel()
 	spec := Spec{
 		Description: "tunn web (caller browser proxy)",
 		UnitName:    "tunn-web",
@@ -681,6 +700,7 @@ func TestRenderSchtasksXML(t *testing.T) {
 }
 
 func TestRenderSchtasksXMLQuotesAndEscapes(t *testing.T) {
+	t.Parallel()
 	spec := Spec{
 		Description: `a&b<c>d"e'f`,
 		UnitName:    "tunn-web",
@@ -707,6 +727,7 @@ func TestRenderSchtasksXMLQuotesAndEscapes(t *testing.T) {
 }
 
 func TestRenderSchtasksXMLUnicodeAndEmptyArg(t *testing.T) {
+	t.Parallel()
 	spec := Spec{
 		Description: "tunn web — 日本語 🚀",
 		UnitName:    "tunn-web",
@@ -797,6 +818,7 @@ func TestInstallSchtasks(t *testing.T) {
 }
 
 func TestUninstallSchtasks(t *testing.T) {
+	t.Parallel()
 	t.Run("reachable", func(t *testing.T) {
 		stateDir := t.TempDir()
 		path := TaskXMLPath(stateDir, "tunn-web")

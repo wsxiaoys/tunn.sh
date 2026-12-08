@@ -290,6 +290,7 @@ func rawStatusLine(t *testing.T, s *Server, request string) string {
 // --- tests ------------------------------------------------------------------
 
 func TestPACFile(t *testing.T) {
+	t.Parallel()
 	s, _ := newTestServer(t, fakeOpts{}, time.Minute)
 
 	resp, err := http.Get(s.PACURL())
@@ -320,6 +321,7 @@ func TestPACFile(t *testing.T) {
 }
 
 func TestForbiddenTargets(t *testing.T) {
+	t.Parallel()
 	s, fs := newTestServer(t, fakeOpts{}, time.Minute)
 	client := proxyClient(s)
 
@@ -345,6 +347,7 @@ func TestForbiddenTargets(t *testing.T) {
 }
 
 func TestPlainHTTPThroughProxy(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "hello from %s path=%s", r.Host, r.URL.Path)
 	}))
@@ -371,6 +374,7 @@ func TestPlainHTTPThroughProxy(t *testing.T) {
 }
 
 func TestWebSocketUpgrade(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			http.Error(w, "missing upgrade", http.StatusBadRequest)
@@ -432,6 +436,7 @@ func TestWebSocketUpgrade(t *testing.T) {
 }
 
 func TestConnectTunnel(t *testing.T) {
+	t.Parallel()
 	echo := startEcho(t)
 	port := portOf(t, "http://"+echo)
 
@@ -467,6 +472,7 @@ func TestConnectTunnel(t *testing.T) {
 }
 
 func TestConcurrentColdStartSharesBackend(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	}))
@@ -498,6 +504,7 @@ func TestConcurrentColdStartSharesBackend(t *testing.T) {
 }
 
 func TestIdleReapAndRespawn(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	}))
@@ -532,6 +539,7 @@ func TestIdleReapAndRespawn(t *testing.T) {
 }
 
 func TestBackendCrashClearsSlotAndRespawns(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	}))
@@ -569,6 +577,7 @@ func TestBackendCrashClearsSlotAndRespawns(t *testing.T) {
 }
 
 func TestBadGatewayHostKey(t *testing.T) {
+	t.Parallel()
 	s, _ := newTestServer(t, fakeOpts{dieEarly: true, stderr: "Host key verification failed.\r\n"}, time.Minute)
 	resp, err := proxyClient(s).Get("http://laptop.tunn:9000/")
 	if err != nil {
@@ -589,6 +598,7 @@ func TestBadGatewayHostKey(t *testing.T) {
 }
 
 func TestBadGatewayNodeUnreachable(t *testing.T) {
+	t.Parallel()
 	s, _ := newTestServer(t, fakeOpts{dieEarly: true, stderr: "ssh: connect to host tunn.sh port 22: Connection timed out\r\n"}, time.Minute)
 	resp, err := proxyClient(s).Get("http://laptop.tunn:9000/")
 	if err != nil {
@@ -605,6 +615,7 @@ func TestBadGatewayNodeUnreachable(t *testing.T) {
 }
 
 func TestBadGatewayPortRefused(t *testing.T) {
+	t.Parallel()
 	// Reserve and release a loopback port so nothing is listening on it.
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -641,6 +652,7 @@ func TestBadGatewayPortRefused(t *testing.T) {
 }
 
 func TestParseTarget(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		hostport string
 		defPort  int
@@ -752,6 +764,7 @@ func captureSocks5Request(c net.Conn) (atyp byte, rawAddr []byte, port int, err 
 }
 
 func TestSocks5HandshakeTargetEncoding(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		host     string
 		wantAtyp byte
@@ -994,6 +1007,7 @@ func (f *deadFirstSpawner) first() *fakeProcess {
 }
 
 func TestDialEvictsDeadBackendAndRetriesOnce(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	}))

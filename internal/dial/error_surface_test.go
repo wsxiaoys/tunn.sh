@@ -85,6 +85,7 @@ func errSurfaceConfig(t *testing.T, tr RelayTransport) Config {
 // still fall back to the relay. Classification is driven by structured
 // proto.ErrCode* values rather than English message matching.
 func TestDefinitiveRefusal(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		err  error
@@ -117,6 +118,7 @@ func TestDefinitiveRefusal(t *testing.T) {
 // returned verbatim and never spends a second relay dial: the exact server
 // message reaches the caller and DialRelay is never called.
 func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		code string
 		msg  string
@@ -126,6 +128,7 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 		{proto.ErrCodeDenied, `tunn.sh: permission denied`},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
+			t.Parallel()
 			tr := &errSurfaceTransport{punchErr: proto.NewSignalError(tc.code, tc.msg)}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -147,6 +150,7 @@ func TestRunShortCircuitsDefinitivePunchRefusal(t *testing.T) {
 // is not over-broad: a punch that failed for a transport/compatibility reason
 // (an old server without punch) still falls back to the relay.
 func TestRunFallsBackToRelayOnTransportPunchError(t *testing.T) {
+	t.Parallel()
 	tr := &errSurfaceTransport{
 		punchErr: proto.NewSignalError(proto.ErrCodeUnsupported, `tunn.sh: unsupported: the node's tunn client is too old for punch streams; update it`),
 		relay:    eofDuplex{},
@@ -164,6 +168,7 @@ func TestRunFallsBackToRelayOnTransportPunchError(t *testing.T) {
 // TestRaceSurfacesRelayError proves the race reports the relay's own error when
 // no candidate answered, instead of the generic "no path" line.
 func TestRaceSurfacesRelayError(t *testing.T) {
+	t.Parallel()
 	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
 	tr := &errSurfaceTransport{
 		punchErr: errors.New("ssh: dial tcp: i/o timeout"),
@@ -187,6 +192,7 @@ func TestRaceSurfacesRelayError(t *testing.T) {
 // (a bare io.EOF) still yields the generic "no path" line rather than an empty
 // or useless message.
 func TestRaceGenericNoPathOnBareRelayEOF(t *testing.T) {
+	t.Parallel()
 	tr := &errSurfaceTransport{
 		punchErr: errors.New("ssh: dial tcp: i/o timeout"),
 		dialErr:  io.EOF,

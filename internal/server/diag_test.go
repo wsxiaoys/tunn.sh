@@ -129,6 +129,7 @@ func diagFixture(t *testing.T, streams []string) (*Server, string, ssh.PublicKey
 // echo pings and a bounded bandwidth phase round-trip over the StreamDiag proxy,
 // with no SSH session.
 func TestCmdDiagSameEdge(t *testing.T) {
+	t.Parallel()
 	s, _, adminPK, sess := diagFixture(t, []string{proto.StreamSSH, proto.StreamDiag})
 	serveDiagNode(sess)
 

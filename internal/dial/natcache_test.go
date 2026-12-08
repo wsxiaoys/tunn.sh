@@ -305,6 +305,7 @@ func TestNATCacheConeHitUnresolvableSecondary(t *testing.T) {
 // Changing the interface fingerprint misses the cache: a classification learned
 // on another link never applies here, so the dial probes fresh.
 func TestNATCacheInterfaceFingerprintMiss(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -327,6 +328,7 @@ func TestNATCacheInterfaceFingerprintMiss(t *testing.T) {
 
 // An entry past the 60s TTL is ignored and overwritten by a live probe.
 func TestNATCacheTTLExpiryMiss(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -385,6 +387,7 @@ func TestNATCacheEnvFalseDisablesWrites(t *testing.T) {
 // A corrupt cache file degrades to an uncached probe: gatherStun never fails on
 // bad cache bytes.
 func TestNATCacheCorruptFileDegrades(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "nat.json")
 	if err := os.WriteFile(path, []byte("not json {{{"), 0o600); err != nil {
 		t.Fatal(err)
@@ -440,6 +443,7 @@ func TestPingIgnoresNATCache(t *testing.T) {
 
 // put/get round-trips through the file, and a stale entry is dropped.
 func TestNatCachePutGetTTL(t *testing.T) {
+	t.Parallel()
 	c := &natCache{path: filepath.Join(t.TempDir(), "nc.json")}
 	c.put("k", natCacheCone)
 	now := time.Now()
@@ -461,6 +465,7 @@ func TestNatCachePutGetTTL(t *testing.T) {
 
 // A second put preserves the first entry (several networks coexist).
 func TestNatCachePutPreservesOtherEntries(t *testing.T) {
+	t.Parallel()
 	c := &natCache{path: filepath.Join(t.TempDir(), "nc.json")}
 	c.put("a", natCacheCone)
 	c.put("b", natCacheBlocked)
@@ -474,6 +479,7 @@ func TestNatCachePutPreservesOtherEntries(t *testing.T) {
 
 // The cache file is written atomically with 0600 perms.
 func TestNatCacheFilePerms(t *testing.T) {
+	t.Parallel()
 	c := &natCache{path: filepath.Join(t.TempDir(), "nc.json")}
 	c.put("k", natCacheCone)
 	info, err := os.Stat(c.path)
@@ -487,6 +493,7 @@ func TestNatCacheFilePerms(t *testing.T) {
 
 // ifaceFingerprint is stable across calls (order-independent canonical form).
 func TestIfaceFingerprintStable(t *testing.T) {
+	t.Parallel()
 	if a, b := ifaceFingerprint(), ifaceFingerprint(); a != b {
 		t.Fatalf("fingerprint flapped: %q vs %q", a, b)
 	}

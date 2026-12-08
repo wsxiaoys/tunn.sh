@@ -139,6 +139,7 @@ func recvKick(t *testing.T, n *fakeNode) string {
 // and A's node set and address under the §2.1 keys; B resolves it to a
 // remote target naming A, and a clean disconnect deletes the lease at once.
 func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	key := newKey(t)
@@ -183,6 +184,7 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 // edge resolves them (the multi-edge case): edge B reads edge A's node lease
 // and gets the same candidates A holds in memory.
 func TestRedisLeaseCarriesCandidates(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	key := newKey(t)
@@ -225,6 +227,7 @@ func TestRedisLeaseCarriesCandidates(t *testing.T) {
 // punching is unavailable — and a value the server does not recognize is
 // normalized away rather than echoed into the lease.
 func TestRedisLeaseCarriesNAT(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	key := newKey(t)
@@ -261,6 +264,7 @@ func TestRedisLeaseCarriesNAT(t *testing.T) {
 // another edge reads the new set on its next resolve, without the node
 // reconnecting.
 func TestRedisLeaseCandidatesRefresh(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	key := newKey(t)
@@ -306,6 +310,7 @@ func TestRedisLeaseCandidatesRefresh(t *testing.T) {
 // toward expiry: the directory records the failed run (and logs its start),
 // the count grows with each further failure, and a later success clears it.
 func TestRedisRefreshFailureIsObservable(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	c, err := store.ConnectRedis("redis://" + mr.Addr())
 	if err != nil {
@@ -350,6 +355,7 @@ func TestRedisRefreshFailureIsObservable(t *testing.T) {
 // A lease an edge stops refreshing (a crash) expires after its TTL, and the
 // refresh renews every lease an edge holds.
 func TestRedisLeaseRefreshAndExpiry(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	key := newKey(t)
@@ -375,6 +381,7 @@ func TestRedisLeaseRefreshAndExpiry(t *testing.T) {
 // its node's lease names the edge but no address, and tunn:edge:<id> is not
 // written, on registration or on refresh.
 func TestRedisEdgeWithoutAddressAdvertisesNone(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edgeAt(t, "a", "")
 	key := newKey(t)
@@ -398,6 +405,7 @@ func TestRedisEdgeWithoutAddressAdvertisesNone(t *testing.T) {
 // A revoke on edge A reaches edge B: B drops the revoked node's tunnel,
 // pushes the new caller keys to its other nodes, and wakes its watchers.
 func TestRedisRoomChangedReachesPeerEdge(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	mac, gpu := newKey(t), newKey(t)
@@ -441,6 +449,7 @@ func TestRedisRoomChangedReachesPeerEdge(t *testing.T) {
 // An edge ignores its own messages: a room change on A advances A's
 // generation once, not again when it comes back over tunn:events.
 func TestRedisBusIgnoresOwnEvents(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
 	gen := a.Generation()
@@ -462,6 +471,7 @@ func TestRedisBusIgnoresOwnEvents(t *testing.T) {
 // kicks edge B's stale tunnel; B renewing its own registration (same epoch)
 // never kicks it.
 func TestRedisReconnectKicksOlderLease(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	b, c := f.edge(t, "b"), f.edge(t, "c")
 	key := newKey(t)
@@ -505,6 +515,7 @@ func TestRedisReconnectKicksOlderLease(t *testing.T) {
 // refresh: a strictly newer lease is not overwritten, and the stale tunnel is
 // dropped.
 func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	b := f.edge(t, "b")
 	key := newKey(t)
@@ -532,6 +543,7 @@ func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
 // its commit: the mesh no longer publishes its own room.changed,
 // and the event carries the room's revision, and closed when it closed it.
 func TestRedisRoomChangedPublishedOnceByStore(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
@@ -586,6 +598,7 @@ func TestRedisRoomChangedPublishedOnceByStore(t *testing.T) {
 // that changed while no event could arrive, after which the edge serves the
 // new room from RAM again.
 func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	b := f.edge(t, "b")
 	roomKey := "tunn:room:" + f.room
@@ -648,6 +661,7 @@ func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
 // leaves the tunnel alone, and a node connecting meanwhile gets no error
 // message, only a closed tunnel it retries.
 func TestRedisOutageNeverRefusesANode(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a := f.edge(t, "a")
 	key := newKey(t)
@@ -804,6 +818,7 @@ func newBlackHoleProxy(t *testing.T, target string) *blackHoleProxy {
 // mesh's bound moving from its old 3 s to the store's and pair's 10 s, one
 // explicit set instead of three.
 func TestRedisBlockedReadBoundedByContext(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	p := newBlackHoleProxy(t, mr.Addr())
 	c, err := store.ConnectRedis("redis://" + p.addr)
@@ -890,6 +905,7 @@ func timedLookup(t *testing.T, st *store.Cache, key string) (store.Room, bool, e
 // per-attempt context bounds a blocked read at all relies on the client's
 // ContextTimeoutEnabled (store.ConnectRedis).
 func TestRedisStoreReadSurvivesDeadPooledConns(t *testing.T) {
+	t.Parallel()
 	_, p, st, room, key := storeBehindProxy(t, 2)
 	if n := p.stallOpen(); n != 2 {
 		t.Fatalf("stalled %d connections; want 2", n)
@@ -906,6 +922,7 @@ func TestRedisStoreReadSurvivesDeadPooledConns(t *testing.T) {
 // One dead pooled connection costs one short attempt, not the client's 5 s
 // socket timeout before go-redis's own retry on a fresh connection.
 func TestRedisStoreReadDeadConnCostsOneAttempt(t *testing.T) {
+	t.Parallel()
 	_, p, st, room, key := storeBehindProxy(t, 1)
 	p.stallOpen()
 	r, ok, err, took := timedLookup(t, st, key)
@@ -921,6 +938,7 @@ func TestRedisStoreReadDeadConnCostsOneAttempt(t *testing.T) {
 // never "not found"), once the attempts are spent and well inside
 // the store's 10 s bound.
 func TestRedisStoreReadSilentRedisUnavailable(t *testing.T) {
+	t.Parallel()
 	_, p, st, _, key := storeBehindProxy(t, 1)
 	p.swallow.Store(true)
 	_, ok, err, took := timedLookup(t, st, key)
@@ -934,6 +952,7 @@ func TestRedisStoreReadSilentRedisUnavailable(t *testing.T) {
 
 // A miss is an answer: a key no room lists is read once, not retried.
 func TestRedisStoreReadMissNotRetried(t *testing.T) {
+	t.Parallel()
 	mr, _, st, _, _ := storeBehindProxy(t, 1)
 	before := mr.CommandCount()
 	_, ok, err, _ := timedLookup(t, st, newKey(t))

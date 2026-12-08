@@ -49,6 +49,7 @@ func relayTarget(dlB *directLink, r *innerServer, dlR *directLink, token string)
 // flags, so B routes the session with no sniff — the mechanism that lets a
 // resumed or diagnostic caller use an in-room peer relay without a timer.
 func TestRelaySpliceFlagsPassthrough(t *testing.T) {
+	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
 	if _, ok := dlR.relays.install("resFlagA", "resFlagB", nil, nil); !ok {
@@ -77,6 +78,7 @@ func TestRelaySpliceFlagsPassthrough(t *testing.T) {
 // R is a 100% blind forwarder: an unauthorized caller key is refused by B's
 // inner server, so R cannot be terminating (or authenticating) the SSH session.
 func TestRelaySpliceUnauthorizedKeyRefused(t *testing.T) {
+	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
 	b := newInnerServer(hostKey(t), "")
@@ -97,6 +99,7 @@ func TestRelaySpliceUnauthorizedKeyRefused(t *testing.T) {
 // Revoking a caller key on B closes its inner SSH connection, which tears the
 // QUIC stream down and, through R's splice, ends A's session.
 func TestRelaySpliceRevocation(t *testing.T) {
+	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
 	b := newInnerServer(hostKey(t), "")
@@ -130,6 +133,7 @@ func TestRelaySpliceRevocation(t *testing.T) {
 // A relay leg carrying a token R never armed is refused during the TLS
 // handshake (GetConfigForClient): no slot matches.
 func TestRelayRejectsUnknownToken(t *testing.T) {
+	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
 	if err := dialErr(t, dlR, r.hostPriv, "never-armed", 0); err == nil {
@@ -140,6 +144,7 @@ func TestRelayRejectsUnknownToken(t *testing.T) {
 // An unmatched single leg is abandoned at its TTL: the slice frees the slot and
 // closes the waiting leg, so nothing leaks.
 func TestRelaySlotExpiry(t *testing.T) {
+	t.Parallel()
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
 	dlR.relays.ttl = 120 * time.Millisecond // shorten for the test (no readers yet)
@@ -157,18 +162,15 @@ func TestRelaySlotExpiry(t *testing.T) {
 		t.Fatal("a lone leg got an ack with no partner")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for dlR.relays.activeCount() != 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := dlR.relays.activeCount(); got != 0 {
-		t.Fatalf("slot leaked after TTL: active = %d", got)
-	}
+	eventually(t, 2*time.Second, "relay slot to expire", func() bool {
+		return dlR.relays.activeCount() == 0
+	})
 }
 
 // The pairing table enforces its concurrent-pair cap and rejects malformed
 // token pairs.
 func TestRelayTableCapAndTokens(t *testing.T) {
+	t.Parallel()
 	tt := newRelayTable(time.Minute, 2)
 	if _, ok := tt.install("a1", "a2", nil, nil); !ok {
 		t.Fatal("slot 1 refused")
@@ -195,6 +197,7 @@ func TestRelayTableCapAndTokens(t *testing.T) {
 
 // R answers the server "relay busy" when its slot table is full.
 func TestServeRelayBusy(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	dl.relays.max = 2 // shrink the cap for the test (no readers yet)
@@ -213,6 +216,7 @@ func TestServeRelayBusy(t *testing.T) {
 // serveRelay dispatches both roles and rejects an unknown one: "relay" arms a
 // slot, "target" validates the relay host key, anything else is refused.
 func TestServeRelayRoles(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -237,6 +241,7 @@ func TestServeRelayRoles(t *testing.T) {
 // and without --peer-relay=false, the resume kind only when resume is enabled, and
 // always advertises the base kinds.
 func TestAdvertisedStreams(t *testing.T) {
+	t.Parallel()
 	for _, k := range []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag} {
 		if !slices.Contains(advertisedStreams(nil, false, false), k) {
 			t.Errorf("base kind %q missing from the hello", k)

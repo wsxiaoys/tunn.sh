@@ -53,6 +53,7 @@ func (relayDuplex) CloseWrite() error { return nil }
 // its pinhole toward the node and the node's own spray opens its pinhole toward
 // the caller, so a direct-wan QUIC session completes with no shimmed punch.
 func TestWANPunchThroughConeNATs(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(11)
 	primary, secondary := natStunServers(w)
 
@@ -99,6 +100,7 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 // A cone yields a usable srflx; a symmetric NAT yields no srflx and drops the
 // punch (the caller then escalates to the relay).
 func TestGatherStunConeVsSymmetric(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(3)
 	primary, secondary := natStunServers(w)
 
@@ -134,6 +136,7 @@ func TestGatherStunConeVsSymmetric(t *testing.T) {
 // with WAN punching disabled (the peer carries no reachable WAN path) the race
 // still completes over the relay fallback.
 func TestSymmetricNATFallsBackToRelay(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(4)
 	callerEP := w.Add("caller", natlab.Symmetric)
 	defer callerEP.Close()
@@ -184,6 +187,7 @@ func TestSymmetricNATFallsBackToRelay(t *testing.T) {
 // outage would) and proves the SAME session reattaches over the impaired WAN
 // with no dropped bytes.
 func TestResumeOverImpairedWAN(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(5)
 	key := testHostKey(t)
 
@@ -329,6 +333,7 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 
 	var mu sync.Mutex
 	var kinds []string
+	upgradedCh := make(chan struct{}, 1)
 	pr, pw := io.Pipe()
 	out := &bufWriter{}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -346,6 +351,12 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 				mu.Lock()
 				kinds = append(kinds, rt.Kind)
 				mu.Unlock()
+				if rt.Kind == "direct" {
+					select {
+					case upgradedCh <- struct{}{}:
+					default:
+					}
+				}
 			},
 			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
 			learnPeer: func(context.Context) (peer, error) {
@@ -382,23 +393,13 @@ func TestUpgradeToDirectOverWAN(t *testing.T) {
 	// Bring the node's WAN link up; the background upgrade must find the direct
 	// path and swap onto it.
 	nodeEP.Blackhole(false)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	select {
+	case <-upgradedCh:
+	case <-time.After(10 * time.Second):
 		mu.Lock()
-		upgraded := false
-		for _, k := range kinds {
-			if k == "direct" {
-				upgraded = true
-			}
-		}
+		seen := append([]string(nil), kinds...)
 		mu.Unlock()
-		if upgraded {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no background upgrade to a direct path; routes seen: %v", kinds)
-		}
-		time.Sleep(50 * time.Millisecond)
+		t.Fatalf("no background upgrade to a direct path; routes seen: %v", seen)
 	}
 
 	if _, err := pw.Write([]byte("second\n")); err != nil {

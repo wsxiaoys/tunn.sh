@@ -73,6 +73,7 @@ func TestEligible(t *testing.T) {
 }
 
 func TestFileSHA256(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	p := filepath.Join(dir, "file")
 	body := []byte("hello tunn")
@@ -92,6 +93,7 @@ func TestFileSHA256(t *testing.T) {
 }
 
 func TestPreflight(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX #!/bin/sh scripts; Windows preflight is exercised via live tunn.exe")
 	}
@@ -120,6 +122,7 @@ func TestPreflight(t *testing.T) {
 }
 
 func TestReplaceFileFallbackAndRestore(t *testing.T) {
+	t.Parallel()
 	fallbackErrs := []syscall.Errno{syscall.EPERM, syscall.EBUSY, syscall.ETXTBSY}
 	if runtime.GOOS == "windows" {
 		fallbackErrs = []syscall.Errno{syscall.EPERM, syscall.EACCES}
@@ -224,6 +227,7 @@ func TestReplaceFileFallbackAndRestore(t *testing.T) {
 }
 
 func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
@@ -257,6 +261,7 @@ func TestDownloadRemovesTempOnReplaceFailure(t *testing.T) {
 }
 
 func TestDownloadSuccessAndMismatch(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
@@ -299,6 +304,7 @@ func TestDownloadSuccessAndMismatch(t *testing.T) {
 }
 
 func TestBinaryNameAndTempPattern(t *testing.T) {
+	t.Parallel()
 	for goos, want := range map[string]string{
 		"windows": "tunn.exe",
 		"linux":   "tunn",
@@ -320,6 +326,7 @@ func TestBinaryNameAndTempPattern(t *testing.T) {
 }
 
 func TestReplaceFileWithStaleOld(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "tunn.dl.9999")
 	dst := filepath.Join(dir, "tunn")
@@ -357,6 +364,7 @@ func TestReplaceFileWithStaleOld(t *testing.T) {
 }
 
 func TestDownloadCleansStaleOld(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX /bin/cat and #!/bin/sh preflight payload")
 	}
@@ -387,6 +395,7 @@ func TestDownloadCleansStaleOld(t *testing.T) {
 }
 
 func TestSameBinaryPath(t *testing.T) {
+	t.Parallel()
 	if !sameBinaryPath("windows", `c:\Users\Dev\.cache\tunn.sh\TUNN.EXE`, `C:\Users\dev\.cache\tunn.sh\tunn.exe`) {
 		t.Error("windows paths differing only in drive/filename casing should match")
 	}

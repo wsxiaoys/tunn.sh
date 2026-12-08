@@ -114,6 +114,7 @@ func openTestAlert(t *testing.T, env *proto.AlertEnvelope, hostPub ed25519.Publi
 }
 
 func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
 	const (
@@ -186,6 +187,7 @@ func TestSealAlertEnvelopeRoundTripAndTamper(t *testing.T) {
 }
 
 func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "envelopes", "vectors.json"))
 	if err != nil {
 		t.Fatalf("read golden vectors: %v", err)
@@ -288,6 +290,7 @@ func TestSealAlertEnvelopeMatchesGoldenVectors(t *testing.T) {
 }
 
 func TestCollectAlertsColdStartAndTransition(t *testing.T) {
+	t.Parallel()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 
@@ -320,6 +323,7 @@ func TestCollectAlertsColdStartAndTransition(t *testing.T) {
 }
 
 func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -395,7 +399,7 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 	}
 	mu.Unlock()
 	// Let a couple ticks elapse while disconnected to verify nothing is lost.
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 
 	// Connection 2: reconnect must NOT re-baseline; p1's offline transition
 	// must be emitted once, while p-base stays deduplicated.
@@ -445,6 +449,7 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 }
 
 func TestCollectAlertsLeaveAlertableClearsMarker(t *testing.T) {
+	t.Parallel()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 
@@ -480,6 +485,7 @@ func TestCollectAlertsLeaveAlertableClearsMarker(t *testing.T) {
 }
 
 func TestAgentObserverEmitsAlertOverPipe(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -590,6 +596,7 @@ func TestAgentObserverEmitsAlertOverPipe(t *testing.T) {
 }
 
 func TestCollectAlertsCoalescingOrderAndCap(t *testing.T) {
+	t.Parallel()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 
@@ -632,6 +639,7 @@ func TestCollectAlertsCoalescingOrderAndCap(t *testing.T) {
 }
 
 func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
 	const (
@@ -752,6 +760,7 @@ func TestSendAlertsRollsBackOnFailureAndReconnect(t *testing.T) {
 }
 
 func TestCollectAlertsSanitizedTabDedupAndPrune(t *testing.T) {
+	t.Parallel()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 
@@ -807,6 +816,7 @@ func TestCollectAlertsSanitizedTabDedupAndPrune(t *testing.T) {
 }
 
 func TestCollectAlertsInvalidCandidateDoesNotDropSiblings(t *testing.T) {
+	t.Parallel()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 
@@ -834,6 +844,7 @@ func TestCollectAlertsInvalidCandidateDoesNotDropSiblings(t *testing.T) {
 }
 
 func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -846,6 +857,7 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 
 	var (
 		mu       sync.Mutex
+		samples  int
 		current  = []Tab{{ID: "p-seed", App: "claude", Status: &AgentStatus{State: "blocked", Kind: "permission", Since: "2026-12-04T12:00:00Z"}}}
 		captured []string
 		slowTab  = ""
@@ -861,6 +873,7 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	obs.sample = func(context.Context) ([]Tab, error) {
 		mu.Lock()
 		defer mu.Unlock()
+		samples++
 		cp := make([]Tab, len(current))
 		copy(cp, current)
 		return cp, nil
@@ -908,7 +921,14 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for initial TypeAgents")
 	}
-	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	baseSamples := samples
+	mu.Unlock()
+	eventually(t, time.Second, "steady polls after cold start", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return samples >= baseSamples+2
+	})
 	mu.Lock()
 	if len(captured) != 0 {
 		t.Fatalf("capture ran on cold-start/steady-state: %v", captured)
@@ -935,7 +955,14 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 	}
 
 	// Steady polls must not re-capture p1.
-	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	baseSamples = samples
+	mu.Unlock()
+	eventually(t, time.Second, "steady polls after p1 alert", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return samples >= baseSamples+2
+	})
 	mu.Lock()
 	if len(captured) != 1 || captured[0] != "p1" {
 		t.Fatalf("captured after steady polls = %v, want [p1]", captured)
@@ -964,6 +991,7 @@ func TestAgentObserverSnippetCaptureOnlyOnNewAlertsAndTimeoutFallback(t *testing
 }
 
 func TestSendAlertsOversizedEnvelopeRetriesWithoutSnippet(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
 	const (
@@ -1055,6 +1083,7 @@ func verifyTestDismiss(t *testing.T, d *proto.AlertDismiss, hostPub ed25519.Publ
 }
 
 func TestSealAlertDismissRoundTripGoldenAndInvalid(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	const roomID = "dismiss-room-1"
 	id := proto.AlertID(roomID, "workstation-a", "pane-1", "blocked", "2026-12-04T12:00:00Z")
@@ -1122,6 +1151,7 @@ func TestSealAlertDismissRoundTripGoldenAndInvalid(t *testing.T) {
 }
 
 func TestAlertDismissStartupSeededDoesNotEmitDismiss(t *testing.T) {
+	t.Parallel()
 	_, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, _, recipFP, _ := testEd25519Pair(t)
 
@@ -1153,6 +1183,7 @@ func TestAlertDismissStartupSeededDoesNotEmitDismiss(t *testing.T) {
 }
 
 func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, _, recipFP, _ := testEd25519Pair(t)
 	const (
@@ -1321,6 +1352,7 @@ func TestAlertDismissOnResolutionTransitionsAndReplacement(t *testing.T) {
 }
 
 func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, _, recipFP, _ := testEd25519Pair(t)
 	const (
@@ -1454,6 +1486,7 @@ func TestAlertDismissFailedSendAndRetryAndBurstCap(t *testing.T) {
 }
 
 func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -1557,6 +1590,7 @@ func TestAgentObserverEmitsAlertThenDismissOverPipe(t *testing.T) {
 }
 
 func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
+	t.Parallel()
 	hostPub, hostPriv, _, _ := testEd25519Pair(t)
 	recipPub, _, recipFP, _ := testEd25519Pair(t)
 

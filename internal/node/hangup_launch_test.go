@@ -30,17 +30,30 @@ func TestHangupDuringLaunchKillsCommand(t *testing.T) {
 	// pidOf polls path for the pid the command wrote, giving it up to d to
 	// appear; 0 means the command never got as far as writing it.
 	pidOf := func(path string, d time.Duration) int {
-		deadline := time.Now().Add(d)
-		for {
+		readPID := func() int {
 			if b, err := os.ReadFile(path); err == nil {
 				if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
 					return p
 				}
 			}
-			if time.Now().After(deadline) {
-				return 0
+			return 0
+		}
+		if p := readPID(); p != 0 {
+			return p
+		}
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if p := readPID(); p != 0 {
+					return p
+				}
+			case <-timer.C:
+				return readPID()
 			}
-			time.Sleep(5 * time.Millisecond)
 		}
 	}
 
@@ -71,16 +84,9 @@ func TestHangupDuringLaunchKillsCommand(t *testing.T) {
 			continue // killed before it could start, or never launched: no leak
 		}
 		// A hung-up command dies at once; give the signal a moment to land.
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			if err := syscall.Kill(pid, 0); err != nil {
-				break // gone: it was hung up
-			}
-			if time.Now().After(deadline) {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-				t.Fatalf("attempt %d: command pid %d outlived the caller that started it", i, pid)
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+		eventually(t, 2*time.Second, "command to exit after hangup", func() bool {
+			return syscall.Kill(pid, 0) != nil
+		})
 	}
 }
