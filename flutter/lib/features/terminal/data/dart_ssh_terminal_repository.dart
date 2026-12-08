@@ -25,10 +25,12 @@ class DartSshTerminalRepository implements SshTerminalRepository {
   const DartSshTerminalRepository({
     this.resolveBastionHost,
     this.eventSink,
+    @visibleForTesting this.connectClient,
   });
 
   final BastionHostResolver? resolveBastionHost;
   final TerminalEventSink? eventSink;
+  final Future<SSHClient> Function(RoomTarget host)? connectClient;
   SshClientFactory get _clientFactory => SshClientFactory(
     resolveBastionHost: resolveBastionHost,
   );
@@ -42,7 +44,8 @@ class DartSshTerminalRepository implements SshTerminalRepository {
   }) async {
     SSHClient? client;
     try {
-      client = await _clientFactory.connect(host);
+      final timeout = Duration(seconds: host.connectionTimeoutSeconds);
+      client = await (connectClient?.call(host) ?? _clientFactory.connect(host));
 
       final ptyConfig = SSHPtyConfig(width: columns, height: rows);
       final trimmedTab = initialTabId?.trim();
@@ -52,17 +55,19 @@ class DartSshTerminalRepository implements SshTerminalRepository {
       var initialTabAccepted = false;
       if (hasInitialTab) {
         try {
-          shell = await client.shell(
-            pty: ptyConfig,
-            environment: {'TUNN_INITIAL_TAB': trimmedTab},
-          );
+          shell = await client
+              .shell(
+                pty: ptyConfig,
+                environment: {'TUNN_INITIAL_TAB': trimmedTab},
+              )
+              .timeout(timeout);
           initialTabAccepted = true;
         } on SSHChannelRequestError {
-          shell = await client.shell(pty: ptyConfig);
+          shell = await client.shell(pty: ptyConfig).timeout(timeout);
           initialTabAccepted = false;
         }
       } else {
-        shell = await client.shell(pty: ptyConfig);
+        shell = await client.shell(pty: ptyConfig).timeout(timeout);
       }
 
       // A session opened over the embedded dial bridge exposes its live route

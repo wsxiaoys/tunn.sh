@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
@@ -48,6 +49,10 @@ type Client struct {
 	probeMu  sync.Mutex
 	probing  bool
 	probeGen uint64
+
+	// wakeRetry wakes Run's backoff timer immediately when ProbeNow is called
+	// on an already-detached session (e.g. foreground wake or user tap).
+	wakeRetry chan struct{}
 }
 
 // swapConn is a freshly reattached transport handed by SwapTransport to the Run
@@ -74,8 +79,9 @@ func NewClient(dial DialFunc, cfg Config) (*Client, error) {
 		secret: secret,
 		s:      newSession(id, secret, cfg, roleClient),
 		dial:   dial,
-		ready:  make(chan struct{}),
-		swapCh: make(chan *swapConn, 1),
+		ready:     make(chan struct{}),
+		swapCh:    make(chan *swapConn, 1),
+		wakeRetry: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -106,6 +112,12 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	attempt := 0
 	var graceStart time.Time
+	var lastErr string
+	emitReconnect := func(st ReconnectState) {
+		if c.cfg.OnReconnect != nil {
+			c.cfg.OnReconnect(st)
+		}
+	}
 	for {
 		if c.s.isClosed() {
 			return c.s.closeErrOf()
@@ -115,14 +127,33 @@ func (c *Client) Run(ctx context.Context) error {
 			return err
 		}
 
+		reattaching := c.opened
+		if reattaching {
+			emitReconnect(ReconnectState{
+				Phase:   "dial",
+				Attempt: attempt + 1,
+				LastErr: lastErr,
+			})
+		}
 		tr, derr := c.dial()
 		if derr == nil {
+			if reattaching {
+				emitReconnect(ReconnectState{
+					Phase:   "reattach",
+					Attempt: attempt + 1,
+					LastErr: lastErr,
+				})
+			}
 			c.swapMu.Lock()
 			br, herr := c.handshake(tr)
 			c.swapMu.Unlock()
 			if herr == nil {
 				attempt = 0
 				graceStart = time.Time{}
+				lastErr = ""
+				if reattaching {
+					emitReconnect(ReconnectState{})
+				}
 				c.readyOnce.Do(func() { close(c.ready) })
 				c.serveTransport(tr, br)
 				if c.s.isClosed() {
@@ -149,9 +180,22 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		d := c.backoffFor(attempt)
 		attempt++
+		if c.opened {
+			if derr != nil {
+				lastErr = sanitizeReconnectErr(derr)
+			}
+			emitReconnect(ReconnectState{
+				Phase:   "backoff",
+				Attempt: attempt,
+				LastErr: lastErr,
+			})
+		}
 		t := time.NewTimer(d)
 		select {
 		case <-t.C:
+		case <-c.wakeRetry:
+			t.Stop()
+			attempt = 0
 		case <-ctx.Done():
 			t.Stop()
 			c.s.terminate(ctx.Err())
@@ -161,6 +205,28 @@ func (c *Client) Run(ctx context.Context) error {
 			return c.s.closeErrOf()
 		}
 	}
+}
+
+const maxReconnectErrLen = 160
+
+// sanitizeReconnectErr formats err into a single-line string of at most
+// maxReconnectErrLen bytes for UI reconnect diagnostics.
+func sanitizeReconnectErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	if len(s) <= maxReconnectErrLen {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxReconnectErrLen-3 {
+			break
+		}
+		cut = i
+	}
+	return s[:cut] + "..."
 }
 
 // backoffFor returns the reconnect delay for the given attempt index.
@@ -399,6 +465,12 @@ func (c *Client) SampleRTT(ctx context.Context) (time.Duration, bool) {
 func (c *Client) ProbeNow() {
 	gen, ok := c.s.armProbe()
 	if !ok {
+		if !c.s.isClosed() {
+			select {
+			case c.wakeRetry <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
 	c.probeMu.Lock()

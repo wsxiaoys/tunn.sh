@@ -72,6 +72,12 @@ type Config struct {
 	// not "lost". It must not block; the Session records the latest state before
 	// forwarding.
 	OnLink func(up bool)
+
+	// OnReconnect, when set, is called with the resume engine's reattach
+	// progress while the session's transport is detached ("dial", "reattach",
+	// "backoff"), and with a zero ReconnectStatus once reattached. It must not
+	// block.
+	OnReconnect func(dial.ReconnectStatus)
 }
 
 // newTransport builds the relay transport. It is a seam so a test can inject a
@@ -154,8 +160,9 @@ func Start(cfg Config) (*Session, error) {
 				onRoute(rt)
 			}
 		},
-		OnLink: s.recordLink,
-		Probe:  probeCh,
+		OnLink:      s.recordLink,
+		OnReconnect: cfg.OnReconnect,
+		Probe:       probeCh,
 	}
 	s.wg.Add(1)
 	go s.run()

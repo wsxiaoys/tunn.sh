@@ -80,6 +80,18 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	r.setRouteKind(w.kind)
 	rcfg := resume.ClientDefaults()
 	rcfg.OnRTT = r.reportLiveRTT
+	if onReconnect := r.cfg.OnReconnect; onReconnect != nil {
+		rcfg.OnReconnect = func(st resume.ReconnectState) {
+			if rctx.Err() != nil {
+				return
+			}
+			onReconnect(ReconnectStatus{
+				Phase:   st.Phase,
+				Attempt: st.Attempt,
+				LastErr: st.LastErr,
+			})
+		}
+	}
 	cl, err := resume.NewClient(dial, rcfg)
 	if err != nil {
 		_ = w.rw.Close()

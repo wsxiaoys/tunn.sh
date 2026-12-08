@@ -43,6 +43,46 @@ enum TunnelLink {
   unknown,
 }
 
+/// Reconnect progress reported by the Go resume engine while a session's
+/// transport is detached (`link == TunnelLink.down`).
+class TunnelReconnectInfo {
+  const TunnelReconnectInfo({
+    required this.phase,
+    required this.attempt,
+    this.lastError,
+  });
+
+  /// Current reconnect phase (`"dial"`, `"reattach"`, or `"backoff"`).
+  final String phase;
+
+  /// 1-based reconnect attempt count since detach.
+  final int attempt;
+
+  /// Most recent non-fatal dial or handshake error, if any.
+  final String? lastError;
+
+  /// Concise single-line summary for compact UI and clipboard diagnostics
+  /// (e.g. `dial #2: <err>` or `backoff #3`).
+  String get summary {
+    final base = attempt > 0 ? '$phase #$attempt' : phase;
+    final err = lastError?.trim();
+    if (err != null && err.isNotEmpty) {
+      return '$base: $err';
+    }
+    return base;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is TunnelReconnectInfo &&
+      other.phase == phase &&
+      other.attempt == attempt &&
+      other.lastError == lastError;
+
+  @override
+  int get hashCode => Object.hash(phase, attempt, lastError);
+}
+
 /// The live path one embedded-dial session is riding, as the Go bridge pushes
 /// it. [rtt] is the candidate path's measured latency; it is zero when the route
 /// carries no measurement (the central relay).
@@ -51,6 +91,7 @@ class TunnelRoute {
     required this.kind,
     required this.rtt,
     this.link = TunnelLink.unknown,
+    this.reconnect,
   });
 
   final String kind;
@@ -59,6 +100,9 @@ class TunnelRoute {
   /// The resume transport's link state. It is part of this value's identity so
   /// a link-only change (same kind, same RTT) still notifies the listener.
   final TunnelLink link;
+
+  /// Lightweight reconnect diagnostics while [link] is [TunnelLink.down].
+  final TunnelReconnectInfo? reconnect;
 
   /// Whether the engine has detached the transport and is redialing. The
   /// session is intact while this is true, so the UI shows "reconnecting"
@@ -70,10 +114,11 @@ class TunnelRoute {
       other is TunnelRoute &&
       other.kind == kind &&
       other.rtt == rtt &&
-      other.link == link;
+      other.link == link &&
+      other.reconnect == reconnect;
 
   @override
-  int get hashCode => Object.hash(kind, rtt, link);
+  int get hashCode => Object.hash(kind, rtt, link, reconnect);
 }
 
 /// A control event pushed by the Go dial bridge over the session's `Dart_Port`
@@ -110,14 +155,29 @@ TunnelRoute? _parseTunnelRouteMap(Map<Object?, Object?> decoded) {
     return null;
   }
   final ms = decoded['rtt_ms'];
+  final link = switch (decoded['link']) {
+    'up' => TunnelLink.up,
+    'down' => TunnelLink.down,
+    _ => TunnelLink.unknown,
+  };
+  TunnelReconnectInfo? reconnect;
+  if (link == TunnelLink.down) {
+    final phase = decoded['reconnect_phase'];
+    if (phase is String && phase.isNotEmpty) {
+      final rawAttempt = decoded['reconnect_attempt'];
+      final rawErr = decoded['reconnect_error'];
+      reconnect = TunnelReconnectInfo(
+        phase: phase,
+        attempt: rawAttempt is num ? rawAttempt.round() : 0,
+        lastError: rawErr is String && rawErr.isNotEmpty ? rawErr : null,
+      );
+    }
+  }
   return TunnelRoute(
     kind: kind,
     rtt: Duration(milliseconds: ms is num ? ms.round() : 0),
-    link: switch (decoded['link']) {
-      'up' => TunnelLink.up,
-      'down' => TunnelLink.down,
-      _ => TunnelLink.unknown,
-    },
+    link: link,
+    reconnect: reconnect,
   );
 }
 

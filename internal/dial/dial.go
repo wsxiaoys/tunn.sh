@@ -121,6 +121,15 @@ type Route struct {
 	RTT  time.Duration
 }
 
+// ReconnectStatus describes the resume engine's reattach progress while a
+// session's transport is detached and redialing. All fields are zero when
+// connected.
+type ReconnectStatus struct {
+	Phase   string
+	Attempt int
+	LastErr string
+}
+
 // Config configures one `tunn dial` run.
 type Config struct {
 	Relay         string   // relay ssh host (or host:port): "tunn.sh"
@@ -195,6 +204,12 @@ type Config struct {
 	// not block; nil disables it. It is never called for a session that does
 	// not run on the resume engine.
 	OnLink func(up bool)
+
+	// OnReconnect, when set, is called with the resume engine's reattach
+	// progress while the session's transport is detached ("dial", "reattach",
+	// "backoff"), and with a zero ReconnectStatus once reattached. It must not
+	// block; nil disables it.
+	OnReconnect func(ReconnectStatus)
 
 	// Probe, when non-nil, triggers an immediate liveness probe of the live
 	// resume transport whenever a signal is received (e.g. mobile foreground

@@ -119,21 +119,23 @@ class TerminalPane extends StatelessWidget {
                     ),
                   ),
                 // The resume link is detached but the session is intact: a
-                // banner, not a takeover — the engine is redialing, the shell
-                // keeps running, and the compose input below stays usable
-                // (buffered keystrokes replay on reattach), so it must not
-                // intercept pointers. Wrapped in TunnTransientBanner so it
-                // yields automatically while a modal sheet covers the terminal.
+                // compact banner, not a takeover — the engine is redialing,
+                // the shell keeps running, and the compose input below stays
+                // usable (buffered keystrokes replay on reattach). Wrapped in
+                // TunnTransientBanner so it yields automatically while a modal
+                // sheet covers the terminal.
                 TerminalOverlayReconnectingBanner() => Positioned(
                   top: 0,
                   left: 0,
                   right: 0,
                   child: TunnTransientBanner(
-                    child: IgnorePointer(
-                      child: TerminalReconnectingNotice(
-                        palette: palette,
-                        brightness: brightness,
-                      ),
+                    child: TerminalReconnectingNotice(
+                      palette: palette,
+                      brightness: brightness,
+                      reconnectInfo: session.tunnelRoute?.reconnect,
+                      hostName: session.host.name,
+                      routeKind: session.tunnelRoute?.kind,
+                      onReconnect: () => unawaited(session.reconnect()),
                     ),
                   ),
                 ),
