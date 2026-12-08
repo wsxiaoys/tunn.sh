@@ -72,7 +72,8 @@ type Result struct {
 	STUNServer    string      `json:"stun_server,omitempty"`
 	STUNSecondary string      `json:"stun_secondary,omitempty"`
 	STUNRTTMs     int64       `json:"stun_rtt_ms,omitempty"`
-	External      string      `json:"external,omitempty"` // mapped ip:port
+	External      string      `json:"external,omitempty"`    // mapped IPv4 ip:port
+	ExternalV6    string      `json:"external_v6,omitempty"` // mapped IPv6 [ip]:port
 	Local         []Candidate `json:"local,omitempty"`
 	Relay         Relay       `json:"relay"`
 	Notes         []string    `json:"notes,omitempty"`
@@ -126,32 +127,36 @@ func Run(ctx context.Context, cfg Config) Result {
 	return r
 }
 
-// classify runs the dual-STUN check and fills NAT, the mapped endpoint and the
-// STUN round-trip.
+// hasPublicIPv6 reports whether the host has a global unicast IPv6 address.
+// Package var so unit tests can exercise dual-stack IPv6 STUN on IPv4-only hosts.
+var hasPublicIPv6 = func() bool { return netiface.HasPublicIPv6(netiface.List()) }
+
+// classify runs the dual-STUN check (IPv4 + optional IPv6 when the host has a
+// local global IPv6 address) and fills NAT, the mapped endpoints and the STUN
+// round-trip.
 func classify(ctx context.Context, pc net.PacketConn, primary, secondary string, r *Result) {
-	paddr, err := net.ResolveUDPAddr("udp", primary)
+	v4p, v4s, v6s, err := stun.ResolveDual(primary, secondary, hasPublicIPv6())
 	if err != nil {
 		r.Notes = append(r.Notes, "stun primary: "+err.Error())
 		return
 	}
-	var saddr *net.UDPAddr
-	if !disabled(secondary) {
-		saddr, _ = net.ResolveUDPAddr("udp", secondary)
-	}
-	res, err := stun.DetectNAT(ctx, pc, paddr, saddr)
+	res, err := stun.DetectNATDual(ctx, pc, v4p, v4s, v6s, 0)
 	if err != nil {
 		// Only a canceled/expired context reaches here (a blocked or silent
 		// server is itself a class), so report and leave NAT empty.
 		r.Notes = append(r.Notes, "stun: "+err.Error())
 		return
 	}
-	r.NAT = res.Class
-	r.STUNRTTMs = res.RTT.Milliseconds()
-	if res.Mapped.IsValid() {
-		r.External = res.Mapped.String()
-		if ip := res.Mapped.Addr(); ip.IsPrivate() || ip.IsLoopback() {
+	r.NAT = res.V4.Class
+	r.STUNRTTMs = res.V4.RTT.Milliseconds()
+	if res.V4.Mapped.IsValid() {
+		r.External = res.V4.Mapped.String()
+		if ip := res.V4.Mapped.Addr(); ip.IsPrivate() || ip.IsLoopback() {
 			r.Notes = append(r.Notes, "mapped address is not globally routable: "+r.External)
 		}
+	}
+	if res.V6.IsValid() {
+		r.ExternalV6 = res.V6.String()
 	}
 }
 
@@ -278,6 +283,9 @@ func (r Result) WriteHuman(w io.Writer) {
 	}
 	if r.External != "" {
 		fmt.Fprintf(w, "external     %s\n", r.External)
+	}
+	if r.ExternalV6 != "" {
+		fmt.Fprintf(w, "external v6  %s\n", r.ExternalV6)
 	}
 	if len(r.Local) == 0 {
 		fmt.Fprintf(w, "local        %s\n", "none")

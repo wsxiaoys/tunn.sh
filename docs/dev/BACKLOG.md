@@ -16,13 +16,9 @@ with concrete triggers (skipping items already shipped: single-socket
 `quic.Transport` demux, relay-first + zero-drop `SwapTransport`, 0-RTT
 `earlyLink`, `natcache`/`peercache`, lateral peer-relay RTT dual-gate
 hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`,
-native OS path monitors, QUIC active connection migration):
+native OS path monitors, QUIC active connection migration, dual-stack IPv6
+direct classification + concurrent IPv4/IPv6 STUN):
 
-- **Dual-stack IPv4/IPv6 sockets + IPv6 STUN / Happy Eyeballs**:
-  `internal/node/direct_stun.go` resolves STUN with `"udp"` (single family).
-  Separating IPv4 and IPv6 UDP sockets + STUN lets CGNAT / mobile callers punch
-  over globally routable IPv6 (stateful firewall only, no NAT port remapping).
-  *Trigger:* measured CGNAT / mobile direct-rate gap where both ends have IPv6.
 - **Captive portal + NAT hairpinning detection**: add a plaintext HTTP `:80`
   `GET /generate_204` handler to `internal/edgehttp` echoing a challenge header
   (`X-Tunn-Challenge` → `X-Tunn-Response`, exempt from `:80 → :443` force-HTTPS
