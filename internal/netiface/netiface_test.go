@@ -67,6 +67,51 @@ func TestUsable(t *testing.T) {
 	}
 }
 
+func TestIsPublic(t *testing.T) {
+	t.Parallel()
+	pub := []string{
+		"192.0.2.1",
+		"198.51.100.5",
+		"203.0.113.9",
+		"100.128.0.1",
+		"::ffff:203.0.113.9",
+		"2001:db8::1",
+		"2001:db8:abcd::42",
+	}
+	for _, s := range pub {
+		if !IsPublic(addr(t, s)) {
+			t.Errorf("IsPublic(%s) = false, want true", s)
+		}
+	}
+	nonPub := []string{
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.20",
+		"100.64.0.1",
+		"100.127.255.254",
+		"127.0.0.1",
+		"169.254.1.1",
+		"224.0.0.1",
+		"0.0.0.0",
+		"::1",
+		"::",
+		"fe80::1",
+		"fc00::1",
+		"fd00::1",
+		"ff02::1",
+		"::ffff:10.1.2.3",
+		"::ffff:100.64.0.1",
+	}
+	for _, s := range nonPub {
+		if IsPublic(addr(t, s)) {
+			t.Errorf("IsPublic(%s) = true, want false", s)
+		}
+	}
+	if IsPublic(netip.Addr{}) {
+		t.Error("IsPublic(invalid) = true, want false")
+	}
+}
+
 // build keeps docker0/veth (deprioritized but reported) and drops down
 // interfaces and unusable addresses; the default-route interface sorts first.
 func TestBuildFilteringAndPriority(t *testing.T) {

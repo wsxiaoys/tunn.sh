@@ -205,12 +205,145 @@ func hasCandidateType(cands []proto.Candidate, typ string) bool {
 	return false
 }
 
-// orderCandidates sorts the candidates so the ones sharing a subnet with a
-// local address come first (far likelier to answer); the rest follow. ICE's
-// publish-all, match-at-the-agent pattern, done in the dialer.
+// isPublicCandidate reports whether c's Host is a globally routable public
+// unicast IP (global IPv6 or public IPv4 — not RFC1918, ULA, loopback, CGNAT,
+// or link-local).
+func isPublicCandidate(c proto.Candidate) bool {
+	ip, err := netip.ParseAddr(c.Host)
+	if err != nil {
+		return false
+	}
+	return netiface.IsPublic(ip)
+}
+
+// isIPv6Candidate reports whether c's Host is a native IPv6 address (after
+// unmapping IPv4-mapped IPv6 forms).
+func isIPv6Candidate(c proto.Candidate) bool {
+	ip, err := netip.ParseAddr(c.Host)
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().Is6()
+}
+
+// isLANHost reports whether c is a LAN host candidate: type "host" and either
+// non-public (RFC1918, ULA, loopback, unparseable) or sharing a subnet with one
+// of the caller's local interfaces.
+func isLANHost(local []netiface.Addr, c proto.Candidate) bool {
+	if c.Type != "host" {
+		return false
+	}
+	return !isPublicCandidate(c) || isLocalCandidate(local, c)
+}
+
+// isPublicWANHost reports whether c is a remotely routable public-unicast host
+// candidate (global IPv6 or public IPv4 not on any of the caller's own subnets).
+func isPublicWANHost(local []netiface.Addr, c proto.Candidate) bool {
+	if c.Type != "host" {
+		return false
+	}
+	return isPublicCandidate(c) && !isLocalCandidate(local, c)
+}
+
+// lanHostCandidates returns the LAN host candidates (RFC1918, ULA, loopback,
+// same-subnet): addresses probed on the LAN path. Remote public-unicast host
+// candidates (global IPv6, public IPv4) are excluded so they are routed and
+// timed as WAN direct paths instead.
+func lanHostCandidates(cands []proto.Candidate) []proto.Candidate {
+	local := netiface.List()
+	var out []proto.Candidate
+	for _, c := range cands {
+		if isLANHost(local, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// wanDirectCandidates returns candidates that are directly WAN-routable without
+// IPv4 NAT hole-punching: remote public-unicast host candidates (global IPv6 /
+// public IPv4) and IPv6 srflx candidates. They are never gated on IPv4 STUN or
+// IPv4 symmetric-NAT checks.
+func wanDirectCandidates(cands []proto.Candidate) []proto.Candidate {
+	local := netiface.List()
+	var out []proto.Candidate
+	for _, c := range cands {
+		if c.Type == "srflx" && isIPv6Candidate(c) {
+			out = append(out, c)
+		}
+	}
+	for _, c := range cands {
+		if isPublicWANHost(local, c) {
+			out = append(out, c)
+		}
+	}
+	return dedupeCandidates(out)
+}
+
+// wanPunchCandidates returns IPv4 srflx candidates that require IPv4 NAT
+// hole-punching and remain subject to IPv4 NAT classification gates.
+func wanPunchCandidates(cands []proto.Candidate) []proto.Candidate {
+	var out []proto.Candidate
+	for _, c := range cands {
+		if c.Type == "srflx" && !isIPv6Candidate(c) {
+			out = append(out, c)
+		}
+	}
+	return dedupeCandidates(out)
+}
+
+// wanCandidates returns all WAN-routable candidates: srflx (v4 & v6) plus
+// remote public-unicast host candidates, deduplicated by (Host, Port) with
+// srflx preferred over host when both share the same endpoint.
+func wanCandidates(cands []proto.Candidate) []proto.Candidate {
+	local := netiface.List()
+	var out []proto.Candidate
+	for _, c := range cands {
+		if c.Type == "srflx" {
+			out = append(out, c)
+		}
+	}
+	for _, c := range cands {
+		if isPublicWANHost(local, c) {
+			out = append(out, c)
+		}
+	}
+	return dedupeCandidates(out)
+}
+
+// dedupeCandidates removes duplicate (Host, Port) entries while preserving
+// input order, normalizing valid IP literals (e.g. unmapping 4-in-6 forms).
+func dedupeCandidates(cands []proto.Candidate) []proto.Candidate {
+	if len(cands) <= 1 {
+		return cands
+	}
+	type candKey struct {
+		host string
+		port int
+	}
+	seen := make(map[candKey]struct{}, len(cands))
+	out := make([]proto.Candidate, 0, len(cands))
+	for _, c := range cands {
+		h := c.Host
+		if ip, err := netip.ParseAddr(h); err == nil {
+			h = ip.Unmap().String()
+		}
+		k := candKey{host: h, port: c.Port}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, c)
+	}
+	return out
+}
+
+// orderCandidates deduplicates by (Host, Port) and sorts candidates so local
+// (same-subnet/loopback) addresses come first, then public unicast addresses,
+// then other private addresses, then unparseable hosts.
 func orderCandidates(cands []proto.Candidate) []proto.Candidate {
 	local := netiface.List()
-	out := append([]proto.Candidate(nil), cands...)
+	out := dedupeCandidates(append([]proto.Candidate(nil), cands...))
 	sort.SliceStable(out, func(i, j int) bool {
 		return rank(local, out[i]) < rank(local, out[j])
 	})
@@ -221,10 +354,14 @@ func rank(local []netiface.Addr, c proto.Candidate) int {
 	if isLocalCandidate(local, c) {
 		return 0
 	}
-	if _, err := netip.ParseAddr(c.Host); err != nil {
-		return 2
+	ip, err := netip.ParseAddr(c.Host)
+	if err != nil {
+		return 3
 	}
-	return 1
+	if netiface.IsPublic(ip) {
+		return 1
+	}
+	return 2
 }
 
 // isLocalCandidate reports whether c is reachable over the caller's own link:

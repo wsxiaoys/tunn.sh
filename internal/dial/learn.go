@@ -321,7 +321,7 @@ func (r *runner) readNonQUIC(ctx context.Context, tr *quic.Transport, stunCh cha
 // proves endpoint-independent mapping only, so a port-restricted-cone node
 // still drops the caller's first punch (no port prediction is attempted).
 func wanDirectUsable(nodeCands []proto.Candidate, srflx *proto.Candidate, symmetric bool) bool {
-	return hasCandidateType(nodeCands, "srflx") && (srflx != nil || symmetric)
+	return len(wanPunchCandidates(nodeCands)) > 0 && (srflx != nil || symmetric)
 }
 
 // learnPeer runs the punch signaling over the relay and gathers the caller's
@@ -366,7 +366,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	if cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
-				if host := candidatesOfType(e.Candidates, "host"); len(host) > 0 {
+				if host := lanHostCandidates(e.Candidates); len(host) > 0 {
 					if tc := r.ticketCacheFor(pub); tc.hasTicket() {
 						r.resumeMode = e.Resume && env.Bool("TUNN_RESUME", true)
 						tlsx := pinTLSTicketCached(pub, r.directFlags(), tc)
@@ -427,14 +427,16 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	if cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
-				host := candidatesOfType(e.Candidates, "host")
-				var wan []proto.Candidate
+				lan := lanHostCandidates(e.Candidates)
+				wanDirect := wanDirectCandidates(e.Candidates)
+				var wanPunch []proto.Candidate
 				wanUsable := srflx != nil || symmetric
 				if wanUsable {
-					wan = candidatesOfType(e.Candidates, "srflx")
+					wanPunch = wanPunchCandidates(e.Candidates)
 				}
-				if len(host) > 0 || len(wan) > 0 {
-					cached = peer{cands: append(append([]proto.Candidate{}, host...), wan...), hostPub: pub, wan: wanUsable, resume: e.Resume}
+				all := dedupeCandidates(append(append(append([]proto.Candidate{}, lan...), wanDirect...), wanPunch...))
+				if len(all) > 0 {
+					cached = peer{cands: all, hostPub: pub, wan: wanUsable, resume: e.Resume}
 					hit = true
 				}
 			}
@@ -444,9 +446,10 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	if hit {
 		seen := r.watchPunch(r.token)
 		defer r.unwatchPunch(r.token)
-		// Only WAN (srflx) candidates need a spray to open the caller's NAT
-		// pinhole; host candidates are reachable without one.
-		r.launchSpray(ctx, candidatesOfType(cached.cands, "srflx"), r.token, r.wanWindow())
+		// Only WAN candidates (srflx and public-unicast host) need a spray to
+		// open the caller's NAT pinhole / IPv6 stateful firewall; non-public
+		// LAN host candidates are reachable without one.
+		r.launchSpray(ctx, wanCandidates(cached.cands), r.token, r.wanWindow())
 		if !r.resumeMode {
 			r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
 		}

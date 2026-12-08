@@ -48,14 +48,26 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	token := r.token
 	tlsx := r.tlsx
 
-	lan := candidatesOfType(p.cands, "host")
+	lan := lanHostCandidates(p.cands)
 	// Whether any LAN candidate is one the caller can actually reach on its own
 	// link (same subnet, or loopback for a same-host node). A node on another
 	// network still advertises its private host interfaces, so `lan` is almost
 	// always non-empty; only a local match justifies the head start below.
 	lanLocal := hasLocalLan(netiface.List(), lan)
 	for _, c := range orderCandidates(lan) {
-		r.launchProbe(ctx, c, "direct", ch, token, tlsx, cnt, seq)
+		r.launchProbeOpts(ctx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, seq)
+	}
+
+	// Public-unicast host candidates (global IPv6 / public IPv4) and IPv6 srflx
+	// are directly WAN-routable without IPv4 NAT punching: launch them
+	// immediately alongside LAN probes with WAN kind and WAN timeout, without
+	// waiting on the lanLocal head start or IPv4 symmetric-NAT gates.
+	wanDirect := wanDirectCandidates(p.cands)
+	if len(wanDirect) > 0 {
+		r.launchSpray(ctx, wanDirect, token, r.wanWindow())
+		for _, c := range orderCandidates(wanDirect) {
+			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, seq)
+		}
 	}
 
 	// The caller's own candidates for the peer-relay signaling, snapshotted on
@@ -64,7 +76,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// when the stage can run; a direct win never touches the relay for it.
 	var prCands []proto.Candidate
 	peerRelay := allowPeerRelay && r.peerRelayEnabled()
-	wan := candidatesOfType(p.cands, "srflx")
+	wan := wanPunchCandidates(p.cands)
 	wanUsable := p.wan && len(wan) > 0
 	if peerRelay {
 		prCands = r.callerCandidates(r.srflx)
@@ -335,7 +347,7 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 	// would report an unsettled latency sample and pay an extra RTT recovering
 	// the un-resumable stream. A warm leg resumes in 0-RTT.
 	allow0RTT := cache.hasTicket()
-	r.launchSpray(ctx, candidatesOfType(off.Candidates, "srflx"), off.Token, r.peerRelayWindow())
+	r.launchSpray(ctx, wanCandidates(off.Candidates), off.Token, r.peerRelayWindow())
 	for _, c := range orderCandidates(off.Candidates) {
 		timeout, ok := peerRelayTargetTimeout(r.srflx, off.Candidates, c)
 		if !ok {
@@ -357,8 +369,14 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 func peerRelayTargetTimeout(callerSrflx *proto.Candidate, offerCands []proto.Candidate, c proto.Candidate) (time.Duration, bool) {
 	switch c.Type {
 	case "host":
+		if isPublicCandidate(c) {
+			return candidateDialTimeout, true
+		}
 		return lanDialTimeout, true
 	case "srflx":
+		if isIPv6Candidate(c) {
+			return candidateDialTimeout, true
+		}
 		if callerSrflx == nil && !isLocalCandidate(netiface.List(), c) && !relayHasPublicIP(offerCands) {
 			return 0, false
 		}
@@ -612,7 +630,7 @@ func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *
 		return nil, err
 	}
 	_ = st.SetDeadline(time.Time{})
-	return &winner{kind: "direct", rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(dialStart)}, nil
+	return &winner{kind: directKindFor(c), rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(dialStart)}, nil
 }
 
 // ticketDirectRace dials the given host candidates with a ticket-only SNI (no
@@ -722,7 +740,7 @@ type earlyTarget struct {
 }
 
 func directKindFor(c proto.Candidate) string {
-	if c.Type == "host" {
+	if isLANHost(netiface.List(), c) {
 		return "direct"
 	}
 	return "direct-wan"

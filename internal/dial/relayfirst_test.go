@@ -738,6 +738,7 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 					r.raceSeq.Load(),
 					ch,
 					carry,
+					nil,
 				)
 			}()
 

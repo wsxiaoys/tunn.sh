@@ -237,6 +237,41 @@ func TestRebindDropsOldMapping(t *testing.T) {
 	}
 }
 
+func TestIPv6DirectAndStatefulFirewall(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(7)
+	a := w.Add("a", natlab.Symmetric)
+	b := w.Add("b", natlab.Symmetric)
+	defer a.Close()
+	defer b.Close()
+
+	aV6 := a.EnableIPv6(true)
+	bV6 := b.EnableIPv6(false)
+
+	// Unsolicited datagram from b to firewalled a is dropped.
+	if _, err := b.WriteTo([]byte("unsolicited"), udpAddr(aV6)); err != nil {
+		t.Fatalf("b write: %v", err)
+	}
+	a.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, _, err := a.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("firewalled IPv6 endpoint admitted unsolicited datagram (err=%v)", err)
+	}
+
+	// a sends to b (direct IPv6), opening a's stateful pinhole toward b.
+	if _, err := a.WriteTo([]byte("hello-v6"), udpAddr(bV6)); err != nil {
+		t.Fatalf("a write: %v", err)
+	}
+	if got := readFrom(t, b); got != aV6 {
+		t.Fatalf("b saw source %v, want %v", got, aV6)
+	}
+	if _, err := b.WriteTo([]byte("reply-v6"), udpAddr(aV6)); err != nil {
+		t.Fatalf("b reply: %v", err)
+	}
+	if got := readFrom(t, a); got != bV6 {
+		t.Fatalf("a saw source %v, want %v", got, bV6)
+	}
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 func readFrom(t *testing.T, ep *natlab.Endpoint) netip.AddrPort {

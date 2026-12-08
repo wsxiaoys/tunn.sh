@@ -472,3 +472,47 @@ func TestRaceModeCancelAbortsDetachedRelay(t *testing.T) {
 		t.Fatal("detached DialRelay context was not cancelled when race context ended")
 	}
 }
+
+func TestOrderCandidatesRankAndDedupe(t *testing.T) {
+	t.Parallel()
+	in := []proto.Candidate{
+		{Type: "host", Host: "not-an-ip", Port: 5000},
+		{Type: "host", Host: "10.255.254.1", Port: 5000},
+		{Type: "host", Host: "2001:db8::1", Port: 5000},
+		{Type: "srflx", Host: "2001:db8::1", Port: 5000}, // duplicate (Host, Port)
+		{Type: "host", Host: "127.0.0.1", Port: 5000},
+	}
+	got := orderCandidates(in)
+	want := []string{"127.0.0.1", "2001:db8::1", "10.255.254.1", "not-an-ip"}
+	if len(got) != len(want) {
+		t.Fatalf("orderCandidates len = %d (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i, w := range want {
+		if got[i].Host != w {
+			t.Fatalf("orderCandidates[%d] = %q, want %q (all=%v)", i, got[i].Host, w, got)
+		}
+	}
+}
+
+func TestCandidatePartitionPublicHostAndV6Srflx(t *testing.T) {
+	t.Parallel()
+	cands := []proto.Candidate{
+		{Type: "host", Host: "10.255.254.2", Port: 5000},
+		{Type: "host", Host: "fd00::1", Port: 5000},
+		{Type: "host", Host: "2001:db8::2", Port: 5000},
+		{Type: "srflx", Host: "2001:db8::2", Port: 5000},
+		{Type: "srflx", Host: "198.51.100.2", Port: 40000},
+	}
+	lan := lanHostCandidates(cands)
+	if len(lan) != 2 || lan[0].Host != "10.255.254.2" || lan[1].Host != "fd00::1" {
+		t.Fatalf("lanHostCandidates = %+v, want private v4 + ULA only", lan)
+	}
+	wd := wanDirectCandidates(cands)
+	if len(wd) != 1 || wd[0].Host != "2001:db8::2" || wd[0].Type != "srflx" {
+		t.Fatalf("wanDirectCandidates = %+v, want deduped 2001:db8::2 srflx", wd)
+	}
+	wp := wanPunchCandidates(cands)
+	if len(wp) != 1 || wp[0].Host != "198.51.100.2" {
+		t.Fatalf("wanPunchCandidates = %+v, want 198.51.100.2 srflx", wp)
+	}
+}
