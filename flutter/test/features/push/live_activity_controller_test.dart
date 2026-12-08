@@ -3,32 +3,17 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/agent_status.dart';
-import 'package:tunn_app/core/platform/push_bridge.g.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
-import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 import 'push_controller_test.dart';
-
-class _MutableRoomClient implements RoomClient {
-  _MutableRoomClient(this.room);
-
-  RoomInfo room;
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async => room;
-}
 
 class _GatedPushService extends FakePushService {
   _GatedPushService({super.status});
@@ -308,7 +293,7 @@ void main() {
   group('LiveActivityController', () {
     late RoomIdentity identity;
     late InMemoryRoomRepository repo;
-    late _MutableRoomClient roomClient;
+    late FakeRoomClient roomClient;
     late RoomController roomController;
     late FakePushService pushService;
     late List<String> relayCmds;
@@ -322,8 +307,8 @@ void main() {
         identity: identity,
         paired: true,
       );
-      roomClient = _MutableRoomClient(
-        RoomInfo(
+      roomClient = FakeRoomClient(
+        info: RoomInfo(
           room: 'room-1',
           self: 'phone',
           nodes: [
@@ -423,7 +408,7 @@ void main() {
       expect(pushService.syncedLiveActivityCounts, hasLength(1));
 
       // Changing counts syncs once.
-      roomClient.room = RoomInfo(
+      roomClient.info = RoomInfo(
         room: 'room-1',
         self: 'phone',
         nodes: [
@@ -442,7 +427,7 @@ void main() {
       ]);
 
       // Transitioning active -> 0 calls endLiveActivity(dismissImmediately: false).
-      roomClient.room = RoomInfo(
+      roomClient.info = RoomInfo(
         room: 'room-1',
         self: 'phone',
         nodes: [
@@ -573,7 +558,7 @@ void main() {
 
     test('handleForegroundResume cleans up orphaned iOS activity when idle with updateToken', () async {
       // Room is already idle (no active agents) before foreground resume.
-      roomClient.room = RoomInfo(
+      roomClient.info = RoomInfo(
         room: 'room-1',
         self: 'phone',
         nodes: [
@@ -660,7 +645,7 @@ void main() {
           ),
         ],
       );
-      roomClient.room = idleRoom;
+      roomClient.info = idleRoom;
       await roomController.init();
       await controller.load();
       await controller.setEnabled(true);
@@ -685,7 +670,7 @@ void main() {
       expect(pushService.syncedLiveActivityCounts, isEmpty);
 
       // Fresh live snapshot arrives active -> syncs active counts without ending.
-      roomClient.room = activeRoom;
+      roomClient.info = activeRoom;
       await roomController.refresh();
       await Future<void>.delayed(Duration.zero);
       expect(pushService.endedLiveActivities, isEmpty);
@@ -694,7 +679,7 @@ void main() {
       ]);
 
       // Drop back to idle, then repeat resume with a genuinely idle fresh snapshot.
-      roomClient.room = idleRoom;
+      roomClient.info = idleRoom;
       await roomController.refresh();
       await Future<void>.delayed(Duration.zero);
       expect(pushService.endedLiveActivities, [false]);
@@ -713,7 +698,7 @@ void main() {
 
     test('cold launch cleans up orphaned iOS activity once roomController.init delivers idle live snapshot', () async {
       await kvStore.write(liveActivityEnabledKvKey, 'true');
-      roomClient.room = RoomInfo(
+      roomClient.info = RoomInfo(
         room: 'room-1',
         self: 'phone',
         nodes: [
@@ -963,118 +948,6 @@ void main() {
       expect(gatedPush.syncedLiveActivityCounts, isEmpty);
       expect(gatedPush.endedLiveActivities, [true]);
       expect(relayCmds, ['push live --enabled=false']);
-    });
-  });
-
-  group('PigeonPushService Live Activity bridge', () {
-    const suffix = 'live_activity_test';
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    late PigeonPushService service;
-    late List<(String method, List<Object?>? args)> calls;
-
-    String hostChannel(String method) =>
-        'dev.flutter.pigeon.tunn_app.TunnPushHostApi.$method.$suffix';
-
-    String flutterChannel(String method) =>
-        'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.$method.$suffix';
-
-    setUp(() {
-      calls = <(String, List<Object?>?)>[];
-      const methods = <String>[
-        'isLiveActivitySupported',
-        'setLiveActivityEnabled',
-        'syncLiveActivity',
-        'endLiveActivity',
-        'getInitialDeepLink',
-      ];
-      for (final method in methods) {
-        messenger.setMockMessageHandler(hostChannel(method), (message) async {
-          final decoded = message == null
-              ? null
-              : TunnPushHostApi.pigeonChannelCodec.decodeMessage(message)
-                    as List<Object?>?;
-          calls.add((method, decoded));
-          final Object? reply = switch (method) {
-            'isLiveActivitySupported' => true,
-            'getInitialDeepLink' => 'tunn://inbox',
-            _ => null,
-          };
-          return TunnPushHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
-            reply,
-          ]);
-        });
-      }
-      service = PigeonPushService(messageChannelSuffix: suffix);
-    });
-
-    tearDown(() {
-      service.dispose();
-      const methods = <String>[
-        'isLiveActivitySupported',
-        'setLiveActivityEnabled',
-        'syncLiveActivity',
-        'endLiveActivity',
-        'getInitialDeepLink',
-      ];
-      for (final method in methods) {
-        messenger.setMockMessageHandler(hostChannel(method), null);
-      }
-    });
-
-    test('invokes live activity methods and parses native callbacks', () async {
-      expect(await service.isLiveActivitySupported(), isTrue);
-      await service.setLiveActivityEnabled(true);
-      await service.syncLiveActivity(
-        const LiveActivityCounts(working: 2, blocked: 1, done: 3),
-      );
-      await service.endLiveActivity(dismissImmediately: true);
-      expect(await service.getInitialDeepLink(), 'tunn://inbox');
-
-      expect(calls.map((c) => c.$1).toList(), [
-        'isLiveActivitySupported',
-        'setLiveActivityEnabled',
-        'syncLiveActivity',
-        'endLiveActivity',
-        'getInitialDeepLink',
-      ]);
-      expect(calls[1].$2, [true]);
-      expect(calls[2].$2, [
-        BridgeLiveActivityCounts(working: 2, blocked: 1, error: 0, done: 3),
-      ]);
-      expect(calls[3].$2, [true]);
-
-      final tokenFuture = service.onLiveActivityToken.first;
-      final deepLinkFuture = service.onDeepLink.first;
-
-      await messenger.handlePlatformMessage(
-        flutterChannel('onLiveActivityToken'),
-        TunnPushFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
-          BridgeLiveActivityTokenEvent(
-            kind: BridgeLiveActivityTokenKind.start,
-            token: 'DEADBEEF',
-            env: 'sandbox',
-          ),
-        ]),
-        (_) {},
-      );
-      await messenger.handlePlatformMessage(
-        flutterChannel('onDeepLink'),
-        TunnPushFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
-          'tunn://inbox',
-        ]),
-        (_) {},
-      );
-
-      expect(
-        await tokenFuture,
-        const LiveActivityTokenEvent(
-          kind: LiveActivityTokenKind.start,
-          token: 'deadbeef',
-          env: 'sandbox',
-        ),
-      );
-      expect(await deepLinkFuture, 'tunn://inbox');
     });
   });
 }

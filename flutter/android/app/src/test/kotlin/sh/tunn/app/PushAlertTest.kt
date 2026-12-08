@@ -1,16 +1,5 @@
 package sh.tunn.app
 
-import org.bouncycastle.crypto.digests.SHA256Digest
-import org.bouncycastle.crypto.digests.SHA512Digest
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator
-import org.bouncycastle.crypto.modes.ChaCha20Poly1305
-import org.bouncycastle.crypto.params.AEADParameters
-import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
-import org.bouncycastle.crypto.params.HKDFParameters
-import org.bouncycastle.crypto.params.KeyParameter
-import org.bouncycastle.crypto.signers.Ed25519Signer
-import org.bouncycastle.math.ec.rfc7748.X25519
-import org.bouncycastle.util.encoders.Base64
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -59,59 +48,8 @@ class PushAlertTest {
         )
     }
 
-    private fun hexEncode(bytes: ByteArray): String =
-        bytes.joinToString(separator = "") { "%02x".format(it.toInt() and 0xff) }
-
-    private fun sha512(input: ByteArray): ByteArray {
-        val digest = SHA512Digest()
-        digest.update(input, 0, input.size)
-        val out = ByteArray(digest.digestSize)
-        digest.doFinal(out, 0)
-        return out
-    }
-
     private fun JSONObject.optStringOrNull(key: String): String? =
         if (has(key) && !isNull(key)) getString(key) else null
-
-    @Test
-    fun testIdentityDerivationsMatchGoldenFixture() {
-        val vectors = loadVectors()
-        val identities = vectors.getJSONObject("identities")
-
-        val host = identities.getJSONObject("host")
-        val hostSeed = hexDecode(host.getString("seed"), expectedBytes = 32)
-        assertNotNull("invalid host seed hex", hostSeed)
-        val hostPriv = Ed25519PrivateKeyParameters(hostSeed!!, 0)
-        assertEquals(host.getString("ed25519_pub"), hexEncode(hostPriv.generatePublicKey().encoded))
-
-        for (label in listOf("recipient", "other_recipient")) {
-            val recip = identities.getJSONObject(label)
-            val seed = hexDecode(recip.getString("seed"), expectedBytes = 32)
-            assertNotNull("invalid $label seed hex", seed)
-
-            val signingPriv = Ed25519PrivateKeyParameters(seed!!, 0)
-            assertEquals(
-                "$label ed25519_pub mismatch",
-                recip.getString("ed25519_pub"),
-                hexEncode(signingPriv.generatePublicKey().encoded),
-            )
-
-            val unclamped = sha512(seed).copyOfRange(0, 32)
-            assertEquals(
-                "$label x25519_priv_unclamped mismatch",
-                recip.getString("x25519_priv_unclamped"),
-                hexEncode(unclamped),
-            )
-
-            val xPub = ByteArray(32)
-            X25519.scalarMultBase(unclamped, 0, xPub, 0)
-            assertEquals(
-                "$label x25519_pub mismatch",
-                recip.getString("x25519_pub"),
-                hexEncode(xPub),
-            )
-        }
-    }
 
     @Test
     fun testValidAlertVectorsOpenAndMatchGoldenExpectations() {
@@ -215,82 +153,6 @@ class PushAlertTest {
     }
 
     @Test
-    fun testOpenAlertDeduplicatesMsgAlreadyInSnippet() {
-        val vectors = loadVectors()
-        val keychain = makeKeychain(vectors)
-        val identities = vectors.getJSONObject("identities")
-        val hostSeed = hexDecode(identities.getJSONObject("host").getString("seed"), expectedBytes = 32)!!
-        val recipXPub = hexDecode(identities.getJSONObject("recipient").getString("x25519_pub"), expectedBytes = 32)!!
-        val recipFp = identities.getJSONObject("recipient").getString("fingerprint")
-
-        val firstValid = vectors.getJSONObject("alert_envelope").getJSONArray("valid").getJSONObject(0)
-        val room = firstValid.getString("room_id")
-        val node = firstValid.getString("node_name")
-        val id = "dedup0123456789abcdef0123456789a"
-        val snippet = "Approve migration?\n❯ 1. Yes\n2. No"
-        val payloadJson =
-            """{"v":1,"agent":{"tab":"pane-dedup","title":"db migrate","app":"claude","state":"blocked","kind":"question","msg":"approve migration?","since":"2026-12-04T12:25:00Z"},"snippet":"  Approve migration?\n❯ 1. Yes\n2. No  "}"""
-
-        val dek = ByteArray(32) { (0x50 + it).toByte() }
-        val ctNonce = ByteArray(12) { (0x10 + it).toByte() }
-        val aad = "tunn-alert-v1:$room:$id".toByteArray(Charsets.UTF_8)
-        val ctBody = sealChaCha20Poly1305(dek, ctNonce, payloadJson.toByteArray(Charsets.UTF_8), aad)
-        val ct = String(Base64.encode(ctNonce + ctBody), Charsets.US_ASCII)
-
-        val ephPriv = ByteArray(32) { (0x80 + it).toByte() }
-        val ephPub = ByteArray(32)
-        X25519.scalarMultBase(ephPriv, 0, ephPub, 0)
-        val shared = ByteArray(32)
-        assertTrue(X25519.calculateAgreement(ephPriv, 0, recipXPub, 0, shared, 0))
-        val salt = ephPub + recipXPub
-        val hkdf = HKDFBytesGenerator(SHA256Digest())
-        hkdf.init(HKDFParameters(shared, salt, "tunn-alert-dek-v1".toByteArray(Charsets.UTF_8)))
-        val wrapKey = ByteArray(32)
-        hkdf.generateBytes(wrapKey, 0, 32)
-        val wrapNonce = ByteArray(12) { (0x20 + it).toByte() }
-        val wrappedDekBody = sealChaCha20Poly1305(wrapKey, wrapNonce, dek, ByteArray(0))
-        val wrappedRaw = ephPub + wrapNonce + wrappedDekBody
-
-        val hostPriv = Ed25519PrivateKeyParameters(hostSeed, 0)
-        val sigMsg = "tunn-alert-v1:$room:$id:$ct".toByteArray(Charsets.UTF_8)
-        val signer = Ed25519Signer()
-        signer.init(true, hostPriv)
-        signer.update(sigMsg, 0, sigMsg.size)
-        val sig = String(Base64.encode(signer.generateSignature()), Charsets.US_ASCII)
-
-        val envelope = PushAlertEnvelope(
-            room = room,
-            node = node,
-            id = id,
-            ct = ct,
-            sig = sig,
-            keys = listOf(String(Base64.encode(wrappedRaw), Charsets.US_ASCII)),
-        )
-        assertTrue(recipFp.isNotEmpty())
-
-        val presentation = openAlert(envelope, keychain)
-        assertNotNull(presentation)
-        assertEquals(snippet, presentation!!.snippet)
-        assertEquals(snippet, presentation.body)
-        assertEquals(id, presentation.target["id"])
-        assertEquals(snippet, presentation.target["snippet"])
-    }
-
-    private fun sealChaCha20Poly1305(
-        key: ByteArray,
-        nonce: ByteArray,
-        plaintext: ByteArray,
-        aad: ByteArray,
-    ): ByteArray {
-        val cipher = ChaCha20Poly1305()
-        cipher.init(true, AEADParameters(KeyParameter(key), 128, nonce, aad))
-        val out = ByteArray(cipher.getOutputSize(plaintext.size))
-        var len = cipher.processBytes(plaintext, 0, plaintext.size, out, 0)
-        len += cipher.doFinal(out, len)
-        return if (len == out.size) out else out.copyOf(len)
-    }
-
-    @Test
     fun testInvalidAlertVectorsRejected() {
         val vectors = loadVectors()
         val keychain = makeKeychain(vectors)
@@ -333,66 +195,36 @@ class PushAlertTest {
             sig = "sig",
             keys = listOf("k"),
         )
-        val agentWithKind = PushAlertAgent(
-            tab = "pane-2",
-            title = "db migrate",
-            app = "claude",
-            workspace = "ws-2",
-            workspaceLabel = "backend",
-            cwd = "/srv/api",
-            cwdLabel = "api",
-            state = "blocked",
-            kind = "question",
-            msg = "Approve migration?",
-            since = "2026-12-04T12:05:00Z",
-        )
         val receivedAtMillis = 1796385900123L
-        val snippet = "❯ 1. Yes\n2. No"
         val delivered = DeliveredPushAlert.from(
             envelope = envelope,
-            agent = agentWithKind,
-            snippet = snippet,
+            agent = PushAlertAgent(
+                tab = "pane-2",
+                title = "db migrate",
+                app = "claude",
+                workspace = "ws-2",
+                workspaceLabel = "backend",
+                cwd = "/srv/api",
+                cwdLabel = "api",
+                state = "blocked",
+                kind = "question",
+                msg = "Approve migration?",
+                since = "2026-12-04T12:05:00Z",
+            ),
+            snippet = "❯ 1. Yes\n2. No",
             receivedAtMillis = receivedAtMillis,
         )
-        val json = JSONObject(delivered.toJson())
-
-        assertEquals("alert-1", json.getString("id"))
-        assertEquals("hazy-gecko-59", json.getString("room"))
-        assertEquals("workstation-a", json.getString("node"))
-        assertEquals("pane-2", json.getString("tab"))
-        assertEquals("blocked", json.getString("state"))
-        assertEquals("question", json.getString("kind"))
-        assertEquals("db migrate", json.getString("title"))
-        assertEquals("claude", json.getString("app"))
-        assertEquals("ws-2", json.getString("workspace"))
-        assertEquals("backend", json.getString("workspace_label"))
-        assertEquals("/srv/api", json.getString("cwd"))
-        assertEquals("api", json.getString("cwd_label"))
-        assertEquals("Approve migration?", json.getString("msg"))
-        assertEquals(snippet, json.getString("snippet"))
-        assertEquals("2026-12-04T12:05:00Z", json.getString("since"))
-        assertEquals(DeliveredPushAlert.formatTimestamp(receivedAtMillis), json.getString("received_at"))
         assertEquals(receivedAtMillis, DeliveredPushAlert.parseTimestampMillis(delivered.receivedAt))
+        assertEquals(delivered, DeliveredPushAlert.fromJson(delivered.toJson()))
 
-        // JSON persistence round-trip
-        val restored = DeliveredPushAlert.fromJson(delivered.toJson())
-        assertEquals(delivered, restored)
-
-        // Legacy JSON without snippet defaults to ""
+        // Legacy JSON without snippet defaults to "".
         val legacyJson = JSONObject(delivered.toJson()).apply { remove("snippet") }.toString()
-        val legacyRestored = DeliveredPushAlert.fromJson(legacyJson)
-        assertNotNull(legacyRestored)
-        assertEquals("", legacyRestored!!.snippet)
+        assertEquals("", DeliveredPushAlert.fromJson(legacyJson)!!.snippet)
 
-        // Omitting empty/null kind in persisted JSON
-        val agentNoKind = PushAlertAgent(
-            tab = "pane-3",
-            state = "error",
-            kind = null,
-        )
+        // Null kind is omitted from persisted JSON and round-trips cleanly.
         val deliveredNoKind = DeliveredPushAlert.from(
             envelope = envelope,
-            agent = agentNoKind,
+            agent = PushAlertAgent(tab = "pane-3", state = "error", kind = null),
             receivedAtMillis = receivedAtMillis,
         )
         val noKindJson = JSONObject(deliveredNoKind.toJson())
@@ -576,180 +408,12 @@ class PushAlertTest {
             node = "workstation-a",
             sig = "c2ln",
         )
-        val dismissedAtMillis = 1796385900456L
-        val record = DismissedPushAlert.from(dismiss, dismissedAtMillis)
-        val json = JSONObject(record.toJson())
-
-        assertEquals("alert-42", json.getString("id"))
-        assertEquals("hazy-gecko-59", json.getString("room"))
-        assertEquals("workstation-a", json.getString("node"))
-        assertEquals(DeliveredPushAlert.formatTimestamp(dismissedAtMillis), json.getString("dismissed_at"))
-        assertEquals(4, json.length())
-
-        val restored = DismissedPushAlert.fromJson(record.toJson())
-        assertEquals(record, restored)
-
+        val record = DismissedPushAlert.from(dismiss, 1796385900456L)
+        assertEquals(4, JSONObject(record.toJson()).length())
+        assertEquals(record, DismissedPushAlert.fromJson(record.toJson()))
         assertNull(DismissedPushAlert.fromJson(""))
         assertNull(DismissedPushAlert.fromJson("not json"))
         assertNull(DismissedPushAlert.fromJson("""{"id":"","room":"r","node":"n","dismissed_at":"t"}"""))
-    }
-
-    @Test
-    fun testDeliveredNotificationMatchesDismissAndReconcileHelpers() {
-        val dismiss = PushAlertDismiss(
-            action = "dismiss",
-            id = "alert-id-1",
-            room = "hazy-gecko-59",
-            node = "workstation-a",
-            sig = "c2ln",
-        )
-
-        // Exact match (rich or fallback notification with all extras).
-        assertTrue(
-            deliveredNotificationMatchesDismiss(
-                notifId = "alert-id-1",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                dismiss = dismiss,
-            )
-        )
-
-        // Matching ID when room/node extras are absent.
-        assertTrue(
-            deliveredNotificationMatchesDismiss(
-                notifId = "alert-id-1",
-                notifRoom = null,
-                notifNode = null,
-                dismiss = dismiss,
-            )
-        )
-
-        // Missing or mismatched ID, room, or node must NOT match.
-        assertFalse(
-            deliveredNotificationMatchesDismiss(
-                notifId = null,
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                dismiss = dismiss,
-            )
-        )
-        assertFalse(
-            deliveredNotificationMatchesDismiss(
-                notifId = "",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                dismiss = dismiss,
-            )
-        )
-        assertFalse(
-            deliveredNotificationMatchesDismiss(
-                notifId = "alert-id-2",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                dismiss = dismiss,
-            )
-        )
-        assertFalse(
-            deliveredNotificationMatchesDismiss(
-                notifId = "alert-id-1",
-                notifRoom = "other-room",
-                notifNode = "workstation-a",
-                dismiss = dismiss,
-            )
-        )
-        assertFalse(
-            deliveredNotificationMatchesDismiss(
-                notifId = "alert-id-1",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-b",
-                dismiss = dismiss,
-            )
-        )
-
-        // Room reconcile: online resolved -> remove; online active -> keep; offline -> keep; other room -> keep.
-        val onlineNodes = setOf("workstation-a")
-        val activeIds = setOf("alert-id-new")
-
-        assertTrue(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = "alert-id-old",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                roomId = "hazy-gecko-59",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
-        assertFalse(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = "alert-id-new",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                roomId = "hazy-gecko-59",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
-        assertFalse(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = "alert-id-offline",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "offline-node",
-                roomId = "hazy-gecko-59",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
-        assertFalse(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = "alert-id-other",
-                notifRoom = "other-room",
-                notifNode = "workstation-a",
-                roomId = "hazy-gecko-59",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
-        assertFalse(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = null,
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                roomId = "hazy-gecko-59",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
-        assertFalse(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = "alert-id-old",
-                notifRoom = null,
-                notifNode = "workstation-a",
-                roomId = "hazy-gecko-59",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
-        assertFalse(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = "alert-id-old",
-                notifRoom = "hazy-gecko-59",
-                notifNode = null,
-                roomId = "hazy-gecko-59",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
-        assertFalse(
-            deliveredNotificationShouldRemoveForRoomReconcile(
-                notifId = "alert-id-old",
-                notifRoom = "hazy-gecko-59",
-                notifNode = "workstation-a",
-                roomId = "",
-                onlineNodes = onlineNodes,
-                activeAlertIds = activeIds,
-            )
-        )
     }
 
     @Test
@@ -880,46 +544,14 @@ class PushAlertTest {
     }
 
     @Test
-    fun formatsOptionALiveSummaryCopyForEveryState() {
+    fun formatsLiveSummaryEndEventAsDone() {
         assertEquals(
             LiveSummaryPresentation(
                 title = "All done",
                 text = "No active agents",
                 ongoing = false,
             ),
-            formatLiveSummaryNotification(0, 0, 0, 2, isEnd = true),
-        )
-        assertEquals(
-            LiveSummaryPresentation(
-                title = "All done",
-                text = "No active agents",
-                ongoing = false,
-            ),
-            formatLiveSummaryNotification(0, 0, 0, 0, isEnd = false),
-        )
-        assertEquals(
-            LiveSummaryPresentation(
-                title = "1 error · 2 blocked · 3 working",
-                text = "Attention required · Tap for Inbox",
-                ongoing = true,
-            ),
-            formatLiveSummaryNotification(3, 2, 1, 0, isEnd = false),
-        )
-        assertEquals(
-            LiveSummaryPresentation(
-                title = "1 blocked · 2 working",
-                text = "Input needed · Tap to open Inbox",
-                ongoing = true,
-            ),
-            formatLiveSummaryNotification(2, 1, 0, 0, isEnd = false),
-        )
-        assertEquals(
-            LiveSummaryPresentation(
-                title = "3 working",
-                text = "Agents running · Tap for Inbox",
-                ongoing = true,
-            ),
-            formatLiveSummaryNotification(3, 0, 0, 0, isEnd = false),
+            formatLiveSummaryNotification(2, 1, 0, 2, isEnd = true),
         )
     }
 

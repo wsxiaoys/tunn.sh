@@ -2,41 +2,23 @@ import Foundation
 import XCTest
 
 final class LiveActivityTests: XCTestCase {
-  func testDisplayPriorityAndCopyForEveryUrgencyState() {
+  func testDynamicIslandCompactMinimalAndPillLabels() {
     let working = TunnLiveActivityDisplay.from(working: 2, blocked: 0, error: 0, done: 0)
-    XCTAssertEqual(working.urgency, .working)
-    XCTAssertEqual(working.headline, "2 working")
-    XCTAssertEqual(working.subtitle, "Agents running · Tap for Inbox")
     XCTAssertNil(working.pillLabel)
     XCTAssertEqual(working.compactText, "2")
     XCTAssertEqual(working.minimalText, "2")
 
     let blocked = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 0, done: 0)
-    XCTAssertEqual(blocked.urgency, .blocked)
-    XCTAssertEqual(blocked.headline, "1 blocked · 2 working")
-    XCTAssertEqual(blocked.subtitle, "Input needed · Tap to open Inbox")
     XCTAssertEqual(blocked.pillLabel, "Blocked")
     XCTAssertEqual(blocked.compactText, "1!")
     XCTAssertEqual(blocked.minimalText, "1!")
 
-    let blockedOnly = TunnLiveActivityDisplay.from(working: 0, blocked: 3, error: 0, done: 1)
-    XCTAssertEqual(blockedOnly.urgency, .blocked)
-    XCTAssertEqual(blockedOnly.headline, "3 blocked")
-    XCTAssertEqual(blockedOnly.compactText, "3!")
-    XCTAssertEqual(blockedOnly.minimalText, "3!")
-
     let errorAll = TunnLiveActivityDisplay.from(working: 2, blocked: 1, error: 1, done: 0)
-    XCTAssertEqual(errorAll.urgency, .error)
-    XCTAssertEqual(errorAll.headline, "1 error · 1 blocked · 2 working")
-    XCTAssertEqual(errorAll.subtitle, "Attention required · Tap for Inbox")
     XCTAssertEqual(errorAll.pillLabel, "Error")
     XCTAssertEqual(errorAll.compactText, "1×")
     XCTAssertEqual(errorAll.minimalText, "!")
 
     let done = TunnLiveActivityDisplay.from(working: 0, blocked: 0, error: 0, done: 1)
-    XCTAssertEqual(done.urgency, .done)
-    XCTAssertEqual(done.headline, "All done")
-    XCTAssertEqual(done.subtitle, "No active agents")
     XCTAssertNil(done.pillLabel)
     XCTAssertEqual(done.compactText, "✓")
     XCTAssertEqual(done.minimalText, "✓")

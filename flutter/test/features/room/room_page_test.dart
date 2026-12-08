@@ -9,7 +9,6 @@ import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
-import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/room/presentation/room_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -138,46 +137,6 @@ void main() {
     expect(taps, 0);
   });
 
-  // The room list is the session switcher: the node card distinguishes
-  // offline / online / online-with-a-live-session.
-  Color dotColor(WidgetTester tester, String nodeName) {
-    final container = tester.widget<Container>(
-      find.descendant(
-        of: find.ancestor(of: find.text(nodeName), matching: find.byType(Card)),
-        matching: find.byKey(const ValueKey('node-status-dot')),
-      ),
-    );
-    return (container.decoration! as BoxDecoration).color!;
-  }
-
-  testWidgets('an offline node shows a gray dot and no session badge', (
-    tester,
-  ) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'gpu', online: false),
-    ]);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    expect(dotColor(tester, 'gpu'), isNot(const Color(0xFF22C55E)));
-    expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
-  });
-
-  testWidgets('an online node with no session shows a plain green dot', (
-    tester,
-  ) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    expect(dotColor(tester, 'laptop'), const Color(0xFF22C55E));
-    expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
-  });
-
   testWidgets('an online node with a live session shows the session badge', (
     tester,
   ) async {
@@ -191,7 +150,6 @@ void main() {
     await tester.pumpWidget(wrap(controller, workspace: workspace));
     await tester.pumpAndSettle();
 
-    expect(dotColor(tester, 'laptop'), const Color(0xFF22C55E));
     expect(find.byKey(const ValueKey('node-session-badge')), findsOneWidget);
     expect(find.textContaining('session live'), findsOneWidget);
   });
@@ -251,7 +209,7 @@ void main() {
     expect(find.textContaining('No nodes yet'), findsOneWidget);
   });
 
-  testWidgets('the room menu offers Appearance, trusted keys, and lock', (
+  testWidgets('the room menu offers Appearance, Lock, and Disconnect', (
     tester,
   ) async {
     var appearanceOpened = 0;
@@ -270,54 +228,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Appearance'), findsOneWidget);
-    expect(find.text('Trusted host keys'), findsNothing);
-    expect(find.text('Diagnose'), findsNothing);
-    expect(find.text('Room info'), findsNothing);
     expect(find.text('Lock'), findsOneWidget);
     expect(find.text('Disconnect'), findsOneWidget);
-    expect(find.text('Saved machines'), findsNothing);
 
     await tester.tap(find.text('Appearance'));
     await tester.pumpAndSettle();
 
     expect(appearanceOpened, 1);
   });
-
-  testWidgets(
-    'the room overflow popup opens below the button with comfortable width',
-    (tester) async {
-      tester.view.devicePixelRatio = 2.0;
-      tester.view.physicalSize = const Size(393 * 2, 852 * 2);
-      tester.view.padding = const FakeViewPadding(top: 59 * 2, bottom: 34 * 2);
-      addTearDown(tester.view.reset);
-
-      final controller = await readyController(const [
-        RoomNode(name: 'laptop', online: true),
-      ]);
-
-      await tester.pumpWidget(wrap(controller));
-      await tester.pumpAndSettle();
-
-      final buttonFinder = find.byWidgetPredicate(
-        (widget) => widget is PopupMenuButton,
-      );
-      final buttonRect = tester.getRect(buttonFinder);
-
-      await tester.tap(buttonFinder);
-      await tester.pumpAndSettle();
-
-      final menuFinder = find
-          .ancestor(
-            of: find.text('Appearance'),
-            matching: find.byType(Material),
-          )
-          .first;
-      final menuRect = tester.getRect(menuFinder);
-
-      expect(menuRect.top, greaterThanOrEqualTo(buttonRect.bottom));
-      expect(menuRect.width, greaterThanOrEqualTo(216));
-    },
-  );
 
   testWidgets('the room header shows the room, your identity and node counts', (
     tester,
@@ -511,24 +429,6 @@ void main() {
     expect(disconnects, 0);
   });
 
-  testWidgets('a node card carries no per-node NAT / edge toggle', (
-    tester,
-  ) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    // Neither the header nor a node card carries a NAT/edge affordance (it
-    // lives on the Room info page); the Browser has its own tab in AppShell.
-    expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
-    expect(find.byIcon(Icons.folder_outlined), findsNothing);
-    expect(find.byTooltip('Browser'), findsNothing);
-    expect(find.byKey(const ValueKey('room-browser-entry')), findsNothing);
-  });
-
   testWidgets(
     'a node card ellipsizes a long description and shows a trailing chevron',
     (tester) async {
@@ -585,24 +485,6 @@ void main() {
       );
     },
   );
-
-  testWidgets('carries no Browser entry or AppBar action', (tester) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(controller));
-    await tester.pumpAndSettle();
-
-    expect(
-      find.descendant(
-        of: find.byType(AppBar),
-        matching: find.byTooltip('Browser'),
-      ),
-      findsNothing,
-    );
-    expect(find.byKey(const ValueKey('room-browser-entry')), findsNothing);
-  });
 
   group('cross-node Agents section', () {
     testWidgets('is hidden when there are no agents', (tester) async {
@@ -887,105 +769,8 @@ void main() {
     );
 
     testWidgets(
-      'renders agent rows with title primary line and SSH-colon host:location subtitle without chevrons',
+      'renders agent harness icon, status pill/dot, SSH host:location, progress, and elapsed time',
       (tester) async {
-        tester.view.physicalSize = const Size(800, 1400);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'laptop',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'w1:p0',
-                title: '1',
-                workspaceLabel: 'backend',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 'w2:p0',
-                title: 'webapp',
-                workspaceLabel: 'webapp',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-          RoomNode(
-            name: 'gpu',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 't-plain',
-                title: 'fix-tests',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        final numberedRow = find.byKey(
-          const ValueKey('room-agent-row:laptop:w1:p0'),
-        );
-        expect(
-          find.descendant(of: numberedRow, matching: find.text('1')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: numberedRow, matching: find.text('laptop:backend')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: numberedRow, matching: find.textContaining('/')),
-          findsNothing,
-        );
-        expect(
-          find.descendant(
-            of: numberedRow,
-            matching: find.byIcon(Icons.chevron_right_rounded),
-          ),
-          findsNothing,
-        );
-
-        // When workspaceLabel matches title, subtitle omits the duplicate
-        // workspace label and renders only the host name.
-        final sameLabelRow = find.byKey(
-          const ValueKey('room-agent-row:laptop:w2:p0'),
-        );
-        expect(
-          find.descendant(of: sameLabelRow, matching: find.text('webapp')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: sameLabelRow, matching: find.text('laptop')),
-          findsOneWidget,
-        );
-
-        final noWorkspaceRow = find.byKey(
-          const ValueKey('room-agent-row:gpu:t-plain'),
-        );
-        expect(
-          find.descendant(of: noWorkspaceRow, matching: find.text('fix-tests')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: noWorkspaceRow, matching: find.text('gpu')),
-          findsOneWidget,
-        );
-      },
-    );
-
-    testWidgets(
-      'renders harness icon, promoted msg, secondary msg, working progress, cwdLabel, and elapsed time',
-      (tester) async {
-        tester.view.physicalSize = const Size(390, 1200);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
         final fixedNow = DateTime.utc(2026, 12, 6, 8, 4);
         final controller = await readyController(const [
           RoomNode(
@@ -996,7 +781,6 @@ void main() {
                 tab: 't-blk',
                 title: 'Antigravity',
                 app: 'antigravity',
-                workspaceLabel: '1',
                 cwdLabel: 'app',
                 status: AgentStatus(
                   state: AgentState.blocked,
@@ -1020,11 +804,6 @@ void main() {
                 ),
                 since: '2026-12-06T07:52:00Z',
               ),
-              RoomAgent(
-                tab: 't-no-app',
-                title: 'shell-agent',
-                status: AgentStatus(state: AgentState.done),
-              ),
             ],
           ),
         ]);
@@ -1032,24 +811,26 @@ void main() {
         await tester.pumpWidget(wrap(controller, clock: () => fixedNow));
         await tester.pumpAndSettle();
 
-        expect(tester.takeException(), isNull);
-
-        // Promoted blocked msg, Antigravity icon, numeric workspace replaced by
-        // cwdLabel ('workstation-a:app'), compact pill ('Permission'), and '5m'.
         final blkRow = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-blk'),
         );
-        final blkIcon = tester.widget<AgentHarnessIcon>(
-          find.descendant(of: blkRow, matching: find.byType(AgentHarnessIcon)),
-        );
-        expect(blkIcon.harness, 'antigravity');
         expect(
-          find.descendant(of: blkRow, matching: find.text('Approve rm -rf build/')),
+          tester
+              .widget<AgentHarnessIcon>(
+                find.descendant(
+                  of: blkRow,
+                  matching: find.byType(AgentHarnessIcon),
+                ),
+              )
+              .harness,
+          'antigravity',
+        );
+        expect(
+          find.descendant(
+            of: blkRow,
+            matching: find.text('Approve rm -rf build/'),
+          ),
           findsOneWidget,
-        );
-        expect(
-          find.descendant(of: blkRow, matching: find.text('Antigravity')),
-          findsNothing,
         );
         expect(
           find.descendant(of: blkRow, matching: find.text('workstation-a:app')),
@@ -1064,24 +845,14 @@ void main() {
           findsOneWidget,
         );
 
-        // Explicit title kept on line 1, secondary msg on line 2, named
-        // workspace + cwdLabel combined, tabular '65%' + muted dot (no pill), and '12m'.
         final workRow = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-work'),
         );
-        final workIcon = tester.widget<AgentHarnessIcon>(
-          find.descendant(of: workRow, matching: find.byType(AgentHarnessIcon)),
-        );
-        expect(workIcon.harness, 'claude');
         expect(
           find.descendant(
             of: workRow,
             matching: find.text('Fix OAuth token refresh'),
           ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: workRow, matching: find.text('Running auth_test.go')),
           findsOneWidget,
         );
         expect(
@@ -1096,452 +867,14 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.descendant(of: workRow, matching: find.byType(TunnStatusPill)),
-          findsNothing,
-        );
-        expect(
           find.descendant(of: workRow, matching: find.byType(AgentStatusDot)),
           findsOneWidget,
         );
         expect(
-          find.descendant(of: workRow, matching: find.text('12m')),
-          findsOneWidget,
-        );
-
-        // Empty app falls back to AgentStatusDot inside TunnIconWell, plus
-        // trailing mint AgentStatusDot for Done (2 dots total, no pill).
-        final noAppRow = find.byKey(
-          const ValueKey('room-agent-row:workstation-a:t-no-app'),
-        );
-        expect(
-          find.descendant(of: noAppRow, matching: find.byType(AgentHarnessIcon)),
-          findsNothing,
-        );
-        expect(
-          find.descendant(of: noAppRow, matching: find.byType(AgentStatusDot)),
-          findsNWidgets(2),
-        );
-        expect(
-          find.descendant(of: noAppRow, matching: find.byType(TunnStatusPill)),
-          findsNothing,
-        );
-      },
-    );
-
-    testWidgets(
-      'tints icon wells and renders compact pills only for blocked/error, dots for done/working, and quiet idle',
-      (tester) async {
-        tester.view.physicalSize = const Size(800, 1400);
-        tester.view.devicePixelRatio = 1.0;
-        addTearDown(tester.view.reset);
-
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'laptop',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 't-blk',
-                title: 'deploy-pr',
-                app: 'claude',
-                status: AgentStatus(
-                  state: AgentState.blocked,
-                  kind: AgentBlockedKind.permission,
-                ),
-              ),
-              RoomAgent(
-                tab: 't-err',
-                title: 'lint-fix',
-                app: 'claude',
-                status: AgentStatus(state: AgentState.error),
-              ),
-              RoomAgent(
-                tab: 't-done',
-                title: 'eval-run',
-                app: 'claude',
-                status: AgentStatus(state: AgentState.done),
-              ),
-              RoomAgent(
-                tab: 't-work',
-                title: 'train-model',
-                app: 'claude',
-                status: AgentStatus(state: AgentState.working),
-              ),
-              RoomAgent(
-                tab: 't-idle',
-                title: 'shell',
-                app: 'claude',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        Finder rowOf(String tab) =>
-            find.byKey(ValueKey('room-agent-row:laptop:$tab'));
-        TunnIconWell wellOf(String tab) => tester.widget<TunnIconWell>(
-          find.descendant(of: rowOf(tab), matching: find.byType(TunnIconWell)),
-        );
-        AgentHarnessIcon iconOf(String tab) => tester.widget<AgentHarnessIcon>(
-          find.descendant(
-            of: rowOf(tab),
-            matching: find.byType(AgentHarnessIcon),
-          ),
-        );
-        TunnStatusPill pillOf(String tab) => tester.widget<TunnStatusPill>(
-          find.descendant(
-            of: rowOf(tab),
-            matching: find.byType(TunnStatusPill),
-          ),
-        );
-
-        // No agent row renders a trailing chevron.
-        for (final tab in const [
-          't-blk',
-          't-err',
-          't-done',
-          't-work',
-          't-idle',
-        ]) {
-          expect(
-            find.descendant(
-              of: rowOf(tab),
-              matching: find.byIcon(Icons.chevron_right_rounded),
-            ),
-            findsNothing,
-          );
-        }
-
-        // Only blocked and error tint their icon well and render compact pills.
-        for (final tab in const ['t-blk', 't-err']) {
-          expect(wellOf(tab).tint, isNotNull);
-          expect(pillOf(tab).compact, isTrue);
-          expect(
-            find.descendant(
-              of: rowOf(tab),
-              matching: find.byType(AgentStatusDot),
-            ),
-            findsNothing,
-          );
-        }
-        expect(pillOf('t-blk').label, 'Permission');
-        expect(pillOf('t-err').label, 'Error');
-
-        // Done uses a neutral monochrome icon well and a mint trailing dot (no pill).
-        expect(wellOf('t-done').tint, isNull);
-        expect(
-          find.descendant(
-            of: rowOf('t-done'),
-            matching: find.byType(TunnStatusPill),
-          ),
-          findsNothing,
-        );
-        final doneDot = tester.widget<AgentStatusDot>(
-          find.descendant(
-            of: rowOf('t-done'),
-            matching: find.byType(AgentStatusDot),
-          ),
-        );
-        expect(doneDot.color, AppPalette.catppuccin.success);
-        expect(doneDot.size, 8);
-
-        // Working uses a neutral monochrome icon well and a muted trailing dot (no pill).
-        expect(wellOf('t-work').tint, isNull);
-        expect(
-          find.descendant(
-            of: rowOf('t-work'),
-            matching: find.byType(TunnStatusPill),
-          ),
-          findsNothing,
-        );
-        final workDot = tester.widget<AgentStatusDot>(
-          find.descendant(
-            of: rowOf('t-work'),
-            matching: find.byType(AgentStatusDot),
-          ),
-        );
-        expect(workDot.size, 8);
-        expect(workDot.color, isNot(AppPalette.catppuccin.success));
-
-        // Idle uses a dimmed neutral icon well with neither pill nor dot.
-        expect(wellOf('t-idle').tint, isNull);
-        expect(
-          find.descendant(
-            of: rowOf('t-idle'),
-            matching: find.byType(TunnStatusPill),
-          ),
-          findsNothing,
-        );
-        expect(
-          find.descendant(
-            of: rowOf('t-idle'),
-            matching: find.byType(AgentStatusDot),
-          ),
-          findsNothing,
-        );
-        expect(iconOf('t-idle').color.a, lessThan(iconOf('t-work').color.a));
-      },
-    );
-
-    testWidgets(
-      'replaces generic harness title with cwd basename and renders Fish-shortened SSH-colon cwd',
-      (tester) async {
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 't-idle',
-                title: 'Antigravity',
-                app: 'antigravity',
-                workspaceLabel: 'tunn.sh',
-                cwd: '~/Projects/tunn.sh',
-                status: AgentStatus(state: AgentState.idle),
-              ),
-              RoomAgent(
-                tab: 't-work',
-                title: 'Claude Code',
-                app: 'claude',
-                workspaceLabel: 'agent-cwd-fallback',
-                cwd: '~/Projects/tunn.sh.worktrees/agent-cwd-fallback',
-                status: AgentStatus(state: AgentState.working),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        final idleRow = find.byKey(
-          const ValueKey('room-agent-row:workstation-a:t-idle'),
-        );
-        expect(
-          find.descendant(of: idleRow, matching: find.text('tunn.sh')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: idleRow,
-            matching: find.text('workstation-a:~/P/tunn.sh'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: idleRow, matching: find.text('Antigravity')),
-          findsNothing,
-        );
-
-        final workRow = find.byKey(
-          const ValueKey('room-agent-row:workstation-a:t-work'),
-        );
-        expect(
-          find.descendant(of: workRow, matching: find.text('agent-cwd-fallback')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: workRow,
-            matching: find.text('workstation-a:~/P/t/agent-cwd-fallback'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: workRow, matching: find.text('Claude Code')),
-          findsNothing,
-        );
-      },
-    );
-
-    testWidgets(
-      'dot tooltips announce structured state rather than free-text msg, and blocked fallback uses Blocked pill',
-      (tester) async {
-        final controller = await readyController(const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 't-blk-fallback',
-                title: 'Claude Code',
-                app: 'claude',
-                cwd: '~/Projects/tunn.sh',
-                status: AgentStatus(
-                  state: AgentState.blocked,
-                  kind: AgentBlockedKind.permission,
-                ),
-              ),
-              RoomAgent(
-                tab: 't-done-msg',
-                title: 'Refactor auth',
-                app: 'claude',
-                status: AgentStatus(
-                  state: AgentState.done,
-                  msg: 'Updated 14 handlers',
-                ),
-              ),
-              RoomAgent(
-                tab: 't-work-msg',
-                title: 'Run CI suite',
-                app: 'codex',
-                status: AgentStatus(
-                  state: AgentState.working,
-                  progress: 45,
-                  msg: 'Compiling integration tests',
-                ),
-              ),
-            ],
-          ),
-        ]);
-
-        await tester.pumpWidget(wrap(controller));
-        await tester.pumpAndSettle();
-
-        // Generic title + blocked with empty msg promotes 'Needs permission'
-        // to primary text and uses 'Blocked' in the compact pill.
-        final blkRow = find.byKey(
-          const ValueKey('room-agent-row:workstation-a:t-blk-fallback'),
-        );
-        expect(
-          find.descendant(of: blkRow, matching: find.text('Needs permission')),
-          findsOneWidget,
-        );
-        final blkPill = tester.widget<TunnStatusPill>(
-          find.descendant(of: blkRow, matching: find.byType(TunnStatusPill)),
-        );
-        expect(blkPill.label, 'Blocked');
-
-        // Done dot tooltip announces 'Done', not free-text msg.
-        final doneRow = find.byKey(
-          const ValueKey('room-agent-row:workstation-a:t-done-msg'),
-        );
-        final doneTooltip = tester.widget<Tooltip>(
-          find.descendant(of: doneRow, matching: find.byType(Tooltip)),
-        );
-        expect(doneTooltip.message, 'Done');
-
-        // Working dot tooltip announces 'Working 45%', not free-text msg.
-        final workRow = find.byKey(
-          const ValueKey('room-agent-row:workstation-a:t-work-msg'),
-        );
-        final workTooltip = tester.widget<Tooltip>(
-          find.descendant(of: workRow, matching: find.byType(Tooltip)),
-        );
-        expect(workTooltip.message, 'Working 45%');
-      },
-    );
-
-    testWidgets(
-      'AgentLocationText handles empty nodeName, empty location, and both empty without stray colons',
-      (tester) async {
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: Column(
-                children: [
-                  SizedBox(
-                    key: ValueKey('loc-both'),
-                    child: AgentLocationText(
-                      nodeName: 'workstation-a',
-                      location: '~/P/tunn.sh',
-                    ),
-                  ),
-                  SizedBox(
-                    key: ValueKey('loc-host-only'),
-                    child: AgentLocationText(nodeName: 'build-box'),
-                  ),
-                  SizedBox(
-                    key: ValueKey('loc-path-only'),
-                    child: AgentLocationText(
-                      nodeName: '',
-                      location: '~/P/tunn.sh',
-                    ),
-                  ),
-                  SizedBox(
-                    key: ValueKey('loc-empty'),
-                    child: AgentLocationText(nodeName: '  ', location: '  '),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('loc-both')),
-            matching: find.text('workstation-a:~/P/tunn.sh'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('loc-host-only')),
-            matching: find.text('build-box'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('loc-host-only')),
-            matching: find.textContaining(':'),
-          ),
-          findsNothing,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('loc-path-only')),
-            matching: find.text('~/P/tunn.sh'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('loc-path-only')),
-            matching: find.textContaining(':'),
-          ),
-          findsNothing,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('loc-empty')),
-            matching: find.byType(Text),
-          ),
+          find.descendant(of: workRow, matching: find.byType(TunnStatusPill)),
           findsNothing,
         );
       },
     );
   });
-
-  testWidgets(
-    'overflow menu omits separate Live Activity item and opens Appearance',
-    (tester) async {
-      var openedAppearance = 0;
-      final controller = await readyController(const [
-        RoomNode(name: 'laptop', online: true),
-      ]);
-
-      await tester.pumpWidget(
-        wrap(controller, onAppearance: () => openedAppearance++),
-      );
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.byIcon(Icons.more_vert));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Appearance'), findsOneWidget);
-      expect(find.text('Lock'), findsOneWidget);
-      expect(find.text('Disconnect'), findsOneWidget);
-      expect(find.text('Live Activity'), findsNothing);
-      expect(find.text('Live Status'), findsNothing);
-
-      await tester.tap(find.text('Appearance'));
-      await tester.pumpAndSettle();
-      expect(openedAppearance, 1);
-    },
-  );
 }

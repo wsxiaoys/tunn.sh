@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
@@ -18,8 +17,6 @@ import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -48,162 +45,6 @@ class _NoopWakelock extends WakelockPlusPlatformInterface {
   Future<bool> get enabled async => false;
 }
 
-class _ControllableAuxSession implements SshTerminalSession, SshSessionAux {
-  _ControllableAuxSession({
-    required this.state,
-    this.route,
-    this.holdTabActions = false,
-    this.refuseTabActions = false,
-    this.failFetchState = false,
-    this.sftpSession,
-    this.hangSftp = false,
-  });
-
-  TermState state;
-  final ValueNotifier<TunnelRoute?>? route;
-  bool holdTabActions;
-  bool refuseTabActions;
-  bool failFetchState;
-  final SftpSession? sftpSession;
-  bool hangSftp;
-
-  final _stdout = StreamController<Uint8List>.broadcast();
-  final _stderr = StreamController<Uint8List>.broadcast();
-  final _done = Completer<void>();
-
-  void triggerDrop() {
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-  }
-
-  @override
-  Stream<Uint8List> get stdout => _stdout.stream;
-
-  @override
-  Stream<Uint8List> get stderr => _stderr.stream;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, [int pixelWidth = 0, int pixelHeight = 0]) {}
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) _done.complete();
-    await _stdout.close();
-    await _stderr.close();
-  }
-
-  @override
-  Future<TermState?> fetchState() async => failFetchState ? null : state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) {
-    if (holdTabActions) {
-      return Completer<TermState?>().future;
-    }
-    if (refuseTabActions) {
-      return Future<TermState?>.value();
-    }
-    return Future<TermState?>.value(state);
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() {
-    if (hangSftp) {
-      return Completer<SftpSession>().future;
-    }
-    if (sftpSession != null) {
-      return Future.value(sftpSession!);
-    }
-    return Future.value(_FakeSftpSession());
-  }
-}
-
-class _FakeSftpSession implements SftpSession {
-  _FakeSftpSession({this.listGate});
-
-  final Completer<List<SftpEntry>>? listGate;
-  final List<String> createdDirs = [];
-  int listCalls = 0;
-
-  @override
-  Future<void> close() async {}
-
-  @override
-  Future<void> delete(SftpEntry entry) async {}
-
-  @override
-  Future<List<SftpEntry>> list(String path) {
-    listCalls += 1;
-    final gate = listGate;
-    if (gate != null && !gate.isCompleted) {
-      return gate.future;
-    }
-    return Future.value(const <SftpEntry>[]);
-  }
-
-  @override
-  Future<void> makeDirectory(String path) async {
-    createdDirs.add(path);
-  }
-
-  @override
-  Future<Uint8List> read(
-    String path, {
-    void Function(int bytesRead, int? total)? onProgress,
-  }) async => Uint8List(0);
-
-  @override
-  Future<void> rename(String from, String to) async {}
-
-  @override
-  Future<SftpEntry?> stat(String path) async => null;
-
-  @override
-  Future<String> resolve(String path) async => '/home/dev';
-
-  @override
-  Future<void> write(
-    String path,
-    Stream<Uint8List> data,
-    int length, {
-    void Function(int bytesSent)? onProgress,
-  }) => Completer<void>().future;
-}
-
 class _FnTerminalRepo implements SshTerminalRepository {
   _FnTerminalRepo(this._fn);
   final Future<SshTerminalSession> Function(RoomTarget host) _fn;
@@ -223,22 +64,14 @@ class _HangingConnectSftpRepo implements SftpRepository {
       Completer<SftpSession>().future;
 }
 
-class _SlowWriteSftpSession extends _FakeSftpSession {
-  @override
-  Future<void> write(
-    String path,
-    Stream<Uint8List> data,
-    int length, {
-    void Function(int bytesSent)? onProgress,
-  }) {
-    onProgress?.call((length * 0.5).round());
-    return Completer<void>().future;
-  }
-}
-
 class _SlowWriteSftpRepo implements SftpRepository {
   @override
-  Future<SftpSession> connect(RoomTarget host) async => _SlowWriteSftpSession();
+  Future<SftpSession> connect(RoomTarget host) async => FakeSftpSession(
+    home: '/home/dev',
+    hangWrite: true,
+    hangWriteProgressFraction: 0.5,
+    listMissingAsEmpty: true,
+  );
 }
 
 void main() {
@@ -263,7 +96,7 @@ void main() {
           ),
         );
         addTearDown(route.dispose);
-        final session = _ControllableAuxSession(
+        final session = ControllableAuxSession(
           route: route,
           holdTabActions: true,
           state: const TermState(
@@ -412,7 +245,7 @@ void main() {
           ),
         );
         addTearDown(route.dispose);
-        final session = _ControllableAuxSession(
+        final session = ControllableAuxSession(
           route: route,
           hangSftp: true,
           state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
@@ -555,7 +388,7 @@ void main() {
     testWidgets(
       'TerminalTabSelectorSheet renders only one banner when degraded and actionError coexist',
       (tester) async {
-        final session = _ControllableAuxSession(
+        final session = ControllableAuxSession(
           failFetchState: true,
           refuseTabActions: true,
           state: const TermState(muxer: 'herdr'),
@@ -682,8 +515,12 @@ void main() {
       'TerminalFolderBrowserView disables New folder during initial load and steps cleanly into created folder',
       (tester) async {
         final listGate = Completer<List<SftpEntry>>();
-        final fakeSftp = _FakeSftpSession(listGate: listGate);
-        final session = _ControllableAuxSession(
+        final fakeSftp = FakeSftpSession(
+          home: '/home/dev',
+          listGate: listGate,
+          listMissingAsEmpty: true,
+        );
+        final session = ControllableAuxSession(
           sftpSession: fakeSftp,
           state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
         );
@@ -739,7 +576,7 @@ void main() {
         await tester.pump();
         await tester.pump();
 
-        expect(fakeSftp.createdDirs, ['/home/dev/workspace-new']);
+        expect(fakeSftp.madeDirectories, ['/home/dev/workspace-new']);
         expect(find.byType(CircularProgressIndicator), findsNothing);
         expect(find.textContaining('workspace-new'), findsWidgets);
       },
@@ -757,9 +594,13 @@ void main() {
         );
         addTearDown(route.dispose);
         final listGate = Completer<List<SftpEntry>>();
-        final session = _ControllableAuxSession(
+        final session = ControllableAuxSession(
           route: route,
-          sftpSession: _FakeSftpSession(listGate: listGate),
+          sftpSession: FakeSftpSession(
+            home: '/home/dev',
+            listGate: listGate,
+            listMissingAsEmpty: true,
+          ),
           state: const TermState(cwd: '/home/dev', muxer: 'herdr'),
         );
         final ctrl = TerminalSessionController(
@@ -808,14 +649,17 @@ void main() {
     testWidgets(
       'TerminalFileViewer and TerminalDiffView use TunnSurfaceOverlay with linkReconnecting copy',
       (tester) async {
-        final hangingSftp = _FakeSftpSession(
+        final hangingSftp = FakeSftpSession(
+          home: '/home/dev',
           listGate: Completer<List<SftpEntry>>(),
+          hangRead: true,
+          listMissingAsEmpty: true,
         );
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
               body: TerminalFileViewer(
-                sftp: _HangingReadSftpSession(hangingSftp),
+                sftp: hangingSftp,
                 path: '/home/dev/README.md',
                 name: 'README.md',
                 subtitle: '~',
@@ -860,18 +704,4 @@ void main() {
       },
     );
   });
-}
-
-class _HangingReadSftpSession extends _FakeSftpSession {
-  _HangingReadSftpSession(this._inner);
-  final _FakeSftpSession _inner;
-
-  @override
-  Future<List<SftpEntry>> list(String path) => _inner.list(path);
-
-  @override
-  Future<Uint8List> read(
-    String path, {
-    void Function(int bytesRead, int? total)? onProgress,
-  }) => Completer<Uint8List>().future;
 }

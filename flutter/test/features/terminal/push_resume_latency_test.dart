@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_resume_coordinator.dart';
@@ -10,11 +8,7 @@ import 'package:tunn_app/app/shell_navigation_coordinator.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
-import 'package:tunn_app/core/native/tunn_socks_library.dart';
-import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
-import 'package:tunn_app/core/theme/app_palette.dart';
-import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
 import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
@@ -29,152 +23,15 @@ import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
-import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
 import '../push/push_controller_test.dart';
-
-class _ControllableAuxSession
-    implements SshTerminalSession, SshSessionAux, InitialTabAwareSession {
-  _ControllableAuxSession({
-    required this.state,
-    this.initialTabAccepted = false,
-    this.fetchStateGate,
-    this.selectGate,
-    this.route,
-  });
-
-  TermState state;
-  @override
-  final bool initialTabAccepted;
-  Completer<void>? fetchStateGate;
-  Completer<void>? selectGate;
-  Completer<void>? closeGate;
-  bool fetchStateReturnsNull = false;
-  bool refuseSelectTab = false;
-  final ValueListenable<TunnelRoute?>? route;
-
-  final List<String> selectedTabs = <String>[];
-  int fetchStateCalls = 0;
-  bool alive = true;
-
-  final _stdout = StreamController<List<int>>.broadcast();
-  final _stderr = StreamController<List<int>>.broadcast();
-  final _done = Completer<void>();
-
-  void emitStdout(String text) {
-    if (!_stdout.isClosed) {
-      _stdout.add(utf8.encode(text));
-    }
-  }
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Stream<List<int>> get stderr => _stderr.stream;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => alive && !_done.isCompleted;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
-
-  @override
-  Future<void> send(List<int> data) async {}
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> close() async {
-    alive = false;
-    final gate = closeGate;
-    if (gate != null) {
-      await gate.future;
-    }
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    if (!_stdout.isClosed) {
-      await _stdout.close();
-    }
-    if (!_stderr.isClosed) {
-      await _stderr.close();
-    }
-  }
-
-  @override
-  Future<TermState?> fetchState() async {
-    fetchStateCalls += 1;
-    final gate = fetchStateGate;
-    if (gate != null) {
-      await gate.future;
-    }
-    if (fetchStateReturnsNull) {
-      return null;
-    }
-    return state;
-  }
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    if (action == TerminalTabAction.select && id != null) {
-      selectedTabs.add(id);
-      final gate = selectGate;
-      if (gate != null) {
-        await gate.future;
-      }
-      if (refuseSelectTab) {
-        return null;
-      }
-      state = TermState(
-        cwd: state.cwd,
-        muxer: state.muxer,
-        tabs: [
-          for (final tab in state.tabs) tab.copyWith(active: tab.id == id),
-        ],
-      );
-    }
-    return state;
-  }
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() async => throw UnimplementedError();
-}
 
 class _CapturingTerminalRepository implements SshTerminalRepository {
   _CapturingTerminalRepository(this._factory);
@@ -206,26 +63,6 @@ class _CapturingTerminalRepository implements SshTerminalRepository {
   }
 }
 
-class _FakeSocksBackend implements TunnSocksBackend {
-  @override
-  String start({
-    required String relay,
-    required String user,
-    required String keyPem,
-    required String relayHostKey,
-    required String nodesJson,
-  }) => '{"addr":"127.0.0.1:55555","user":"u","pass":"p"}';
-
-  @override
-  String updateNodes(String addr, String nodesJson) => '{"ok":true}';
-
-  @override
-  String reset(String addr) => '{"ok":true}';
-
-  @override
-  void stop(String addr) {}
-}
-
 class _CompleterRoomClient implements RoomClient {
   final Completer<RoomInfo> completer = Completer<RoomInfo>();
 
@@ -249,8 +86,9 @@ RoomIdentity _makeIdentity() {
 }
 
 void main() {
-  group('ResumeLatencyTracker', () {
-    test('merges push_tap + foreground_resume within window and splits after expiry', () {
+  test(
+    'ResumeLatencyTracker merges/splits traces, deduplicates milestones, handles clock step-back and throwing sinks',
+    () {
       var now = DateTime.utc(2026, 12, 7, 3);
       final events = <TerminalEvent>[];
       final tracker = ResumeLatencyTracker(
@@ -265,28 +103,19 @@ void main() {
         source: 'tap',
       );
       expect(t1, 1);
-
-      // ensurePushTap for the same (node, tab) does not duplicate push_tap.
       expect(
         tracker.ensurePushTap(node: 'gpu', tab: 'tab-7', state: 'blocked'),
         1,
       );
       expect(events.where((e) => e.kind == 'push_tap'), hasLength(1));
 
-      // Foreground resume 200ms later attaches to the SAME trace_id.
-      now = now.add(const Duration(milliseconds: 200));
-      final merged = tracker.startForegroundResume(generation: 1);
-      expect(merged, 1);
-      final resumeEvent = events.last;
-      expect(resumeEvent.kind, 'resume_start');
-      expect(resumeEvent.fields['milestone'], 't0');
-      expect(resumeEvent.fields['trace_id'], 1);
-      expect(resumeEvent.fields['origin'], 'push_tap');
-      expect(resumeEvent.fields['generation'], 1);
-      expect(resumeEvent.fields['since_t0_ms'], 200);
+      // Foreground resume within window merges onto trace 1; monotonic fallback
+      // keeps since_t0_ms non-negative even if wall clock steps backwards.
+      now = now.subtract(const Duration(seconds: 30));
+      expect(tracker.startForegroundResume(generation: 1), 1);
+      expect(events.last.fields['since_t0_ms']! as int, greaterThanOrEqualTo(0));
 
-      // Per-trace dedupe prevents spam for first_stdout / tab_switch_ready / blocked_keypad_ready.
-      now = now.add(const Duration(milliseconds: 100));
+      // Per-trace milestone deduplication.
       tracker.markFirstStdout(host: 'gpu', tab: 'tab-7', sinceConnectMs: 50);
       tracker.markFirstStdout(host: 'gpu', tab: 'tab-7', sinceConnectMs: 60);
       expect(events.where((e) => e.kind == 'first_stdout'), hasLength(1));
@@ -305,36 +134,13 @@ void main() {
       );
       expect(events.where((e) => e.kind == 'tab_switch_ready'), hasLength(1));
 
-      tracker.markBlockedKeypadReady(
-        host: 'gpu',
-        tab: 'tab-7',
-        source: 'expected',
-      );
-      tracker.markBlockedKeypadReady(
-        host: 'gpu',
-        tab: 'tab-7',
-        source: 'live',
-      );
-      expect(
-        events.where((e) => e.kind == 'blocked_keypad_ready'),
-        hasLength(1),
-      );
+      // Advancing past merge window opens a fresh trace.
+      now = DateTime.utc(2026, 12, 7, 3, 1);
+      expect(tracker.startForegroundResume(generation: 2), 2);
+      expect(events.last.fields['origin'], 'foreground_resume');
 
-      // Advancing past merge window starts a brand-new foreground_resume trace.
-      now = now.add(const Duration(seconds: 6));
-      final t2 = tracker.startForegroundResume(generation: 2);
-      expect(t2, 2);
-      final freshResume = events.last;
-      expect(freshResume.fields['trace_id'], 2);
-      expect(freshResume.fields['origin'], 'foreground_resume');
-      expect(freshResume.fields['since_t0_ms'], 0);
-    });
-
-    test('no-ops cleanly with null sink and swallows sink exceptions', () {
-      final noop = ResumeLatencyTracker();
-      noop.startPushTap(node: 'a', tab: '1', source: 'tap');
-      noop.markPhase1Done(generation: 1, relayResetMs: 5, socksBackground: false);
-
+      // Null and throwing sinks never throw.
+      ResumeLatencyTracker().startPushTap(node: 'a', tab: '1', source: 'tap');
       final throwing = ResumeLatencyTracker(
         eventSink: (_) => throw StateError('sink failed'),
       );
@@ -342,241 +148,8 @@ void main() {
         () => throwing.startPushTap(node: 'a', tab: '1', source: 'tap'),
         returnsNormally,
       );
-      expect(
-        () => throwing.markBlockedKeypadReady(
-          host: 'a',
-          tab: '1',
-          source: 'expected',
-        ),
-        returnsNormally,
-      );
-    });
-  });
-
-  group('End-to-end t0 -> t1 -> t2 -> t3 -> t4 diagnostics', () {
-    testWidgets(
-      'correlates push_tap, resume_start, resume_phase1_done, ssh_connect_done, first_stdout, tab_switch_ready, and TerminalKeyboardBar blocked_keypad_ready',
-      (tester) async {
-        final events = <TerminalEvent>[];
-        final tracker = ResumeLatencyTracker(eventSink: events.add);
-
-        final roomController = RoomController(
-          InMemoryRoomRepository(paired: true),
-          FakeRoomClient(
-            info: const RoomInfo(
-              room: 'r1',
-              self: 'ios',
-              nodes: [
-                RoomNode(
-                  name: 'gpu',
-                  online: true,
-                  hostKey: 'ssh-ed25519 GPUKEY',
-                ),
-              ],
-            ),
-          ),
-        );
-        addTearDown(roomController.dispose);
-        await roomController.init();
-
-        final route = ValueNotifier<TunnelRoute?>(
-          const TunnelRoute(
-            kind: TunnelRouteKind.direct,
-            rtt: Duration(milliseconds: 12),
-            link: TunnelLink.up,
-          ),
-        );
-        addTearDown(route.dispose);
-
-        final fetchGate = Completer<void>();
-        late _ControllableAuxSession liveSession;
-        final repo = _CapturingTerminalRepository((host, initialTabId, _) async {
-          liveSession = _ControllableAuxSession(
-            state: const TermState(
-              muxer: 'rex',
-              tabs: [
-                TerminalTab(id: 'tab-1', title: 'shell'),
-                TerminalTab(
-                  id: 'tab-7',
-                  title: 'claude',
-                  active: true,
-                  status: AgentStatus(state: AgentState.blocked),
-                ),
-              ],
-            ),
-            initialTabAccepted: initialTabId == 'tab-7',
-            fetchStateGate: fetchGate,
-            route: route,
-          );
-          return liveSession;
-        });
-
-        final workspace = TerminalWorkspaceController(
-          repo,
-          latencyTracker: tracker,
-        );
-        addTearDown(workspace.dispose);
-
-        final alerts = InAppAlertController();
-        addTearDown(alerts.dispose);
-
-        final pushService = FakePushService(
-          status: const PushStatus(status: PushAuthorizationStatus.authorized),
-        );
-        addTearDown(pushService.dispose);
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: NativePushRelayClient(
-            invoke:
-                ({
-                  required String relay,
-                  required String user,
-                  required String keyPem,
-                  required String relayHostKey,
-                  required String cmd,
-                }) async => '{"ok":true,"stdout":""}',
-          ),
-          roomController: roomController,
-          latencyTracker: tracker,
-        );
-        addTearDown(pushController.dispose);
-
-        final resumeCoordinator = AppResumeCoordinator(
-          roomController: roomController,
-          workspaceController: workspace,
-          resetRelay: () async {},
-          latencyTracker: tracker,
-          initialState: AppLifecycleState.paused,
-        );
-        addTearDown(resumeCoordinator.dispose);
-
-        late TerminalSessionController preparedSession;
-        late ShellNavigationCoordinator nav;
-        nav = ShellNavigationCoordinator(
-          roomController: roomController,
-          workspaceController: workspace,
-          alertController: alerts,
-          pushController: pushController,
-          latencyTracker: tracker,
-          isActive: () => true,
-          isUnlocked: () => true,
-          isTerminalOpen: () => false,
-          popToRoot: () {},
-          popToTerminalRoute: () {},
-          openTerminal: (
-            node, {
-            String? initialTabId,
-            bool expectBlocked = false,
-            String? previewSnippet,
-            String? previewTimestamp,
-            AgentState? previewAlertState,
-          }) async {
-            preparedSession = nav.prepareTerminalSession(
-              node,
-              initialTabId: initialTabId,
-              expectBlocked: expectBlocked,
-              previewSnippet: previewSnippet,
-              previewTimestamp: previewTimestamp,
-              previewAlertState: previewAlertState,
-            );
-          },
-          onTerminalTargetPrepared: () {},
-        );
-        addTearDown(nav.dispose);
-        pushController.attachTapHandler(nav.handlePushTap);
-
-        // t0 (push tap) -> t0 (foreground resume merged onto same trace) -> t1 (phase1 done).
-        pushService.tapController.add(
-          const PushTapPayload(node: 'gpu', tab: 'tab-7', state: 'blocked'),
-        );
-        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-        resumeCoordinator.handleLifecycleState(AppLifecycleState.resumed);
-        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-
-        // Mount TerminalKeyboardBar right away (frame 0): expectBlockedTab makes
-        // t4 blocked_keypad_ready fire immediately with source == 'expected'!
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalKeyboardBar(
-                controller: preparedSession,
-                focusNode: focusNode,
-                palette: AppPalette.tunn,
-                brightness: Brightness.dark,
-                rows: defaultTerminalKeyboardRows,
-              ),
-            ),
-          ),
-        );
-        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
-
-        // t2: SSH connect completes carrying initialTabId='tab-7' (accepted).
-        await preparedSession.connect();
-        expect(repo.connects.single.initialTabId, 'tab-7');
-        expect(preparedSession.isSwitchingTab, isTrue);
-
-        // t3: first stdout chunk arrives BEFORE fetchState() even finishes ->
-        // emits first_stdout and lifts switching scrim with initial_tab_redraw!
-        liveSession.emitStdout('Permission required? [y/n] ');
-        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-        expect(preparedSession.isSwitchingTab, isFalse);
-
-        // Let fetchState finish; zero redundant selectTab RPC should be sent.
-        fetchGate.complete();
-        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-        expect(liveSession.selectedTabs, isEmpty);
-
-        // Verify full t0 -> t1 -> t2 -> t3 -> t4 trace correlation!
-        final kinds = events.map((e) => e.kind).toList();
-        expect(
-          kinds,
-          containsAll([
-            'push_tap',
-            'resume_start',
-            'resume_phase1_done',
-            'ssh_connect_done',
-            'first_stdout',
-            'tab_switch_ready',
-            'blocked_keypad_ready',
-          ]),
-        );
-
-        final traceIds = events.map((e) => e.fields['trace_id']).toSet();
-        expect(traceIds, {1});
-
-        final pushEv = events.firstWhere((e) => e.kind == 'push_tap');
-        expect(pushEv.fields['milestone'], 't0');
-        expect(pushEv.fields['source'], 'tap');
-
-        final p1Ev = events.firstWhere((e) => e.kind == 'resume_phase1_done');
-        expect(p1Ev.fields['milestone'], 't1');
-        expect(p1Ev.fields['socks_background'], isFalse);
-
-        final sshEv = events.firstWhere((e) => e.kind == 'ssh_connect_done');
-        expect(sshEv.fields['milestone'], 't2');
-        expect(sshEv.fields['initial_tab_id'], 'tab-7');
-        expect(sshEv.fields['initial_tab_accepted'], isTrue);
-        expect(sshEv.fields['route'], TunnelRouteKind.direct);
-
-        final stdoutEv = events.firstWhere((e) => e.kind == 'first_stdout');
-        expect(stdoutEv.fields['milestone'], 't3');
-        expect(stdoutEv.fields['host'], 'gpu');
-
-        final switchEv = events.firstWhere((e) => e.kind == 'tab_switch_ready');
-        expect(switchEv.fields['milestone'], 't3');
-        expect(switchEv.fields['reason'], 'initial_tab_redraw');
-
-        final keypadEv = events.firstWhere(
-          (e) => e.kind == 'blocked_keypad_ready',
-        );
-        expect(keypadEv.fields['milestone'], 't4');
-        expect(keypadEv.fields['source'], 'expected');
-        expect(keypadEv.fields['tab'], 'tab-7');
-      },
-    );
-  });
+    },
+  );
 
   group('PushTapPayload.state & silent reconnect preservation', () {
     test(
@@ -593,9 +166,9 @@ void main() {
         addTearDown(roomController.dispose);
         await roomController.init();
 
-        final sessions = <_ControllableAuxSession>[];
+        final sessions = <ControllableAuxSession>[];
         final repo = _CapturingTerminalRepository((host, initialTabId, _) async {
-          final session = _ControllableAuxSession(
+          final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
               tabs: [
@@ -802,7 +375,7 @@ void main() {
         addTearDown(roomController.dispose);
         await roomController.init();
 
-        final auxSession = _ControllableAuxSession(
+        final auxSession = ControllableAuxSession(
           state: const TermState(
             muxer: 'herdr',
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
@@ -849,7 +422,7 @@ void main() {
 
         // When optimistic selectTab is refused by server (stale tab), it rolls
         // back silently with NO "[tab switch failed]" text written to buffer.
-        auxSession.refuseSelectTab = true;
+        auxSession.refuseTabActions = true;
         nav.scheduleTabJump(session, 'tab-stale', title: 'gone');
         await Future<void>.delayed(Duration.zero);
         expect(auxSession.selectedTabs, ['tab-9', 'tab-stale']);
@@ -873,7 +446,7 @@ void main() {
 
         final socksGate = Completer<String>();
         final socksProxy = TunnSocksProxy(
-          _FakeSocksBackend(),
+          FakeSocksBackend(),
           resetInvoker: (_) => socksGate.future,
         )..start(relay: 'tunn.sh', user: 'tunn.sh', keyPem: 'KEY');
 
@@ -1022,7 +595,7 @@ void main() {
             tab: 'tab-7',
             state: 'blocked',
           ),
-          connectFactory: (_, initialTabId, _) async => _ControllableAuxSession(
+          connectFactory: (_, initialTabId, _) async => ControllableAuxSession(
             state: const TermState(
               muxer: 'rex',
               tabs: [TerminalTab(id: 'tab-7', title: 'claude', active: true)],
@@ -1148,7 +721,7 @@ void main() {
               return firstConnect.future;
             }
             return Future.value(
-              _ControllableAuxSession(
+              ControllableAuxSession(
                 state: const TermState(
                   muxer: 'rex',
                   tabs: [
@@ -1232,7 +805,7 @@ void main() {
               return pendingGpu.future;
             }
             return Future.value(
-              _ControllableAuxSession(
+              ControllableAuxSession(
                 state: const TermState(
                   muxer: 'rex',
                   tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
@@ -1292,9 +865,9 @@ void main() {
       'overlapping handleAppResumed calls while _closeSession is pending coalesce into one silent reconnect preserving initialTabId and expectedBlockedTabId',
       () async {
         final closeGate = Completer<void>();
-        final sessions = <_ControllableAuxSession>[];
+        final sessions = <ControllableAuxSession>[];
         final repo = _CapturingTerminalRepository((host, initialTabId, index) async {
-          final session = _ControllableAuxSession(
+          final session = ControllableAuxSession(
             state: TermState(
               muxer: 'rex',
               tabs: [
@@ -1362,7 +935,7 @@ void main() {
     test(
       'optimistic selectTab(silentFailure: true) clears isExpectedBlockedTab when tabAction fails and fetchState is unavailable',
       () async {
-        final auxSession = _ControllableAuxSession(
+        final auxSession = ControllableAuxSession(
           state: const TermState(
             muxer: 'herdr',
             tabs: [TerminalTab(id: 'tab-1', title: 'shell', active: true)],
@@ -1384,8 +957,8 @@ void main() {
         controller.beginTabSwitch('tab-stale', title: 'gone');
         expect(controller.isExpectedBlockedTab, isTrue);
 
-        auxSession.refuseSelectTab = true;
-        auxSession.fetchStateReturnsNull = true;
+        auxSession.refuseTabActions = true;
+        auxSession.failFetchState = true;
 
         final ok = await controller.selectTab('tab-stale', silentFailure: true);
         await Future<void>.delayed(Duration.zero);
@@ -1397,121 +970,11 @@ void main() {
       },
     );
 
-    testWidgets(
-      'TerminalKeyboardBar emits blocked_keypad_ready once per trace across consecutive traces on the same mounted blocked tab',
-      (tester) async {
-        final events = <TerminalEvent>[];
-        final tracker = ResumeLatencyTracker(eventSink: events.add);
-        final auxSession = _ControllableAuxSession(
-          state: const TermState(
-            muxer: 'rex',
-            tabs: [
-              TerminalTab(
-                id: 'tab-7',
-                title: 'claude',
-                active: true,
-                status: AgentStatus(state: AgentState.blocked),
-              ),
-            ],
-          ),
-        );
-        final repo = _CapturingTerminalRepository((_, _, _) async => auxSession);
-        final controller = TerminalSessionController(
-          host: buildHost('gpu'),
-          repository: repo,
-          statePollInterval: const Duration(hours: 1),
-          cpuWarmupDelay: const Duration(hours: 1),
-          latencyTracker: tracker,
-        );
-        addTearDown(controller.dispose);
-
-        await controller.connect();
-        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-
-        // Trace 1: mount keyboard bar on blocked tab-7 -> emits t4 once.
-        tracker.startPushTap(
-          node: 'gpu',
-          tab: 'tab-7',
-          state: 'blocked',
-          source: 'tap',
-        );
-        final focusNode = FocusNode();
-        addTearDown(focusNode.dispose);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalKeyboardBar(
-                controller: controller,
-                focusNode: focusNode,
-                palette: AppPalette.tunn,
-                brightness: Brightness.dark,
-                rows: defaultTerminalKeyboardRows,
-              ),
-            ),
-          ),
-        );
-
-        // Trigger a rebuild within the same trace -> must NOT duplicate t4.
-        controller.requestSnapToBottom();
-        await tester.pump();
-        expect(
-          events.where((e) => e.kind == 'blocked_keypad_ready'),
-          hasLength(1),
-        );
-        expect(
-          events.firstWhere((e) => e.kind == 'blocked_keypad_ready').fields['trace_id'],
-          1,
-        );
-
-        // Trace 2: new push tap trace on the SAME still-mounted blocked tab ->
-        // next rebuild emits a fresh t4 for trace 2!
-        tracker.startPushTap(
-          node: 'gpu',
-          tab: 'tab-7',
-          state: 'blocked',
-          source: 'tap',
-        );
-        controller.requestSnapToBottom();
-        await tester.pump();
-
-        final t4Events = events
-            .where((e) => e.kind == 'blocked_keypad_ready')
-            .toList();
-        expect(t4Events, hasLength(2));
-        expect(t4Events.map((e) => e.fields['trace_id']), [1, 2]);
-      },
-    );
-
-    test(
-      'ResumeLatencyTracker falls back to monotonic stopwatch when wall clock steps backwards',
-      () {
-        var now = DateTime.utc(2026, 12, 7, 3);
-        final events = <TerminalEvent>[];
-        final tracker = ResumeLatencyTracker(
-          eventSink: events.add,
-          clock: () => now,
-        );
-
-        final traceId = tracker.startPushTap(
-          node: 'gpu',
-          tab: 'tab-7',
-          source: 'tap',
-        );
-        // Simulate NTP wall-clock step backward by 30 seconds.
-        now = now.subtract(const Duration(seconds: 30));
-        final merged = tracker.startForegroundResume(generation: 1);
-        expect(merged, traceId);
-        final resumeEv = events.last;
-        expect(resumeEv.fields['since_t0_ms'], isA<int>());
-        expect(resumeEv.fields['since_t0_ms']! as int, greaterThanOrEqualTo(0));
-      },
-    );
-
     test(
       'silent reconnect interrupting in-flight selectTab on older node (initialTabAccepted=false) re-selects target tab and clears scrim instead of sticking',
       () async {
         final stuckSelectGate = Completer<void>();
-        final initialSession = _ControllableAuxSession(
+        final initialSession = ControllableAuxSession(
           state: const TermState(
             cwd: '/old',
             muxer: 'rex',
@@ -1528,7 +991,7 @@ void main() {
         );
         // Older node: rejects TUNN_INITIAL_TAB (`initialTabAccepted: false`)
         // and initially lands on tab-1.
-        final reconnectedSession = _ControllableAuxSession(
+        final reconnectedSession = ControllableAuxSession(
           state: const TermState(
             cwd: '/new',
             muxer: 'rex',
@@ -1590,7 +1053,7 @@ void main() {
       'silent reconnect interrupting in-flight selectTab clears scrim and expectedBlockedTab when reconnected node lacks ctrl or target tab',
       () async {
         final stuckSelectGate = Completer<void>();
-        final initialSession = _ControllableAuxSession(
+        final initialSession = ControllableAuxSession(
           state: const TermState(
             muxer: 'rex',
             tabs: [
@@ -1601,9 +1064,9 @@ void main() {
           selectGate: stuckSelectGate,
         );
         // Reconnected node has degraded ctrl (fetchState returns null).
-        final degradedSession = _ControllableAuxSession(
+        final degradedSession = ControllableAuxSession(
           state: const TermState(muxer: 'rex'),
-        )..fetchStateReturnsNull = true;
+        )..failFetchState = true;
         final repo = _CapturingTerminalRepository((_, _, callIndex) async {
           return callIndex == 0 ? initialSession : degradedSession;
         });

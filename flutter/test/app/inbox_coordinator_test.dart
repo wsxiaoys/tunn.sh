@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/inbox_coordinator.dart';
 import 'package:tunn_app/core/domain/alert_id.dart';
-import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
 import 'package:tunn_app/features/push/domain/push_models.dart';
 import 'package:tunn_app/features/push/domain/push_service.dart';
@@ -14,66 +13,11 @@ import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../features/push/push_controller_test.dart';
 import '../support/test_doubles.dart';
-
-class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
-  _AuxTerminalSession(this.state);
-
-  TermState state;
-
-  @override
-  Future<TermState?> fetchState() async => state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async => state;
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() async => throw UnimplementedError();
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-}
-
-class _SingleSessionTerminalRepo implements SshTerminalRepository {
-  _SingleSessionTerminalRepo(this.session);
-
-  final FakeTerminalSession session;
-
-  @override
-  Future<SshTerminalSession> connect(
-    RoomTarget host, {
-    required int columns,
-    required int rows,
-    String? initialTabId,
-  }) async => session;
-}
 
 class _DelayedInboxRepository implements InboxRepository {
   final Completer<List<InboxEntry>> loadCompleter =
@@ -157,9 +101,89 @@ void main() {
   final baseNow = DateTime.utc(2026, 12, 6, 12);
 
   group('InboxCoordinator', () {
+    Future<
+      ({
+        FakeRoomClient roomClient,
+        RoomController roomController,
+        TerminalWorkspaceController workspace,
+        InboxCoordinator coordinator,
+        KvInboxRepository? kvRepo,
+      })
+    >
+    createInboxHarness({
+      required RoomInfo room,
+      InboxRepository? repository,
+      bool createKvRepo = false,
+      List<InboxEntry>? seededEntries,
+      FakePushService? pushService,
+      TermState? activeTerminalState,
+      bool Function()? isTerminalActivelyViewed,
+      DateTime Function()? clock,
+    }) async {
+      KvInboxRepository? kvRepo;
+      var effectiveRepo = repository;
+      if (effectiveRepo == null && (createKvRepo || seededEntries != null)) {
+        kvRepo = KvInboxRepository(MemoryKvStore());
+        effectiveRepo = kvRepo;
+      }
+      if (seededEntries != null) {
+        await effectiveRepo!.save(room.room, seededEntries);
+      }
+
+      final roomClient = FakeRoomClient(info: room);
+      final roomController = RoomController(
+        InMemoryRoomRepository(paired: true),
+        roomClient,
+      );
+      await roomController.init();
+
+      final TerminalWorkspaceController workspace;
+      if (activeTerminalState != null) {
+        final auxSession = ControllableAuxSession(state: activeTerminalState);
+        workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(auxSession),
+        );
+        final session = workspace.open(roomController.hostFor(room.nodes.first));
+        await session.connect();
+        await Future<void>.delayed(Duration.zero);
+      } else {
+        workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+      }
+      addTearDown(workspace.dispose);
+
+      PushController? pushController;
+      if (pushService != null) {
+        pushController = PushController(
+          pushService: pushService,
+          relayClient: _NoopPushRelayClient(),
+          roomController: roomController,
+        );
+        addTearDown(() {
+          pushController!.dispose();
+          pushService.dispose();
+        });
+      }
+
+      final coordinator = InboxCoordinator(
+        roomController: roomController,
+        workspaceController: workspace,
+        isTerminalActivelyViewed: isTerminalActivelyViewed ?? () => false,
+        repository: effectiveRepo,
+        pushController: pushController,
+        clock: clock ?? () => baseNow,
+      );
+      addTearDown(coordinator.dispose);
+
+      return (
+        roomClient: roomClient,
+        roomController: roomController,
+        workspace: workspace,
+        coordinator: coordinator,
+        kvRepo: kvRepo,
+      );
+    }
+
     test('loads persisted entries, reconciles with room, supports manual actions, and clears on needsSetup', () async {
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
       final persistedDone = InboxEntry(
         id: 'workstation-a:tab-old:done:2026-12-06T11:30:00Z',
         nodeName: 'workstation-a',
@@ -171,7 +195,6 @@ void main() {
         status: InboxItemStatus.read,
         readAt: DateTime.utc(2026, 12, 6, 11, 35),
       );
-      await repo.save('room-1', [persistedDone]);
 
       const room = RoomInfo(
         room: 'room-1',
@@ -201,25 +224,12 @@ void main() {
         ],
       );
 
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
+      final h = await createInboxHarness(
+        room: room,
+        seededEntries: [persistedDone],
       );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
-      final now = baseNow;
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        repository: repo,
-        clock: () => now,
-      );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
+      final roomController = h.roomController;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -340,8 +350,6 @@ void main() {
     });
 
     test('drains delivered push alerts and deduplicates against live entries', () async {
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
       const room = RoomInfo(
         room: 'room-1',
         self: 'dev',
@@ -367,16 +375,6 @@ void main() {
           RoomNode(name: 'workstation-b', online: false),
         ],
       );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
 
       final pushService = FakePushService(
         deliveredAlerts: [
@@ -416,25 +414,13 @@ void main() {
           ),
         ],
       );
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
 
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        repository: repo,
-        pushController: pushController,
-        clock: () => baseNow,
+      final h = await createInboxHarness(
+        room: room,
+        createKvRepo: true,
+        pushService: pushService,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -450,46 +436,10 @@ void main() {
       expect(off.status, InboxItemStatus.unread);
       expect(off.resolvedAt, isNull);
       expect(coordinator.badgeCount, 2);
-      expect(await repo.load('room-1'), hasLength(3));
+      expect(await h.kvRepo!.load('room-1'), hasLength(3));
     });
 
     test('drainDeliveredAlerts auto-marks drained alerts read when terminal is actively viewing that tab', () async {
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: false,
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-
-      final auxSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab-viewed', title: 'Viewed tab', active: true),
-            TerminalTab(id: 'tab-other', title: 'Other tab'),
-          ],
-        ),
-      );
-      final workspace = TerminalWorkspaceController(
-        _SingleSessionTerminalRepo(auxSession),
-      );
-      addTearDown(workspace.dispose);
-      final session = workspace.open(roomController.hostFor(room.nodes.single));
-      await session.connect();
-      await Future<void>.delayed(Duration.zero);
-
       final pushService = FakePushService(
         deliveredAlerts: [
           DeliveredPushAlert(
@@ -514,25 +464,24 @@ void main() {
           ),
         ],
       );
-      final pushController = PushController(
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
+        createKvRepo: true,
         pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
+        activeTerminalState: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab-viewed', title: 'Viewed tab', active: true),
+            TerminalTab(id: 'tab-other', title: 'Other tab'),
+          ],
+        ),
         isTerminalActivelyViewed: () => true,
-        repository: repo,
-        pushController: pushController,
-        clock: () => baseNow,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -551,39 +500,6 @@ void main() {
     });
 
     test('drainDeliveredAlerts while actively viewing a tab notifies once (no transient unread flash) and saves once', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: false,
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-
-      final auxSession = _AuxTerminalSession(
-        const TermState(
-          muxer: 'herdr',
-          tabs: [
-            TerminalTab(id: 'tab-viewed', title: 'Viewed tab', active: true),
-          ],
-        ),
-      );
-      final workspace = TerminalWorkspaceController(
-        _SingleSessionTerminalRepo(auxSession),
-      );
-      addTearDown(workspace.dispose);
-      final session = workspace.open(roomController.hostFor(room.nodes.single));
-      await session.connect();
-      await Future<void>.delayed(Duration.zero);
-
       final delayedRepo = _DelayedInboxRepository();
       final drainGate = Completer<void>();
       final pushService = _GatedPushService(
@@ -600,25 +516,23 @@ void main() {
           ),
         ],
       )..drainGate = drainGate;
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => true,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
         repository: delayedRepo,
-        pushController: pushController,
-        clock: () => baseNow,
+        pushService: pushService,
+        activeTerminalState: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'tab-viewed', title: 'Viewed tab', active: true),
+          ],
+        ),
+        isTerminalActivelyViewed: () => true,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
@@ -647,35 +561,6 @@ void main() {
     });
 
     test('markTabRead before _load completes (cold-launch push tap) marks persisted, live, and drained alerts read without transient unread flash', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-tapped',
-                title: 'Live tapped',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T11:55:00Z',
-              ),
-            ],
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final delayedRepo = _DelayedInboxRepository();
       final drainGate = Completer<void>();
       final pushService = _GatedPushService(
@@ -692,26 +577,31 @@ void main() {
           ),
         ],
       )..drainGate = drainGate;
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
       var clockNow = baseNow;
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-tapped',
+                  title: 'Live tapped',
+                  status: AgentStatus(state: AgentState.done),
+                  since: '2026-12-06T11:55:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
         repository: delayedRepo,
-        pushController: pushController,
+        pushService: pushService,
         clock: () => clockNow,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       var maxObservedBadge = 0;
       var loadNotifications = 0;
@@ -768,48 +658,18 @@ void main() {
     });
 
     test('markTabRead while drainDeliveredAlerts is in flight (warm-resume push tap) marks drained alert read in a single notification and save', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: false,
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final delayedRepo = _DelayedInboxRepository();
       final pushService = _GatedPushService();
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
         repository: delayedRepo,
-        pushController: pushController,
-        clock: () => baseNow,
+        pushService: pushService,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       // Initial load finishes with empty inbox and empty initial drain.
       coordinator.sync();
@@ -858,52 +718,37 @@ void main() {
     });
 
     test('serializes overlapping repository save calls in order', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-1',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T11:50:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-2',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-06T11:51:00Z',
-              ),
-            ],
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final delayedRepo = _DelayedInboxRepository();
       final firstSaveGate = Completer<void>();
       final secondSaveGate = Completer<void>();
       delayedRepo.saveGates.addAll([firstSaveGate, secondSaveGate]);
 
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-1',
+                  status: AgentStatus(state: AgentState.done),
+                  since: '2026-12-06T11:50:00Z',
+                ),
+                RoomAgent(
+                  tab: 'tab-2',
+                  status: AgentStatus(state: AgentState.error),
+                  since: '2026-12-06T11:51:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
         repository: delayedRepo,
-        clock: () => baseNow,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       delayedRepo.loadCompleter.complete(const <InboxEntry>[]);
@@ -949,36 +794,9 @@ void main() {
           RoomNode(name: 'workstation-b', online: false),
         ],
       );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final pushService = _GatedPushService();
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        pushController: pushController,
-        clock: () => baseNow,
-      );
-      addTearDown(coordinator.dispose);
+      final h = await createInboxHarness(room: room, pushService: pushService);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -1019,48 +837,19 @@ void main() {
     });
 
     test('foreground markTabRead at T1 does NOT swallow a brand-new push alert at device-local T1+5s even when remote host since lags at T1-1s', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: false,
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final pushService = _GatedPushService();
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
       final t1 = baseNow;
       var clockNow = t1;
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        pushController: pushController,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
+        pushService: pushService,
         clock: () => clockNow,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -1091,46 +880,16 @@ void main() {
     });
 
     test('concurrent drainDeliveredAlerts queues follow-up drain and preserves pending tab-read for alert2', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: false,
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final pushService = _GatedPushService();
-      final pushController = PushController(
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
         pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
       );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        pushController: pushController,
-        clock: () => baseNow,
-      );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       // Initial sync + empty drain.
       coordinator.sync();
@@ -1192,62 +951,42 @@ void main() {
     });
 
     test('maybeAutoReadViewedTab marks unread entries for active tab read only when terminal is actively viewed', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-done',
-                title: 'Finished',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T11:50:00Z',
-              ),
-              RoomAgent(
-                tab: 'tab-other',
-                title: 'Other',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-06T11:51:00Z',
-              ),
-            ],
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-
-      final auxSession = _AuxTerminalSession(
-        const TermState(
+      var viewing = false;
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-done',
+                  title: 'Finished',
+                  status: AgentStatus(state: AgentState.done),
+                  since: '2026-12-06T11:50:00Z',
+                ),
+                RoomAgent(
+                  tab: 'tab-other',
+                  title: 'Other',
+                  status: AgentStatus(state: AgentState.error),
+                  since: '2026-12-06T11:51:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
+        activeTerminalState: const TermState(
           muxer: 'herdr',
           tabs: [
             TerminalTab(id: 'tab-done', title: 'Finished', active: true),
             TerminalTab(id: 'tab-other', title: 'Other'),
           ],
         ),
-      );
-      final workspace = TerminalWorkspaceController(
-        _SingleSessionTerminalRepo(auxSession),
-      );
-      addTearDown(workspace.dispose);
-      final session = workspace.open(roomController.hostFor(room.nodes.single));
-      await session.connect();
-      await Future<void>.delayed(Duration.zero);
-
-      var viewing = false;
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
         isTerminalActivelyViewed: () => viewing,
-        clock: () => baseNow,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       expect(coordinator.badgeCount, 2);
@@ -1273,43 +1012,28 @@ void main() {
     });
 
     test('in-flight load merges entries without losing earlier persisted items', () async {
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-1',
-                status: AgentStatus(state: AgentState.done),
-                since: '2026-12-06T11:50:00Z',
-              ),
-            ],
-          ),
-        ],
-      );
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final delayedRepo = _DelayedInboxRepository();
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-1',
+                  status: AgentStatus(state: AgentState.done),
+                  since: '2026-12-06T11:50:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
         repository: delayedRepo,
-        clock: () => baseNow,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       final historical = InboxEntry(
@@ -1330,27 +1054,7 @@ void main() {
     });
 
     test('direct room switch clears previous room entries without leaking into the new room', () async {
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
-
-      const roomA = RoomInfo(
-        room: 'room-a',
-        self: 'dev',
-        nodes: [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: [
-              RoomAgent(
-                tab: 'tab-a',
-                title: 'Room A alert',
-                status: AgentStatus(state: AgentState.error),
-                since: '2026-12-06T11:50:00Z',
-              ),
-            ],
-          ),
-        ],
-      );
+      final repo = KvInboxRepository(MemoryKvStore());
       const roomB = RoomInfo(
         room: 'room-b',
         self: 'dev',
@@ -1369,31 +1073,34 @@ void main() {
           ),
         ],
       );
-
-      final roomControllerA = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: roomA),
-      );
-      await roomControllerA.init();
       final roomControllerB = RoomController(
         InMemoryRoomRepository(paired: true),
         FakeRoomClient(info: roomB),
       );
       await roomControllerB.init();
 
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
-      final coordinator = InboxCoordinator(
-        roomController: roomControllerA,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-a',
+          self: 'dev',
+          nodes: [
+            RoomNode(
+              name: 'workstation-a',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'tab-a',
+                  title: 'Room A alert',
+                  status: AgentStatus(state: AgentState.error),
+                  since: '2026-12-06T11:50:00Z',
+                ),
+              ],
+            ),
+          ],
+        ),
         repository: repo,
-        clock: () => baseNow,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -1402,26 +1109,18 @@ void main() {
       // Direct switch from room-a to room-b without going through needsSetup.
       coordinator.update(
         roomController: roomControllerB,
-        workspaceController: workspace,
+        workspaceController: h.workspace,
         repository: repo,
       );
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
 
       expect(coordinator.entries.map((e) => e.tab), ['tab-b']);
-      expect(
-        (await repo.load('room-b')).map((e) => e.tab),
-        ['tab-b'],
-      );
-      expect(
-        (await repo.load('room-a')).map((e) => e.tab),
-        ['tab-a'],
-      );
+      expect((await repo.load('room-b')).map((e) => e.tab), ['tab-b']);
+      expect((await repo.load('room-a')).map((e) => e.tab), ['tab-a']);
     });
 
     test('live onAlertDismiss marks matching unread entry read+resolved and persists', () async {
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
       const sinceOld = '2026-12-06T11:50:00Z';
       const sinceNew = '2026-12-06T11:55:00Z';
       final oldAlertId = computeAlertEnvelopeId(
@@ -1431,63 +1130,36 @@ void main() {
         state: 'blocked',
         since: sinceOld,
       );
-
-      await repo.save('room-1', [
-        InboxEntry(
-          id: 'workstation-a:tab-1:blocked:$sinceOld',
-          nodeName: 'workstation-a',
-          tab: 'tab-1',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.permission,
-          since: sinceOld,
-          receivedAt: baseNow,
-        ),
-        InboxEntry(
-          id: 'workstation-a:tab-1:blocked:$sinceNew',
-          nodeName: 'workstation-a',
-          tab: 'tab-1',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.question,
-          since: sinceNew,
-          receivedAt: baseNow,
-        ),
-      ]);
-
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [RoomNode(name: 'workstation-a', online: false)],
-      );
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final pushService = FakePushService();
-      final pushController = PushController(
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
+        seededEntries: [
+          InboxEntry(
+            id: 'workstation-a:tab-1:blocked:$sinceOld',
+            nodeName: 'workstation-a',
+            tab: 'tab-1',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.permission,
+            since: sinceOld,
+            receivedAt: baseNow,
+          ),
+          InboxEntry(
+            id: 'workstation-a:tab-1:blocked:$sinceNew',
+            nodeName: 'workstation-a',
+            tab: 'tab-1',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.question,
+            since: sinceNew,
+            receivedAt: baseNow,
+          ),
+        ],
         pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
       );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        repository: repo,
-        pushController: pushController,
-        clock: () => baseNow,
-      );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -1531,7 +1203,7 @@ void main() {
       );
       expect(coordinator.badgeCount, 1);
 
-      final persisted = await repo.load('room-1');
+      final persisted = await h.kvRepo!.load('room-1');
       expect(
         persisted
             .firstWhere((e) => e.id == 'workstation-a:tab-1:blocked:$sinceOld')
@@ -1566,35 +1238,6 @@ void main() {
         since: since3,
       );
 
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
-      await repo.save('room-1', [
-        InboxEntry(
-          id: 'workstation-a:tab-3:blocked:$since3',
-          nodeName: 'workstation-a',
-          tab: 'tab-3',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.permission,
-          since: since3,
-          receivedAt: baseNow,
-        ),
-      ]);
-
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [RoomNode(name: 'workstation-a', online: false)],
-      );
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       // Raced alert1 + non-dismissed alert2 in delivered queue; alert1 dismissed in dismissed queue.
       final pushService = FakePushService(
         deliveredAlerts: [
@@ -1627,25 +1270,26 @@ void main() {
           ),
         ],
       );
-      final pushController = PushController(
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
+        seededEntries: [
+          InboxEntry(
+            id: 'workstation-a:tab-3:blocked:$since3',
+            nodeName: 'workstation-a',
+            tab: 'tab-3',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.permission,
+            since: since3,
+            receivedAt: baseNow,
+          ),
+        ],
         pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
       );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        repository: repo,
-        pushController: pushController,
-        clock: () => baseNow,
-      );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -1688,43 +1332,18 @@ void main() {
         state: 'blocked',
         since: since,
       );
-
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [RoomNode(name: 'workstation-a', online: false)],
-      );
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final pushService = FakePushService();
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
       final delayedRepo = _DelayedInboxRepository();
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [RoomNode(name: 'workstation-a', online: false)],
+        ),
         repository: delayedRepo,
-        pushController: pushController,
-        clock: () => baseNow,
+        pushService: pushService,
       );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
 
@@ -1760,8 +1379,6 @@ void main() {
     });
 
     test('markUnread after live onAlertDismiss is not flipped back to read by a subsequent push drain', () async {
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
       const since = '2026-12-06T11:50:00Z';
       final alertId = computeAlertEnvelopeId(
         roomId: 'room-1',
@@ -1775,49 +1392,23 @@ void main() {
         self: 'dev',
         nodes: [RoomNode(name: 'workstation-a', online: false)],
       );
-
-      await repo.save('room-1', [
-        InboxEntry(
-          id: 'workstation-a:tab-1:blocked:$since',
-          nodeName: 'workstation-a',
-          tab: 'tab-1',
-          alertState: AgentState.blocked,
-          blockedKind: AgentBlockedKind.permission,
-          since: since,
-          receivedAt: baseNow,
-        ),
-      ]);
-
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final pushService = FakePushService();
-      final pushController = PushController(
+      final h = await createInboxHarness(
+        room: room,
+        seededEntries: [
+          InboxEntry(
+            id: 'workstation-a:tab-1:blocked:$since',
+            nodeName: 'workstation-a',
+            tab: 'tab-1',
+            alertState: AgentState.blocked,
+            blockedKind: AgentBlockedKind.permission,
+            since: since,
+            receivedAt: baseNow,
+          ),
+        ],
         pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
       );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        repository: repo,
-        pushController: pushController,
-        clock: () => baseNow,
-      );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -1854,25 +1445,6 @@ void main() {
         state: 'blocked',
         since: since,
       );
-
-      const room = RoomInfo(
-        room: 'room-1',
-        self: 'dev',
-        nodes: [
-          RoomNode(name: 'workstation-a', online: false),
-          RoomNode(name: 'workstation-b', online: false),
-        ],
-      );
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        FakeRoomClient(info: room),
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       // Drain has a delivered alert for workstation-a and a dismiss claiming workstation-b.
       final pushService = FakePushService(
         deliveredAlerts: [
@@ -1896,24 +1468,18 @@ void main() {
           ),
         ],
       );
-      final pushController = PushController(
+      final h = await createInboxHarness(
+        room: const RoomInfo(
+          room: 'room-1',
+          self: 'dev',
+          nodes: [
+            RoomNode(name: 'workstation-a', online: false),
+            RoomNode(name: 'workstation-b', online: false),
+          ],
+        ),
         pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
       );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        pushController: pushController,
-        clock: () => baseNow,
-      );
-      addTearDown(coordinator.dispose);
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);
@@ -1949,9 +1515,6 @@ void main() {
     });
 
     test('markRoomSnapshotStale defers online-resolution auto-read on drained push alerts until fresh live RoomInfo arrives', () async {
-      final kv = MemoryKvStore();
-      final repo = KvInboxRepository(kv);
-
       const preBackgroundRoom = RoomInfo(
         room: 'room-1',
         self: 'dev',
@@ -1995,38 +1558,17 @@ void main() {
         ],
       );
 
-      final roomClient = FakeRoomClient(info: preBackgroundRoom);
-      final roomController = RoomController(
-        InMemoryRoomRepository(paired: true),
-        roomClient,
-      );
-      await roomController.init();
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-
       final pushService = FakePushService();
-      final pushController = PushController(
-        pushService: pushService,
-        relayClient: _NoopPushRelayClient(),
-        roomController: roomController,
-      );
-      addTearDown(() {
-        pushController.dispose();
-        pushService.dispose();
-      });
-
       var clockNow = baseNow;
-      final coordinator = InboxCoordinator(
-        roomController: roomController,
-        workspaceController: workspace,
-        isTerminalActivelyViewed: () => false,
-        repository: repo,
-        pushController: pushController,
+      final h = await createInboxHarness(
+        room: preBackgroundRoom,
+        createKvRepo: true,
+        pushService: pushService,
         clock: () => clockNow,
       );
-      addTearDown(coordinator.dispose);
+      final roomClient = h.roomClient;
+      final roomController = h.roomController;
+      final coordinator = h.coordinator;
 
       coordinator.sync();
       await Future<void>.delayed(Duration.zero);

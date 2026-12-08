@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/native/tunn_socks_library.dart';
 import 'package:tunn_app/core/paths/posix_paths.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -14,13 +16,17 @@ import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_repository.dart';
+import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 SftpEntry entry(SftpEntryKind kind) =>
     SftpEntry(name: 'x', path: '/x', kind: kind);
@@ -353,17 +359,33 @@ class ThrowingSftpRepository implements SftpRepository {
 class FakeSftpSession implements SftpSession {
   FakeSftpSession({
     required this.home,
-    required this.tree,
+    Map<String, List<SftpEntry>>? tree,
     this.files = const {},
     this.onStat,
     this.writeError,
     this.failWriteAtIndex,
-  });
+    this.listGate,
+    this.hangRead = false,
+    this.hangWrite = false,
+    this.hangWriteProgressFraction,
+    this.listMissingAsEmpty = false,
+    this.addCreatedDirsToParent = false,
+  }) : tree = tree == null
+           ? <String, List<SftpEntry>>{}
+           : addCreatedDirsToParent
+           ? {for (final e in tree.entries) e.key: List.of(e.value)}
+           : tree;
 
   final String home;
   final Map<String, List<SftpEntry>> tree;
   final Map<String, Uint8List> files;
   final Future<SftpEntry?> Function(String path)? onStat;
+  final Completer<List<SftpEntry>>? listGate;
+  final bool hangRead;
+  final bool hangWrite;
+  final double? hangWriteProgressFraction;
+  final bool listMissingAsEmpty;
+  final bool addCreatedDirsToParent;
   final List<String> madeDirectories = [];
   final Map<String, List<int>> writtenFiles = {};
   final Map<String, int> listCalls = {};
@@ -381,8 +403,15 @@ class FakeSftpSession implements SftpSession {
   @override
   Future<List<SftpEntry>> list(String path) async {
     listCalls[path] = (listCalls[path] ?? 0) + 1;
+    final gate = listGate;
+    if (gate != null && !gate.isCompleted) {
+      return gate.future;
+    }
     final entries = tree[path];
     if (entries == null) {
+      if (listMissingAsEmpty) {
+        return const <SftpEntry>[];
+      }
       throw StateError('No such directory: $path');
     }
     return List.of(entries);
@@ -429,6 +458,9 @@ class FakeSftpSession implements SftpSession {
     String path, {
     void Function(int bytesRead, int? total)? onProgress,
   }) async {
+    if (hangRead) {
+      return Completer<Uint8List>().future;
+    }
     final bytes = files[path] ?? Uint8List.fromList([1, 2, 3]);
     onProgress?.call(bytes.length, bytes.length);
     return bytes;
@@ -441,6 +473,12 @@ class FakeSftpSession implements SftpSession {
     int length, {
     void Function(int bytesSent)? onProgress,
   }) async {
+    if (hangWrite) {
+      if (hangWriteProgressFraction != null) {
+        onProgress?.call((length * hangWriteProgressFraction!).round());
+      }
+      return Completer<void>().future;
+    }
     final index = _writeCount;
     _writeCount += 1;
     final error = writeError;
@@ -459,6 +497,13 @@ class FakeSftpSession implements SftpSession {
   Future<void> makeDirectory(String path) async {
     madeDirectories.add(path);
     tree.putIfAbsent(path, () => <SftpEntry>[]);
+    if (addCreatedDirsToParent) {
+      final parent = parentPath(path);
+      final name = baseName(path);
+      tree
+          .putIfAbsent(parent, () => <SftpEntry>[])
+          .add(SftpEntry(name: name, path: path, kind: SftpEntryKind.directory));
+    }
   }
 
   @override
@@ -593,10 +638,11 @@ class InMemoryRoomRepository implements RoomRepository {
 
 /// A [RoomClient] that returns a canned room (or throws it).
 class FakeRoomClient implements RoomClient {
-  FakeRoomClient({this.info, this.error});
+  FakeRoomClient({this.info, this.error, this.onFetch});
 
   RoomInfo? info;
   Object? error;
+  void Function()? onFetch;
   int fetchCount = 0;
   RelayConfig? lastRelay;
 
@@ -611,6 +657,7 @@ class FakeRoomClient implements RoomClient {
   }) async {
     fetchCount += 1;
     lastRelay = relay;
+    onFetch?.call();
     final pending = gate;
     if (pending != null) {
       await pending.future;
@@ -621,6 +668,278 @@ class FakeRoomClient implements RoomClient {
     }
     return info ??
         const RoomInfo(room: 'r', self: 'me', nodes: []);
+  }
+}
+
+/// Reusable fake [SshTerminalSession] + [SshSessionAux] +
+/// [InitialTabAwareSession] supporting gated/held tab actions, stdout emission,
+/// exec scripting, SFTP delegation, and connection drops.
+class ControllableAuxSession
+    implements SshTerminalSession, SshSessionAux, InitialTabAwareSession {
+  ControllableAuxSession({
+    this.state,
+    this.route,
+    this.initialTabAccepted = false,
+    this.holdTabActions = false,
+    this.refuseTabActions = false,
+    this.failFetchState = false,
+    this.fetchStateGate,
+    this.selectGate,
+    this.closeGate,
+    this.sftpSession,
+    this.hangSftp = false,
+    this.updateStateOnSelect = true,
+    this.cwdForSelectedTab,
+    this.defaultExecOutput = const ExecOutput(
+      exitCode: 0,
+      stdout: '',
+      stderr: '',
+    ),
+  });
+
+  TermState? state;
+  final ValueListenable<TunnelRoute?>? route;
+  @override
+  final bool initialTabAccepted;
+  bool holdTabActions;
+  bool refuseTabActions;
+  bool failFetchState;
+  Completer<void>? fetchStateGate;
+  Completer<void>? selectGate;
+  Completer<void>? closeGate;
+  final SftpSession? sftpSession;
+  bool hangSftp;
+  final bool updateStateOnSelect;
+  final String? Function(String tabId)? cwdForSelectedTab;
+  final ExecOutput defaultExecOutput;
+
+  final List<String> selectedTabs = <String>[];
+  final List<Completer<TermState?>> pendingTabActions = <Completer<TermState?>>[];
+  final List<List<int>> sent = <List<int>>[];
+  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
+  final List<String> commands = <String>[];
+  int fetchStateCalls = 0;
+  int closeCount = 0;
+  bool alive = true;
+
+  final _stdout = StreamController<Uint8List>.broadcast();
+  final _stderr = StreamController<Uint8List>.broadcast();
+  final _done = Completer<void>();
+
+  void emitStdout(String text) {
+    if (!_stdout.isClosed) {
+      _stdout.add(Uint8List.fromList(utf8.encode(text)));
+    }
+  }
+
+  void triggerDrop() {
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  void releaseNextTabAction({TermState? overrideState, bool refuse = false}) {
+    final completer = pendingTabActions.removeAt(0);
+    if (refuse) {
+      completer.complete(null);
+      return;
+    }
+    if (overrideState != null) {
+      state = overrideState;
+    }
+    completer.complete(state);
+  }
+
+  @override
+  Stream<Uint8List> get stdout => _stdout.stream;
+
+  @override
+  Stream<Uint8List> get stderr => _stderr.stream;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => alive && !_done.isCompleted;
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
+
+  @override
+  Future<void> send(List<int> data) async {
+    sent.add(List<int>.of(data));
+  }
+
+  @override
+  void resize(int columns, int rows, [int pixelWidth = 0, int pixelHeight = 0]) {}
+
+  @override
+  Future<void> close() async {
+    closeCount += 1;
+    alive = false;
+    final gate = closeGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+    if (!_stdout.isClosed) {
+      await _stdout.close();
+    }
+    if (!_stderr.isClosed) {
+      await _stderr.close();
+    }
+  }
+
+  @override
+  Future<TermState?> fetchState() async {
+    fetchStateCalls += 1;
+    final gate = fetchStateGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    return failFetchState ? null : state;
+  }
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? cwd,
+    String? harness,
+    String? prompt,
+  }) async {
+    if (action == TerminalTabAction.select && id != null) {
+      selectedTabs.add(id);
+    }
+    if (holdTabActions) {
+      final completer = Completer<TermState?>();
+      pendingTabActions.add(completer);
+      return completer.future;
+    }
+    if (action == TerminalTabAction.select && id != null) {
+      final gate = selectGate;
+      if (gate != null && !gate.isCompleted) {
+        await gate.future;
+      }
+    }
+    if (refuseTabActions) {
+      return null;
+    }
+    final current = state;
+    if (updateStateOnSelect &&
+        action == TerminalTabAction.select &&
+        id != null &&
+        current != null) {
+      state = TermState(
+        cwd: cwdForSelectedTab?.call(id) ?? current.cwd,
+        muxer: current.muxer,
+        tabs: [
+          for (final tab in current.tabs) tab.copyWith(active: tab.id == id),
+        ],
+      );
+    }
+    return state;
+  }
+
+  @override
+  Future<void> focus() async {}
+
+  @override
+  Future<void> blur() async {}
+
+  @override
+  void resetCtrlBackoff() {}
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    commands.add(command);
+    return execResults[command] ?? defaultExecOutput;
+  }
+
+  @override
+  Future<SftpSession> openSftp() {
+    if (hangSftp) {
+      return Completer<SftpSession>().future;
+    }
+    if (sftpSession != null) {
+      return Future.value(sftpSession!);
+    }
+    return Future.error(UnsupportedError('no sftp in test'));
+  }
+}
+
+class FakeWatchHandle implements RoomWatchHandle {
+  final StreamController<String> controller = StreamController<String>();
+  int stopCount = 0;
+
+  @override
+  Stream<String> get lines => controller.stream;
+
+  @override
+  void stop() {
+    stopCount += 1;
+    if (!controller.isClosed) {
+      unawaited(controller.close());
+    }
+  }
+}
+
+class FakeRoomWatchSource implements RoomWatchSource {
+  FakeRoomWatchSource({this.onStart});
+
+  final void Function()? onStart;
+  final List<FakeWatchHandle> handles = <FakeWatchHandle>[];
+
+  @override
+  RoomWatchHandle start({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String relayHostKey = '',
+  }) {
+    onStart?.call();
+    final handle = FakeWatchHandle();
+    handles.add(handle);
+    return handle;
+  }
+}
+
+class FakeSocksBackend implements TunnSocksBackend {
+  FakeSocksBackend({this.addr = '127.0.0.1:54321'});
+
+  final String addr;
+  final List<String> resets = <String>[];
+  final List<String> stoppedAddrs = <String>[];
+  final List<String> updatedNodes = <String>[];
+
+  @override
+  String start({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String nodesJson,
+  }) => '{"addr":"$addr","user":"u","pass":"p"}';
+
+  @override
+  String updateNodes(String addr, String nodesJson) {
+    updatedNodes.add(nodesJson);
+    return '{"ok":true}';
+  }
+
+  @override
+  String reset(String addr) {
+    resets.add(addr);
+    return '{"ok":true}';
+  }
+
+  @override
+  void stop(String addr) {
+    stoppedAddrs.add(addr);
   }
 }
 

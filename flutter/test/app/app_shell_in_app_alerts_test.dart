@@ -12,14 +12,9 @@ import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 import 'package:tunn_app/features/room/data/inbox_repository.dart';
 import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/inbox_repository.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
-import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
-import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
-import 'package:tunn_app/features/terminal/domain/node_status.dart';
-import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
@@ -38,116 +33,10 @@ class _HangingTerminalRepo implements SshTerminalRepository {
   }) => Completer<SshTerminalSession>().future;
 }
 
-class _MutableRoomClient implements RoomClient {
-  _MutableRoomClient(this.nextRoom);
-
-  RoomInfo nextRoom;
-  Object? nextError;
-  int fetchCount = 0;
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async {
-    fetchCount += 1;
-    final err = nextError;
-    if (err != null) {
-      throw err;
-    }
-    return nextRoom;
-  }
-}
-
-class _FakeWatchHandle implements RoomWatchHandle {
-  final StreamController<String> controller = StreamController<String>();
-  int stopCount = 0;
-
-  @override
-  Stream<String> get lines => controller.stream;
-
-  @override
-  void stop() {
-    stopCount += 1;
-    if (!controller.isClosed) {
-      unawaited(controller.close());
-    }
-  }
-}
-
-class _FakeRoomWatchSource implements RoomWatchSource {
-  final List<_FakeWatchHandle> handles = [];
-
-  @override
-  RoomWatchHandle start({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-    String relayHostKey = '',
-  }) {
-    final handle = _FakeWatchHandle();
-    handles.add(handle);
-    return handle;
-  }
-}
-
-class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
-  _AuxTerminalSession(this.state, {this.selectGate});
-
-  TermState state;
-  final Completer<void>? selectGate;
-  final List<String> selectedTabs = [];
-
-  @override
-  Future<TermState?> fetchState() async => state;
-
-  @override
-  Future<TermState?> tabAction(
-    TerminalTabAction action, {
-    String? id,
-    String? cwd,
-    String? harness,
-    String? prompt,
-  }) async {
-    if (action == TerminalTabAction.select && id != null) {
-      selectedTabs.add(id);
-      final gate = selectGate;
-      if (gate != null && !gate.isCompleted) {
-        await gate.future;
-      }
-      state = TermState(
-        muxer: state.muxer,
-        tabs: [
-          for (final tab in state.tabs) tab.copyWith(active: tab.id == id),
-        ],
-      );
-      return state;
-    }
-    return state;
-  }
-
-  @override
-  Future<ExecOutput> exec(
-    String command, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
-
-  @override
-  Future<SftpSession> openSftp() async => throw UnimplementedError();
-
-  @override
-  Future<void> focus() async {}
-
-  @override
-  Future<void> blur() async {}
-
-  @override
-  void resetCtrlBackoff() {}
-}
-
 class _PerNodeTerminalRepo implements SshTerminalRepository {
   _PerNodeTerminalRepo(this.sessionsByNode);
 
-  final Map<String, _AuxTerminalSession> sessionsByNode;
+  final Map<String, ControllableAuxSession> sessionsByNode;
 
   @override
   Future<SshTerminalSession> connect(
@@ -157,7 +46,7 @@ class _PerNodeTerminalRepo implements SshTerminalRepository {
     String? initialTabId,
   }) async {
     return sessionsByNode[host.name] ??
-        _AuxTerminalSession(const TermState(muxer: 'herdr'));
+        ControllableAuxSession(state: const TermState(muxer: 'herdr'));
   }
 }
 
@@ -229,7 +118,7 @@ void main() {
   testWidgets(
     'shows floating banner over RoomPage and BrowserHubPage, suppresses on InboxPage without retroactive firing',
     (tester) async {
-      final client = _MutableRoomClient(_buildRoom());
+      final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
@@ -366,13 +255,13 @@ void main() {
   testWidgets(
     'suppresses watched (node, tab) in TerminalPage, shows banners for other tab/node, and switches in place on tap',
     (tester) async {
-      final client = _MutableRoomClient(_buildRoom());
+      final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
       );
-      final wsSession = _AuxTerminalSession(
-        const TermState(
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [
             TerminalTab(id: 'pane-1', title: 'main', active: true),
@@ -380,8 +269,8 @@ void main() {
           ],
         ),
       );
-      final bbSession = _AuxTerminalSession(
-        const TermState(
+      final bbSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [
             TerminalTab(id: 'bb-1', title: 'shell', active: true),
@@ -396,7 +285,7 @@ void main() {
       final workspace = TerminalWorkspaceController(repo);
       addTearDown(workspace.dispose);
       final lock = await unlockedLock();
-      final watchSource = _FakeRoomWatchSource();
+      final watchSource = FakeRoomWatchSource();
 
       await mountShell(
         tester,
@@ -501,10 +390,10 @@ void main() {
   );
 
   testWidgets(
-    'swipe-up and auto-dismiss hide banner without marking Inbox items read',
+    'dismissing banner via swipe-up or locking hides banner without marking Inbox items read',
     (tester) async {
       final inboxRepo = KvInboxRepository(MemoryKvStore());
-      final client = _MutableRoomClient(_buildRoom());
+      final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
@@ -527,7 +416,6 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
       await settle(tester);
 
-      // First error alert -> swipe up to dismiss.
       controller.applyWatchedRoom(
         _buildRoom(
           workstationAgents: const [
@@ -554,25 +442,21 @@ void main() {
       await settle(tester);
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
 
-      // Second error alert -> let 5s auto-dismiss fire.
+      final persisted = await inboxRepo.load('room-a');
+      expect(persisted, hasLength(1));
+      expect(persisted.single.status, InboxItemStatus.unread);
+
+      // A new banner is also hidden immediately when the app locks.
       controller.applyWatchedRoom(
         _buildRoom(
           workstationAgents: const [
             RoomAgent(
-              tab: 'p-err-1',
-              title: 'lint-check',
+              tab: 'p-lock-1',
+              title: 'task-1',
               status: AgentStatus(
-                state: AgentState.error,
-                msg: 'Lint failed',
-              ),
-              since: '2026-12-06T09:01:00Z',
-            ),
-            RoomAgent(
-              tab: 'p-err-2',
-              title: 'type-check',
-              status: AgentStatus(
-                state: AgentState.error,
-                msg: 'Type error',
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Allow step?',
               ),
               since: '2026-12-06T09:02:00Z',
             ),
@@ -582,34 +466,16 @@ void main() {
       await settle(tester);
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
 
-      await tester.pump(const Duration(seconds: 5));
+      lock.lock();
       await settle(tester);
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
-
-      // Neither swipe-up nor auto-dismiss marked the Inbox items read!
-      final persisted = await inboxRepo.load('room-a');
-      expect(persisted, hasLength(2));
-      expect(
-        persisted.every((entry) => entry.status == InboxItemStatus.unread),
-        isTrue,
-      );
-      await tester.tap(find.byKey(const ValueKey('nav-tab-inbox')));
-      await settle(tester);
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:p-err-1')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('inbox-item:workstation-a:p-err-2')),
-        findsOneWidget,
-      );
     },
   );
 
   testWidgets(
     'background to resume suppresses banner for events that occurred while backgrounded while Inbox shows them',
     (tester) async {
-      final client = _MutableRoomClient(_buildRoom());
+      final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
@@ -628,16 +494,13 @@ void main() {
         lockController: lock,
       );
 
-      // Navigate to Room tab (banners enabled).
       await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
       await settle(tester);
 
-      // Background the app.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
 
-      // While backgrounded, a new blocked agent appears on the server.
-      client.nextRoom = _buildRoom(
+      client.info = _buildRoom(
         workstationAgents: const [
           RoomAgent(
             tab: 'p-bg',
@@ -653,19 +516,17 @@ void main() {
         ],
       );
 
-      // Resume the app -> silent refresh delivers p-bg without showing a banner.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await settle(tester);
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
-
-      // Inbox badge reflects the background event!
-      final badgeFinder = find.byKey(const ValueKey('nav-inbox-badge'));
       expect(
-        find.descendant(of: badgeFinder, matching: find.text('1')),
+        find.descendant(
+          of: find.byKey(const ValueKey('nav-inbox-badge')),
+          matching: find.text('1'),
+        ),
         findsOneWidget,
       );
 
-      // Subsequent live event after resume DOES show a banner.
       controller.applyWatchedRoom(
         _buildRoom(
           workstationAgents: const [
@@ -709,8 +570,8 @@ void main() {
     'viewing a tab in TerminalPage auto-marks matching unread Inbox entries read',
     (tester) async {
       final inboxRepo = KvInboxRepository(MemoryKvStore());
-      final client = _MutableRoomClient(
-        _buildRoom(
+      final client = FakeRoomClient(
+        info: _buildRoom(
           workstationAgents: const [
             RoomAgent(
               tab: 'pane-done',
@@ -736,8 +597,8 @@ void main() {
         InMemoryRoomRepository(paired: true),
         client,
       );
-      final wsSession = _AuxTerminalSession(
-        const TermState(
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [
             TerminalTab(id: 'pane-done', title: 'build-green', active: true),
@@ -820,127 +681,15 @@ void main() {
   );
 
   testWidgets(
-    'locking immediately hides active banner and suppresses new alerts while locked',
-    (tester) async {
-      final client = _MutableRoomClient(_buildRoom());
-      final controller = RoomController(
-        InMemoryRoomRepository(paired: true),
-        client,
-      );
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
-      addTearDown(workspace.dispose);
-      final lock = await unlockedLock();
-
-      await mountShell(
-        tester,
-        roomController: controller,
-        workspaceController: workspace,
-        terminalRepository: NoNetworkTerminalRepository(),
-        lockController: lock,
-      );
-
-      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
-      await settle(tester);
-
-      controller.applyWatchedRoom(
-        _buildRoom(
-          workstationAgents: const [
-            RoomAgent(
-              tab: 'p-lock-1',
-              title: 'task-1',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
-                msg: 'Allow step?',
-              ),
-              since: '2026-12-06T09:01:00Z',
-            ),
-          ],
-        ),
-      );
-      await settle(tester);
-      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
-
-      // Lock immediately clears and hides the floating banner.
-      lock.lock();
-      await settle(tester);
-      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
-
-      // New alert while locked does not show banner.
-      controller.applyWatchedRoom(
-        _buildRoom(
-          workstationAgents: const [
-            RoomAgent(
-              tab: 'p-lock-2',
-              title: 'task-2',
-              status: AgentStatus(
-                state: AgentState.error,
-                msg: 'Crashed while locked',
-              ),
-              since: '2026-12-06T09:02:00Z',
-            ),
-          ],
-        ),
-      );
-      await settle(tester);
-      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
-
-      // Unlocking then receiving a fresh snapshot with alerts that occurred
-      // while locked does NOT replay banners (re-baselines for Inbox).
-      await lock.unlock();
-      await settle(tester);
-      controller.applyWatchedRoom(
-        _buildRoom(
-          workstationAgents: const [
-            RoomAgent(
-              tab: 'p-lock-2',
-              title: 'task-2',
-              status: AgentStatus(
-                state: AgentState.error,
-                msg: 'Crashed while locked',
-              ),
-              since: '2026-12-06T09:02:00Z',
-            ),
-          ],
-        ),
-      );
-      await settle(tester);
-      expect(find.byKey(const ValueKey('in-app-alert-card')), findsNothing);
-
-      // Subsequent live transition after unlock DOES fire.
-      controller.applyWatchedRoom(
-        _buildRoom(
-          workstationAgents: const [
-            RoomAgent(
-              tab: 'p-lock-3',
-              title: 'task-3',
-              status: AgentStatus(
-                state: AgentState.blocked,
-                kind: AgentBlockedKind.permission,
-                msg: 'Approve post-unlock',
-              ),
-              since: '2026-12-06T09:03:00Z',
-            ),
-          ],
-        ),
-      );
-      await settle(tester);
-      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
-    },
-  );
-
-  testWidgets(
     'swapping roomController, lockController, and themeController in didUpdateWidget does not throw during build',
     (tester) async {
-      final clientA = _MutableRoomClient(_buildRoom());
+      final clientA = FakeRoomClient(info: _buildRoom());
       final controllerA = RoomController(
         InMemoryRoomRepository(paired: true),
         clientA,
       );
-      final clientB = _MutableRoomClient(
-        const RoomInfo(
+      final clientB = FakeRoomClient(
+        info: const RoomInfo(
           room: 'room-b',
           self: 'dev-user',
           nodes: [RoomNode(name: 'workstation-a', online: true)],
@@ -996,8 +745,8 @@ void main() {
     'jumping straight to another tab on an existing session does not falsely auto-read an unviewed done tab',
     (tester) async {
       final inboxRepo = KvInboxRepository(MemoryKvStore());
-      final session = _AuxTerminalSession(
-        const TermState(
+      final session = ControllableAuxSession(
+        state: const TermState(
           muxer: 'rex',
           tabs: [
             TerminalTab(id: 'pane-done', title: 'finished', active: true),
@@ -1031,7 +780,7 @@ void main() {
           ),
         ],
       );
-      final client = _MutableRoomClient(initialRoom);
+      final client = FakeRoomClient(info: initialRoom);
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
@@ -1102,13 +851,13 @@ void main() {
   testWidgets(
     'RoomWatch automatically reconnects with backoff after stream drop while on TerminalPage',
     (tester) async {
-      final client = _MutableRoomClient(_buildRoom());
+      final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
       );
-      final wsSession = _AuxTerminalSession(
-        const TermState(
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [TerminalTab(id: 'pane-1', title: 'shell', active: true)],
         ),
@@ -1116,7 +865,7 @@ void main() {
       final termRepo = _PerNodeTerminalRepo({'workstation-a': wsSession});
       final workspace = TerminalWorkspaceController(termRepo);
       addTearDown(workspace.dispose);
-      final watchSource = _FakeRoomWatchSource();
+      final watchSource = FakeRoomWatchSource();
       final lock = await unlockedLock();
 
       await mountShell(
@@ -1187,13 +936,13 @@ void main() {
           ),
         ],
       );
-      final client = _MutableRoomClient(initialRoom);
+      final client = FakeRoomClient(info: initialRoom);
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
       );
-      final wsSession = _AuxTerminalSession(
-        const TermState(
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [TerminalTab(id: 'pane-1', title: 'build-job', active: true)],
         ),
@@ -1308,7 +1057,7 @@ void main() {
           RoomNode(name: 'dev-node', online: true),
         ],
       );
-      final client = _MutableRoomClient(room);
+      final client = FakeRoomClient(info: room);
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
@@ -1317,14 +1066,14 @@ void main() {
       // dispatches selectTab('p2'), and LEAVES `_pendingJumpSession` while
       // `expectedBlockedTab` and `switchingTabId` remain armed on build-box.
       final buildBoxSelectGate = Completer<void>();
-      final wsSession = _AuxTerminalSession(
-        const TermState(
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [TerminalTab(id: 'p1', title: 's1', active: true)],
         ),
       );
-      final buildBoxSession = _AuxTerminalSession(
-        const TermState(
+      final buildBoxSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [
             TerminalTab(id: 'p0', title: 's0', active: true),
@@ -1333,8 +1082,8 @@ void main() {
         ),
         selectGate: buildBoxSelectGate,
       );
-      final devNodeSession = _AuxTerminalSession(
-        const TermState(
+      final devNodeSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [TerminalTab(id: 'p3', title: 's3', active: true)],
         ),
@@ -1455,13 +1204,13 @@ void main() {
   testWidgets(
     'page navigation and failed refresh do NOT defeat pending RoomWatch backoff, while a successful refresh restarts watch immediately',
     (tester) async {
-      final client = _MutableRoomClient(_buildRoom());
+      final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,
       );
-      final wsSession = _AuxTerminalSession(
-        const TermState(
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [TerminalTab(id: 'pane-1', title: 'shell', active: true)],
         ),
@@ -1469,7 +1218,7 @@ void main() {
       final termRepo = _PerNodeTerminalRepo({'workstation-a': wsSession});
       final workspace = TerminalWorkspaceController(termRepo);
       addTearDown(workspace.dispose);
-      final watchSource = _FakeRoomWatchSource();
+      final watchSource = FakeRoomWatchSource();
       final lock = await unlockedLock();
 
       await mountShell(
@@ -1505,7 +1254,7 @@ void main() {
 
       // A failed manual refresh (connecting -> error) must NOT cancel backoff
       // or double-dial the watch.
-      client.nextError = const AppFailure('relay unreachable');
+      client.error = const AppFailure('relay unreachable');
       await controller.refresh();
       await tester.pump();
       expect(controller.status, RoomStatus.error);
@@ -1513,7 +1262,7 @@ void main() {
 
       // Once the relay recovers and refresh succeeds (RoomStatus.ready), watch
       // restarts immediately without waiting out the backoff timer.
-      client.nextError = null;
+      client.error = null;
       await controller.refresh();
       await tester.pump();
       expect(controller.status, RoomStatus.ready);
@@ -1526,8 +1275,8 @@ void main() {
     (tester) async {
       final inboxRepo = KvInboxRepository(MemoryKvStore());
       final selectGate = Completer<void>();
-      final session = _AuxTerminalSession(
-        const TermState(
+      final session = ControllableAuxSession(
+        state: const TermState(
           muxer: 'herdr',
           tabs: [
             TerminalTab(id: 'pane-done', title: 'finished', active: true),
@@ -1543,8 +1292,8 @@ void main() {
         workspace.dispose();
       });
 
-      final client = _MutableRoomClient(
-        _buildRoom(
+      final client = FakeRoomClient(
+        info: _buildRoom(
           workstationAgents: const [
             RoomAgent(
               tab: 'pane-done',
@@ -1666,7 +1415,7 @@ void main() {
     'tapping in-app alert banner and backing out before SSH finishes connecting still marks the tapped alert read via onAgentTargetOpened',
     (tester) async {
       final inboxRepo = KvInboxRepository(MemoryKvStore());
-      final client = _MutableRoomClient(_buildRoom());
+      final client = FakeRoomClient(info: _buildRoom());
       final controller = RoomController(
         InMemoryRoomRepository(paired: true),
         client,

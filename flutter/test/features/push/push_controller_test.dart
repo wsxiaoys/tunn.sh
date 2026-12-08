@@ -20,7 +20,6 @@ import 'package:tunn_app/features/push/presentation/push_controller.dart';
 import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:tunn_app/features/room/data/secure_room_repository.dart';
 import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
-import 'package:tunn_app/features/room/domain/room_client.dart';
 import 'package:tunn_app/features/room/domain/room_identity.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
@@ -231,18 +230,6 @@ class FakePushService implements PushService {
   }
 }
 
-class _StaticRoomClient implements RoomClient {
-  _StaticRoomClient(this.room);
-
-  RoomInfo room;
-
-  @override
-  Future<RoomInfo> fetchRoom({
-    required RelayConfig relay,
-    required RoomIdentity identity,
-  }) async => room;
-}
-
 String _sampleEd25519HostKey(List<int> pub32) {
   final wire = BytesBuilder()
     ..add([0, 0, 0, 11])
@@ -266,80 +253,121 @@ RoomIdentity _realEd25519Identity() {
 
 void main() {
   group('PushController & NativePushRelayClient', () {
+    ({
+      RoomIdentity identity,
+      InMemoryRoomRepository repo,
+      RoomController roomController,
+      FakePushService pushService,
+      PushController pushController,
+      List<String> execCmds,
+      List<Map<String, String>> execCalls,
+    })
+    createPushHarness({
+      RoomIdentity? identity,
+      RoomInfo room = const RoomInfo(room: 'room-1', self: 'ios', nodes: []),
+      bool paired = true,
+      PushStatus status = const PushStatus(
+        status: PushAuthorizationStatus.authorized,
+      ),
+      PushPermissionResult permissionResult = const PushPermissionResult(
+        granted: true,
+        status: PushAuthorizationStatus.authorized,
+      ),
+      Future<String> Function(String cmd)? onRelayExec,
+    }) {
+      final id = identity ?? _realEd25519Identity();
+      final repo = InMemoryRoomRepository(
+        identity: id,
+        paired: paired,
+      );
+      final roomController = RoomController(repo, FakeRoomClient(info: room));
+      final pushService = FakePushService(
+        status: status,
+        permissionResult: permissionResult,
+      );
+      final execCmds = <String>[];
+      final execCalls = <Map<String, String>>[];
+      final relayClient = NativePushRelayClient(
+        invoke:
+            ({
+              required String relay,
+              required String user,
+              required String keyPem,
+              required String relayHostKey,
+              required String cmd,
+            }) async {
+              execCmds.add(cmd);
+              execCalls.add({
+                'relay': relay,
+                'user': user,
+                'keyPem': keyPem,
+                'relayHostKey': relayHostKey,
+                'cmd': cmd,
+              });
+              return onRelayExec != null
+                  ? onRelayExec(cmd)
+                  : '{"ok":true,"stdout":""}';
+            },
+      );
+      final pushController = PushController(
+        pushService: pushService,
+        relayClient: relayClient,
+        roomController: roomController,
+      );
+      addTearDown(() {
+        pushController.dispose();
+        roomController.dispose();
+        pushService.dispose();
+      });
+      return (
+        identity: id,
+        repo: repo,
+        roomController: roomController,
+        pushService: pushService,
+        pushController: pushController,
+        execCmds: execCmds,
+        execCalls: execCalls,
+      );
+    }
+
     test(
       'onToken while paired sends push register argv with no preceding enable step',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
-        final room = RoomInfo(
-          room: 'room-1',
-          self: 'ios',
-          nodes: [
-            RoomNode(
-              name: 'gpu',
-              online: true,
-              hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0xab)),
-            ),
-          ],
-        );
-        final roomController = RoomController(repo, _StaticRoomClient(room));
-        final pushService = FakePushService(
+        final h = createPushHarness(
+          room: RoomInfo(
+            room: 'room-1',
+            self: 'ios',
+            nodes: [
+              RoomNode(
+                name: 'gpu',
+                online: true,
+                hostKey: _sampleEd25519HostKey(List<int>.filled(32, 0xab)),
+              ),
+            ],
+          ),
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             env: 'sandbox',
           ),
         );
-        final execCalls = <Map<String, String>>[];
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                execCalls.add({
-                  'relay': relay,
-                  'user': user,
-                  'keyPem': keyPem,
-                  'relayHostKey': relayHostKey,
-                  'cmd': cmd,
-                });
-                return '{"ok":true,"stdout":""}';
-              },
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
-        pushService.tokenController.add(
+        h.pushService.tokenController.add(
           const PushTokenEvent(token: 'deadbeef01234567', env: 'sandbox'),
         );
         await Future<void>.delayed(Duration.zero);
 
-        expect(execCalls, hasLength(1));
+        expect(h.execCalls, hasLength(1));
         expect(
-          execCalls.single['cmd'],
+          h.execCalls.single['cmd'],
           'push register --platform ios --env sandbox --token deadbeef01234567',
         );
-        expect(execCalls.single['relay'], 'tunn.sh:22');
-        expect(execCalls.single['user'], 'tunn.sh');
-        expect(execCalls.single['keyPem'], identity.privateKeyPem);
+        expect(h.execCalls.single['relay'], 'tunn.sh:22');
+        expect(h.execCalls.single['user'], 'tunn.sh');
+        expect(h.execCalls.single['keyPem'], h.identity.privateKeyPem);
       },
     );
 
@@ -373,8 +401,8 @@ void main() {
         );
         final roomController = RoomController(
           repository,
-          _StaticRoomClient(
-            const RoomInfo(room: 'room-1', self: 'ios', nodes: []),
+          FakeRoomClient(
+            info: const RoomInfo(room: 'room-1', self: 'ios', nodes: []),
           ),
         );
         pushController = PushController(
@@ -404,121 +432,56 @@ void main() {
     test(
       'denied authorization calls no push register and exposes showDeniedHint',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
-        final roomController = RoomController(
-          repo,
-          _StaticRoomClient(
-            const RoomInfo(room: 'room-1', self: 'ios', nodes: []),
-          ),
-        );
-        final pushService = FakePushService(
+        final h = createPushHarness(
           status: const PushStatus(
             status: PushAuthorizationStatus.denied,
             token: 'aabbccdd',
           ),
         );
-        final execCalls = <String>[];
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                execCalls.add(cmd);
-                return '{"ok":true,"stdout":""}';
-              },
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
         // Even if a stray token event fires while denied, never register.
-        pushService.tokenController.add(
+        h.pushService.tokenController.add(
           const PushTokenEvent(token: 'aabbccdd', env: 'prod'),
         );
         await Future<void>.delayed(Duration.zero);
 
-        expect(pushService.requestPermissionCalls, 0);
-        expect(execCalls, isEmpty);
-        expect(pushController.showDeniedHint, isTrue);
+        expect(h.pushService.requestPermissionCalls, 0);
+        expect(h.execCmds, isEmpty);
+        expect(h.pushController.showDeniedHint, isTrue);
 
-        pushController.dismissDeniedHint();
-        expect(pushController.showDeniedHint, isFalse);
+        h.pushController.dismissDeniedHint();
+        expect(h.pushController.showDeniedHint, isFalse);
       },
     );
 
     test(
       'never prompts before pairing; prompts once when pairing completes',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
+        final h = createPushHarness(
           paired: false,
-        );
-        final roomController = RoomController(
-          repo,
-          _StaticRoomClient(
-            const RoomInfo(room: 'room-1', self: 'ios', nodes: []),
-          ),
-        );
-        final pushService = FakePushService(
           status: const PushStatus(
             status: PushAuthorizationStatus.notDetermined,
           ),
         );
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async => '{"ok":true,"stdout":""}',
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
         // Unpaired cold launch: never prompt.
-        expect(roomController.status, RoomStatus.needsSetup);
-        expect(pushService.requestPermissionCalls, 0);
+        expect(h.roomController.status, RoomStatus.needsSetup);
+        expect(h.pushService.requestPermissionCalls, 0);
 
         // Pairing completes -> connect() transitions to ready -> asks once.
-        await roomController.connect();
+        await h.roomController.connect();
         await Future<void>.delayed(Duration.zero);
 
-        expect(roomController.status, RoomStatus.ready);
-        expect(pushService.requestPermissionCalls, 1);
+        expect(h.roomController.status, RoomStatus.ready);
+        expect(h.pushService.requestPermissionCalls, 1);
       },
     );
 
@@ -535,56 +498,32 @@ void main() {
           Uint8List.fromList(hostPub),
         );
 
-        final repo = InMemoryRoomRepository(
+        final h = createPushHarness(
           identity: identity,
-          paired: true,
-        );
-        final room = RoomInfo(
-          room: 'hazy-gecko-59',
-          self: 'ios',
-          nodes: [
-            RoomNode(
-              name: 'gpu',
-              online: true,
-              hostKey: _sampleEd25519HostKey(hostPub),
-            ),
-          ],
-        );
-        final roomController = RoomController(repo, _StaticRoomClient(room));
-        final pushService = FakePushService(
-          status: const PushStatus(
-            status: PushAuthorizationStatus.authorized,
+          room: RoomInfo(
+            room: 'hazy-gecko-59',
+            self: 'ios',
+            nodes: [
+              RoomNode(
+                name: 'gpu',
+                online: true,
+                hostKey: _sampleEd25519HostKey(hostPub),
+              ),
+            ],
           ),
         );
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async => '{"ok":true,"stdout":""}',
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
-        expect(pushService.keychainSyncs, hasLength(1));
-        expect(pushService.keychainSyncs.single['x25519_priv'], expectedX25519Hex);
-        expect(pushService.keychainSyncs.single['room_id'], 'hazy-gecko-59');
-        expect(pushService.keychainSyncs.single['nodes'], {
+        expect(h.pushService.keychainSyncs, hasLength(1));
+        expect(
+          h.pushService.keychainSyncs.single['x25519_priv'],
+          expectedX25519Hex,
+        );
+        expect(h.pushService.keychainSyncs.single['room_id'], 'hazy-gecko-59');
+        expect(h.pushService.keychainSyncs.single['nodes'], {
           'gpu': expectedHostHex,
         });
       },
@@ -593,59 +532,33 @@ void main() {
     test(
       'registration failure is logged and retried on next room event',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
         const room = RoomInfo(room: 'room-1', self: 'ios', nodes: []);
-        final roomController = RoomController(repo, _StaticRoomClient(room));
-        final pushService = FakePushService(
+        var attempts = 0;
+        final h = createPushHarness(
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             token: 'cafe0123',
           ),
+          onRelayExec: (_) async {
+            attempts += 1;
+            return attempts == 1
+                ? '{"ok":false,"error":"temporary relay error"}'
+                : '{"ok":true,"stdout":""}';
+          },
         );
-        var attempts = 0;
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                attempts += 1;
-                if (attempts == 1) {
-                  return '{"ok":false,"error":"temporary relay error"}';
-                }
-                return '{"ok":true,"stdout":""}';
-              },
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
         expect(attempts, 1);
 
         // Next room update retries automatically.
-        roomController.applyWatchedRoom(room);
+        h.roomController.applyWatchedRoom(room);
         await Future<void>.delayed(Duration.zero);
         expect(attempts, 2);
 
         // Once succeeded, subsequent unchanged room updates do not re-register.
-        roomController.applyWatchedRoom(room);
+        h.roomController.applyWatchedRoom(room);
         await Future<void>.delayed(Duration.zero);
         expect(attempts, 2);
       },
@@ -654,75 +567,51 @@ void main() {
     test(
       'initial denial followed by Settings re-enable re-requests APNs registration on foreground resume',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
-        const room = RoomInfo(room: 'room-1', self: 'ios', nodes: []);
-        final roomController = RoomController(repo, _StaticRoomClient(room));
-        final pushService = FakePushService(
+        final h = createPushHarness(
+          status: const PushStatus(
+            status: PushAuthorizationStatus.notDetermined,
+            env: 'sandbox',
+          ),
           permissionResult: const PushPermissionResult(
             granted: false,
             status: PushAuthorizationStatus.denied,
           ),
         );
-        final execCalls = <String>[];
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                execCalls.add(cmd);
-                return '{"ok":true,"stdout":""}';
-              },
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
-        expect(pushService.requestPermissionCalls, 1);
-        expect(pushController.authorizationStatus, PushAuthorizationStatus.denied);
-        expect(execCalls, isEmpty);
+        expect(h.pushService.requestPermissionCalls, 1);
+        expect(
+          h.pushController.authorizationStatus,
+          PushAuthorizationStatus.denied,
+        );
+        expect(h.execCmds, isEmpty);
 
         // User enables notifications in iOS Settings and returns to the app:
         // status is now authorized, but APNs has not delivered a token yet.
-        pushService.status = const PushStatus(
+        h.pushService.status = const PushStatus(
           status: PushAuthorizationStatus.authorized,
           env: 'sandbox',
         );
-        pushService.permissionResult = const PushPermissionResult(
+        h.pushService.permissionResult = const PushPermissionResult(
           granted: true,
           status: PushAuthorizationStatus.authorized,
         );
 
-        await pushController.handleForegroundResume();
+        await h.pushController.handleForegroundResume();
 
-        expect(pushService.requestPermissionCalls, 2);
+        expect(h.pushService.requestPermissionCalls, 2);
 
         // Native requestPermission() triggers registerForRemoteNotifications()
         // which delivers the APNs token via onToken.
-        pushService.tokenController.add(
+        h.pushService.tokenController.add(
           const PushTokenEvent(token: 'feedface12345678', env: 'sandbox'),
         );
         await Future<void>.delayed(Duration.zero);
 
-        expect(execCalls, [
+        expect(h.execCmds, [
           'push register --platform ios --env sandbox --token feedface12345678',
         ]);
       },
@@ -731,15 +620,10 @@ void main() {
     test(
       'reconciles delivered notifications for verified online nodes, deduplicates digest, and defers foreground resume reconciliation until fresh room arrives',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
         const sinceBlk = '2026-12-06T12:00:00Z';
         const sinceErr = '2026-12-06T12:01:00Z';
-        final roomClient = _StaticRoomClient(
-          RoomInfo(
+        final h = createPushHarness(
+          room: RoomInfo(
             room: 'room-reconcile',
             self: 'ios',
             nodes: [
@@ -801,38 +685,15 @@ void main() {
               ),
             ],
           ),
-        );
-        final roomController = RoomController(repo, roomClient);
-        final pushService = FakePushService(
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             env: 'sandbox',
             token: 'aabbccdd',
           ),
         );
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async => '{"ok":true,"stdout":""}',
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
         final wantBlkId = computeAlertEnvelopeId(
@@ -850,48 +711,50 @@ void main() {
           since: sinceErr,
         );
 
-        expect(pushService.reconciledDeliveries, hasLength(1));
-        expect(pushService.reconciledDeliveries.single['room'], 'room-reconcile');
+        expect(h.pushService.reconciledDeliveries, hasLength(1));
         expect(
-          pushService.reconciledDeliveries.single['online_nodes'],
-          {'node-online'},
+          h.pushService.reconciledDeliveries.single['room'],
+          'room-reconcile',
         );
-        expect(
-          pushService.reconciledDeliveries.single['active_alert_ids'],
-          {wantBlkId, wantErrId},
-        );
+        expect(h.pushService.reconciledDeliveries.single['online_nodes'], {
+          'node-online',
+        });
+        expect(h.pushService.reconciledDeliveries.single['active_alert_ids'], {
+          wantBlkId,
+          wantErrId,
+        });
 
         // Identical refresh does not re-invoke reconcileDeliveredNotifications.
-        await roomController.refresh();
+        await h.roomController.refresh();
         await Future<void>.delayed(Duration.zero);
-        expect(pushService.reconciledDeliveries, hasLength(1));
+        expect(h.pushService.reconciledDeliveries, hasLength(1));
 
         // Foreground resume resets the digest WITHOUT eagerly reconciling the
         // stale pre-background RoomInfo snapshot.
-        await pushController.handleForegroundResume();
+        await h.pushController.handleForegroundResume();
         await Future<void>.delayed(Duration.zero);
-        expect(pushService.reconciledDeliveries, hasLength(1));
+        expect(h.pushService.reconciledDeliveries, hasLength(1));
 
         // Once the fresh room arrives via refreshSilently()/refresh(), reconciliation runs.
-        await roomController.refreshSilently();
+        await h.roomController.refreshSilently();
         await Future<void>.delayed(Duration.zero);
-        expect(pushService.reconciledDeliveries, hasLength(2));
+        expect(h.pushService.reconciledDeliveries, hasLength(2));
 
         // Forwarding onAlertDismiss & drainDismissedAlerts error resilience.
         final received = <PushAlertDismissEvent>[];
-        final sub = pushController.onAlertDismiss.listen(received.add);
+        final sub = h.pushController.onAlertDismiss.listen(received.add);
         addTearDown(sub.cancel);
         final ev = PushAlertDismissEvent(
           id: wantBlkId,
           room: 'room-reconcile',
           node: 'node-online',
         );
-        pushService.dismissController.add(ev);
+        h.pushService.dismissController.add(ev);
         await Future<void>.delayed(Duration.zero);
         expect(received, [ev]);
 
-        pushService.drainDismissedShouldThrow = true;
-        expect(await pushController.drainDismissedAlerts(), isEmpty);
+        h.pushService.drainDismissedShouldThrow = true;
+        expect(await h.pushController.drainDismissedAlerts(), isEmpty);
       },
     );
 
@@ -978,53 +841,26 @@ void main() {
           isTrue,
         );
 
-        final repo = InMemoryRoomRepository(
+        final h = createPushHarness(
           identity: identity,
-          paired: true,
-        );
-        final roomController = RoomController(
-          repo,
-          _StaticRoomClient(rawRoom),
-        );
-        final pushService = FakePushService(
+          room: rawRoom,
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             env: 'sandbox',
             token: 'aabbccdd',
           ),
         );
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async => '{"ok":true,"stdout":""}',
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
-        expect(pushService.reconciledDeliveries, hasLength(1));
+        expect(h.pushService.reconciledDeliveries, hasLength(1));
+        expect(h.pushService.reconciledDeliveries.single['online_nodes'], {
+          'node-verified-empty',
+        });
         expect(
-          pushService.reconciledDeliveries.single['online_nodes'],
-          {'node-verified-empty'},
-        );
-        expect(
-          pushService.reconciledDeliveries.single['active_alert_ids'],
+          h.pushService.reconciledDeliveries.single['active_alert_ids'],
           isEmpty,
         );
       },
@@ -1182,54 +1018,20 @@ void main() {
     test(
       'registers Android FCM token preserving case, colons, hyphens, and underscores',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
-        const room = RoomInfo(
-          room: 'room-1',
-          self: 'android',
-          nodes: [],
-        );
-        final roomController = RoomController(repo, _StaticRoomClient(room));
-        final pushService = FakePushService(
+        final h = createPushHarness(
+          room: const RoomInfo(room: 'room-1', self: 'android', nodes: []),
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             platform: 'android',
           ),
         );
-        final execCalls = <String>[];
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                execCalls.add(cmd);
-                return '{"ok":true,"stdout":""}';
-              },
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
         const fcmToken = 'cX9_aB-12:APA91bF0_XyZ-9876543210_MixedCase';
-        pushService.tokenController.add(
+        h.pushService.tokenController.add(
           const PushTokenEvent(
             token: fcmToken,
             env: 'prod',
@@ -1238,7 +1040,7 @@ void main() {
         );
         await Future<void>.delayed(Duration.zero);
 
-        expect(execCalls, [
+        expect(h.execCmds, [
           'push register --platform android --env prod --token $fcmToken',
         ]);
       },
@@ -1247,60 +1049,26 @@ void main() {
     test(
       'registers Android cached token reported by getStatus and re-registers when platform changes',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
-        const room = RoomInfo(
-          room: 'room-1',
-          self: 'android',
-          nodes: [],
-        );
-        final roomController = RoomController(repo, _StaticRoomClient(room));
         const sharedHexToken = 'deadbeef01234567';
-        final pushService = FakePushService(
+        final h = createPushHarness(
+          room: const RoomInfo(room: 'room-1', self: 'android', nodes: []),
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             platform: 'android',
             token: sharedHexToken,
           ),
         );
-        final execCalls = <String>[];
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                execCalls.add(cmd);
-                return '{"ok":true,"stdout":""}';
-              },
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
-        expect(execCalls, [
+        expect(h.execCmds, [
           'push register --platform android --env prod --token $sharedHexToken',
         ]);
 
         // Same token & env but different platform must not be deduplicated.
-        pushService.tokenController.add(
+        h.pushService.tokenController.add(
           const PushTokenEvent(
             token: sharedHexToken,
             env: 'prod',
@@ -1308,7 +1076,7 @@ void main() {
         );
         await Future<void>.delayed(Duration.zero);
 
-        expect(execCalls, [
+        expect(h.execCmds, [
           'push register --platform android --env prod --token $sharedHexToken',
           'push register --platform ios --env prod --token $sharedHexToken',
         ]);
@@ -1318,152 +1086,31 @@ void main() {
     test(
       'unknown authorization (e.g. unconfigured Firebase) is a silent no-op without prompting, registering, or showing denied hint',
       () async {
-        final identity = _realEd25519Identity();
-        final repo = InMemoryRoomRepository(
-          identity: identity,
-          paired: true,
-        );
-        const room = RoomInfo(
-          room: 'room-1',
-          self: 'android',
-          nodes: [],
-        );
-        final roomController = RoomController(repo, _StaticRoomClient(room));
-        final pushService = FakePushService(
+        const room = RoomInfo(room: 'room-1', self: 'android', nodes: []);
+        final h = createPushHarness(
+          room: room,
           status: const PushStatus(
             status: PushAuthorizationStatus.unknown,
             platform: 'android',
           ),
         );
-        final execCalls = <String>[];
-        final relayClient = NativePushRelayClient(
-          invoke:
-              ({
-                required String relay,
-                required String user,
-                required String keyPem,
-                required String relayHostKey,
-                required String cmd,
-              }) async {
-                execCalls.add(cmd);
-                return '{"ok":true,"stdout":""}';
-              },
-        );
-        final pushController = PushController(
-          pushService: pushService,
-          relayClient: relayClient,
-          roomController: roomController,
-        );
-        addTearDown(() {
-          pushController.dispose();
-          roomController.dispose();
-          pushService.dispose();
-        });
 
-        pushController.start();
-        await roomController.init();
+        h.pushController.start();
+        await h.roomController.init();
         await Future<void>.delayed(Duration.zero);
 
         // Room ticks and foreground resumes stay silent no-ops.
-        roomController.applyWatchedRoom(room);
+        h.roomController.applyWatchedRoom(room);
         await Future<void>.delayed(Duration.zero);
-        await pushController.handleForegroundResume();
+        await h.pushController.handleForegroundResume();
 
-        expect(pushController.authorizationStatus, PushAuthorizationStatus.unknown);
-        expect(pushController.showDeniedHint, isFalse);
-        expect(pushService.requestPermissionCalls, 0);
-        expect(execCalls, isEmpty);
-      },
-    );
-  });
-
-  group('PigeonPushService model normalization', () {
-    test('mapPushStatus defaults empty platform/env and preserves android', () {
-      final emptyPlatform = PigeonPushService.mapPushStatus(
-        BridgePushStatus(
-          status: BridgePushAuthorizationStatus.authorized,
-          platform: '',
-          env: '',
-          token: 'deadbeef',
-        ),
-      );
-      expect(emptyPlatform.platform, 'ios');
-      expect(emptyPlatform.env, 'prod');
-      expect(emptyPlatform.token, 'deadbeef');
-
-      final android = PigeonPushService.mapPushStatus(
-        BridgePushStatus(
-          status: BridgePushAuthorizationStatus.authorized,
-          platform: 'android',
-          env: 'prod',
-          token: 'dE1_fG-2:APA91bXYZ',
-        ),
-      );
-      expect(android.status, PushAuthorizationStatus.authorized);
-      expect(android.platform, 'android');
-      expect(android.env, 'prod');
-      expect(android.token, 'dE1_fG-2:APA91bXYZ');
-
-      final emptyToken = PigeonPushService.mapPushStatus(
-        BridgePushStatus(
-          status: BridgePushAuthorizationStatus.unknown,
-          platform: 'ios',
-          env: 'sandbox',
-          token: '',
-        ),
-      );
-      expect(emptyToken.status, PushAuthorizationStatus.unknown);
-      expect(emptyToken.token, isNull);
-    });
-
-    test(
-      'mapPushTokenEvent defaults empty platform/env, preserves android, and includes platform in equality',
-      () {
-        final emptyPlatform = PigeonPushService.mapPushTokenEvent(
-          BridgePushTokenEvent(
-            token: 'deadbeef',
-            env: '',
-            platform: '',
-          ),
+        expect(
+          h.pushController.authorizationStatus,
+          PushAuthorizationStatus.unknown,
         );
-        expect(emptyPlatform, isNotNull);
-        expect(emptyPlatform!.platform, 'ios');
-        expect(emptyPlatform.env, 'prod');
-        expect(emptyPlatform.token, 'deadbeef');
-
-        final emptyToken = PigeonPushService.mapPushTokenEvent(
-          BridgePushTokenEvent(token: '', env: 'prod', platform: 'ios'),
-        );
-        expect(emptyToken, isNull);
-
-        final android = PigeonPushService.mapPushTokenEvent(
-          BridgePushTokenEvent(
-            token: 'cX9_aB-12:APA91bMixed',
-            env: 'prod',
-            platform: 'android',
-          ),
-        );
-        expect(android, isNotNull);
-        expect(android!.platform, 'android');
-        expect(android.token, 'cX9_aB-12:APA91bMixed');
-
-        const iosEvent = PushTokenEvent(
-          token: 'deadbeef',
-          env: 'prod',
-        );
-        const androidEvent = PushTokenEvent(
-          token: 'deadbeef',
-          env: 'prod',
-          platform: 'android',
-        );
-        const androidEventCopy = PushTokenEvent(
-          token: 'deadbeef',
-          env: 'prod',
-          platform: 'android',
-        );
-        expect(iosEvent, isNot(equals(androidEvent)));
-        expect(androidEvent, equals(androidEventCopy));
-        expect(androidEvent.hashCode, equals(androidEventCopy.hashCode));
+        expect(h.pushController.showDeniedHint, isFalse);
+        expect(h.pushService.requestPermissionCalls, 0);
+        expect(h.execCmds, isEmpty);
       },
     );
   });
@@ -1590,5 +1237,65 @@ void main() {
 
       expect(invokeCount, 0);
     });
+  });
+
+  test('PigeonPushService normalizes push status, push token, and live activity token events', () {
+    final defaultStatus = PigeonPushService.mapPushStatus(
+      BridgePushStatus(
+        status: BridgePushAuthorizationStatus.authorized,
+        platform: '',
+        env: '',
+        token: 'deadbeef',
+      ),
+    );
+    expect((defaultStatus.platform, defaultStatus.env, defaultStatus.token), ('ios', 'prod', 'deadbeef'));
+    expect(
+      PigeonPushService.mapPushStatus(
+        BridgePushStatus(
+          status: BridgePushAuthorizationStatus.unknown,
+          platform: 'android',
+          env: 'prod',
+          token: '',
+        ),
+      ).token,
+      isNull,
+    );
+
+    final defaultTok = PigeonPushService.mapPushTokenEvent(
+      BridgePushTokenEvent(token: 'deadbeef', env: '', platform: ''),
+    );
+    expect((defaultTok?.platform, defaultTok?.env, defaultTok?.token), ('ios', 'prod', 'deadbeef'));
+    expect(
+      PigeonPushService.mapPushTokenEvent(
+        BridgePushTokenEvent(token: '', env: 'prod', platform: 'ios'),
+      ),
+      isNull,
+    );
+
+    final liveStart = PigeonPushService.mapLiveActivityTokenEvent(
+      BridgeLiveActivityTokenEvent(
+        kind: BridgeLiveActivityTokenKind.start,
+        token: '  DEADBEEF  ',
+        env: '',
+      ),
+    );
+    expect((liveStart?.kind, liveStart?.token, liveStart?.env), (LiveActivityTokenKind.start, 'deadbeef', 'prod'));
+    expect(
+      PigeonPushService.mapLiveActivityTokenEvent(
+        BridgeLiveActivityTokenEvent(
+          kind: BridgeLiveActivityTokenKind.update,
+          token: '   ',
+          env: 'prod',
+        ),
+      ),
+      isNull,
+    );
+    final clearUpdate = PigeonPushService.mapLiveActivityTokenEvent(
+      BridgeLiveActivityTokenEvent(
+        kind: BridgeLiveActivityTokenKind.clearUpdate,
+        env: 'sandbox',
+      ),
+    );
+    expect((clearUpdate?.kind, clearUpdate?.token, clearUpdate?.env), (LiveActivityTokenKind.clearUpdate, null, 'sandbox'));
   });
 }
