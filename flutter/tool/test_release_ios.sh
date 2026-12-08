@@ -727,11 +727,21 @@ if run_gate "$exports_all" > "$work/gate-no-exportgo.out" 2>&1; then
 else
 	ok "missing cmd/libtunn/export.go exits non-zero"
 fi
+if grep -q "missing (cannot determine expected FFI exports)" "$work/gate-no-exportgo.out"; then
+	ok "missing cmd/libtunn/export.go reports the expected error"
+else
+	bad "missing cmd/libtunn/export.go failed with unexpected output"
+fi
 printf 'package main\n' > "$gate/cmd/libtunn/export.go"
 if run_gate "$exports_all" > "$work/gate-empty-exportgo.out" 2>&1; then
 	bad "cmd/libtunn/export.go with no //export still exited 0"
 else
 	ok "cmd/libtunn/export.go with no //export exits non-zero"
+fi
+if grep -q "no //export symbols found" "$work/gate-empty-exportgo.out"; then
+	ok "cmd/libtunn/export.go with no //export reports the expected error"
+else
+	bad "cmd/libtunn/export.go with no //export failed with unexpected output"
 fi
 cp "$repo/cmd/libtunn/export.go" "$gate/cmd/libtunn/export.go"
 

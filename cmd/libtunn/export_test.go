@@ -1120,7 +1120,6 @@ func TestFFIExportsSSOT(t *testing.T) {
 			"tunn_socks_library.dart": true,
 			"tunn_dylib_loader.dart":  true,
 		}
-		lookupRe := regexp.MustCompile(`lookup(?:Function)?\s*<[^>]+>\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]`)
 		anyLookupRe := regexp.MustCompile(`\blookup(?:Function\b|\s*<)`)
 
 		entries, err := os.ReadDir(nativeDir)
@@ -1149,12 +1148,11 @@ func TestFFIExportsSSOT(t *testing.T) {
 				continue
 			}
 			seenFiles[name] = true
-			matches := lookupRe.FindAllStringSubmatch(stripped, -1)
-			if len(matches) == 0 {
+			syms := extractDartFFILookups(stripped)
+			if len(syms) == 0 {
 				t.Errorf("%s: expected at least one FFI symbol lookup, found 0", path)
 			}
-			for _, m := range matches {
-				sym := m[1]
+			for _, sym := range syms {
 				if prevFile, dup := seenSyms[sym]; dup {
 					t.Errorf("duplicate Dart FFI lookup for %q in %s (already bound in %s)", sym, name, prevFile)
 					continue
@@ -1379,6 +1377,35 @@ func stripDartComments(src string) string {
 
 func isDartIdentChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+// extractDartFFILookups scans comment-stripped Dart source for
+// `lookup<...>('sym')` and `lookupFunction<...>('sym')` calls, supporting
+// nested generic type arguments (e.g. NativeFunction<Void Function(...)>).
+func extractDartFFILookups(src string) []string {
+	startRe := regexp.MustCompile(`\blookup(?:Function)?\s*<`)
+	symRe := regexp.MustCompile(`^\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)(['"])`)
+	var syms []string
+	for _, loc := range startRe.FindAllStringIndex(src, -1) {
+		i := loc[1] // byte right after '<'
+		depth := 1
+		for i < len(src) && depth > 0 {
+			switch src[i] {
+			case '<':
+				depth++
+			case '>':
+				depth--
+			}
+			i++
+		}
+		if depth != 0 {
+			continue
+		}
+		if m := symRe.FindStringSubmatch(src[i:]); m != nil && m[1] == m[3] {
+			syms = append(syms, m[2])
+		}
+	}
+	return syms
 }
 
 func copyDartString(b *strings.Builder, src string, i int, quote byte, triple, raw bool) int {
