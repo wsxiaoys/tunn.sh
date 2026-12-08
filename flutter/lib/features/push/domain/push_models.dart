@@ -18,23 +18,6 @@ enum PushAuthorizationStatus {
       this == PushAuthorizationStatus.authorized ||
       this == PushAuthorizationStatus.provisional ||
       this == PushAuthorizationStatus.ephemeral;
-
-  static PushAuthorizationStatus fromWire(Object? raw) {
-    switch (raw) {
-      case 'notDetermined':
-        return PushAuthorizationStatus.notDetermined;
-      case 'denied':
-        return PushAuthorizationStatus.denied;
-      case 'authorized':
-        return PushAuthorizationStatus.authorized;
-      case 'provisional':
-        return PushAuthorizationStatus.provisional;
-      case 'ephemeral':
-        return PushAuthorizationStatus.ephemeral;
-      default:
-        return PushAuthorizationStatus.unknown;
-    }
-  }
 }
 
 /// Snapshot returned by `sh.tunn/push` `getStatus()`.
@@ -60,26 +43,6 @@ class PushStatus {
   /// Cached push device token (lowercase hex APNs token on iOS, or FCM
   /// registration token on Android), or null if not yet registered.
   final String? token;
-
-  factory PushStatus.fromWire(Object? raw) {
-    if (raw is! Map) {
-      return const PushStatus(status: PushAuthorizationStatus.unknown);
-    }
-    final status = PushAuthorizationStatus.fromWire(raw['status']);
-    final rawPlatform = raw['platform'];
-    final platform =
-        rawPlatform is String && rawPlatform.isNotEmpty ? rawPlatform : 'ios';
-    final rawEnv = raw['env'];
-    final env = rawEnv is String && rawEnv.isNotEmpty ? rawEnv : 'prod';
-    final rawToken = raw['token'];
-    final token = rawToken is String && rawToken.isNotEmpty ? rawToken : null;
-    return PushStatus(
-      status: status,
-      platform: platform,
-      env: env,
-      token: token,
-    );
-  }
 }
 
 /// Result returned by `sh.tunn/push` `requestPermission()`.
@@ -92,19 +55,6 @@ class PushPermissionResult {
 
   final bool granted;
   final PushAuthorizationStatus status;
-
-  factory PushPermissionResult.fromWire(Object? raw) {
-    if (raw is! Map) {
-      return const PushPermissionResult(
-        granted: false,
-        status: PushAuthorizationStatus.unknown,
-      );
-    }
-    return PushPermissionResult(
-      granted: raw['granted'] == true,
-      status: PushAuthorizationStatus.fromWire(raw['status']),
-    );
-  }
 }
 
 /// Push device token delivery from `sh.tunn/push` `onToken` (APNs on iOS, FCM
@@ -120,22 +70,6 @@ class PushTokenEvent {
   final String token;
   final String env;
   final String platform;
-
-  static PushTokenEvent? fromWire(Object? raw) {
-    if (raw is! Map) return null;
-    final token = raw['token'];
-    final env = raw['env'];
-    final platform = raw['platform'];
-    if (token is! String || token.isEmpty) return null;
-    final resolvedEnv = env is String && env.isNotEmpty ? env : 'prod';
-    final resolvedPlatform =
-        platform is String && platform.isNotEmpty ? platform : 'ios';
-    return PushTokenEvent(
-      token: token,
-      env: resolvedEnv,
-      platform: resolvedPlatform,
-    );
-  }
 
   @override
   bool operator ==(Object other) =>
@@ -177,27 +111,6 @@ class PushTapPayload {
   bool get hasTerminalTarget =>
       node != null && node!.isNotEmpty && tab != null && tab!.isNotEmpty;
 
-  static PushTapPayload? fromWire(Object? raw) {
-    if (raw is! Map) return null;
-    String? str(String key) {
-      final v = raw[key];
-      return v is String && v.isNotEmpty ? v : null;
-    }
-
-    final rawSnippet = raw['snippet'];
-    final trimmedSnippet = rawSnippet is String ? rawSnippet.trim() : '';
-
-    return PushTapPayload(
-      node: str('node'),
-      tab: str('tab'),
-      state: str('state'),
-      since: raw['since'] is String ? raw['since'] as String : null,
-      snippet: trimmedSnippet.isEmpty ? null : trimmedSnippet,
-      room: str('room'),
-      id: str('id'),
-    );
-  }
-
   @override
   bool operator ==(Object other) =>
       other is PushTapPayload &&
@@ -228,31 +141,6 @@ class PushAlertDismissEvent {
   final String room;
   final String node;
   final DateTime? dismissedAt;
-
-  static PushAlertDismissEvent? fromWire(Object? raw) {
-    if (raw is! Map) return null;
-    String str(String key) {
-      final v = raw[key];
-      return v is String ? v.trim() : '';
-    }
-
-    final id = str('id');
-    final room = str('room');
-    final node = str('node');
-    if (id.isEmpty || room.isEmpty || node.isEmpty) {
-      return null;
-    }
-    final rawDismissedAt = str('dismissed_at');
-    final dismissedAt = rawDismissedAt.isEmpty
-        ? null
-        : DateTime.tryParse(rawDismissedAt)?.toUtc();
-    return PushAlertDismissEvent(
-      id: id,
-      room: room,
-      node: node,
-      dismissedAt: dismissedAt,
-    );
-  }
 
   @override
   bool operator ==(Object other) =>
@@ -322,13 +210,6 @@ class LiveActivityCounts {
     );
   }
 
-  Map<String, int> toWire() => <String, int>{
-    'working': working,
-    'blocked': blocked,
-    'error': error,
-    'done': done,
-  };
-
   @override
   bool operator ==(Object other) =>
       other is LiveActivityCounts &&
@@ -347,26 +228,9 @@ class LiveActivityCounts {
 }
 
 /// Kind of Live Activity token event delivered by iOS ActivityKit.
-enum LiveActivityTokenKind {
-  start,
-  update,
-  clearUpdate;
+enum LiveActivityTokenKind { start, update, clearUpdate }
 
-  static LiveActivityTokenKind? fromWire(Object? raw) {
-    switch (raw) {
-      case 'start':
-        return LiveActivityTokenKind.start;
-      case 'update':
-        return LiveActivityTokenKind.update;
-      case 'clear_update':
-        return LiveActivityTokenKind.clearUpdate;
-      default:
-        return null;
-    }
-  }
-}
-
-/// Live Activity push token event delivered by `sh.tunn/push`
+/// Live Activity push token event delivered by `TunnPushFlutterApi`
 /// `onLiveActivityToken`.
 @immutable
 class LiveActivityTokenEvent {
@@ -384,24 +248,6 @@ class LiveActivityTokenEvent {
 
   /// APNs environment (`"sandbox"` or `"prod"`).
   final String env;
-
-  static LiveActivityTokenEvent? fromWire(Object? raw) {
-    if (raw is! Map) return null;
-    final kind = LiveActivityTokenKind.fromWire(raw['kind']);
-    if (kind == null) return null;
-    final rawEnv = raw['env'];
-    final env = rawEnv is String && rawEnv.isNotEmpty ? rawEnv : 'prod';
-    if (kind == LiveActivityTokenKind.clearUpdate) {
-      return LiveActivityTokenEvent(kind: kind, env: env);
-    }
-    final rawToken = raw['token'];
-    if (rawToken is! String || rawToken.trim().isEmpty) return null;
-    return LiveActivityTokenEvent(
-      kind: kind,
-      token: rawToken.trim().toLowerCase(),
-      env: env,
-    );
-  }
 
   @override
   bool operator ==(Object other) =>

@@ -2,8 +2,8 @@ import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 
 /// Platform bridge for push registration (iOS APNs and Android FCM),
-/// encrypted-alert key sync, and notification tap routing over the
-/// `sh.tunn/push` MethodChannel.
+/// encrypted-alert key sync, and notification tap routing via Pigeon
+/// (`TunnPushHostApi` / `TunnPushFlutterApi`).
 ///
 /// Abstracted behind an interface so unit and widget tests run without platform
 /// channels.

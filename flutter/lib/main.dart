@@ -21,7 +21,7 @@ import 'package:conduit/features/app_lock/presentation/lock_page.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/push/data/method_channel_push_service.dart';
+import 'package:conduit/features/push/data/pigeon_push_service.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
 import 'package:conduit/features/push/presentation/live_activity_controller.dart';
 import 'package:conduit/features/push/presentation/push_controller.dart';
@@ -116,7 +116,7 @@ void main() {
     NativeRoomClient(),
     pairingClient: SocketPairingClient(),
   );
-  final pushService = MethodChannelPushService();
+  final pushService = PigeonPushService();
   final pushRelayClient = NativePushRelayClient();
   pushController = PushController(
     pushService: pushService,

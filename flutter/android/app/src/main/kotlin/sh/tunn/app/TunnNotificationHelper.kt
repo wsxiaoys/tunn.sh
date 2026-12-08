@@ -320,10 +320,10 @@ object TunnNotificationHelper {
     }
 
     /**
-     * Extracts the Dart `PushTapPayload` wire map from a notification launch
-     * or `onNewIntent` [Intent], returning `null` for non-notification intents.
+     * Extracts the typed [BridgePushTapPayload] from a notification launch or
+     * `onNewIntent` [Intent], returning `null` for non-notification intents.
      */
-    fun extractTapPayload(intent: Intent?): Map<String, Any>? {
+    fun extractTapPayload(intent: Intent?): BridgePushTapPayload? {
         if (intent == null || !intent.getBooleanExtra(EXTRA_FROM_NOTIFICATION, false)) {
             return null
         }
@@ -331,33 +331,32 @@ object TunnNotificationHelper {
         val targetNode = intent.getStringExtra(EXTRA_TARGET_NODE)?.takeIf { it.isNotEmpty() }
         val targetTab = intent.getStringExtra(EXTRA_TARGET_TAB)?.takeIf { it.isNotEmpty() }
         if (targetNode != null && targetTab != null) {
-            val map = LinkedHashMap<String, Any>(6)
-            intent.getStringExtra(EXTRA_TARGET_ID)?.takeIf { it.isNotEmpty() }?.let {
-                map["id"] = it
-            }
-            map["node"] = targetNode
-            map["tab"] = targetTab
-            intent.getStringExtra(EXTRA_TARGET_STATE)?.takeIf { it.isNotEmpty() }?.let {
-                map["state"] = it
-            }
-            map["since"] = intent.getStringExtra(EXTRA_TARGET_SINCE) ?: ""
-            intent.getStringExtra(EXTRA_TARGET_SNIPPET)?.takeIf { it.isNotEmpty() }?.let {
-                map["snippet"] = it
-            }
-            return map
+            return BridgePushTapPayload(
+                node = targetNode,
+                tab = targetTab,
+                state = intent.getStringExtra(EXTRA_TARGET_STATE)?.takeIf { it.isNotEmpty() },
+                since = intent.getStringExtra(EXTRA_TARGET_SINCE) ?: "",
+                snippet = intent.getStringExtra(EXTRA_TARGET_SNIPPET)?.takeIf { it.isNotEmpty() },
+                room = null,
+                id = intent.getStringExtra(EXTRA_TARGET_ID)?.takeIf { it.isNotEmpty() },
+            )
         }
 
-        val fallback = LinkedHashMap<String, Any>(3)
-        intent.getStringExtra(EXTRA_FALLBACK_ROOM)?.takeIf { it.isNotEmpty() }?.let {
-            fallback["room"] = it
+        val room = intent.getStringExtra(EXTRA_FALLBACK_ROOM)?.takeIf { it.isNotEmpty() }
+        val node = intent.getStringExtra(EXTRA_FALLBACK_NODE)?.takeIf { it.isNotEmpty() }
+        val id = intent.getStringExtra(EXTRA_FALLBACK_ID)?.takeIf { it.isNotEmpty() }
+        if (room == null && node == null && id == null) {
+            return null
         }
-        intent.getStringExtra(EXTRA_FALLBACK_NODE)?.takeIf { it.isNotEmpty() }?.let {
-            fallback["node"] = it
-        }
-        intent.getStringExtra(EXTRA_FALLBACK_ID)?.takeIf { it.isNotEmpty() }?.let {
-            fallback["id"] = it
-        }
-        return if (fallback.isEmpty()) null else fallback
+        return BridgePushTapPayload(
+            node = node,
+            tab = null,
+            state = null,
+            since = null,
+            snippet = null,
+            room = room,
+            id = id,
+        )
     }
 
     fun clearTapExtras(intent: Intent?) {

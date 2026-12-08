@@ -5,9 +5,10 @@ import 'dart:typed_data';
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/domain/alert_id.dart';
+import 'package:conduit/core/platform/push_bridge.g.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/push/data/method_channel_push_service.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
+import 'package:conduit/features/push/data/pigeon_push_service.dart';
 import 'package:conduit/features/push/domain/push_keychain_material.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/domain/push_service.dart';
@@ -1051,52 +1052,89 @@ void main() {
       },
     );
 
-    test('MethodChannelPushService wire contract for dismiss and reconcile', () async {
+    test('PigeonPushService wire contract for dismiss and reconcile', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
-      const channel = MethodChannel('sh.tunn/push_test_dismiss');
-      final recordedCalls = <MethodCall>[];
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-            recordedCalls.add(call);
-            if (call.method == 'drainDismissedAlerts') {
-              return <Object?>[
-                <String, Object?>{
-                  'id': 'id-1',
-                  'room': 'room-1',
-                  'node': 'workstation-a',
-                  'dismissed_at': '2026-12-06T12:00:00Z',
-                },
-                <String, Object?>{'id': ''}, // malformed entry ignored
-              ];
-            }
-            return null;
-          });
+      const suffix = 'push_test_dismiss';
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final recordedCalls = <(String method, List<Object?>? args)>[];
+
+      String hostChannel(String method) =>
+          'dev.flutter.pigeon.conduit.TunnPushHostApi.$method.$suffix';
+      String flutterChannel(String method) =>
+          'dev.flutter.pigeon.conduit.TunnPushFlutterApi.$method.$suffix';
+
+      messenger.setMockMessageHandler(
+        hostChannel('drainDismissedAlerts'),
+        (message) async {
+          recordedCalls.add(('drainDismissedAlerts', null));
+          return TunnPushHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            <Object?>[
+              BridgePushAlertDismissEvent(
+                id: 'id-1',
+                room: 'room-1',
+                node: 'workstation-a',
+                dismissedAt: '2026-12-06T12:00:00Z',
+              ),
+              BridgePushAlertDismissEvent(
+                id: '',
+                room: '',
+                node: '',
+                dismissedAt: '',
+              ), // empty entry ignored
+            ],
+          ]);
+        },
+      );
+      messenger.setMockMessageHandler(
+        hostChannel('reconcileDeliveredNotifications'),
+        (message) async {
+          final decoded = TunnPushHostApi.pigeonChannelCodec.decodeMessage(
+            message,
+          ) as List<Object?>?;
+          recordedCalls.add(('reconcileDeliveredNotifications', decoded));
+          return TunnPushHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            null,
+          ]);
+        },
+      );
       addTearDown(() {
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(channel, null);
+        messenger.setMockMessageHandler(
+          hostChannel('drainDismissedAlerts'),
+          null,
+        );
+        messenger.setMockMessageHandler(
+          hostChannel('reconcileDeliveredNotifications'),
+          null,
+        );
       });
 
-      final service = MethodChannelPushService(channel: channel);
+      final service = PigeonPushService(messageChannelSuffix: suffix);
       addTearDown(service.dispose);
 
       // 1a. onAlertDismiss returns false when no Dart listener is attached
       //     (so native keeps the record in PushDismissedQueueStore).
-      final encoded = const StandardMethodCodec().encodeMethodCall(
-        const MethodCall('onAlertDismiss', <String, Object?>{
-          'id': 'id-live',
-          'room': 'room-1',
-          'node': 'workstation-a',
-          'dismissed_at': '2026-12-06T12:05:00Z',
-        }),
+      final encoded = TunnPushFlutterApi.pigeonChannelCodec.encodeMessage(
+        <Object?>[
+          BridgePushAlertDismissEvent(
+            id: 'id-live',
+            room: 'room-1',
+            node: 'workstation-a',
+            dismissedAt: '2026-12-06T12:05:00Z',
+          ),
+        ],
       );
       ByteData? unsubscribedReply;
-      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .handlePlatformMessage(channel.name, encoded, (reply) {
-            unsubscribedReply = reply;
-          });
+      await messenger.handlePlatformMessage(
+        flutterChannel('onAlertDismiss'),
+        encoded,
+        (reply) {
+          unsubscribedReply = reply;
+        },
+      );
       expect(
-        const StandardMethodCodec().decodeEnvelope(unsubscribedReply!),
-        isFalse,
+        TunnPushFlutterApi.pigeonChannelCodec.decodeMessage(unsubscribedReply!),
+        [false],
       );
 
       // 1b. Native -> Dart onAlertDismiss event returns true when listened.
@@ -1104,14 +1142,17 @@ void main() {
       final sub = service.onAlertDismiss.listen(liveEvents.add);
       addTearDown(sub.cancel);
       ByteData? subscribedReply;
-      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .handlePlatformMessage(channel.name, encoded, (reply) {
-            subscribedReply = reply;
-          });
+      await messenger.handlePlatformMessage(
+        flutterChannel('onAlertDismiss'),
+        encoded,
+        (reply) {
+          subscribedReply = reply;
+        },
+      );
       await Future<void>.delayed(Duration.zero);
       expect(
-        const StandardMethodCodec().decodeEnvelope(subscribedReply!),
-        isTrue,
+        TunnPushFlutterApi.pigeonChannelCodec.decodeMessage(subscribedReply!),
+        [true],
       );
       expect(liveEvents, [
         PushAlertDismissEvent(
@@ -1122,7 +1163,7 @@ void main() {
         ),
       ]);
 
-      // 2. drainDismissedAlerts parses valid records and drops malformed ones.
+      // 2. drainDismissedAlerts parses valid records and drops empty ones.
       final drained = await service.drainDismissedAlerts();
       expect(drained, [
         PushAlertDismissEvent(
@@ -1150,14 +1191,14 @@ void main() {
         activeAlertIds: const {'id-z', 'id-a'},
       );
       final reconcileCalls = recordedCalls
-          .where((c) => c.method == 'reconcileDeliveredNotifications')
+          .where((c) => c.$1 == 'reconcileDeliveredNotifications')
           .toList();
       expect(reconcileCalls, hasLength(1));
-      expect(reconcileCalls.single.arguments, {
-        'room': 'room-1',
-        'online_nodes': ['node-a', 'node-b'],
-        'active_alert_ids': ['id-a', 'id-z'],
-      });
+      expect(reconcileCalls.single.$2, [
+        'room-1',
+        ['node-a', 'node-b'],
+        ['id-a', 'id-z'],
+      ]);
     });
 
     test(
@@ -1365,64 +1406,72 @@ void main() {
     );
   });
 
-  group('PushModels wire parsing', () {
-    test('PushStatus.fromWire defaults platform to ios and parses android', () {
-      final missingPlatform = PushStatus.fromWire({
-        'status': 'authorized',
-        'env': 'sandbox',
-        'token': 'deadbeef',
-      });
-      expect(missingPlatform.platform, 'ios');
-      expect(missingPlatform.env, 'sandbox');
-      expect(missingPlatform.token, 'deadbeef');
-
-      final emptyPlatform = PushStatus.fromWire({
-        'status': 'authorized',
-        'platform': '',
-        'env': 'prod',
-      });
+  group('PigeonPushService model normalization', () {
+    test('mapPushStatus defaults empty platform/env and preserves android', () {
+      final emptyPlatform = PigeonPushService.mapPushStatus(
+        BridgePushStatus(
+          status: BridgePushAuthorizationStatus.authorized,
+          platform: '',
+          env: '',
+          token: 'deadbeef',
+        ),
+      );
       expect(emptyPlatform.platform, 'ios');
+      expect(emptyPlatform.env, 'prod');
+      expect(emptyPlatform.token, 'deadbeef');
 
-      final android = PushStatus.fromWire({
-        'status': 'authorized',
-        'platform': 'android',
-        'env': 'prod',
-        'token': 'dE1_fG-2:APA91bXYZ',
-      });
+      final android = PigeonPushService.mapPushStatus(
+        BridgePushStatus(
+          status: BridgePushAuthorizationStatus.authorized,
+          platform: 'android',
+          env: 'prod',
+          token: 'dE1_fG-2:APA91bXYZ',
+        ),
+      );
       expect(android.status, PushAuthorizationStatus.authorized);
       expect(android.platform, 'android');
       expect(android.env, 'prod');
       expect(android.token, 'dE1_fG-2:APA91bXYZ');
 
-      final nonMap = PushStatus.fromWire(null);
-      expect(nonMap.status, PushAuthorizationStatus.unknown);
-      expect(nonMap.platform, 'ios');
+      final emptyToken = PigeonPushService.mapPushStatus(
+        BridgePushStatus(
+          status: BridgePushAuthorizationStatus.unknown,
+          platform: 'ios',
+          env: 'sandbox',
+          token: '',
+        ),
+      );
+      expect(emptyToken.status, PushAuthorizationStatus.unknown);
+      expect(emptyToken.token, isNull);
     });
 
     test(
-      'PushTokenEvent.fromWire defaults platform to ios, parses android, and includes platform in equality',
+      'mapPushTokenEvent defaults empty platform/env, preserves android, and includes platform in equality',
       () {
-        final missingPlatform = PushTokenEvent.fromWire({
-          'token': 'deadbeef',
-          'env': 'sandbox',
-        });
-        expect(missingPlatform, isNotNull);
-        expect(missingPlatform!.platform, 'ios');
-        expect(missingPlatform.env, 'sandbox');
-        expect(missingPlatform.token, 'deadbeef');
-
-        final emptyPlatform = PushTokenEvent.fromWire({
-          'token': 'deadbeef',
-          'env': 'prod',
-          'platform': '',
-        });
+        final emptyPlatform = PigeonPushService.mapPushTokenEvent(
+          BridgePushTokenEvent(
+            token: 'deadbeef',
+            env: '',
+            platform: '',
+          ),
+        );
+        expect(emptyPlatform, isNotNull);
         expect(emptyPlatform!.platform, 'ios');
+        expect(emptyPlatform.env, 'prod');
+        expect(emptyPlatform.token, 'deadbeef');
 
-        final android = PushTokenEvent.fromWire({
-          'token': 'cX9_aB-12:APA91bMixed',
-          'env': 'prod',
-          'platform': 'android',
-        });
+        final emptyToken = PigeonPushService.mapPushTokenEvent(
+          BridgePushTokenEvent(token: '', env: 'prod', platform: 'ios'),
+        );
+        expect(emptyToken, isNull);
+
+        final android = PigeonPushService.mapPushTokenEvent(
+          BridgePushTokenEvent(
+            token: 'cX9_aB-12:APA91bMixed',
+            env: 'prod',
+            platform: 'android',
+          ),
+        );
         expect(android, isNotNull);
         expect(android!.platform, 'android');
         expect(android.token, 'cX9_aB-12:APA91bMixed');

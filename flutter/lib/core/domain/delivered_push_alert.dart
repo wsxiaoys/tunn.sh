@@ -45,46 +45,6 @@ class DeliveredPushAlert {
   final String since;
   final DateTime? receivedAt;
 
-  static DeliveredPushAlert? fromWire(Object? raw) {
-    if (raw is! Map) return null;
-    String str(String key) {
-      final v = raw[key];
-      return v is String ? v.trim() : '';
-    }
-
-    final id = str('id');
-    final room = str('room');
-    final node = str('node');
-    final tab = str('tab');
-    final state = str('state');
-    if (room.isEmpty || node.isEmpty || tab.isEmpty || state.isEmpty) {
-      return null;
-    }
-    final rawKind = str('kind');
-    final rawReceivedAt = str('received_at');
-    final receivedAt = rawReceivedAt.isEmpty
-        ? null
-        : DateTime.tryParse(rawReceivedAt)?.toUtc();
-    return DeliveredPushAlert(
-      id: id,
-      room: room,
-      node: node,
-      tab: tab,
-      state: state,
-      kind: rawKind.isEmpty ? null : rawKind,
-      title: str('title'),
-      app: str('app'),
-      workspace: str('workspace'),
-      workspaceLabel: str('workspace_label'),
-      cwd: str('cwd'),
-      cwdLabel: str('cwd_label'),
-      msg: str('msg'),
-      snippet: str('snippet'),
-      since: str('since'),
-      receivedAt: receivedAt,
-    );
-  }
-
   @override
   bool operator ==(Object other) =>
       other is DeliveredPushAlert &&

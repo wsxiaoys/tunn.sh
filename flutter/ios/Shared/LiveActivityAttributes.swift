@@ -1,6 +1,6 @@
 import Foundation
 
-#if canImport(ActivityKit)
+#if canImport(ActivityKit) && os(iOS)
 import ActivityKit
 #endif
 
@@ -111,7 +111,7 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
   }
 }
 
-#if canImport(ActivityKit)
+#if canImport(ActivityKit) && os(iOS)
 /// ActivityKit attributes for tunn.sh room-level coding-agent counts.
 ///
 /// Intentionally carries ZERO static PII fields (no room ID, node name,

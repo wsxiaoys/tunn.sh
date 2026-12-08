@@ -52,7 +52,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(TunnLiveActivityDisplay.from(active).urgency, .blocked)
   }
 
-  #if canImport(ActivityKit)
+  #if canImport(ActivityKit) && os(iOS)
   @available(iOS 16.2, *)
   func testContentStateCodableMatchesApnsContract() throws {
     let json = #"{"working":2,"blocked":1,"error":0,"done":3}"#

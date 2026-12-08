@@ -197,7 +197,7 @@ final class PushKeychainStoreTests: XCTestCase {
     XCTAssertTrue(PushInboxQueueStore.drainAll().isEmpty)
   }
 
-  func testDeliveredPushAlertSnippetPersistenceAndWireDictionary() throws {
+  func testDeliveredPushAlertSnippetPersistenceRoundTrip() throws {
     let snippet = "Bash: git push --force origin feat/auth\n❯ 1. Yes\n2. No"
     let alert = makeAlert(
       id: "env-snip",
@@ -209,11 +209,11 @@ final class PushKeychainStoreTests: XCTestCase {
     XCTAssertEqual(decoded, alert)
     XCTAssertEqual(decoded.snippet, snippet)
 
-    let wire = decoded.toWireDictionary()
-    XCTAssertEqual(wire["snippet"] as? String, snippet)
-
     // Decoding a persisted entry from before `snippet` existed defaults to "".
-    var legacyDict = wire
+    var legacyDict = try XCTUnwrap(
+      try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+    )
+    XCTAssertEqual(legacyDict["snippet"] as? String, snippet)
     legacyDict.removeValue(forKey: "snippet")
     let legacyData = try JSONSerialization.data(withJSONObject: legacyDict)
     let legacyDecoded = try JSONDecoder().decode(DeliveredPushAlert.self, from: legacyData)

@@ -2,9 +2,10 @@ import 'dart:async';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/domain/agent_status.dart';
+import 'package:conduit/core/platform/push_bridge.g.dart';
 import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/push/data/method_channel_push_service.dart';
 import 'package:conduit/features/push/data/native_push_relay_client.dart';
+import 'package:conduit/features/push/data/pigeon_push_service.dart';
 import 'package:conduit/features/push/domain/push_models.dart';
 import 'package:conduit/features/push/presentation/live_activity_controller.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
@@ -12,7 +13,6 @@ import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -805,32 +805,60 @@ void main() {
     });
   });
 
-  group('MethodChannelPushService Live Activity bridge', () {
-    const channel = MethodChannel(tunnPushChannelName);
-    late MethodChannelPushService service;
-    late List<MethodCall> calls;
+  group('PigeonPushService Live Activity bridge', () {
+    const suffix = 'live_activity_test';
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late PigeonPushService service;
+    late List<(String method, List<Object?>? args)> calls;
+
+    String hostChannel(String method) =>
+        'dev.flutter.pigeon.conduit.TunnPushHostApi.$method.$suffix';
+
+    String flutterChannel(String method) =>
+        'dev.flutter.pigeon.conduit.TunnPushFlutterApi.$method.$suffix';
 
     setUp(() {
-      calls = <MethodCall>[];
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, (call) async {
-            calls.add(call);
-            switch (call.method) {
-              case 'isLiveActivitySupported':
-                return true;
-              case 'getInitialDeepLink':
-                return 'tunn://inbox';
-              default:
-                return null;
-            }
-          });
-      service = MethodChannelPushService(channel: channel);
+      calls = <(String, List<Object?>?)>[];
+      const methods = <String>[
+        'isLiveActivitySupported',
+        'setLiveActivityEnabled',
+        'syncLiveActivity',
+        'endLiveActivity',
+        'getInitialDeepLink',
+      ];
+      for (final method in methods) {
+        messenger.setMockMessageHandler(hostChannel(method), (message) async {
+          final decoded = message == null
+              ? null
+              : TunnPushHostApi.pigeonChannelCodec.decodeMessage(message)
+                    as List<Object?>?;
+          calls.add((method, decoded));
+          final Object? reply = switch (method) {
+            'isLiveActivitySupported' => true,
+            'getInitialDeepLink' => 'tunn://inbox',
+            _ => null,
+          };
+          return TunnPushHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+            reply,
+          ]);
+        });
+      }
+      service = PigeonPushService(messageChannelSuffix: suffix);
     });
 
     tearDown(() {
       service.dispose();
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, null);
+      const methods = <String>[
+        'isLiveActivitySupported',
+        'setLiveActivityEnabled',
+        'syncLiveActivity',
+        'endLiveActivity',
+        'getInitialDeepLink',
+      ];
+      for (final method in methods) {
+        messenger.setMockMessageHandler(hostChannel(method), null);
+      }
     });
 
     test('invokes live activity methods and parses native callbacks', () async {
@@ -842,46 +870,40 @@ void main() {
       await service.endLiveActivity(dismissImmediately: true);
       expect(await service.getInitialDeepLink(), 'tunn://inbox');
 
-      expect(calls.map((c) => c.method).toList(), [
+      expect(calls.map((c) => c.$1).toList(), [
         'isLiveActivitySupported',
         'setLiveActivityEnabled',
         'syncLiveActivity',
         'endLiveActivity',
         'getInitialDeepLink',
       ]);
-      expect(calls[1].arguments, {'enabled': true});
-      expect(calls[2].arguments, {
-        'working': 2,
-        'blocked': 1,
-        'error': 0,
-        'done': 3,
-      });
-      expect(calls[3].arguments, {'dismiss_immediately': true});
+      expect(calls[1].$2, [true]);
+      expect(calls[2].$2, [
+        BridgeLiveActivityCounts(working: 2, blocked: 1, error: 0, done: 3),
+      ]);
+      expect(calls[3].$2, [true]);
 
       final tokenFuture = service.onLiveActivityToken.first;
       final deepLinkFuture = service.onDeepLink.first;
 
-      final codec = const StandardMethodCodec();
-      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .handlePlatformMessage(
-            tunnPushChannelName,
-            codec.encodeMethodCall(
-              const MethodCall('onLiveActivityToken', {
-                'kind': 'start',
-                'token': 'DEADBEEF',
-                'env': 'sandbox',
-              }),
-            ),
-            (_) {},
-          );
-      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .handlePlatformMessage(
-            tunnPushChannelName,
-            codec.encodeMethodCall(
-              const MethodCall('onDeepLink', 'tunn://inbox'),
-            ),
-            (_) {},
-          );
+      await messenger.handlePlatformMessage(
+        flutterChannel('onLiveActivityToken'),
+        TunnPushFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
+          BridgeLiveActivityTokenEvent(
+            kind: BridgeLiveActivityTokenKind.start,
+            token: 'DEADBEEF',
+            env: 'sandbox',
+          ),
+        ]),
+        (_) {},
+      );
+      await messenger.handlePlatformMessage(
+        flutterChannel('onDeepLink'),
+        TunnPushFlutterApi.pigeonChannelCodec.encodeMessage(<Object?>[
+          'tunn://inbox',
+        ]),
+        (_) {},
+      );
 
       expect(
         await tokenFuture,

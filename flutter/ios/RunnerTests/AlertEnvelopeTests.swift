@@ -183,16 +183,138 @@ final class AlertEnvelopeTests: XCTestCase {
     }
   }
 
-  private func loadVectors() throws -> EnvelopeVectors {
+  private struct BehaviorVectors: Decodable {
+    let version: Int
+    let dismissMatching: [DismissMatchingCase]
+    let roomReconcile: [RoomReconcileCase]
+    let alertPresentation: [AlertPresentationCase]
+    let liveSummary: [LiveSummaryCase]
+
+    enum CodingKeys: String, CodingKey {
+      case version
+      case dismissMatching = "dismiss_matching"
+      case roomReconcile = "room_reconcile"
+      case alertPresentation = "alert_presentation"
+      case liveSummary = "live_summary"
+    }
+  }
+
+  private struct DismissMatchingTarget: Decodable {
+    let id: String
+    let room: String
+    let node: String
+  }
+
+  private struct DismissMatchingCase: Decodable {
+    let name: String
+    let notifID: String?
+    let notifRoom: String?
+    let notifNode: String?
+    let dismiss: DismissMatchingTarget
+    let expected: Bool
+
+    enum CodingKeys: String, CodingKey {
+      case name
+      case notifID = "notif_id"
+      case notifRoom = "notif_room"
+      case notifNode = "notif_node"
+      case dismiss
+      case expected
+    }
+  }
+
+  private struct RoomReconcileCase: Decodable {
+    let name: String
+    let notifID: String?
+    let notifRoom: String?
+    let notifNode: String?
+    let roomID: String
+    let onlineNodes: [String]
+    let activeAlertIDs: [String]
+    let expected: Bool
+
+    enum CodingKeys: String, CodingKey {
+      case name
+      case notifID = "notif_id"
+      case notifRoom = "notif_room"
+      case notifNode = "notif_node"
+      case roomID = "room_id"
+      case onlineNodes = "online_nodes"
+      case activeAlertIDs = "active_alert_ids"
+      case expected
+    }
+  }
+
+  private struct ExpectedAlertPresentationBehavior: Decodable {
+    let title: String
+    let subtitle: String
+    let body: String
+    let threadID: String
+    let snippet: String?
+    let target: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+      case title
+      case subtitle
+      case body
+      case threadID = "thread_id"
+      case snippet
+      case target
+    }
+  }
+
+  private struct AlertPresentationCase: Decodable {
+    let name: String
+    let node: String
+    let id: String
+    let agent: PushAlertAgent
+    let snippet: String?
+    let expected: ExpectedAlertPresentationBehavior
+  }
+
+  private struct LiveSummaryCase: Decodable {
+    let name: String
+    let working: Int
+    let blocked: Int
+    let error: Int
+    let done: Int
+    let expectedTitle: String
+    let expectedSubtitle: String
+    let expectedOngoing: Bool
+    let expectedUrgency: String
+
+    enum CodingKeys: String, CodingKey {
+      case name
+      case working
+      case blocked
+      case error
+      case done
+      case expectedTitle = "expected_title"
+      case expectedSubtitle = "expected_subtitle"
+      case expectedOngoing = "expected_ongoing"
+      case expectedUrgency = "expected_urgency"
+    }
+  }
+
+  private func repoRootURL() -> URL {
     let testFileURL = URL(fileURLWithPath: #filePath)
-    let repoRoot = testFileURL
+    return testFileURL
       .deletingLastPathComponent() // RunnerTests
       .deletingLastPathComponent() // ios
       .deletingLastPathComponent() // flutter
       .deletingLastPathComponent() // repo root
-    let fixtureURL = repoRoot.appendingPathComponent("testdata/envelopes/vectors.json")
+  }
+
+  private func loadVectors() throws -> EnvelopeVectors {
+    let fixtureURL = repoRootURL().appendingPathComponent("testdata/envelopes/vectors.json")
     let data = try Data(contentsOf: fixtureURL)
     return try JSONDecoder().decode(EnvelopeVectors.self, from: data)
+  }
+
+  private func loadBehaviorVectors() throws -> BehaviorVectors {
+    let fixtureURL = repoRootURL().appendingPathComponent("testdata/envelopes/behavior_vectors.json")
+    let data = try Data(contentsOf: fixtureURL)
+    return try JSONDecoder().decode(BehaviorVectors.self, from: data)
   }
 
   private func makeKeychain(from vectors: EnvelopeVectors) -> SharedPushKeychain {
@@ -779,5 +901,83 @@ final class AlertEnvelopeTests: XCTestCase {
     XCTAssertEqual(desiredBadgeCountAfterRemoval(currentBadge: 3, removedCount: 1, remainingCount: 2), 2)
     XCTAssertNil(desiredBadgeCountAfterRemoval(currentBadge: 0, removedCount: 1, remainingCount: 2))
     XCTAssertNil(desiredBadgeCountAfterRemoval(currentBadge: 2, removedCount: 1, remainingCount: 2))
+  }
+
+  func testSharedCrossPlatformBehaviorVectors() throws {
+    let vectors = try loadBehaviorVectors()
+    XCTAssertEqual(vectors.version, 1)
+
+    // 1. dismiss_matching
+    XCTAssertGreaterThanOrEqual(vectors.dismissMatching.count, 10)
+    for c in vectors.dismissMatching {
+      var tunn: [String: Any] = [:]
+      if let id = c.notifID { tunn["id"] = id }
+      if let room = c.notifRoom { tunn["room"] = room }
+      if let node = c.notifNode { tunn["node"] = node }
+      let userInfo: [AnyHashable: Any] = tunn.isEmpty ? [:] : ["tunn": tunn]
+      let dismiss = PushAlertDismiss(
+        action: "dismiss",
+        room: c.dismiss.room,
+        node: c.dismiss.node,
+        id: c.dismiss.id,
+        sig: "c2ln"
+      )
+      let actual = deliveredNotificationMatchesDismiss(
+        userInfo: userInfo,
+        requestIdentifier: "",
+        dismiss: dismiss
+      )
+      XCTAssertEqual(actual, c.expected, "dismiss_matching[\(c.name)]")
+    }
+
+    // 2. room_reconcile
+    XCTAssertGreaterThanOrEqual(vectors.roomReconcile.count, 9)
+    for c in vectors.roomReconcile {
+      var tunn: [String: Any] = [:]
+      if let id = c.notifID { tunn["id"] = id }
+      if let room = c.notifRoom { tunn["room"] = room }
+      if let node = c.notifNode { tunn["node"] = node }
+      let userInfo: [AnyHashable: Any] = tunn.isEmpty ? [:] : ["tunn": tunn]
+      let actual = deliveredNotificationShouldRemoveForRoomReconcile(
+        userInfo: userInfo,
+        requestIdentifier: "",
+        roomID: c.roomID,
+        onlineNodes: Set(c.onlineNodes),
+        activeAlertIDs: Set(c.activeAlertIDs)
+      )
+      XCTAssertEqual(actual, c.expected, "room_reconcile[\(c.name)]")
+    }
+
+    // 3. alert_presentation
+    XCTAssertGreaterThanOrEqual(vectors.alertPresentation.count, 7)
+    for c in vectors.alertPresentation {
+      let actual = buildPushAlertPresentation(
+        node: c.node,
+        id: c.id,
+        agent: c.agent,
+        snippet: c.snippet
+      )
+      XCTAssertEqual(actual.title, c.expected.title, "alert_presentation[\(c.name)].title")
+      XCTAssertEqual(actual.subtitle, c.expected.subtitle, "alert_presentation[\(c.name)].subtitle")
+      XCTAssertEqual(actual.body, c.expected.body, "alert_presentation[\(c.name)].body")
+      XCTAssertEqual(actual.threadIdentifier, c.expected.threadID, "alert_presentation[\(c.name)].thread_id")
+      XCTAssertEqual(actual.snippet, c.expected.snippet, "alert_presentation[\(c.name)].snippet")
+      XCTAssertEqual(actual.target, c.expected.target, "alert_presentation[\(c.name)].target")
+    }
+
+    // 4. live_summary
+    XCTAssertGreaterThanOrEqual(vectors.liveSummary.count, 10)
+    for c in vectors.liveSummary {
+      let actual = TunnLiveActivityDisplay.from(
+        working: c.working,
+        blocked: c.blocked,
+        error: c.error,
+        done: c.done
+      )
+      XCTAssertEqual(actual.headline, c.expectedTitle, "live_summary[\(c.name)].title")
+      XCTAssertEqual(actual.subtitle, c.expectedSubtitle, "live_summary[\(c.name)].subtitle")
+      XCTAssertEqual(actual.urgency != .done, c.expectedOngoing, "live_summary[\(c.name)].ongoing")
+      XCTAssertEqual(actual.urgency.rawValue, c.expectedUrgency, "live_summary[\(c.name)].urgency")
+    }
   }
 }
