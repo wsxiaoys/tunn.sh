@@ -160,7 +160,7 @@ jobs:
         run: |
           flutter build apk --debug --config-only
           cd android
-          ./gradlew :app:testDebugUnitTest --tests sh.tunn.app.PushAlertTest
+          ./gradlew :app:testDebugUnitTest
 
   # Manual-only, non-blocking cross-stack QA matrix (not a required check).
   # Muxers (hc/rex/herdr/tuios) are not installed on stock ubuntu-latest, so
