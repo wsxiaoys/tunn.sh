@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -37,17 +38,20 @@ func parseUDPBlackholeMode(s string) (UDPFaultMode, error) {
 // UDPFaultStatus is the JSON payload returned by GET /udp/status and mutating
 // /udp/* control endpoints.
 type UDPFaultStatus struct {
-	Mode                 string `json:"mode"`
-	BlackholeRemainingMS int64  `json:"blackhole_remaining_ms"`
-	ActiveFlows          int    `json:"active_flows"`
-	BlackholedFlows      int    `json:"blackholed_flows"`
-	TotalFlows           int64  `json:"total_flows"`
-	PacketsC2S           int64  `json:"packets_c2s"`
-	PacketsS2C           int64  `json:"packets_s2c"`
-	DroppedC2S           int64  `json:"dropped_c2s"`
-	DroppedS2C           int64  `json:"dropped_s2c"`
-	Listen               string `json:"listen,omitempty"`
-	Upstream             string `json:"upstream,omitempty"`
+	Mode                 string  `json:"mode"`
+	BlackholeRemainingMS int64   `json:"blackhole_remaining_ms"`
+	DelayMS              int64   `json:"delay_ms"`
+	JitterMS             int64   `json:"jitter_ms"`
+	LossPct              float64 `json:"loss_pct"`
+	ActiveFlows          int     `json:"active_flows"`
+	BlackholedFlows      int     `json:"blackholed_flows"`
+	TotalFlows           int64   `json:"total_flows"`
+	PacketsC2S           int64   `json:"packets_c2s"`
+	PacketsS2C           int64   `json:"packets_s2c"`
+	DroppedC2S           int64   `json:"dropped_c2s"`
+	DroppedS2C           int64   `json:"dropped_s2c"`
+	Listen               string  `json:"listen,omitempty"`
+	Upstream             string  `json:"upstream,omitempty"`
 }
 
 type udpFlow struct {
@@ -69,6 +73,9 @@ type UDPFaultProxy struct {
 	upstreamAddr   *net.UDPAddr
 	mode           UDPFaultMode
 	blackholeUntil time.Time
+	delayMS        int64
+	jitterMS       int64
+	lossPct        float64
 	flows          map[netip.AddrPort]*udpFlow
 
 	totalFlows atomic.Int64
@@ -177,13 +184,97 @@ func (u *UDPFaultProxy) SetBlackhole(mode UDPFaultMode, duration time.Duration) 
 	})
 }
 
-// Clean clears any active UDP blackhole mode and un-blackholes all tracked
-// flows.
+// SetImpairment configures one-way UDP latency/jitter and random packet loss
+// percentage (0..100) applied to forwarded datagrams in both directions.
+func (u *UDPFaultProxy) SetImpairment(delayMS, jitterMS int64, lossPct float64) {
+	if delayMS < 0 {
+		delayMS = 0
+	}
+	if jitterMS < 0 {
+		jitterMS = 0
+	}
+	if lossPct < 0 {
+		lossPct = 0
+	}
+	if lossPct > 100 {
+		lossPct = 100
+	}
+	u.mu.Lock()
+	u.delayMS = delayMS
+	u.jitterMS = jitterMS
+	u.lossPct = lossPct
+	u.mu.Unlock()
+
+	u.log(netfaultEvent{
+		Event: "udp_impair",
+		Note:  fmt.Sprintf("delay_ms=%d jitter_ms=%d loss_pct=%.2f", delayMS, jitterMS, lossPct),
+	})
+}
+
+// RebindUpstream replaces every tracked flow's upstream UDP socket with a fresh
+// ephemeral local port, simulating a NAT mapping port drift on the client side
+// without closing the client's own socket. Returns the number of rebound flows.
+func (u *UDPFaultProxy) RebindUpstream() (int, error) {
+	u.mu.Lock()
+	if u.closed || u.upstreamAddr == nil {
+		u.mu.Unlock()
+		return 0, nil
+	}
+	upstream := u.upstreamAddr
+	snapshot := make([]*udpFlow, 0, len(u.flows))
+	for _, f := range u.flows {
+		snapshot = append(snapshot, f)
+	}
+	u.mu.Unlock()
+
+	rebound := 0
+	for _, oldFlow := range snapshot {
+		newUp, err := net.DialUDP("udp", nil, upstream)
+		if err != nil {
+			return rebound, fmt.Errorf("udp rebind upstream: %w", err)
+		}
+		newFlow := &udpFlow{
+			clientAddr: oldFlow.clientAddr,
+			upstream:   newUp,
+			blackholed: oldFlow.blackholed,
+		}
+		u.mu.Lock()
+		if u.closed {
+			u.mu.Unlock()
+			_ = newUp.Close()
+			return rebound, nil
+		}
+		if cur, ok := u.flows[oldFlow.clientAddr]; ok && cur == oldFlow {
+			u.flows[oldFlow.clientAddr] = newFlow
+			u.wg.Add(1)
+			u.mu.Unlock()
+			_ = oldFlow.upstream.Close()
+			go u.readUpstreamLoop(newFlow)
+			rebound++
+			u.log(netfaultEvent{
+				Event:    "udp_rebind_upstream",
+				Remote:   oldFlow.clientAddr.String(),
+				Upstream: upstream.String(),
+				Note:     "local=" + newUp.LocalAddr().String(),
+			})
+		} else {
+			u.mu.Unlock()
+			_ = newUp.Close()
+		}
+	}
+	return rebound, nil
+}
+
+// Clean clears any active UDP blackhole mode and impairment settings, and
+// un-blackholes all tracked flows.
 func (u *UDPFaultProxy) Clean() {
 	u.mu.Lock()
 	prev := u.mode
 	u.mode = UDPModeClean
 	u.blackholeUntil = time.Time{}
+	u.delayMS = 0
+	u.jitterMS = 0
+	u.lossPct = 0
 	for _, f := range u.flows {
 		f.blackholed = false
 	}
@@ -222,6 +313,9 @@ func (u *UDPFaultProxy) Status() UDPFaultStatus {
 	if u.upstreamAddr != nil {
 		upstream = u.upstreamAddr.String()
 	}
+	delayMS := u.delayMS
+	jitterMS := u.jitterMS
+	lossPct := u.lossPct
 	u.mu.Unlock()
 
 	if expired {
@@ -234,6 +328,9 @@ func (u *UDPFaultProxy) Status() UDPFaultStatus {
 	return UDPFaultStatus{
 		Mode:                 string(mode),
 		BlackholeRemainingMS: remMS,
+		DelayMS:              delayMS,
+		JitterMS:             jitterMS,
+		LossPct:              lossPct,
 		ActiveFlows:          activeFlows,
 		BlackholedFlows:      blackholedFlows,
 		TotalFlows:           u.totalFlows.Load(),
@@ -299,6 +396,83 @@ func (u *UDPFaultProxy) shouldDropFlow(f *udpFlow) (drop bool, expired bool) {
 	drop = u.mode == UDPModeAll || (u.mode == UDPModeExistingFlows && f.blackholed)
 	u.mu.Unlock()
 	return drop, expired
+}
+
+func (u *UDPFaultProxy) impairment() (delayMS, jitterMS int64, lossPct float64) {
+	u.mu.Lock()
+	delayMS, jitterMS, lossPct = u.delayMS, u.jitterMS, u.lossPct
+	u.mu.Unlock()
+	return delayMS, jitterMS, lossPct
+}
+
+func sampleUDPDelay(delayMS, jitterMS int64) time.Duration {
+	if delayMS <= 0 && jitterMS <= 0 {
+		return 0
+	}
+	ms := float64(delayMS)
+	if jitterMS > 0 {
+		ms += (rand.Float64()*2 - 1) * float64(jitterMS)
+	}
+	if ms < 0 {
+		ms = 0
+	}
+	return time.Duration(ms * float64(time.Millisecond))
+}
+
+func (u *UDPFaultProxy) forwardC2S(flow *udpFlow, payload []byte) {
+	delayMS, jitterMS, lossPct := u.impairment()
+	if lossPct > 0 && rand.Float64()*100 < lossPct {
+		u.droppedC2S.Add(1)
+		return
+	}
+	d := sampleUDPDelay(delayMS, jitterMS)
+	if d <= 0 {
+		if _, err := flow.upstream.Write(payload); err == nil {
+			u.packetsC2S.Add(1)
+		}
+		return
+	}
+	pkt := make([]byte, len(payload))
+	copy(pkt, payload)
+	time.AfterFunc(d, func() {
+		u.mu.Lock()
+		closed := u.closed
+		u.mu.Unlock()
+		if closed {
+			return
+		}
+		if _, err := flow.upstream.Write(pkt); err == nil {
+			u.packetsC2S.Add(1)
+		}
+	})
+}
+
+func (u *UDPFaultProxy) forwardS2C(flow *udpFlow, payload []byte) {
+	delayMS, jitterMS, lossPct := u.impairment()
+	if lossPct > 0 && rand.Float64()*100 < lossPct {
+		u.droppedS2C.Add(1)
+		return
+	}
+	d := sampleUDPDelay(delayMS, jitterMS)
+	if d <= 0 {
+		if _, err := u.pc.WriteToUDPAddrPort(payload, flow.clientAddr); err == nil {
+			u.packetsS2C.Add(1)
+		}
+		return
+	}
+	pkt := make([]byte, len(payload))
+	copy(pkt, payload)
+	time.AfterFunc(d, func() {
+		u.mu.Lock()
+		closed := u.closed
+		u.mu.Unlock()
+		if closed {
+			return
+		}
+		if _, err := u.pc.WriteToUDPAddrPort(pkt, flow.clientAddr); err == nil {
+			u.packetsS2C.Add(1)
+		}
+	})
 }
 
 func (u *UDPFaultProxy) log(ev netfaultEvent) {
@@ -400,9 +574,7 @@ func (u *UDPFaultProxy) readClientLoop() {
 			flow = newFlow
 		}
 
-		if _, err := flow.upstream.Write(buf[:n]); err == nil {
-			u.packetsC2S.Add(1)
-		}
+		u.forwardC2S(flow, buf[:n])
 	}
 }
 
@@ -422,9 +594,7 @@ func (u *UDPFaultProxy) readUpstreamLoop(flow *udpFlow) {
 			u.droppedS2C.Add(1)
 			continue
 		}
-		if _, err := u.pc.WriteToUDPAddrPort(buf[:n], flow.clientAddr); err == nil {
-			u.packetsS2C.Add(1)
-		}
+		u.forwardS2C(flow, buf[:n])
 	}
 }
 
@@ -466,4 +636,43 @@ func (u *UDPFaultProxy) handleClean(w http.ResponseWriter, r *http.Request) {
 	}
 	u.Clean()
 	u.handleStatus(w, r)
+}
+
+func (u *UDPFaultProxy) handleImpair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		DelayMS  int64   `json:"delay_ms"`
+		JitterMS int64   `json:"jitter_ms"`
+		LossPct  float64 `json:"loss_pct"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.DelayMS < 0 || req.JitterMS < 0 || req.LossPct < 0 || req.LossPct > 100 {
+		http.Error(w, "invalid impairment parameters", http.StatusBadRequest)
+		return
+	}
+	u.SetImpairment(req.DelayMS, req.JitterMS, req.LossPct)
+	u.handleStatus(w, r)
+}
+
+func (u *UDPFaultProxy) handleRebindUpstream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	rebound, err := u.RebindUpstream()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"rebound": rebound,
+		"status":  u.Status(),
+	})
 }

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +50,12 @@ func (d *directLink) signalPunch(tok string) {
 // stop() raced — immediately after startSpray never misses the channel. The
 // goroutine owns deregistration.
 func (d *directLink) startSpray(token string, cands []proto.Candidate) func() {
+	// When TUNN_DIRECT_ADVERTISE steers direct UDP through a test fault proxy,
+	// spraying directly from the node's unproxied UDP socket would leak the raw
+	// port to the caller's punchWaiter and bypass the fault proxy.
+	if strings.TrimSpace(os.Getenv("TUNN_DIRECT_ADVERTISE")) != "" {
+		return func() {}
+	}
 	seen := make(chan struct{}, 1)
 	stop := make(chan struct{})
 	d.punchMu.Lock()

@@ -278,18 +278,26 @@ func bindUDPPort() (net.PacketConn, int, error) {
 // candidates returns the node's direct candidates for its hello or a live
 // refresh: the machine's usable local addresses paired with the shared port,
 // plus the srflx mapping when known and not symmetric. Re-enumerated on every
-// call. When TUNN_DIRECT_ADVERTISE is set to a valid host:port (with port > 0),
-// it returns that single host candidate instead (used by fault-injection test
-// harnesses to steer direct QUIC traffic through a userspace UDP proxy). Nil
-// when the listener is absent.
+// call. When TUNN_DIRECT_ADVERTISE is set to a valid host:port (or
+// "host:<host:port>" / "srflx:<host:port>") with port > 0, it returns that
+// single candidate instead (used by fault-injection test harnesses to steer
+// direct QUIC traffic through a userspace UDP proxy). Nil when the listener is
+// absent.
 func (d *directLink) candidates() []proto.Candidate {
 	if d == nil {
 		return nil
 	}
 	if adv := strings.TrimSpace(os.Getenv("TUNN_DIRECT_ADVERTISE")); adv != "" {
+		candType := "host"
+		if rest, ok := strings.CutPrefix(adv, "srflx:"); ok {
+			candType = "srflx"
+			adv = strings.TrimSpace(rest)
+		} else if rest, ok := strings.CutPrefix(adv, "host:"); ok {
+			adv = strings.TrimSpace(rest)
+		}
 		if ap, err := netip.ParseAddrPort(adv); err == nil && ap.Port() > 0 {
 			return []proto.Candidate{{
-				Type: "host",
+				Type: candType,
 				Host: ap.Addr().Unmap().String(),
 				Port: int(ap.Port()),
 			}}
