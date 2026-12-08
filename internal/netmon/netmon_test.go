@@ -306,13 +306,24 @@ func TestSubscribeFanOut(t *testing.T) {
 		t.Fatalf("shared watcher = %v, refs = %d, want a watcher with %d refs", w, refs, n)
 	}
 
+	waitBaseline := func(label string) {
+		t.Helper()
+		var baseline chan struct{}
+		select {
+		case baseline = <-baselines:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s watcher was never constructed", label)
+		}
+		select {
+		case <-baseline:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s watcher never took its baseline fingerprint", label)
+		}
+	}
+
 	// Wait until the shared poll loop has taken its baseline fingerprint before
 	// moving it, so the flip below reads as a change.
-	select {
-	case <-<-baselines:
-	case <-time.After(2 * time.Second):
-		t.Fatal("shared watcher never took its baseline fingerprint")
-	}
+	waitBaseline("shared")
 	snap.Store("b")
 	for i, ch := range chans {
 		select {
@@ -346,11 +357,7 @@ func TestSubscribeFanOut(t *testing.T) {
 	defer unsub()
 	// Wait until the new poll loop has taken its baseline fingerprint before
 	// moving it, so the flip below reads as a change.
-	select {
-	case <-<-baselines:
-	case <-time.After(2 * time.Second):
-		t.Fatal("restarted shared watcher never took its baseline fingerprint")
-	}
+	waitBaseline("restarted shared")
 	snap.Store("c")
 	select {
 	case <-ch:

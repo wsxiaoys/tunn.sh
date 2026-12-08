@@ -919,19 +919,24 @@ func TestLoopbackForward(t *testing.T) {
 		}
 		return false
 	}
-	if !tryForward() {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		timer := time.NewTimer(15 * time.Second)
-		defer timer.Stop()
-		for !tryForward() {
-			select {
-			case <-ticker.C:
-			case <-timer.C:
-				if !tryForward() {
-					t.Fatalf("ssh -L never worked: %v\n%s", lastErr, errb.String())
-				}
+	if tryForward() {
+		return
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if tryForward() {
+				return
 			}
+		case <-timer.C:
+			if tryForward() {
+				return
+			}
+			t.Fatalf("ssh -L never worked: %v\n%s", lastErr, errb.String())
 		}
 	}
 }
