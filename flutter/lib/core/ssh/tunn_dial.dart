@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import 'package:conduit/core/app_failure.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:tunn_app/core/app_failure.dart';
 
 /// The route-kind vocabulary the Go dial engine assigns to a winning path
 /// (`internal/dial/Route.Kind`). It is the single source of truth the UI maps to

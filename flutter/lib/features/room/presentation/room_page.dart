@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/domain/agent_display.dart';
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/agent_widgets.dart';
-import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/agent_display.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
+import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Callback to open a node's terminal, optionally jumping straight to a
 /// specific muxer tab (e.g. from a cross-node agent row).

@@ -1,12 +1,12 @@
 import 'dart:convert';
 
-import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/markdown/tunn_markdown.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 
 /// Files larger than this are not previewed at all.
 const int previewMaxBytes = 16 << 20;

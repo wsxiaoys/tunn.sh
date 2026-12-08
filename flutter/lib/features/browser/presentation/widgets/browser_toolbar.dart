@@ -1,5 +1,5 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
 
 /// The small capsule shown at the top of the page while the chrome is
 /// collapsed. Tapping it brings the top bar and the bottom toolbar back, so the

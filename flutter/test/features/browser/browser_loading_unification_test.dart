@@ -1,16 +1,16 @@
 import 'dart:async';
 
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_page.dart';
-import 'package:conduit/features/browser/presentation/browser_surface_state.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_page.dart';
+import 'package:tunn_app/features/browser/presentation/browser_surface_state.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 import 'browser_test_support.dart';

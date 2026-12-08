@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 
-const String _packagePrefix = 'package:conduit/';
+const String _packagePrefix = 'package:tunn_app/';
 
 const Set<String> _forbiddenDomainFlutterPackages = <String>{
   'package:flutter/material.dart',
@@ -313,9 +313,9 @@ void main() {
   });
 
   group('Directive parser and path resolver self-tests', () {
-    test('parses package:conduit, external, relative, and export directives', () {
+    test('parses package:tunn_app, external, relative, and export directives', () {
       const source = '''
-import 'package:conduit/core/logging/logger.dart';
+import 'package:tunn_app/core/logging/logger.dart';
 import 'package:flutter/material.dart';
 import './local_helper.dart';
 import '../domain/model.dart' as model;
@@ -334,7 +334,7 @@ export '../../shared/types.dart' show Foo;
         equals(<({String kind, String raw, String? internal})>[
           (
             kind: 'import',
-            raw: 'package:conduit/core/logging/logger.dart',
+            raw: 'package:tunn_app/core/logging/logger.dart',
             internal: 'core/logging/logger.dart',
           ),
           (
@@ -365,7 +365,7 @@ export '../../shared/types.dart' show Foo;
       const source = '''
 import 'stub_client.dart'
     if (dart.library.io) '../data/io_client.dart'
-    if (dart.library.js_interop == 'true') 'package:conduit/features/demo/data/web_client.dart'
+    if (dart.library.js_interop == 'true') 'package:tunn_app/features/demo/data/web_client.dart'
     as client;
 
 export 'base.dart'
@@ -393,23 +393,23 @@ export 'base.dart'
 
     test('ignores directives inside comments and string literals', () {
       const source = r'''
-// import 'package:conduit/app/app.dart';
+// import 'package:tunn_app/app/app.dart';
 /*
-  import 'package:conduit/features/room/data/repo.dart';
+  import 'package:tunn_app/features/room/data/repo.dart';
   /* nested comment: export '../data/nested.dart'; */
-  export 'package:conduit/app/router.dart';
+  export 'package:tunn_app/app/router.dart';
 */
-import 'package:conduit/core/result.dart';
+import 'package:tunn_app/core/result.dart';
 
-const String singleQuoted = "import 'package:conduit/app/fake1.dart';";
-const String doubleQuoted = 'export "package:conduit/app/fake2.dart";';
+const String singleQuoted = "import 'package:tunn_app/app/fake1.dart';";
+const String doubleQuoted = 'export "package:tunn_app/app/fake2.dart";';
 const String rawTriple = r"""
-import 'package:conduit/app/fake3.dart';
+import 'package:tunn_app/app/fake3.dart';
 export '../data/fake4.dart';
 """;
 
 String buildSnippet(String name) {
-  final interpolated = 'header ${name.isEmpty ? "import 'package:conduit/app/fake5.dart';" : name}';
+  final interpolated = 'header ${name.isEmpty ? "import 'package:tunn_app/app/fake5.dart';" : name}';
   return interpolated;
 }
 ''';
@@ -428,7 +428,7 @@ String buildSnippet(String name) {
     test('parses adjacent string literal URIs, annotations, and part directives', () {
       const source = '''
 @Deprecated('use v2')
-import 'package:conduit/' 'app/app.dart' deferred as app;
+import 'package:tunn_app/' 'app/app.dart' deferred as app;
 import 'stub.dart'
     if (dart.library.io) '../data/' 'io_impl.dart';
 part '../data/part_file.dart';

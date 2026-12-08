@@ -2,16 +2,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/core/ssh/bastion_ssh_socket.dart';
-import 'package:conduit/core/ssh/native_tunn_dial.dart';
-import 'package:conduit/core/ssh/tcp_ssh_socket.dart';
-import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/ssh/bastion_ssh_socket.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/ssh/tcp_ssh_socket.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
 /// Resolves the relay target a node hops through, by id.
 typedef BastionHostResolver = RoomTarget? Function(String id);

@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
 /// The embedded-transport [TunnDial]: it starts an in-process Go dial session
 /// backed directly by a `Dart_Port` (`ReceivePort`) for Go → Dart bytes and

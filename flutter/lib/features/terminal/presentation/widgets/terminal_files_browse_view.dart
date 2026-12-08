@@ -1,8 +1,8 @@
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 
 /// Button in the Browse path bar that opens the New tab sheet in the current
 /// folder.

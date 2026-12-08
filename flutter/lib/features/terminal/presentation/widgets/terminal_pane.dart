@@ -1,20 +1,20 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
-import 'package:conduit/features/terminal/presentation/terminal_overlay_state.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 
 /// The live terminal pane: surface with connection/switching overlays,
 /// optional compose input line, and bottom keyboard bar.

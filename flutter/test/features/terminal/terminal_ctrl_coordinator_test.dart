@@ -1,11 +1,11 @@
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/presentation/remote_git_branch_resolver.dart';
-import 'package:conduit/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
 
 class _FakeCtrlAux implements SshSessionAux {
   TermState? nextState;

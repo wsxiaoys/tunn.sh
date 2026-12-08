@@ -1,7 +1,7 @@
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/browser/presentation/browser_address_suggestions.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/browser/presentation/browser_address_suggestions.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 void main() {
   BrowserBookmark bookmark(String url, String title) => BrowserBookmark(

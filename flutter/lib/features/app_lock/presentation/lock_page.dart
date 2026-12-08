@@ -1,8 +1,8 @@
-import 'package:conduit/core/presentation/theme_sheet.dart';
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/theme_sheet.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
 
 /// Height of the empty hero slot above the wordmark. Detail, not a layout
 /// metric: it restores the position the block had while the lock page still

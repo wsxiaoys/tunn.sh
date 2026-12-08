@@ -465,7 +465,7 @@ interface TunnBrowserHostApi {
     fun setUp(binaryMessenger: BinaryMessenger, api: TunnBrowserHostApi?, messageChannelSuffix: String = "") {
       val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.loadUrl$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.loadUrl$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -483,7 +483,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.goBack$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.goBack$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -499,7 +499,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.goForward$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.goForward$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -515,7 +515,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.reload$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.reload$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -531,7 +531,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.stopLoading$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.stopLoading$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -547,7 +547,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.findInPage$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.findInPage$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -567,7 +567,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.clearFindInPage$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.clearFindInPage$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             CoroutineScope(Dispatchers.Main).launch {
@@ -585,7 +585,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.setPageZoom$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.setPageZoom$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -603,7 +603,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.clearSiteData$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.clearSiteData$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             CoroutineScope(Dispatchers.Main).launch {
@@ -621,7 +621,7 @@ interface TunnBrowserHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnBrowserHostApi.updateProxy$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.updateProxy$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -655,7 +655,7 @@ class TunnBrowserFlutterApi(private val binaryMessenger: BinaryMessenger, privat
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onNavigationState$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onNavigationState$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(stateArg)) {
         if (it is List<*>) {
@@ -674,7 +674,7 @@ class TunnBrowserFlutterApi(private val binaryMessenger: BinaryMessenger, privat
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onLoadError$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onLoadError$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(errorArg)) {
         if (it is List<*>) {
@@ -693,7 +693,7 @@ class TunnBrowserFlutterApi(private val binaryMessenger: BinaryMessenger, privat
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onOpenNewTab$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onOpenNewTab$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(urlArg)) {
         if (it is List<*>) {
@@ -712,7 +712,7 @@ class TunnBrowserFlutterApi(private val binaryMessenger: BinaryMessenger, privat
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onChromeCollapsed$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onChromeCollapsed$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(collapsedArg)) {
         if (it is List<*>) {
@@ -731,7 +731,7 @@ class TunnBrowserFlutterApi(private val binaryMessenger: BinaryMessenger, privat
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onFavicon$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onFavicon$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(iconDataUrlArg)) {
         if (it is List<*>) {

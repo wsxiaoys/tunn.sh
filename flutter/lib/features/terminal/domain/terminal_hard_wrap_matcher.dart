@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
-import 'package:conduit/features/terminal/domain/terminal_buffer_bounds.dart';
 import 'package:conduit_vt/conduit_vt.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_buffer_bounds.dart';
 
 /// Matches a list bullet, numbered list item, shell prompt, or comment marker
 /// followed by whitespace (e.g. `- `, `* `, `2. `, `$ `, `# `), which starts a

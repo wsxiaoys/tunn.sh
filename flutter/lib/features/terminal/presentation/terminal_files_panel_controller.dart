@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/git_changes.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 
 /// State controller for `TerminalFilesPanel`: manages Browse / Changes / Docs
 /// loading through [TerminalSessionController.filesCache], reconnect healing,

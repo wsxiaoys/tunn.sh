@@ -1,7 +1,5 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/markdown/tunn_code_highlight.dart';
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +10,8 @@ import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
 // ignore: implementation_imports
 import 'package:markdown_engine_flutter/src/built_in_mermaid.dart'
     show BuiltInMermaidDiagram;
+import 'package:tunn_app/core/presentation/markdown/tunn_code_highlight.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// The one Markdown dialect every surface renders: GitHub-flavoured
 /// (tables, task lists, strikethrough, footnotes, autolinks) plus TeX math

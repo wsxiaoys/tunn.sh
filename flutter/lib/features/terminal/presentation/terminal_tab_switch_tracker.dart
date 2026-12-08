@@ -1,7 +1,7 @@
 import 'dart:async';
 
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 /// Tracks in-flight tab-switch overlay state, redraw-grace waiting, and
 /// silent-reconnect pending tab selection.

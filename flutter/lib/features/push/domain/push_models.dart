@@ -1,8 +1,8 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
-export 'package:conduit/core/domain/delivered_push_alert.dart';
+export 'package:tunn_app/core/domain/delivered_push_alert.dart';
 
 /// Notification authorization status reported by `TunnPushHostApi` (iOS APNs
 /// and Android FCM).

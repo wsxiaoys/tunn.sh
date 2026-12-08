@@ -1,13 +1,13 @@
 import 'dart:io';
 
-import 'package:conduit/core/presentation/markdown/tunn_code_highlight.dart';
-import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
+import 'package:tunn_app/core/presentation/markdown/tunn_code_highlight.dart';
+import 'package:tunn_app/core/presentation/markdown/tunn_markdown.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// The four-hop routing diagram our agents actually draw: `flowchart LR`
 /// with quoted node labels and labelled edges.

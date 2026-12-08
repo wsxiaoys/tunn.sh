@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:conduit/core/ssh/tcp_ssh_socket.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/ssh/tcp_ssh_socket.dart';
 
 void main() {
   test('connects, exposes the remote address, and moves data', () async {

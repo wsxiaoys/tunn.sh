@@ -1,24 +1,24 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/presentation/terminal_page.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 
 import '../../support/test_doubles.dart';
 

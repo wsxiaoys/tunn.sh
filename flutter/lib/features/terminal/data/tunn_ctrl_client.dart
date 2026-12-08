@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/core/domain/terminal_event.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:tunn_app/core/domain/terminal_event.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 /// The byte channel a [TunnCtrlClient] speaks the JSON-lines protocol over: a
 /// `direct-tcpip` forward to `tunn.ctrl:0`. Abstracted from [SSHForwardChannel]

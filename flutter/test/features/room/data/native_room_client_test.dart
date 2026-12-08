@@ -1,9 +1,9 @@
 import 'dart:convert';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/data/native_room_client.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/features/room/data/native_room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 const _roomLine =
     '{"room":"ab12","self":"meng","nodes":['

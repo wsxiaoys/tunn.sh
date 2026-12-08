@@ -1,9 +1,9 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/presentation/live_activity_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
 
 /// Embeddable Live Activity (iOS) / Live Status Notification (Android) settings
 /// section for the Appearance sheet, with an Option A preview card and opt-in

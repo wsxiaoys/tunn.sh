@@ -1,9 +1,9 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
-import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
+import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 RoomInfo _room({
   String id = 'room-a',

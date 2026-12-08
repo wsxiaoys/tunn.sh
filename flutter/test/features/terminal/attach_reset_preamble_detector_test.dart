@@ -1,5 +1,5 @@
-import 'package:conduit/features/terminal/domain/attach_reset_preamble_detector.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/terminal/domain/attach_reset_preamble_detector.dart';
 
 void main() {
   group('AttachResetPreambleDetector', () {

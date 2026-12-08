@@ -1,6 +1,6 @@
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 
 /// Resolves the remote git branch for a shell's working directory over
 /// [SshSessionAux], guarding against stale in-flight lookups across directory

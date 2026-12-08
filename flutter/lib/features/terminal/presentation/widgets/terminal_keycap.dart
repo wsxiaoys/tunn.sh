@@ -1,5 +1,5 @@
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// The terminal keycap's height: every key in the key bar, and the `[N]` tab
 /// button wherever it appears.

@@ -1,9 +1,9 @@
 import 'dart:async';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 
 /// A [KvStore] that delegates to a [MemoryKvStore] and counts the writes per
 /// key, so a test can assert the workspace does not rewrite unchanged state.

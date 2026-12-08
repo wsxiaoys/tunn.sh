@@ -1,8 +1,8 @@
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/features/terminal/data/demo_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/terminal/data/demo_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 
 /// The one [RoomTarget] the demo opens: a named stand-in so the terminal shows
 /// a title and the session is keyed like any other.

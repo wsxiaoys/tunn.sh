@@ -854,7 +854,7 @@ interface TunnPushHostApi {
     fun setUp(binaryMessenger: BinaryMessenger, api: TunnPushHostApi?, messageChannelSuffix: String = "") {
       val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.requestPermission$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.requestPermission$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             CoroutineScope(Dispatchers.Main).launch {
@@ -871,7 +871,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.getStatus$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.getStatus$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             CoroutineScope(Dispatchers.Main).launch {
@@ -888,7 +888,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.getInitialNotification$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.getInitialNotification$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -903,7 +903,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.syncSharedPushKeychain$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.syncSharedPushKeychain$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -920,7 +920,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.clearSharedPushKeychain$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearSharedPushKeychain$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -935,7 +935,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.drainDeliveredAlerts$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.drainDeliveredAlerts$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -950,7 +950,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.drainDismissedAlerts$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.drainDismissedAlerts$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -965,7 +965,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.clearDeliveredNotifications$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearDeliveredNotifications$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -986,7 +986,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.reconcileDeliveredNotifications$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.reconcileDeliveredNotifications$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -1008,7 +1008,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.clearBadge$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearBadge$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             CoroutineScope(Dispatchers.Main).launch {
@@ -1026,7 +1026,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.openSettings$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.openSettings$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             CoroutineScope(Dispatchers.Main).launch {
@@ -1043,7 +1043,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.isLiveActivitySupported$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.isLiveActivitySupported$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -1058,7 +1058,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.setLiveActivityEnabled$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.setLiveActivityEnabled$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -1076,7 +1076,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.syncLiveActivity$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.syncLiveActivity$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -1094,7 +1094,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.endLiveActivity$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.endLiveActivity$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
@@ -1112,7 +1112,7 @@ interface TunnPushHostApi {
         }
       }
       run {
-        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.conduit.TunnPushHostApi.getInitialDeepLink$separatedMessageChannelSuffix", codec)
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.tunn_app.TunnPushHostApi.getInitialDeepLink$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
@@ -1141,7 +1141,7 @@ class TunnPushFlutterApi(private val binaryMessenger: BinaryMessenger, private v
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onToken$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onToken$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(eventArg)) {
         if (it is List<*>) {
@@ -1160,7 +1160,7 @@ class TunnPushFlutterApi(private val binaryMessenger: BinaryMessenger, private v
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onNotificationTap$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onNotificationTap$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(payloadArg)) {
         if (it is List<*>) {
@@ -1179,7 +1179,7 @@ class TunnPushFlutterApi(private val binaryMessenger: BinaryMessenger, private v
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onAlertDismiss$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onAlertDismiss$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(eventArg)) {
         if (it is List<*>) {
@@ -1201,7 +1201,7 @@ class TunnPushFlutterApi(private val binaryMessenger: BinaryMessenger, private v
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onLiveActivityToken$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onLiveActivityToken$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(eventArg)) {
         if (it is List<*>) {
@@ -1220,7 +1220,7 @@ class TunnPushFlutterApi(private val binaryMessenger: BinaryMessenger, private v
 {
     val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
     return suspendCancellableCoroutine { continuation ->
-      val channelName = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onDeepLink$separatedMessageChannelSuffix"
+      val channelName = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onDeepLink$separatedMessageChannelSuffix"
       val channel = BasicMessageChannel<Any?>(binaryMessenger, channelName, codec)
       channel.send(listOf(urlArg)) {
         if (it is List<*>) {

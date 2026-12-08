@@ -402,7 +402,7 @@ class TunnBrowserHostApi {
 
 
   Future<void> loadUrl(String url) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.loadUrl$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.loadUrl$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -419,7 +419,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> goBack() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.goBack$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.goBack$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -436,7 +436,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> goForward() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.goForward$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.goForward$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -453,7 +453,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> reload() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.reload$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.reload$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -470,7 +470,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> stopLoading() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.stopLoading$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.stopLoading$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -487,7 +487,7 @@ class TunnBrowserHostApi {
   }
 
   Future<BridgeBrowserFindResult> findInPage(String query, bool forward) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.findInPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.findInPage$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -505,7 +505,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> clearFindInPage() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.clearFindInPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.clearFindInPage$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -522,7 +522,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> setPageZoom(double zoom) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.setPageZoom$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.setPageZoom$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -539,7 +539,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> clearSiteData() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.clearSiteData$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.clearSiteData$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -556,7 +556,7 @@ class TunnBrowserHostApi {
   }
 
   Future<void> updateProxy(BridgeBrowserProxyConfig proxy) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnBrowserHostApi.updateProxy$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.updateProxy$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -594,7 +594,7 @@ abstract class TunnBrowserFlutterApi {
     messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onNavigationState$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onNavigationState$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -615,7 +615,7 @@ abstract class TunnBrowserFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onLoadError$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onLoadError$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -636,7 +636,7 @@ abstract class TunnBrowserFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onOpenNewTab$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onOpenNewTab$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -657,7 +657,7 @@ abstract class TunnBrowserFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onChromeCollapsed$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onChromeCollapsed$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -678,7 +678,7 @@ abstract class TunnBrowserFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onFavicon$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onFavicon$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);

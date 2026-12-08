@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/core/domain/alert_id.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/alert_id.dart';
 
 void main() {
   group('computeAlertEnvelopeId', () {

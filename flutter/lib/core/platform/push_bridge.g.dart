@@ -809,7 +809,7 @@ class TunnPushHostApi {
 
 
   Future<BridgePushPermissionResult> requestPermission() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.requestPermission$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.requestPermission$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -827,7 +827,7 @@ class TunnPushHostApi {
   }
 
   Future<BridgePushStatus> getStatus() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.getStatus$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.getStatus$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -845,7 +845,7 @@ class TunnPushHostApi {
   }
 
   Future<BridgePushTapPayload?> getInitialNotification() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.getInitialNotification$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.getInitialNotification$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -863,7 +863,7 @@ class TunnPushHostApi {
   }
 
   Future<bool> syncSharedPushKeychain(BridgeSharedPushKeychain keychain) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.syncSharedPushKeychain$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.syncSharedPushKeychain$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -881,7 +881,7 @@ class TunnPushHostApi {
   }
 
   Future<bool> clearSharedPushKeychain() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.clearSharedPushKeychain$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearSharedPushKeychain$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -899,7 +899,7 @@ class TunnPushHostApi {
   }
 
   Future<List<BridgeDeliveredPushAlert>> drainDeliveredAlerts() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.drainDeliveredAlerts$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.drainDeliveredAlerts$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -917,7 +917,7 @@ class TunnPushHostApi {
   }
 
   Future<List<BridgePushAlertDismissEvent>> drainDismissedAlerts() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.drainDismissedAlerts$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.drainDismissedAlerts$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -935,7 +935,7 @@ class TunnPushHostApi {
   }
 
   Future<void> clearDeliveredNotifications(String? node, String? tab) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.clearDeliveredNotifications$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearDeliveredNotifications$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -952,7 +952,7 @@ class TunnPushHostApi {
   }
 
   Future<void> reconcileDeliveredNotifications(String roomId, List<String> onlineNodes, List<String> activeAlertIds) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.reconcileDeliveredNotifications$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.reconcileDeliveredNotifications$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -969,7 +969,7 @@ class TunnPushHostApi {
   }
 
   Future<void> clearBadge() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.clearBadge$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearBadge$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -986,7 +986,7 @@ class TunnPushHostApi {
   }
 
   Future<bool> openSettings() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.openSettings$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.openSettings$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -1004,7 +1004,7 @@ class TunnPushHostApi {
   }
 
   Future<bool> isLiveActivitySupported() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.isLiveActivitySupported$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.isLiveActivitySupported$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -1022,7 +1022,7 @@ class TunnPushHostApi {
   }
 
   Future<void> setLiveActivityEnabled(bool enabled) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.setLiveActivityEnabled$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.setLiveActivityEnabled$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -1039,7 +1039,7 @@ class TunnPushHostApi {
   }
 
   Future<void> syncLiveActivity(BridgeLiveActivityCounts counts) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.syncLiveActivity$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.syncLiveActivity$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -1056,7 +1056,7 @@ class TunnPushHostApi {
   }
 
   Future<void> endLiveActivity(bool dismissImmediately) async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.endLiveActivity$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.endLiveActivity$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -1073,7 +1073,7 @@ class TunnPushHostApi {
   }
 
   Future<String?> getInitialDeepLink() async {
-    final pigeonVar_channelName = 'dev.flutter.pigeon.conduit.TunnPushHostApi.getInitialDeepLink$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channelName = 'dev.flutter.pigeon.tunn_app.TunnPushHostApi.getInitialDeepLink$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
@@ -1112,7 +1112,7 @@ abstract class TunnPushFlutterApi {
     messageChannelSuffix = messageChannelSuffix.isNotEmpty ? '.$messageChannelSuffix' : '';
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnPushFlutterApi.onToken$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onToken$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -1133,7 +1133,7 @@ abstract class TunnPushFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnPushFlutterApi.onNotificationTap$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onNotificationTap$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -1154,7 +1154,7 @@ abstract class TunnPushFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnPushFlutterApi.onAlertDismiss$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onAlertDismiss$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -1175,7 +1175,7 @@ abstract class TunnPushFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnPushFlutterApi.onLiveActivityToken$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onLiveActivityToken$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);
@@ -1196,7 +1196,7 @@ abstract class TunnPushFlutterApi {
     }
     {
       final pigeonVar_channel = BasicMessageChannel<Object?>(
-          'dev.flutter.pigeon.conduit.TunnPushFlutterApi.onDeepLink$messageChannelSuffix', pigeonChannelCodec,
+          'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onDeepLink$messageChannelSuffix', pigeonChannelCodec,
           binaryMessenger: binaryMessenger);
       if (api == null) {
         pigeonVar_channel.setMessageHandler(null);

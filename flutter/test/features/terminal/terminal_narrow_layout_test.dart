@@ -1,12 +1,12 @@
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
-import 'package:conduit/features/terminal/presentation/terminal_page.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 
 import '../../support/test_doubles.dart';
 

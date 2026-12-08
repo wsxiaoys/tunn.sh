@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/domain/netcheck_probe.dart';
-import 'package:conduit/features/room/domain/netcheck_result.dart';
-import 'package:conduit/features/room/domain/ping_probe.dart';
-import 'package:conduit/features/room/domain/ping_result.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_info_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
+import 'package:tunn_app/features/room/domain/netcheck_result.dart';
+import 'package:tunn_app/features/room/domain/ping_probe.dart';
+import 'package:tunn_app/features/room/domain/ping_result.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_info_page.dart';
 
 import '../../support/test_doubles.dart';
 

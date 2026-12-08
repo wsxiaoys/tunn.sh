@@ -1,9 +1,9 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/domain/alert_id.dart';
-import 'package:conduit/core/domain/delivered_push_alert.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/alert_id.dart';
+import 'package:tunn_app/core/domain/delivered_push_alert.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
-export 'package:conduit/core/domain/agent_display.dart'
+export 'package:tunn_app/core/domain/agent_display.dart'
     show formatCompactRelativeTime;
 
 /// How long a resolved `read` Inbox reminder is retained before being

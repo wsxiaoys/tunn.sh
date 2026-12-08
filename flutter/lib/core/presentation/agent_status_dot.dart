@@ -1,6 +1,6 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// The chromatic accent colour for an attention-worthy agent [state], or null
 /// for passive states ([AgentState.working] and [AgentState.idle]) that do not

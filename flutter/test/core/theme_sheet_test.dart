@@ -1,8 +1,8 @@
-import 'package:conduit/core/presentation/theme_sheet.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/presentation/theme_sheet.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
 
 import '../support/test_doubles.dart';
 

@@ -1,5 +1,5 @@
-import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
 abstract interface class SshTerminalSession {
   Stream<List<int>> get stdout;

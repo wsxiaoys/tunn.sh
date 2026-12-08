@@ -1,9 +1,9 @@
 import 'dart:convert';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/browser/domain/browser_storage.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 
-export 'package:conduit/features/browser/domain/browser_storage.dart';
+export 'package:tunn_app/features/browser/domain/browser_storage.dart';
 
 /// Persists the Browser's bookmarks and recent URLs in a [KvStore].
 ///

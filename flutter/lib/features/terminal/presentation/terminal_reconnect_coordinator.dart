@@ -1,10 +1,10 @@
 import 'dart:async';
 
-import 'package:conduit/features/terminal/domain/network_connectivity.dart';
-import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
+import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// Owns the terminal's automatic reconnect state machine, exponential backoff,
 /// foreground/background lifecycle transitions, and roaming network-change

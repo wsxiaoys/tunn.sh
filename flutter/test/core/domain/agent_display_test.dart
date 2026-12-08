@@ -1,6 +1,6 @@
-import 'package:conduit/core/domain/agent_display.dart';
-import 'package:conduit/core/domain/agent_status.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_display.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
 
 void main() {
   group('agentStatusPillLabel and human-readable status labels', () {

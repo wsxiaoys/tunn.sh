@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 Map<String, Map<String, Object?>> _indexVectors(Object? rawList) {
   final list = rawList! as List<Object?>;

@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import 'package:conduit/features/terminal/data/demo_terminal_session.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/terminal/data/demo_terminal_session.dart';
 
 void main() {
   /// Opens a demo session and collects everything it writes to stdout.

@@ -1,12 +1,12 @@
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import 'browser_test_support.dart';
 

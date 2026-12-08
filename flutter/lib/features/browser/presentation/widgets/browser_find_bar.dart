@@ -1,6 +1,6 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 
 /// The inline find-in-page bar: a query field, the `active/total` match counter,
 /// previous/next steppers, and a close button.

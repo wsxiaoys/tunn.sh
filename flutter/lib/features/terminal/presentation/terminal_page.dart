@@ -1,27 +1,27 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/sftp/domain/sftp_repository.dart';
-import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
-    show SftpUploadFile;
-import 'package:conduit/features/terminal/domain/compose_draft_store.dart';
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/presentation/terminal_compose_draft_binder.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_tap_action_handler.dart';
-import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_pane.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
+    show SftpUploadFile;
+import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_compose_draft_binder.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/empty_terminal_state.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 /// Picks local files for upload; injectable so tests can avoid the native

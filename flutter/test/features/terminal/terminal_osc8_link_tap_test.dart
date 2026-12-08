@@ -1,13 +1,13 @@
 import 'dart:convert';
 
-import 'package:conduit/core/platform/external_url_opener.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_page.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/platform/external_url_opener.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
 

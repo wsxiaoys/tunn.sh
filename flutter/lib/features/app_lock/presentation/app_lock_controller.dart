@@ -1,5 +1,5 @@
-import 'package:conduit/features/app_lock/domain/app_authenticator.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
 
 enum AppLockStatus { locked, checking, unlocked, unavailable }
 

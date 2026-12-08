@@ -1,11 +1,11 @@
 import 'dart:async';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Coordinates the room's SOCKS5 proxy lifecycle, endpoint updates, and
 /// `RoomNode -> SocksNode` synchronization between [RoomController] and

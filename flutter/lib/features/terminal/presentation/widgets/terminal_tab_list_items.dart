@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/agent_harness_icon.dart';
-import 'package:conduit/core/presentation/agent_status_dot.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/terminal/domain/agent_display.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/terminal/domain/agent_display.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// One workspace group's `+` in the sheet: opens the in-sheet New tab view
 /// prefilled with that workspace/folder.

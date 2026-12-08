@@ -1,7 +1,7 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
 
 /// The actions the page-actions (`⋮`) sheet can pop.
 enum BrowserPageAction {

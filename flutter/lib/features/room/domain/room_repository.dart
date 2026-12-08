@@ -1,5 +1,5 @@
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 /// Persistence for the room client's identity and relay address, both held in
 /// the device's secure storage.

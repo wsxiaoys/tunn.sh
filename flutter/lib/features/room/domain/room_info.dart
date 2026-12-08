@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/room/domain/room_agents_codec.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 /// The tunn.sh room as `ssh tunn.sh info --json` reports it.
 ///

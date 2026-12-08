@@ -1,5 +1,5 @@
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// A non-destructive banner shown over the terminal while the `tunn.ctrl:0`
 /// control channel is unavailable and retrying.

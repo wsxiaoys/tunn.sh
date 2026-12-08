@@ -1,7 +1,7 @@
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 void main() {
   group('normalizeBrowserUrl', () {

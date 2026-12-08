@@ -2,19 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/git_changes.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/presentation/markdown/tunn_markdown.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 
 import '../../support/test_doubles.dart';
 

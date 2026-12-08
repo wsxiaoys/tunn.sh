@@ -1,14 +1,14 @@
 import 'dart:async';
 
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/presentation/push_controller.dart';
-import 'package:conduit/features/room/domain/inbox.dart';
-import 'package:conduit/features/room/domain/inbox_repository.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/presentation/push_controller.dart';
+import 'package:tunn_app/features/room/domain/inbox.dart';
+import 'package:tunn_app/features/room/domain/inbox_repository.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 /// Coordinates the per-room persistent Inbox: loading and saving via
 /// [InboxRepository], reconciling live [RoomInfo] snapshots, draining

@@ -1,11 +1,11 @@
 import 'dart:async';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/domain/push_service.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Persisted preference key for the opt-in Live Activity / Live Status feature.
 const String liveActivityEnabledKvKey = 'live_activity_enabled';

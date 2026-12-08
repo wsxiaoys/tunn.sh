@@ -1,8 +1,8 @@
 import 'dart:async';
 
-import 'package:conduit/features/terminal/domain/compose_draft_store.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/widgets.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// Binds a terminal compose [TextEditingController] to a [ComposeDraftStore],
 /// managing store ownership, initial hydration, transient tab-id migration,

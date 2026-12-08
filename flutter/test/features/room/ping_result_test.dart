@@ -1,7 +1,7 @@
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/data/ping_probe.dart';
-import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/features/room/data/ping_probe.dart';
+import 'package:tunn_app/features/room/domain/ping_result.dart';
 
 /// The JSON `internal/dial.PingResult.WriteJSON` produces for the Go tests'
 /// `sampleResult()`: two answering routes, a skip, and the relay.

@@ -1,5 +1,5 @@
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 /// Prefix for local placeholder tab ids assigned before the node confirms a
 /// newly created tab.

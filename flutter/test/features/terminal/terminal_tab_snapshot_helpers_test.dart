@@ -1,8 +1,8 @@
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
-import 'package:conduit/features/terminal/presentation/terminal_tap_action_handler.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tap_action_handler.dart';
 
 void main() {
   group('terminal_tab_snapshot_helpers', () {
@@ -115,15 +115,15 @@ void main() {
         bestEffortInitialTerminalPath(
           '~/src/app.dart',
           cwd: '/work',
-          home: '/Users/meng',
+          home: '/Users/dev',
         ),
-        '/Users/meng/src/app.dart',
+        '/Users/dev/src/app.dart',
       );
       expect(
         bestEffortInitialTerminalPath(
           '/a/b/../c.txt',
           cwd: '/work',
-          home: '/Users/meng',
+          home: '/Users/dev',
         ),
         '/a/c.txt',
       );
@@ -131,7 +131,7 @@ void main() {
         bestEffortInitialTerminalPath(
           'lib/main.dart',
           cwd: '/work/proj',
-          home: '/Users/meng',
+          home: '/Users/dev',
         ),
         '/work/proj/lib/main.dart',
       );

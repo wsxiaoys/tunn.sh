@@ -1,8 +1,8 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 /// The shortcut list the load-error view's `Shortcuts` escape opens.
 class BrowserNodesSheet extends StatelessWidget {

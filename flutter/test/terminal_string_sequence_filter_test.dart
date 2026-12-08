@@ -1,5 +1,5 @@
-import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_string_sequence_filter.dart';
 
 void main() {
   const esc = '\x1b';

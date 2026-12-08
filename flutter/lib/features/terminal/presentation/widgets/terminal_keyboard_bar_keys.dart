@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 
 /// The one keycap label style: 13pt semibold, accent when [selected].
 TextStyle terminalKeycapLabelStyle(

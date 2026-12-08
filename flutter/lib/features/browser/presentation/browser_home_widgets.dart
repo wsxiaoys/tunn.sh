@@ -1,12 +1,12 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/features/browser/domain/browser_storage.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/features/browser/domain/browser_storage.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 /// The ports offered as one-tap chips when launching a node's dev server.
 const List<int> defaultBrowserPorts = <int>[3000, 5173, 8000, 8080];

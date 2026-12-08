@@ -1,6 +1,6 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Explains why a relay host-key mismatch happened when offering recovery.
 const String relayHostKeyMismatchHint =

@@ -1,6 +1,6 @@
-import 'package:conduit/features/browser/domain/browser_storage.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/browser/domain/browser_storage.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 /// Where an address-bar suggestion comes from: a saved bookmark, the recents
 /// list, or an online room node.

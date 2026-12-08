@@ -1,10 +1,10 @@
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/sftp/data/demo_sftp_repository.dart';
-import 'package:conduit/features/terminal/data/demo_ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/presentation/terminal_page.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/sftp/data/demo_sftp_repository.dart';
+import 'package:tunn_app/features/terminal/data/demo_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 /// The in-app demo: the ordinary terminal screen, running the bundled
 /// [DemoTerminalSession] and offering the bundled files tree from the header's

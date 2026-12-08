@@ -1,8 +1,8 @@
 import 'dart:convert';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/room/domain/inbox.dart';
-import 'package:conduit/features/room/domain/inbox_repository.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/room/domain/inbox.dart';
+import 'package:tunn_app/features/room/domain/inbox_repository.dart';
 
 /// Persists per-room Inbox reminder entries (`roomId -> List<InboxEntry>`)
 /// in a [KvStore].

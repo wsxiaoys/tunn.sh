@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/app/room_watch_coordinator.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/domain/room_watch_source.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/room_watch_coordinator.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_watch_source.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../support/test_doubles.dart';
 

@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:isolate';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/features/push/domain/push_service.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 /// Matches [NativeRoomClient] and [NativeTunnDial] so `tunn_relay_exec` shares
 /// the same pooled relay connection key.

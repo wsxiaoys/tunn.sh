@@ -1,9 +1,9 @@
 import 'dart:async';
 
-import 'package:conduit/core/paths/posix_paths.dart';
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
 
 /// Tracks live and optimistic working-directory metadata, per-tab known cwds,
 /// pre-switch/pre-optimistic rollback snapshots, and remote git branch lookup.

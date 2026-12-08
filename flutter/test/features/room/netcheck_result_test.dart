@@ -1,5 +1,5 @@
-import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 
 void main() {
   group('NetcheckResult.tryParse', () {

@@ -1,18 +1,18 @@
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/domain/netcheck_probe.dart';
-import 'package:conduit/features/room/domain/netcheck_result.dart';
-import 'package:conduit/features/room/domain/ping_probe.dart';
-import 'package:conduit/features/room/domain/ping_result.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/inbox_page.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/room/presentation/room_info_page.dart';
-import 'package:conduit/features/room/presentation/room_page.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
+import 'package:tunn_app/features/room/domain/netcheck_result.dart';
+import 'package:tunn_app/features/room/domain/ping_probe.dart';
+import 'package:tunn_app/features/room/domain/ping_result.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/inbox_page.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/presentation/room_info_page.dart';
+import 'package:tunn_app/features/room/presentation/room_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
 

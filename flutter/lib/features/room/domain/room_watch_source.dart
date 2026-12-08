@@ -1,4 +1,4 @@
-import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 /// One live `info --json --watch` stream. Calling [stop] cancels the
 /// underlying watch and releases its resources; it is idempotent.

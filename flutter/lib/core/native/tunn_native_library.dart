@@ -1,12 +1,12 @@
 import 'dart:ffi';
 
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/core/native/tunn_dylib_loader.dart';
-import 'package:conduit/core/native/tunn_socks_library.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/native/tunn_dylib_loader.dart';
+import 'package:tunn_app/core/native/tunn_socks_library.dart';
 
-export 'package:conduit/core/native/tunn_dial_library.dart';
-export 'package:conduit/core/native/tunn_dylib_loader.dart';
-export 'package:conduit/core/native/tunn_socks_library.dart';
+export 'package:tunn_app/core/native/tunn_dial_library.dart';
+export 'package:tunn_app/core/native/tunn_dylib_loader.dart';
+export 'package:tunn_app/core/native/tunn_socks_library.dart';
 
 /// Unified handle to the embedded `libtunn` Go engine, binding both the dial
 /// bridge ([dial]) and the SOCKS5 bridge ([socks]) from the same

@@ -1,14 +1,14 @@
 import 'dart:typed_data';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/core/paths/posix_paths.dart';
-import 'package:conduit/core/ssh/ssh_client_factory.dart';
-import 'package:conduit/core/ssh/ssh_error_formatter.dart';
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/sftp/domain/sftp_repository.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
+import 'package:tunn_app/core/ssh/ssh_error_formatter.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 
 class DartSshSftpRepository implements SftpRepository {
   const DartSshSftpRepository({this.resolveBastionHost});

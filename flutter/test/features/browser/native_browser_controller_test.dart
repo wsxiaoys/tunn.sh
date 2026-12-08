@@ -1,7 +1,7 @@
-import 'package:conduit/core/platform/browser_bridge.g.dart';
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/platform/browser_bridge.g.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -10,10 +10,10 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
   String hostChannel(int viewId, String method) =>
-      'dev.flutter.pigeon.conduit.TunnBrowserHostApi.$method.$viewId';
+      'dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.$method.$viewId';
 
   String flutterChannel(int viewId, String method) =>
-      'dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.$method.$viewId';
+      'dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.$method.$viewId';
 
   /// Feeds one platform -> Dart Pigeon event into the view's FlutterApi channel.
   Future<void> emit(int viewId, String method, List<Object?> args) {

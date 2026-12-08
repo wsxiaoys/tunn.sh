@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
 
 /// The README the demo's file tree carries, also printed by the demo terminal's
 /// `cat README`. Kept as one constant so the two cannot drift.

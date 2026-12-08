@@ -1,14 +1,14 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/domain/alert_id.dart';
-import 'package:conduit/core/domain/delivered_push_alert.dart';
-import 'package:conduit/core/platform/push_bridge.g.dart';
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/push/data/pigeon_push_service.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/room/data/inbox_repository.dart';
-import 'package:conduit/features/room/domain/inbox.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/alert_id.dart';
+import 'package:tunn_app/core/domain/delivered_push_alert.dart';
+import 'package:tunn_app/core/platform/push_bridge.g.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/room/data/inbox_repository.dart';
+import 'package:tunn_app/features/room/domain/inbox.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 void main() {
   final baseNow = DateTime.utc(2026, 12, 5, 12, 0, 0);

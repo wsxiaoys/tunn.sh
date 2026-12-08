@@ -1,9 +1,9 @@
 import 'dart:async';
 
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/domain/room_watch_source.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_watch_source.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Coordinates the live `info --json --watch` subscription for the active room:
 /// target diffing, stream subscription lifecycle, exponential-backoff reconnect

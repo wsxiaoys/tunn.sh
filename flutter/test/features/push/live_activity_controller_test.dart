@@ -1,19 +1,19 @@
 import 'dart:async';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/platform/push_bridge.g.dart';
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/push/data/native_push_relay_client.dart';
-import 'package:conduit/features/push/data/pigeon_push_service.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/presentation/live_activity_controller.dart';
-import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
-import 'package:conduit/features/room/domain/room_client.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/platform/push_bridge.g.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
+import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/presentation/live_activity_controller.dart';
+import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
+import 'package:tunn_app/features/room/domain/room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 import 'push_controller_test.dart';
@@ -985,10 +985,10 @@ void main() {
     late List<(String method, List<Object?>? args)> calls;
 
     String hostChannel(String method) =>
-        'dev.flutter.pigeon.conduit.TunnPushHostApi.$method.$suffix';
+        'dev.flutter.pigeon.tunn_app.TunnPushHostApi.$method.$suffix';
 
     String flutterChannel(String method) =>
-        'dev.flutter.pigeon.conduit.TunnPushFlutterApi.$method.$suffix';
+        'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.$method.$suffix';
 
     setUp(() {
       calls = <(String, List<Object?>?)>[];

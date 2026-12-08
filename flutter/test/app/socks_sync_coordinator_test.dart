@@ -1,11 +1,11 @@
-import 'package:conduit/app/socks_sync_coordinator.dart';
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/socks_sync_coordinator.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../features/browser/browser_test_support.dart';
 import '../support/test_doubles.dart';

@@ -1,4 +1,4 @@
-import 'package:conduit/core/domain/terminal_event.dart';
+import 'package:tunn_app/core/domain/terminal_event.dart';
 
 /// Correlates structured latency diagnostics (`t0`–`t4`) across push
 /// notification taps, foreground resumes, SSH reconnects, first stdout / tab

@@ -1,7 +1,7 @@
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
 
 /// Identifies the collapsible drawer's toggle.
 const keyboardBarToggleKey = Key('keyboardBarToggle');

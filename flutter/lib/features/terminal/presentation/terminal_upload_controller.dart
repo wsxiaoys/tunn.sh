@@ -2,13 +2,13 @@
 
 import 'dart:async';
 
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/features/sftp/domain/sftp_repository.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
-    show SftpUploadFile;
-import 'package:conduit/features/sftp/domain/upload_path.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_repository.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
+    show SftpUploadFile;
+import 'package:tunn_app/features/sftp/domain/upload_path.dart';
 
 enum TerminalUploadPhase {
   confirming,
