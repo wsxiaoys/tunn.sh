@@ -49,6 +49,10 @@ type RelayClientConfig struct {
 	// (relay, user, key, pin) shares one warm *ssh.Client. A private pool is
 	// for tests that need isolation.
 	Pool *RelayPool
+
+	// punchTimeout overrides the per-attempt punch signaling timeout in tests
+	// (0 defaults to punchTimeout).
+	punchTimeout time.Duration
 }
 
 // RelayClient is the embedded (in-process) RelayTransport. It speaks ssh to the
@@ -481,7 +485,11 @@ func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 	// connection its own budget while keeping caller p.ctx expiry distinct from
 	// an op timeout.
 	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
-		resp, err := p.c.signalOp(rc, p.ctx, punchTimeout, proto.SignalOpPunch, p.c.cfg.Target, req)
+		timeout := punchTimeout
+		if p.c.cfg.punchTimeout > 0 {
+			timeout = p.c.cfg.punchTimeout
+		}
+		resp, err := p.c.signalOp(rc, p.ctx, timeout, proto.SignalOpPunch, p.c.cfg.Target, req)
 		if err != nil {
 			return proto.PunchResp{}, err
 		}

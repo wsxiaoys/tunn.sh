@@ -1077,7 +1077,9 @@ func TestRelayConnDead(t *testing.T) {
 // enforces SetDeadline on a stalled ssh.Channel Read and disarms the timer
 // cleanly when SetDeadline(time.Time{}) is called.
 func TestChannelPipeSetDeadline(t *testing.T) {
+	t.Parallel()
 	t.Run("unblocks-stalled-read", func(t *testing.T) {
+		t.Parallel()
 		release := make(chan struct{})
 		t.Cleanup(func() { close(release) })
 		fr := startFakeRelay(t, proto.PunchResp{}, func(c net.Conn) {
@@ -1119,6 +1121,7 @@ func TestChannelPipeSetDeadline(t *testing.T) {
 	})
 
 	t.Run("zero-disarms-deadline", func(t *testing.T) {
+		t.Parallel()
 		sendData := make(chan struct{})
 		fr := startFakeRelay(t, proto.PunchResp{}, func(c net.Conn) {
 			defer c.Close()

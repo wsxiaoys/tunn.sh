@@ -95,6 +95,7 @@ const (
 	// to settle before the route's RTT is published (see dialWinner); past it
 	// the route is reported by the next race instead of a stale sample.
 	rttReportTimeout  = 10 * time.Second
+	punchTimeout      = 8 * time.Second // the punch signaling exchange (ssh)
 	relayStartTimeout = 8 * time.Second // the relay's first byte (readiness)
 	// relayStderrGrace bounds how long DialRelay waits for the `ssh -W` child
 	// to flush its stderr (the relay's refusal line) after a failed readiness
@@ -108,10 +109,6 @@ const (
 	// candidates while it tries to open its own NAT pinhole.
 	punchSprayInterval = 150 * time.Millisecond
 )
-
-// punchTimeout bounds the punch signaling exchange (ssh). It is a var (test
-// seam) so tests can shrink it.
-var punchTimeout = 8 * time.Second
 
 // Route is the live path a dial session settled on. Kind is the UI vocabulary
 // the race assigns to a winner ("direct", "direct-wan", "peer-relay", "relay");
