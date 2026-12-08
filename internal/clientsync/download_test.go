@@ -44,7 +44,8 @@ func assertNoTempLeft(t *testing.T, dir string) {
 // rejected before the rename, leaving the existing $cache/tunn untouched. A
 // working binary passes.
 func TestDownloadBinaryPreflight(t *testing.T) {
-	t.Parallel()
+	// Keep sequential: downloadBinary writes and directly execs a temp binary,
+	// which can hit Linux ETXTBSY (golang/go#22315) under concurrent forks.
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	cases := []struct {
 		name    string
