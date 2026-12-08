@@ -6,6 +6,7 @@ import (
 )
 
 func TestNormalizeName(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"dev@Workstation-A.local":      "workstation-a",
 		"Box-1.example.com":            "box-1",
@@ -32,6 +33,7 @@ func TestNormalizeName(t *testing.T) {
 // TestValidName pins the boundary the client-side host parser relies on:
 // `<name>.tunn` is only a target when <name> is a single lowercase DNS label.
 func TestValidName(t *testing.T) {
+	t.Parallel()
 	for name, want := range map[string]bool{
 		"laptop":                true,
 		"box-1":                 true,

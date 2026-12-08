@@ -48,6 +48,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // The listener binds exactly the address it is given; loopback is allowed.
 // A wildcard host or a missing/zero port is refused before binding.
 func TestCheckAddr(t *testing.T) {
+	t.Parallel()
 	for _, ok := range []string{"127.0.0.1:7443", "[::1]:7443", "[fdaa:0:1::2]:7443", "edge.internal:7443"} {
 		if err := CheckAddr(ok); err != nil {
 			t.Errorf("CheckAddr(%q) = %v; want ok", ok, err)
@@ -82,6 +83,7 @@ func interfaceAddrs(t *testing.T, cidrs ...string) func() ([]net.Addr, error) {
 
 // An explicit address is returned unchanged; auto never enumerates.
 func TestResolveAddrExplicitVerbatim(t *testing.T) {
+	t.Parallel()
 	unused := func() ([]net.Addr, error) { t.Fatal("enumerated interfaces"); return nil, nil }
 	for _, addr := range []string{"", "127.0.0.1:7443", "edge.internal:7443", "0.0.0.0:7443"} {
 		if got, err := ResolveAddr(addr, unused); err != nil || got != addr {
@@ -93,6 +95,7 @@ func TestResolveAddrExplicitVerbatim(t *testing.T) {
 // auto on a representative interface set: two container-local IPv4s, one
 // ULA, a link-local and loopback. The ULA is used.
 func TestResolveAddrAutoSingleULA(t *testing.T) {
+	t.Parallel()
 	got, err := ResolveAddr(Auto, interfaceAddrs(t,
 		"127.0.0.1/8", "::1/128",
 		"10.1.2.3/29", "10.1.2.4/29",
@@ -109,6 +112,7 @@ func TestResolveAddrAutoSingleULA(t *testing.T) {
 // auto refuses rather than guesses: no ULA, two ULAs, or an IPv4-only host
 // stop it, and the message names the explicit form.
 func TestResolveAddrAutoRefused(t *testing.T) {
+	t.Parallel()
 	for name, cidrs := range map[string][]string{
 		"zero ULA":  {"::1/128", "fe80::1/64", "2001:db8::1/64"},
 		"two ULAs":  {"fdaa:0:1::2/112", "fd00:abcd::5/64"},
@@ -125,6 +129,7 @@ func TestResolveAddrAutoRefused(t *testing.T) {
 }
 
 func TestListenBindsGivenAddress(t *testing.T) {
+	t.Parallel()
 	addr := freeAddr(t)
 	l, err := Listen(addr, "a", nil)
 	if err != nil {
@@ -139,6 +144,7 @@ func TestListenBindsGivenAddress(t *testing.T) {
 // A dialer and a listener complete the hello: each learns the other's edge
 // id, the yamux session works, and later uses reuse the pooled session.
 func TestPoolDialsAndReuses(t *testing.T) {
+	t.Parallel()
 	l := listen(t, "b")
 	p := NewPool("a")
 	defer p.Close()
@@ -169,6 +175,7 @@ func TestPoolDialsAndReuses(t *testing.T) {
 // An unknown hello version is refused: the listener closes the connection
 // without answering.
 func TestListenerRefusesUnknownVersion(t *testing.T) {
+	t.Parallel()
 	l := listen(t, "b")
 	c, err := net.Dial("tcp", l.Addr().String())
 	if err != nil {
@@ -189,6 +196,7 @@ func TestListenerRefusesUnknownVersion(t *testing.T) {
 
 // The dialer refuses a peer answering with an unknown version.
 func TestPoolRefusesUnknownVersion(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +221,7 @@ func TestPoolRefusesUnknownVersion(t *testing.T) {
 // A dropped peer is redialed: once its session ends, the next use dials a
 // new one instead of handing out the dead session.
 func TestPoolRedialsDroppedPeer(t *testing.T) {
+	t.Parallel()
 	addr := freeAddr(t)
 	l, err := Listen(addr, "b", nil)
 	if err != nil {
@@ -249,6 +258,7 @@ func TestPoolRedialsDroppedPeer(t *testing.T) {
 // — does not grow the map forever. A live session is kept regardless of how
 // long ago it was last used.
 func TestPoolPrunesStalePeers(t *testing.T) {
+	t.Parallel()
 	live := listen(t, "b")
 	p := NewPool("a")
 	defer p.Close()
@@ -299,6 +309,7 @@ func TestPoolPrunesStalePeers(t *testing.T) {
 // A peer that cannot be dialed is backed off: the next use fails at once
 // without dialing, and the pause grows per failure up to a ceiling.
 func TestPoolBacksOffFailedPeer(t *testing.T) {
+	t.Parallel()
 	addr := freeAddr(t) // nothing listens
 	p := NewPool("a")
 	if _, err := p.Session(addr); err == nil || errors.Is(err, ErrBackoff) {
@@ -315,6 +326,7 @@ func TestPoolBacksOffFailedPeer(t *testing.T) {
 // Bytes the dialer sends right after its hello reach the yamux session, not
 // the hello reader's buffer.
 func TestHelloKeepsFollowingBytes(t *testing.T) {
+	t.Parallel()
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
@@ -347,6 +359,7 @@ func dropPeer(l *Listener) {
 // draining edge's splices keep relaying: the pooled session still works, a
 // new dial is refused.
 func TestListenerCloseKeepsSessions(t *testing.T) {
+	t.Parallel()
 	l := listen(t, "b")
 	p := NewPool("a")
 	defer p.Close()
@@ -374,6 +387,7 @@ func TestListenerCloseKeepsSessions(t *testing.T) {
 // was the TestListenerCloseKeepsSessions flake: the listener answered the
 // hello before deciding, then refused a session the dialer already held.
 func TestListenerCloseRefusesInFlightDial(t *testing.T) {
+	t.Parallel()
 	l := listen(t, "b")
 	if err := l.Close(); err != nil {
 		t.Fatal(err)

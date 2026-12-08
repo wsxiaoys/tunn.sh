@@ -40,6 +40,7 @@ func samePick(got []relayPeer, want ...string) bool {
 // Both endpoints are cone-capable here (they each have an srflx candidate), so
 // every relay with an srflx candidate is reachable by both legs.
 func TestPickRelays(t *testing.T) {
+	t.Parallel()
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	t1, t2, t3 := now, now.Add(time.Minute), now.Add(2*time.Minute)
@@ -96,6 +97,7 @@ func TestPickRelays(t *testing.T) {
 // edge regions: 0 when the relay sits in both known regions, 1 when it sits in
 // one of them, 2 otherwise (unknown region, no anchor, or a third region).
 func TestRegionScore(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		region, a, b string
 		want         int
@@ -120,6 +122,7 @@ func TestRegionScore(t *testing.T) {
 // over an older one on a third continent: both sit in tier 2, so the pick must
 // break the tie by region affinity before uptime.
 func TestPickRelaysRegionAffinityBeatsUptime(t *testing.T) {
+	t.Parallel()
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	an := relayAnchors{aRegion: "nrt", bRegion: "nrt"}
@@ -139,6 +142,7 @@ func TestPickRelaysRegionAffinityBeatsUptime(t *testing.T) {
 // Inside one tier, a relay in either the caller's or the target's region ranks
 // above one in a third region, and the two matches tie-break by uptime.
 func TestPickRelaysRegionAffinityOrder(t *testing.T) {
+	t.Parallel()
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	an := relayAnchors{aRegion: "nrt", bRegion: "sin"}
@@ -161,6 +165,7 @@ func TestPickRelaysRegionAffinityOrder(t *testing.T) {
 // (tier 3) beats one in an unrelated region (tier 4), even though neither is
 // co-located or directly reachable at a public IP.
 func TestPickRelaysRegionAffinityTier3(t *testing.T) {
+	t.Parallel()
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	// The target's region differs from the caller's: the caller's own region
@@ -191,6 +196,7 @@ func relayHello(port int) proto.Msg {
 // PickRelays reads the room's online nodes and keeps only the eligible relays,
 // excluding the caller and the target even when they advertise the kind.
 func TestMeshPickRelays(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	// The caller and the target are nodes too, and both advertise the relay
 	// kind: only the exclusion keeps them out.
@@ -244,6 +250,7 @@ func TestMeshPickRelays(t *testing.T) {
 // an unreachable relay and stall the caller for seconds. Shared PublicIP still
 // ranks two reachable cone legs Tier 1.
 func TestPickRelaysLegReachability(t *testing.T) {
+	t.Parallel()
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	t1, t2, t3 := now, now.Add(time.Minute), now.Add(2*time.Minute)

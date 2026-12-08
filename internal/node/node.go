@@ -53,6 +53,122 @@ type Config struct {
 	// it does not advertise the StreamRelay capability, so the server never
 	// picks it as R. Set by `tunn connect --peer-relay=false` / TUNN_PEER_RELAY=0.
 	NoRelay bool
+
+	// hooks injects test seams without mutating package-level state. Nil in
+	// production; every accessor on *nodeHooks is nil-safe.
+	hooks *nodeHooks
+}
+
+const (
+	// defaultInitialBackoff is the delay before the first retry, doubled on
+	// each consecutive failure up to 30s.
+	defaultInitialBackoff = time.Second
+
+	// defaultNetmonPingTimeout bounds the liveness probe a network change
+	// triggers on the live relay tunnel.
+	defaultNetmonPingTimeout = 2 * time.Second
+)
+
+// nodeHooks holds optional test seams injected through Config.hooks. A nil
+// *nodeHooks (and any nil/zero field on it) falls back to the real production
+// implementation via the nil-safe accessor methods below.
+type nodeHooks struct {
+	initialBackoff    time.Duration
+	connectOnce       func(context.Context, Config, *innerServer, *directLink, *bool, bool) error
+	subscribeNetmon   func(context.Context) (<-chan netmon.Change, func())
+	netmonPingTimeout time.Duration
+	ssh443Mode        func() string
+	selfBuild         func() string
+	execPath          func() (string, error)
+	execSelf          func(string, []string, []string) error
+	downloadClient    func(context.Context, Config, string) error
+	preflightCheck    func(context.Context, string) error
+	renameFile        func(string, string) error
+	reapChildren      func(time.Duration)
+}
+
+func (h *nodeHooks) backoff() time.Duration {
+	if h != nil && h.initialBackoff > 0 {
+		return h.initialBackoff
+	}
+	return defaultInitialBackoff
+}
+
+func (h *nodeHooks) connect() func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+	if h != nil && h.connectOnce != nil {
+		return h.connectOnce
+	}
+	return runOnce
+}
+
+func (h *nodeHooks) netmon() func(context.Context) (<-chan netmon.Change, func()) {
+	if h != nil && h.subscribeNetmon != nil {
+		return h.subscribeNetmon
+	}
+	return netmon.Subscribe
+}
+
+func (h *nodeHooks) pingTimeout() time.Duration {
+	if h != nil && h.netmonPingTimeout > 0 {
+		return h.netmonPingTimeout
+	}
+	return defaultNetmonPingTimeout
+}
+
+func (h *nodeHooks) ssh443Policy() string {
+	if h != nil && h.ssh443Mode != nil {
+		return h.ssh443Mode()
+	}
+	return ssh443Mode()
+}
+
+func (h *nodeHooks) build() string {
+	if h != nil && h.selfBuild != nil {
+		return h.selfBuild()
+	}
+	return defaultSelfBuild()
+}
+
+func (h *nodeHooks) executable() func() (string, error) {
+	if h != nil && h.execPath != nil {
+		return h.execPath
+	}
+	return os.Executable
+}
+
+func (h *nodeHooks) exec() func(string, []string, []string) error {
+	if h != nil && h.execSelf != nil {
+		return h.execSelf
+	}
+	return syscall.Exec
+}
+
+func (h *nodeHooks) download() func(context.Context, Config, string) error {
+	if h != nil && h.downloadClient != nil {
+		return h.downloadClient
+	}
+	return downloadSelf
+}
+
+func (h *nodeHooks) preflight() func(context.Context, string) error {
+	if h != nil && h.preflightCheck != nil {
+		return h.preflightCheck
+	}
+	return selfupdate.Preflight
+}
+
+func (h *nodeHooks) rename() func(string, string) error {
+	if h != nil && h.renameFile != nil {
+		return h.renameFile
+	}
+	return os.Rename
+}
+
+func (h *nodeHooks) reap() func(time.Duration) {
+	if h != nil && h.reapChildren != nil {
+		return h.reapChildren
+	}
+	return reapChildren
 }
 
 // FatalError is a server-side refusal — revoked, replaced, room closed — so
@@ -147,6 +263,7 @@ func Run(ctx context.Context, cfg Config) error {
 	direct := listenDirect(srv, cfg.Log, stunConfigFor(cfg))
 	if direct != nil {
 		direct.status = status
+		direct.subscribeNetmon = cfg.hooks.netmon()
 		srv.direct = direct
 		defer direct.Close()
 		go direct.serve(ctx)
@@ -163,23 +280,24 @@ func Run(ctx context.Context, cfg Config) error {
 	// below wake on an event, and a live tunnel is probed for liveness instead
 	// of waiting out OpenSSH's ServerAlive (up to 45s). A nil change stream (a
 	// test that disables the seam) leaves both paths at their plain ctx/timeout.
-	changes, unsubNetmon := netmonSubscribe()(ctx)
+	changes, unsubNetmon := cfg.hooks.netmon()(ctx)
 	if unsubNetmon != nil {
 		defer unsubNetmon()
 	}
 	srv.watch = changes
 
 	connected := false
-	backoff := initialBackoff
+	initBackoff := cfg.hooks.backoff()
+	backoff := initBackoff
 	// useFallback starts set when the policy forces :443; in auto mode the
 	// first direct :22 failure flips it on and the node retries over :443.
 	// Once chosen it stays on across reconnects, so a blocked :22 is not
 	// re-probed on every drop.
-	useFallback := ssh443Mode() == "always" && ssh443Applies(cfg)
+	useFallback := cfg.hooks.ssh443Policy() == "always" && ssh443Applies(cfg)
 	triedFallback := useFallback
 	for {
 		start := time.Now()
-		err := connectOnce(ctx, cfg, srv, direct, &connected, useFallback)
+		err := cfg.hooks.connect()(ctx, cfg, srv, direct, &connected, useFallback)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -189,7 +307,7 @@ func Run(ctx context.Context, cfg Config) error {
 			// deliberate teardown, not a relay outage: reset the backoff and
 			// reconnect at once instead of sleeping out the disconnect timer.
 			fmt.Fprintf(cfg.Log, "tunn.sh: relay tunnel torn down after a network change; reconnecting now\n")
-			backoff = initialBackoff
+			backoff = initBackoff
 			continue
 		}
 		var fatal *FatalError
@@ -199,7 +317,7 @@ func Run(ctx context.Context, cfg Config) error {
 		if !connected {
 			// First direct :22 failure in auto mode: retry over :443 at
 			// once, without sleeping.
-			if mode := ssh443Mode(); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
+			if mode := cfg.hooks.ssh443Policy(); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
 				triedFallback = true
 				useFallback = true
 				fmt.Fprintf(cfg.Log, "tunn.sh: could not reach %s over :22 (%v); retrying over :443\n",
@@ -230,21 +348,21 @@ func Run(ctx context.Context, cfg Config) error {
 				// switch): retry at once with a fresh backoff rather
 				// than waiting out the rest of the timer.
 				fmt.Fprintf(cfg.Log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
-				backoff = initialBackoff
+				backoff = initBackoff
 			case <-time.After(jitterBackoff(backoff)):
 				backoff = min(backoff*2, 30*time.Second)
 			}
 			// In auto mode re-arm the :22 → :443 probe on every retry, so both
 			// endpoints get a chance once the network comes back (the :443
 			// choice sticks for a live connection, not for the whole loop).
-			if ssh443Mode() == "auto" && ssh443Applies(cfg) {
+			if cfg.hooks.ssh443Policy() == "auto" && ssh443Applies(cfg) {
 				triedFallback = false
 				useFallback = false
 			}
 			continue
 		}
 		if time.Since(start) > time.Minute {
-			backoff = initialBackoff
+			backoff = initBackoff
 		}
 		fmt.Fprintf(cfg.Log, "tunn.sh: disconnected (%v); reconnecting in %s\n", errOr(err, "closed"), backoff)
 		status.reconnecting(liveStatus{
@@ -258,7 +376,7 @@ func Run(ctx context.Context, cfg Config) error {
 			return nil
 		case ch := <-watchChanges(changes):
 			fmt.Fprintf(cfg.Log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
-			backoff = initialBackoff
+			backoff = initBackoff
 		case <-time.After(jitterBackoff(backoff)):
 			backoff = min(backoff*2, 30*time.Second)
 		}
@@ -271,46 +389,6 @@ func errOr(err error, s string) string {
 	}
 	return err.Error()
 }
-
-// initialBackoff is the delay before the first retry, doubled on each
-// consecutive failure up to 30s. A variable so tests can shrink it — or grow
-// it to prove cancellation interrupts the sleep — without real seconds.
-var initialBackoff = time.Second
-
-// connectOnce makes one connection attempt against the relay; Run's loop calls
-// it (production: runOnce). A variable so a test can drive the retry loop
-// without a live relay.
-var connectOnce = runOnce
-
-// subscribeNetmon returns this process's shared netmon change stream
-// (internal/netmon), which reports a local interface change (a Wi-Fi↔5G roam, a
-// link coming up) or a host wake from sleep within one ~2s poll. Every consumer
-// in the process shares one poll loop through netmon.Subscribe; a test replaces
-// this seam to drive a controllable source of events — or a nil channel, which
-// keeps the plain ctx/timeout behaviour.
-var subscribeNetmon = netmon.Subscribe
-
-// netmonSeamMu orders every read of the subscribeNetmon seam against a test's
-// swap of it. In production the seam is set once at init and only read; but a
-// test swaps it, and a goroutine that test already spawned (a listener's
-// keepaliveLoop, Run's own watch) can still be reading the seam after the
-// test — and its t.Cleanup — have finished, racing the next test's swap. Every
-// reader goes through netmonSubscribe and every test swap takes netmonSeamMu,
-// so a swap and a read can never interleave.
-var netmonSeamMu sync.RWMutex
-
-// netmonSubscribe returns the current netmon subscribe seam under netmonSeamMu.
-// Reading it through this accessor is what orders a reader that outlives its
-// test against the next test's swap of the seam.
-func netmonSubscribe() func(context.Context) (<-chan netmon.Change, func()) {
-	netmonSeamMu.RLock()
-	defer netmonSeamMu.RUnlock()
-	return subscribeNetmon
-}
-
-// netmonPingTimeout bounds the liveness probe a network change triggers on the
-// live relay tunnel. A package var so tests can shrink it.
-var netmonPingTimeout = 2 * time.Second
 
 // jitterBackoff applies ±20% random jitter to a reconnect delay, so the many
 // nodes that lost an edge at the same instant (its restart) do not reconnect in
@@ -335,17 +413,23 @@ func watchChanges(changes <-chan netmon.Change) <-chan netmon.Change {
 // backoff and reconnect at once — rather than a relay outage to back off from.
 var errTunnelNetChanged = errors.New("relay tunnel torn down after a network change")
 
-// probeSession reports whether the yamux session answers a Ping within
-// netmonPingTimeout. A half-open SSH pipe — a laptop that slept, or a Wi-Fi
-// switch the relay leg did not ride out — never answers, which is exactly the
-// dead link OpenSSH's ServerAlive would otherwise take up to 45s to notice.
-func probeSession(sess *yamux.Session) bool {
+// probeSession reports whether the yamux session answers a Ping within timeout
+// (defaulting to defaultNetmonPingTimeout when <= 0). A half-open SSH pipe — a
+// laptop that slept, or a Wi-Fi switch the relay leg did not ride out — never
+// answers, which is exactly the dead link OpenSSH's ServerAlive would otherwise
+// take up to 45s to notice.
+func probeSession(sess *yamux.Session, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = defaultNetmonPingTimeout
+	}
 	done := make(chan error, 1)
 	go func() { _, err := sess.Ping(); done <- err }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case err := <-done:
 		return err == nil
-	case <-time.After(netmonPingTimeout):
+	case <-timer.C:
 		return false
 	}
 }
@@ -357,7 +441,7 @@ func probeSession(sess *yamux.Session) bool {
 // immediately instead of waiting out ServerAlive. changes is the shared netmon
 // change stream (nil disables the watcher); done ends the watcher when runOnce
 // returns for any other reason.
-func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon.Change, log io.Writer, teardown func(), done <-chan struct{}) {
+func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon.Change, pingTimeout time.Duration, log io.Writer, teardown func(), done <-chan struct{}) {
 	if changes == nil {
 		return
 	}
@@ -368,7 +452,7 @@ func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon
 		case <-done:
 			return
 		case ch := <-changes:
-			if probeSession(sess) {
+			if probeSession(sess, pingTimeout) {
 				continue
 			}
 			fmt.Fprintf(log, "tunn.sh: relay tunnel unresponsive after network change (%s); reconnecting\n", ch.Reason)
@@ -491,7 +575,7 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 	tunnelDone := make(chan struct{})
 	defer close(tunnelDone)
 	var netChanged atomic.Bool
-	go watchTunnel(ctx, sess, srv.watch, cfg.Log, func() {
+	go watchTunnel(ctx, sess, srv.watch, cfg.hooks.pingTimeout(), cfg.Log, func() {
 		netChanged.Store(true)
 		_ = conn.Close()
 		_ = sess.Close()
@@ -652,10 +736,10 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	}
 }
 
-// selfBuild is the sha256 of the running tunn binary. The server puts the
-// sha256 of the client it serves in the welcome; when they differ this node
-// replaces itself. A variable so a test can substitute it.
-var selfBuild = sync.OnceValue(func() string {
+// defaultSelfBuild is the sha256 of the running tunn binary. The server puts
+// the sha256 of the client it serves in the welcome; when they differ this node
+// replaces itself. Read-only; tests override Config.hooks.selfBuild instead.
+var defaultSelfBuild = sync.OnceValue(func() string {
 	exe, err := os.Executable()
 	if err != nil {
 		return ""
@@ -667,20 +751,14 @@ var selfBuild = sync.OnceValue(func() string {
 	return sum
 })
 
-// execPath is os.Executable, a seam so tests can stand in an eligible binary.
-var execPath = os.Executable
-
-// execSelf replaces the current process image, a seam for tests.
-var execSelf = syscall.Exec
-
 // eligible reports whether the running executable is the update-managed binary
 // at <cache>/tunn (the install path `connect` links to): the resolved executable
 // path equals it and the entry is not a symlink. A dev, test or package-managed
 // binary is therefore never clobbered. TUNN_SYNC=false (as `tunn _sync` uses)
 // disables self-upgrade entirely. Mirrors internal/dial.sync's eligibility
 // check so both ends agree on who may replace the cached client.
-func eligible(cache string) bool {
-	return selfupdate.Eligible(cache, execPath)
+func eligible(cfg Config) bool {
+	return selfupdate.Eligible(cfg.CacheDir, cfg.hooks.executable())
 }
 
 // upgradeAvailable reports whether this process should replace itself with the
@@ -690,7 +768,7 @@ func eligible(cache string) bool {
 // are left alone — only when the server names a different build, and never when
 // it names the build this node just left (isUpgradeLeft).
 func upgradeAvailable(cfg Config, build string) bool {
-	return build != "" && build != selfBuild() && eligible(cfg.CacheDir) && !isUpgradeLeft(cfg, build)
+	return build != "" && build != cfg.hooks.build() && eligible(cfg) && !isUpgradeLeft(cfg, build)
 }
 
 // upgradeLeftPath records the build this node last upgraded away from, so it
@@ -736,7 +814,7 @@ func upgradeLeft(state string) string {
 // explicit `connect` re-run (or clearing $state/upgrade.left); that is the cost
 // of not letting an advert drop the relay in a loop.
 func isUpgradeLeft(cfg Config, build string) bool {
-	return build != "" && build != selfBuild() && upgradeLeft(cfg.StateDir) == build
+	return build != "" && build != cfg.hooks.build() && upgradeLeft(cfg.StateDir) == build
 }
 
 // upgradeOnWelcome acts on a welcome advertising a newer client build. When the
@@ -787,10 +865,6 @@ func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 	// Reaching here means the exec did not replace this process: the build is
 	// still armed, so the next session teardown or connect retries it.
 }
-
-// downloadClient fetches the served client and atomically replaces $cache/tunn,
-// verifying its sha256 against want. A seam for tests.
-var downloadClient = downloadSelf
 
 // children is the daemon's table of started-but-not-yet-reaped child processes.
 //
@@ -888,7 +962,7 @@ func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) e
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := downloadClient(ctx, cfg, build); err != nil {
+	if err := cfg.hooks.download()(ctx, cfg, build); err != nil {
 		return err
 	}
 	if abort != nil && abort() {
@@ -896,26 +970,18 @@ func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) e
 	}
 	// Record the build being left before the exec: the new image cannot know
 	// it, and upgradeAvailable uses it to refuse a return to it.
-	recordUpgradeLeft(cfg.StateDir, selfBuild())
+	recordUpgradeLeft(cfg.StateDir, cfg.hooks.build())
 	// Reap the daemon's children before replacing the image: none of them
 	// survives the exec (it closes their descriptors), and a child the new image
 	// has no *exec.Cmd for would stay an unreaped zombie of this pid forever.
-	reapChildren(5 * time.Second)
-	return execSelf(filepath.Join(cfg.CacheDir, "tunn"), os.Args, os.Environ())
+	cfg.hooks.reap()(5 * time.Second)
+	return cfg.hooks.exec()(filepath.Join(cfg.CacheDir, "tunn"), os.Args, os.Environ())
 }
 
-// preflightCheck runs the freshly downloaded binary with `version` and requires
-// a zero exit within selfupdate.PreflightTimeout, so a corrupt or foreign
-// binary never replaces a working $cache/tunn. A seam for tests.
-var preflightCheck = selfupdate.Preflight
-
-// renameFile is os.Rename, a seam so tests can inject rename errors.
-var renameFile = os.Rename
-
 // replaceClientFile atomically renames src over dst, delegating to
-// selfupdate.ReplaceFileWith so tests can inject renameFile errors.
-func replaceClientFile(src, dst string) error {
-	return selfupdate.ReplaceFileWith(src, dst, renameFile)
+// selfupdate.ReplaceFileWith so tests can inject rename errors via hooks.
+func replaceClientFile(h *nodeHooks, src, dst string) error {
+	return selfupdate.ReplaceFileWith(src, dst, h.rename())
 }
 
 // downloadSelf fetches `ssh <server> download <platform>` into a unique temp
@@ -935,8 +1001,10 @@ func downloadSelf(ctx context.Context, cfg Config, want string) error {
 		Command:   cmd,
 		CacheDir:  cfg.CacheDir,
 		WantSHA:   want,
-		Preflight: preflightCheck,
-		Replace:   replaceClientFile,
+		Preflight: cfg.hooks.preflight(),
+		Replace: func(src, dst string) error {
+			return replaceClientFile(cfg.hooks, src, dst)
+		},
 	})
 }
 

@@ -65,6 +65,7 @@ func newCtrlServer(t *testing.T) *ssh.Client {
 // the status sample always, and no folder / muxer / tabs until a shell is
 // running.
 func TestCtrlStateNoShell(t *testing.T) {
+	t.Parallel()
 	cc := openCtrl(t, newCtrlServer(t))
 	reply := cc.send(t, `{"op":"state"}`)
 	var st struct {
@@ -160,6 +161,7 @@ func TestCtrlStateShell(t *testing.T) {
 // A tab action with no shell to act on is refused, and the stream keeps
 // working.
 func TestCtrlTabNoShell(t *testing.T) {
+	t.Parallel()
 	cc := openCtrl(t, newCtrlServer(t))
 	var got struct {
 		Error string `json:"error"`
@@ -175,6 +177,7 @@ func TestCtrlTabNoShell(t *testing.T) {
 // A malformed request or unknown op is answered with an error and the stream
 // keeps working; blank lines are ignored.
 func TestCtrlBadRequests(t *testing.T) {
+	t.Parallel()
 	cc := openCtrl(t, newCtrlServer(t))
 	if got := cc.send(t, `{"op":"nope"}`); got != `{"error":"unknown op"}` {
 		t.Fatalf("unknown op reply = %q", got)
@@ -201,6 +204,7 @@ func TestCtrlBadRequests(t *testing.T) {
 
 // tunn.ctrl on a non-zero port is not loopback and stays rejected.
 func TestCtrlNonZeroPortRejected(t *testing.T) {
+	t.Parallel()
 	cl := newCtrlServer(t)
 	if c, err := cl.Dial("tcp", "tunn.ctrl:80"); err == nil {
 		c.Close()
@@ -321,6 +325,7 @@ func (f *fakeFocusStream) Blur() error {
 // no-op when no shell or protoFocuser is active, and invoke Focus/Blur when a
 // protoFocuser stream is active.
 func TestCtrlFocusAndBlur(t *testing.T) {
+	t.Parallel()
 	// No shell: both ops return {} cleanly.
 	cc := openCtrl(t, newCtrlServer(t))
 	if got := cc.send(t, `{"op":"focus"}`); got != `{}` {
@@ -482,6 +487,7 @@ func (f *fakeCtrlProvider) tabAction(req tabRequest) error {
 // TestCtrlTabCwdAndHarness verifies serveCtrl unmarshals cwd and harness on
 // {"op":"tab","action":"new",...}.
 func TestCtrlTabCwdAndHarness(t *testing.T) {
+	t.Parallel()
 	p := &fakeCtrlProvider{}
 	c1, c2 := net.Pipe()
 	defer c1.Close()
@@ -518,6 +524,7 @@ func TestCtrlTabCwdAndHarness(t *testing.T) {
 // TestCtrlTabPromptForwardsJSON verifies serveCtrl unmarshals "prompt" alongside
 // cwd/harness on tab requests and rejects prompts without a harness.
 func TestCtrlTabPromptForwardsJSON(t *testing.T) {
+	t.Parallel()
 	p := &fakeCtrlProvider{}
 	c1, c2 := net.Pipe()
 	defer c1.Close()

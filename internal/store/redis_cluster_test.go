@@ -11,6 +11,7 @@ import (
 // each sees the other's writes, and concurrent writes keep
 // one key in at most one room without losing room updates.
 func TestRedisTwoInstances(t *testing.T) {
+	t.Parallel()
 	mr, a := newRedis(t)
 	b := openRedis(t, mr)
 
@@ -50,6 +51,7 @@ func TestRedisTwoInstances(t *testing.T) {
 // Many concurrent CreateRoom calls for one key, split across A and B,
 // create exactly one room.
 func TestRedisConcurrentCreateSameKey(t *testing.T) {
+	t.Parallel()
 	mr, a := newRedis(t)
 	b := openRedis(t, mr)
 	key := newKey(t)
@@ -90,6 +92,7 @@ func TestRedisConcurrentCreateSameKey(t *testing.T) {
 // One key added concurrently to two rooms (A to one, B to the other) lands in
 // exactly one of them.
 func TestRedisConcurrentAddSameKey(t *testing.T) {
+	t.Parallel()
 	mr, a := newRedis(t)
 	b := openRedis(t, mr)
 	r1, _ := a.CreateRoom(newKey(t))
@@ -122,6 +125,7 @@ func TestRedisConcurrentAddSameKey(t *testing.T) {
 
 // Concurrent adds of different keys to one room from A and B lose no member.
 func TestRedisConcurrentAddNoLostUpdate(t *testing.T) {
+	t.Parallel()
 	mr, a := newRedis(t)
 	b := openRedis(t, mr)
 	room, _ := a.CreateRoom(newKey(t))

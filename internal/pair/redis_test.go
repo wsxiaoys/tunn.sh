@@ -71,6 +71,7 @@ func recvClaim(t *testing.T, got <-chan claimed) claimed {
 // claimer on B resolves with the member's name. The link is single use on
 // both edges, and the decided link stays readable for decidedTTL.
 func TestRedisApproveAcrossEdges(t *testing.T) {
+	t.Parallel()
 	mr, a, b := redisEdges(t)
 	l := a.Create("room-1", KindDevice)
 	if ttl := mr.TTL(redisPairKey(l.Secret)); ttl != TTL {
@@ -110,6 +111,7 @@ func TestRedisApproveAcrossEdges(t *testing.T) {
 
 // Of many edges claiming one link at once, exactly one takes it.
 func TestRedisClaimIsSingleUse(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	var regs []*Registry
 	for range 8 {
@@ -145,6 +147,7 @@ func TestRedisClaimIsSingleUse(t *testing.T) {
 // A denial, a cancel and an approval error made on A reach the claimer on B
 // as the same errors as in one process.
 func TestRedisDecisionsAcrossEdges(t *testing.T) {
+	t.Parallel()
 	_, a, b := redisEdges(t)
 	for _, c := range []struct {
 		act  func(*Link)
@@ -176,6 +179,7 @@ func TestRedisDecisionsAcrossEdges(t *testing.T) {
 // A link expires in Redis: a claim on another edge is refused and the link is
 // done. A claimer whose link expires while it waits is told it is invalid.
 func TestRedisExpired(t *testing.T) {
+	t.Parallel()
 	mr, a, b := redisEdges(t)
 	l := a.Create("room-1", KindDevice)
 	mr.FastForward(TTL)
@@ -197,6 +201,7 @@ func TestRedisExpired(t *testing.T) {
 
 // The claimer going away ends the link on the admin's edge.
 func TestRedisClaimerLeaves(t *testing.T) {
+	t.Parallel()
 	_, a, b := redisEdges(t)
 	l := a.Create("room-1", KindDevice)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -217,6 +222,7 @@ func TestRedisClaimerLeaves(t *testing.T) {
 // An invite code minted on A is claimed on B as typed, with its own TTL;
 // kinds do not cross, and a wrong-kind claim does not consume the code.
 func TestRedisNodeInvite(t *testing.T) {
+	t.Parallel()
 	mr, a, b := redisEdges(t)
 	l := a.Create("room-1", KindNode)
 	if ttl := mr.TTL(redisPairKey(l.Secret)); ttl != NodeTTL {
@@ -241,6 +247,7 @@ func TestRedisNodeInvite(t *testing.T) {
 // An approval wakes the claimer through the change feed (the room.changed
 // event), without waiting for a poll.
 func TestRedisApprovalWakesClaimer(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	changed := make(chan struct{})
 	watch := func() <-chan struct{} { return changed }

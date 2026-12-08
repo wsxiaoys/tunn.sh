@@ -14,6 +14,7 @@ import (
 // When the test does run privileged the FORCE path simply succeeds; either way
 // the call returns nil and the buffer is set.
 func TestSetSockBufForceFallsBackToUnforced(t *testing.T) {
+	t.Parallel()
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +43,7 @@ func TestSetSockBufForceFallsBackToUnforced(t *testing.T) {
 // the unforced option, proving the fallback branch without depending on the
 // test process's privileges.
 func TestSetSockBufForceFallbackDeterministic(t *testing.T) {
+	t.Parallel()
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

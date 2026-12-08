@@ -31,6 +31,7 @@ func expectNoLive(t *testing.T, ch <-chan recordedLive, wait time.Duration) {
 }
 
 func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)
@@ -110,6 +111,7 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 }
 
 func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)
@@ -349,6 +351,7 @@ func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
 }
 
 func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)
@@ -430,6 +433,7 @@ func (s *spyLiveObserver) DropRoom(string) {}
 func (s *spyLiveObserver) Close()          {}
 
 func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	edgeA := f.edge(t, "edge-a")
 	edgeB := f.edge(t, "edge-b")
@@ -526,6 +530,7 @@ func TestLiveChangedMultiEdgeRedisPropagation(t *testing.T) {
 }
 
 func TestRoomAgentCountsNoUint8Wraparound(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 

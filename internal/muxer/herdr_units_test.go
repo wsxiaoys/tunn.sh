@@ -11,6 +11,7 @@ import (
 // (workspace, tab, pane), an id of the pane's pane id (falling back to its
 // terminal id), and the label chain.
 func TestHerdrUnitsBuild(t *testing.T) {
+	t.Parallel()
 	tabs := []herdrParsedTab{
 		{tab: Tab{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true}},
 		{tab: Tab{ID: "w2:t1", Title: "logs", Workspace: "w2"}},
@@ -84,6 +85,7 @@ const herdrSelectPanesMoved = `{"result":{"panes":[` +
 // names a pane of the tab herdr itself has focused; once herdr's own focus lands
 // on another tab, herdr leads again.
 func TestHerdrPickDropsWhenHerdrMovesTabs(t *testing.T) {
+	t.Parallel()
 	panes := herdrPanesParse([]byte(herdrSelectPanes))
 	if got := herdrPickInFocus(panes, "w1F:pB"); got != "w1F:pB" {
 		t.Error(fmt.Sprintf("pick in the focused tab: got %q, want w1F:pB", got))
@@ -125,6 +127,7 @@ func TestHerdrSelectTabListsPanesOnce(t *testing.T) {
 
 // TestHerdrFocusDirection pins the step each pair of rectangles asks for.
 func TestHerdrFocusDirection(t *testing.T) {
+	t.Parallel()
 	left := herdrRect{X: 0, Y: 0, W: 32, H: 50}
 	right := herdrRect{X: 32, Y: 0, W: 31, H: 50}
 	below := herdrRect{X: 0, Y: 50, W: 63, H: 20}

@@ -39,7 +39,7 @@ func ssh443Mode() string {
 // explicit endpoint (as a test or a custom deployment does). A relay addressed
 // at a custom non-22 port is a local/dev relay, not tunn.sh over :443.
 func ssh443Applies(cfg Config) bool {
-	if ssh443Mode() == "off" {
+	if cfg.hooks.ssh443Policy() == "off" {
 		return false
 	}
 	if strings.TrimSpace(os.Getenv(ssh443URLEnv)) != "" {

@@ -230,6 +230,7 @@ func buildRoomInfoContract(t *testing.T) (roomInfoContractDoc, string, string) {
 }
 
 func TestRoomInfoGolden(t *testing.T) {
+	t.Parallel()
 	doc, devKey, wsHostKey := buildRoomInfoContract(t)
 	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

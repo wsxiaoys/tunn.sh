@@ -144,15 +144,22 @@ func TestSessionAcksStartBeforeLaunch(t *testing.T) {
 	// up: forking and exec'ing the stub shell takes single-digit milliseconds.
 	// A command started in this window is one that could have closed the
 	// channel before its acknowledgement, which is the bare EOF this guards.
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	for doneWait := false; !doneWait; {
 		if _, err := os.Stat(marker); err == nil {
 			gated.release()
 			t.Fatal("the command was launched before its start request was acknowledged: " +
 				"a command that exits at once can then close the session channel ahead of the " +
 				"acknowledgement, and the caller reads a bare EOF instead of its output")
 		}
-		time.Sleep(time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-timer.C:
+			doneWait = true
+		}
 	}
 
 	gated.release()

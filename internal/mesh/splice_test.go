@@ -164,6 +164,7 @@ func onlineIn(m *Mesh, room string) NodeInfo {
 // the node's output still drains back, and its EOF ends the caller. The
 // bytes are counted at B, which holds the node; A's listener serves nothing.
 func TestSpliceRelaysWithHalfClose(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
@@ -219,6 +220,7 @@ func TestSpliceRelaysWithHalfClose(t *testing.T) {
 // The local fast path (the caller's edge holds the node) has no inter-edge
 // hop: no listener serves a stream.
 func TestSpliceLocalFastPathHasNoHop(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
@@ -245,6 +247,7 @@ func TestSpliceLocalFastPathHasNoHop(t *testing.T) {
 // with ErrOffline when it does not. A never deletes a lease it does not hold,
 // and an edge it cannot reach is offline at once.
 func TestSpliceStaleLease(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b, c := f.spliceEdge(t, "a"), f.spliceEdge(t, "b"), f.spliceEdge(t, "c")
 	key := newKey(t)
@@ -307,6 +310,7 @@ func TestSpliceStaleLease(t *testing.T) {
 // room.changed is applied on B — the eventual-consistency contract of a
 // RAM-served cache — rather than synchronously at the splice.
 func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key, ops := newKey(t), newKey(t)
@@ -380,6 +384,7 @@ func hasMember(r store.Room, key string) bool {
 // caller without a half-close that goes away reaches the node as EOF at
 // once: neither side of the splice waits on the other's FIN.
 func TestSpliceTeardown(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
@@ -447,6 +452,7 @@ func TestSpliceTeardown(t *testing.T) {
 // read deadline returns it at once, and the far side still sees the EOF.
 // This is why a torn-down splice aborts rather than only closes.
 func TestAbortUnblocksYamuxRead(t *testing.T) {
+	t.Parallel()
 	p1, p2 := net.Pipe()
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
@@ -492,6 +498,7 @@ func TestAbortUnblocksYamuxRead(t *testing.T) {
 // Every way the session ends brings both back to zero, so a leak can never
 // hold a draining edge to its bound.
 func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
 	key := newKey(t)
@@ -580,6 +587,7 @@ func connectPunchNode(t *testing.T, m *Mesh, key, edgeID string) *fakeNode {
 // strictly below 1.6×RTT, so writing the payload after ReadResult — the old,
 // two-RTT shape — fails this test deterministically.
 func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
+	t.Parallel()
 	const delay = 100 * time.Millisecond
 	const rtt = 2 * delay
 
@@ -645,6 +653,7 @@ func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
 // holds the node, and the retry replays open + payload so the node still gets
 // the caller's request and answers it.
 func TestOpenWithPayloadReplaysOnStaleLease(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	a, b, c := f.spliceEdge(t, "a"), f.spliceEdge(t, "b"), f.spliceEdge(t, "c")
 	key := newKey(t)

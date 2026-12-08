@@ -9,6 +9,7 @@ import (
 // The node's dial-out yamux session uses the raised stream window, so the
 // node<->edge tunnel is not capped at window/RTT on a high-BDP link.
 func TestYamuxConfigWindow(t *testing.T) {
+	t.Parallel()
 	cfg := yamuxConfig()
 	if cfg.MaxStreamWindowSize != netwin.SessionStreamWindow {
 		t.Errorf("MaxStreamWindowSize = %d, want %d", cfg.MaxStreamWindowSize, netwin.SessionStreamWindow)

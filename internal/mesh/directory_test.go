@@ -5,6 +5,7 @@ import "testing"
 // A newer node replaces an older one under the same key, and the older one's
 // late unregister leaves the newer one in place.
 func TestLocalDirectoryReplaceAndStaleRemove(t *testing.T) {
+	t.Parallel()
 	d := newLocalDirectory()
 	a := &Node{Room: "r", Key: "k"}
 	b := &Node{Room: "r", Key: "k"}
@@ -28,6 +29,7 @@ func TestLocalDirectoryReplaceAndStaleRemove(t *testing.T) {
 }
 
 func TestLocalDirectoryInRoom(t *testing.T) {
+	t.Parallel()
 	d := newLocalDirectory()
 	d.put(&Node{Room: "r", Key: "a"})
 	d.put(&Node{Room: "r", Key: "b"})

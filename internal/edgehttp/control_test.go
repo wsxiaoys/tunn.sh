@@ -204,6 +204,7 @@ func expectClosedNormal(t *testing.T, ctx context.Context, c *websocket.Conn) {
 }
 
 func TestOriginAllowlist(t *testing.T) {
+	t.Parallel()
 	f := newPairFixture(t, "")
 	ctx := testCtx(t)
 
@@ -231,6 +232,7 @@ func TestOriginAllowlist(t *testing.T) {
 }
 
 func TestPairSignInValidation(t *testing.T) {
+	t.Parallel()
 	f := newPairFixture(t, "")
 	ctx := testCtx(t)
 
@@ -270,6 +272,7 @@ func TestPairSignInValidation(t *testing.T) {
 }
 
 func TestPairRoomRevoke(t *testing.T) {
+	t.Parallel()
 	f := newPairFixture(t, "")
 	ctx := testCtx(t)
 	dev := newTestDevice(t)
@@ -344,6 +347,7 @@ func TestPairRoomRevoke(t *testing.T) {
 }
 
 func TestPairingRateLimiter(t *testing.T) {
+	t.Parallel()
 	f := newPairFixture(t, "X-Real-IP")
 	ctx := testCtx(t)
 	dev := newTestDevice(t)

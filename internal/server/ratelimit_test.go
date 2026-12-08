@@ -16,6 +16,7 @@ import (
 // burst passes at once, the rest at the rate, and a session closed while
 // it waits on its limiter ends at once.
 func TestSessionRateFromConfig(t *testing.T) {
+	t.Parallel()
 	const bytesPerSec, burst, payload = 50_000, 4_000, 100_000
 	s, err := New(Config{HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh",
 		SessionRate: bytesPerSec, SessionBurst: burst})

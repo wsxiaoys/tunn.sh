@@ -24,9 +24,10 @@ import (
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {
-	sum := selfBuild()
+	t.Parallel()
+	sum := defaultSelfBuild()
 	if len(sum) != 64 || strings.Trim(sum, "0123456789abcdef") != "" {
-		t.Fatalf("selfBuild() = %q, want 64 hex chars", sum)
+		t.Fatalf("defaultSelfBuild() = %q, want 64 hex chars", sum)
 	}
 }
 
@@ -35,9 +36,6 @@ func TestSelfBuildIsSha256(t *testing.T) {
 // install (systemd, launchd, the detached fallback, Docker CMD, --foreground)
 // upgrades uniformly — no TUNN_DAEMON marker needed.
 func TestUpgradeAvailable(t *testing.T) {
-	savedBuild, savedExec := selfBuild, execPath
-	t.Cleanup(func() { selfBuild, execPath = savedBuild, savedExec })
-	selfBuild = func() string { return "aaaa" }
 	t.Setenv("TUNN_SYNC", "")
 
 	cache := filepath.Join(t.TempDir(), "cache")
@@ -53,47 +51,63 @@ func TestUpgradeAvailable(t *testing.T) {
 	}
 
 	// A binary outside $cache/tunn must never self-upgrade.
-	execPath = func() (string, error) { return "/usr/bin/tunn", nil }
-	if upgradeAvailable(Config{CacheDir: cache}, "bbbb") {
+	outsideCfg := Config{
+		CacheDir: cache,
+		hooks: &nodeHooks{
+			selfBuild: func() string { return "aaaa" },
+			execPath:  func() (string, error) { return "/usr/bin/tunn", nil },
+		},
+	}
+	if upgradeAvailable(outsideCfg, "bbbb") {
 		t.Error("a binary outside $cache/tunn must not self-upgrade")
 	}
 
 	// The $cache/tunn binary upgrades when the served build differs.
-	execPath = func() (string, error) { return bin, nil }
-	if !upgradeAvailable(Config{CacheDir: cache}, "bbbb") {
+	managedCfg := Config{
+		CacheDir: cache,
+		hooks: &nodeHooks{
+			selfBuild: func() string { return "aaaa" },
+			execPath:  func() (string, error) { return bin, nil },
+		},
+	}
+	if !upgradeAvailable(managedCfg, "bbbb") {
 		t.Error("the $cache/tunn binary should upgrade when the served build differs")
 	}
-	if upgradeAvailable(Config{CacheDir: cache}, "aaaa") {
+	if upgradeAvailable(managedCfg, "aaaa") {
 		t.Error("a matching build must not upgrade")
 	}
-	if upgradeAvailable(Config{CacheDir: cache}, "") {
+	if upgradeAvailable(managedCfg, "") {
 		t.Error("no served build must not upgrade")
 	}
 	t.Setenv("TUNN_SYNC", "0")
-	if upgradeAvailable(Config{CacheDir: cache}, "bbbb") {
+	if upgradeAvailable(managedCfg, "bbbb") {
 		t.Error("TUNN_SYNC must disable self-upgrade")
 	}
 }
 
 // selfUpgrade downloads the served build, then re-execs $cache/tunn in place.
 func TestSelfUpgradeReExec(t *testing.T) {
-	savedDl, savedExec := downloadClient, execSelf
-	t.Cleanup(func() { downloadClient, execSelf = savedDl, savedExec })
+	t.Parallel()
 	dir := t.TempDir()
 
 	var gotWant string
-	downloadClient = func(_ context.Context, _ Config, want string) error {
-		gotWant = want
-		return nil
-	}
 	var gotBin string
 	var gotArgv []string
-	execSelf = func(bin string, argv, _ []string) error {
-		gotBin, gotArgv = bin, argv
-		return nil // exec "fails" here, so selfUpgrade returns for the assertions
+	cfg := Config{
+		CacheDir: dir,
+		Server:   "tunn.sh",
+		hooks: &nodeHooks{
+			downloadClient: func(_ context.Context, _ Config, want string) error {
+				gotWant = want
+				return nil
+			},
+			execSelf: func(bin string, argv, _ []string) error {
+				gotBin, gotArgv = bin, argv
+				return nil // exec "fails" here, so selfUpgrade returns for the assertions
+			},
+			reapChildren: func(time.Duration) {},
+		},
 	}
-
-	cfg := Config{CacheDir: dir, Server: "tunn.sh"}
 	if err := selfUpgrade(cfg, "bbbb"); err != nil {
 		t.Fatalf("selfUpgrade: %v", err)
 	}
@@ -110,14 +124,20 @@ func TestSelfUpgradeReExec(t *testing.T) {
 
 // A download failure must not exec: the node keeps running on the old build.
 func TestSelfUpgradeDownloadError(t *testing.T) {
-	savedDl, savedExec := downloadClient, execSelf
-	t.Cleanup(func() { downloadClient, execSelf = savedDl, savedExec })
-	downloadClient = func(context.Context, Config, string) error { return os.ErrPermission }
-	execSelf = func(string, []string, []string) error {
-		t.Error("exec must not run when the download failed")
-		return nil
+	t.Parallel()
+	cfg := Config{
+		CacheDir: t.TempDir(),
+		Server:   "tunn.sh",
+		hooks: &nodeHooks{
+			downloadClient: func(context.Context, Config, string) error { return os.ErrPermission },
+			execSelf: func(string, []string, []string) error {
+				t.Error("exec must not run when the download failed")
+				return nil
+			},
+			reapChildren: func(time.Duration) {},
+		},
 	}
-	if err := selfUpgrade(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb"); err == nil {
+	if err := selfUpgrade(cfg, "bbbb"); err == nil {
 		t.Fatal("selfUpgrade should report the download failure")
 	}
 }
@@ -158,7 +178,10 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 		// image is still in this process's child table. It must have been
 		// reaped before the exec; a "Z" here is the leak.
 		pid := os.Getenv("TUNN_REAP_CHILD_PID")
-		deadline := time.Now().Add(5 * time.Second)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
 		for {
 			state, err := procState(pid)
 			if err != nil {
@@ -168,10 +191,11 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 				t.Fatalf("child pid %s is an unreaped zombie of the re-exec'd daemon; "+
 					"selfUpgrade must reap the daemon's children before syscall.Exec", pid)
 			}
-			if time.Now().After(deadline) {
+			select {
+			case <-ticker.C:
+			case <-timer.C:
 				t.Fatalf("child pid %s never exited (state %q); the test needs it to die to observe reaping", pid, state)
 			}
-			time.Sleep(20 * time.Millisecond)
 		}
 	}
 
@@ -222,20 +246,25 @@ func reapHelper(t *testing.T) {
 		untrackChild(child)
 	}()
 
-	saved := downloadClient
-	t.Cleanup(func() { downloadClient = saved })
-	downloadClient = func(context.Context, Config, string) error { return nil }
 	t.Setenv("TUNN_REAP_PHASE", "2")
 	t.Setenv("TUNN_REAP_CHILD_PID", strconv.Itoa(child.Process.Pid))
 
 	// This replaces the process image — it does not return on success — so the
 	// phase-2 assertion runs in the re-exec'd image.
-	if err := selfUpgrade(Config{CacheDir: dir, Server: "tunn.sh"}, "bbbb"); err != nil {
+	cfg := Config{
+		CacheDir: dir,
+		Server:   "tunn.sh",
+		hooks: &nodeHooks{
+			downloadClient: func(context.Context, Config, string) error { return nil },
+		},
+	}
+	if err := selfUpgrade(cfg, "bbbb"); err != nil {
 		t.Fatalf("selfUpgrade: %v", err)
 	}
 }
 
 func TestShQuote(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"ssh":          "'ssh'",
 		"a b":          "'a b'",
@@ -248,9 +277,10 @@ func TestShQuote(t *testing.T) {
 	}
 }
 
-// upgradeProbe stubs the download/exec seams and records what the node asked
-// for, so the deferred-upgrade tests observe the real decision path
-// (upgradeOnWelcome → upgradeIfIdle → upgrade) without a network or an exec.
+// upgradeProbe stubs the download/exec seams via Config.hooks and records what
+// the node asked for, so the deferred-upgrade tests observe the real decision
+// path (upgradeOnWelcome → upgradeIfIdle → upgrade) without a network, an exec,
+// or mutating package-level state.
 type upgradeProbe struct {
 	mu        sync.Mutex
 	downloads []string
@@ -261,26 +291,34 @@ type upgradeProbe struct {
 
 func newUpgradeProbe(t *testing.T) *upgradeProbe {
 	t.Helper()
-	p := &upgradeProbe{}
-	savedDl, savedExec := downloadClient, execSelf
-	t.Cleanup(func() { downloadClient, execSelf = savedDl, savedExec })
-	downloadClient = func(_ context.Context, _ Config, want string) error {
-		p.mu.Lock()
-		p.downloads = append(p.downloads, want)
-		hook := p.download
-		p.mu.Unlock()
-		if hook != nil {
-			return hook(want)
-		}
-		return nil
+	return &upgradeProbe{}
+}
+
+func (p *upgradeProbe) config(t *testing.T) Config {
+	t.Helper()
+	return Config{
+		CacheDir: t.TempDir(),
+		Server:   "tunn.sh",
+		hooks: &nodeHooks{
+			downloadClient: func(_ context.Context, _ Config, want string) error {
+				p.mu.Lock()
+				p.downloads = append(p.downloads, want)
+				hook := p.download
+				p.mu.Unlock()
+				if hook != nil {
+					return hook(want)
+				}
+				return nil
+			},
+			execSelf: func(bin string, _, _ []string) error {
+				p.mu.Lock()
+				p.execs = append(p.execs, bin)
+				p.mu.Unlock()
+				return nil // exec "fails" so the upgrade path returns to the assertions
+			},
+			reapChildren: func(time.Duration) {},
+		},
 	}
-	execSelf = func(bin string, _, _ []string) error {
-		p.mu.Lock()
-		p.execs = append(p.execs, bin)
-		p.mu.Unlock()
-		return nil // exec "fails" so the upgrade path returns to the assertions
-	}
-	return p
 }
 
 func (p *upgradeProbe) execCount() int {
@@ -348,27 +386,21 @@ func disarm(t *testing.T, srv *innerServer) {
 
 func waitFor(t *testing.T, cond func() bool, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal(msg)
+	eventually(t, 5*time.Second, msg, cond)
 }
 
 // A welcome that advertises a newer build while a session is live must not
 // upgrade at once — that would replace the process image under the session — but
 // must remember the build so the upgrade is not lost.
 func TestDeferredUpgradeArmsWhileBusyAtWelcome(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
 	srv.quietCheck = 10 * time.Millisecond
 	trackBusy(srv)
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 
 	if n := p.execCount(); n != 0 {
 		t.Errorf("exec ran %d times while a session was live; want 0", n)
@@ -388,12 +420,13 @@ func TestDeferredUpgradeArmsWhileBusyAtWelcome(t *testing.T) {
 // Ending the last session must install the build armed while the node was busy —
 // without waiting for the next relay reconnect.
 func TestDeferredUpgradeFiresWhenLastSessionEnds(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
 	sc := trackBusy(srv)
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 	srv.untrackConn(sc)
 
 	waitFor(t, func() bool { return p.execCount() == 1 }, "the deferred upgrade did not re-exec after the last session ended")
@@ -409,6 +442,7 @@ func TestDeferredUpgradeFiresWhenLastSessionEnds(t *testing.T) {
 // mid-flight: the re-exec is skipped, the build stays armed, and that session's
 // own end retries the upgrade.
 func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
@@ -421,7 +455,7 @@ func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
 		return nil
 	}
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 	srv.untrackConn(sc) // the only session ends: the upgrade starts
 	select {
 	case <-started:
@@ -453,11 +487,12 @@ func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
 // The pre-existing behaviour must survive: an idle node still upgrades at once,
 // synchronously, before the handshake returns.
 func TestUpgradeAtWelcomeWhenIdle(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 
 	if n := p.execCount(); n != 1 {
 		t.Fatalf("exec ran %d times on an idle node; want 1 (immediately)", n)
@@ -488,15 +523,15 @@ func eligibleCache(t *testing.T) (cache, bin string) {
 // — would otherwise make it re-exec on every connect, dropping the relay and
 // every live session each time.
 func TestUpgradeNeverReturnsToTheBuildItLeft(t *testing.T) {
-	savedBuild, savedExec := selfBuild, execPath
-	t.Cleanup(func() { selfBuild, execPath = savedBuild, savedExec })
 	t.Setenv("TUNN_SYNC", "")
-	// The node is running "bbbb", which it adopted from "aaaa".
-	selfBuild = func() string { return "bbbb" }
 
 	cache, bin := eligibleCache(t)
-	execPath = func() (string, error) { return bin, nil }
-	cfg := Config{CacheDir: cache, StateDir: t.TempDir()}
+	// The node is running "bbbb", which it adopted from "aaaa".
+	hooks := &nodeHooks{
+		selfBuild: func() string { return "bbbb" },
+		execPath:  func() (string, error) { return bin, nil },
+	}
+	cfg := Config{CacheDir: cache, StateDir: t.TempDir(), hooks: hooks}
 
 	// An unrelated build is adoptable...
 	if !upgradeAvailable(cfg, "cccc") {
@@ -518,7 +553,7 @@ func TestUpgradeNeverReturnsToTheBuildItLeft(t *testing.T) {
 		t.Error("isUpgradeLeft must not fire for a build the node did not leave")
 	}
 	// No state dir (a test surrogate, or a cleared one) keeps the old behaviour.
-	if !upgradeAvailable(Config{CacheDir: cache, StateDir: ""}, "aaaa") {
+	if !upgradeAvailable(Config{CacheDir: cache, StateDir: "", hooks: hooks}, "aaaa") {
 		t.Error("without a state dir the guard must not fire")
 	}
 }
@@ -526,14 +561,19 @@ func TestUpgradeNeverReturnsToTheBuildItLeft(t *testing.T) {
 // upgrade records the build it leaves, before the exec, so the guard holds in
 // the re-exec'd image — a fresh process has no memory of the build it replaced.
 func TestUpgradeRecordsTheBuildItLeaves(t *testing.T) {
-	savedBuild, savedDl, savedExec := selfBuild, downloadClient, execSelf
-	t.Cleanup(func() { selfBuild, downloadClient, execSelf = savedBuild, savedDl, savedExec })
-	selfBuild = func() string { return "aaaa" }
-	downloadClient = func(context.Context, Config, string) error { return nil }
-	execSelf = func(string, []string, []string) error { return nil }
-
+	t.Parallel()
 	state := t.TempDir()
-	cfg := Config{CacheDir: t.TempDir(), StateDir: state, Server: "tunn.sh"}
+	cfg := Config{
+		CacheDir: t.TempDir(),
+		StateDir: state,
+		Server:   "tunn.sh",
+		hooks: &nodeHooks{
+			selfBuild:      func() string { return "aaaa" },
+			downloadClient: func(context.Context, Config, string) error { return nil },
+			execSelf:       func(string, []string, []string) error { return nil },
+			reapChildren:   func(time.Duration) {},
+		},
+	}
 	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
@@ -546,14 +586,18 @@ func TestUpgradeRecordsTheBuildItLeaves(t *testing.T) {
 // the build as left: the node is still running it, so the guard must not later
 // refuse a legitimate advert for a different build. Nothing is left behind.
 func TestAbortedUpgradeDoesNotRecordLeft(t *testing.T) {
-	savedBuild, savedDl := selfBuild, downloadClient
-	t.Cleanup(func() { selfBuild, downloadClient = savedBuild, savedDl })
-	selfBuild = func() string { return "aaaa" }
-	downloadClient = func(context.Context, Config, string) error { return nil }
-
+	t.Parallel()
 	state := t.TempDir()
-	err := upgrade(context.Background(), Config{CacheDir: t.TempDir(), StateDir: state, Server: "tunn.sh"}, "bbbb",
-		func() bool { return true })
+	cfg := Config{
+		CacheDir: t.TempDir(),
+		StateDir: state,
+		Server:   "tunn.sh",
+		hooks: &nodeHooks{
+			selfBuild:      func() string { return "aaaa" },
+			downloadClient: func(context.Context, Config, string) error { return nil },
+		},
+	}
+	err := upgrade(context.Background(), cfg, "bbbb", func() bool { return true })
 	if !errors.Is(err, errUpgradeAborted) {
 		t.Fatalf("upgrade err = %v, want errUpgradeAborted", err)
 	}
@@ -569,10 +613,9 @@ func TestAbortedUpgradeDoesNotRecordLeft(t *testing.T) {
 // fails it must restore the old binary so dst is never left absent. Non-EPERM
 // errors must propagate unchanged without touching dst.
 func TestReplaceClientFileFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("EPERM moves dst aside then installs src", func(t *testing.T) {
-		saved := renameFile
-		t.Cleanup(func() { renameFile = saved })
-
+		t.Parallel()
 		dir := t.TempDir()
 		src := filepath.Join(dir, "tunn.dl.1234")
 		dst := filepath.Join(dir, "tunn")
@@ -584,18 +627,20 @@ func TestReplaceClientFileFallback(t *testing.T) {
 		}
 
 		var calls int
-		renameFile = func(oldpath, newpath string) error {
-			calls++
-			// Simulate macOS EPERM when renaming over the existing running image.
-			if newpath == dst {
-				if _, err := os.Stat(dst); err == nil {
-					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+		hooks := &nodeHooks{
+			renameFile: func(oldpath, newpath string) error {
+				calls++
+				// Simulate macOS EPERM when renaming over the existing running image.
+				if newpath == dst {
+					if _, err := os.Stat(dst); err == nil {
+						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+					}
 				}
-			}
-			return os.Rename(oldpath, newpath)
+				return os.Rename(oldpath, newpath)
+			},
 		}
 
-		if err := replaceClientFile(src, dst); err != nil {
+		if err := replaceClientFile(hooks, src, dst); err != nil {
 			t.Fatalf("replaceClientFile: %v", err)
 		}
 		if calls != 3 {
@@ -617,9 +662,7 @@ func TestReplaceClientFileFallback(t *testing.T) {
 	})
 
 	t.Run("double EPERM restores the old binary", func(t *testing.T) {
-		saved := renameFile
-		t.Cleanup(func() { renameFile = saved })
-
+		t.Parallel()
 		dir := t.TempDir()
 		src := filepath.Join(dir, "tunn.dl.4321")
 		dst := filepath.Join(dir, "tunn")
@@ -633,17 +676,19 @@ func TestReplaceClientFileFallback(t *testing.T) {
 		// The install rename (src->dst) fails EPERM on both the first attempt
 		// and the retry, while moving dst aside and restoring it succeed.
 		var installs int
-		renameFile = func(oldpath, newpath string) error {
-			if oldpath == src {
-				installs++
-				if installs <= 2 {
-					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+		hooks := &nodeHooks{
+			renameFile: func(oldpath, newpath string) error {
+				if oldpath == src {
+					installs++
+					if installs <= 2 {
+						return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+					}
 				}
-			}
-			return os.Rename(oldpath, newpath)
+				return os.Rename(oldpath, newpath)
+			},
 		}
 
-		err := replaceClientFile(src, dst)
+		err := replaceClientFile(hooks, src, dst)
 		if !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("replaceClientFile err = %v, want EPERM", err)
 		}
@@ -660,9 +705,7 @@ func TestReplaceClientFileFallback(t *testing.T) {
 	})
 
 	t.Run("other errors propagate without touching dst", func(t *testing.T) {
-		saved := renameFile
-		t.Cleanup(func() { renameFile = saved })
-
+		t.Parallel()
 		dir := t.TempDir()
 		src := filepath.Join(dir, "tunn.dl.5678")
 		dst := filepath.Join(dir, "tunn")
@@ -674,9 +717,11 @@ func TestReplaceClientFileFallback(t *testing.T) {
 		}
 
 		wantErr := &os.LinkError{Op: "rename", Old: src, New: dst, Err: syscall.EXDEV}
-		renameFile = func(string, string) error { return wantErr }
+		hooks := &nodeHooks{
+			renameFile: func(string, string) error { return wantErr },
+		}
 
-		if err := replaceClientFile(src, dst); !errors.Is(err, syscall.EXDEV) {
+		if err := replaceClientFile(hooks, src, dst); !errors.Is(err, syscall.EXDEV) {
 			t.Fatalf("replaceClientFile err = %v, want EXDEV", err)
 		}
 		got, err := os.ReadFile(dst)
@@ -693,6 +738,7 @@ func TestReplaceClientFileFallback(t *testing.T) {
 // while an immediate welcome upgrade is in flight, a session teardown must not
 // launch a second overlapping upgrade.
 func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
@@ -715,10 +761,11 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 		return errors.New("simulated failure")
 	}
 
+	cfg := p.config(t)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+		srv.upgradeOnWelcome(cfg, "bbbb")
 	}()
 
 	select {
@@ -727,9 +774,9 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 		t.Fatal("upgradeOnWelcome never started download")
 	}
 
-	// Trigger the deferred lane while upgradeOnWelcome is still in flight.
+	// Trigger the deferred lane while upgradeOnWelcome is still in flight;
+	// upgradeIfIdle checks s.upgrading synchronously under s.mu and returns.
 	srv.upgradeIfIdle()
-	time.Sleep(30 * time.Millisecond)
 	close(release)
 
 	select {
@@ -746,6 +793,7 @@ func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
 }
 
 func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
@@ -753,7 +801,7 @@ func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
 	srv.quietCheck = 10 * time.Millisecond
 	sc := trackBusy(srv) // active now → busy at welcome
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 	if n := p.execCount(); n != 0 {
 		t.Fatalf("exec ran %d times while the session was active; want 0", n)
 	}
@@ -768,6 +816,7 @@ func TestDeferredUpgradeFiresWhenSessionFallsQuiet(t *testing.T) {
 }
 
 func TestDeferredUpgradeStaysArmedWhileSessionActive(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
@@ -775,15 +824,15 @@ func TestDeferredUpgradeStaysArmedWhileSessionActive(t *testing.T) {
 	srv.quietCheck = 10 * time.Millisecond
 	sc := trackBusy(srv)
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
-	time.Sleep(120 * time.Millisecond) // many ticks; window not yet lapsed
-	if n := p.execCount(); n != 0 {
-		t.Fatalf("exec ran %d times while the session was active within the window; want 0", n)
-	}
-	touchBusy(srv, sc) // a keystroke: refresh the clock
-	time.Sleep(120 * time.Millisecond)
-	if n := p.execCount(); n != 0 {
-		t.Fatalf("exec ran %d times after a refresh within the window; want 0", n)
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
+	for _, refresh := range []bool{false, true} {
+		if refresh {
+			touchBusy(srv, sc) // a keystroke: refresh the clock
+		}
+		time.Sleep(80 * time.Millisecond) // many ticks; window not yet lapsed
+		if n := p.execCount(); n != 0 {
+			t.Fatalf("exec ran %d times (refresh=%v) while the session was active within the window; want 0", n, refresh)
+		}
 	}
 	if got := pending(srv); got != "bbbb" {
 		t.Errorf("pendingBuild = %q, want it still armed", got)
@@ -813,7 +862,7 @@ func TestDeferredUpgradeFiresWithOnlyDetachedResumeSession(t *testing.T) {
 	waitFor(t, func() bool { return srv.idle() },
 		"the detached resume session is still counted busy")
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 	waitFor(t, func() bool { return p.execCount() == 1 },
 		"the upgrade did not fire with only a detached resume session")
 	// Clear the armed build so closeResume's teardown does not start a second
@@ -844,7 +893,7 @@ func TestDeferredUpgradeFiresWhenConnectedResumeSessionFallsQuiet(t *testing.T) 
 	_ = sshOverResume(t, cl, srv, k)
 
 	// Freshly handshaked session is busy at welcome: upgrade defers and arms.
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 	if n := p.execCount(); n != 0 {
 		t.Fatalf("exec ran %d times while the resumed session was freshly active; want 0", n)
 	}
@@ -868,6 +917,7 @@ func TestDeferredUpgradeFiresWhenConnectedResumeSessionFallsQuiet(t *testing.T) 
 // because a session opened, it must start the quiet-watch ticker so a session
 // that stays open and later falls quiet still triggers the armed upgrade.
 func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
+	t.Parallel()
 	p := newUpgradeProbe(t)
 	var log bytes.Buffer
 	srv := p.server(t, &log)
@@ -881,7 +931,7 @@ func TestWelcomeUpgradeAbortedMidDownloadStartsQuietWatch(t *testing.T) {
 		return nil
 	}
 
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.upgradeOnWelcome(p.config(t), "bbbb")
 	if n := p.execCount(); n != 0 {
 		t.Fatalf("exec ran %d times after mid-download abort; want 0", n)
 	}

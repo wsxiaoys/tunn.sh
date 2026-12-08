@@ -150,6 +150,7 @@ func startDirectOn(t *testing.T, srv *innerServer, pc net.PacketConn) *directLin
 // A rung-3 direct SSH session: the token rides the TLS handshake, there is no
 // stream preface, and the first stream carries the inner SSH session.
 func TestDirectV3SSHSession(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), `printf ok`)
 	good := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
@@ -192,6 +193,7 @@ func TestDirectV3SSHSession(t *testing.T) {
 // A rung-3 stream carrying DirectFlagDiag is routed straight to the diagnostic
 // handler (no SSH), the same as the rung-2 preface asked.
 func TestDirectV3DiagDispatch(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "v3-diag"}); !r.OK {
@@ -293,6 +295,7 @@ func TestDirectV3ResumeDispatch(t *testing.T) {
 // An unknown token is refused during the TLS handshake, and a token spent by one
 // rung-3 connect is not admitted again (the node consumes it once).
 func TestDirectV3RejectsBadToken(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "v3-good"}); !r.OK {
@@ -318,10 +321,9 @@ func TestDirectV3RejectsBadToken(t *testing.T) {
 	_ = conn.CloseWithError(0, "")
 	// handleQUIC3 consumes the token once the first stream is accepted; wait
 	// for that before asserting the second dial is refused.
-	deadline := time.Now().Add(2 * time.Second)
-	for dl.tokens.valid("v3-good") && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "v3-good token to be spent", func() bool {
+		return !dl.tokens.valid("v3-good")
+	})
 	if err := dialErr(t, dl, srv.hostPriv, "v3-good", 0); err == nil {
 		t.Fatal("rung-3 dial with a spent token succeeded; want refusal")
 	}
@@ -333,6 +335,7 @@ func TestDirectV3RejectsBadToken(t *testing.T) {
 // with the same token; burning the token before AcceptStream lets a losing or
 // asymmetric candidate kill every working candidate.
 func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "v3-race"}); !r.OK {
@@ -364,10 +367,9 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 	_ = winner.CloseWithError(0, "")
 
 	// Once the winning stream has been served, the token must be spent.
-	deadline := time.Now().Add(2 * time.Second)
-	for dl.tokens.valid("v3-race") && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "v3-race token to be spent", func() bool {
+		return !dl.tokens.valid("v3-race")
+	})
 	if err := dialErr(t, dl, srv.hostPriv, "v3-race", proto.DirectFlagDiag); err == nil {
 		t.Fatal("rung-3 dial after winning stream succeeded; want refusal")
 	}
@@ -375,6 +377,7 @@ func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
 
 // A legacy rung-2-only caller (tunn-direct/2) is rejected at the TLS handshake.
 func TestDirectV3RejectsV2Caller(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), `printf ok`)
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	if r := punch(t, srv, proto.PunchReq{Token: "v2-tok"}); !r.OK {
@@ -432,6 +435,7 @@ func (c *delayConn) Close() error {
 // offering tunn-direct/3, the rung-3 dial negotiates tunn-direct/2 and pays the
 // preface, pushing it over the one-RTT bound.
 func TestDirectV3ConnectsInOneRTT(t *testing.T) {
+	t.Parallel()
 	const d = 70 * time.Millisecond
 	rtt := 2 * d
 	bound := time.Duration(1.6 * float64(rtt))
@@ -513,6 +517,7 @@ func (c *constSessionCache) loaded() bool {
 // echo costs two. It fails if the listener stops calling ListenEarly / Allow0RTT
 // or if the session-ticket key is not stable across connections.
 func TestDirectV30RTT(t *testing.T) {
+	t.Parallel()
 	const d = 60 * time.Millisecond
 	rtt := 2 * d
 	bound := time.Duration(1.5 * float64(rtt))
@@ -548,13 +553,7 @@ func TestDirectV30RTT(t *testing.T) {
 	if warm.ConnectionState().Used0RTT {
 		t.Fatal("the warm dial used 0-RTT (a ticket cannot exist yet)")
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for !cache.loaded() {
-		if time.Now().After(deadline) {
-			t.Fatal("the node never issued a session ticket")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "the node to issue a session ticket", cache.loaded)
 	_ = warm.CloseWithError(0, "")
 
 	// 0-RTT: a NEW punch token (new SNI) resumed from the cached ticket.
@@ -641,13 +640,7 @@ func warmTicket(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, srv *innerS
 	if !ok {
 		t.Fatal("warmTicket needs a *constSessionCache")
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for !sc.loaded() {
-		if time.Now().After(deadline) {
-			t.Fatal("the node never issued a session ticket")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "the node to issue a session ticket", sc.loaded)
 	_ = conn.CloseWithError(0, "")
 }
 
@@ -685,6 +678,7 @@ func servedDiag(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, tlsConf *tl
 // the handshake resumes a prior rung-3 session, and refused (immediate close) on
 // the same connection without a cached ticket.
 func TestDirectV3TicketOnlyResumption(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirectOn(t, srv, loopbackPacketConn(t))
 	if r := punch(t, srv, proto.PunchReq{Token: "tix-warm"}); !r.OK {
@@ -726,6 +720,7 @@ func TestDirectV3TicketOnlyResumption(t *testing.T) {
 // minted before the removal no longer resumes and the ticket-only dial is
 // refused at once.
 func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	good := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
@@ -845,6 +840,7 @@ func quicSSH3(t *testing.T, dl *directLink, token string, flags byte, hostPub ss
 // relay legs over a config that disables session tickets, or drops ListenEarly /
 // Allow0RTT for a relay-token ClientHello.
 func TestRelayLeg0RTTResume(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
 	for _, toks := range [][2]string{{"rl0warm", "rl0warm-b"}, {"rl0early", "rl0early-b"}} {
@@ -875,13 +871,7 @@ func TestRelayLeg0RTTResume(t *testing.T) {
 	if warm.ConnectionState().Used0RTT {
 		t.Fatal("the warm relay leg used 0-RTT (a ticket cannot exist yet)")
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for !cache.loaded() {
-		if time.Now().After(deadline) {
-			t.Fatal("the node never issued a session ticket on a relay leg")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "the node to issue a session ticket on a relay leg", cache.loaded)
 	_ = warm.CloseWithError(0, "")
 
 	// 0-RTT: a NEW relay token (new SNI) resumed from the cached ticket.

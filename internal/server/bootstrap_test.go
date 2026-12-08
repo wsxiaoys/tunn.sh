@@ -11,6 +11,7 @@ import (
 )
 
 func TestPublic(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string][2]string{
 		"tunn.sh":        {"tunn.sh", "ssh tunn.sh"},
 		"tunn.sh:22":     {"tunn.sh", "ssh tunn.sh"},
@@ -24,6 +25,7 @@ func TestPublic(t *testing.T) {
 }
 
 func TestBootstrapScript(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn-linux-amd64")
 	os.WriteFile(bin, []byte("bin"), 0o755)
@@ -96,6 +98,7 @@ func TestBootstrapScript(t *testing.T) {
 }
 
 func TestLoadClientSet(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for _, name := range []string{
 		"tunn-linux-amd64", "tunn-linux-arm64", "tunn-darwin-arm64",
@@ -120,6 +123,7 @@ func TestLoadClientSet(t *testing.T) {
 }
 
 func TestSplitWords(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string][]string{
 		`connect --daemon`:                     {"connect", "--daemon"},
 		`connect  --shell 'herdr --session x'`: {"connect", "--shell", "herdr --session x"},
@@ -138,6 +142,7 @@ func TestSplitWords(t *testing.T) {
 }
 
 func TestParseConnectArgs(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		raw        string
 		foreground bool
@@ -180,6 +185,7 @@ func TestParseConnectArgs(t *testing.T) {
 // a regular file, replacing a legacy symlink, and prunes the older
 // tunn-<sha256> copies there (each was a distinct app to macOS's TCC).
 func TestBootstrapStableInstall(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	payload := []byte("#!/bin/sh\nprintf connected > \"$MARKER\"\n")
 	clientBin := filepath.Join(dir, "client")
@@ -251,6 +257,7 @@ func TestBootstrapStableInstall(t *testing.T) {
 // The --shell value survives the bootstrapper's quoting: run the script's
 // final exec line through sh with a fake tunn that prints its argv.
 func TestBootstrapShellQuoting(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn-x")
 	os.WriteFile(bin, []byte("bin"), 0o755)
@@ -283,6 +290,7 @@ func TestBootstrapShellQuoting(t *testing.T) {
 // a dangling) link is re-pointed, and a real binary or another tool's link is
 // left alone. A missing client links nothing.
 func TestClientLink(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "cache")
 	bin := filepath.Join(cache, "tunn")
@@ -365,6 +373,7 @@ func TestClientLink(t *testing.T) {
 }
 
 func TestDialSnippetPS1(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	amd64Bin := filepath.Join(dir, "tunn-windows-amd64.exe")
 	arm64Bin := filepath.Join(dir, "tunn-windows-arm64.exe")

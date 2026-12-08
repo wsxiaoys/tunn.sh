@@ -44,6 +44,7 @@ func assertNoTempLeft(t *testing.T, dir string) {
 // rejected before the rename, leaving the existing $cache/tunn untouched. A
 // working binary passes.
 func TestDownloadBinaryPreflight(t *testing.T) {
+	t.Parallel()
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	cases := []struct {
 		name    string

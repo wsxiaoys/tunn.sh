@@ -67,6 +67,7 @@ func drain(t *testing.T, r io.Reader, d time.Duration) (string, error) {
 // forbids calling Wait before all reads complete) surfaces as
 // "read |0: file already closed" instead of the payload plus a clean EOF.
 func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
+	t.Parallel()
 	payload := "hello\nworld\n"
 	ssh := exitFakeSSH(t, payload)
 	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu.tunn", port: "22"}
@@ -84,8 +85,12 @@ func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
 	}
 	defer rw.Close()
 
-	// Let the child exit and any background Wait run before we drain.
-	time.Sleep(250 * time.Millisecond)
+	// Wait deterministically for the child to exit and background Wait to finish.
+	select {
+	case <-rw.(*relayPipe).waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child process did not exit")
+	}
 
 	got, err := drain(t, rw, 5*time.Second)
 	if err != nil {
@@ -100,6 +105,7 @@ func TestDialRelaySurvivesEarlyChildExit(t *testing.T) {
 // session: the diag child exits before the caller reads, and the stream must
 // still deliver every byte and a clean EOF.
 func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
+	t.Parallel()
 	payload := "diag\nbytes\n"
 	ssh := exitFakeSSH(t, payload)
 	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu.tunn", port: "22"}
@@ -113,7 +119,11 @@ func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
 	}
 	defer ds.Close()
 
-	time.Sleep(250 * time.Millisecond)
+	select {
+	case <-ds.(*diagProcess).waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("diag child process did not exit")
+	}
 
 	got, err := drain(t, ds, 5*time.Second)
 	if err != nil {
@@ -129,6 +139,7 @@ func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
 // speaks — surfaces that message instead of a bare io.EOF, race-free against the
 // background reaper that copies stderr.
 func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
+	t.Parallel()
 	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
 	ssh := stderrFakeSSH(t, msg)
 	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "gpu2.tunn", port: "22"}
@@ -150,6 +161,7 @@ func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
 }
 
 func TestBaseArgsForOS(t *testing.T) {
+	t.Parallel()
 	cli := &sshCLI{relay: "tunn.sh:2222", proxyCmd: "tunn _ssh443 wss://tunn.sh"}
 
 	unixArgs := strings.Join(cli.baseArgsFor("linux", true), " ")

@@ -18,6 +18,7 @@ import (
 // us, not to the QUIC decoder), and it is not a STUN message (bytes 4..8 are
 // not STUN's magic cookie).
 func TestPunchProbeIsNonQUIC(t *testing.T) {
+	t.Parallel()
 	if PunchMagic[0]&0xc0 != 0 {
 		t.Fatalf("PunchMagic starts 0x%02x; quic.Transport.ReadNonQUICPacket needs b[0]&0xc0 == 0", PunchMagic[0])
 	}
@@ -37,6 +38,7 @@ func TestPunchProbeIsNonQUIC(t *testing.T) {
 // A hello's candidates survive a JSON round-trip, and a node reporting none
 // omits the field entirely (so an old edge's lease is unchanged).
 func TestCandidateJSON(t *testing.T) {
+	t.Parallel()
 	m := Msg{Type: TypeHello, Version: 1, Candidates: []Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 2222},
 		{Type: "host", Host: "10.8.0.3", Port: 2222},
@@ -68,6 +70,7 @@ func TestCandidateJSON(t *testing.T) {
 // A "candidates" control message and both punch signaling lines survive a JSON
 // round-trip; the punch codec is one newline-delimited line each.
 func TestPunchSignalingJSON(t *testing.T) {
+	t.Parallel()
 	// A live candidates refresh reuses the hello's Candidates field.
 	b, err := json.Marshal(Msg{Type: TypeCandidates, Candidates: []Candidate{
 		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
@@ -135,6 +138,7 @@ func TestPunchSignalingJSON(t *testing.T) {
 // DirectAck carries version 3 and a flags byte; bad magic or non-v3 versions
 // (including the removed version 2) are rejected with ErrDirectPreface.
 func TestDirectPrefaceRoundTrip(t *testing.T) {
+	t.Parallel()
 	flagSets := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag}
 	for _, flags := range flagSets {
 		var buf bytes.Buffer
@@ -175,6 +179,7 @@ func TestDirectPrefaceRoundTrip(t *testing.T) {
 // The relay signaling structs survive a JSON line round-trip in both
 // directions, and the line reader is bounded.
 func TestRelayLineRoundTrip(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	req := RelayReq{Version: 1, Candidates: []Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}}
 	if err := WriteRelayLine(&buf, req); err != nil {
@@ -227,6 +232,7 @@ func TestRelayLineRoundTrip(t *testing.T) {
 // DNS labels; a full round-trip must reproduce both, every flag combination
 // included, and each label must stay within the 63-character DNS limit.
 func TestDirectSNIRoundTrip(t *testing.T) {
+	t.Parallel()
 	tokens := []string{
 		"t",
 		"0123456789abcdef0123456789abcdef", // 16 bytes, 32 hex chars
@@ -255,6 +261,7 @@ func TestDirectSNIRoundTrip(t *testing.T) {
 // A token that cannot fit a single DNS label (empty or over MaxDirectSNIToken)
 // yields no ServerName, so the caller falls back to the rung-2 stream preface.
 func TestDirectSNIEncodeRejectsUntransportable(t *testing.T) {
+	t.Parallel()
 	if got := EncodeDirectSNI("", 0); got != "" {
 		t.Errorf("EncodeDirectSNI(\"\", 0) = %q; want \"\"", got)
 	}
@@ -266,6 +273,7 @@ func TestDirectSNIEncodeRejectsUntransportable(t *testing.T) {
 // Any ServerName that is not exactly <hex-token>.<2-hex-flags>.tunn is refused,
 // so a foreign SNI is never mistaken for a tunn handshake token.
 func TestDirectSNIParseRejectsMalformed(t *testing.T) {
+	t.Parallel()
 	oversized := strings.Repeat("ab", MaxDirectSNIToken+1) + ".00.tunn"
 	bad := []string{
 		"",
@@ -294,6 +302,7 @@ func TestDirectSNIParseRejectsMalformed(t *testing.T) {
 // A parsed ServerName preserves an arbitrary binary token byte-for-byte, so a
 // token is never silently altered on the wire.
 func TestDirectSNIBinaryTokenRoundTrip(t *testing.T) {
+	t.Parallel()
 	tok := string([]byte{0x00, 0xff, 0x10, 0xab, 0x7f, 0x01})
 	sni := EncodeDirectSNI(tok, DirectFlagDiag)
 	gotTok, gotFlags, ok := ParseDirectSNI(sni)
@@ -307,6 +316,7 @@ func TestDirectSNIBinaryTokenRoundTrip(t *testing.T) {
 // ParseDirectTicketSNI rejects a token name (including a token whose hex is
 // literally "74", the encoding of the "t" label).
 func TestDirectTicketSNIRoundTripAndNonCollision(t *testing.T) {
+	t.Parallel()
 	flags := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag, 0xff}
 	for _, f := range flags {
 		sni := EncodeDirectTicketSNI(f)
@@ -350,6 +360,7 @@ func TestDirectTicketSNIRoundTripAndNonCollision(t *testing.T) {
 }
 
 func TestTypeAgentsJSONAndSanitize(t *testing.T) {
+	t.Parallel()
 	msg := Msg{
 		Type: TypeAgents,
 		Seq:  7,
@@ -444,6 +455,7 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 }
 
 func TestSanitizeAgentsStripsControlBytes(t *testing.T) {
+	t.Parallel()
 	in := []Agent{
 		{
 			Tab:            "pane\x00-1\n",
@@ -489,6 +501,7 @@ func TestSanitizeAgentsStripsControlBytes(t *testing.T) {
 }
 
 func TestSanitizeAgentsValidatesPastCapAndSinceRFC3339(t *testing.T) {
+	t.Parallel()
 	// An invalid state at index >= MaxAgentsPerNode must drop the entire
 	// message rather than being silently sliced off by the 32-agent cap.
 	badStatePastCap := make([]Agent, MaxAgentsPerNode+1)
@@ -546,6 +559,7 @@ func TestSanitizeAgentsValidatesPastCapAndSinceRFC3339(t *testing.T) {
 }
 
 func TestSanitizeAgentsSortsByUrgencyBeforeCap(t *testing.T) {
+	t.Parallel()
 	// 32 idle tabs at the front, followed by urgent tabs at the tail (past the
 	// MaxAgentsPerNode=32 cutoff). All urgent tabs must survive the cap ahead
 	// of idle tabs, and the caller's input slice must not be mutated.
@@ -592,6 +606,7 @@ func TestSanitizeAgentsSortsByUrgencyBeforeCap(t *testing.T) {
 }
 
 func TestSanitizeAgentsUrgencyTieBreakers(t *testing.T) {
+	t.Parallel()
 	in := []Agent{
 		// idle: newest first, empty Since last
 		{Tab: "idle-empty", State: "idle"},
@@ -664,6 +679,7 @@ func TestSanitizeAgentsUrgencyTieBreakers(t *testing.T) {
 }
 
 func TestSanitizeAgentsRichFieldsAndProgress(t *testing.T) {
+	t.Parallel()
 	u8 := func(v uint8) *uint8 { return &v }
 
 	longUTF8 := strings.Repeat("中", 41) // 123 B -> 120 B (40 runes)
@@ -743,6 +759,7 @@ func TestSanitizeAgentsRichFieldsAndProgress(t *testing.T) {
 }
 
 func TestAgentsEqual(t *testing.T) {
+	t.Parallel()
 	u8 := func(v uint8) *uint8 { return &v }
 
 	base := []Agent{{
@@ -805,6 +822,7 @@ func TestAgentsEqual(t *testing.T) {
 }
 
 func TestTypeAlertJSONAndHelpers(t *testing.T) {
+	t.Parallel()
 	msg := Msg{
 		Type: TypeAlert,
 		Alert: &AlertEnvelope{
@@ -924,6 +942,7 @@ func TestTypeAlertJSONAndHelpers(t *testing.T) {
 }
 
 func TestSanitizeAlertPayloadSnippet(t *testing.T) {
+	t.Parallel()
 	// Preserves up to MaxAlertSnippetLines lines, strips C0/DEL/C1 controls,
 	// normalizes CRLF, and drops blank lines.
 	raw := "line0-dropped\r\n\r\n  line1\x00\x07  \n\tline2\x7f\nline3\u0085\nline4\nline5\n\n"
@@ -976,6 +995,7 @@ func TestSanitizeAlertPayloadSnippet(t *testing.T) {
 }
 
 func TestTypeAlertDismissJSONAndCap(t *testing.T) {
+	t.Parallel()
 	msg := Msg{
 		Type: TypeAlertDismiss,
 		Dismiss: &AlertDismiss{
@@ -1031,6 +1051,7 @@ func TestTypeAlertDismissJSONAndCap(t *testing.T) {
 }
 
 func TestAgentCountsAndLiveFieldsJSON(t *testing.T) {
+	t.Parallel()
 	// Empty slice produces zero counts.
 	if got := CountAgents(nil); !got.Equal(AgentCounts{}) || !got.Valid() || got.Active() != 0 {
 		t.Fatalf("CountAgents(nil) = %+v", got)

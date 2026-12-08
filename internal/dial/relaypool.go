@@ -34,10 +34,9 @@ import (
 // does not speak `signal` is remembered per connection and the caller
 // transparently falls back to the legacy single-shot sessions.
 
-// relayPoolIdle is how long a pooled connection may sit unused before the reaper
-// closes it. It matches the desktop ControlMaster's ControlPersist=300. It is a
-// var (test seam) so tests can shrink the idle window.
-var relayPoolIdle = 5 * time.Minute
+// defaultRelayPoolIdle is how long a pooled connection may sit unused before
+// the reaper closes it. It matches the desktop ControlMaster's ControlPersist=300.
+const defaultRelayPoolIdle = 5 * time.Minute
 
 // relayPoolSweep is how often the reaper checks for idle connections.
 const relayPoolSweep = 30 * time.Second
@@ -55,6 +54,40 @@ type RelayPool struct {
 
 	stopReaper chan struct{}
 	reaperDone chan struct{}
+
+	// Test seams (zero values fall back to production defaults).
+	idleTimeout       time.Duration
+	sweepInterval     time.Duration
+	watchSetupTimeout time.Duration
+	now               func() time.Time
+}
+
+func (p *RelayPool) effectiveIdleTimeout() time.Duration {
+	if p != nil && p.idleTimeout > 0 {
+		return p.idleTimeout
+	}
+	return defaultRelayPoolIdle
+}
+
+func (p *RelayPool) effectiveSweepInterval() time.Duration {
+	if p != nil && p.sweepInterval > 0 {
+		return p.sweepInterval
+	}
+	return relayPoolSweep
+}
+
+func (p *RelayPool) effectiveWatchSetupTimeout() time.Duration {
+	if p != nil && p.watchSetupTimeout > 0 {
+		return p.watchSetupTimeout
+	}
+	return relaySetupTimeout
+}
+
+func (p *RelayPool) clockNow() time.Time {
+	if p != nil && p.now != nil {
+		return p.now()
+	}
+	return time.Now()
 }
 
 // dialCall tracks one in-flight dialRelayClient for a single pool key so
@@ -172,7 +205,7 @@ type relayConn struct {
 // touch marks the connection as recently used.
 func (rc *relayConn) touch() {
 	rc.mu.Lock()
-	rc.lastUsed = time.Now()
+	rc.lastUsed = rc.pool.clockNow()
 	rc.mu.Unlock()
 }
 
@@ -182,7 +215,7 @@ func (rc *relayConn) touch() {
 func (rc *relayConn) acquire() {
 	rc.mu.Lock()
 	rc.activeRefs++
-	rc.lastUsed = time.Now()
+	rc.lastUsed = rc.pool.clockNow()
 	rc.mu.Unlock()
 }
 
@@ -194,7 +227,7 @@ func (rc *relayConn) release() {
 	if rc.activeRefs > 0 {
 		rc.activeRefs--
 	}
-	rc.lastUsed = time.Now()
+	rc.lastUsed = rc.pool.clockNow()
 	shouldClose := rc.retired && rc.activeRefs == 0
 	rc.mu.Unlock()
 	if shouldClose {
@@ -340,9 +373,10 @@ func (p *RelayPool) startReaperLocked() {
 	done := make(chan struct{})
 	p.stopReaper = stop
 	p.reaperDone = done
+	interval := p.effectiveSweepInterval()
 	go func() {
 		defer close(done)
-		t := time.NewTicker(relayPoolSweep)
+		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
 			select {
@@ -355,10 +389,10 @@ func (p *RelayPool) startReaperLocked() {
 	}()
 }
 
-// sweep closes every connection idle longer than relayPoolIdle that has no
-// active long-lived streams.
+// sweep closes every connection idle longer than effectiveIdleTimeout that has
+// no active long-lived streams.
 func (p *RelayPool) sweep() {
-	cutoff := time.Now().Add(-relayPoolIdle)
+	cutoff := p.clockNow().Add(-p.effectiveIdleTimeout())
 	p.mu.Lock()
 	var dead []*relayConn
 	for key, rc := range p.entries {
@@ -432,7 +466,7 @@ func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key stri
 		closed := p.closed
 		stale := closed || p.gen != gen
 		if !stale {
-			rc = &relayConn{pool: p, key: key, client: client, hostKey: hostKey, lastUsed: time.Now()}
+			rc = &relayConn{pool: p, key: key, client: client, hostKey: hostKey, lastUsed: p.clockNow()}
 			p.conns()[key] = rc
 		}
 		if p.inflight[key] == call {
@@ -629,21 +663,16 @@ func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string
 // roomWatchMaxLine bounds a single `info --json --watch` snapshot line.
 const roomWatchMaxLine = 4 * 1024 * 1024
 
-// roomWatchSetupTimeout bounds the blocking session-setup steps in RoomWatch
-// (NewSession and Start). It defaults to relaySetupTimeout and is a var (test
-// seam) so tests can shrink it.
-var roomWatchSetupTimeout = relaySetupTimeout
-
-// openWatchSession runs rc.client.NewSession under roomWatchSetupTimeout
+// openWatchSession runs rc.client.NewSession under pool.effectiveWatchSetupTimeout()
 // without touching the shared pooled connection on a caller cancel. If ctx ends
 // while NewSession is in flight, it returns ctx.Err() immediately and closes
-// the session if it arrives later; only roomWatchSetupTimeout expiring with a
+// the session if it arrives later; only the setup timeout expiring with a
 // live ctx drops rc via pool.drop (matching RelayClient's setup invariant).
 func openWatchSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ssh.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sctx, cancel := context.WithTimeout(ctx, roomWatchSetupTimeout)
+	sctx, cancel := context.WithTimeout(ctx, pool.effectiveWatchSetupTimeout())
 	defer cancel()
 	type outcome struct {
 		sess *ssh.Session
@@ -686,15 +715,15 @@ func openWatchSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ssh
 	}
 }
 
-// startWatchSession runs sess.Start under roomWatchSetupTimeout with the same
-// shared-connection invariant as openWatchSession: a caller cancel maps to
-// ctx.Err() without touching rc, while roomWatchSetupTimeout expiring with a
-// live ctx drops rc via pool.drop.
+// startWatchSession runs sess.Start under pool.effectiveWatchSetupTimeout()
+// with the same shared-connection invariant as openWatchSession: a caller
+// cancel maps to ctx.Err() without touching rc, while the setup timeout
+// expiring with a live ctx drops rc via pool.drop.
 func startWatchSession(ctx context.Context, pool *RelayPool, rc *relayConn, sess *ssh.Session, cmd string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	sctx, cancel := context.WithTimeout(ctx, roomWatchSetupTimeout)
+	sctx, cancel := context.WithTimeout(ctx, pool.effectiveWatchSetupTimeout())
 	defer cancel()
 	ch := make(chan error, 1)
 	go func() {
@@ -1032,11 +1061,16 @@ func (m *relaySignalMux) stall(err error) {
 // close tears down the session once.
 func (m *relaySignalMux) close() {
 	m.closeOne.Do(func() {
-		if m.stdin != nil {
-			_ = m.stdin.Close()
-		}
+		// Close the session before taking writeMu so any in-flight WriteSignalReq
+		// blocked on SSH flow control unblocks; writeMu then serializes
+		// stdin.Close (which mutates ssh.channel.sentEOF) against WriteSignalReq.
 		if m.sess != nil {
 			_ = m.sess.Close()
 		}
+		m.writeMu.Lock()
+		if m.stdin != nil {
+			_ = m.stdin.Close()
+		}
+		m.writeMu.Unlock()
 	})
 }

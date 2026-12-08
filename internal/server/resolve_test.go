@@ -46,6 +46,7 @@ func connectNodeHello(t *testing.T, s *Server, key string, hello proto.Msg) {
 // either a bare name or the `.tunn` suffix, and a node reporting none prints
 // an empty list (never null).
 func TestCmdResolve(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +116,7 @@ func TestCmdResolve(t *testing.T) {
 // A caller that may not reach the target — a node resolving itself, or a key
 // in no room — is denied, on stderr and a non-zero exit.
 func TestCmdResolveDenied(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +152,7 @@ func TestCmdResolveDenied(t *testing.T) {
 // An offline target and an unknown name are errors on stderr with a non-zero
 // exit — never an empty success.
 func TestCmdResolveOffline(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +185,7 @@ func TestCmdResolveOffline(t *testing.T) {
 
 // resolve with no target is a usage error.
 func TestCmdResolveUsage(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	if code := s.cmdResolve(&keyedSession{}, nil); code != 2 {
 		t.Fatalf("resolve with no args = %d, want 2", code)

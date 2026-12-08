@@ -78,16 +78,10 @@ func startDisposableHCServer(t *testing.T) (hcBin string, hcEnv []string) {
 		_ = os.RemoveAll(tmpDir)
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if info, err := os.Stat(sockPath); err != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("hc server socket %s did not appear", sockPath)
-	}
+	eventually(t, 5*time.Second, "hc server socket "+sockPath+" to appear", func() bool {
+		info, err := os.Stat(sockPath)
+		return err == nil && info.Mode()&os.ModeSocket != 0
+	})
 
 	withEnviron(t, hcEnv)
 	return hcBin, hcEnv
@@ -179,22 +173,18 @@ func TestHCLiveStreamAndRunProto(t *testing.T) {
 	}
 	waitAttachedUnit := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
-		for {
+		eventually(t, 3*time.Second, "runProto to attach to "+want, func() bool {
 			s.mu.Lock()
 			cur := s.proto
 			sel := s.selectedUnit
 			s.mu.Unlock()
 			if cur != nil && sel == want {
 				if u, ok := cur.(muxer.ProtoUnit); ok && u.UnitID() == want {
-					return
+					return true
 				}
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for runProto to attach to %s (selected=%q)", want, sel)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+			return false
+		})
 	}
 	waitAttachedUnit(t1)
 	ch.feedInput("echo BACK_ON_T1\n")

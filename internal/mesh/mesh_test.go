@@ -120,6 +120,7 @@ func sameKeys(got []string, want ...string) bool {
 }
 
 func TestAllowed(t *testing.T) {
+	t.Parallel()
 	dev := store.Member{Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	node := store.Member{Key: "n", Access: store.Access{Node: true}}
 	peer := store.Member{Key: "p2", Access: store.Access{Node: true}}
@@ -141,6 +142,7 @@ func TestAllowed(t *testing.T) {
 }
 
 func TestWelcomeCarriesSkill(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	gpu := connectNode(t, f.m, f.gpu)
 	if want := skill.Markdown(f.room); gpu.w.Skill != want {
@@ -149,6 +151,7 @@ func TestWelcomeCarriesSkill(t *testing.T) {
 }
 
 func TestWelcomeCarriesClientBuild(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.m.ClientSum = func(platform string) (string, bool) {
 		if platform == "linux/amd64" {
@@ -162,6 +165,7 @@ func TestWelcomeCarriesClientBuild(t *testing.T) {
 }
 
 func TestWelcomeAndCallerKeys(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	gpu := connectNode(t, f.m, f.gpu)
 	if gpu.w.Type != proto.TypeWelcome || gpu.w.Name != "gpu" {
@@ -189,6 +193,7 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 }
 
 func TestRefusals(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if n := connectNode(t, f.m, newKey(t)); n.w.Type != proto.TypeError {
 		t.Fatalf("stranger: %+v", n.w)
@@ -199,6 +204,7 @@ func TestRefusals(t *testing.T) {
 }
 
 func TestRevokeKicksNode(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
@@ -218,6 +224,7 @@ func TestRevokeKicksNode(t *testing.T) {
 }
 
 func TestReplace(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	old := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
@@ -231,6 +238,7 @@ func TestReplace(t *testing.T) {
 }
 
 func TestResolvePermissions(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	connectNode(t, f.m, f.mac)
 	connectNode(t, f.m, f.gpu)
@@ -279,6 +287,7 @@ func TestResolvePermissions(t *testing.T) {
 // a fuzzy suggestion when one node is a plausible typo, and a hint to list nodes
 // otherwise. Malformed syntax stays ErrBadTarget.
 func TestResolveUnknownNode(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for _, c := range []struct {
 		target string
@@ -312,6 +321,7 @@ func TestResolveUnknownNode(t *testing.T) {
 // A non-admin node probing names is denied, and the error must not leak any room
 // node name — not even as a fuzzy suggestion.
 func TestResolveUnknownNodeNoLeak(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for _, target := range []string{"gpux", "ma", "zzzzzz", "nope"} {
 		_, err := f.m.Resolve(f.mac, target)
@@ -327,6 +337,7 @@ func TestResolveUnknownNodeNoLeak(t *testing.T) {
 }
 
 func TestRelayCountsBytes(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
@@ -369,6 +380,7 @@ func TestRelayCountsBytes(t *testing.T) {
 // Granting a node key device access or renaming it keeps its tunnel; dropping the
 // node side asks it to leave.
 func TestUpdateMember(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.cpu)
 	waitOnline(t, f.m, f.room, 1)
@@ -402,6 +414,7 @@ func TestUpdateMember(t *testing.T) {
 // A key already in the room — a device key, typically — is upgraded to
 // a node in place: same member, same name, admin kept.
 func TestEnrollExistingDeviceBecomesNode(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	room, _, _ := f.m.Store.Room(f.room)
 	before, ok := room.MemberByKey(f.admin)
@@ -430,6 +443,7 @@ func TestEnrollExistingDeviceBecomesNode(t *testing.T) {
 
 // A key that belongs to another room cannot be enrolled: one key, one room.
 func TestEnrollKeyOfAnotherRoom(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	other := newKey(t)
 	if _, err := f.m.Store.CreateRoom(other); err != nil {
@@ -442,6 +456,7 @@ func TestEnrollKeyOfAnotherRoom(t *testing.T) {
 
 // A fresh key still becomes a node-only member.
 func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	mem, err := f.m.Enroll(f.room, newKey(t))
 	if err != nil {
@@ -455,6 +470,7 @@ func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
 // A node's name is derived once from its key comment when the key is added;
 // connecting never renames it.
 func TestConnectKeepsName(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	k := newKey(t)
 	line := k + " dev@Box-1.local"
@@ -481,6 +497,7 @@ func TestConnectKeepsName(t *testing.T) {
 
 // Paired browsers reach every node (their keys are pushed to nodes).
 func TestDevices(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.mac)
 	waitOnline(t, f.m, f.room, 1)
@@ -512,6 +529,7 @@ func TestDevices(t *testing.T) {
 // connection (the TUI's devices tab), and remembered after the last one
 // closes.
 func TestSSHPresence(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	a := f.m.AttachSSH(f.admin)
 	b := f.m.AttachSSH(f.admin)
@@ -538,6 +556,7 @@ func TestSSHPresence(t *testing.T) {
 // globally routable, so a private (RFC 1918) or ULA address is dropped; only a
 // "host" candidate may be a LAN address.
 func TestCleanCandidates(t *testing.T) {
+	t.Parallel()
 	got := cleanCandidates([]proto.Candidate{
 		{Type: "host", Host: "192.168.1.20", Port: 2222},        // kept: LAN host
 		{Type: "host", Host: "10.0.0.5", Port: 2222},            // kept: LAN host
@@ -585,6 +604,7 @@ func TestCleanCandidates(t *testing.T) {
 // The candidate count is capped, so a node cannot bloat the lease or a
 // resolve response.
 func TestCleanCandidatesCaps(t *testing.T) {
+	t.Parallel()
 	var in []proto.Candidate
 	for i := 0; i < maxCandidates+8; i++ {
 		in = append(in, proto.Candidate{Type: "host", Host: "10.1." + itoa(i/256) + "." + itoa(i%256), Port: 2222})
@@ -608,6 +628,7 @@ func itoa(n int) string {
 
 // A resolving caller reads the node's sanitized candidates off the live Node.
 func TestResolveReadsNodeCandidates(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	connectHello(t, f.m, f.gpu, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
 		Streams: []string{proto.StreamSSH},
@@ -632,6 +653,7 @@ func TestResolveReadsNodeCandidates(t *testing.T) {
 // A live "candidates" control message replaces a node's candidates on the live
 // Node, so a resolving caller sees the new set without the node reconnecting.
 func TestCandidatesRefreshUpdatesNode(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	n := connectHello(t, f.m, f.gpu, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
 		Streams:    []string{proto.StreamSSH, proto.StreamPunch},

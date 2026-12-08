@@ -64,6 +64,7 @@ func TestAvailableHarnesses(t *testing.T) {
 }
 
 func TestHarnessCommandAllowlist(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in      string
 		prompt  string
@@ -111,6 +112,7 @@ func TestHarnessCommandAllowlist(t *testing.T) {
 }
 
 func TestShellJoin(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		argv []string
 		want string
@@ -133,6 +135,7 @@ func TestShellJoin(t *testing.T) {
 }
 
 func TestDisplayHarnessPassthrough(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in, want string
 	}{
@@ -169,6 +172,7 @@ func TestDisplayHarnessPassthrough(t *testing.T) {
 }
 
 func TestHerdrGenericTitleUsesHarnessLabel(t *testing.T) {
+	t.Parallel()
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "claude", TerminalTitleStripped: "Claude Code", Cwd: "/Users/x/tunn.sh"})
 	if len(got) != 1 || got[0] != "1" {

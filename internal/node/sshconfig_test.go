@@ -8,6 +8,7 @@ import (
 )
 
 func TestManagedBlockWrite(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), ".ssh", "config")
 	user := "Host myserver\n  HostName example.com\n"
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -68,6 +69,7 @@ func TestManagedBlockWrite(t *testing.T) {
 // A node with no explicit key still gets the `*.tunn` dial entry, but pins
 // no key.
 func TestManagedBlockNoIdentity(t *testing.T) {
+	t.Parallel()
 	block := managedBlock("tunn.sh", "22", "")
 	if strings.Contains(block, "IdentityFile") {
 		t.Errorf("empty identity should not pin a key:\n%s", block)
@@ -81,6 +83,7 @@ func TestManagedBlockNoIdentity(t *testing.T) {
 }
 
 func TestManagedBlockPort(t *testing.T) {
+	t.Parallel()
 	block := managedBlock("tunn.sh", "2222", "~/.ssh/id")
 	if !strings.Contains(block, "Host tunn.sh\n  Port 2222\n  IdentityFile ~/.ssh/id\n") {
 		t.Errorf("port not written:\n%s", block)
@@ -90,6 +93,7 @@ func TestManagedBlockPort(t *testing.T) {
 // identityFile reads `ssh -G` output: the first IdentityFile that exists,
 // else the first one listed.
 func TestIdentityFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	key := filepath.Join(dir, "id_ed25519")
 	if err := os.WriteFile(key, []byte("k"), 0o600); err != nil {

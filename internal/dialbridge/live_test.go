@@ -44,6 +44,7 @@ func (a sessionAddr) String() string  { return string(a) }
 // room node, and runs a command. Set TUNN_LIVE=1 to run it; TUNN_LIVE_KEY /
 // TUNN_LIVE_RELAY / TUNN_LIVE_NODE override the defaults.
 func TestLiveDial(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_LIVE") == "" {
 		t.Skip("set TUNN_LIVE=1 to run the live dial test")
 	}

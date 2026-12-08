@@ -614,6 +614,7 @@ func TestHCSocketPath(t *testing.T) {
 }
 
 func TestHCFrameRoundTrip(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		ch      uint32
@@ -627,6 +628,7 @@ func TestHCFrameRoundTrip(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var buf bytes.Buffer
 			if err := hcWriteFrame(&buf, tc.ch, tc.kind, tc.payload); err != nil {
 				t.Fatalf("hcWriteFrame: %v", err)
@@ -650,6 +652,7 @@ func TestHCFrameRoundTrip(t *testing.T) {
 }
 
 func TestHCConnHandshakeAndEarlyFrames(t *testing.T) {
+	t.Parallel()
 	c1, c2 := net.Pipe()
 	t.Cleanup(func() {
 		_ = c1.Close()
@@ -761,6 +764,7 @@ func TestHCConnHandshakeAndEarlyFrames(t *testing.T) {
 }
 
 func TestHCHubEventsAndMissed(t *testing.T) {
+	t.Parallel()
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	dirC := t.TempDir()
@@ -814,37 +818,24 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	batch.WriteString(`{"jsonrpc":"2.0","method":"heartbeat","params":{}}` + "\n")
 	srv.broadcastLine(batch.Bytes())
 
-	// Wait briefly for reader -> hub event queue, then sync via Tabs.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	// Wait for reader -> hub event queue, then sync via Tabs.
+	eventually(t, 2*time.Second, "batched events to apply", func() bool {
 		tabs, cwd, err = hub.Tabs(ctx, Query{Unit: "t1", NeedCwd: true})
 		if err != nil {
 			t.Fatalf("Tabs: %v", err)
 		}
-		if len(tabs) == 1 && tabs[0].Title == "deploy-shell" && cwd == dirB {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("events did not apply; tabs=%+v cwd=%q", tabs, cwd)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(tabs) == 1 && tabs[0].Title == "deploy-shell" && cwd == dirB
+	})
 	if tabs[0].Status == nil || tabs[0].Status.State != "blocked" || tabs[0].Status.Kind != "permission" || tabs[0].Status.Msg != "Allow deploy?" {
 		t.Fatalf("folded status = %+v, want blocked/permission/'Allow deploy?'", tabs[0].Status)
 	}
 
 	// Verify lost clears pid & foreground while keeping terminal live, then restarted restores it.
 	srv.broadcastEvent(8, "lost", "t1", map[string]any{"reason": "holder_lost", "exit_code": nil, "signal": 9})
-	for {
+	eventually(t, 2*time.Second, "lost event to clear foreground cwd", func() bool {
 		tabs, cwd, _ = hub.Tabs(ctx, Query{Unit: "t1", NeedCwd: true})
-		if len(tabs) == 1 && cwd == dirA {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("lost did not clear foreground cwd; cwd=%q", cwd)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(tabs) == 1 && cwd == dirA
+	})
 	hub.mu.Lock()
 	if hub.terms["t1"].PID != nil || hub.terms["t1"].State != "live" || !hub.terms["t1"].Keep || hub.terms["t1"].Turn != 3 || hub.terms["t1"].Cols != 120 || hub.terms["t1"].Labels["role"] != "ci" {
 		t.Fatalf("unexpected t1 state after events: %+v", hub.terms["t1"])
@@ -854,28 +845,16 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 	// Created + finished + removed events.
 	srv.broadcastEvent(9, "created", "t2", hcTerminal{Address: "t2", Name: "worker", Cwd: dirC, State: "live"})
 	srv.broadcastEvent(10, "restarted", "t1", hcTerminal{Address: "t1", Name: "primary", Cwd: dirA, State: "live"})
-	for {
+	eventually(t, 2*time.Second, "created and restarted events", func() bool {
 		tabs, _, _ = hub.Tabs(ctx, Query{})
-		if len(tabs) == 2 && tabs[0].Title == "primary" && tabs[1].Title == "worker" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("created/restarted not applied: %+v", tabs)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(tabs) == 2 && tabs[0].Title == "primary" && tabs[1].Title == "worker"
+	})
 
 	srv.broadcastEvent(11, "finished", "t2", map[string]any{"reason": "exited", "exit_code": 0})
-	for {
+	eventually(t, 2*time.Second, "finished terminal to be unlisted", func() bool {
 		tabs, _, _ = hub.Tabs(ctx, Query{})
-		if len(tabs) == 1 && tabs[0].ID == "t1" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("finished terminal still listed: %+v", tabs)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(tabs) == 1 && tabs[0].ID == "t1"
+	})
 	srv.broadcastEvent(12, "removed", "t2", map[string]any{})
 
 	// Missed event replaces full snapshot and ignores stale seq <= missed.seq.
@@ -888,23 +867,26 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 		"status":   map[string]any{"state": "done", "msg": "finished task"},
 		"reported": true,
 	})
-	for {
+	eventually(t, 2*time.Second, "missed snapshot and seq 51 status", func() bool {
 		tabs, _, _ = hub.Tabs(ctx, Query{})
-		if len(tabs) == 1 && tabs[0].ID == "t9" && tabs[0].Status != nil && tabs[0].Status.State == "done" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("missed/seq handling failed: %+v", tabs)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(tabs) == 1 && tabs[0].ID == "t9" && tabs[0].Status != nil && tabs[0].Status.State == "done"
+	})
 	if tabs[0].Title != "fresh" || tabs[0].Status.Msg != "finished task" {
 		t.Fatalf("stale event mutated title or lost msg: %+v", tabs[0])
 	}
 
 	// Dropping the hub connection triggers transparent auto-reconnect on next Tabs.
+	hub.mu.Lock()
+	oldConn := hub.conn
+	hub.mu.Unlock()
 	srv.dropAllConns()
-	time.Sleep(30 * time.Millisecond)
+	if oldConn != nil {
+		select {
+		case <-oldConn.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for hub to observe dropped connection")
+		}
+	}
 	tabs, _, err = hub.Tabs(ctx, Query{})
 	if err != nil || len(tabs) != 1 || tabs[0].ID != "t1" {
 		t.Fatalf("Tabs after reconnect = (%+v, %v), want live t1 from server", tabs, err)
@@ -912,6 +894,7 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 }
 
 func TestHCStreamProtocol(t *testing.T) {
+	t.Parallel()
 	srv := startFakeHCServer(t, hcTerminal{
 		Address: "t1",
 		Argv:    []string{"/bin/sh"},
@@ -958,7 +941,6 @@ func TestHCStreamProtocol(t *testing.T) {
 	if err := stream.ResizePixels(60, 20, 8, 16); err != nil {
 		t.Fatalf("ResizePixels(same): %v", err)
 	}
-	time.Sleep(20 * time.Millisecond)
 	if got := len(srv.framesFor(hcFrameResize)) + len(srv.framesFor(hcFrameFacts)); got != 0 {
 		t.Fatalf("same-dims ResizePixels sent %d frames, want 0", got)
 	}
@@ -967,10 +949,9 @@ func TestHCStreamProtocol(t *testing.T) {
 	if err := stream.ResizePixels(72, 24, 9, 18); err != nil {
 		t.Fatalf("ResizePixels(passive): %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for len(srv.framesFor(hcFrameFacts)) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "passive ResizePixels FACTS frame", func() bool {
+		return len(srv.framesFor(hcFrameFacts)) > 0
+	})
 	facts := srv.framesFor(hcFrameFacts)
 	if len(facts) != 1 {
 		t.Fatalf("passive ResizePixels facts frames = %d, want 1", len(facts))
@@ -998,21 +979,17 @@ func TestHCStreamProtocol(t *testing.T) {
 	binary.LittleEndian.PutUint16(sc[2:4], 24)
 	sc[4] = 1
 	srv.sendToTerminal("t1", hcFrameSizeControl, sc)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "stream to become leader", func() bool {
 		stream.sizeMu.Lock()
-		lead := stream.leading
-		stream.sizeMu.Unlock()
-		if lead {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		defer stream.sizeMu.Unlock()
+		return stream.leading
+	})
 	if err := stream.ResizePixels(90, 30, 10, 20); err != nil {
 		t.Fatalf("ResizePixels(leading): %v", err)
 	}
-	for len(srv.framesFor(hcFrameResize)) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "leading ResizePixels RESIZE frame", func() bool {
+		return len(srv.framesFor(hcFrameResize)) > 0
+	})
 	resizes := srv.framesFor(hcFrameResize)
 	if len(resizes) != 1 || binary.LittleEndian.Uint16(resizes[0].Payload[0:2]) != 90 || binary.LittleEndian.Uint16(resizes[0].Payload[2:4]) != 30 {
 		t.Fatalf("RESIZE frames = %+v, want 90x30", resizes)
@@ -1025,9 +1002,9 @@ func TestHCStreamProtocol(t *testing.T) {
 	if err := stream.Blur(); err != nil {
 		t.Fatalf("Blur: %v", err)
 	}
-	for len(srv.framesFor(hcFrameFocus)) < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 2*time.Second, "FOCUS frames", func() bool {
+		return len(srv.framesFor(hcFrameFocus)) >= 2
+	})
 	focuses := srv.framesFor(hcFrameFocus)
 	if len(focuses) < 2 || !bytes.Equal(focuses[0].Payload, []byte{1}) || !bytes.Equal(focuses[1].Payload, []byte{0}) {
 		t.Fatalf("FOCUS payloads = %+v, want [1] then [0]", focuses)
@@ -1050,27 +1027,15 @@ func TestHCStreamProtocol(t *testing.T) {
 		}
 		readTotal += n
 	}
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "CREDIT frames >= 64 KiB", func() bool {
 		var credited uint64
 		for _, f := range srv.framesFor(hcFrameCredit) {
 			if len(f.Payload) == 4 {
 				credited += uint64(binary.LittleEndian.Uint32(f.Payload))
 			}
 		}
-		if credited >= 64*1024 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	var credited uint64
-	for _, f := range srv.framesFor(hcFrameCredit) {
-		if len(f.Payload) == 4 {
-			credited += uint64(binary.LittleEndian.Uint32(f.Payload))
-		}
-	}
-	if credited < 64*1024 {
-		t.Fatalf("credited bytes = %d, want >= %d", credited, 64*1024)
-	}
+		return credited >= 64*1024
+	})
 
 	// Core CLOSE frame produces clean io.EOF on Read.
 	srv.sendToTerminal("t1", hcFrameClose, []byte(`{"reason":"exited","exit_code":0,"signal":null}`))

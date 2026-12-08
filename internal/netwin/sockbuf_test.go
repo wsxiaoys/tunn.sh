@@ -57,6 +57,7 @@ var errNoBufs = errNoBufsType{}
 
 // A step-down succeeds at the largest size the simulated kernel accepts.
 func TestTuneUDPBuffersStepsDown(t *testing.T) {
+	t.Parallel()
 	f := &fakeUDPConn{cap: 2 << 20}
 	rcv, snd := TuneUDPBuffers(f)
 	if rcv != 2<<20 || snd != 2<<20 {
@@ -69,6 +70,7 @@ func TestTuneUDPBuffersStepsDown(t *testing.T) {
 
 // A kernel that rejects every target yields (0, 0) and does not panic.
 func TestTuneUDPBuffersAllRejected(t *testing.T) {
+	t.Parallel()
 	f := &fakeUDPConn{cap: 0}
 	rcv, snd := TuneUDPBuffers(f)
 	if rcv != 0 || snd != 0 {
@@ -81,6 +83,7 @@ func TestTuneUDPBuffersAllRejected(t *testing.T) {
 
 // A net.PacketConn without the buffer setters is a clean no-op.
 func TestTuneUDPBuffersNoSetters(t *testing.T) {
+	t.Parallel()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +103,7 @@ type plainPacketConn struct{ net.PacketConn }
 
 // A real *net.UDPConn tunes without error on localhost.
 func TestTuneUDPBuffersRealSocket(t *testing.T) {
+	t.Parallel()
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -114,6 +118,7 @@ func TestTuneUDPBuffersRealSocket(t *testing.T) {
 // A buffer already at or above every target is left untouched: the setter must
 // never be called to shrink it, and the reported size is the effective one.
 func TestTuneDirectionGrowOnly(t *testing.T) {
+	t.Parallel()
 	// Read clearly above the top target once the platform's readback factor is
 	// applied (Linux doubles the raw value, so the extra factor covers both).
 	raw := (16 << 20) * readbackFactor
@@ -133,6 +138,7 @@ func TestTuneDirectionGrowOnly(t *testing.T) {
 // The privileged variant is attempted only at the top target, and a rejected
 // FORCE still lets the unforced step-down claim the highest accepted target.
 func TestTuneDirectionForceOnlyAtTopTarget(t *testing.T) {
+	t.Parallel()
 	const cap = 2 << 20
 	forces, unforced := 0, 0
 	got := tuneDirection(
@@ -160,6 +166,7 @@ func TestTuneDirectionForceOnlyAtTopTarget(t *testing.T) {
 // On a real socket the buffer seen by the kernel never shrinks: SO_RCVBUF and
 // SO_SNDBUF after TuneUDPBuffers are >= their pre-call values.
 func TestTuneUDPBuffersRealSocketGrowOnly(t *testing.T) {
+	t.Parallel()
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

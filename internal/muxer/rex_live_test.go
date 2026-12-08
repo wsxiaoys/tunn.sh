@@ -42,16 +42,10 @@ func startDisposableRexServer(t *testing.T) (sockPath string, rexCLI func(args .
 		_ = serverCmd.Wait()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if info, err := os.Stat(sockPath); err != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("rex server socket %s did not appear", sockPath)
-	}
+	eventually(t, 5*time.Second, fmt.Sprintf("rex server socket %s to appear", sockPath), func() bool {
+		info, err := os.Stat(sockPath)
+		return err == nil && info.Mode()&os.ModeSocket != 0
+	})
 
 	rexCLI = func(args ...string) []byte {
 		t.Helper()
@@ -159,6 +153,7 @@ func writeRexCaptureFixtures(outDir string, welcomeBytes, snapRaw []byte) error 
 // TUNN_REX_CAPTURE_DIR when set or to a per-run temp dir otherwise, never to
 // the committed testdata/rex/ fixtures.
 func TestRexLiveCapture(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_REX_CAPTURE") != "1" {
 		t.Skip("set TUNN_REX_CAPTURE=1 to capture fixtures from live rex server")
 	}
@@ -249,6 +244,7 @@ func TestRexLiveCapture(t *testing.T) {
 // TestRexLiveInteractive drives openRexStream end-to-end against a disposable
 // rex server: keys IN, output OUT, RESIZE taking effect, and clean Close.
 func TestRexLiveInteractive(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_REX_LIVE") != "1" {
 		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
 	}
@@ -333,6 +329,7 @@ func TestRexLiveInteractive(t *testing.T) {
 // cleanly over /api/control without ErrMessageTooBig and keep the live stream
 // working afterward.
 func TestRexLiveLargeScrollbackReplay(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_REX_LIVE") != "1" {
 		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
 	}
@@ -352,14 +349,10 @@ func TestRexLiveLargeScrollbackReplay(t *testing.T) {
 	}
 	defer probeCtrl.Close()
 	_, _ = probeCtrl.Call(ctx, "session.attach", map[string]any{"session_id": sid})
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 8*time.Second, "SCROLLBACK_DONE in terminal buffer", func() bool {
 		replay, err := rexReplayBlock(ctx, probeCtrl, sid, bid, rexReplayChunkBytes, rexReplayMaxBytes)
-		if err == nil && strings.Contains(string(replay), "SCROLLBACK_DONE") {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+		return err == nil && strings.Contains(string(replay), "SCROLLBACK_DONE")
+	})
 
 	stream, err := openRexStream(ctx, sockPath, sid, bid)
 	if err != nil {
@@ -397,7 +390,7 @@ func TestRexLiveLargeScrollbackReplay(t *testing.T) {
 		t.Fatalf("Write after large replay: %v", err)
 	}
 	var got strings.Builder
-	deadline = time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if strings.Contains(got.String(), "STILL_ALIVE_AFTER_LARGE_REPLAY") {
 			return
@@ -421,6 +414,7 @@ func TestRexLiveLargeScrollbackReplay(t *testing.T) {
 // ownership and applies 80x24; Blur/Close releases ownership so desktop
 // immediately regains 120x40.
 func TestRexLiveDynamicOwnership(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_REX_LIVE") != "1" {
 		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
 	}
@@ -540,6 +534,7 @@ func TestRexLiveDynamicOwnership(t *testing.T) {
 // 128 KiB per-RPC write chunk cap) through rexStream.Write into a real rex
 // block and verifies complete byte-accurate delivery.
 func TestRexLiveLargePasteChunking(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("TUNN_REX_LIVE") != "1" {
 		t.Skip("set TUNN_REX_LIVE=1 to run against live rex server")
 	}
@@ -654,26 +649,18 @@ func TestRexLiveHubEventDriven(t *testing.T) {
 		t.Fatalf("write OSC 7501: %v", err)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	var sawBlocked bool
-	for time.Now().Before(deadline) {
+	eventually(t, 5*time.Second, "rexHub OSC 7501 blocked status via event", func() bool {
 		tabs, _, err = (rexMuxer{}).Tabs(ctx, Query{Unit: bid1})
-		if err == nil {
-			for _, tb := range tabs {
-				if tb.ID == bid1 && tb.Status != nil && tb.Status.State == "blocked" && tb.Status.Kind == "permission" {
-					sawBlocked = true
-					break
-				}
+		if err != nil {
+			return false
+		}
+		for _, tb := range tabs {
+			if tb.ID == bid1 && tb.Status != nil && tb.Status.State == "blocked" && tb.Status.Kind == "permission" {
+				return true
 			}
 		}
-		if sawBlocked {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !sawBlocked {
-		t.Fatalf("rexHub did not receive OSC 7501 blocked status via event; tabs=%+v", tabs)
-	}
+		return false
+	})
 
 	// 4. Close bid2 via rexMuxer.CloseTab (native block.close RPC).
 	next, err := (rexMuxer{}).CloseTab(ctx, Query{Shell: "rex attach -s " + sid, Unit: bid2}, bid2)

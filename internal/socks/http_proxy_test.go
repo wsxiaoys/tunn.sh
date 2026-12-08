@@ -24,6 +24,7 @@ func (noopDialer) Dial(context.Context, string, ssh.PublicKey) (*ssh.Client, fun
 }
 
 func TestHTTPProxyAuthRequired(t *testing.T) {
+	t.Parallel()
 	srv, err := Start(Config{Dialer: noopDialer{}})
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +49,7 @@ func TestHTTPProxyAuthRequired(t *testing.T) {
 }
 
 func TestHTTPProxyPlainAndConnect(t *testing.T) {
+	t.Parallel()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Proxy-Authorization") != "" {
 			t.Errorf("leaked Proxy-Authorization header")
@@ -226,6 +228,7 @@ func TestHTTPProxyTunnRoutingAndInvalidHosts(t *testing.T) {
 }
 
 func TestHTTPProxyPlainKeepAliveNoLeakOrHang(t *testing.T) {
+	t.Parallel()
 	// Raw backend that deliberately ignores Connection: close and keeps TCP open
 	// while recording every byte the proxy ever sends to it.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -324,6 +327,7 @@ func TestHTTPProxyPlainKeepAliveNoLeakOrHang(t *testing.T) {
 }
 
 func TestHTTPProxyWebSocketUpgrade(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

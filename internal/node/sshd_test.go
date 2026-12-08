@@ -62,6 +62,7 @@ func dial(t *testing.T, srv *innerServer, key ssh.Signer) (*ssh.Client, error) {
 // The node itself verifies callers' keys: a compromised tunn.sh relaying a
 // stranger still can't get a session.
 func TestInnerAuth(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	good, bad := signer(t), signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
@@ -91,6 +92,7 @@ func TestInnerAuth(t *testing.T) {
 // paramiko) does not read the reply as "unsupported"; every other global
 // request is still refused (the node serves no -R forwarding).
 func TestGlobalRequests(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
@@ -409,6 +411,7 @@ func forwardHost(t *testing.T, cl *ssh.Client, host string, port int) (string, e
 // IPv6-only ::1 was previously dialed at a hardcoded 127.0.0.1 and came back
 // "connection refused" however the caller spelled the target.
 func TestForwardLoopbackDualStack(t *testing.T) {
+	t.Parallel()
 	cl := forwardTestServer(t)
 
 	l6, err := net.Listen("tcp", "[::1]:0")
@@ -454,6 +457,7 @@ func TestForwardLoopbackDualStack(t *testing.T) {
 // A loopback-only forward must still refuse every non-loopback target without
 // dialing it: this is the security boundary the dual-stack dial sits behind.
 func TestForwardRejectsNonLoopback(t *testing.T) {
+	t.Parallel()
 	cl := forwardTestServer(t)
 	for _, host := range []string{"192.168.1.1", "10.0.0.1", "203.0.113.7", "example.com", "0.0.0.0"} {
 		ch, _, err := cl.OpenChannel("direct-tcpip", ssh.Marshal(&directTCPIP{Host: host, Port: 80}))

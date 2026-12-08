@@ -89,6 +89,7 @@ func TestRedisRevIncrements(t *testing.T) { _, s := newRedis(t); testRevIncremen
 // The revision is stored with the room: it survives a reload, and a room
 // file written before revisions existed reads as 0 (no migration).
 func TestRevPersistedAndMissingReadsZero(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s, err := Open(dir)
 	if err != nil {
@@ -123,6 +124,7 @@ func TestRevPersistedAndMissingReadsZero(t *testing.T) {
 }
 
 func TestRedisRoomWithoutRevReadsZero(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	admin := newKey(t)
 	mr.Set(redisRoomKey("old-room-02"), `{"id":"old-room-02","members":[
@@ -216,6 +218,7 @@ func nextEvent(t *testing.T, events <-chan *redis.Message) roomChangedEvent {
 // each committed change publishes exactly one event carrying
 // its new revision, and a refused change publishes none.
 func TestRedisRoomChangedInCommit(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	events := subscribeEvents(t, mr)
 	h := &txRecorder{}
@@ -275,6 +278,7 @@ func TestRedisRoomChangedInCommit(t *testing.T) {
 // one logical change advances the revision once and publishes one event,
 // and the aborted attempt publishes nothing.
 func TestRedisWatchConflictDoesNotDoubleBump(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	other := openRedis(t, mr) // a second edge on the same Redis
 	h := &txRecorder{}
@@ -326,6 +330,7 @@ func TestRedisWatchConflictDoesNotDoubleBump(t *testing.T) {
 // CloseRoom removes the room's tunn:rooms entry and publishes closed: true
 // at the revision of the close, in the same MULTI/EXEC.
 func TestRedisCloseRoomPublishesClosed(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	events := subscribeEvents(t, mr)
 	s := hookedRedis(t, mr, &txRecorder{})

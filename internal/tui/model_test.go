@@ -109,6 +109,7 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 // The empty Nodes view names the keys that open the dialogs; the dialogs
 // themselves show the commands, so no command is repeated here.
 func TestEmptyNodesShowsInviteFirst(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, frameMinW+4, 30)
 	// Node invites don't need browser pairing.
 	m = m.WithPairing(pair.New(), nil)
@@ -127,6 +128,7 @@ func TestEmptyNodesShowsInviteFirst(t *testing.T) {
 }
 
 func TestEmptyNodesWithoutPairingShowsAddByKey(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, frameMinW+4, 30)
 	v := plain(m)
 	text := strings.Join(strings.Fields(v), " ")
@@ -146,6 +148,7 @@ func TestEmptyNodesWithoutPairingShowsAddByKey(t *testing.T) {
 // targets below it only work once it has been installed. Every row fits in
 // bodyH lines at the default frame width.
 func TestHelpShowsSSHConfigFirst(t *testing.T) {
+	t.Parallel()
 	for _, w := range []int{frameMinW + 4, frameMaxW + 4} {
 		t.Run(fmt.Sprint(w), func(t *testing.T) {
 			m, _ := newTestModel(t, w, 30)
@@ -179,6 +182,7 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 }
 
 func TestTabsSeparateNodesAndDevices(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
@@ -207,6 +211,7 @@ func TestTabsSeparateNodesAndDevices(t *testing.T) {
 }
 
 func TestAuthorizeNodeKey(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("a"))
 	if m.mode != modeForm || m.formTab != tabNodes {
@@ -247,6 +252,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 }
 
 func TestAuthorizeSSHKey(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("a"))
 	if v := plain(m); !strings.Contains(v, "Authorize a key") {
@@ -261,6 +267,7 @@ func TestAuthorizeSSHKey(t *testing.T) {
 // Your ssh key can also be a node: the Nodes tab grants the node side to
 // the existing key, the devices tab is unchanged.
 func TestOwnKeyAsNode(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	self := member(t, ms, m.roomID, "admin")
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key + " me@laptop"})
@@ -285,6 +292,7 @@ func TestOwnKeyAsNode(t *testing.T) {
 }
 
 func TestAddKeyFromAnotherRoom(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	other := newKey(t, "")
 	otherRoom, err := ms.Store.CreateRoom(other)
@@ -299,6 +307,7 @@ func TestAddKeyFromAnotherRoom(t *testing.T) {
 }
 
 func TestFormErrors(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, 100, 30)
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: "garbage"}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeForm || m.formErr == "" || !strings.Contains(plain(m), "✗") {
@@ -310,6 +319,7 @@ func TestFormErrors(t *testing.T) {
 }
 
 func TestEditNode(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
@@ -337,6 +347,7 @@ func TestEditNode(t *testing.T) {
 // Editing a node also edits its note: the note row opens a full-width
 // dialog, and the value shows in the detail block after saving.
 func TestEditNodeNote(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
@@ -369,6 +380,7 @@ func TestEditNodeNote(t *testing.T) {
 // renaming saves on tab/esc, and the note dialog saves on its single enter
 // (esc in the note dialog still cancels).
 func TestEditNodeAutoSaves(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
@@ -413,6 +425,7 @@ func TestEditNodeAutoSaves(t *testing.T) {
 // A long note wraps in the dialog at the frame width; the form row stays one
 // line and the full note is still saved.
 func TestEditNodeLongNoteDialog(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 44, 30) // narrow, so the dialog must wrap
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
@@ -444,6 +457,7 @@ func TestEditNodeLongNoteDialog(t *testing.T) {
 }
 
 func TestRenameSelf(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("e"))
 	if v := plain(m); strings.Contains(v, "tab next") || strings.Contains(v, "enter save") {
@@ -463,6 +477,7 @@ func TestRenameSelf(t *testing.T) {
 
 // Revoking in one tab only removes that side of a key used for both.
 func TestRevokeIsPerTab(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "both", store.Access{Kind: store.KindSSH, Node: true})
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
@@ -500,6 +515,7 @@ func TestRevokeIsPerTab(t *testing.T) {
 }
 
 func TestCloseRoom(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("x"), keyPress("y"))
 	if m.mode != modeClosed {
@@ -514,6 +530,7 @@ func TestCloseRoom(t *testing.T) {
 }
 
 func TestCopyCommand(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, 100, 30)
 	_, cmd := m.Update(keyPress(" "))
 	if cmd == nil {
@@ -525,6 +542,7 @@ func TestCopyCommand(t *testing.T) {
 }
 
 func TestViewFitsTerminal(t *testing.T) {
+	t.Parallel()
 	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
 		m, ms := newTestModel(t, sz[0], sz[1])
 		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", nodeOnly)
@@ -555,6 +573,7 @@ func TestViewFitsTerminal(t *testing.T) {
 // columns share a width and the column bases never depend on the cells, so
 // switching tabs must not shift the STATUS column.
 func TestListColumnsAlignAcrossTabs(t *testing.T) {
+	t.Parallel()
 	statusCol := func(view string) int {
 		t.Helper()
 		for _, l := range strings.Split(view, "\n") {
@@ -582,6 +601,7 @@ func TestListColumnsAlignAcrossTabs(t *testing.T) {
 // fixed slice of the body: it is top-anchored, so its first line must not move
 // when rows are added, when the selection changes, or when the tab changes.
 func TestDetailBlockStaysPut(t *testing.T) {
+	t.Parallel()
 	// detailTop is the screen line of the detail block's first content line.
 	// The block is top-anchored and padded at the bottom, so this pins its
 	// position whatever the list holds.
@@ -734,6 +754,7 @@ func TestPreview(t *testing.T) {
 // choice shows a pairing link, and a claimed browser is approved with y and
 // listed in the devices tab.
 func TestPairBrowser(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
 	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s }).WithBrowser(true)
@@ -802,6 +823,7 @@ func TestPairBrowser(t *testing.T) {
 
 // The pairing QR code is shown whole or not at all: a clipped code doesn't scan.
 func TestPairQRWhole(t *testing.T) {
+	t.Parallel()
 	link := func(s string) string { return "https://tunn.sh/pair#t=" + s }
 	rows := lipgloss.Height(qrBlock(link("L5UHzfIr7sIRU3CcG7dkYQ")))
 	for _, h := range []int{26, 40} {
@@ -827,6 +849,7 @@ func TestPairQRWhole(t *testing.T) {
 // join command, and a machine that joins with it is approved with y and
 // enrolled as a node.
 func TestInviteNode(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
 	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
@@ -898,6 +921,7 @@ func TestInviteNode(t *testing.T) {
 
 // i without a pairing registry (no web) is a no-op.
 func TestInviteOff(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, 100, 40)
 	m = send(m, keyPress("i"))
 	if m.mode != modeNormal || m.link != nil {
@@ -909,6 +933,7 @@ func TestInviteOff(t *testing.T) {
 // WithBrowser, i still mints an invite while a on the devices tab skips the
 // browser choice and opens the ssh-key form directly.
 func TestInviteWithoutWeb(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModel(t, 100, 40)
 	reg := pair.New()
 	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
@@ -933,6 +958,7 @@ func TestInviteWithoutWeb(t *testing.T) {
 // SSHSeen, so a connected key reads "now" and a disconnected one a relative
 // time — never "never" (the bug this fixes).
 func TestLastSeenSSHKey(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
 	m.refresh()
@@ -966,6 +992,7 @@ func TestLastSeenSSHKey(t *testing.T) {
 // A tall terminal grows the list pane past its old fixed 6 rows, up to the
 // bodyHeight cap, and the body still fits the frame exactly.
 func TestResponsiveListHeight(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	for i := 0; i < 10; i++ {
 		if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), nodeOnly); err != nil {
@@ -1004,6 +1031,7 @@ func TestResponsiveListHeight(t *testing.T) {
 // / narrows the list live, enter keeps the filter for navigation, esc clears
 // it, a zero-match filter explains itself, and a tab switch drops it.
 func TestFilterNodes(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-2", nodeOnly)
@@ -1078,6 +1106,7 @@ func TestFilterNodes(t *testing.T) {
 
 // The node detail block surfaces the node's edge region and NAT class.
 func TestNodeDetailRegionNAT(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 100, 40)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
@@ -1109,6 +1138,7 @@ func TestNodeDetailRegionNAT(t *testing.T) {
 // full frame width, a tall one keeps the body compact instead of stretching
 // into an empty column, and a narrow one still clamps to the terminal.
 func TestDesktopProportions(t *testing.T) {
+	t.Parallel()
 	wide, _ := newTestModel(t, 160, 60)
 	if got := wide.frameW(); got != 104 {
 		t.Errorf("frameW on a 160-col terminal = %d, want 104", got)
@@ -1135,6 +1165,7 @@ func TestDesktopProportions(t *testing.T) {
 // is being typed, on a zero-match query, and after enter and esc — so the
 // header, list and footer never jump by a line.
 func TestFilterKeepsLayoutStable(t *testing.T) {
+	t.Parallel()
 	count := func(m Model) int { return len(strings.Split(m.mainView(), "\n")) }
 	sizes := [][2]int{{160, 60}, {120, 40}, {100, 30}, {80, 24}, {40, 20}}
 	for _, sz := range sizes {
@@ -1192,6 +1223,7 @@ func TestFilterKeepsLayoutStable(t *testing.T) {
 // TestFilterZeroMatchHint: a filter that hides every row explains itself inside
 // the list pane instead of leaving a blank body.
 func TestFilterZeroMatchHint(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 120, 40)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
@@ -1214,6 +1246,7 @@ func TestFilterZeroMatchHint(t *testing.T) {
 // through the filtered list while the query is still open, and the detail pane
 // follows — no need to leave filter mode first.
 func TestFilterArrowNavigation(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 120, 40)
 	for _, name := range []string{"gpu-1", "gpu-2", "gpu-3"} {
 		ms.AddMember(m.roomID, newKey(t, ""), name, nodeOnly)
@@ -1259,6 +1292,7 @@ func TestFilterArrowNavigation(t *testing.T) {
 // `ssh tunn.sh info` — `region · nat · up <dur>`, or just `up <dur>` when the
 // mesh reports no edge.
 func TestNodeDetailUptime(t *testing.T) {
+	t.Parallel()
 	m, ms := newTestModel(t, 120, 40)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()

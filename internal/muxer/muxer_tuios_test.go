@@ -287,6 +287,7 @@ func TestTuiosAgentStatusFoldsProgramStatus(t *testing.T) {
 
 // TestTuiosStateMapping pins the tuios-agent-vocabulary -> OSC 7501 mapping.
 func TestTuiosStateMapping(t *testing.T) {
+	t.Parallel()
 	states := map[string]string{
 		"idle": "idle", "working": "working", "done": "done",
 		"needs_input": "blocked", "errored": "error",
@@ -309,6 +310,7 @@ func TestTuiosStateMapping(t *testing.T) {
 }
 
 func TestTuiosSessionFlag(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"tuios attach work":                        "work",
 		"tuios attach -- work":                     "work",

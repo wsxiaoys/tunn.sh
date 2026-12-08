@@ -9,6 +9,7 @@ import (
 )
 
 func TestApprove(t *testing.T) {
+	t.Parallel()
 	r := New()
 	l := r.Create("room-1", KindDevice)
 	got := make(chan error, 1)
@@ -46,6 +47,7 @@ func TestApprove(t *testing.T) {
 }
 
 func TestDenyCancelExpire(t *testing.T) {
+	t.Parallel()
 	r := New()
 	for _, c := range []struct {
 		act  func(*Link)
@@ -91,6 +93,7 @@ func TestDenyCancelExpire(t *testing.T) {
 // A node invite is the same link with a typed code: it waits, approves and is
 // single use, and the code is forgiving to type.
 func TestNodeInvite(t *testing.T) {
+	t.Parallel()
 	r := New()
 	l := r.Create("room-1", KindNode)
 	if l.Kind != KindNode || len(l.Secret) != codeLen {
@@ -129,6 +132,7 @@ func TestNodeInvite(t *testing.T) {
 
 // A node code cannot pair a browser, and a pairing link cannot enroll a node.
 func TestKindDoesNotCross(t *testing.T) {
+	t.Parallel()
 	r := New()
 	node := r.Create("room-1", KindNode)
 	if _, _, err := r.Claim(context.Background(), node.Secret, Claim{Kind: KindDevice}, nil); !errors.Is(err, ErrInvalid) {
@@ -144,6 +148,7 @@ func TestKindDoesNotCross(t *testing.T) {
 }
 
 func TestCodeFormat(t *testing.T) {
+	t.Parallel()
 	for i := 0; i < 100; i++ {
 		c := NewCode()
 		if len(c) != codeLen {

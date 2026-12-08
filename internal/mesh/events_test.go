@@ -5,6 +5,7 @@ import "testing"
 // A channel taken from watch is closed by the next publish (take-then-read),
 // and the generation advances once per publish.
 func TestLocalBusWatch(t *testing.T) {
+	t.Parallel()
 	var b localBus
 	gen := b.generation()
 	ch := b.watch()

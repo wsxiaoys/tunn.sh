@@ -38,16 +38,10 @@ func startDisposableRexServer(t *testing.T) (sockPath string, rexCLI func(args .
 		_ = serverCmd.Wait()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if info, err := os.Stat(sockPath); err != nil || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("rex server socket %s did not appear", sockPath)
-	}
+	eventually(t, 5*time.Second, "rex server socket "+sockPath+" to appear", func() bool {
+		info, err := os.Stat(sockPath)
+		return err == nil && info.Mode()&os.ModeSocket != 0
+	})
 
 	rexCLI = func(args ...string) []byte {
 		t.Helper()
@@ -244,13 +238,9 @@ func TestRexLiveReplayAndSwitch(t *testing.T) {
 	if err := sess.tabAction(muxer.TabRequest{Action: "select", ID: bid1}); err != nil {
 		t.Fatalf("select bid1: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(ch.output()[prevLen:], "BLOCK_ONE_PRIOR") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 3*time.Second, "BLOCK_ONE_PRIOR replay on switch back to bid1", func() bool {
+		return strings.Contains(ch.output()[prevLen:], "BLOCK_ONE_PRIOR")
+	})
 	out3 := ch.output()[prevLen:]
 	if !strings.Contains(out3, protoSwitchReset) || !strings.Contains(out3, "BLOCK_ONE_PRIOR") {
 		t.Fatalf("switch back to bid1 missing reset or replay: %q", out3)

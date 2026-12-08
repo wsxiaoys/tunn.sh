@@ -72,6 +72,7 @@ func runSSH(t *testing.T, c *gossh.Client, cmd string) (string, string, int) {
 }
 
 func TestPushRegisterAndUnregister(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	s, err := New(Config{
 		RedisURL:    "redis://" + mr.Addr(),
@@ -174,6 +175,7 @@ func TestPushRegisterAndUnregister(t *testing.T) {
 }
 
 func TestPushRegisterAndUnregisterAndroid(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	s, err := New(Config{
 		RedisURL:    "redis://" + mr.Addr(),
@@ -282,6 +284,7 @@ func TestPushRegisterAndUnregisterAndroid(t *testing.T) {
 }
 
 func TestNormalizePushToken(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		platform string
@@ -316,6 +319,7 @@ func TestNormalizePushToken(t *testing.T) {
 }
 
 func TestPushLocalStoreUnavailable(t *testing.T) {
+	t.Parallel()
 	d := newDeviceServer(t)
 	c := d.client(t)
 
@@ -334,6 +338,7 @@ func TestPushLocalStoreUnavailable(t *testing.T) {
 }
 
 func TestPushLiveIOSAndroidAndRegisterPreservation(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	s, err := New(Config{
 		RedisURL:    "redis://" + mr.Addr(),
@@ -518,6 +523,7 @@ func (f *fakeLivePushProvider) PushLive(_ context.Context, ep push.Endpoint, sum
 }
 
 func TestPushRegisterTriggersLiveWhenAlreadyEnabled(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	s, err := New(Config{
 		RedisURL:    "redis://" + mr.Addr(),

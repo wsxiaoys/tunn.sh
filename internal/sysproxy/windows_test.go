@@ -62,6 +62,7 @@ func hookWinNotify(t *testing.T) *int {
 }
 
 func TestParseRegQuery(t *testing.T) {
+	t.Parallel()
 	raw := "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n" +
 		"    ProxyEnable    REG_DWORD    0x1\r\n" +
 		"    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7890\r\n" +

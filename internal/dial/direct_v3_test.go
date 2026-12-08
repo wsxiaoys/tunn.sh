@@ -208,6 +208,7 @@ func mustLoopback(t *testing.T) *net.UDPConn {
 // If pinTLSDirect drops DirectALPN3, the rung-3 probe negotiates rung 2 and this
 // test's one-RTT bound fails.
 func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
+	t.Parallel()
 	const d = 70 * time.Millisecond
 	rtt := 2 * d
 	bound := time.Duration(1.6 * float64(rtt))
@@ -246,6 +247,7 @@ func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
 // fast when the node does not know the token (the handshake aborts), so it never
 // reaches a winner.
 func TestProbeQUICRung3RejectsBadToken(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	sim := startSimV3(t, key, "the-token", true, 0, 5*time.Second, echoBackend, nil)
@@ -293,6 +295,7 @@ func pingRunner(t *testing.T) *pinger {
 // TestDialCandidateRung3 proves ping's dialCandidate takes the rung-3 path (no
 // preface, DirectFlagDiag in the handshake).
 func TestDialCandidateRung3(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	diagBackend := func(c net.Conn) { _ = diag.Serve(c) }

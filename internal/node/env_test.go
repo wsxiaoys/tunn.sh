@@ -110,6 +110,7 @@ func TestBuildEnvSSHClientRealAddr(t *testing.T) {
 // both variables must still be set to valid OpenSSH-format values — that
 // non-empty value is exactly what `if [ -n "$SSH_CONNECTION" ]` checks.
 func TestBuildEnvSSHClientSentinel(t *testing.T) {
+	t.Parallel()
 	_, pipeEnd := net.Pipe()
 	defer pipeEnd.Close()
 	// remote: an in-memory pipe ("pipe"), local: a yamux stream endpoint.
@@ -164,6 +165,7 @@ func TestBuildEnvSSHClientStripsStale(t *testing.T) {
 // A v4-in-v6 endpoint is written as its unmapped IPv4 form, and an IPv6
 // endpoint keeps its colon form, both OpenSSH-shaped.
 func TestBuildEnvSSHClientAddrForms(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name                 string
 		remote, local        *net.TCPAddr

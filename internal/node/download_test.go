@@ -55,6 +55,7 @@ func assertNoTempLeft(t *testing.T, dir string) {
 // rejected before the rename, leaving the existing $cache/tunn untouched. A
 // working binary passes.
 func TestDownloadSelfPreflight(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		body    string
@@ -67,6 +68,7 @@ func TestDownloadSelfPreflight(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cfg, bin := stageDownload(t, tc.body)
 			err := downloadSelf(context.Background(), cfg, shaOf(tc.body))
 			if tc.wantErr && err == nil {

@@ -11,6 +11,7 @@ const testPAC = "http://127.0.0.1:22879/proxy.pac"
 // TestDarwinListServicesSkipsHeaderAndDisabled pins the -listallnetworkservices
 // parsing: the note line and every `*`-prefixed disabled service are dropped.
 func TestDarwinListServicesSkipsHeaderAndDisabled(t *testing.T) {
+	t.Parallel()
 	f := newFakeNetworksetup("Wi-Fi", "Thunderbolt Bridge", "Ethernet")
 	f.services["Thunderbolt Bridge"].disabled = true
 
@@ -26,6 +27,7 @@ func TestDarwinListServicesSkipsHeaderAndDisabled(t *testing.T) {
 // TestDarwinApplyMultiServiceAndConflict applies PAC to the clean services and
 // refuses the one already running a manual proxy.
 func TestDarwinApplyMultiServiceAndConflict(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	f := newFakeNetworksetup("Wi-Fi", "Ethernet", "VPN", "Thunderbolt Bridge")
 	f.services["VPN"].web = nsProxy{enabled: true, host: "127.0.0.1", port: "7890"}
@@ -75,6 +77,7 @@ func TestDarwinApplyMultiServiceAndConflict(t *testing.T) {
 // TestDarwinApplyIdempotent re-applies over tunn's own PAC and must not report a
 // conflict (the slot already equals pacURL).
 func TestDarwinApplyIdempotent(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	f := newFakeNetworksetup("Wi-Fi")
 	f.services["Wi-Fi"].pacURL = testPAC
@@ -95,6 +98,7 @@ func TestDarwinApplyIdempotent(t *testing.T) {
 // TestDarwinConflictKinds covers every occupied slot: HTTP, HTTPS, SOCKS and a
 // different PAC URL.
 func TestDarwinConflictKinds(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	f := newFakeNetworksetup("ManualHTTP", "ManualHTTPS", "ManualSOCKS", "OtherPAC")
 	f.services["ManualHTTP"].web = nsProxy{enabled: true, host: "10.0.0.1", port: "8080"}
@@ -134,6 +138,7 @@ func TestDarwinConflictKinds(t *testing.T) {
 // TestDarwinRestoreMatchingAndChanged restores the service still pointing at our
 // PAC and skips the one another tool repointed.
 func TestDarwinRestoreMatchingAndChanged(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	writeStateFile(t, statePath, State{PACURL: testPAC, Modified: []string{"Wi-Fi", "Ethernet"}, Backend: "darwin"})
 
@@ -168,6 +173,7 @@ func TestDarwinRestoreMatchingAndChanged(t *testing.T) {
 // TestDarwinRestoreSkipsDisabledSlot leaves a slot alone once it is already off,
 // even if the URL field still holds our value.
 func TestDarwinRestoreSkipsDisabledSlot(t *testing.T) {
+	t.Parallel()
 	statePath := filepath.Join(t.TempDir(), "web-pac.json")
 	writeStateFile(t, statePath, State{PACURL: testPAC, Modified: []string{"Wi-Fi"}, Backend: "darwin"})
 

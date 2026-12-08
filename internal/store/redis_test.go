@@ -34,6 +34,7 @@ func openRedis(t *testing.T, mr *miniredis.Miniredis) Store {
 }
 
 func TestRedisOpenErrors(t *testing.T) {
+	t.Parallel()
 	if _, err := OpenRedis("not a url"); err == nil {
 		t.Error("bad url accepted")
 	}
@@ -48,6 +49,7 @@ func TestRedisOpenErrors(t *testing.T) {
 // The redis provider keeps the local provider's rules (store_test.go
 // TestRoomLifecycle); "reload" is a second Store on the same Redis.
 func TestRedisRoomLifecycle(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	admin, box := newKey(t), newKey(t)
 
@@ -138,6 +140,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 }
 
 func TestRedisSetNote(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	room, _ := s.CreateRoom(newKey(t))
 	box := newKey(t)
@@ -168,6 +171,7 @@ func TestRedisDerivedNames(t *testing.T) { _, s := newRedis(t); testDerivedNames
 
 // store_test.go TestDevices on redis.
 func TestRedisDevices(t *testing.T) {
+	t.Parallel()
 	mr, s := newRedis(t)
 	room, _ := s.CreateRoom(newKey(t))
 	dk := newKey(t)
@@ -229,6 +233,7 @@ func TestRedisUnavailable(t *testing.T) {
 // len(readAttemptTimeouts) times; an answer — a value, a miss, an error
 // reply — is returned after one attempt.
 func TestReadWithRetryAttempts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -258,6 +263,7 @@ func TestReadWithRetryAttempts(t *testing.T) {
 // a caller with a shorter deadline is never kept past it, and a caller
 // that cancels gets its answer at once, with no further attempts.
 func TestReadWithRetryHonoursCallerContext(t *testing.T) {
+	t.Parallel()
 	block := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 
 	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
@@ -371,6 +377,7 @@ func TestConnectRedisSilentConns(t *testing.T) {
 // the next caller. The TCP-keepalive policy is left to go-redis's default
 // dialer (a custom Dialer would mean re-implementing its TLS branch).
 func TestConnectRedisSetsConnMaxIdleTime(t *testing.T) {
+	t.Parallel()
 	mr := miniredis.RunT(t)
 	c, err := ConnectRedis("redis://" + mr.Addr())
 	if err != nil {

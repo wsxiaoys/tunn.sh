@@ -209,6 +209,7 @@ type Config struct {
 	newSocket    func() (net.PacketConn, error)
 	learnPeer    func(ctx context.Context) (peer, error)
 	startRelayFn func(ctx context.Context, ch chan<- *winner)
+	signal       *signalClient
 }
 
 // peer is what the caller learned about the node over the relay: its direct

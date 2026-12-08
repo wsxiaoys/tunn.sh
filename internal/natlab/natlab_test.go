@@ -25,6 +25,7 @@ func stunServers(w *natlab.WAN) (primary, secondary *net.UDPAddr) {
 // two servers see the SAME mapping, so the class is cone and the mapping is a
 // usable srflx.
 func TestDetectNATCone(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(1)
 	primary, secondary := stunServers(w)
 	ep := w.Add("cone", natlab.Cone)
@@ -48,6 +49,7 @@ func TestDetectNATCone(t *testing.T) {
 // servers observe different mappings, so the class is symmetric and punching is
 // impossible.
 func TestDetectNATSymmetric(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(1)
 	primary, secondary := stunServers(w)
 	ep := w.Add("sym", natlab.Symmetric)
@@ -68,6 +70,7 @@ func TestDetectNATSymmetric(t *testing.T) {
 // route on the WAN: every request is dropped, so the class is stun-timeout (the
 // blocked/silent UDP signature).
 func TestDetectNATStunTimeout(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(1)
 	ep := w.Add("isolated", natlab.Cone)
 	defer ep.Close()
@@ -90,6 +93,7 @@ func TestDetectNATStunTimeout(t *testing.T) {
 // reach the endpoint's WAN address until the endpoint has sent to it, after
 // which the peer's datagrams are admitted.
 func TestConeNATRestrictedPinhole(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(1)
 	cone := w.Add("cone", natlab.Cone)
 	peer := w.Add("peer", natlab.Public)
@@ -139,6 +143,7 @@ func TestConeNATRestrictedPinhole(t *testing.T) {
 // TestSymmetricNATPerDestinationMapping proves a Symmetric NAT hands out a
 // distinct WAN port per destination.
 func TestSymmetricNATPerDestinationMapping(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(1)
 	sym := w.Add("sym", natlab.Symmetric)
 	a := w.Add("a", natlab.Public)
@@ -164,6 +169,7 @@ func TestSymmetricNATPerDestinationMapping(t *testing.T) {
 // TestLossImpairmentDeterministic proves the seeded loss model is reproducible:
 // the same seed drops the same datagrams.
 func TestLossImpairmentDeterministic(t *testing.T) {
+	t.Parallel()
 	run := func() int {
 		w := natlab.New(42)
 		src := w.Add("src", natlab.Public)
@@ -195,6 +201,7 @@ func TestLossImpairmentDeterministic(t *testing.T) {
 // external address and tears down its old mapping and pinholes: replies to the
 // old address are dropped, and traffic resumes on the new one.
 func TestRebindDropsOldMapping(t *testing.T) {
+	t.Parallel()
 	w := natlab.New(1)
 	cone := w.Add("cone", natlab.Cone)
 	peer := w.Add("peer", natlab.Public)

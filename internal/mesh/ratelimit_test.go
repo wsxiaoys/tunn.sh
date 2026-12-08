@@ -44,6 +44,7 @@ func yamuxStreamPair(t *testing.T) (near, far *yamux.Stream) {
 
 // Rate 0 is no limit: the stream is not wrapped at all.
 func TestShapeOffReturnsStream(t *testing.T) {
+	t.Parallel()
 	near, _ := yamuxStreamPair(t)
 	if got := shape(near, 0, DefaultSessionBurst); got != io.ReadWriteCloser(near) {
 		t.Fatalf("shape at rate 0 = %T; want the stream itself", got)
@@ -53,6 +54,7 @@ func TestShapeOffReturnsStream(t *testing.T) {
 // The burst passes at once; past it, writes and reads share one bucket and
 // are paced at the rate.
 func TestShapedStreamPacesBothDirectionsTogether(t *testing.T) {
+	t.Parallel()
 	const bytesPerSec, burst = 100_000, 20_000
 	near, far := yamuxStreamPair(t)
 	s := shape(near, bytesPerSec, burst)
@@ -85,6 +87,7 @@ func TestShapedStreamPacesBothDirectionsTogether(t *testing.T) {
 // A wait never asks for more than the burst (WaitN would fail), and one
 // wait is at most 1/shapeSlicesPerSecond of a second of the rate.
 func TestShapedStreamSliceBoundedByBurst(t *testing.T) {
+	t.Parallel()
 	near, _ := yamuxStreamPair(t)
 	if s := shape(near, 125_000, 8_000_000).(*shapedStream); s.slice != 125_000/shapeSlicesPerSecond {
 		t.Fatalf("slice = %d; want %d", s.slice, 125_000/shapeSlicesPerSecond)
@@ -96,6 +99,7 @@ func TestShapedStreamSliceBoundedByBurst(t *testing.T) {
 
 // abort ends a write and a read waiting on an empty bucket at once.
 func TestShapedStreamAbortEndsWaits(t *testing.T) {
+	t.Parallel()
 	const bytesPerSec, burst = 1_000, 1_000
 	near, far := yamuxStreamPair(t)
 	s := shape(near, bytesPerSec, burst)

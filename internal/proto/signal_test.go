@@ -13,6 +13,7 @@ import (
 // keeping a punch payload opaque (raw bytes, never parsed here), and leaves the
 // bytes after the line unconsumed so a stream of requests reads back in order.
 func TestSignalLineRoundTrip(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	payload := json.RawMessage(`{"token":"tok","candidates":[]}`)
 	reqs := []SignalReq{
@@ -63,6 +64,7 @@ func TestSignalLineRoundTrip(t *testing.T) {
 }
 
 func TestSignalErrorCodesAndMatching(t *testing.T) {
+	t.Parallel()
 	// Definitive refusal codes vs non-definitive / unknown codes.
 	for _, tc := range []struct {
 		code string

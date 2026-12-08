@@ -16,6 +16,7 @@ import (
 // A peer still in backoff keeps its entry (its pause must not be reset), so
 // the same prune pass must leave it alone.
 func TestPoolPrunesPeerWhoseFirstDialFailed(t *testing.T) {
+	t.Parallel()
 	dead := freeAddr(t) // nothing listens: the first dial fails
 	p := NewPool("a")
 	defer p.Close()

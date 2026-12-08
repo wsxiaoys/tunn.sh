@@ -48,6 +48,7 @@ func sessionKeyPair(t *testing.T) (ssh.PublicKey, string) {
 // A room member that is not a node gets the room's skill: `ssh tunn.sh skill |
 // sh` works on an admin machine with no tunn binary (M12).
 func TestCmdSkill(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +92,7 @@ func TestCmdSkill(t *testing.T) {
 
 // A key that is in no room is refused: there is no room for the skill to name.
 func TestCmdSkillUnknownKey(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +109,7 @@ func TestCmdSkillUnknownKey(t *testing.T) {
 }
 
 func TestCmdSSHConfigPS1(t *testing.T) {
+	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh:2222"), clients: newClientSet()}
 
 	dialSess := &keyedSession{}

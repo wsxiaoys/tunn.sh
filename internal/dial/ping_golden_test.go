@@ -185,6 +185,7 @@ func buildPingResultContract() pingResultContractDoc {
 }
 
 func TestPingResultGolden(t *testing.T) {
+	t.Parallel()
 	doc := buildPingResultContract()
 	got, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

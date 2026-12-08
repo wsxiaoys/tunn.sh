@@ -153,6 +153,7 @@ func coneCallerReq() proto.RelayReq {
 // the server signals both R and B over StreamRelay and returns one offer whose
 // token is the one R armed for the caller.
 func TestCmdRelaySameEdge(t *testing.T) {
+	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	targetKey, relayKey := testKey(t), testKey(t)
 	if _, err := s.Mesh.AddMember(room, targetKey, "gpu", store.Access{Node: true}); err != nil {
@@ -372,6 +373,7 @@ func relayPairServer(t *testing.T, relayNames ...string) (s *Server, session *ya
 // time: B receives its RelayControl while R is still holding its ack, so serial
 // signaling (B only after R answers) could never deliver B's control here.
 func TestRelaySignalsTargetConcurrently(t *testing.T) {
+	t.Parallel()
 	s, sessB, adminPK, relays := relayPairServer(t, "relay")
 
 	rGot, bGot := make(chan struct{}, 1), make(chan struct{}, 1)
@@ -570,6 +572,7 @@ func assertNoRelayLeak(t *testing.T, s *Server, adminPK ssh.PublicKey) {
 // ack is bounded (a delay, not the 5s relayTimeout), so no package var is
 // mutated and the test is race-free.
 func TestSetupRelaysNoGoroutineLeakOnEarlyReturn(t *testing.T) {
+	t.Parallel()
 	s, sessB, adminPK, relays := relayPairServer(t, "relay-fast", "relay-slow")
 	serveRelayNode(sessB, nil)
 	serveRelayNode(relays["relay-fast"], nil)
@@ -581,6 +584,7 @@ func TestSetupRelaysNoGoroutineLeakOnEarlyReturn(t *testing.T) {
 // target B is still in flight, so setupRelay returns false immediately and B's
 // leg finishes on its own bound; repeated failures must not accumulate.
 func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
+	t.Parallel()
 	s, sessB, adminPK, relays := relayPairServer(t, "relay-refuse")
 	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
 	serveRelayNodeHook(relays["relay-refuse"], nil, func(proto.RelayControl) relayNodeAck { return relayAckRefuse })

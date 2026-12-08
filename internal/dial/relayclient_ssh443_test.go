@@ -42,6 +42,7 @@ func TestRelayClientFallsBackToSSH443(t *testing.T) {
 		Port:    "22",
 		Signer:  key,
 		HostKey: ssh.FixedHostKey(fr.pub),
+		Pool:    newTestPool(t),
 	})
 	t.Cleanup(func() { _ = c.Close() })
 

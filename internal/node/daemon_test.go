@@ -227,20 +227,14 @@ func TestStartDetachedRunsInItsOwnSession(t *testing.T) {
 		t.Fatalf("startDetached: %v", err)
 	}
 	var fields []string
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	eventually(t, 5*time.Second, "detached child to write pid/sid marker", func() bool {
 		data, err := os.ReadFile(marker)
-		if err == nil {
-			fields = strings.Fields(string(data))
-			if len(fields) == 2 {
-				break
-			}
+		if err != nil {
+			return false
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("detached child did not run: %v (marker=%q)", err, data)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		fields = strings.Fields(string(data))
+		return len(fields) == 2
+	})
 	pid, sid := fields[0], fields[1]
 	if pid != sid {
 		t.Fatalf("detached child pid=%s session=%s; Setsid must make it a session leader", pid, sid)
@@ -276,16 +270,10 @@ func TestStartDetachedSurvivesParentExit(t *testing.T) {
 	// expected outcome; only its (absent) verbatim message would signal a
 	// start failure.
 	out, _ := cmd.CombinedOutput()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := os.Stat(marker); err == nil {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("detached child did not survive its parent's session hangup; helper output: %s", out)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	eventually(t, 10*time.Second, "detached child to survive parent exit (helper output: "+string(out)+")", func() bool {
+		_, err := os.Stat(marker)
+		return err == nil
+	})
 }
 
 // A changed unit under a running node must warn, then hand the service
@@ -582,17 +570,13 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 	// The daemon records its pid once it holds the lock: that is the ready
 	// signal, and it proves the first instance is up and holding the lock.
 	pid := 0
-	deadline := time.Now().Add(10 * time.Second)
-	for pid == 0 {
+	eventually(t, 10*time.Second, "first daemon to take the lock", func() bool {
 		if p := readPID(pidFilePath(cache)); p > 0 && pidAlive(p) {
 			pid = p
-			break
+			return true
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("first daemon never took the lock (pid file = %d)", readPID(pidFilePath(cache)))
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return false
+	})
 
 	second := exec.Command(os.Args[0], "-test.run=TestDaemonRefusesSecondInstance")
 	second.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=second", "TUNN_DAEMON_TEST_CACHE="+cache, "TUNN_DAEMON_TEST_DATA="+data)

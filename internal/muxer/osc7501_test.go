@@ -17,6 +17,7 @@ const (
 // the state must be one of the five the contract names, and kind is honored
 // only for blocked.
 func TestNewAgentStatus(t *testing.T) {
+	t.Parallel()
 	if _, ok := newAgentStatus("thinking", "", ""); ok {
 		t.Error("an unknown state was accepted")
 	}
@@ -40,6 +41,7 @@ func TestNewAgentStatus(t *testing.T) {
 // TestClampMsg pins the one-line, rune-capped normalisation a status message
 // goes through.
 func TestClampMsg(t *testing.T) {
+	t.Parallel()
 	if got := clampMsg(""); got != "" {
 		t.Errorf("clampMsg(\"\") = %q", got)
 	}
@@ -57,6 +59,7 @@ func TestClampMsg(t *testing.T) {
 // TestHigherStatus pins the precedence order: blocked > error > working >
 // done > idle, nil-safe.
 func TestHigherStatus(t *testing.T) {
+	t.Parallel()
 	order := []string{"idle", "done", "working", "error", "blocked"}
 	for i := range order {
 		a := &AgentStatus{State: order[0]}

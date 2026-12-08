@@ -12,6 +12,7 @@ import (
 // TestRootByHost: the apex gets the landing page, any other host gets the
 // plain-text response without CSP.
 func TestRootByHost(t *testing.T) {
+	t.Parallel()
 	h := New(Config{}).Handler()
 	get := func(host string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -42,6 +43,7 @@ func TestRootByHost(t *testing.T) {
 // sets nothing when it has none, so `tunn netcheck` can read the landing
 // region off the relay itself.
 func TestHealthzRegion(t *testing.T) {
+	t.Parallel()
 	for _, region := range []string{"", "sin"} {
 		h := New(Config{EdgeRegion: region}).Handler()
 		w := httptest.NewRecorder()

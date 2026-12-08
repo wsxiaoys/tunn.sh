@@ -411,37 +411,23 @@ func TestSessionRunAttachRestartsOnSelect(t *testing.T) {
 
 	waitForLog := func(substr string) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if data, err := os.ReadFile(logFile); err == nil {
-				if strings.Contains(string(data), substr) {
-					return
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		data, _ := os.ReadFile(logFile)
-		t.Fatalf("timed out waiting for %q in log; got %q", substr, string(data))
+		eventually(t, 5*time.Second, "log containing "+substr, func() bool {
+			data, err := os.ReadFile(logFile)
+			return err == nil && strings.Contains(string(data), substr)
+		})
 	}
 
 	// Wait for the initial attach child to start and register its input sink.
 	waitForLog("start attach\n")
 	var firstIn io.WriteCloser
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "initial attach child to register attachIn", func() bool {
 		s.mu.Lock()
 		if s.cmd != nil && s.attachSwitch != nil && s.attachIn != nil {
 			firstIn = s.attachIn
 		}
 		s.mu.Unlock()
-		if firstIn != nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if firstIn == nil {
-		t.Fatal("timed out waiting for initial attach child to register attachIn")
-	}
+		return firstIn != nil
+	})
 
 	// Send input to the initial child so the single reader is active before switching.
 	ch.feedInput("before-switch\n")
@@ -457,22 +443,15 @@ func TestSessionRunAttachRestartsOnSelect(t *testing.T) {
 	}
 
 	waitForLog("start pane-view -w w2\n")
-	deadline = time.Now().Add(2 * time.Second)
 	var secondIn io.WriteCloser
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "restarted attach child to register new attachIn", func() bool {
 		s.mu.Lock()
 		if s.attachIn != nil && s.attachIn != firstIn {
 			secondIn = s.attachIn
 		}
 		s.mu.Unlock()
-		if secondIn != nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if secondIn == nil {
-		t.Fatal("timed out waiting for restarted attach child to register new attachIn")
-	}
+		return secondIn != nil
+	})
 
 	// Deliver scripted input after the restart and verify the restarted child
 	// receives it (a leaked per-restart reader on s.ch could swallow it).
@@ -678,17 +657,10 @@ func TestSessionRunAttachSkipsNoOpRestart(t *testing.T) {
 
 	waitForLog := func(substr string) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if data, err := os.ReadFile(logFile); err == nil {
-				if strings.Contains(string(data), substr) {
-					return
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		data, _ := os.ReadFile(logFile)
-		t.Fatalf("timed out waiting for %q in log; got %q", substr, string(data))
+		eventually(t, 5*time.Second, "log containing "+substr, func() bool {
+			data, err := os.ReadFile(logFile)
+			return err == nil && strings.Contains(string(data), substr)
+		})
 	}
 
 	waitForLog("start attach\n")
@@ -703,21 +675,14 @@ func TestSessionRunAttachSkipsNoOpRestart(t *testing.T) {
 	waitForLog("start pane-view -w w2\n")
 
 	var w2In io.WriteCloser
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "w2 attach child", func() bool {
 		s.mu.Lock()
 		if s.attachIn != nil && s.attachCmd == fakeTuios+" pane-view -w w2" {
 			w2In = s.attachIn
 		}
 		s.mu.Unlock()
-		if w2In != nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if w2In == nil {
-		t.Fatal("timed out waiting for w2 attach child")
-	}
+		return w2In != nil
+	})
 
 	// Close non-active w1 and re-select w2 while focus stays on w2.
 	if err := s.tabAction(tabRequest{Action: "close", ID: "w1"}); err != nil {

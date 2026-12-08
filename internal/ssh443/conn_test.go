@@ -114,6 +114,7 @@ func readRaw(t *testing.T, r io.Reader) (opcode byte, fin, masked bool, payload 
 // The client masks its frames (RFC 6455 §5.3) and picks the right payload-length
 // encoding: 7-bit, 16-bit and 64-bit.
 func TestConnMasksAndEncodesLengths(t *testing.T) {
+	t.Parallel()
 	peer, cli := tcpPair(t)
 	c := newConn(cli, bufio.NewReader(cli))
 
@@ -138,6 +139,7 @@ func TestConnMasksAndEncodesLengths(t *testing.T) {
 // Read reassembles a fragmented message, answers Ping with Pong, and reports
 // Close as EOF.
 func TestConnFragmentPingClose(t *testing.T) {
+	t.Parallel()
 	peer, cli := tcpPair(t)
 	c := newConn(cli, bufio.NewReader(cli))
 
@@ -173,6 +175,7 @@ func TestConnFragmentPingClose(t *testing.T) {
 
 // A 64-bit-length server frame arrives intact.
 func TestConnReadsLargeFrame(t *testing.T) {
+	t.Parallel()
 	peer, cli := tcpPair(t)
 	c := newConn(cli, bufio.NewReader(cli))
 

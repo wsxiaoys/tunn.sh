@@ -40,6 +40,7 @@ func readFileT(t *testing.T, path string) string {
 // A write that would push daemon.log past the cap rotates first: the previous
 // chunk lands in daemon.log.1 and the new bytes start a fresh daemon.log.
 func TestRotatingLogRotatesAtCap(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "daemon.log")
 	rl, err := OpenRotatingLog(path, 100)
 	if err != nil {
@@ -70,6 +71,7 @@ func TestRotatingLogRotatesAtCap(t *testing.T) {
 // Only one generation is kept: a second rotation replaces daemon.log.1 rather
 // than leaving daemon.log.2 behind.
 func TestRotatingLogKeepsOneBackup(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "daemon.log")
 	rl, err := OpenRotatingLog(path, 100)
 	if err != nil {
@@ -103,6 +105,7 @@ func TestRotatingLogKeepsOneBackup(t *testing.T) {
 // The file the writer inherits counts toward the cap: an oversized log rotates
 // on the first write, and one under the bound keeps appending.
 func TestRotatingLogCountsInheritedSize(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "daemon.log")
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", 60)), 0o600); err != nil {
@@ -137,6 +140,7 @@ func TestRotatingLogCountsInheritedSize(t *testing.T) {
 // A single write larger than the cap still goes out whole — into an emptied
 // file — and the next write rotates that oversized file away.
 func TestRotatingLogOversizedWriteGoesOutWhole(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "daemon.log")
 	rl, err := OpenRotatingLog(path, 10)
 	if err != nil {
@@ -168,6 +172,7 @@ func TestRotatingLogOversizedWriteGoesOutWhole(t *testing.T) {
 // Concurrent writers are serialized: every line lands intact and the pair stays
 // within two generations. Run under -race.
 func TestRotatingLogConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "daemon.log")
 	const (
 		maxBytes  = 4096
@@ -218,6 +223,7 @@ func TestRotatingLogConcurrentWrites(t *testing.T) {
 
 // The daemon log is owner-only: it carries node names and relay addresses.
 func TestRotatingLogModeIs0600(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "daemon.log")
 	rl, err := OpenRotatingLog(path, 100)
 	if err != nil {
@@ -236,6 +242,7 @@ func TestRotatingLogModeIs0600(t *testing.T) {
 // RotateLogIfNeeded is the startup half: it moves an oversized log aside,
 // replaces an older generation, and leaves a small or missing file alone.
 func TestRotateLogIfNeeded(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "daemon.log")
 	if err := os.WriteFile(path, []byte("small"), 0o600); err != nil {
@@ -324,6 +331,7 @@ func TestDaemonRotatingLogOnlyForStderrLog(t *testing.T) {
 // rotation must therefore empty the file in place, not replace it — a rename
 // would strand those writers on the rotated copy, where nothing bounds them.
 func TestRotatingLogEmptiesTheFileInPlace(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "daemon.log")
 	seed := strings.Repeat("x", 40)
@@ -372,6 +380,7 @@ func TestRotatingLogEmptiesTheFileInPlace(t *testing.T) {
 // A rotation that cannot complete (here the backup path is a directory) must
 // not cost the caller its log line: the daemon has to keep logging.
 func TestRotatingLogRotationFailureStillWrites(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "daemon.log")
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", 40)), 0o600); err != nil {
 		t.Fatal(err)

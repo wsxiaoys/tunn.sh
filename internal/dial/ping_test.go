@@ -45,6 +45,7 @@ type fakePingTransport struct {
 	resolve      proto.ResolveInfo
 	resolveErr   error
 	resolveDelay time.Duration
+	resolveHook  func(context.Context)
 	punchCands   []proto.Candidate
 	punchErr     error
 	hostKey      string
@@ -82,6 +83,9 @@ func (f *fakePingTransport) Relay(context.Context, proto.RelayReq) (proto.RelayR
 	return f.relays, f.relayErr
 }
 func (f *fakePingTransport) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
+	if f.resolveHook != nil {
+		f.resolveHook(ctx)
+	}
 	if f.resolveDelay > 0 {
 		select {
 		case <-time.After(f.resolveDelay):
@@ -129,7 +133,7 @@ func newTestPinger(t *testing.T, tr RelayTransport) *pinger {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &pinger{cfg: PingConfig{Target: "gpu", Count: 1, Log: io.Discard}, transport: tr}
+	p := &pinger{cfg: PingConfig{Target: "gpu", Count: 1, CacheDir: t.TempDir(), Log: io.Discard}, transport: tr}
 	if f, ok := tr.(*fakePingTransport); ok && f.hostKey == "" {
 		f.hostKey = testHostKeyLine(t)
 	}
@@ -172,6 +176,7 @@ func diagNodeKey(t *testing.T, token string) (*testNode, ed25519.PrivateKey) {
 // ── WAN route classification ─────────────────────────────────────────────────
 
 func TestRouteWANCallerSymmetric(t *testing.T) {
+	t.Parallel()
 	node, _ := diagNodeKey(t, "")
 	cands := []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}}
 	tr := &fakePingTransport{hostKey: node.hostKeyLine, punchCands: cands}
@@ -195,6 +200,7 @@ func TestRouteWANCallerSymmetric(t *testing.T) {
 }
 
 func TestRouteWANCallerSymmetricNodeSymmetric(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
 	got := p.routeWAN(context.Background(), nil, stun.NATSymmetric, proto.ResolveInfo{NAT: stun.NATSymmetric})
@@ -204,6 +210,7 @@ func TestRouteWANCallerSymmetricNodeSymmetric(t *testing.T) {
 }
 
 func TestRouteWANNoCallerSrflx(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
 	got := p.routeWAN(context.Background(), nil, stun.NATCone, proto.ResolveInfo{})
@@ -213,6 +220,7 @@ func TestRouteWANNoCallerSrflx(t *testing.T) {
 }
 
 func TestRouteWANNodeSymmetric(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
 	got := p.routeWAN(context.Background(), &proto.Candidate{Type: "srflx"}, stun.NATCone, proto.ResolveInfo{NAT: stun.NATSymmetric})
@@ -222,6 +230,7 @@ func TestRouteWANNodeSymmetric(t *testing.T) {
 }
 
 func TestRouteWANNoNodeSrflx(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{punchCands: []proto.Candidate{{Type: "host", Host: "10.0.0.1", Port: 9999}}}
 	p := newTestPinger(t, tr)
 	got := p.routeWAN(context.Background(), &proto.Candidate{Type: "srflx"}, stun.NATCone, proto.ResolveInfo{})
@@ -231,6 +240,7 @@ func TestRouteWANNoNodeSrflx(t *testing.T) {
 }
 
 func TestRouteLANNoHostCandidates(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{punchCands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.5", Port: 5000}}}
 	p := newTestPinger(t, tr)
 	got := p.routeLAN(context.Background(), proto.ResolveInfo{})
@@ -240,6 +250,7 @@ func TestRouteLANNoHostCandidates(t *testing.T) {
 }
 
 func TestRouteLANPunchFails(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{punchErr: errors.New("punch refused")}
 	p := newTestPinger(t, tr)
 	got := p.routeLAN(context.Background(), proto.ResolveInfo{})
@@ -249,6 +260,7 @@ func TestRouteLANPunchFails(t *testing.T) {
 }
 
 func TestRoutePeerNoRelay(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{relays: proto.RelayResp{Error: "no peer relay available"}}
 	p := newTestPinger(t, tr)
 	got := p.routePeer(context.Background(), nil)
@@ -261,6 +273,7 @@ func TestRoutePeerNoRelay(t *testing.T) {
 // before dialing: a node whose resolve already shows no host (for the LAN route)
 // or no srflx (for the WAN route) is skipped at 0ms without a punch round.
 func TestSkipRedundantPunch(t *testing.T) {
+	t.Parallel()
 	// LAN: resolve reports candidates, but none is a host.
 	tr := &fakePingTransport{punchCands: []proto.Candidate{{Type: "host", Host: "10.0.0.5", Port: 5000}}}
 	p := newTestPinger(t, tr)
@@ -294,6 +307,7 @@ func TestSkipRedundantPunch(t *testing.T) {
 // three unreachable host candidates plus a live loopback node connect in well
 // under one second, where a serial loop would stall >12s on the blackholes.
 func TestOpenDirectRacesCandidates(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{}
 	p := newTestPinger(t, tr)
 	node, nodeKey := diagNodeKey(t, "tok")
@@ -321,6 +335,7 @@ func TestOpenDirectRacesCandidates(t *testing.T) {
 // first offer with blackhole candidates must not delay the second offer whose
 // host candidates are also blackholes but whose srflx answers.
 func TestRoutePeerRacesOffers(t *testing.T) {
+	t.Parallel()
 	node, nodeKey := diagNodeKey(t, "tok")
 	deadKey := testHostKey(t)
 
@@ -348,9 +363,9 @@ func TestRoutePeerRacesOffers(t *testing.T) {
 
 // ── startup overlap ──────────────────────────────────────────────────────────
 
-// delayedSTUNServer answers Binding Requests after delay, so a test can prove
-// the startup STUN gather overlaps Resolve instead of serializing.
-func delayedSTUNServer(t *testing.T, delay time.Duration) string {
+// barrierSTUNServer is a loopback STUN server that signals arrived when it
+// receives a binding request and waits for release before answering.
+func barrierSTUNServer(t *testing.T, arrived chan<- struct{}, release <-chan struct{}) string {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -370,7 +385,11 @@ func delayedSTUNServer(t *testing.T, delay time.Duration) string {
 				if err != nil {
 					return
 				}
-				time.Sleep(delay)
+				select {
+				case arrived <- struct{}{}:
+				default:
+				}
+				<-release
 				mapped := netip.AddrPortFrom(netip.MustParseAddr(addr.IP.String()), uint16(addr.Port))
 				_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), addr)
 			}(b, addr)
@@ -380,17 +399,27 @@ func delayedSTUNServer(t *testing.T, delay time.Duration) string {
 }
 
 // TestStartupGatherAndResolveOverlap proves gatherNAT and Resolve run
-// concurrently: a 200ms STUN gather plus a 200ms Resolve finish in well under
-// the >=400ms a serial startup would take.
+// concurrently: STUN and Resolve rendezvous via channels (a serial startup
+// would deadlock until the timeout).
 func TestStartupGatherAndResolveOverlap(t *testing.T) {
-	stunAddr := delayedSTUNServer(t, 200*time.Millisecond)
+	t.Parallel()
+	stunArrived := make(chan struct{}, 1)
+	resolveEntered := make(chan struct{})
+	stunAddr := barrierSTUNServer(t, stunArrived, resolveEntered)
 	// An old-node ResolveInfo keeps the run on the startup path only.
 	tr := &fakePingTransport{
-		resolve:      proto.ResolveInfo{Name: "gpu", Streams: []string{proto.StreamSSH}},
-		resolveDelay: 200 * time.Millisecond,
+		resolve: proto.ResolveInfo{Name: "gpu", Streams: []string{proto.StreamSSH}},
+		resolveHook: func(ctx context.Context) {
+			close(resolveEntered)
+			select {
+			case <-stunArrived:
+			case <-ctx.Done():
+			}
+		},
 	}
-	start := time.Now()
-	_, err := Ping(context.Background(), PingConfig{
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := Ping(ctx, PingConfig{
 		Target:        "gpu",
 		Count:         1,
 		Transport:     tr,
@@ -398,34 +427,35 @@ func TestStartupGatherAndResolveOverlap(t *testing.T) {
 		StunSecondary: "off",
 		newSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
 	})
-	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("Ping: %v", err)
-	}
-	if elapsed >= 350*time.Millisecond {
-		t.Fatalf("startup took %s; want <350ms (serial would be >=400ms)", elapsed)
 	}
 }
 
 // ── 4-route parallel connect + serial measurement ────────────────────────────
 
 // TestOrchestrateParallelConnectSerialMeasure proves orchestrate connects all
-// four routes concurrently but measures them one at a time: four 200ms connects
-// finish in <380ms, while the concurrent-measurement count never exceeds one
-// (the --bw phases share the same serial path).
+// four routes concurrently (all four hit a rendezvous barrier before any
+// returns — a serial connect would deadlock) while measuring them one at a time
+// (max concurrent measurements == 1).
 func TestOrchestrateParallelConnectSerialMeasure(t *testing.T) {
-	const delay = 200 * time.Millisecond
-	ctx := context.Background()
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	var connected atomic.Int64
-	connectDone := make(chan struct{})
+	var arrived atomic.Int64
+	allArrived := make(chan struct{})
 	connects := make([]func(context.Context) routeAttempt, 4)
 	for i := range connects {
 		i := i
-		connects[i] = func(context.Context) routeAttempt {
-			time.Sleep(delay)
-			if connected.Add(1) == 4 {
-				close(connectDone)
+		connects[i] = func(ctx context.Context) routeAttempt {
+			if arrived.Add(1) == 4 {
+				close(allArrived)
+			}
+			select {
+			case <-allArrived:
+			case <-ctx.Done():
+				return routeAttempt{res: RouteResult{Route: fmt.Sprintf("r%d", i), Status: StatusFailed, Detail: "connects did not run in parallel"}}
 			}
 			return routeAttempt{res: RouteResult{Route: fmt.Sprintf("r%d", i), Status: StatusOK}}
 		}
@@ -441,32 +471,27 @@ func TestOrchestrateParallelConnectSerialMeasure(t *testing.T) {
 			}
 		}
 		defer inFlight.Add(-1)
-		time.Sleep(delay)
+		timer := time.NewTimer(15 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
 		return a.res
 	}
 
-	start := time.Now()
-	connectElapsedCh := make(chan time.Duration, 1)
-	go func() {
-		<-connectDone
-		connectElapsedCh <- time.Since(start)
-	}()
 	out := orchestrate(ctx, connects, measure)
-	connectElapsed := <-connectElapsedCh
-	total := time.Since(start)
 
 	if len(out) != 4 {
 		t.Fatalf("routes = %d; want 4", len(out))
 	}
-	if connectElapsed >= 380*time.Millisecond {
-		t.Fatalf("parallel connect took %s; want <380ms (serial >=800ms)", connectElapsed)
+	for i, r := range out {
+		if r.Status != StatusOK {
+			t.Fatalf("route %d = %+v; want ok", i, r)
+		}
 	}
 	if got := maxInFlight.Load(); got != 1 {
 		t.Fatalf("max concurrent measurements = %d; want 1", got)
-	}
-	// Serial measurement of four 200ms routes is another ~800ms after connect.
-	if total < connectElapsed+3*delay {
-		t.Fatalf("total %s too short for serial measurement", total)
 	}
 }
 
@@ -481,10 +506,10 @@ func TestOrchestrateParallelConnectSerialMeasure(t *testing.T) {
 //
 // The stand-in node here closes a connection that does not open its first
 // stream within 150ms (the real node's directPrefaceTimeout is 5s); the slow
-// route's connect takes 400ms. The direct route must still report status=ok,
-// and its ConnectMs must be the connect phase alone — not the slow route's wait
-// or the measurement.
+// route blocks until either fast is measured or 400ms elapses (so a regression
+// that waits for slow still blows past the 150ms acceptTimeout).
 func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
+	t.Parallel()
 	const (
 		acceptTimeout = 150 * time.Millisecond
 		slowConnect   = 400 * time.Millisecond
@@ -495,6 +520,18 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 
 	p := newTestPinger(t, &fakePingTransport{})
 
+	fastMeasured := make(chan struct{})
+	var measuredBeforeSlow atomic.Bool
+	var slowDone atomic.Bool
+	measure := func(a routeAttempt) RouteResult {
+		res := p.measure(a)
+		if a.res.Route == RouteWAN {
+			measuredBeforeSlow.Store(!slowDone.Load())
+			close(fastMeasured)
+		}
+		return res
+	}
+
 	fast := func(ctx context.Context) routeAttempt {
 		start := time.Now()
 		tlsx := pinTLSDirectCached(pub, "fast-tok", proto.DirectFlagDiag, nil)
@@ -504,15 +541,20 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 		}
 		return connectedAttempt(RouteResult{Route: RouteWAN}, live, "127.0.0.1", start)
 	}
-	slow := func(context.Context) routeAttempt {
+	slow := func(ctx context.Context) routeAttempt {
 		start := time.Now()
-		time.Sleep(slowConnect)
+		timer := time.NewTimer(slowConnect)
+		defer timer.Stop()
+		select {
+		case <-fastMeasured:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		slowDone.Store(true)
 		return failedAttempt(RouteResult{Route: RoutePeer}, "peer-relay timeout", start)
 	}
 
-	start := time.Now()
-	out := orchestrate(context.Background(), []func(context.Context) routeAttempt{fast, slow}, p.measure)
-	elapsed := time.Since(start)
+	out := orchestrate(context.Background(), []func(context.Context) routeAttempt{fast, slow}, measure)
 
 	if out[0].Status != StatusOK {
 		t.Fatalf("direct route = %+v; want status=%s — a silent rung-3 session was measured after the node's first-stream timeout", out[0], StatusOK)
@@ -520,14 +562,14 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 	if out[0].Count != 1 {
 		t.Fatalf("direct route count = %d; want 1", out[0].Count)
 	}
+	if !measuredBeforeSlow.Load() {
+		t.Fatal("fast direct route was not measured before slow connect settled")
+	}
 	if out[0].ConnectMs <= 0 || out[0].ConnectMs >= float64(slowConnect.Milliseconds()) {
 		t.Fatalf("direct ConnectMs = %vms; want >0 and <%d (the connect phase must not include the slow route's wait or the measurement)", out[0].ConnectMs, slowConnect.Milliseconds())
 	}
 	if out[1].Status != StatusFailed {
 		t.Fatalf("slow route = %+v; want failed", out[1])
-	}
-	if elapsed < slowConnect {
-		t.Fatalf("orchestrate returned in %s; want >= %s (the slow route's connect)", elapsed, slowConnect)
 	}
 }
 
@@ -538,6 +580,7 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 // hands the stream to diag.Serve immediately, so waiting on measureMu no longer
 // kills direct-wan with Application error 0x0.
 func TestPingRung3SurvivesLongMeasureWaitBehindOtherRoute(t *testing.T) {
+	t.Parallel()
 	const (
 		acceptTimeout = 150 * time.Millisecond
 		measureWait   = 350 * time.Millisecond
@@ -555,7 +598,7 @@ func TestPingRung3SurvivesLongMeasureWaitBehindOtherRoute(t *testing.T) {
 	}
 	// Simulate another route (e.g. relay with --count 32) holding measureMu
 	// longer than the node's AcceptStream timeout before direct-wan is measured.
-	time.Sleep(measureWait)
+	<-time.After(measureWait)
 	res := p.measure(connectedAttempt(RouteResult{Route: RouteWAN}, live, "127.0.0.1", start))
 	if res.Status != StatusOK || res.Count != 1 {
 		t.Fatalf("direct-wan after %s wait = %+v; want status=%s count=1", measureWait, res, StatusOK)
@@ -603,6 +646,7 @@ func TestPingResolveError(t *testing.T) {
 }
 
 func TestPingNonDiagTransport(t *testing.T) {
+	t.Parallel()
 	_, err := Ping(context.Background(), PingConfig{Target: "gpu", Transport: &plainTransport{}})
 	if err == nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("Ping err = %v; want diagnostics-not-supported", err)
@@ -633,6 +677,7 @@ func (f *fakeDiagStream) Reason() string              { return f.reason }
 // TestRouteRelaySurfacesReason proves a failing relay measurement reports
 // the relay's own reason (an old node or a refusal) rather than a bare EOF.
 func TestRouteRelaySurfacesReason(t *testing.T) {
+	t.Parallel()
 	tr := &fakePingTransport{diag: &fakeDiagStream{reason: "relay: node too old for diag"}, diagDelay: 2 * time.Millisecond}
 	p := newTestPinger(t, tr)
 	a := p.routeRelay(context.Background())
@@ -705,6 +750,7 @@ func (p *wakePunch) Close() error { return nil }
 // fails if readNonQUIC drops the PunchPing, because then routeWAN would wait on
 // a PunchResp that never comes.
 func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
 	gate := make(chan struct{})
@@ -761,6 +807,7 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 // candidates the PunchResp names, with no failure: the early dial of the stale
 // candidate loses, and the fresh one wins.
 func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = diag.Serve(c) })
 	tr := &wakeNodeTransport{
@@ -794,6 +841,7 @@ func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
 // ── verdict ──────────────────────────────────────────────────────────────────
 
 func TestVerdictFastestDirect(t *testing.T) {
+	t.Parallel()
 	routes := []RouteResult{
 		{Route: RouteLAN, Status: StatusOK, MinMs: 2},
 		{Route: RoutePeer, Status: StatusSkipped, Detail: "no peer relay available"},
@@ -806,6 +854,7 @@ func TestVerdictFastestDirect(t *testing.T) {
 }
 
 func TestVerdictRelayFastest(t *testing.T) {
+	t.Parallel()
 	routes := []RouteResult{
 		{Route: RoutePeer, Status: StatusOK, MinMs: 60},
 		{Route: RouteRelay, Status: StatusOK, MinMs: 20},
@@ -817,6 +866,7 @@ func TestVerdictRelayFastest(t *testing.T) {
 }
 
 func TestVerdictRelayDown(t *testing.T) {
+	t.Parallel()
 	routes := []RouteResult{
 		{Route: RouteLAN, Status: StatusOK, MinMs: 1},
 		{Route: RouteRelay, Status: StatusFailed, Detail: "unreachable"},
@@ -828,6 +878,7 @@ func TestVerdictRelayDown(t *testing.T) {
 }
 
 func TestVerdictNothingAnswered(t *testing.T) {
+	t.Parallel()
 	routes := []RouteResult{{Route: RouteLAN, Status: StatusFailed, Detail: "unreachable"}}
 	if got := verdict(routes); !strings.Contains(got, "no route") {
 		t.Fatalf("verdict = %q", got)
@@ -850,6 +901,7 @@ func sampleResult() PingResult {
 }
 
 func TestWriteHuman(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	sampleResult().WriteHuman(&b)
 	out := b.String()
@@ -870,6 +922,7 @@ func TestWriteHuman(t *testing.T) {
 }
 
 func TestWriteHumanNoBwOmitsColumn(t *testing.T) {
+	t.Parallel()
 	res := PingResult{
 		Target: "gpu",
 		Routes: []RouteResult{
@@ -886,6 +939,7 @@ func TestWriteHumanNoBwOmitsColumn(t *testing.T) {
 }
 
 func TestWriteJSONRoundTrips(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	if err := sampleResult().WriteJSON(&b); err != nil {
 		t.Fatal(err)

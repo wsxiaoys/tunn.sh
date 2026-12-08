@@ -63,6 +63,11 @@ const (
 	// signalRequestTimeout bounds one request against the proxy (the op itself
 	// is bounded server-side by the punch/relay timeouts).
 	signalRequestTimeout = 20 * time.Second
+	// defaultSignalReconnectDelay is the backoff between upstream reconnect
+	// attempts of a persistent proxy. It is deliberately unhurried: a
+	// persistent upstream that cannot authenticate would otherwise respawn ssh
+	// in a tight loop.
+	defaultSignalReconnectDelay = 5 * time.Second
 )
 
 // ── paths ───────────────────────────────────────────────────────────────────
@@ -88,7 +93,14 @@ func signalSSHCmd() []string {
 // the key without shelling out to `ssh -G` (itself ambient, and a subprocess per
 // op): OpenSSH resolves its config and default keys relative to $HOME, and any
 // explicit identity override rides in the argv prefix.
-func signalIdentity(relay string, sshCmd []string) string {
+func envHome() string {
+	if home := os.Getenv("HOME"); home != "" {
+		return home
+	}
+	return os.Getenv("USERPROFILE")
+}
+
+func formatSignalIdentity(relay string, sshCmd []string, home, agentSock string) string {
 	var b strings.Builder
 	b.WriteString("relay\x00")
 	b.WriteString(relay)
@@ -97,15 +109,15 @@ func signalIdentity(relay string, sshCmd []string) string {
 		b.WriteString("\x00")
 		b.WriteString(a)
 	}
-	home := os.Getenv("HOME")
-	if home == "" {
-		home = os.Getenv("USERPROFILE")
-	}
 	b.WriteString("\nhome\x00")
 	b.WriteString(home)
 	b.WriteString("\nagent\x00")
-	b.WriteString(os.Getenv("SSH_AUTH_SOCK"))
+	b.WriteString(agentSock)
 	return b.String()
+}
+
+func signalIdentity(relay string, sshCmd []string) string {
+	return formatSignalIdentity(relay, sshCmd, envHome(), os.Getenv("SSH_AUTH_SOCK"))
 }
 
 // signalKey is the stable 16-hex-character key of the authenticated principal a
@@ -117,8 +129,7 @@ func signalIdentity(relay string, sshCmd []string) string {
 // hex(sha256(relay)[:8]): the relay alone, so any other identity of the uid
 // silently borrowed the first client's authenticated stream.)
 func signalKey(relay string) string {
-	sum := sha256.Sum256([]byte(signalIdentity(relay, signalSSHCmd())))
-	return hex.EncodeToString(sum[:8])
+	return (signalClient{}).key(relay)
 }
 
 // signalSocketPath is the Unix socket a relay's signal proxy listens on for one
@@ -126,21 +137,80 @@ func signalKey(relay string) string {
 // so a client never dials a proxy keyed to a different identity — including a
 // proxy left over from an older binary under the old (relay-only) name.
 func signalSocketPath(relay string) string {
-	return filepath.Join(runtimeDir(), "signal-"+signalKey(relay)+".sock")
+	return (signalClient{}).socketPath(relay)
 }
 
 // signalLockPath is the spawn lock guarding one authenticated principal's signal
 // proxy (keyed exactly as the socket, so two identities never serialize on one
 // lock).
 func signalLockPath(relay string) string {
-	return filepath.Join(runtimeDir(), "signal-"+signalKey(relay)+".lock")
+	return (signalClient{}).lockPath(relay)
 }
 
 // ── caller half ─────────────────────────────────────────────────────────────
 
-// signalExecFn resolves the executable the caller spawns as `tunn _signal`. It
-// is a var so a test can point it at a helper.
-var signalExecFn = func() (string, error) {
+// signalClient configures the caller-side signaling path to the local
+// `tunn _signal` proxy. Its zero value uses production defaults (runtimeDir(),
+// signalSSHCmd(), $HOME/$SSH_AUTH_SOCK, launchSignalProxy, defaultSignalExec);
+// tests populate its fields to isolate parallel runs without touching package
+// vars or process environment variables.
+type signalClient struct {
+	runtimeDir string
+	sshCmd     []string
+	home       string
+	hasHome    bool
+	agentSock  string
+	hasAgent   bool
+	spawnFn    func(relay, sock string) error
+	execFn     func() (string, error)
+}
+
+func (c signalClient) dir() string {
+	if c.runtimeDir != "" {
+		return c.runtimeDir
+	}
+	return runtimeDir()
+}
+
+func (c signalClient) ensureDir() (string, error) {
+	dir := c.dir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func (c signalClient) identity(relay string) string {
+	sshCmd := c.sshCmd
+	if len(sshCmd) == 0 {
+		sshCmd = signalSSHCmd()
+	}
+	home := c.home
+	if !c.hasHome {
+		home = envHome()
+	}
+	agent := c.agentSock
+	if !c.hasAgent {
+		agent = os.Getenv("SSH_AUTH_SOCK")
+	}
+	return formatSignalIdentity(relay, sshCmd, home, agent)
+}
+
+func (c signalClient) key(relay string) string {
+	sum := sha256.Sum256([]byte(c.identity(relay)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (c signalClient) socketPath(relay string) string {
+	return filepath.Join(c.dir(), "signal-"+c.key(relay)+".sock")
+}
+
+func (c signalClient) lockPath(relay string) string {
+	return filepath.Join(c.dir(), "signal-"+c.key(relay)+".lock")
+}
+
+// defaultSignalExec resolves the executable the caller spawns as `tunn _signal`.
+func defaultSignalExec() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -167,16 +237,20 @@ func signalPayload(v any) (json.RawMessage, error) {
 // proxy, spawning the proxy if none is warm. An op that ran returns a
 // SignalResp whose OK reflects the application result.
 func signalRequest(ctx context.Context, relay, op, target string, payload any) (proto.SignalResp, error) {
+	return (signalClient{}).request(ctx, relay, op, target, payload)
+}
+
+func (c signalClient) request(ctx context.Context, relay, op, target string, payload any) (proto.SignalResp, error) {
 	raw, err := signalPayload(payload)
 	if err != nil {
 		return proto.SignalResp{}, err
 	}
-	sock := signalSocketPath(relay)
+	sock := c.socketPath(relay)
 	req := proto.SignalReq{ID: 1, Op: op, Target: target, Payload: raw}
 	if resp, err := signalRoundTrip(ctx, sock, req); err == nil {
 		return resp, nil
 	}
-	if err := spawnSignalProxy(relay, sock); err != nil {
+	if err := c.spawn(relay, sock); err != nil {
 		return proto.SignalResp{}, err
 	}
 	return signalRoundTrip(ctx, sock, req)
@@ -212,44 +286,58 @@ func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (pro
 // effort, and returns. It is what `tunn _signal --warm` and the installers call
 // so the very first resolve/punch after setup is warm.
 func WarmSignal(relay string) error {
-	sock := signalSocketPath(relay)
+	return (signalClient{}).warm(relay)
+}
+
+func (c signalClient) warm(relay string) error {
+	sock := c.socketPath(relay)
 	if signalDialable(sock) {
 		return nil
 	}
-	if err := spawnSignalProxy(relay, sock); err != nil {
+	if err := c.spawn(relay, sock); err != nil {
 		return err
 	}
 	return waitForSignal(sock)
 }
 
-// signalSpawnFn starts the detached proxy. It is a var so a test can start an
-// in-process proxy instead of exec'ing the tunn binary.
-var signalSpawnFn = launchSignalProxy
-
 // spawnSignalProxy starts the detached `tunn _signal` proxy for relay if none is
-// running. It serializes on the spawn lock, re-checks the socket under the lock
-// (a concurrent spawner may have won), clears a stale socket file, and launches
-// the child in its own session with stdio on /dev/null.
+// running.
 func spawnSignalProxy(relay, sock string) error {
-	if _, err := ensureRuntimeDir(); err != nil {
+	return (signalClient{}).spawn(relay, sock)
+}
+
+// spawn starts the detached `tunn _signal` proxy for relay if none is running.
+// It serializes on the spawn lock, re-checks the socket under the lock (a
+// concurrent spawner may have won), clears a stale socket file, and launches
+// the child in its own session with stdio on /dev/null.
+func (c signalClient) spawn(relay, sock string) error {
+	if _, err := c.ensureDir(); err != nil {
 		return err
 	}
-	if release, ok := tryLock(signalLockPath(relay)); ok {
+	if release, ok := tryLock(c.lockPath(relay)); ok {
 		defer release()
 		if signalDialable(sock) {
 			return nil
 		}
 		_ = os.Remove(sock) // a dead proxy can leave the socket file behind
-		if err := signalSpawnFn(relay, sock); err != nil {
+		spawnFn := c.spawnFn
+		if spawnFn == nil {
+			spawnFn = c.launch
+		}
+		if err := spawnFn(relay, sock); err != nil {
 			return err
 		}
 	}
 	return waitForSignal(sock)
 }
 
-// launchSignalProxy starts the detached proxy child. It does not wait for it.
-func launchSignalProxy(relay, sock string) error {
-	exe, err := signalExecFn()
+// launch starts the detached proxy child. It does not wait for it.
+func (c signalClient) launch(relay, sock string) error {
+	execFn := c.execFn
+	if execFn == nil {
+		execFn = defaultSignalExec
+	}
+	exe, err := execFn()
 	if err != nil {
 		return err
 	}
@@ -303,6 +391,38 @@ type SignalProxyConfig struct {
 	Idle  time.Duration // idle timeout before the proxy exits (0 = SignalIdleDefault; negative = never idle out)
 	SSH   []string      // ssh command prefix (default $TUNN_SSH or ["ssh"])
 	Log   io.Writer     // diagnostics ("" = discard)
+
+	// Test seams (zero values fall back to production defaults).
+	reconnectDelay  time.Duration
+	subscribeNetmon func(context.Context) (<-chan netmon.Change, func())
+	runtimeDir      string
+	disableSSH443   bool
+}
+
+func (cfg SignalProxyConfig) dir() string {
+	if cfg.runtimeDir != "" {
+		return cfg.runtimeDir
+	}
+	return runtimeDir()
+}
+
+func (cfg SignalProxyConfig) ensureDir() (string, error) {
+	dir := cfg.dir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func (cfg SignalProxyConfig) socketPath() string {
+	return filepath.Join(cfg.dir(), "signal-"+signalKey(cfg.Relay)+".sock")
+}
+
+func (cfg SignalProxyConfig) effectiveReconnectDelay() time.Duration {
+	if cfg.reconnectDelay > 0 {
+		return cfg.reconnectDelay
+	}
+	return defaultSignalReconnectDelay
 }
 
 // PersistentSignalIdle is the Idle value a long-lived supervisor (the `tunn
@@ -310,12 +430,6 @@ type SignalProxyConfig struct {
 // process exits or its context is cancelled. A plain `tunn _signal` keeps
 // SignalIdleDefault.
 const PersistentSignalIdle = time.Duration(-1)
-
-// signalReconnectDelay is the backoff between upstream reconnect attempts of a
-// persistent proxy. It is deliberately unhurried: a persistent upstream that
-// cannot authenticate would otherwise respawn ssh in a tight loop. A var so a
-// test does not have to sit through the real delay.
-var signalReconnectDelay = 5 * time.Second
 
 // ErrSignalIdle is the reason RunSignalProxy returns when its idle timer fires:
 // a clean shutdown, not an error.
@@ -330,12 +444,6 @@ var ErrSignalIdle = errors.New("signal: idle timeout")
 // transparently respawns a fresh proxy.
 var ErrSignalNetChanged = errors.New("signal: network changed")
 
-// subscribeNetmon returns the process-wide shared netmon change stream: every
-// consumer in the process (the node daemon's tunnel watcher and candidate
-// keepalive, the web pool, this persistent signal proxy) shares one poll loop. A
-// var so a test can inject a controllable source of change events.
-var subscribeNetmon = netmon.Subscribe
-
 // RunSignalProxy runs the `tunn _signal` proxy: it binds the Unix socket
 // immediately (so a caller can connect within milliseconds), starts one
 // persistent `ssh -T <relay> signal` child, and multiplexes local callers'
@@ -345,21 +453,22 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
+	wantSock := cfg.socketPath()
 	if cfg.Sock == "" {
-		cfg.Sock = signalSocketPath(cfg.Relay)
-	} else if want := signalSocketPath(cfg.Relay); cfg.Sock != want {
+		cfg.Sock = wantSock
+	} else if cfg.Sock != wantSock {
 		// The socket name must encode the identity this proxy acts as; a name
 		// that does not would key one principal's authenticated stream to
 		// another's name. The caller always passes the name it computed from its
 		// own identity, so this only trips on a mismatched --sock. It is the
 		// connect-time guard that lets naming be the only line of defence
 		// without adding an identity frame to the wire.
-		return fmt.Errorf("signal: sock %q is not this identity's socket (%q)", cfg.Sock, want)
+		return fmt.Errorf("signal: sock %q is not this identity's socket (%q)", cfg.Sock, wantSock)
 	}
 	if cfg.Idle == 0 {
 		cfg.Idle = SignalIdleDefault
 	}
-	if _, err := ensureRuntimeDir(); err != nil {
+	if _, err := cfg.ensureDir(); err != nil {
 		return err
 	}
 	_ = os.Remove(cfg.Sock)
@@ -377,7 +486,11 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 		ln.Close()
 		return err
 	}
-	changes, unsubNetmon := subscribeNetmon(ctx)
+	sub := cfg.subscribeNetmon
+	if sub == nil {
+		sub = netmon.Subscribe
+	}
+	changes, unsubNetmon := sub(ctx)
 	if unsubNetmon != nil {
 		defer unsubNetmon()
 	}
@@ -396,13 +509,14 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 // relies on. A netmon teardown (ErrSignalNetChanged) rebuilds the upstream
 // immediately — it is a deliberate teardown on a host wake or an interface
 // switch, and the caller wants a warm socket again at once — while every other
-// failure waits signalReconnectDelay so an unreachable relay cannot spin-loop
+// failure waits reconnectDelay so an unreachable relay cannot spin-loop
 // ssh. It never returns a nil error except when ctx is cancelled (the socket is
 // then removed by RunSignalProxy's defer).
 func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error {
 	if cfg.Idle == 0 {
 		cfg.Idle = PersistentSignalIdle
 	}
+	delay := cfg.effectiveReconnectDelay()
 	for {
 		err := RunSignalProxy(ctx, cfg)
 		if ctx.Err() != nil {
@@ -412,7 +526,7 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 			// The upstream was torn down on purpose: a host wake or an
 			// interface switch left the persistent stream half-open, so the
 			// callers want a fresh one right away. Rebuild with no delay
-			// instead of leaving the socket cold for signalReconnectDelay
+			// instead of leaving the socket cold for reconnectDelay
 			// just as the user resumes working. Loop back and let the
 			// top-of-loop ctx.Err() check end a cancelled context cleanly.
 			if cfg.Log != nil {
@@ -423,12 +537,12 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 		// Any other failure may be a genuinely unreachable relay, so keep the
 		// unhurried reconnect delay to avoid respawning ssh in a tight loop.
 		if cfg.Log != nil {
-			fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, signalReconnectDelay)
+			fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, delay)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(signalReconnectDelay):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -452,8 +566,10 @@ func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, erro
 		sshCmd = []string{"ssh"}
 	}
 	proxyCmd := ""
-	if pc, ok := ssh443Proxy(Config{Relay: cfg.Relay, SSH: sshCmd}); ok {
-		proxyCmd = pc
+	if !cfg.disableSSH443 {
+		if pc, ok := ssh443Proxy(Config{Relay: cfg.Relay, SSH: sshCmd}); ok {
+			proxyCmd = pc
+		}
 	}
 	args := signalUpstreamArgs(cfg.Relay, proxyCmd)
 	cmd := exec.Command(sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)

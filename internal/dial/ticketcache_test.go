@@ -163,14 +163,10 @@ func ctx5(t *testing.T) context.Context {
 // arrives just after the handshake, asynchronously).
 func waitTicket(t *testing.T, c *ticketCache) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, ok := c.Get(""); ok {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("no session ticket was cached")
+	eventually(t, 3*time.Second, "session ticket to be cached", func() bool {
+		_, ok := c.Get("")
+		return ok
+	})
 }
 
 // echoTrip dials one candidate, echoes one line over the returned stream, and
@@ -204,6 +200,7 @@ func echoTrip(t *testing.T, r *runner, cand proto.Candidate, token string, tlsx 
 // RTT, where a 1-RTT connect plus echo costs two. Dropping the session cache
 // (no resumption) or disabling Allow0RTT on the node fails it.
 func TestDirectQUIC0RTTSavesOneRTT(t *testing.T) {
+	t.Parallel()
 	const d = 60 * time.Millisecond
 	rtt := 2 * d
 	bound := time.Duration(1.5 * float64(rtt))
@@ -257,6 +254,7 @@ func TestDirectQUIC0RTTSavesOneRTT(t *testing.T) {
 // measurement, never the instantaneous 0 that would otherwise reach the route
 // display.
 func TestDirect0RTTDefersRouteRTT(t *testing.T) {
+	t.Parallel()
 	const d = 60 * time.Millisecond
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
@@ -309,6 +307,7 @@ func TestDirect0RTTDefersRouteRTT(t *testing.T) {
 // its stale ticket with DialEarly, the node rejects the 0-RTT data, and the
 // link still comes up with no error over the 1-RTT fallback.
 func TestDirectQUIC0RTTRejectedFallsBack(t *testing.T) {
+	t.Parallel()
 	const d = 60 * time.Millisecond
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
@@ -346,6 +345,7 @@ func TestDirectQUIC0RTTRejectedFallsBack(t *testing.T) {
 // TestPingDialCandidateUses0RTT proves `tunn ping` shares the ticket cache with
 // `tunn dial`: a second dig with a new punch token resumes in 0-RTT.
 func TestPingDialCandidateUses0RTT(t *testing.T) {
+	t.Parallel()
 	const d = 60 * time.Millisecond
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
@@ -399,6 +399,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 // allow0RTT=false, plain Dial still mints tickets on reachable legs while
 // failing cleanly at timeout on unreachable ones even when a ticket is cached.
 func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	var tk [32]byte
@@ -443,6 +444,7 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 // all resume in 0-RTT without alternating back to 1-RTT, even when an
 // unreachable LAN candidate races alongside them on every run.
 func TestPingConsecutive0RTT(t *testing.T) {
+	t.Parallel()
 	const d = 40 * time.Millisecond
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
@@ -550,18 +552,16 @@ func captureSessionState(t *testing.T, key ed25519.PrivateKey, pub ed25519.Publi
 	case <-time.After(5 * time.Second):
 		t.Fatal("capture handshake never completed")
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if cs := rec.get(); cs != nil {
-			return cs
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal("no ClientSessionState captured")
-	return nil
+	var cs *tls.ClientSessionState
+	eventually(t, 3*time.Second, "ClientSessionState capture", func() bool {
+		cs = rec.get()
+		return cs != nil
+	})
+	return cs
 }
 
 func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	cs := captureSessionState(t, key, pub)
@@ -616,6 +616,7 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 // starting a TLS 1.3 resumption attempt, which would let a racing unreachable
 // candidate or a short-lived 0-RTT ping evict the ticket for subsequent runs.
 func TestTicketCachePutNilPreservesTicket(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	cs := captureSessionState(t, key, pub)
@@ -632,6 +633,7 @@ func TestTicketCachePutNilPreservesTicket(t *testing.T) {
 }
 
 func TestTicketCacheCorruptFileDegrades(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "ticket.json")
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
@@ -698,6 +700,7 @@ type fakePC struct{ net.PacketConn }
 // subsequent earlyDirectRace (resume redial) uses 1-RTT instead of repeating
 // the false win.
 func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	var tk [32]byte
@@ -768,6 +771,7 @@ func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
 // rejects a blackholed 0-RTT link at WanWindow (closing it, clearing chosen,
 // and setting no0RTT) so run() falls straight through to race().
 func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	var tk [32]byte
@@ -837,6 +841,7 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 // 0-RTT DialEarly on the proven srflx source so an unreachable host candidate
 // cannot false-win at 0ms and cancel the live WAN dial.
 func TestEarlyDirectRace0RTTOnlyOnProvenPunchSource(t *testing.T) {
+	t.Parallel()
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	var tk [32]byte

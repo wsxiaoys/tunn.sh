@@ -149,6 +149,7 @@ func TestWithHandshakeTimeout(t *testing.T) {
 }
 
 func TestProxyCommandForOS(t *testing.T) {
+	t.Parallel()
 	unixGot := proxyCommandFor("linux", "/opt/my dir/tunn", "wss://tunn.sh", []string{"/home/u/my key/id_ed25519"})
 	unixWant := `'/opt/my dir/tunn' _ssh443 -i '/home/u/my key/id_ed25519' wss://tunn.sh`
 	if unixGot != unixWant {

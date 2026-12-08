@@ -56,6 +56,7 @@ func TestRunnerDbgOff(t *testing.T) {
 // from the legacy `ssh punch` child (the relay's stderr, which carries it) —
 // while a routine direct-path miss stays silent so normal dialing is not noisy.
 func TestRunnerWarnPunchDenied(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		err  error

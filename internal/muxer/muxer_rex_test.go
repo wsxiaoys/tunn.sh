@@ -665,6 +665,7 @@ func loadRexSnapshotFixture(t *testing.T, fs *fakeRexServer) {
 // TestRexProviderRegistry pins rex's registration as a speak-a-core provider,
 // its AttachCmd (intercepted via ProtoSource), and its nesting-env stripping.
 func TestRexProviderRegistry(t *testing.T) {
+	t.Parallel()
 	var found *Provider
 	for i := range muxers {
 		if muxers[i].Name() == "rex" {
@@ -909,18 +910,11 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 		},
 	})
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tabs, cwd, err := Tabs(ctx, rexMuxer{}, Query{Unit: "block:1", NeedCwd: true})
-		if err == nil && len(tabs) == 1 && tabs[0].Title == "nvim main.go" && cwd == dirA && tabs[0].Status != nil && tabs[0].Status.State == "blocked" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	tabs, cwd, err := Tabs(ctx, rexMuxer{}, Query{Unit: "block:1", NeedCwd: true})
-	if err != nil || len(tabs) != 1 || tabs[0].Title != "nvim main.go" || cwd != dirA || tabs[0].Status == nil || tabs[0].Status.State != "blocked" {
-		t.Fatalf("after incremental events: tabs=%+v cwd=%q err=%v", tabs, cwd, err)
-	}
+	var cwd string
+	eventually(t, 2*time.Second, "incremental block events to apply", func() bool {
+		tabs, cwd, err = Tabs(ctx, rexMuxer{}, Query{Unit: "block:1", NeedCwd: true})
+		return err == nil && len(tabs) == 1 && tabs[0].Title == "nvim main.go" && cwd == dirA && tabs[0].Status != nil && tabs[0].Status.State == "blocked"
+	})
 	if calls := fs.recordedCalls(); len(calls) != 0 {
 		t.Errorf("incremental block events triggered %d unexpected RPCs: %v", len(calls), calls)
 	}
@@ -941,17 +935,10 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 			},
 		},
 	})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "program_status_removed to clear status", func() bool {
 		tabs, _, _ = (rexMuxer{}).Tabs(ctx, Query{})
-		if len(tabs) == 1 && tabs[0].Status == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if len(tabs) != 1 || tabs[0].Status != nil {
-		t.Fatalf("status after program_status_removed = %+v, want nil", tabs)
-	}
+		return len(tabs) == 1 && tabs[0].Status == nil
+	})
 
 	// session_created + block_closed + session_destroyed.
 	fs.addSession(&fakeRexSession{
@@ -965,14 +952,10 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 		"type":    "session_created",
 		"payload": map[string]any{"session": map[string]any{"session_id": "session:2", "label": "extra"}},
 	})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "session_created to add block:2", func() bool {
 		tabs, _, _ = (rexMuxer{}).Tabs(ctx, Query{})
-		if len(tabs) == 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(tabs) == 2
+	})
 	if len(tabs) != 2 || tabs[1].ID != "block:2" || tabs[1].Title != "runner" {
 		t.Fatalf("tabs after session_created = %+v, want 2 tabs with block:2", tabs)
 	}
@@ -981,14 +964,10 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 		"type":    "session_destroyed",
 		"payload": map[string]any{"session_id": "session:2"},
 	})
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, 2*time.Second, "session_destroyed to remove block:2", func() bool {
 		tabs, _, _ = (rexMuxer{}).Tabs(ctx, Query{})
-		if len(tabs) == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return len(tabs) == 1
+	})
 	if len(tabs) != 1 || tabs[0].ID != "block:1" {
 		t.Fatalf("tabs after session_destroyed = %+v, want only block:1", tabs)
 	}
@@ -1009,15 +988,11 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 	fs.mu.Unlock()
 	fs.closeAllClients()
 
-	// Wait briefly for hub's readLoop to observe disconnect.
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	// Wait for hub's readLoop to observe disconnect and reconnect cleanly.
+	eventually(t, 2*time.Second, "hub reconnect and refresh", func() bool {
 		tabs, _, err = (rexMuxer{}).Tabs(ctx, Query{})
-		if err == nil && len(tabs) == 1 && tabs[0].ID == "block:reconnected" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return err == nil && len(tabs) == 1 && tabs[0].ID == "block:reconnected"
+	})
 	if err != nil || len(tabs) != 1 || tabs[0].ID != "block:reconnected" || tabs[0].Title != "fresh" {
 		t.Fatalf("after reconnect: tabs=%+v err=%v, want block:reconnected", tabs, err)
 	}
@@ -1830,20 +1805,13 @@ func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
 	//    last non-empty msg carried over with PrevMsg=true, fallback Since stamped from clock.
 	now = now.Add(2 * time.Minute)
 	pushStatus("block:1", map[string]any{"state": "working", "app": "claude", "msg": ""})
-	deadline := time.Now().Add(time.Second)
-	for {
+	eventually(t, time.Second, "working state", func() bool {
 		tabs, _, err = Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tabs[0].Status != nil && tabs[0].Status.State == "working" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for working state: %+v", tabs[0].Status)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return tabs[0].Status != nil && tabs[0].Status.State == "working"
+	})
 	if tabs[0].Status.Msg != "Built 42 targets" || !tabs[0].Status.PrevMsg || tabs[0].Status.Since != "2026-12-06T09:02:00Z" {
 		t.Errorf("carry-over status = %+v, want Msg='Built 42 targets' PrevMsg=true Since=2026-12-06T09:02:00Z", tabs[0].Status)
 	}
@@ -1851,110 +1819,68 @@ func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
 	// 3. New non-empty msg replaces carried-over msg with PrevMsg=false.
 	now = now.Add(time.Minute)
 	pushStatus("block:1", map[string]any{"state": "done", "app": "claude", "msg": "All green"})
-	deadline = time.Now().Add(time.Second)
-	for {
+	eventually(t, time.Second, "new done msg", func() bool {
 		tabs, _, err = Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tabs[0].Status != nil && tabs[0].Status.State == "done" && tabs[0].Status.Msg == "All green" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for new done msg: %+v", tabs[0].Status)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return tabs[0].Status != nil && tabs[0].Status.State == "done" && tabs[0].Status.Msg == "All green"
+	})
 	if tabs[0].Status.PrevMsg {
 		t.Errorf("new non-empty msg unexpectedly kept PrevMsg=true: %+v", tabs[0].Status)
 	}
 
 	// 4. idle(msg="") must NOT carry over lastMsg.
 	pushStatus("block:1", map[string]any{"state": "idle", "app": "claude", "msg": ""})
-	deadline = time.Now().Add(time.Second)
-	for {
+	eventually(t, time.Second, "idle state", func() bool {
 		tabs, _, err = Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tabs[0].Status != nil && tabs[0].Status.State == "idle" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for idle state: %+v", tabs[0].Status)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return tabs[0].Status != nil && tabs[0].Status.State == "idle"
+	})
 	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
 		t.Errorf("idle carried over msg: %+v", tabs[0].Status)
 	}
 
 	// 5. App change (claude -> codex) with empty msg resets lastMsg.
 	pushStatus("block:1", map[string]any{"state": "working", "app": "codex", "msg": ""})
-	deadline = time.Now().Add(time.Second)
-	for {
+	eventually(t, time.Second, "app change to codex", func() bool {
 		tabs, _, err = Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tabs[0].Status != nil && tabs[0].Status.State == "working" && tabs[0].App == "codex" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for app change to codex: %+v", tabs[0])
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return tabs[0].Status != nil && tabs[0].Status.State == "working" && tabs[0].App == "codex"
+	})
 	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
 		t.Errorf("app change did not reset lastMsg: %+v", tabs[0].Status)
 	}
 
 	// 6. Removing status (Status == nil) clears memory so next working(msg="") has no carry-over.
 	pushStatus("block:1", map[string]any{"state": "done", "app": "codex", "msg": "Before clear"})
-	deadline = time.Now().Add(time.Second)
-	for {
+	eventually(t, time.Second, "'Before clear' status", func() bool {
 		tabs, _, err = Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tabs[0].Status != nil && tabs[0].Status.Msg == "Before clear" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for 'Before clear': %+v", tabs[0].Status)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return tabs[0].Status != nil && tabs[0].Status.Msg == "Before clear"
+	})
 	removeStatus("block:1")
-	deadline = time.Now().Add(time.Second)
-	for {
+	eventually(t, time.Second, "nil status", func() bool {
 		tabs, _, err = Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tabs[0].Status == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for nil status: %+v", tabs[0].Status)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return tabs[0].Status == nil
+	})
 	pushStatus("block:1", map[string]any{"state": "working", "app": "codex", "msg": ""})
-	deadline = time.Now().Add(time.Second)
-	for {
+	eventually(t, time.Second, "post-clear working status", func() bool {
 		tabs, _, err = Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if tabs[0].Status != nil && tabs[0].Status.State == "working" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for post-clear working: %+v", tabs[0].Status)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return tabs[0].Status != nil && tabs[0].Status.State == "working"
+	})
 	if tabs[0].Status.Msg != "" || tabs[0].Status.PrevMsg {
 		t.Errorf("nil status did not clear lastMsg: %+v", tabs[0].Status)
 	}

@@ -146,6 +146,7 @@ func (d *deviceServer) run(t *testing.T, c *gossh.Client, cmd string) (string, s
 // A paired app may use the client surface of the SSH front door — the TUI and
 // the discovery and dial commands — but not the node and onboarding commands.
 func TestDeviceCommands(t *testing.T) {
+	t.Parallel()
 	d := newDeviceServer(t)
 	c := d.client(t)
 
@@ -222,6 +223,7 @@ func ended(conn net.Conn) bool {
 // A paired device reaches its room's nodes over ssh -J (direct-tcpip), and a
 // live session ends at once when the device is revoked or the room closes.
 func TestDeviceDirectTCPIP(t *testing.T) {
+	t.Parallel()
 	d := newDeviceServer(t)
 	c := d.client(t)
 

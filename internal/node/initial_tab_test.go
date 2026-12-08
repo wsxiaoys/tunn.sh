@@ -15,6 +15,7 @@ import (
 )
 
 func TestValidInitialTab(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		in     string
@@ -43,6 +44,7 @@ func TestValidInitialTab(t *testing.T) {
 }
 
 func TestSessionInitialTabEnvHandling(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
@@ -226,7 +228,9 @@ func (s *failingInitialTabProtoSource) Source(_ context.Context, _ muxer.Query, 
 }
 
 func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("attaches_directly_to_selectedUnit", func(t *testing.T) {
+		t.Parallel()
 		src := &failingInitialTabProtoSource{}
 		srv := newInnerServer(hostKey(t), "rex attach")
 		ch := newFakeSSHChannel()
@@ -257,6 +261,7 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 	})
 
 	t.Run("stale_initial_tab_falls_back_to_default_unit", func(t *testing.T) {
+		t.Parallel()
 		src := &failingInitialTabProtoSource{failID: "block:stale"}
 		srv := newInnerServer(hostKey(t), "rex attach")
 		ch := newFakeSSHChannel()
@@ -298,6 +303,7 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 	})
 
 	t.Run("does_not_fallback_after_explicit_switchCh_retarget_fails", func(t *testing.T) {
+		t.Parallel()
 		enteredInitial := make(chan struct{})
 		releaseInitial := make(chan struct{})
 		src := &retargetRaceProtoSource{
@@ -346,6 +352,7 @@ func TestRunProtoInitialTabDirectAttachAndFallback(t *testing.T) {
 	})
 
 	t.Run("early_switchCh_before_first_stream_uses_protoAttachReset", func(t *testing.T) {
+		t.Parallel()
 		enteredInitial := make(chan struct{})
 		releaseInitial := make(chan struct{})
 		src := &retargetRaceProtoSource{

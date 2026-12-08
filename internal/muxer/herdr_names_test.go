@@ -22,6 +22,7 @@ func unitTitles(tab herdrParsedTab, panes ...rawPaneStatus) []string {
 // TestHerdrUnitTitlePaneLabelWins: the pane's own label names the unit before
 // any terminal title is considered, trimmed.
 func TestHerdrUnitTitlePaneLabelWins(t *testing.T) {
+	t.Parallel()
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "agents"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Label: "  api  ", TerminalTitleStripped: "whatever", Cwd: "/x"})
 	if len(got) != 1 || got[0] != "api" {
@@ -32,6 +33,7 @@ func TestHerdrUnitTitlePaneLabelWins(t *testing.T) {
 // TestHerdrUnitTitleCleansTerminalTitle: a terminal title names a unit once the
 // shell prefix and the agent's glyph and spinner are stripped.
 func TestHerdrUnitTitleCleansTerminalTitle(t *testing.T) {
+	t.Parallel()
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "pi", DisplayAgent: "π", TerminalTitleStripped: "π Fix the build", Cwd: "/Users/x/tunn.sh"})
 	if len(got) != 1 || got[0] != "Fix the build" {
@@ -43,6 +45,7 @@ func TestHerdrUnitTitleCleansTerminalTitle(t *testing.T) {
 // "<thread> | <folder>"; the folder is dropped and the thread kept, so the row
 // does not repeat where the pane is.
 func TestHerdrUnitTitleStripsCodexThreadFolder(t *testing.T) {
+	t.Parallel()
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "codex", TerminalTitleStripped: "Respond to greeting | tunn.sh", Cwd: "/Users/x/tunn.sh"})
 	if len(got) != 1 || got[0] != "Respond to greeting" {
@@ -54,6 +57,7 @@ func TestHerdrUnitTitleStripsCodexThreadFolder(t *testing.T) {
 // pane is — its folder, a path to it, or home — is not a name, so the unnamed
 // tab's place names the unit instead.
 func TestHerdrUnitTitleRejectsFolderAndHome(t *testing.T) {
+	t.Parallel()
 	for _, title := range []string{"/Users/x/tunn.sh", "~/tunn.sh", "tunn.sh", "~"} {
 		got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t2", Title: "2"}, number: 2},
 			rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t2", TerminalTitleStripped: title, Cwd: "/Users/x/tunn.sh"})
@@ -67,6 +71,7 @@ func TestHerdrUnitTitleRejectsFolderAndHome(t *testing.T) {
 // own words — its name, the name herdr displays, and the folder — names
 // nothing, so the unnamed tab's place is used.
 func TestHerdrUnitTitleRejectsGenericAgentTitle(t *testing.T) {
+	t.Parallel()
 	for _, title := range []string{"π", "π - tunn.sh", "pi", "π tunn.sh"} {
 		got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 			rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "pi", DisplayAgent: "π", TerminalTitleStripped: title, Cwd: "/Users/x/tunn.sh"})
@@ -85,6 +90,7 @@ func TestHerdrUnitTitleRejectsGenericAgentTitle(t *testing.T) {
 // TestHerdrUnitTitleTabPlaceAndName: an unnamed herdr tab (its label is its
 // place) shows its bare place number; a renamed tab shows its name.
 func TestHerdrUnitTitleTabPlaceAndName(t *testing.T) {
+	t.Parallel()
 	unnamed := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t2", Title: "2"}, number: 2},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t2"})
 	if len(unnamed) != 1 || unnamed[0] != "2" {
@@ -100,6 +106,7 @@ func TestHerdrUnitTitleTabPlaceAndName(t *testing.T) {
 // TestHerdrUnitTitleMultiPaneSuffix: a tab holding more than one pane suffixes
 // the pane's 1-based index to whichever label won.
 func TestHerdrUnitTitleMultiPaneSuffix(t *testing.T) {
+	t.Parallel()
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "deploy"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Label: "api"},
 		rawPaneStatus{PaneID: "w1:p2", TabID: "w1:t1"})
@@ -112,6 +119,7 @@ func TestHerdrUnitTitleMultiPaneSuffix(t *testing.T) {
 // TestHerdrUnitTitlePreservesLongAndWideTitles: the node no longer truncates
 // titles at 24 columns — clients truncate to their own available width.
 func TestHerdrUnitTitlePreservesLongAndWideTitles(t *testing.T) {
+	t.Parallel()
 	wide := strings.Repeat("字", 15) // 30 display columns
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", TerminalTitleStripped: wide, Cwd: "/x"})
@@ -130,6 +138,7 @@ func TestHerdrUnitTitlePreservesLongAndWideTitles(t *testing.T) {
 // TestHerdrUnitTitleNormalizesWhitespace: multi-line titles take the first
 // non-blank line with whitespace runs collapsed to a single space.
 func TestHerdrUnitTitleNormalizesWhitespace(t *testing.T) {
+	t.Parallel()
 	got := unitTitles(herdrParsedTab{tab: Tab{ID: "w1:t1", Title: "1"}, number: 1},
 		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", TerminalTitleStripped: "\n  Fix\t\tthe   build  \nsecond line", Cwd: "/x"})
 	if len(got) != 1 || got[0] != "Fix the build" {
@@ -140,6 +149,7 @@ func TestHerdrUnitTitleNormalizesWhitespace(t *testing.T) {
 // TestHerdrUnitTitleNeverEmpty: whatever herdr reports, a unit always carries a
 // title, so a client never falls back to the opaque id.
 func TestHerdrUnitTitleNeverEmpty(t *testing.T) {
+	t.Parallel()
 	panes := []rawPaneStatus{
 		{PaneID: "w1:p1", TabID: "w1:t1"},
 		{PaneID: "w1:p2", TabID: "w1:t1", TerminalTitleStripped: "~", Cwd: "/Users/x"},

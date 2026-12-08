@@ -30,6 +30,7 @@ import (
 // Win32-OpenSSH (`ssh.exe`), Windows PowerShell 5.1 (`powershell.exe`), and
 // PowerShell 7 (`pwsh.exe`) when present.
 func TestWindowsPS1InstallersLive(t *testing.T) {
+	t.Parallel()
 	sshExe, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Skipf("ssh not on PATH: %v", err)

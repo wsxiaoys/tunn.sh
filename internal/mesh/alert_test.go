@@ -81,6 +81,7 @@ func (f *fakePushProvider) snapshot() []recordedPush {
 }
 
 func TestAlertFanOut(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)
@@ -214,6 +215,7 @@ func TestAlertFanOut(t *testing.T) {
 }
 
 func TestAlertFanOutMixedPlatformsRouter(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)
@@ -307,6 +309,7 @@ func TestAlertFanOutMixedPlatformsRouter(t *testing.T) {
 }
 
 func TestAlertNilPushIgnored(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open("")
 	if err != nil {
 		t.Fatal(err)
@@ -366,6 +369,7 @@ func TestAlertNilPushIgnored(t *testing.T) {
 }
 
 func TestAlertDismissFanOut(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)
@@ -500,6 +504,7 @@ func TestAlertDismissFanOut(t *testing.T) {
 }
 
 func TestAlertDismissFanOutMixedPlatformsRouter(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)
@@ -597,6 +602,7 @@ func TestAlertDismissFanOutMixedPlatformsRouter(t *testing.T) {
 }
 
 func TestAlertAndDismissSkipEmptyDeviceToken(t *testing.T) {
+	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
 	reg := m.Store.(store.PushRegistry)

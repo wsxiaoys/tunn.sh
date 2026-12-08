@@ -53,6 +53,7 @@ func expectNone(t *testing.T, w *Watcher, d time.Duration) {
 // A change in the interface fingerprint emits ReasonIface; identical snapshots
 // emit nothing.
 func TestWatcherIfaceChange(t *testing.T) {
+	t.Parallel()
 	clk := &stepClock{step: int64(10 * time.Millisecond)}
 	var snap atomic.Value
 	snap.Store("a")
@@ -80,6 +81,7 @@ func TestWatcherIfaceChange(t *testing.T) {
 // A one-shot wall-clock jump that the monotonic clock does not follow (a host
 // resume) emits ReasonWake, with no interface change involved.
 func TestWatcherWakeJump(t *testing.T) {
+	t.Parallel()
 	clk := &stepClock{step: int64(10 * time.Millisecond)}
 	w := newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
 		func() string { return "same" })
@@ -108,6 +110,7 @@ func TestWatcherWakeJump(t *testing.T) {
 // A wake outranks an interface change reported on the same poll (both funnel to
 // the same recovery action, and the wake is the more urgent signal).
 func TestWatcherWakeBeatsIface(t *testing.T) {
+	t.Parallel()
 	clk := &stepClock{step: int64(10 * time.Millisecond)}
 	var snap atomic.Value
 	snap.Store("a")
@@ -131,6 +134,7 @@ func TestWatcherWakeBeatsIface(t *testing.T) {
 // Cancelling the context shuts the loop down cleanly; Stop then returns without
 // leaking a goroutine (the test suite runs under -race).
 func TestWatcherShutdownOnCancel(t *testing.T) {
+	t.Parallel()
 	clk := &stepClock{step: 1}
 	w := newWatcher(Config{Interval: time.Millisecond}, clk.now, func() string { return "same" })
 
@@ -149,6 +153,7 @@ func TestWatcherShutdownOnCancel(t *testing.T) {
 
 // Stop ends the loop even while its context is still live.
 func TestWatcherStop(t *testing.T) {
+	t.Parallel()
 	clk := &stepClock{step: 1}
 	w := newWatcher(Config{Interval: time.Millisecond}, clk.now, func() string { return "same" })
 	w.Start(context.Background())
@@ -167,6 +172,7 @@ func TestWatcherStop(t *testing.T) {
 // A coalescing channel never blocks the poll loop: many changes with no reader
 // still let Stop finish promptly.
 func TestWatcherCoalescesWithoutReader(t *testing.T) {
+	t.Parallel()
 	clk := &stepClock{step: int64(10 * time.Millisecond)}
 	var n atomic.Int64
 	w := newWatcher(Config{Interval: 2 * time.Millisecond}, clk.now,

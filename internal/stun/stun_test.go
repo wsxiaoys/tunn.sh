@@ -30,6 +30,7 @@ func ap(t *testing.T, s string) netip.AddrPort {
 // a STUN request/response is a packet, while TURN ChannelData (leading bits
 // 01), a short datagram, a wrong cookie and a legacy RFC 3489 header are not.
 func TestIsPacket(t *testing.T) {
+	t.Parallel()
 	req := EncodeBindingRequest(txID(t, 1))
 	if !IsPacket(req) {
 		t.Error("IsPacket(request) = false, want true")
@@ -65,6 +66,7 @@ func TestIsPacket(t *testing.T) {
 // address families. IPv6 is the case that exercises the cookie+transaction-ID
 // mask; IPv4 the cookie-only mask.
 func TestBindingResponseRoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name   string
 		mapped string
@@ -107,6 +109,7 @@ func TestBindingResponseRoundTrip(t *testing.T) {
 // TestDecodeBindingRequest: a request carries no attributes, so HasMapped is
 // false and the transaction ID still round-trips.
 func TestDecodeBindingRequest(t *testing.T) {
+	t.Parallel()
 	id := txID(t, 7)
 	msg, err := Decode(EncodeBindingRequest(id))
 	if err != nil {
@@ -126,6 +129,7 @@ func TestDecodeBindingRequest(t *testing.T) {
 // TestDecodeMappedAddressFallback: a simple RFC 3489-style server sends
 // MAPPED-ADDRESS (unXORed); Decode must still surface it.
 func TestDecodeMappedAddressFallback(t *testing.T) {
+	t.Parallel()
 	id := txID(t, 9)
 	val := make([]byte, 8)
 	val[0] = 0
@@ -148,6 +152,7 @@ func TestDecodeMappedAddressFallback(t *testing.T) {
 // server may send), XOR-MAPPED-ADDRESS wins, so a rewritten MAPPED-ADDRESS
 // cannot shadow the real mapping.
 func TestDecodePrefersXORMapped(t *testing.T) {
+	t.Parallel()
 	id := txID(t, 11)
 	mval := make([]byte, 8)
 	mval[1] = familyIPv4
@@ -169,6 +174,7 @@ func TestDecodePrefersXORMapped(t *testing.T) {
 // TestDecodeSkipsPadding: an attribute with a value length not a multiple of 4
 // must be padded, and the walk must not misread the next attribute.
 func TestDecodeSkipsPadding(t *testing.T) {
+	t.Parallel()
 	id := txID(t, 13)
 	attrs := appendAttribute(nil, 0x8022, []byte("abc")) // SOFTWARE, 3 bytes -> 1 pad
 	attrs = appendXORMappedAddress(attrs, id, ap(t, "203.0.113.9:41000"))
@@ -186,6 +192,7 @@ func TestDecodeSkipsPadding(t *testing.T) {
 // TestDecodeErrors: every malformed input is a typed error, never a panic or a
 // partial parse.
 func TestDecodeErrors(t *testing.T) {
+	t.Parallel()
 	id := txID(t, 17)
 	good := EncodeBindingResponse(id, ap(t, "203.0.113.9:41000"))
 
@@ -234,6 +241,7 @@ func TestDecodeErrors(t *testing.T) {
 // TestDecodeBindingError: an error response parses (type named) and carries no
 // mapping.
 func TestDecodeBindingError(t *testing.T) {
+	t.Parallel()
 	id := txID(t, 19)
 	msg, err := Decode(EncodeBindingError(id, 400, "Bad Request"))
 	if err != nil {
@@ -249,6 +257,7 @@ func TestDecodeBindingError(t *testing.T) {
 
 // TestNewTransactionID: IDs are 12 bytes and differ across calls.
 func TestNewTransactionID(t *testing.T) {
+	t.Parallel()
 	a, err := NewTransactionID()
 	if err != nil {
 		t.Fatalf("NewTransactionID: %v", err)
@@ -268,6 +277,7 @@ func TestNewTransactionID(t *testing.T) {
 // TestXORMaskIPv6RoundTrip pins the IPv6 mask to cookie+transaction ID, so a
 // change to either breaks the test rather than silently decoding garbage.
 func TestXORMaskIPv6RoundTrip(t *testing.T) {
+	t.Parallel()
 	id := txID(t, 0x40)
 	want := ap(t, "[fd00:1234:5678:9abc::42]:65535")
 	msg, err := Decode(EncodeBindingResponse(id, want))

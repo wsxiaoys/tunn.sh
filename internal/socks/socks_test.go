@@ -437,6 +437,7 @@ func echoVia(t *testing.T, s *Server, host string, port int, want string) {
 // TestAuthIsMandatory: the no-auth method is refused, a wrong password is
 // refused, and the right credentials are accepted.
 func TestAuthIsMandatory(t *testing.T) {
+	t.Parallel()
 	echo := startEcho(t)
 	_, portStr, _ := net.SplitHostPort(echo)
 	port, _ := strconv.Atoi(portStr)
@@ -482,6 +483,7 @@ func TestAuthIsMandatory(t *testing.T) {
 // TestCredentialsAreRandomPerStart: each Start mints fresh credentials, so
 // another local process cannot ride a listener it did not start.
 func TestCredentialsAreRandomPerStart(t *testing.T) {
+	t.Parallel()
 	a := startSocks(t, testSigner(t), nil)
 	b := startSocks(t, testSigner(t), nil)
 	for _, s := range []*Server{a, b} {
@@ -503,6 +505,7 @@ func TestCredentialsAreRandomPerStart(t *testing.T) {
 // TestDirectPassthrough: a non-.tunn host is dialed directly, by IP and by
 // domain name.
 func TestDirectPassthrough(t *testing.T) {
+	t.Parallel()
 	echo := startEcho(t)
 	_, portStr, _ := net.SplitHostPort(echo)
 	port, _ := strconv.Atoi(portStr)
@@ -820,6 +823,7 @@ func TestResetFallsBackToFreshPort(t *testing.T) {
 // listener behind — the server is gone, so it reports an error and nothing is
 // listening.
 func TestResetAfterCloseDoesNotRelisten(t *testing.T) {
+	t.Parallel()
 	s := startSocks(t, testSigner(t), nil)
 	addr := s.Addr()
 	if err := s.Close(); err != nil {
@@ -837,6 +841,7 @@ func TestResetAfterCloseDoesNotRelisten(t *testing.T) {
 
 // TestCloseStopsListener: after Close the loopback port refuses connections.
 func TestCloseStopsListener(t *testing.T) {
+	t.Parallel()
 	s := startSocks(t, testSigner(t), nil)
 	addr := s.Addr()
 	if err := s.Close(); err != nil {

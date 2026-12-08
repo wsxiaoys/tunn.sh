@@ -97,6 +97,7 @@ func serveSlowPunchNode(sess *yamux.Session, delay time.Duration) {
 // node's metadata, a relay with no eligible relay answers the fast application
 // error, and an unknown op is rejected — all matched by id.
 func TestCmdSignalMultiplexes(t *testing.T) {
+	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	gpuKey := testKey(t)
 	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
@@ -168,6 +169,7 @@ func TestCmdSignalMultiplexes(t *testing.T) {
 // An unknown target is an application error on its own id, leaving the session
 // usable for a following good request.
 func TestCmdSignalAppErrorIsPerRequest(t *testing.T) {
+	t.Parallel()
 	s, _, adminPK := punchServer(t)
 	caller := &signalSession{pk: adminPK}
 	caller.writeSignalReq(t, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve, Target: "nope"})
@@ -188,6 +190,7 @@ func TestCmdSignalAppErrorIsPerRequest(t *testing.T) {
 
 // Closing the caller's stdin (EOF) ends the signal session cleanly.
 func TestCmdSignalEOFExits(t *testing.T) {
+	t.Parallel()
 	s, _, adminPK := punchServer(t)
 	caller := &signalSession{pk: adminPK}
 	// No requests: an immediately-EOF session returns 0.
@@ -207,6 +210,7 @@ func TestCmdSignalEOFExits(t *testing.T) {
 // values on every refusal path (offline, not_found, denied, bad_target,
 // unsupported) and on RelayResp when no peer relay is available.
 func TestCmdSignalErrorCodes(t *testing.T) {
+	t.Parallel()
 	s, room, adminPK := punchServer(t)
 	// Add an offline node ("cpu") and an online old node ("old") without StreamPunch.
 	if _, err := s.Mesh.AddMember(room, testKey(t), "cpu", store.Access{Node: true}); err != nil {

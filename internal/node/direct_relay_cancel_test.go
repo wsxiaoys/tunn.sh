@@ -212,6 +212,7 @@ func fakeHostKeyString(key ed25519.PrivateKey) string {
 // session is held open for the whole assertion, so a regression that only
 // closes losers when dialRelay returns (rather than on the win) still fails.
 func TestDialRelayCancelsStalledLoserOnWin(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dlB := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -267,6 +268,7 @@ func TestDialRelayCancelsStalledLoserOnWin(t *testing.T) {
 // Closing the direct link aborts an in-flight relayed dial promptly instead of
 // leaving it blocked in the preface until relayDialTimeout.
 func TestDialRelayShutdownAbortsInFlight(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	dlB := startDirect2(t, srv, StunConfig{Primary: "off"})
 
@@ -315,6 +317,7 @@ func TestDialRelayShutdownAbortsInFlight(t *testing.T) {
 // race detector without re-arming the fallback) cannot satisfy the "live abort"
 // assertion: it would arm the conn the leg has left.
 func TestDialRelayAbortsFallbackConnOnCancel(t *testing.T) {
+	t.Parallel()
 	srv := newInnerServer(hostKey(t), "")
 	const d = 60 * time.Millisecond
 	dl := startDirectOn(t, srv, newDelayConn(loopbackPacketConn(t), d))
@@ -351,22 +354,15 @@ func TestDialRelayAbortsFallbackConnOnCancel(t *testing.T) {
 	// into the fallback branch. Polling the same call the production code makes
 	// keeps the trigger faithful; opening in the 0-RTT window instead would
 	// take the non-fallback path.
-	deadline := time.Now().Add(relayTestTimeout)
-	for {
+	eventually(t, relayTestTimeout, "the relay to reject the 0-RTT attempt", func() bool {
 		sctx, scancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		st, oerr := conn.OpenStreamSync(sctx)
 		scancel()
 		if st != nil {
 			_ = st.Close()
 		}
-		if errors.Is(oerr, quic.Err0RTTRejected) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the relay never rejected the 0-RTT attempt (ticket not stale?)")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return errors.Is(oerr, quic.Err0RTTRejected)
+	})
 
 	// Observe the abort registrations: every conn openRelayLeg arms, in order,
 	// and whether its stop was invoked.

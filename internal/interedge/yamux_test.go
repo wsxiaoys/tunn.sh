@@ -10,6 +10,7 @@ import (
 // node<->edge tunnel now matches), so a cross-region splice is not capped at
 // window/RTT.
 func TestYamuxConfigWindow(t *testing.T) {
+	t.Parallel()
 	cfg := yamuxConfig()
 	if cfg.MaxStreamWindowSize != netwin.SessionStreamWindow {
 		t.Errorf("MaxStreamWindowSize = %d, want %d", cfg.MaxStreamWindowSize, netwin.SessionStreamWindow)
