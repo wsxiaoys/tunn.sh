@@ -1,5 +1,7 @@
 # Security Policy
 
+For architecture details, cryptographic mechanisms, and trust boundaries, see the [Security & Threat Model](docs/security-model.md).
+
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
