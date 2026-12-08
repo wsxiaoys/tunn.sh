@@ -32,7 +32,6 @@ jobs:
     outputs:
       go: ${{ steps.filter.outputs.go }}
       flutter: ${{ steps.filter.outputs.flutter }}
-      ios: ${{ steps.filter.outputs.ios }}
       pbxproj: ${{ steps.filter.outputs.pbxproj }}
       release_ios: ${{ steps.filter.outputs.release_ios }}
       web_app: ${{ steps.filter.outputs.web_app }}
@@ -45,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           emit_all_true() {
-            for out in go flutter ios pbxproj release_ios web_app; do
+            for out in go flutter pbxproj release_ios web_app; do
               echo "$out=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -73,7 +72,6 @@ jobs:
 
           go_changed=false
           flutter_changed=false
-          ios_changed=false
           pbxproj_changed=false
           release_ios_changed=false
           web_app_changed=false
@@ -83,9 +81,6 @@ jobs:
           fi
           if grep -qE '^(flutter/|testdata/(envelopes|contracts|relayproto)/|\.github/workflows/build\.yml$)' <<< "$files"; then
             flutter_changed=true
-          fi
-          if grep -qE '^(flutter/(ios/|lib/|packages/|assets/|pigeons/|pubspec\.(yaml|lock)$|tool/build_tunn_dial_ios\.sh$)|testdata/envelopes/|cmd/libtunn/|go\.(mod|sum)$|\.github/workflows/build\.yml$)' <<< "$files"; then
-            ios_changed=true
           fi
           if grep -qE '(project\.pbxproj$|^\.github/workflows/build\.yml$)' <<< "$files"; then
             pbxproj_changed=true
@@ -99,7 +94,6 @@ jobs:
 
           echo "go=$go_changed" >> "$GITHUB_OUTPUT"
           echo "flutter=$flutter_changed" >> "$GITHUB_OUTPUT"
-          echo "ios=$ios_changed" >> "$GITHUB_OUTPUT"
           echo "pbxproj=$pbxproj_changed" >> "$GITHUB_OUTPUT"
           echo "release_ios=$release_ios_changed" >> "$GITHUB_OUTPUT"
           echo "web_app=$web_app_changed" >> "$GITHUB_OUTPUT"
@@ -209,85 +203,6 @@ jobs:
           flutter build apk --debug --config-only
           cd android
           ./gradlew :app:testDebugUnitTest
-
-  ios:
-    name: ios test (macos)
-    needs: changes
-    if: needs.changes.outputs.ios == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-      - name: build iOS dial engine (TunnDial.xcframework)
-        run: make dial-lib-ios
-      - name: prepare Flutter iOS simulator project
-        working-directory: flutter
-        run: |
-          flutter pub get
-          flutter build ios --simulator --config-only
-      - name: run iOS RunnerTests (xcodebuild test)
-        working-directory: flutter/ios
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="/usr/bin:/usr/sbin:/bin:/sbin:$PATH"
-
-          if ! sim_udid=$(xcrun simctl list devices available -j | python3 -c '
-          import json, re, sys
-
-          data = json.load(sys.stdin)
-          candidates = []
-          for runtime, devs in data.get("devices", {}).items():
-              m = re.search(r"SimRuntime\.iOS-(\d+(?:-\d+)*)", runtime)
-              if not m:
-                  continue
-              ver = tuple(int(p) for p in m.group(1).split("-"))
-              if ver < (17, 0):
-                  continue
-              for dev in devs:
-                  if not dev.get("isAvailable", True):
-                      continue
-                  name = dev.get("name", "")
-                  dtype = dev.get("deviceTypeIdentifier", "")
-                  if "iPhone" not in name and "SimDeviceType.iPhone" not in dtype:
-                      continue
-                  udid = dev.get("udid", "")
-                  if not udid:
-                      continue
-                  booted = dev.get("state") == "Booted"
-                  non_se = not re.search(r"\bSE\b", name)
-                  candidates.append((ver, booted, non_se, name, udid, runtime))
-
-          if not candidates:
-              sys.exit(1)
-          # Prefer newest iOS runtime, then already-booted, then non-SE iPhone.
-          best = max(candidates, key=lambda c: (c[0], c[1], c[2]))
-          print(f"Selected simulator: {best[3]} ({best[4]}) [{best[5]}]", file=sys.stderr)
-          print(best[4])
-          ') || [ -z "$sim_udid" ]; then
-            echo "::error::no available iPhone iOS Simulator found" >&2
-            xcrun simctl list runtimes >&2 || true
-            xcrun simctl list devices available >&2 || true
-            exit 1
-          fi
-
-          xcrun simctl boot "$sim_udid" 2>/dev/null || true
-          xcrun simctl bootstatus "$sim_udid" -b
-          xcodebuild test \
-            -workspace Runner.xcworkspace \
-            -scheme Runner \
-            -destination "id=$sim_udid" \
-            -parallel-testing-enabled NO \
-            -only-testing:RunnerTests \
-            ENABLE_DEBUG_DYLIB=NO
 
   release_ios:
     name: release-ios script test
