@@ -346,16 +346,10 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	if err := sc.launch("relay", filepath.Join(dir, "test.sock")); err != nil {
 		t.Fatalf("signalClient.launch: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(launchDone); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("signalClient.launch child did not finish")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	eventually(t, 5*time.Second, "signalClient.launch child finished", func() bool {
+		_, err := os.Stat(launchDone)
+		return err == nil
+	})
 	assertEnvDump(t, "signalClient.launch", launchDump)
 
 	// 4. runner.syncCmd (used by spawnSync)

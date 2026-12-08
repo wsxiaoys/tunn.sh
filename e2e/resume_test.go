@@ -33,20 +33,19 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 // waitPID waits until pidFile holds a pid and returns the first one.
 func waitPID(t *testing.T, pidFile string, d time.Duration) int {
 	t.Helper()
-	deadline := time.Now().Add(d)
-	for {
+	var pid int
+	waitCond(t, d, "relay child pid recorded in "+pidFile, func() bool {
 		if b, err := os.ReadFile(pidFile); err == nil {
 			for _, f := range strings.Fields(string(b)) {
 				if p, err := strconv.Atoi(f); err == nil {
-					return p
+					pid = p
+					return true
 				}
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no relay child pid recorded in %s", pidFile)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return false
+	})
+	return pid
 }
 
 // pidCount reports how many distinct `ssh -W` children the shim has recorded.
@@ -156,7 +155,9 @@ func TestResumeRelayDropSurvives(t *testing.T) {
 
 	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 3; echo B'")
 	pid := waitPID(t, pidFile, 15*time.Second)
-	time.Sleep(500 * time.Millisecond) // let the session open and MARK-A arrive
+	waitCond(t, 15*time.Second, "session open and marker A arrived", func() bool {
+		return strings.Contains(run.out.String(), "A")
+	})
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Fatalf("kill relay child: %v", err)
 	}
@@ -186,7 +187,9 @@ func TestResumeCrossTransport(t *testing.T) {
 
 	run := m.startSSH(home, "gpu.tunn", "sh -c 'echo A; sleep 3; echo B'")
 	pid := waitPID(t, pidFile, 15*time.Second)
-	time.Sleep(500 * time.Millisecond)
+	waitCond(t, 15*time.Second, "session open and marker A arrived", func() bool {
+		return strings.Contains(run.out.String(), "A")
+	})
 	// From now on the agent's punch is real, so its reconnect sees the node's
 	// host candidate and the direct leg wins.
 	if err := os.WriteFile(switchFile, []byte("1"), 0o600); err != nil {

@@ -33,14 +33,26 @@ func statusEnv(t *testing.T) (home, state string) {
 // waitFor polls cond until it holds or the test times out.
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if cond() {
+		return
 	}
-	t.Fatal("condition not met within 5s")
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if cond() {
+				return
+			}
+			t.Fatal("condition not met within 5s")
+		}
+	}
 }
 
 func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {

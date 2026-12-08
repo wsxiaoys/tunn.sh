@@ -62,6 +62,7 @@ func TestBool(t *testing.T) {
 }
 
 func TestCleanSubprocessEnv(t *testing.T) {
+	t.Parallel()
 	in := []string{
 		"PATH=/usr/bin:/bin",
 		"SSH_AUTH_SOCK=/tmp/agent.sock",

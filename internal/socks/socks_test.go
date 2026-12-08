@@ -173,15 +173,25 @@ func (fn *fakeNode) accepts() int {
 // here once the node's read loop ends.
 func waitLiveConns(t *testing.T, fn *fakeNode, want int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	if fn.liveConns() == want {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	for {
-		if fn.liveConns() == want {
-			return
-		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+			if fn.liveConns() == want {
+				return
+			}
+		case <-timer.C:
+			if fn.liveConns() == want {
+				return
+			}
 			t.Fatalf("node holds %d connections after 2s, want %d", fn.liveConns(), want)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }
 

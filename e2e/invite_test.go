@@ -62,15 +62,32 @@ func (m *mesh) openTUI(id string) *adminTUI {
 // wait blocks until the TUI's output contains sub (ANSI stripped).
 func (t *adminTUI) wait(sub string, d time.Duration) {
 	t.t.Helper()
-	deadline := time.Now().Add(d)
+	t.waitSince(0, sub, d)
+}
+
+// waitSince blocks until the TUI's output after byte offset off contains sub
+// (ANSI stripped).
+func (t *adminTUI) waitSince(off int, sub string, d time.Duration) {
+	t.t.Helper()
+	if strings.Contains(ansi.Strip(t.out.String()[off:]), sub) {
+		return
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	for {
-		if strings.Contains(ansi.Strip(t.out.String()), sub) {
-			return
+		select {
+		case <-ticker.C:
+			if strings.Contains(ansi.Strip(t.out.String()[off:]), sub) {
+				return
+			}
+		case <-timer.C:
+			if strings.Contains(ansi.Strip(t.out.String()[off:]), sub) {
+				return
+			}
+			t.t.Fatalf("TUI never showed %q:\n%s", sub, ansi.Strip(t.out.String()[off:]))
 		}
-		if time.Now().After(deadline) {
-			t.t.Fatalf("TUI never showed %q:\n%s", sub, ansi.Strip(t.out.String()))
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -145,15 +162,25 @@ func waitLog(t *testing.T, log *syncBuf, sub string, d time.Duration) {
 // harness's reader of the process's stdout, on its own goroutine).
 func waitLogCount(t *testing.T, log *syncBuf, sub string, n int, d time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(d)
+	if strings.Count(log.String(), sub) >= n {
+		return
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	for {
-		if strings.Count(log.String(), sub) >= n {
-			return
-		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+			if strings.Count(log.String(), sub) >= n {
+				return
+			}
+		case <-timer.C:
+			if strings.Count(log.String(), sub) >= n {
+				return
+			}
 			t.Fatalf("log never showed %q %d time(s):\n%s", sub, n, log)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -163,25 +190,49 @@ func (m *mesh) roomNode(t *testing.T, pub string) member {
 	t.Helper()
 	f := strings.Fields(pub)
 	key := f[0] + " " + f[1]
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	var (
+		found member
+		lastB []byte
+	)
+	check := func() bool {
 		b, err := os.ReadFile(filepath.Join(m.dir, "data", "room-test-room-01.json"))
-		if err == nil {
-			var room struct {
-				Members []member `json:"members"`
-			}
-			if json.Unmarshal(b, &room) == nil {
-				for _, mem := range room.Members {
-					if mem.Key == key && mem.Node {
-						return mem
-					}
-				}
+		lastB = b
+		if err != nil {
+			return false
+		}
+		var room struct {
+			Members []member `json:"members"`
+		}
+		if json.Unmarshal(b, &room) != nil {
+			return false
+		}
+		for _, mem := range room.Members {
+			if mem.Key == key && mem.Node {
+				found = mem
+				return true
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("node %s never appeared in the room:\n%s", key, b)
+		return false
+	}
+	if check() {
+		return found
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if check() {
+				return found
+			}
+		case <-timer.C:
+			if check() {
+				return found
+			}
+			t.Fatalf("node %s never appeared in the room:\n%s", key, lastB)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -276,8 +327,9 @@ func TestInviteCancel(t *testing.T) {
 	m := newMesh(t)
 	tui := m.openTUI("admin")
 	code := tui.invite()
+	off := len(tui.out.String())
 	tui.send("\x1b") // esc: the dialog closes and the link is canceled
-	time.Sleep(300 * time.Millisecond)
+	tui.waitSince(off, "invite", 5*time.Second)
 
 	joinLog := m.join("stranger", code)
 	waitLog(t, joinLog, "invalid, expired or already used", 20*time.Second)

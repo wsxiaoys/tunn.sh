@@ -398,7 +398,7 @@ func TestCollectAlertsReconnectDoesNotRebaseline(t *testing.T) {
 		{ID: "p-base", Title: "old-blocked", Status: &AgentStatus{State: "blocked", Kind: "permission", Since: "2026-12-04T11:50:00Z"}},
 	}
 	mu.Unlock()
-	// Let a couple ticks elapse while disconnected to verify nothing is lost.
+	// Let a couple poll ticks (interval=20ms) elapse while disconnected to verify nothing is lost.
 	time.Sleep(50 * time.Millisecond)
 
 	// Connection 2: reconnect must NOT re-baseline; p1's offline transition

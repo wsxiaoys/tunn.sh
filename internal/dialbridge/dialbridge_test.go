@@ -216,6 +216,7 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 		closedCnt atomic.Int32
 		dataAfter atomic.Bool
 	)
+	outCh := make(chan struct{}, 1)
 	linkCh := make(chan bool, 16)
 	closedCh := make(chan error, 1)
 
@@ -228,6 +229,10 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 			outMu.Lock()
 			outBuf.Write(chunk)
 			outMu.Unlock()
+			select {
+			case outCh <- struct{}{}:
+			default:
+			}
 			return true
 		},
 		OnLink: func(up bool) {
@@ -245,7 +250,8 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 
 	waitOutput := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(8 * time.Second)
+		timer := time.NewTimer(8 * time.Second)
+		defer timer.Stop()
 		for {
 			outMu.Lock()
 			got := outBuf.String()
@@ -253,10 +259,17 @@ func TestSessionSurvivesRemoteTransportDropAndReattaches(t *testing.T) {
 			if got == want {
 				return
 			}
-			if time.Now().After(deadline) {
+			select {
+			case <-outCh:
+			case <-timer.C:
+				outMu.Lock()
+				got = outBuf.String()
+				outMu.Unlock()
+				if got == want {
+					return
+				}
 				t.Fatalf("output = %q, want %q", got, want)
 			}
-			time.Sleep(15 * time.Millisecond)
 		}
 	}
 
@@ -796,6 +809,7 @@ func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
 		outMu  sync.Mutex
 		outBuf bytes.Buffer
 	)
+	outCh := make(chan struct{}, 1)
 	linkCh := make(chan bool, 16)
 	s, err := Start(Config{
 		Relay: "127.0.0.1:2222", Target: "gpu.tunn", Port: "22",
@@ -803,6 +817,10 @@ func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
 			outMu.Lock()
 			outBuf.Write(chunk)
 			outMu.Unlock()
+			select {
+			case outCh <- struct{}{}:
+			default:
+			}
 			return true
 		},
 		OnLink: func(up bool) { linkCh <- up },
@@ -814,7 +832,8 @@ func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
 
 	waitOutput := func(want string, timeout time.Duration) {
 		t.Helper()
-		deadline := time.Now().Add(timeout)
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
 		for {
 			outMu.Lock()
 			got := outBuf.String()
@@ -822,10 +841,17 @@ func TestSessionProbeRecoversBlackholedTransport(t *testing.T) {
 			if got == want {
 				return
 			}
-			if time.Now().After(deadline) {
+			select {
+			case <-outCh:
+			case <-timer.C:
+				outMu.Lock()
+				got = outBuf.String()
+				outMu.Unlock()
+				if got == want {
+					return
+				}
 				t.Fatalf("output = %q, want %q", got, want)
 			}
-			time.Sleep(15 * time.Millisecond)
 		}
 	}
 

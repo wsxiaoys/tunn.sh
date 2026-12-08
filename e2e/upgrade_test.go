@@ -41,10 +41,12 @@ func TestUpgradeRelayToDirect(t *testing.T) {
 	// unreachable candidate, so a `ssh -W` relay child is spawned.
 	waitPID(t, pidFile, 15*time.Second)
 
-	// Let the session settle on the relay, then let the dialer's punch become
-	// real so the background upgrade can find the direct path. Do this well
-	// within the ~2s first-probe delay.
-	time.Sleep(300 * time.Millisecond)
+	// Wait until the session is open on the relay (marker A arrived), then let
+	// the dialer's punch become real so the background upgrade can find the
+	// direct path.
+	waitCond(t, 15*time.Second, "session open on relay (marker A)", func() bool {
+		return strings.Contains(run.out.String(), "A")
+	})
 	if err := os.WriteFile(switchFile, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}

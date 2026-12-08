@@ -37,6 +37,7 @@ func pressSetup(t *testing.T, m setupModel, keys ...string) (setupModel, tea.Cmd
 }
 
 func TestSetupModelDefaultsAndToggle(t *testing.T) {
+	t.Parallel()
 	m := newSetupModel(prefs.Default(), true)
 	if got := m.prefs(); got != prefs.Default() {
 		t.Fatalf("initial prefs = %+v, want Default()", got)
@@ -53,6 +54,7 @@ func TestSetupModelDefaultsAndToggle(t *testing.T) {
 }
 
 func TestSetupModelPrepopulatesFromSavedPrefs(t *testing.T) {
+	t.Parallel()
 	saved := prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}
 	m := newSetupModel(saved, false)
 	if got := m.prefs(); got != saved {
@@ -67,6 +69,7 @@ func TestSetupModelPrepopulatesFromSavedPrefs(t *testing.T) {
 }
 
 func TestSetupModelCancel(t *testing.T) {
+	t.Parallel()
 	for _, key := range []string{"esc", "ctrl+c"} {
 		m, cmd := pressSetup(t, newSetupModel(prefs.Default(), false), key)
 		if cmd == nil || !m.cancelled {
@@ -76,6 +79,7 @@ func TestSetupModelCancel(t *testing.T) {
 }
 
 func TestSetupModelViewClaudeNote(t *testing.T) {
+	t.Parallel()
 	withClaude := newSetupModel(prefs.Default(), true).View().Content
 	for _, want := range []string{
 		"Set up on this machine",

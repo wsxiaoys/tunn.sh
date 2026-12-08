@@ -14,6 +14,7 @@ import (
 )
 
 func TestSplitList(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		in   string
@@ -30,6 +31,7 @@ func TestSplitList(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			got := splitList(tc.in)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("splitList(%q) = %#v, want %#v", tc.in, got, tc.want)
@@ -43,7 +45,9 @@ func mapEnv(m map[string]string) func(string) string {
 }
 
 func TestParseConfigValid(t *testing.T) {
+	t.Parallel()
 	t.Run("flags_defaults", func(t *testing.T) {
+		t.Parallel()
 		var stderr bytes.Buffer
 		cfg, err := parseConfig(
 			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/host_ed25519"},
@@ -77,6 +81,7 @@ func TestParseConfigValid(t *testing.T) {
 	})
 
 	t.Run("env_and_all_flags", func(t *testing.T) {
+		t.Parallel()
 		var stderr bytes.Buffer
 		cfg, err := parseConfig(
 			[]string{
@@ -136,6 +141,7 @@ func TestParseConfigValid(t *testing.T) {
 	})
 
 	t.Run("mixed_flag_and_env", func(t *testing.T) {
+		t.Parallel()
 		var stderr bytes.Buffer
 		cfg, err := parseConfig(
 			[]string{"--rooms", "/tmp/rooms", "--addr", "0.0.0.0:2223"},
@@ -155,6 +161,7 @@ func TestParseConfigValid(t *testing.T) {
 }
 
 func TestParseConfigErrors(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		args       []string
@@ -210,6 +217,7 @@ func TestParseConfigErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var stderr bytes.Buffer
 			_, err := parseConfig(tc.args, mapEnv(tc.env), &stderr)
 			if !errors.Is(err, tc.wantErr) {
@@ -222,6 +230,7 @@ func TestParseConfigErrors(t *testing.T) {
 	}
 
 	t.Run("invalid_addr_without_public", func(t *testing.T) {
+		t.Parallel()
 		var stderr bytes.Buffer
 		_, err := parseConfig(
 			[]string{"--rooms", "/tmp/rooms", "--key", "/tmp/key", "--addr", "not-a-hostport"},
@@ -241,7 +250,9 @@ func TestParseConfigErrors(t *testing.T) {
 }
 
 func TestNewLogger(t *testing.T) {
+	t.Parallel()
 	t.Run("defaults_text_info", func(t *testing.T) {
+		t.Parallel()
 		var buf bytes.Buffer
 		logger, err := newLogger(mapEnv(nil), &buf)
 		if err != nil {
@@ -259,6 +270,7 @@ func TestNewLogger(t *testing.T) {
 	})
 
 	t.Run("json_debug_case_insensitive_trimmed", func(t *testing.T) {
+		t.Parallel()
 		var buf bytes.Buffer
 		logger, err := newLogger(mapEnv(map[string]string{
 			"TUNN_LOG_FORMAT": "  JSON ",
@@ -278,6 +290,7 @@ func TestNewLogger(t *testing.T) {
 	})
 
 	t.Run("levels_filter", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			level    string
 			wantInfo bool
@@ -290,6 +303,7 @@ func TestNewLogger(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.level, func(t *testing.T) {
+				t.Parallel()
 				env := map[string]string{"TUNN_LOG_FORMAT": " TEXT "}
 				if tc.level != "text_info_default" {
 					env["TUNN_LOG_LEVEL"] = tc.level
@@ -317,6 +331,7 @@ func TestNewLogger(t *testing.T) {
 	})
 
 	t.Run("invalid_format", func(t *testing.T) {
+		t.Parallel()
 		var buf bytes.Buffer
 		_, err := newLogger(mapEnv(map[string]string{"TUNN_LOG_FORMAT": "yaml"}), &buf)
 		if err == nil || !strings.Contains(err.Error(), "TUNN_LOG_FORMAT") {
@@ -325,6 +340,7 @@ func TestNewLogger(t *testing.T) {
 	})
 
 	t.Run("invalid_level", func(t *testing.T) {
+		t.Parallel()
 		var buf bytes.Buffer
 		_, err := newLogger(mapEnv(map[string]string{"TUNN_LOG_LEVEL": "verbose"}), &buf)
 		if err == nil || !strings.Contains(err.Error(), "TUNN_LOG_LEVEL") {
@@ -333,6 +349,7 @@ func TestNewLogger(t *testing.T) {
 	})
 
 	t.Run("valid_slog_levels", func(t *testing.T) {
+		t.Parallel()
 		for _, lvl := range []string{"debug", "info", "warn", "error"} {
 			var buf bytes.Buffer
 			l, err := newLogger(mapEnv(map[string]string{"TUNN_LOG_LEVEL": lvl}), &buf)

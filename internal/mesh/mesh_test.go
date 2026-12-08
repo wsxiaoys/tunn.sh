@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -98,13 +99,9 @@ func connectHelloIP(t *testing.T, m *Mesh, key string, hello proto.Msg, publicIP
 
 func waitOnline(t *testing.T, m *Mesh, room string, want int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for len(m.Online(room)) != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("online = %d, want %d", len(m.Online(room)), want)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitFor(t, fmt.Sprintf("online count %d", want), func() bool {
+		return len(m.Online(room)) == want
+	})
 }
 
 func sameKeys(got []string, want ...string) bool {
@@ -233,7 +230,11 @@ func TestReplace(t *testing.T) {
 	if msg.Type != proto.TypeError {
 		t.Fatalf("old node: %+v", msg)
 	}
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-old.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old tunnel did not finish after replacement")
+	}
 	waitOnline(t, f.m, f.room, 1)
 }
 
@@ -363,14 +364,22 @@ func TestRelayCountsBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, b := net.Pipe()
-	go st.Relay(a, nil)
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		st.Relay(a, nil)
+	}()
 	b.Write([]byte("hello"))
 	buf := make([]byte, 5)
 	if _, err := io.ReadFull(b, buf); err != nil || string(buf) != "hello" {
 		t.Fatalf("echo: %q %v", buf, err)
 	}
 	b.Close()
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not finish after close")
+	}
 	info := f.m.Online(f.room)[0]
 	if info.BytesIn != 5 || info.BytesOut != 5 {
 		t.Fatalf("bytes in/out = %d/%d", info.BytesIn, info.BytesOut)
@@ -677,14 +686,8 @@ func TestCandidatesRefreshUpdatesNode(t *testing.T) {
 		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
 		{Type: "host", Host: "192.168.1.20", Port: 2222},
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if got := tg.Candidates(); len(got) == len(want) && got[0] == want[0] && got[1] == want[1] {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("candidates after refresh = %+v; want %+v", tg.Candidates(), want)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitFor(t, fmt.Sprintf("candidates after refresh = %+v", want), func() bool {
+		got := tg.Candidates()
+		return len(got) == len(want) && got[0] == want[0] && got[1] == want[1]
+	})
 }

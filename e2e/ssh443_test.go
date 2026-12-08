@@ -61,13 +61,7 @@ func TestNodeFallsBackToSSH443(t *testing.T) {
 			wsURL := "ws://127.0.0.1:" + strconv.Itoa(m.web)
 			log := startNodeOver443(t, m, "mac", mode, wsURL)
 
-			deadline := time.Now().Add(20 * time.Second)
-			for !strings.Contains(log.String(), "✔") {
-				if time.Now().After(deadline) {
-					t.Fatalf("node did not come online over :443 (%s):\n%s", mode, log.String())
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
+			waitLog(t, log, "✔", 20*time.Second)
 
 			// The node is genuinely online in the room, not merely handshaken.
 			r := m.run("admin", "ssh", "", host, "info", "--json")
@@ -133,17 +127,22 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 
 	// It must reach the retry path (the dead :22 attempt failed and the node
 	// kept going rather than exiting) and stay alive there.
-	deadline := time.Now().Add(20 * time.Second)
-	for !strings.Contains(log.String(), "retrying in") {
-		select {
-		case <-exited:
-			t.Fatalf("node exited instead of retrying the transient initial failure (err %v):\n%s", waitErr, log.String())
-		default:
+	if !strings.Contains(log.String(), "retrying in") {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		timer := time.NewTimer(20 * time.Second)
+		defer timer.Stop()
+		for !strings.Contains(log.String(), "retrying in") {
+			select {
+			case <-exited:
+				t.Fatalf("node exited instead of retrying the transient initial failure (err %v):\n%s", waitErr, log.String())
+			case <-ticker.C:
+			case <-timer.C:
+				if !strings.Contains(log.String(), "retrying in") {
+					t.Fatalf("node never logged its initial-retry line:\n%s", log.String())
+				}
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("node never logged its initial-retry line:\n%s", log.String())
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
 	if strings.Contains(log.String(), "✔") {
 		t.Fatalf("node came online with the fallback off (dead :22):\n%s", log.String())

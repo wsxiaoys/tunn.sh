@@ -69,6 +69,7 @@ func matchesBadDep(dep, bad string) bool {
 // the Charm stack for the install picker (`tunn connect`), and coder/websocket
 // for the rex provider's local control/data streams to the rex server.
 func TestClientDeps(t *testing.T) {
+	t.Parallel()
 	bad := []string{
 		"tunn.sh/internal/mesh",
 		"tunn.sh/internal/store",
@@ -91,6 +92,7 @@ func TestClientDeps(t *testing.T) {
 // internal/node and internal/muxer must stay free of the TUI/Charm stack (the
 // interactive install picker lives in cmd/tunn).
 func TestNodeDeps(t *testing.T) {
+	t.Parallel()
 	bad := []string{
 		"charm.land/",
 		"github.com/charmbracelet/",
@@ -110,6 +112,7 @@ func TestNodeDeps(t *testing.T) {
 // node daemon/muxers, no self-updater/skill installer, no TUI/Charm stack, and
 // no Redis or WebSocket clients.
 func TestLibtunnDeps(t *testing.T) {
+	t.Parallel()
 	bad := []string{
 		"tunn.sh/internal/mesh",
 		"tunn.sh/internal/store",
@@ -140,6 +143,7 @@ func TestLibtunnDeps(t *testing.T) {
 // internal/dial is linked into the embedded mobile/desktop library and must not
 // pull in CLI-only self-update, skill installation, or background client sync.
 func TestDialDeps(t *testing.T) {
+	t.Parallel()
 	bad := []string{
 		"tunn.sh/internal/selfupdate",
 		"tunn.sh/internal/skill",
@@ -158,6 +162,7 @@ func TestDialDeps(t *testing.T) {
 // dependency-free (standard library only); netmon additionally uses netiface,
 // itself stdlib-only.
 func TestProtoStdlibOnly(t *testing.T) {
+	t.Parallel()
 	pkgs := []string{
 		"./internal/proto",
 		"./internal/relayproto",
@@ -194,6 +199,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 // mesh, server, edgehttp, TUI, node, muxer, or dial; internal/mesh does not
 // depend on server, edgehttp, TUI, node, muxer, or dial.
 func TestServerBoundaryDeps(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		pkg string
 		bad []string
@@ -236,6 +242,7 @@ func TestServerBoundaryDeps(t *testing.T) {
 // The Windows caller-only build of cmd/tunn stays lean: no node daemon/muxers,
 // no server-side state, no Redis, and no TUI/Charm stack.
 func TestWindowsClientDeps(t *testing.T) {
+	t.Parallel()
 	bad := []string{
 		"tunn.sh/internal/node",
 		"tunn.sh/internal/muxer",

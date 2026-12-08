@@ -182,20 +182,38 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 	}
 	defer func() { cancel(); cmd.Wait() }()
 
-	deadline := time.Now().Add(15 * time.Second)
-	for {
+	var lastErr error
+	tryForward := func() bool {
 		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+		lastErr = err
 		if err == nil {
 			b, _ := io.ReadAll(c)
 			c.Close()
 			if strings.Contains(string(b), "skill-forward-ok") {
-				return
+				return true
 			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("skill %q: forward never worked: %v\n%s", line, err, errb.String())
+		return false
+	}
+	if tryForward() {
+		return
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if tryForward() {
+				return
+			}
+		case <-timer.C:
+			if tryForward() {
+				return
+			}
+			t.Fatalf("skill %q: forward never worked: %v\n%s", line, lastErr, errb.String())
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 

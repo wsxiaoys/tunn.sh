@@ -174,11 +174,20 @@ func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
 	stop := c.sweep(testSweepInterval)
 	defer stop()
 	start := time.Now()
-	for !revoked.Load() {
-		if time.Since(start) > 50*testSweepInterval {
-			t.Fatalf("the revoked session outlived %v of sweeps", time.Since(start))
+	if !revoked.Load() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		timer := time.NewTimer(50 * testSweepInterval)
+		defer timer.Stop()
+		for !revoked.Load() {
+			select {
+			case <-ticker.C:
+			case <-timer.C:
+				if !revoked.Load() {
+					t.Fatalf("the revoked session outlived %v of sweeps", time.Since(start))
+				}
+			}
 		}
-		time.Sleep(time.Millisecond)
 	}
 	t.Logf("closed by the sweep %v after it started (interval %v)", time.Since(start).Round(time.Millisecond), testSweepInterval)
 	time.Sleep(5 * testSweepInterval)

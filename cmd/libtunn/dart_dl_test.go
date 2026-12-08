@@ -111,6 +111,7 @@ func TestDialStartDartRejectsBadPortAndUninitializedAPI(t *testing.T) {
 // TestDartCObjectLayout verifies tunn_dart_cobject_t sizes and as_typed_data
 // field offsets match the Dart SDK's dart_native_api.h ABI on 64-bit targets.
 func TestDartCObjectLayout(t *testing.T) {
+	t.Parallel()
 	layout := dartCObjectLayout()
 	if layout.valueSize < 40 {
 		t.Fatalf("sizeof(tunn_dart_cobject_t.value) = %d, want >= 40", layout.valueSize)

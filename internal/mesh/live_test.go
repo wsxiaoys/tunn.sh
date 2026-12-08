@@ -572,15 +572,8 @@ func TestRoomAgentCountsNoUint8Wraparound(t *testing.T) {
 		}
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitFor(t, fmt.Sprintf("RoomAgentCounts Working=%d", numNodes*perNodeWorking), func() bool {
 		got, reported := m.RoomAgentCounts(f.room)
-		if reported && got.Working == numNodes*perNodeWorking {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("RoomAgentCounts = (%+v, reported=%v), want Working=%d", got, reported, numNodes*perNodeWorking)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+		return reported && got.Working == numNodes*perNodeWorking
+	})
 }

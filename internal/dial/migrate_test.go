@@ -270,7 +270,8 @@ func TestActiveMigrateProbeFailureKeepsHealthyConnAndFallsBack(t *testing.T) {
 	eventually(t, 2*time.Second, "blackholed migration socket bound", func() bool {
 		return sockNum.Load() >= 2
 	})
-	// Wait past ActiveMigrateTimeout so Probe fails and retires socket #2.
+	// Wait past ActiveMigrateTimeout (150ms) so Probe times out and defers
+	// socket #2 retirement; socket #1 must stay healthy without redialing.
 	time.Sleep(250 * time.Millisecond)
 
 	// Healthy qconn on socket #1 must STILL be alive (not destroyed by retiring

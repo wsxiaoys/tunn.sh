@@ -785,19 +785,20 @@ func TestPairBrowser(t *testing.T) {
 
 	devKey := newKey(t, "")
 	result := make(chan string, 1)
+	pending := make(chan struct{})
 	go func() {
 		_, name, err := reg.Claim(context.Background(), m.link.Secret,
-			pair.Claim{Kind: pair.KindDevice, Key: devKey, Fingerprint: "SHA256:abc", Label: "chrome-macos"}, nil)
+			pair.Claim{Kind: pair.KindDevice, Key: devKey, Fingerprint: "SHA256:abc", Label: "chrome-macos"},
+			func(string) { close(pending) })
 		if err != nil {
 			name = err.Error()
 		}
 		result <- name
 	}()
-	for {
-		if _, ok := m.link.Pending(); ok {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-pending:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pending device claim")
 	}
 	if v := plain(m); !strings.Contains(v, "An app wants to join:") || !strings.Contains(v, "SHA256:abc") || !strings.Contains(v, "chrome-macos") {
 		t.Fatalf("claim view:\n%s", v)
@@ -878,19 +879,20 @@ func TestInviteNode(t *testing.T) {
 
 	nodeKey := newKey(t, "")
 	result := make(chan string, 1)
+	pending := make(chan struct{})
 	go func() {
 		_, name, err := reg.Claim(context.Background(), strings.ToLower(pair.GroupCode(code)),
-			pair.Claim{Kind: pair.KindNode, Key: nodeKey, Fingerprint: "SHA256:node"}, nil)
+			pair.Claim{Kind: pair.KindNode, Key: nodeKey, Fingerprint: "SHA256:node"},
+			func(string) { close(pending) })
 		if err != nil {
 			name = err.Error()
 		}
 		result <- name
 	}()
-	for {
-		if _, ok := m.link.Pending(); ok {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-pending:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pending node claim")
 	}
 	for _, w := range []int{frameMinW + 4, frameMaxW + 4} {
 		v := plain(send(m, tea.WindowSizeMsg{Width: w, Height: 40}))

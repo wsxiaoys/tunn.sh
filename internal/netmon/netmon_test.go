@@ -175,12 +175,25 @@ func TestWatcherCoalescesWithoutReader(t *testing.T) {
 	t.Parallel()
 	clk := &stepClock{step: int64(10 * time.Millisecond)}
 	var n atomic.Int64
-	w := newWatcher(Config{Interval: 2 * time.Millisecond}, clk.now,
-		func() string { return string(rune('a' + n.Add(1)%26)) })
+	polled := make(chan struct{}, 1)
+	w := newWatcher(Config{Interval: 2 * time.Millisecond}, clk.now, func() string {
+		cur := n.Add(1)
+		if cur >= 3 {
+			select {
+			case polled <- struct{}{}:
+			default:
+			}
+		}
+		return string(rune('a' + cur%26))
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	w.Start(ctx)
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-polled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not poll multiple changes")
+	}
 	cancel()
 
 	done := make(chan struct{})
@@ -194,6 +207,7 @@ func TestWatcherCoalescesWithoutReader(t *testing.T) {
 
 // fingerprint is stable and discerns an address or prefix-length change.
 func TestFingerprint(t *testing.T) {
+	t.Parallel()
 	// The empty set is the empty fingerprint.
 	if got := fingerprint(nil); got != "" {
 		t.Fatalf("empty fingerprint = %q", got)
@@ -262,9 +276,16 @@ func TestSubscribeFanOut(t *testing.T) {
 	clk := &stepClock{step: int64(10 * time.Millisecond)}
 	var snap atomic.Value
 	snap.Store("a")
+	baselines := make(chan chan struct{}, 2)
 	swapSharedNew(t, func() *Watcher {
-		return newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
-			func() string { return snap.Load().(string) })
+		baselineTaken := make(chan struct{})
+		baselines <- baselineTaken
+		var once sync.Once
+		return newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now, func() string {
+			v := snap.Load().(string)
+			once.Do(func() { close(baselineTaken) })
+			return v
+		})
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -285,9 +306,13 @@ func TestSubscribeFanOut(t *testing.T) {
 		t.Fatalf("shared watcher = %v, refs = %d, want a watcher with %d refs", w, refs, n)
 	}
 
-	// Let the shared poll loop take its baseline fingerprint before moving it,
-	// so the flip below reads as a change.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until the shared poll loop has taken its baseline fingerprint before
+	// moving it, so the flip below reads as a change.
+	select {
+	case <-<-baselines:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared watcher never took its baseline fingerprint")
+	}
 	snap.Store("b")
 	for i, ch := range chans {
 		select {
@@ -319,9 +344,13 @@ func TestSubscribeFanOut(t *testing.T) {
 	// A later subscribe starts a fresh shared watcher that still delivers.
 	ch, unsub := Subscribe(ctx)
 	defer unsub()
-	// Let the new poll loop take its baseline fingerprint before moving it,
-	// so the flip below reads as a change.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until the new poll loop has taken its baseline fingerprint before
+	// moving it, so the flip below reads as a change.
+	select {
+	case <-<-baselines:
+	case <-time.After(2 * time.Second):
+		t.Fatal("restarted shared watcher never took its baseline fingerprint")
+	}
 	snap.Store("c")
 	select {
 	case <-ch:

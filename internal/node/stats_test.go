@@ -147,17 +147,10 @@ func TestDarwinStatsCacheNonBlockingAndTTL(t *testing.T) {
 	// Complete first refresh; wait for cache update.
 	release <- struct{}{}
 	<-done
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, time.Second, "post-refresh cache (42, 68)", func() bool {
 		cpu, mem = cache.get()
-		if cpu == 42 && mem == 68 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if cpu != 42 || mem != 68 {
-		t.Fatalf("post-refresh get() = (%d, %d), want (42, 68)", cpu, mem)
-	}
+		return cpu == 42 && mem == 68
+	})
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("fresh get() triggered extra sample: calls = %d", got)
 	}
@@ -180,17 +173,10 @@ func TestDarwinStatsCacheNonBlockingAndTTL(t *testing.T) {
 	release <- struct{}{}
 	<-done
 
-	deadline = time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
+	eventually(t, time.Second, "second refresh cache (15, 70)", func() bool {
 		cpu, mem = cache.get()
-		if cpu == 15 && mem == 70 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if cpu != 15 || mem != 70 {
-		t.Fatalf("second refresh get() = (%d, %d), want (15, 70)", cpu, mem)
-	}
+		return cpu == 15 && mem == 70
+	})
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("total sample calls = %d, want 2", got)
 	}

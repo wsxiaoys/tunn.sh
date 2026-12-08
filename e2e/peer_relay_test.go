@@ -108,16 +108,10 @@ func (m *directMesh) stopRoomNode(t *testing.T, rn *roomNode) {
 // waitNode polls until the named room node is (online==true) or gone.
 func (m *directMesh) waitNode(t *testing.T, name string, online bool) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		if _, ok := m.nodeNamed(name); ok == online {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("node %q online=%v not reached", name, online)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitCond(t, 20*time.Second, fmt.Sprintf("node %q online=%v", name, online), func() bool {
+		_, ok := m.nodeNamed(name)
+		return ok == online
+	})
 }
 
 func (m *directMesh) nodeNamed(name string) (tunnmesh.NodeInfo, bool) {
@@ -132,15 +126,25 @@ func (m *directMesh) nodeNamed(name string) (tunnmesh.NodeInfo, bool) {
 // waitCond polls until cond holds or the deadline fires.
 func waitCond(t *testing.T, d time.Duration, msg string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(d)
+	if cond() {
+		return
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	for {
-		if cond() {
-			return
-		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if cond() {
+				return
+			}
 			t.Fatalf("timed out waiting for %s", msg)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 

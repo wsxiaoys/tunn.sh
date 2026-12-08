@@ -78,6 +78,7 @@ func hasCall(calls [][]string, name string, args ...string) bool {
 
 // usageTo advertises `tunn web on` / `tunn web off` and nothing it should not.
 func TestUsageListsWeb(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	usageTo(&b)
 	out := b.String()
