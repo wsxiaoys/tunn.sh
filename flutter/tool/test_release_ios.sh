@@ -531,7 +531,7 @@ fi
 # shellcheck disable=SC2016 # $(TUNN_EXPORT_LDFLAGS) is the Xcode build-setting reference, not shell
 n_export_ldflags=$(grep -cF '"$(TUNN_EXPORT_LDFLAGS)"' "$pbxproj" || true)
 if [ "$n_export_ldflags" = 6 ]; then
-	ok 'all six Runner SDK/configuration link blocks reference "$(TUNN_EXPORT_LDFLAGS)"'
+	ok "all six Runner SDK/configuration link blocks reference \"\$(TUNN_EXPORT_LDFLAGS)\""
 else
 	bad "expected 6 \"\$(TUNN_EXPORT_LDFLAGS)\" entries in project.pbxproj, found $n_export_ldflags"
 fi
