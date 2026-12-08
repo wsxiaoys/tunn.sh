@@ -80,7 +80,7 @@ func TestConnectRespectsSetupPrefsAndCancel(t *testing.T) {
 	for _, want := range []string{
 		"ssh config   removed",
 		"agent skill  removed",
-		"auto-update  off",
+		"auto update  off",
 	} {
 		if !strings.Contains(errb.String(), want) {
 			t.Errorf("connect stderr missing %q:\n%s", want, errb.String())

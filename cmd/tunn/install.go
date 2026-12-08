@@ -148,7 +148,7 @@ func runInstall(args []string, stderr io.Writer) int {
 		"  binary       %s\n"+
 		"  ssh config   %s\n"+
 		"  agent skill  %s\n"+
-		"  auto-update  %s\n",
+		"  auto update  %s\n",
 		binStatus, sshStatus, skillStatus, autoStatus)
 	return 0
 }

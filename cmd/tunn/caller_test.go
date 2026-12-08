@@ -75,7 +75,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 		"✔ installed tunn",
 		"ssh config   ~/.ssh/config (Host *.tunn)",
 		"agent skill  ~/.agents/skills/tunn",
-		"auto-update  enabled",
+		"auto update  enabled",
 	} {
 		if !strings.Contains(errb.String(), want) {
 			t.Errorf("stderr missing %q:\n%s", want, errb.String())
@@ -112,7 +112,7 @@ func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	for _, want := range []string{
 		"ssh config   removed",
 		"agent skill  removed",
-		"auto-update  off",
+		"auto update  off",
 	} {
 		if !strings.Contains(errb.String(), want) {
 			t.Errorf("re-run stderr missing %q:\n%s", want, errb.String())

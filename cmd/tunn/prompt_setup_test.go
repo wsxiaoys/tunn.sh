@@ -84,7 +84,7 @@ func TestSetupModelViewClaudeNote(t *testing.T) {
 		"~/.ssh/config",
 		"agent skill",
 		"~/.agents/skills/tunn (+ ~/.claude)",
-		"auto-update",
+		"auto update",
 		"~/.cache/tunn.sh/tunn",
 		"↑/↓ move   space toggle   enter continue   ctrl+c cancel",
 	} {
