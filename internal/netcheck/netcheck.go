@@ -149,6 +149,9 @@ func classify(ctx context.Context, pc net.PacketConn, primary, secondary string,
 	}
 	r.NAT = res.V4.Class
 	r.STUNRTTMs = res.V4.RTT.Milliseconds()
+	if res.V4.RTT == 0 && res.V6RTT > 0 {
+		r.STUNRTTMs = res.V6RTT.Milliseconds()
+	}
 	if res.V4.Mapped.IsValid() {
 		r.External = res.V4.Mapped.String()
 		if ip := res.V4.Mapped.Addr(); ip.IsPrivate() || ip.IsLoopback() {

@@ -113,6 +113,10 @@ const (
 	// finishes on the caller connect path, so a blackholed IPv6 path never
 	// stalls IPv4 dials.
 	v6StunGrace = 150 * time.Millisecond
+	// v6CacheStunTimeout bounds the IPv6-only STUN probe on warm natcache hits
+	// where IPv4 STUN is skipped (natCacheSymmetric / natCacheBlocked), so a
+	// blackholed IPv6 network never waits the full stunGatherTimeout.
+	v6CacheStunTimeout = 250 * time.Millisecond
 	// punchSprayInterval paces the caller's punch probes at the node's WAN
 	// candidates while it tries to open its own NAT pinhole.
 	punchSprayInterval = 150 * time.Millisecond

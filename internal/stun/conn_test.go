@@ -722,4 +722,76 @@ func TestResolveDual(t *testing.T) {
 	if v4p2 == nil || v62 != nil {
 		t.Errorf("got v4p=%v v6=%v, want v4p non-nil and v6 nil", v4p2, v62)
 	}
+	if got := ResolveV6("192.0.2.10:3478", "[2001:db8::10]:3478"); got == nil || got.String() != "[2001:db8::10]:3478" {
+		t.Errorf("ResolveV6 = %v, want [2001:db8::10]:3478", got)
+	}
+}
+
+// TestDetectNATDualPreservesV6OnV4Deadline verifies that when IPv4 STUN hits
+// context.DeadlineExceeded while IPv6 STUN already succeeded, detectNATDual
+// preserves the learned IPv6 mapping and reports V4 as NATStunTimeout instead
+// of discarding V6 with a deadline error.
+func TestDetectNATDualPreservesV6OnV4Deadline(t *testing.T) {
+	t.Parallel()
+	srvCtx, srvCancel := context.WithCancel(t.Context())
+	defer srvCancel()
+
+	v4Primary := blackholeAddr(t)
+	v4Secondary := blackholeAddr(t)
+	v6Server := startServeV6(t, srvCtx)
+
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("listen dual-stack: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+
+	// Deadline (150ms) is much shorter than client timeout (500ms) * retries (3),
+	// so both IPv4 probes exit with context.DeadlineExceeded while IPv6 answers
+	// immediately on loopback.
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	c := client{timeout: 500 * time.Millisecond, retries: 3}
+	res, err := c.detectNATDual(ctx, pc, v4Primary, v4Secondary, v6Server, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("detectNATDual returned error %v, want nil with preserved V6", err)
+	}
+	if wantV6 := netip.AddrPortFrom(netip.MustParseAddr("::1"), port); res.V6 != wantV6 {
+		t.Errorf("V6 = %v, want %v", res.V6, wantV6)
+	}
+	if res.V4.Class != NATStunTimeout {
+		t.Errorf("V4.Class = %q, want %q", res.V4.Class, NATStunTimeout)
+	}
+}
+
+// TestDetectNATDualV6OnlyRespectsContextDeadline verifies that an IPv6-only
+// gather (v4Primary == nil, e.g. warm natCacheSymmetric hit) honors a context
+// deadline shorter than c.timeout rather than blocking for the full per-attempt
+// timeout on a blackholed IPv6 path.
+func TestDetectNATDualV6OnlyRespectsContextDeadline(t *testing.T) {
+	t.Parallel()
+	sink, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("ipv6 loopback unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = sink.Close() })
+	v6Blackhole := sink.LocalAddr().(*net.UDPAddr)
+
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		t.Fatalf("listen dual-stack: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	c := client{timeout: 500 * time.Millisecond, retries: 3}
+	_, _ = c.detectNATDual(ctx, pc, nil, nil, v6Blackhole, 0)
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("detectNATDual(v6-only) took %v, want ~100ms (ctx deadline, not 500ms c.timeout)", elapsed)
+	}
 }

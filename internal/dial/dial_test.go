@@ -305,7 +305,7 @@ func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
 	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
 
 	// A private address that cannot share a subnet with any real interface.
-	p := peer{cands: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}}}
+	p := peer{cands: []proto.Candidate{{Type: "host", Host: "fd00:db8::1", Port: 9}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
