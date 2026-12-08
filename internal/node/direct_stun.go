@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
@@ -168,36 +169,14 @@ func (d *directLink) networkChanged(ctx context.Context) {
 	d.refreshStatus()
 }
 
-// resolveStunPair resolves the node's primary and secondary STUN UDP addresses
-// concurrently, so a slow lookup for one does not serialize the other. primary
-// must resolve; secondary is nil when it is unset, "off", or unresolvable.
-func resolveStunPair(primary, secondary string) (paddr, saddr *net.UDPAddr, err error) {
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		paddr, err = net.ResolveUDPAddr("udp", primary)
-	}()
-	if secondary != "" && secondary != "off" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			saddr, _ = net.ResolveUDPAddr("udp", secondary)
-		}()
-	}
-	wg.Wait()
-	if err != nil {
-		return nil, nil, err
-	}
-	return paddr, saddr, nil
-}
-
-// refreshStun re-learns the node's srflx mapping and symmetric-NAT verdict and,
-// when the srflx candidate changed, pushes a candidates refresh. On a
-// symmetric NAT the srflx is dropped (advertise host only), and the caller
-// skips WAN punching at no cost.
+// refreshStun re-learns the node's IPv4 srflx mapping, IPv4 symmetric-NAT
+// verdict, and (when a global IPv6 address is present locally) IPv6 srflx
+// mapping, pushing a candidates refresh whenever any of them changed. On an
+// IPv4 symmetric NAT the IPv4 srflx is dropped, while any learned IPv6 srflx
+// is kept.
 func (d *directLink) refreshStun(ctx context.Context, initial bool) {
-	paddr, secondary, err := resolveStunPair(d.stun.Primary, d.stun.Secondary)
+	wantV6 := netiface.HasPublicIPv6(netiface.List())
+	v4p, v4s, v6s, err := stun.ResolveDual(d.stun.Primary, d.stun.Secondary, wantV6)
 	if err != nil {
 		if initial {
 			fmt.Fprintf(d.log, "tunn.sh: stun: %v (srflx disabled)\n", err)
@@ -206,12 +185,18 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
-	res, err := stun.DetectNAT(rctx, d.stunPC, paddr, secondary)
+	res, err := stun.DetectNATDual(rctx, d.stunPC, v4p, v4s, v6s, 0)
 	if err != nil {
 		return
 	}
-	changed := d.setNAT(res.Class)
-	if d.setSrflx(srflxCandidate(res.Mapped, res.Class == stun.NATSymmetric)) {
+	changed := false
+	if res.V4.Class != "" && d.setNAT(res.V4.Class) {
+		changed = true
+	}
+	if d.setSrflx(srflxCandidate(res.V4.Mapped, res.V4.Class == stun.NATSymmetric)) {
+		changed = true
+	}
+	if d.setSrflx6(srflxCandidate(res.V6, false)) {
 		changed = true
 	}
 	if changed {
@@ -226,11 +211,11 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 // globally-routable public address. Pure, so the policy is unit-testable
 // without a live STUN server.
 func srflxCandidate(mapped netip.AddrPort, symmetric bool) *proto.Candidate {
-	if symmetric {
+	if symmetric || !mapped.IsValid() {
 		return nil
 	}
-	ip := mapped.Addr()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+	ip := mapped.Addr().Unmap()
+	if !netiface.IsPublic(ip) {
 		return nil
 	}
 	return &proto.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}

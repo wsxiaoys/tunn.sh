@@ -79,7 +79,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	wan := wanPunchCandidates(p.cands)
 	wanUsable := p.wan && len(wan) > 0
 	if peerRelay {
-		prCands = r.callerCandidates(r.srflx)
+		prCands = r.callerCandidates(r.srflx, r.srflx6)
 	}
 
 	// Fire the peer-relay signaling NOW, before the LAN head start and the WAN

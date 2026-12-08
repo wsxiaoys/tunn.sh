@@ -536,3 +536,210 @@ func classifySingleFailure(err error) (NATResult, error) {
 	}
 	return NATResult{Class: class}, nil
 }
+
+// ResolveDual resolves STUN server addresses by address family concurrently:
+// v4Primary and (when configured) v4Secondary over "udp4", and — only when
+// wantV6 is true — v6Server over "udp6" (trying primary first and falling back
+// to secondary when primary has no AAAA record). Returns an error only when
+// neither v4Primary nor v6Server resolves.
+func ResolveDual(primary, secondary string, wantV6 bool) (v4Primary, v4Secondary, v6Server *net.UDPAddr, err error) {
+	hasSec := secondary != "" && secondary != "off"
+	var (
+		wg   sync.WaitGroup
+		err4 error
+		err6 error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		v4Primary, err4 = net.ResolveUDPAddr("udp4", primary)
+	}()
+	if hasSec {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v4Secondary, _ = net.ResolveUDPAddr("udp4", secondary)
+		}()
+	}
+	if wantV6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v6Server, err6 = net.ResolveUDPAddr("udp6", primary)
+			if v6Server == nil && hasSec {
+				v6Server, err6 = net.ResolveUDPAddr("udp6", secondary)
+			}
+		}()
+	}
+	wg.Wait()
+	if v4Primary == nil && v6Server == nil {
+		if err4 != nil {
+			return nil, nil, nil, err4
+		}
+		return nil, nil, nil, err6
+	}
+	return v4Primary, v4Secondary, v6Server, nil
+}
+
+// DualNATResult is the outcome of DetectNATDual: the IPv4 NAT classification
+// and mapping (V4), plus the IPv6 server-reflexive mapping and RTT (V6, V6RTT)
+// when an IPv6 STUN server was queried and answered.
+type DualNATResult struct {
+	V4    NATResult
+	V6    netip.AddrPort
+	V6RTT time.Duration
+}
+
+// DetectNATDual runs IPv4 dual-STUN (v4Primary + optional v4Secondary) and
+// optional IPv6 STUN (v6Server) concurrently over the same dual-stack socket pc
+// using a single TransactionID-demultiplexed stunReader.
+//
+// When v6Server is nil, it behaves identically to DetectNAT for IPv4 only.
+// When v4Primary is nil and v6Server is non-nil, it runs IPv6 STUN only.
+// When v6Grace > 0 and both IPv4 and IPv6 are queried, once IPv4 settles, any
+// still-pending IPv6 query is bounded to at most v6Grace more time so a
+// blackholed IPv6 path never stalls IPv4 dials.
+func DetectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4Secondary, v6Server *net.UDPAddr, v6Grace time.Duration) (DualNATResult, error) {
+	return defaultClient.detectNATDual(ctx, pc, v4Primary, v4Secondary, v6Server, v6Grace)
+}
+
+func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4Secondary, v6Server *net.UDPAddr, v6Grace time.Duration) (DualNATResult, error) {
+	if v6Server == nil {
+		if v4Primary == nil {
+			return DualNATResult{}, nil
+		}
+		v4, err := c.detectNAT(ctx, pc, v4Primary, v4Secondary)
+		return DualNATResult{V4: v4}, err
+	}
+	if v4Primary == nil {
+		mapped, rtt, err := c.bindRTT(ctx, pc, v6Server)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return DualNATResult{}, err
+			}
+			return DualNATResult{}, nil
+		}
+		return DualNATResult{V6: mapped, V6RTT: rtt}, nil
+	}
+
+	hasSecondary := v4Secondary != nil && v4Secondary.String() != v4Primary.String()
+	ptx, err := NewTransactionID()
+	if err != nil {
+		return DualNATResult{}, err
+	}
+	v6tx, err := NewTransactionID()
+	if err != nil {
+		return DualNATResult{}, err
+	}
+	preplies := make(chan []byte, 1)
+	v6replies := make(chan []byte, 1)
+	routes := map[[12]byte]chan []byte{
+		ptx:  preplies,
+		v6tx: v6replies,
+	}
+	var stx [12]byte
+	var sreplies chan []byte
+	if hasSecondary {
+		stx, err = NewTransactionID()
+		if err != nil {
+			return DualNATResult{}, err
+		}
+		sreplies = make(chan []byte, 1)
+		routes[stx] = sreplies
+	}
+
+	rd := &stunReader{
+		pc:     pc,
+		routes: routes,
+		done:   make(chan struct{}),
+	}
+	go rd.run()
+
+	var (
+		v4WG   sync.WaitGroup
+		first  bindOutcome
+		second bindOutcome
+	)
+	v4WG.Add(1)
+	go func() { defer v4WG.Done(); first = c.bindOne(ctx, pc, v4Primary, ptx, preplies) }()
+	if hasSecondary {
+		v4WG.Add(1)
+		go func() { defer v4WG.Done(); second = c.bindOne(ctx, pc, v4Secondary, stx, sreplies) }()
+	}
+
+	v6Ctx, v6Cancel := context.WithCancel(ctx)
+	defer v6Cancel()
+	v6Ch := make(chan bindOutcome, 1)
+	go func() {
+		v6Ch <- c.bindOne(v6Ctx, pc, v6Server, v6tx, v6replies)
+	}()
+
+	v4WG.Wait()
+
+	var v6Res bindOutcome
+	if v6Grace > 0 {
+		timer := time.NewTimer(v6Grace)
+		select {
+		case v6Res = <-v6Ch:
+			timer.Stop()
+		case <-timer.C:
+			v6Cancel()
+			v6Res = <-v6Ch
+		case <-ctx.Done():
+			timer.Stop()
+			v6Cancel()
+			v6Res = <-v6Ch
+		}
+	} else {
+		v6Res = <-v6Ch
+	}
+
+	rd.stop.Store(true)
+	<-rd.done
+	_ = pc.SetReadDeadline(time.Time{})
+
+	var out DualNATResult
+	if v6Res.err == nil && v6Res.mapped.IsValid() {
+		out.V6 = v6Res.mapped
+		out.V6RTT = v6Res.rtt
+	}
+
+	if !hasSecondary {
+		if first.err != nil {
+			v4, err := classifySingleFailure(first.err)
+			if err != nil {
+				return DualNATResult{}, err
+			}
+			out.V4 = v4
+			return out, nil
+		}
+		out.V4 = NATResult{Class: NATUnknown, Mapped: first.mapped, RTT: first.rtt}
+		return out, nil
+	}
+
+	switch {
+	case first.err == nil && second.err == nil:
+		class := NATSymmetric
+		if first.mapped == second.mapped {
+			class = NATCone
+		}
+		out.V4 = NATResult{Class: class, Mapped: first.mapped, RTT: first.rtt}
+	case first.err == nil:
+		out.V4 = NATResult{Class: NATUnknown, Mapped: first.mapped, RTT: first.rtt}
+	case second.err == nil:
+		out.V4 = NATResult{Class: NATUnknown, Mapped: second.mapped, RTT: second.rtt}
+	default:
+		if errors.Is(first.err, context.Canceled) || errors.Is(first.err, context.DeadlineExceeded) {
+			return DualNATResult{}, first.err
+		}
+		if errors.Is(second.err, context.Canceled) || errors.Is(second.err, context.DeadlineExceeded) {
+			return DualNATResult{}, second.err
+		}
+		class := NATStunTimeout
+		if errors.Is(first.err, ErrWrite) || errors.Is(second.err, ErrWrite) {
+			class = NATUDPBlocked
+		}
+		out.V4 = NATResult{Class: class}
+	}
+	return out, nil
+}

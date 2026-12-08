@@ -112,6 +112,27 @@ func TestIsPublic(t *testing.T) {
 	}
 }
 
+func TestHasPublicIPv6(t *testing.T) {
+	t.Parallel()
+	if HasPublicIPv6(nil) {
+		t.Error("HasPublicIPv6(nil) = true, want false")
+	}
+	v4AndULA := []Addr{
+		{IP: addr(t, "192.168.1.20")},
+		{IP: addr(t, "203.0.113.5")},
+		{IP: addr(t, "fd00::1")},
+		{IP: addr(t, "fe80::1")},
+		{IP: addr(t, "::ffff:203.0.113.5")},
+	}
+	if HasPublicIPv6(v4AndULA) {
+		t.Error("HasPublicIPv6(v4 + ULA + link-local + 4-in-6) = true, want false")
+	}
+	withGlobalV6 := append(v4AndULA, Addr{IP: addr(t, "2001:db8::1")})
+	if !HasPublicIPv6(withGlobalV6) {
+		t.Error("HasPublicIPv6(with 2001:db8::1) = false, want true")
+	}
+}
+
 // build keeps docker0/veth (deprioritized but reported) and drops down
 // interfaces and unusable addresses; the default-route interface sorts first.
 func TestBuildFilteringAndPriority(t *testing.T) {

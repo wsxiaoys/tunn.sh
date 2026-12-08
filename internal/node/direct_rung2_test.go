@@ -516,6 +516,44 @@ func TestSrflxCandidate(t *testing.T) {
 	if c == nil || c.Type != "srflx" || c.Host != "203.0.113.7" || c.Port != 40000 {
 		t.Errorf("public mapping = %+v, want srflx 203.0.113.7:40000", c)
 	}
+	v6 := netip.MustParseAddrPort("[2001:db8::7]:40000")
+	c6 := srflxCandidate(v6, false)
+	if c6 == nil || c6.Type != "srflx" || c6.Host != "2001:db8::7" || c6.Port != 40000 {
+		t.Errorf("public IPv6 mapping = %+v, want srflx 2001:db8::7:40000", c6)
+	}
+	ula := netip.MustParseAddrPort("[fd00::1]:40000")
+	if c := srflxCandidate(ula, false); c != nil {
+		t.Errorf("ULA IPv6 mapping must be omitted, got %+v", c)
+	}
+}
+
+func TestBuildCandidatesDedupsSrflx6(t *testing.T) {
+	t.Parallel()
+	addrs := []netiface.Addr{
+		{IP: netip.MustParseAddr("192.168.1.20")},
+		{IP: netip.MustParseAddr("2001:db8::20")},
+		{IP: netip.MustParseAddr("2001:db8::21")},
+	}
+	srflx4 := &proto.Candidate{Type: "srflx", Host: "203.0.113.20", Port: 41000}
+	srflx6 := &proto.Candidate{Type: "srflx", Host: "2001:db8::20", Port: 55000}
+
+	got := buildCandidates(addrs, 55000, srflx4, srflx6)
+	// 2001:db8::20:55000 matches srflx6 so it must be emitted once as srflx,
+	// not duplicated as host.
+	want := []proto.Candidate{
+		{Type: "host", Host: "192.168.1.20", Port: 55000},
+		{Type: "host", Host: "2001:db8::21", Port: 55000},
+		*srflx4,
+		*srflx6,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("buildCandidates = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("buildCandidates[%d] = %+v, want %+v (all=%+v)", i, got[i], want[i], got)
+		}
+	}
 }
 
 // A non-QUIC datagram is told apart by leading bytes: a STUN message goes to

@@ -95,6 +95,8 @@ type PingConfig struct {
 	Transport RelayTransport
 	// newSocket overrides the caller's UDP socket (a test seam).
 	newSocket func() (net.PacketConn, error)
+	// hasPublicV6 overrides netiface.HasPublicIPv6(netiface.List()) (a test seam).
+	hasPublicV6 func() bool
 }
 
 // RouteResult is one route's outcome.
@@ -178,6 +180,7 @@ type pinger struct {
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
 	waiter punchWaiter
+	srflx6 *proto.Candidate
 	closed chan struct{}
 	logMu  sync.Mutex
 }
@@ -212,7 +215,9 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 	stunStart := time.Now()
 	go func() {
 		defer wg.Done()
-		class, srflx = p.gatherNAT(ctx)
+		var s6 *proto.Candidate
+		class, srflx, s6 = p.gatherNAT(ctx)
+		p.srflx6 = s6
 		p.dbg("stun: gathered in %s (nat=%s)", time.Since(stunStart).Round(time.Millisecond), class)
 	}()
 	resolveStart := time.Now()

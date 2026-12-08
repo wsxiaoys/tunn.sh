@@ -199,9 +199,10 @@ type directLink struct {
 	relayTicketMu sync.Mutex
 	relayTickets  map[string]*relaySessionCache
 
-	mu    sync.Mutex
-	srflx *proto.Candidate // nil when absent or symmetric NAT
-	nat   string           // NAT classification (internal/stun taxonomy); "" until the first gather
+	mu     sync.Mutex
+	srflx  *proto.Candidate // IPv4 srflx; nil when absent or symmetric NAT
+	srflx6 *proto.Candidate // IPv6 srflx; nil when absent
+	nat    string           // NAT classification (internal/stun taxonomy); "" until the first gather
 
 	ctrlMu         sync.Mutex
 	ctrl           *proto.Conn // active control stream, for a live candidates refresh
@@ -296,15 +297,30 @@ func (d *directLink) candidates() []proto.Candidate {
 		}
 	}
 	addrs := netiface.List()
-	out := make([]proto.Candidate, 0, len(addrs)+1)
-	for _, a := range addrs {
-		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: d.port})
-	}
 	d.mu.Lock()
-	s := d.srflx
+	s4 := d.srflx
+	s6 := d.srflx6
 	d.mu.Unlock()
-	if s != nil {
-		out = append(out, *s)
+	return buildCandidates(addrs, d.port, s4, s6)
+}
+
+// buildCandidates merges local host addresses with optional IPv4 and IPv6
+// server-reflexive mappings. When srflx6 matches a local host IPv6 (Host, Port),
+// that endpoint is emitted once as srflx (STUN-verified) instead of duplicated.
+func buildCandidates(addrs []netiface.Addr, port int, srflx4, srflx6 *proto.Candidate) []proto.Candidate {
+	out := make([]proto.Candidate, 0, len(addrs)+2)
+	for _, a := range addrs {
+		h := a.IP.Unmap().String()
+		if srflx6 != nil && srflx6.Host == h && srflx6.Port == port {
+			continue
+		}
+		out = append(out, proto.Candidate{Type: "host", Host: h, Port: port})
+	}
+	if srflx4 != nil {
+		out = append(out, *srflx4)
+	}
+	if srflx6 != nil {
+		out = append(out, *srflx6)
 	}
 	return out
 }
@@ -382,7 +398,7 @@ func (d *directLink) setNAT(class string) bool {
 	return true
 }
 
-// setSrflx records the srflx candidate (nil for none/symmetric) and reports
+// setSrflx records the IPv4 srflx candidate (nil for none/symmetric) and reports
 // whether it changed.
 func (d *directLink) setSrflx(c *proto.Candidate) bool {
 	d.mu.Lock()
@@ -394,6 +410,20 @@ func (d *directLink) setSrflx(c *proto.Candidate) bool {
 		return false
 	}
 	d.srflx = c
+	return true
+}
+
+// setSrflx6 records the IPv6 srflx candidate and reports whether it changed.
+func (d *directLink) setSrflx6(c *proto.Candidate) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case d.srflx6 == nil && c == nil:
+		return false
+	case d.srflx6 != nil && c != nil && *d.srflx6 == *c:
+		return false
+	}
+	d.srflx6 = c
 	return true
 }
 

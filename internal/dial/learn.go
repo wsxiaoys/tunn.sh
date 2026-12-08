@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -343,16 +343,17 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	cache := r.peerCache()
 	key := r.peerCacheKey()
 
-	// Gather the caller's own NAT mapping up front so it overlaps the warm race
-	// and the relay punch below.
+	// Gather the caller's own NAT mappings (IPv4 + optional IPv6) up front so
+	// they overlap the warm race and the relay punch below.
 	type natRes struct {
 		srflx     *proto.Candidate
+		srflx6    *proto.Candidate
 		symmetric bool
 	}
 	natCh := make(chan natRes, 1)
 	go func() {
-		s, sym := r.gatherStun(ctx)
-		natCh <- natRes{srflx: s, symmetric: sym}
+		s4, s6, sym := r.gatherStunDual(ctx)
+		natCh <- natRes{srflx: s4, srflx6: s6, symmetric: sym}
 	}()
 
 	// Warm LAN start (ticket-only): cached host candidates + a pinned host key +
@@ -412,8 +413,9 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 		return peer{}, err
 	}
 	nat := <-natCh
-	srflx, symmetric := nat.srflx, nat.symmetric
+	srflx, srflx6, symmetric := nat.srflx, nat.srflx6, nat.symmetric
 	r.srflx = srflx
+	r.srflx6 = srflx6
 
 	// Cold early-punch hint. Usable when it names candidates we can dial early:
 	// host candidates (reachable on our own link regardless of our own srflx) or,
@@ -464,7 +466,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	// pre-empt the relay round trip.
 	ech := make(chan punchResult, 1)
 	go func() {
-		resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx)})
+		resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx, srflx6)})
 		ech <- punchResult{resp: resp, err: err}
 	}()
 
@@ -587,43 +589,33 @@ type punchResult struct {
 	err  error
 }
 
-// resolveUDPPair resolves the primary and secondary STUN UDP addresses
-// concurrently, so a slow lookup for one does not serialize the other. primary
-// must resolve; the returned secondary is nil when secondary is disabled
-// ("off"/empty) or fails to resolve — an absent second server must not block
-// the gather.
-func resolveUDPPair(primary, secondary string) (paddr, saddr *net.UDPAddr, err error) {
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		paddr, err = net.ResolveUDPAddr("udp", primary)
-	}()
-	if !disabledStun(secondary) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			saddr, _ = net.ResolveUDPAddr("udp", secondary)
-		}()
+func (r *runner) hasPublicIPv6() bool {
+	if r.cfg.hasPublicV6 != nil {
+		return r.cfg.hasPublicV6()
 	}
-	wg.Wait()
-	if err != nil {
-		return nil, nil, err
-	}
-	return paddr, saddr, nil
+	return netiface.HasPublicIPv6(netiface.List())
 }
 
-// gatherStun learns the caller's server-reflexive mapping and whether its NAT
-// is symmetric. A disabled or failing STUN returns (nil, false): the caller
-// still punches for a LAN link, it just offers no WAN candidate.
+// gatherStun learns the caller's IPv4 server-reflexive mapping and whether its
+// IPv4 NAT is symmetric. Kept as a convenience wrapper over gatherStunDual for
+// tests that only inspect IPv4 classification.
+func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
+	s4, _, sym := r.gatherStunDual(ctx)
+	return s4, sym
+}
+
+// gatherStunDual learns the caller's IPv4 server-reflexive mapping, IPv6
+// server-reflexive mapping (when the host has a local global IPv6 address),
+// and whether its IPv4 NAT is symmetric. A disabled or failing STUN returns
+// (nil, nil, false): the caller still punches for a LAN link.
 //
 // It consults the interface-fingerprinted short-TTL NAT cache first (see
 // natcache.go): a repeat dial on the same network skips the dual-STUN wait that
 // a blocked or throttled secondary server would otherwise cost every time.
-func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
+func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.Candidate, bool) {
 	primary := r.stunServer(r.cfg.StunPrimary, "TUNN_STUN")
 	if disabledStun(primary) {
-		return nil, false
+		return nil, nil, false
 	}
 	secondary := r.stunServer(r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
 
@@ -648,22 +640,51 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 		cached, hit = cache.get(key, time.Now())
 	}
 
-	var paddr, saddr *net.UDPAddr
+	wantV6 := r.hasPublicIPv6()
+	stunPC := r.currentStunPC()
+
+	var paddr, saddr, v6addr *net.UDPAddr
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
-			return nil, true
+			if !wantV6 || stunPC == nil {
+				return nil, nil, true
+			}
+			_, _, v6addr, _ = stun.ResolveDual(primary, secondary, true)
+			if v6addr == nil {
+				return nil, nil, true
+			}
+			sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
+			defer cancel()
+			res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
+			if err != nil {
+				return nil, nil, true
+			}
+			return nil, v6Candidate(res.V6), true
 		case natCacheBlocked:
-			return nil, false
+			if !wantV6 || stunPC == nil {
+				return nil, nil, false
+			}
+			_, _, v6addr, _ = stun.ResolveDual(primary, secondary, true)
+			if v6addr == nil {
+				return nil, nil, false
+			}
+			sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
+			defer cancel()
+			res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
+			if err != nil {
+				return nil, nil, false
+			}
+			return nil, v6Candidate(res.V6), false
 		case natCacheCone, natCachePrimaryOnly:
 			// Query the primary only, which still yields the new socket's fresh
 			// srflx port, while the secondary — the one that stalled or timed
 			// out — is skipped instead of stalling the gather. Resolve only the
 			// primary: the secondary's DNS is never consulted.
 			var err error
-			paddr, err = net.ResolveUDPAddr("udp", primary)
+			paddr, _, v6addr, err = stun.ResolveDual(primary, "", wantV6)
 			if err != nil {
-				return nil, false
+				return nil, nil, false
 			}
 		default:
 			// An unknown class (never served by get) is treated as a miss.
@@ -672,26 +693,38 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 	}
 	if !hit {
 		var err error
-		paddr, saddr, err = resolveUDPPair(primary, secondary)
+		paddr, saddr, v6addr, err = stun.ResolveDual(primary, secondary, wantV6)
 		if err != nil {
-			return nil, false
+			return nil, nil, false
 		}
 	}
-	stunPC := r.currentStunPC()
 	if stunPC == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
 	defer cancel()
-	res, err := stun.DetectNAT(sctx, stunPC, paddr, saddr)
+	res, err := stun.DetectNATDual(sctx, stunPC, paddr, saddr, v6addr, v6StunGrace)
 	if err != nil {
 		// Only a canceled or expired context reaches here: no verdict to cache.
-		return nil, false
+		return nil, nil, false
 	}
-	if cache != nil {
-		cacheClass(cache, key, res.Class, hit, cached)
+	if cache != nil && res.V4.Class != "" {
+		cacheClass(cache, key, res.V4.Class, hit, cached)
 	}
-	return natCandidate(res), res.Class == stun.NATSymmetric
+	return natCandidate(res.V4), v6Candidate(res.V6), res.V4.Class == stun.NATSymmetric
+}
+
+// v6Candidate turns an IPv6 STUN mapping into a caller srflx candidate, or nil
+// when the mapping is invalid or not a globally routable IPv6 address.
+func v6Candidate(mapped netip.AddrPort) *proto.Candidate {
+	if !mapped.IsValid() {
+		return nil
+	}
+	ip := mapped.Addr().Unmap()
+	if !ip.Is6() || !netiface.IsPublic(ip) {
+		return nil
+	}
+	return &proto.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
 }
 
 // natCandidate turns a NAT verdict into the srflx candidate the caller offers
@@ -738,9 +771,10 @@ func (r *runner) stunServer(explicit, env string) string {
 func disabledStun(s string) bool { return s == "" || s == "off" }
 
 // callerCandidates is the set of candidates the caller sends the node so it can
-// spray its probes back: the caller's srflx (when known) and its host
-// addresses, all on the shared socket's port.
-func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
+// spray its probes back: the caller's srflx mappings (IPv4 and IPv6, when
+// known) and its host addresses, all on the shared socket's port, deduplicated
+// by (Host, Port) with srflx preferred over host.
+func (r *runner) callerCandidates(srflx, srflx6 *proto.Candidate) []proto.Candidate {
 	port := 0
 	if pc := r.currentPC(); pc != nil {
 		if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok {
@@ -751,10 +785,13 @@ func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 	if srflx != nil {
 		out = append(out, *srflx)
 	}
+	if srflx6 != nil {
+		out = append(out, *srflx6)
+	}
 	for _, a := range netiface.List() {
 		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
 	}
-	return out
+	return dedupeCandidates(out)
 }
 
 // ── race ────────────────────────────────────────────────────────────────────
