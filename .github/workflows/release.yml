@@ -1,10 +1,10 @@
-name: clients
+name: release
 
-# Rolling `latest` release of the tunn client binaries. Builds and signs the
-# macOS client on every push to master and republishes the release tagged
-# `latest`, so a client install always fetches the newest signed build. The
-# `tunn.sh` server binary and the container image are NOT built here — they
-# ride in the server image.
+# Rolling releases off master. The `build` job builds and signs the dist/
+# binaries ONCE; two consumers take that same artifact — a `latest` GitHub
+# Release carrying the tunn clients, and the container image pushed to GHCR as
+# `:latest`. The image packages the built binaries (the Dockerfile is
+# package-only); it does not rebuild them.
 on:
   push:
     branches: [master]
@@ -18,14 +18,15 @@ on:
 
 permissions:
   contents: write # roll the `latest` tag and update its release
+  packages: write # push the image to GHCR
 
 concurrency:
-  group: clients-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: build + sign tunn, publish latest
+  build:
+    name: build + sign dist
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -38,13 +39,13 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: build the tunn clients
-        run: make dist-clients
+      - name: build the release binaries
+        run: make dist
 
       # rcodesign runs on Linux, so no macOS runner is needed. The signing
       # certificate lives only in repo secrets and is written to $RUNNER_TEMP;
       # the script honestly no-ops when CODESIGN_P12 is unset, so assert the
-      # secrets are present and fail loudly instead of publishing ad-hoc.
+      # secrets are present and fail loudly instead of shipping ad-hoc.
       - name: sign the darwin client
         env:
           CODESIGN_P12_BASE64: ${{ secrets.CODESIGN_P12_BASE64 }}
@@ -79,15 +80,40 @@ jobs:
           echo "$info" | grep -q 'identifier: sh.tunn.client'
           echo "$info" | grep -qE 'signature_verifies: true'
 
-      - name: refresh SHA256SUMS (the darwin bytes changed)
+      # sign-clients.sh refreshed dist/SHA256SUMS (all eight binaries were
+      # present). This exact dist/ is what both consumers below take.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          retention-days: 7
+
+  clients:
+    name: publish rolling `latest` (clients)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      # The release carries the five clients, not the server, so pin a checksum
+      # file over exactly those assets instead of the eight-binary one.
+      - name: checksum the client binaries
         run: |
           cd dist
           sha256sum tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 \
             tunn-windows-amd64.exe tunn-windows-arm64.exe > SHA256SUMS
           cat SHA256SUMS
 
-      # `latest` is a moving tag, so move it to this commit and update the
-      # release in place rather than creating a new one each push.
+      # `latest` is a moving tag: move it to this commit and update the release
+      # in place rather than creating a new one each push.
       - name: publish the rolling `latest` release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -107,3 +133,39 @@ jobs:
               --notes "Rolling tunn client build from master." \
               --latest $files
           fi
+
+  image:
+    name: build + push image (ghcr :latest)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # The Dockerfile is package-only: it COPYs dist/ and ships whatever
+      # signature the darwin client already carries from the build job.
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
