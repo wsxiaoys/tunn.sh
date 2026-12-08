@@ -11,101 +11,77 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 
-/// A subtle muted pill tag showing a node's name, used in Inbox and Room agent
-/// row subtitles instead of middot or slash separators.
-class NodeTagChip extends StatelessWidget {
-  const NodeTagChip({required this.name, this.onCard = false, super.key});
-
-  final String name;
-
-  /// Whether the chip sits inside a card (`surfaceContainerHighest`) rather
-  /// than directly on the canvas backdrop.
-  final bool onCard;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final background = onCard
-        ? Color.alphaBlend(
-            scheme.onSurface.withValues(alpha: 0.08),
-            scheme.surfaceContainerHigh,
-          )
-        : scheme.surfaceContainerHighest;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(
-          color: scheme.outlineVariant.withValues(alpha: 0.7),
-          width: 0.5,
-        ),
-      ),
-      child: Text(
-        name,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.labelSmall?.copyWith(
-          color: scheme.onSurfaceVariant,
-          fontWeight: FontWeight.w500,
-          letterSpacing: 0.1,
-        ),
-      ),
-    );
-  }
-}
-
-/// Renders an optional workspace label followed by a subtle [NodeTagChip]
-/// without middot or slash separators. When [workspace] is empty, renders only
-/// the [NodeTagChip].
-class WorkspaceNodeTag extends StatelessWidget {
-  const WorkspaceNodeTag({
+/// Renders an inline SSH-colon `host:location` label (`workstation-a:~/P/tunn.sh`)
+/// with a slightly higher-contrast host prefix and single-line ellipsis.
+///
+/// When [location] is empty, renders only [nodeName]; when [nodeName] is empty,
+/// renders only [location].
+class AgentLocationText extends StatelessWidget {
+  const AgentLocationText({
     required this.nodeName,
-    this.workspace = '',
-    this.onCard = false,
-    this.workspaceStyle,
+    this.location = '',
+    this.style,
     super.key,
   });
 
   final String nodeName;
-  final String workspace;
-  final bool onCard;
-  final TextStyle? workspaceStyle;
+  final String location;
+  final TextStyle? style;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final chip = NodeTagChip(name: nodeName, onCard: onCard);
-    if (workspace.isEmpty) {
-      return Align(alignment: Alignment.centerLeft, child: chip);
+    final baseStyle =
+        style ??
+        theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant);
+    final hostStyle = baseStyle?.copyWith(
+      color: scheme.onSurface.withValues(alpha: 0.72),
+      fontWeight: FontWeight.w500,
+    );
+    final colonStyle = baseStyle?.copyWith(
+      color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+    );
+
+    final trimmedNode = nodeName.trim();
+    final trimmedLocation = location.trim();
+    if (trimmedNode.isEmpty && trimmedLocation.isEmpty) {
+      return const SizedBox.shrink();
     }
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Flexible(
-          child: Text(
-            workspace,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style:
-                workspaceStyle ??
-                theme.textTheme.bodySmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-          ),
-        ),
-        const SizedBox(width: 6),
-        Flexible(child: chip),
-      ],
+    if (trimmedLocation.isEmpty) {
+      return Text(
+        trimmedNode,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: hostStyle,
+      );
+    }
+    if (trimmedNode.isEmpty) {
+      return Text(
+        trimmedLocation,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: baseStyle,
+      );
+    }
+    return Text.rich(
+      TextSpan(
+        style: baseStyle,
+        children: [
+          TextSpan(text: trimmedNode, style: hostStyle),
+          TextSpan(text: ':', style: colonStyle),
+          TextSpan(text: trimmedLocation),
+        ],
+      ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
     );
   }
 }
 
-/// Bounds a status pill / accessory inside `TunnListRow`'s non-flexible
-/// accessory slot so narrow viewports (e.g. 320pt) scale it down instead of
-/// overflowing or squeezing the title/subtitle to zero width.
+/// Bounds a status pill / accessory inside a non-flexible accessory slot so
+/// narrow viewports (e.g. 320pt) scale it down instead of overflowing or
+/// squeezing the title/subtitle to zero width.
 Widget fittedAccessory(BuildContext context, Widget child) {
   final maxWidth = (MediaQuery.sizeOf(context).width * 0.42).clamp(96.0, 220.0);
   return ConstrainedBox(
@@ -118,17 +94,18 @@ Widget fittedAccessory(BuildContext context, Widget child) {
   );
 }
 
-/// Shared list row for an agent across Inbox and Room's Agents section.
+/// Shared list row for an agent in Room's Agents section.
 ///
-/// Uses the unified 4-slot layout:
+/// Uses the unified row grammar:
 /// 1. Leading: harness icon (or status dot when `app` is unknown) in a
-///    status-tinted [TunnIconWell].
+///    [TunnIconWell], tinted only for urgent (`blocked` / `error`) states.
 /// 2. Primary line: resolved title (or promoted status `msg` when title is
-///    generic/redundant with `app`).
-/// 3. Subtitle: optional secondary `msg` (when an explicit title occupies line
-///    1) above a [WorkspaceNodeTag] showing location + node chip.
-/// 4. Accessory: structured status pill (with optional working progress %) and
-///    compact elapsed time.
+///    generic/redundant with `app`) with optional relative elapsed time.
+/// 3. Optional secondary `msg` when an explicit title occupies line 1.
+/// 4. Bottom row: plain SSH-colon [AgentLocationText] on the left and a
+///    state-appropriate trailing indicator on the right (compact chromatic pill
+///    for `blocked` / `error`, mint dot for `done`, muted dot + optional
+///    progress % for `working`, nothing for `idle`).
 class AgentListRow extends StatelessWidget {
   const AgentListRow({
     required this.nodeName,
@@ -151,20 +128,19 @@ class AgentListRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final statusColor = agentStatusColor(
-      agent.state,
-      palette,
-      theme.brightness,
-    );
-    final isPassive = statusColor == null;
+    final isUrgent =
+        agent.state == AgentState.blocked || agent.state == AgentState.error;
+    final isDone = agent.state == AgentState.done;
+    final isWorking = agent.state == AgentState.working;
     final isIdle = agent.state == AgentState.idle;
-    // Passive states (working / idle) do not need human attention, so they
-    // render in toned-down achromatic surface foreground shades rather than a
-    // semantic accent or palette-tinted muted token.
-    final pillColor =
-        statusColor ?? scheme.onSurface.withValues(alpha: isIdle ? 0.48 : 0.65);
+    final urgentColor = isUrgent
+        ? agentStatusColor(agent.state, palette, theme.brightness)
+        : null;
+    final iconColor =
+        urgentColor ?? scheme.onSurface.withValues(alpha: isIdle ? 0.48 : 0.65);
     final leadingDotColor =
-        statusColor ?? scheme.onSurface.withValues(alpha: isIdle ? 0.34 : 0.48);
+        urgentColor ?? scheme.onSurface.withValues(alpha: isIdle ? 0.34 : 0.48);
+
     final display = resolveAgentRowDisplay(
       title: agent.title,
       app: agent.app,
@@ -190,31 +166,65 @@ class AgentListRow extends StatelessWidget {
         color: scheme.onSurface.withValues(alpha: 0.78),
         fontWeight: FontWeight.w500,
       );
-    } else if (display.primaryIsBlockedFallback) {
-      titleStyle = baseTitleStyle?.copyWith(color: pillColor);
+    } else if (display.primaryIsBlockedFallback && urgentColor != null) {
+      titleStyle = baseTitleStyle?.copyWith(color: urgentColor);
     } else {
       titleStyle = null;
     }
 
-    final locationTag = WorkspaceNodeTag(
+    final locationTag = AgentLocationText(
       nodeName: nodeName,
-      workspace: locationLabel,
-      onCard: true,
-    );
-    final pillLabel = display.primaryIsBlockedFallback
-        ? 'Blocked'
-        : agentStatusPillLabel(agent.status);
-    final pill = TunnStatusPill(
-      label: pillLabel,
-      color: pillColor,
-      subtle: isPassive,
-      outlinedDot: isIdle,
+      location: locationLabel,
     );
 
+    final Widget? trailingStatus;
+    if (isUrgent && urgentColor != null) {
+      final pillLabel = display.primaryIsBlockedFallback
+          ? 'Blocked'
+          : agentStatusPillLabel(agent.status);
+      trailingStatus = fittedAccessory(
+        context,
+        TunnStatusPill(label: pillLabel, color: urgentColor, compact: true),
+      );
+    } else if (isDone) {
+      trailingStatus = Tooltip(
+        message: agentStatusLabel(agent.status),
+        child: AgentStatusDot(color: palette.success, size: 8),
+      );
+    } else if (isWorking) {
+      final progress = agent.status.progress;
+      final workingDot = AgentStatusDot(
+        color: scheme.onSurface.withValues(alpha: 0.45),
+        size: 8,
+      );
+      trailingStatus = Tooltip(
+        message: agentStatusLabel(agent.status),
+        child: progress != null
+            ? Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '$progress%',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  workingDot,
+                ],
+              )
+            : workingDot,
+      );
+    } else {
+      trailingStatus = null;
+    }
+
     final leading = TunnIconWell(
-      tint: statusColor,
+      tint: urgentColor,
       child: agent.app.isNotEmpty
-          ? AgentHarnessIcon(harness: agent.app, color: pillColor, size: 18)
+          ? AgentHarnessIcon(harness: agent.app, color: iconColor, size: 18)
           : AgentStatusDot(
               color: leadingDotColor,
               size: 10,
@@ -232,11 +242,9 @@ class AgentListRow extends StatelessWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: tunnRowMinHeight),
           child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              TunnSpace.md,
-              10,
-              onTap != null ? TunnSpace.sm : TunnSpace.md,
-              10,
+            padding: const EdgeInsets.symmetric(
+              horizontal: TunnSpace.md,
+              vertical: 10,
             ),
             child: Row(
               children: [
@@ -280,8 +288,9 @@ class AgentListRow extends StatelessWidget {
                           style: theme.textTheme.bodySmall?.copyWith(
                             color:
                                 agent.status.isBlocked &&
-                                    !display.secondaryIsPrevMsg
-                                ? pillColor
+                                    !display.secondaryIsPrevMsg &&
+                                    urgentColor != null
+                                ? urgentColor
                                 : display.secondaryIsPrevMsg
                                 ? scheme.onSurfaceVariant.withValues(
                                     alpha: 0.72,
@@ -294,21 +303,15 @@ class AgentListRow extends StatelessWidget {
                       Row(
                         children: [
                           Expanded(child: locationTag),
-                          const SizedBox(width: TunnSpace.sm),
-                          fittedAccessory(context, pill),
+                          if (trailingStatus != null) ...[
+                            const SizedBox(width: TunnSpace.sm),
+                            trailingStatus,
+                          ],
                         ],
                       ),
                     ],
                   ),
                 ),
-                if (onTap != null) ...[
-                  const SizedBox(width: TunnSpace.xs),
-                  Icon(
-                    Icons.chevron_right_rounded,
-                    size: 20,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ],
               ],
             ),
           ),

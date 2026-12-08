@@ -15,6 +15,7 @@ class AgentAlertEvent {
     this.app = '',
     this.title = '',
     this.workspaceLabel = '',
+    this.cwd = '',
     this.cwdLabel = '',
     this.since = '',
   });
@@ -29,6 +30,7 @@ class AgentAlertEvent {
       app: agent.app,
       title: agent.title,
       workspaceLabel: agent.workspaceLabel,
+      cwd: agent.cwd,
       cwdLabel: agent.cwdLabel,
       status: agent.status,
       since: agent.effectiveSince,
@@ -40,6 +42,7 @@ class AgentAlertEvent {
   final String app;
   final String title;
   final String workspaceLabel;
+  final String cwd;
   final String cwdLabel;
   final AgentStatus status;
   final String since;
@@ -63,6 +66,7 @@ class AgentAlertEvent {
       other.app == app &&
       other.title == title &&
       other.workspaceLabel == workspaceLabel &&
+      other.cwd == cwd &&
       other.cwdLabel == cwdLabel &&
       other.status == status &&
       other.since == since;
@@ -74,6 +78,7 @@ class AgentAlertEvent {
     app,
     title,
     workspaceLabel,
+    cwd,
     cwdLabel,
     status,
     since,
@@ -82,6 +87,6 @@ class AgentAlertEvent {
   @override
   String toString() =>
       'AgentAlertEvent(nodeName: $nodeName, tab: $tab, app: $app, '
-      'title: $title, workspaceLabel: $workspaceLabel, cwdLabel: $cwdLabel, '
-      'status: $status, since: $since)';
+      'title: $title, workspaceLabel: $workspaceLabel, cwd: $cwd, '
+      'cwdLabel: $cwdLabel, status: $status, since: $since)';
 }

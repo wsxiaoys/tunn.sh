@@ -1939,7 +1939,7 @@ void main() {
         expect(
           find.descendant(
             of: shortRow,
-            matching: find.text('~/Projects/tunn.sh'),
+            matching: find.text('~/P/tunn.sh'),
           ),
           findsOneWidget,
         );

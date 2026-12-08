@@ -62,16 +62,24 @@ String agentStatusLabel(AgentStatus status) =>
       AgentState.error => 'Error',
     };
 
-/// Compact structured label for a status pill (`Working`, `Working 45%`,
-/// `Needs permission`, `Done`, `Error`, `Idle`). Unlike [agentStatusLabel],
-/// this never puts free-text [AgentStatus.msg] inside the pill.
+/// Compact structured label for a status pill (`Permission`, `Answer`,
+/// `Sign in`, `Blocked`, `Error`, `Working`, `Working 45%`, `Done`, `Idle`).
+/// Unlike [agentStatusLabel], this never puts free-text [AgentStatus.msg]
+/// inside the pill.
 String agentStatusPillLabel(AgentStatus status) => switch (status.state) {
   AgentState.idle => 'Idle',
   AgentState.working =>
     status.progress != null ? 'Working ${status.progress}%' : 'Working',
-  AgentState.blocked => _blockedKindLabel(status.kind),
+  AgentState.blocked => _blockedKindPillLabel(status.kind),
   AgentState.done => 'Done',
   AgentState.error => 'Error',
+};
+
+String _blockedKindPillLabel(AgentBlockedKind? kind) => switch (kind) {
+  AgentBlockedKind.permission => 'Permission',
+  AgentBlockedKind.question => 'Answer',
+  AgentBlockedKind.auth => 'Sign in',
+  null => 'Blocked',
 };
 
 String _blockedKindLabel(AgentBlockedKind? kind) => switch (kind) {

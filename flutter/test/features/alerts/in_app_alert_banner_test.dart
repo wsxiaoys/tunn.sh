@@ -1,5 +1,6 @@
 import 'package:conduit/core/domain/agent_status.dart';
 import 'package:conduit/core/presentation/agent_harness_icon.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
@@ -13,6 +14,7 @@ void main() {
     tab: 'pane-2',
     app: 'claude',
     title: 'fix-auth',
+    cwd: '~/Projects/tunn.sh',
     cwdLabel: 'tunn.sh',
     status: AgentStatus(
       state: AgentState.blocked,
@@ -86,15 +88,16 @@ void main() {
       expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
       expect(find.byKey(const ValueKey('in-app-alert-overflow')), findsNothing);
       expect(find.byType(AgentHarnessIcon), findsOneWidget);
-      expect(find.text('workstation-a'), findsOneWidget);
-      expect(find.text('fix-auth'), findsOneWidget);
-      expect(find.text('Blocked'), findsOneWidget);
       expect(find.text('Allow running cargo test?'), findsOneWidget);
+      expect(find.text('workstation-a:~/P/tunn.sh'), findsOneWidget);
+      final pill = tester.widget<TunnStatusPill>(find.byType(TunnStatusPill));
+      expect(pill.label, 'Permission');
+      expect(pill.compact, isTrue);
       expect(tester.takeException(), isNull);
     }
   });
 
-  testWidgets('constrains max width on wide screens and shows generic-title cwd fallback + kind subtitle', (
+  testWidgets('constrains max width on wide screens and shows kind line 1 + SSH host:location + compact pill', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1024, 768);
@@ -117,10 +120,9 @@ void main() {
     await tester.pumpWidget(wrapBanner(alert: genericTitleEvent));
     await tester.pumpAndSettle();
 
-    expect(find.text('dev-node'), findsOneWidget);
-    expect(find.text('backend-api'), findsOneWidget);
-    expect(find.text('Blocked'), findsOneWidget);
     expect(find.text('Needs answer'), findsOneWidget);
+    expect(find.text('dev-node:backend-api'), findsOneWidget);
+    expect(find.text('Answer'), findsOneWidget);
 
     final cardBox = tester.getSize(
       find.byKey(const ValueKey('in-app-alert-card')),
@@ -128,7 +130,7 @@ void main() {
     expect(cardBox.width, lessThanOrEqualTo(520));
   });
 
-  testWidgets('tapping main card vs +N overflow pill routes to distinct callbacks', (
+  testWidgets('tapping main card vs neutral +N overflow chip routes to distinct callbacks', (
     tester,
   ) async {
     AgentAlertEvent? tappedAlert;
@@ -144,11 +146,19 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    expect(find.text('Exit code 1 in build step'), findsOneWidget);
+    expect(find.text('build-box:deploy'), findsOneWidget);
     expect(find.text('Error'), findsOneWidget);
     expect(find.text('+2'), findsOneWidget);
-    expect(find.byKey(const ValueKey('in-app-alert-overflow')), findsOneWidget);
+    final overflowFinder = find.byKey(const ValueKey('in-app-alert-overflow'));
+    expect(overflowFinder, findsOneWidget);
+    final scheme = Theme.of(tester.element(overflowFinder)).colorScheme;
+    final overflowMaterial = tester.widget<Material>(
+      find.ancestor(of: overflowFinder, matching: find.byType(Material)).first,
+    );
+    expect(overflowMaterial.color, scheme.surfaceContainerHigh);
 
-    await tester.tap(find.byKey(const ValueKey('in-app-alert-overflow')));
+    await tester.tap(overflowFinder);
     await tester.pump();
     expect(overflowTapped, 1);
     expect(tappedAlert, isNull);

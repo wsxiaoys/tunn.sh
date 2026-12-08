@@ -198,7 +198,7 @@ class LiveActivityOptionAPreviewCard extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 10),
-          TunnStatusPill(label: 'Blocked', color: blockedColor),
+          TunnStatusPill(label: 'Blocked', color: blockedColor, compact: true),
         ],
       ),
     );

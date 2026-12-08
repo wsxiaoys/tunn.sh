@@ -712,11 +712,11 @@ void main() {
         expect(doneY, lessThan(workY));
         expect(workY, lessThan(idleY));
 
-        // Blocked row identifies kind ('Needs permission').
-        expect(find.text('Needs permission'), findsOneWidget);
+        // Blocked row identifies kind with compact pill ('Permission').
+        expect(find.text('Permission'), findsOneWidget);
 
-        // All 5 agents (including idle) carry a status pill.
-        expect(find.byType(TunnStatusPill), findsNWidgets(5));
+        // Only urgent states (blocked + error) carry a status pill.
+        expect(find.byType(TunnStatusPill), findsNWidgets(2));
       },
     );
 
@@ -881,12 +881,12 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
-        expect(find.byType(TunnStatusPill), findsNWidgets(5));
+        expect(find.byType(TunnStatusPill), findsNWidgets(2));
       },
     );
 
     testWidgets(
-      'renders agent rows with title primary line and WorkspaceNodeTag subtitle',
+      'renders agent rows with title primary line and SSH-colon host:location subtitle without chevrons',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -935,20 +935,23 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.descendant(of: numberedRow, matching: find.text('backend')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: numberedRow, matching: find.text('laptop')),
+          find.descendant(of: numberedRow, matching: find.text('laptop:backend')),
           findsOneWidget,
         );
         expect(
           find.descendant(of: numberedRow, matching: find.textContaining('/')),
           findsNothing,
         );
+        expect(
+          find.descendant(
+            of: numberedRow,
+            matching: find.byIcon(Icons.chevron_right_rounded),
+          ),
+          findsNothing,
+        );
 
         // When workspaceLabel matches title, subtitle omits the duplicate
-        // workspace label and renders only the node tag chip.
+        // workspace label and renders only the host name.
         final sameLabelRow = find.byKey(
           const ValueKey('room-agent-row:laptop:w2:p0'),
         );
@@ -1031,7 +1034,7 @@ void main() {
         expect(tester.takeException(), isNull);
 
         // Promoted blocked msg, Antigravity icon, numeric workspace replaced by
-        // cwdLabel ('app'), structured pill ('Needs permission'), and '5m'.
+        // cwdLabel ('workstation-a:app'), compact pill ('Permission'), and '5m'.
         final blkRow = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-blk'),
         );
@@ -1048,11 +1051,11 @@ void main() {
           findsNothing,
         );
         expect(
-          find.descendant(of: blkRow, matching: find.text('app')),
+          find.descendant(of: blkRow, matching: find.text('workstation-a:app')),
           findsOneWidget,
         );
         expect(
-          find.descendant(of: blkRow, matching: find.text('Needs permission')),
+          find.descendant(of: blkRow, matching: find.text('Permission')),
           findsOneWidget,
         );
         expect(
@@ -1061,7 +1064,7 @@ void main() {
         );
 
         // Explicit title kept on line 1, secondary msg on line 2, named
-        // workspace + cwdLabel combined, 'Working 65%' pill, and '12m'.
+        // workspace + cwdLabel combined, tabular '65%' + muted dot (no pill), and '12m'.
         final workRow = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-work'),
         );
@@ -1081,11 +1084,22 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.descendant(of: workRow, matching: find.text('main / auth-svc')),
+          find.descendant(
+            of: workRow,
+            matching: find.text('workstation-a:main / auth-svc'),
+          ),
           findsOneWidget,
         );
         expect(
-          find.descendant(of: workRow, matching: find.text('Working 65%')),
+          find.descendant(of: workRow, matching: find.text('65%')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.byType(TunnStatusPill)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: workRow, matching: find.byType(AgentStatusDot)),
           findsOneWidget,
         );
         expect(
@@ -1093,7 +1107,8 @@ void main() {
           findsOneWidget,
         );
 
-        // Empty app falls back to AgentStatusDot inside TunnIconWell.
+        // Empty app falls back to AgentStatusDot inside TunnIconWell, plus
+        // trailing mint AgentStatusDot for Done (2 dots total, no pill).
         final noAppRow = find.byKey(
           const ValueKey('room-agent-row:workstation-a:t-no-app'),
         );
@@ -1103,14 +1118,17 @@ void main() {
         );
         expect(
           find.descendant(of: noAppRow, matching: find.byType(AgentStatusDot)),
-          findsOneWidget,
+          findsNWidgets(2),
+        );
+        expect(
+          find.descendant(of: noAppRow, matching: find.byType(TunnStatusPill)),
+          findsNothing,
         );
       },
     );
 
     testWidgets(
-      'renders working and idle rows with toned-down monochrome badges while '
-      'keeping attention states chromatic',
+      'tints icon wells and renders compact pills only for blocked/error, dots for done/working, and quiet idle',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -1124,6 +1142,7 @@ void main() {
               RoomAgent(
                 tab: 't-blk',
                 title: 'deploy-pr',
+                app: 'claude',
                 status: AgentStatus(
                   state: AgentState.blocked,
                   kind: AgentBlockedKind.permission,
@@ -1132,21 +1151,25 @@ void main() {
               RoomAgent(
                 tab: 't-err',
                 title: 'lint-fix',
+                app: 'claude',
                 status: AgentStatus(state: AgentState.error),
               ),
               RoomAgent(
                 tab: 't-done',
                 title: 'eval-run',
+                app: 'claude',
                 status: AgentStatus(state: AgentState.done),
               ),
               RoomAgent(
                 tab: 't-work',
                 title: 'train-model',
+                app: 'claude',
                 status: AgentStatus(state: AgentState.working),
               ),
               RoomAgent(
                 tab: 't-idle',
                 title: 'shell',
+                app: 'claude',
                 status: AgentStatus(state: AgentState.idle),
               ),
             ],
@@ -1156,51 +1179,114 @@ void main() {
         await tester.pumpWidget(wrap(controller));
         await tester.pumpAndSettle();
 
+        Finder rowOf(String tab) =>
+            find.byKey(ValueKey('room-agent-row:laptop:$tab'));
         TunnIconWell wellOf(String tab) => tester.widget<TunnIconWell>(
-          find.descendant(
-            of: find.byKey(ValueKey('room-agent-row:laptop:$tab')),
-            matching: find.byType(TunnIconWell),
-          ),
+          find.descendant(of: rowOf(tab), matching: find.byType(TunnIconWell)),
         );
-        AgentStatusDot dotOf(String tab) => tester.widget<AgentStatusDot>(
+        AgentHarnessIcon iconOf(String tab) => tester.widget<AgentHarnessIcon>(
           find.descendant(
-            of: find.byKey(ValueKey('room-agent-row:laptop:$tab')),
-            matching: find.byType(AgentStatusDot),
+            of: rowOf(tab),
+            matching: find.byType(AgentHarnessIcon),
           ),
         );
         TunnStatusPill pillOf(String tab) => tester.widget<TunnStatusPill>(
           find.descendant(
-            of: find.byKey(ValueKey('room-agent-row:laptop:$tab')),
+            of: rowOf(tab),
             matching: find.byType(TunnStatusPill),
           ),
         );
 
-        // Attention states keep chromatic icon wells and solid semantic pills.
-        for (final tab in const ['t-blk', 't-err', 't-done']) {
+        // No agent row renders a trailing chevron.
+        for (final tab in const [
+          't-blk',
+          't-err',
+          't-done',
+          't-work',
+          't-idle',
+        ]) {
+          expect(
+            find.descendant(
+              of: rowOf(tab),
+              matching: find.byIcon(Icons.chevron_right_rounded),
+            ),
+            findsNothing,
+          );
+        }
+
+        // Only blocked and error tint their icon well and render compact pills.
+        for (final tab in const ['t-blk', 't-err']) {
           expect(wellOf(tab).tint, isNotNull);
-          expect(dotOf(tab).outlined, isFalse);
-          expect(pillOf(tab).subtle, isFalse);
-          expect(pillOf(tab).outlinedDot, isFalse);
+          expect(pillOf(tab).compact, isTrue);
+          expect(
+            find.descendant(
+              of: rowOf(tab),
+              matching: find.byType(AgentStatusDot),
+            ),
+            findsNothing,
+          );
         }
+        expect(pillOf('t-blk').label, 'Permission');
+        expect(pillOf('t-err').label, 'Error');
 
-        // Passive states drop chromatic tinting and use subtle monochrome pills.
-        for (final tab in const ['t-work', 't-idle']) {
-          expect(wellOf(tab).tint, isNull);
-          expect(pillOf(tab).subtle, isTrue);
-        }
+        // Done uses a neutral monochrome icon well and a mint trailing dot (no pill).
+        expect(wellOf('t-done').tint, isNull);
+        expect(
+          find.descendant(
+            of: rowOf('t-done'),
+            matching: find.byType(TunnStatusPill),
+          ),
+          findsNothing,
+        );
+        final doneDot = tester.widget<AgentStatusDot>(
+          find.descendant(
+            of: rowOf('t-done'),
+            matching: find.byType(AgentStatusDot),
+          ),
+        );
+        expect(doneDot.color, AppPalette.catppuccin.success);
+        expect(doneDot.size, 8);
 
-        // Working uses a solid monochrome dot; idle uses a hollow ring and
-        // softer opacity so the two passive states stay distinguishable.
-        expect(dotOf('t-work').outlined, isFalse);
-        expect(pillOf('t-work').outlinedDot, isFalse);
-        expect(dotOf('t-idle').outlined, isTrue);
-        expect(pillOf('t-idle').outlinedDot, isTrue);
-        expect(pillOf('t-idle').color.a, lessThan(pillOf('t-work').color.a));
+        // Working uses a neutral monochrome icon well and a muted trailing dot (no pill).
+        expect(wellOf('t-work').tint, isNull);
+        expect(
+          find.descendant(
+            of: rowOf('t-work'),
+            matching: find.byType(TunnStatusPill),
+          ),
+          findsNothing,
+        );
+        final workDot = tester.widget<AgentStatusDot>(
+          find.descendant(
+            of: rowOf('t-work'),
+            matching: find.byType(AgentStatusDot),
+          ),
+        );
+        expect(workDot.size, 8);
+        expect(workDot.color, isNot(AppPalette.catppuccin.success));
+
+        // Idle uses a dimmed neutral icon well with neither pill nor dot.
+        expect(wellOf('t-idle').tint, isNull);
+        expect(
+          find.descendant(
+            of: rowOf('t-idle'),
+            matching: find.byType(TunnStatusPill),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: rowOf('t-idle'),
+            matching: find.byType(AgentStatusDot),
+          ),
+          findsNothing,
+        );
+        expect(iconOf('t-idle').color.a, lessThan(iconOf('t-work').color.a));
       },
     );
 
     testWidgets(
-      'replaces generic harness title with cwd basename and renders Fish-shortened cwd',
+      'replaces generic harness title with cwd basename and renders Fish-shortened SSH-colon cwd',
       (tester) async {
         final controller = await readyController(const [
           RoomNode(
@@ -1238,7 +1324,10 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.descendant(of: idleRow, matching: find.text('~/Projects/tunn.sh')),
+          find.descendant(
+            of: idleRow,
+            matching: find.text('workstation-a:~/P/tunn.sh'),
+          ),
           findsOneWidget,
         );
         expect(
@@ -1256,7 +1345,7 @@ void main() {
         expect(
           find.descendant(
             of: workRow,
-            matching: find.text('~/P/t/agent-cwd-fallback'),
+            matching: find.text('workstation-a:~/P/t/agent-cwd-fallback'),
           ),
           findsOneWidget,
         );

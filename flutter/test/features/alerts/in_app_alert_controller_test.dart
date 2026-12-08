@@ -17,6 +17,7 @@ RoomAgent _agent({
   String msg = '',
   String title = 'fix-task',
   String app = 'claude',
+  String cwd = '',
   String cwdLabel = 'repo',
   String since = '2026-12-06T09:00:00Z',
   String statusSince = '',
@@ -24,6 +25,7 @@ RoomAgent _agent({
   tab: tab,
   title: title,
   app: app,
+  cwd: cwd,
   cwdLabel: cwdLabel,
   since: since,
   status: AgentStatus(
@@ -42,6 +44,7 @@ void main() {
         state: AgentState.blocked,
         kind: AgentBlockedKind.permission,
         msg: 'Run tests?',
+        cwd: '~/Projects/tunn.sh',
         since: '',
         statusSince: '2026-12-06T09:05:00Z',
       );
@@ -52,6 +55,7 @@ void main() {
 
       expect(event.nodeName, 'workstation-a');
       expect(event.tab, 'pane-2');
+      expect(event.cwd, '~/Projects/tunn.sh');
       expect(event.state, AgentState.blocked);
       expect(event.kind, AgentBlockedKind.permission);
       expect(event.message, 'Run tests?');
@@ -65,6 +69,24 @@ void main() {
         event,
         AgentAlertEvent.fromRoomAgent(nodeName: 'workstation-a', agent: agent),
       );
+      expect(
+        event,
+        isNot(
+          AgentAlertEvent.fromRoomAgent(
+            nodeName: 'workstation-a',
+            agent: _agent(
+              tab: 'pane-2',
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              msg: 'Run tests?',
+              cwd: '~/Projects/other',
+              since: '',
+              statusSince: '2026-12-06T09:05:00Z',
+            ),
+          ),
+        ),
+      );
+      expect(event.toString(), contains('cwd: ~/Projects/tunn.sh'));
     });
   });
 

@@ -38,7 +38,7 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
   public let urgency: TunnLiveActivityUrgency
   public let headline: String
   public let subtitle: String
-  public let pillLabel: String
+  public let pillLabel: String?
   public let compactText: String
   public let minimalText: String
 
@@ -94,7 +94,7 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
         urgency: .working,
         headline: "\(working) working",
         subtitle: "Agents running · Tap for Inbox",
-        pillLabel: "Working",
+        pillLabel: nil,
         compactText: "\(working)",
         minimalText: "\(working)"
       )
@@ -104,7 +104,7 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
       urgency: .done,
       headline: "All done",
       subtitle: "No active agents",
-      pillLabel: "Done",
+      pillLabel: nil,
       compactText: "✓",
       minimalText: "✓"
     )

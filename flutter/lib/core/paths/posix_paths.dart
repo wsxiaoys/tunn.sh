@@ -193,13 +193,11 @@ Map<String, String> disambiguatedFolderLabels(
 }
 
 /// Fish-style path shortening: returns [path] trimmed with trailing slashes
-/// stripped (preserving `/` and `~`). When the result is at most [maxLength]
-/// characters, it is returned unchanged. Otherwise, all intermediate directory
-/// segments are abbreviated to their first Unicode rune (keeping leading dots
-/// plus the first following rune for hidden directories, and leaving bare `.` /
-/// `..` intact), while keeping any leading `~` or `/` prefix and the final
-/// segment intact.
-String fishShortenPath(String path, {int maxLength = 24}) {
+/// stripped (preserving `/` and `~`), abbreviating all intermediate directory
+/// segments to their first Unicode rune (keeping leading dots plus the first
+/// following rune for hidden directories, and leaving bare `.` / `..` intact),
+/// while keeping any leading `~` or `/` prefix and the final segment intact.
+String fishShortenPath(String path) {
   var trimmed = path.trim();
   if (trimmed.isEmpty) {
     return '';
@@ -207,7 +205,7 @@ String fishShortenPath(String path, {int maxLength = 24}) {
   while (trimmed.length > 1 && trimmed.endsWith('/')) {
     trimmed = trimmed.substring(0, trimmed.length - 1);
   }
-  if (trimmed == '/' || trimmed == '~' || trimmed.length <= maxLength) {
+  if (trimmed == '/' || trimmed == '~') {
     return trimmed;
   }
 

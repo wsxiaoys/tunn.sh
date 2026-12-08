@@ -138,11 +138,7 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.descendant(of: row, matching: find.text('api')),
-      findsOneWidget,
-    );
-    expect(
-      find.descendant(of: row, matching: find.text('laptop')),
+      find.descendant(of: row, matching: find.text('laptop:api')),
       findsOneWidget,
     );
     expect(
