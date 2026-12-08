@@ -1,19 +1,19 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/agent_harness_icon.dart';
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_new_tab_view.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_list_items.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_new_tab_view.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_list_items.dart';
 
-export 'package:conduit/features/terminal/domain/agent_display.dart'
+export 'package:tunn_app/features/terminal/domain/agent_display.dart'
     show agentStatusLabel, agentStatusSubtitle;
-export 'package:conduit/features/terminal/presentation/widgets/terminal_folder_browser_view.dart'
+export 'package:tunn_app/features/terminal/presentation/widgets/terminal_folder_browser_view.dart'
     show
         terminalFolderBrowserBackKey,
         terminalFolderBrowserHomeKey,
@@ -24,7 +24,7 @@ export 'package:conduit/features/terminal/presentation/widgets/terminal_folder_b
         terminalFolderBrowserRowKey,
         terminalFolderBrowserSelectKey,
         terminalFolderBrowserViewKey;
-export 'package:conduit/features/terminal/presentation/widgets/terminal_new_tab_view.dart'
+export 'package:tunn_app/features/terminal/presentation/widgets/terminal_new_tab_view.dart'
     show
         TerminalHarnessChoice,
         TerminalNewTabView,
@@ -39,13 +39,13 @@ export 'package:conduit/features/terminal/presentation/widgets/terminal_new_tab_
         terminalNewTabRecentDirKey,
         terminalNewTabSubmitKey,
         terminalNewTabViewKey;
-export 'package:conduit/features/terminal/presentation/widgets/terminal_tab_badge.dart'
+export 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_badge.dart'
     show
         TerminalTabBadge,
         TerminalTabSwipeDetector,
         terminalTabAlertDotKey,
         terminalTabCountButtonKey;
-export 'package:conduit/features/terminal/presentation/widgets/terminal_tab_list_items.dart'
+export 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_list_items.dart'
     show
         TerminalTabGroup,
         groupTerminalTabs,

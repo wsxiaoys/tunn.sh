@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_watch_source.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_watch_source.dart';
 
 /// Matches [NativeRoomClient] and [NativeTunnDial] so the watch shares the
 /// embedded engine's pooled relay connection.

@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 
 /// Tracks whether the terminal currently has user/app focus and coordinates
 /// best-effort `{"op":"focus"}` / `{"op":"blur"}` RPCs over `tunn.ctrl:0`

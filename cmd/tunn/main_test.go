@@ -121,9 +121,9 @@ func TestWriteStatusConnected(t *testing.T) {
 		Shell:      "herdr",
 		Since:      &since,
 		Mode:       "launchd",
-		UnitPath:   "/Users/mzh/Library/LaunchAgents/sh.tunn.client.plist",
-		LogPath:    "/Users/mzh/.local/state/tunn.sh/daemon.log",
-		Binary:     "/Users/mzh/.cache/tunn.sh/tunn",
+		UnitPath:   "/Users/dev/Library/LaunchAgents/sh.tunn.client.plist",
+		LogPath:    "/Users/dev/.local/state/tunn.sh/daemon.log",
+		Binary:     "/Users/dev/.cache/tunn.sh/tunn",
 	})
 	got := b.String()
 	for _, want := range []string{
@@ -132,7 +132,7 @@ func TestWriteStatusConnected(t *testing.T) {
 		"relay:   tunn.sh (:22)",
 		"direct:  cone · udp :54321 (3 candidates)",
 		"shell:   herdr",
-		"mode:    launchd (/Users/mzh/Library/LaunchAgents/sh.tunn.client.plist)",
+		"mode:    launchd (/Users/dev/Library/LaunchAgents/sh.tunn.client.plist)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("status output missing %q:\n%s", want, got)

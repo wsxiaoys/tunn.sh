@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/terminal/domain/compose_draft_repository.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_repository.dart';
 
 /// Persists terminal compose drafts (`scopeKey -> draftText`) as a single JSON
 /// map in a [KvStore], preserving insertion order (oldest -> newest).

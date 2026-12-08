@@ -10,7 +10,7 @@ import 'package:pigeon/pigeon.dart';
       package: 'sh.tunn.app',
       errorClassName: 'BrowserBridgeError',
     ),
-    dartPackageName: 'conduit',
+    dartPackageName: 'tunn_app',
   ),
 )
 class BridgeBrowserNavigationState {

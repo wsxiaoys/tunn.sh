@@ -1,4 +1,4 @@
-import 'package:conduit/core/app_failure.dart';
+import 'package:tunn_app/core/app_failure.dart';
 
 /// The relay a pairing link uses when it names none (the hosted service).
 const String defaultPairingRelay = 'wss://tunn.sh';

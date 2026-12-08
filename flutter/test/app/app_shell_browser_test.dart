@@ -1,24 +1,24 @@
 import 'dart:async';
 
-import 'package:conduit/app/app_shell.dart';
-import 'package:conduit/app/socks_sync_coordinator.dart';
-import 'package:conduit/core/native/tunn_socks_library.dart';
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
-import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/browser_hub_page.dart';
-import 'package:conduit/features/browser/presentation/browser_page.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_page.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/app_shell.dart';
+import 'package:tunn_app/app/socks_sync_coordinator.dart';
+import 'package:tunn_app/core/native/tunn_socks_library.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
+import 'package:tunn_app/features/browser/data/tunn_socks_proxy.dart';
+import 'package:tunn_app/features/browser/presentation/browser_hub_page.dart';
+import 'package:tunn_app/features/browser/presentation/browser_page.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../support/test_doubles.dart';
 

@@ -1,5 +1,5 @@
-import 'package:conduit/features/room/domain/pairing_link.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/room/domain/pairing_link.dart';
 
 void main() {
   group('PairingLink.parse', () {

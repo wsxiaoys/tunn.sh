@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/sftp/data/demo_sftp_session.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/features/sftp/data/demo_sftp_session.dart';
 
 void main() {
   test('lists the bundled tree from the root', () async {

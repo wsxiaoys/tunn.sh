@@ -1,9 +1,9 @@
 import 'dart:isolate';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/features/room/domain/netcheck_probe.dart';
-import 'package:conduit/features/room/domain/netcheck_result.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/features/room/domain/netcheck_probe.dart';
+import 'package:tunn_app/features/room/domain/netcheck_result.dart';
 
 /// The real probe: it loads the embedded engine inside a background isolate and
 /// calls `tunn_netcheck`, which blocks up to ~10s (a dual-STUN gather plus a

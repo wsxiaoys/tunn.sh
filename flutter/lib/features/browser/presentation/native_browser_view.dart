@@ -1,10 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:conduit/core/platform/browser_bridge.g.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/platform/browser_bridge.g.dart';
 
 /// The view type the native WebView PlatformView factory registers
 /// (`AppDelegate.swift` on iOS, `MainActivity.kt` on Android).

@@ -1,7 +1,7 @@
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
 
 void main() {
   group('partitionTerminalKeyboardItems', () {

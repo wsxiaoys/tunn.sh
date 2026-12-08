@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
-import 'package:conduit/features/terminal/presentation/remote_git_branch_resolver.dart';
-import 'package:conduit/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
-import 'package:conduit/features/terminal/presentation/terminal_tab_action_runner.dart';
-import 'package:conduit/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
-import 'package:conduit/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/remote_git_branch_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_optimistic_cwd_tracker.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_action_runner.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_snapshot_helpers.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tab_switch_tracker.dart';
 
 /// Owns `tunn.ctrl:0` status polling, node/muxer metadata, snapshot tab
 /// fallback, optimistic tab mutations, in-flight mutation reconciliation,

@@ -1,10 +1,10 @@
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 class TerminalSurface extends StatefulWidget {
   const TerminalSurface({

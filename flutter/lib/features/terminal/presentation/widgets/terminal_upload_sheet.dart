@@ -1,7 +1,7 @@
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_upload_controller.dart';
 
 /// Formats a byte count for display: `532 B`, `1.4 MB`, `2.1 GB`.
 String formatUploadSize(int bytes) {

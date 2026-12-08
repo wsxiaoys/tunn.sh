@@ -10,19 +10,19 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/core/domain/terminal_event.dart';
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/core/ssh/tunn_dial.dart';
-import 'package:conduit/features/room/domain/room_client.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/domain/room_repository.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/domain/terminal_event.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/features/room/domain/room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_repository.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 const _allScenarios = <String>[
   'attach',

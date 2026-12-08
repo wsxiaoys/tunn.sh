@@ -1,5 +1,5 @@
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 /// Turns what the user typed in the browser's address bar into a URL the web
 /// view can load.

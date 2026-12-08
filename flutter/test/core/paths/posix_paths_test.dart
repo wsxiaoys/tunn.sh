@@ -1,5 +1,5 @@
-import 'package:conduit/core/paths/posix_paths.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 
 void main() {
   group('fishShortenPath', () {

@@ -1,10 +1,10 @@
 import 'dart:convert';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/native/tunn_socks_library.dart';
-import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/tunn_socks_library.dart';
+import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 
-export 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
+export 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
 
 /// Encodes the node list the C API takes: a JSON array of `{name, host_key}`.
 /// An empty list renders `[]`, which the engine reads as "no nodes".

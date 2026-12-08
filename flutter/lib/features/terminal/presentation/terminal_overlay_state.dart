@@ -1,5 +1,5 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 /// Why an in-progress tab switch is currently waiting.
 enum TerminalSwitchBlocker {

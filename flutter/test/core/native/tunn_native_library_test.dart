@@ -1,14 +1,14 @@
 import 'dart:ffi';
 import 'dart:typed_data';
 
-import 'package:conduit/core/native/tunn_native_library.dart';
-import 'package:conduit/core/ssh/native_tunn_dial.dart';
-import 'package:conduit/core/ssh/ssh_client_factory.dart';
-import 'package:conduit/core/ssh/tunn_dial.dart';
-import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/native/tunn_native_library.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 
 import '../../support/native_test_helpers.dart';
 

@@ -1,6 +1,6 @@
-import 'package:conduit/features/app_lock/domain/app_authenticator.dart';
 import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
+import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
 
 class LocalAppAuthenticator implements AppAuthenticator {
   LocalAppAuthenticator({LocalAuthentication? localAuthentication})

@@ -1,5 +1,5 @@
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 /// Platform bridge for push registration (iOS APNs and Android FCM),
 /// encrypted-alert key sync, and notification tap routing via Pigeon

@@ -1,4 +1,4 @@
-import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 
 /// Git reads for the files panel: the command lines for one node `exec`, and
 /// what `git status --porcelain` prints as records. Pure logic — no widgets,

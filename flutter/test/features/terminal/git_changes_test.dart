@@ -1,6 +1,6 @@
-import 'package:conduit/features/terminal/domain/git_changes.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/terminal/domain/git_changes.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
 
 void main() {
   group('statusCmd', () {

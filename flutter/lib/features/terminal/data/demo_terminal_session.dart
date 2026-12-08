@@ -1,14 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/core/ssh/tunn_dial.dart';
-import 'package:conduit/features/sftp/data/demo_sftp_session.dart';
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/features/sftp/data/demo_sftp_session.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 /// The shell prompt the demo prints after the banner and after each command.
 const String demoTerminalPrompt = r'demo@tunn.sh:/$ ';

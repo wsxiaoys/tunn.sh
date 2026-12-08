@@ -1,7 +1,7 @@
-import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_session.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 
 /// The extra, optional capabilities a live terminal session may expose on top
 /// of [SshTerminalSession]: the terminal's state (cwd, node stats, muxer tabs)

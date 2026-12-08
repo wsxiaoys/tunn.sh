@@ -1,12 +1,12 @@
 import 'dart:convert';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/domain/room_repository.dart';
-import 'package:conduit/features/room/domain/ssh_key.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_repository.dart';
+import 'package:tunn_app/features/room/domain/ssh_key.dart';
 
 /// Callback invoked before [SecureRoomRepository.clearIdentity] deletes the
 /// stored identity, so push registration and the shared Keychain item can be

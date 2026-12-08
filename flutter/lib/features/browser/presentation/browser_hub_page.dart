@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/domain/browser_storage.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/agent_widgets.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/browser/domain/browser_storage.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// The dedicated Browser tab in the room shell: a home / launcher hub holding
 /// the address input, open tabs, bookmarks, online room nodes, and recent URLs.

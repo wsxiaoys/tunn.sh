@@ -1,17 +1,17 @@
 import 'dart:async';
 
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/domain/resume_latency_tracker.dart';
-import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
-import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/presentation/push_controller.dart';
-import 'package:conduit/features/room/domain/inbox.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
+import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
+import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/presentation/push_controller.dart';
+import 'package:tunn_app/features/room/domain/inbox.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 /// Coordinates cross-tab shell navigation, pending terminal tab jumps, and
 /// alert banner / push notification tap routing.

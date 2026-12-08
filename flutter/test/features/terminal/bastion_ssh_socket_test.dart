@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:conduit/core/ssh/bastion_ssh_socket.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/ssh/bastion_ssh_socket.dart';
 
 void main() {
   test('forwards traffic through the tunnel socket', () async {

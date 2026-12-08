@@ -2,14 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/features/room/data/pairing_client.dart';
-import 'package:conduit/features/room/domain/pairing_client.dart';
-import 'package:conduit/features/room/domain/pairing_link.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pinenacl/ed25519.dart' as ed25519;
+import 'package:tunn_app/features/room/data/pairing_client.dart';
+import 'package:tunn_app/features/room/domain/pairing_client.dart';
+import 'package:tunn_app/features/room/domain/pairing_link.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 Uint8List _hex(String s) => Uint8List.fromList([
   for (var i = 0; i < s.length; i += 2)

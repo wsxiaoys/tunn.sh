@@ -10,7 +10,7 @@ import 'package:pigeon/pigeon.dart';
       package: 'sh.tunn.app',
       errorClassName: 'PushBridgeError',
     ),
-    dartPackageName: 'conduit',
+    dartPackageName: 'tunn_app',
   ),
 )
 enum BridgePushAuthorizationStatus {

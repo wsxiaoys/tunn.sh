@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/terminal/data/kv_compose_draft_repository.dart';
-import 'package:conduit/features/terminal/domain/compose_draft_repository.dart';
-import 'package:conduit/features/terminal/domain/compose_draft_store.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/terminal/data/kv_compose_draft_repository.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_repository.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_store.dart';
 
 class _GatedDraftRepository implements ComposeDraftRepository {
   _GatedDraftRepository({

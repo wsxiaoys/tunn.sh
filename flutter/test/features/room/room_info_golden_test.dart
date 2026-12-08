@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 Map<String, Map<String, Object?>> _indexVectors(Object? rawList) {
   final list = rawList! as List<Object?>;

@@ -1,5 +1,5 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/paths/posix_paths.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
 
 final RegExp _bareNumberedTabPattern = RegExp(r'^\d+(?:\s*·\s*\d+)?$');
 final RegExp _numericWorkspacePattern = RegExp(r'^\d+$');

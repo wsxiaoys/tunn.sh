@@ -1,8 +1,8 @@
 import 'dart:async';
 
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../../support/test_doubles.dart';
 

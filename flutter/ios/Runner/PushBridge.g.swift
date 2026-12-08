@@ -824,7 +824,7 @@ class TunnPushHostApiSetup {
   /// Sets up an instance of `TunnPushHostApi` to handle messages through the `binaryMessenger`.
   static func setUp(binaryMessenger: FlutterBinaryMessenger, api: TunnPushHostApi?, messageChannelSuffix: String = "") {
     let channelSuffix = messageChannelSuffix.count > 0 ? ".\(messageChannelSuffix)" : ""
-    let requestPermissionChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.requestPermission\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let requestPermissionChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.requestPermission\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       requestPermissionChannel.setMessageHandler { _, reply in
         Task { @MainActor in
@@ -839,7 +839,7 @@ class TunnPushHostApiSetup {
     } else {
       requestPermissionChannel.setMessageHandler(nil)
     }
-    let getStatusChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.getStatus\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let getStatusChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.getStatus\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       getStatusChannel.setMessageHandler { _, reply in
         Task { @MainActor in
@@ -854,7 +854,7 @@ class TunnPushHostApiSetup {
     } else {
       getStatusChannel.setMessageHandler(nil)
     }
-    let getInitialNotificationChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.getInitialNotification\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let getInitialNotificationChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.getInitialNotification\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       getInitialNotificationChannel.setMessageHandler { _, reply in
         do {
@@ -867,7 +867,7 @@ class TunnPushHostApiSetup {
     } else {
       getInitialNotificationChannel.setMessageHandler(nil)
     }
-    let syncSharedPushKeychainChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.syncSharedPushKeychain\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let syncSharedPushKeychainChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.syncSharedPushKeychain\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       syncSharedPushKeychainChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -882,7 +882,7 @@ class TunnPushHostApiSetup {
     } else {
       syncSharedPushKeychainChannel.setMessageHandler(nil)
     }
-    let clearSharedPushKeychainChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.clearSharedPushKeychain\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let clearSharedPushKeychainChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearSharedPushKeychain\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       clearSharedPushKeychainChannel.setMessageHandler { _, reply in
         do {
@@ -895,7 +895,7 @@ class TunnPushHostApiSetup {
     } else {
       clearSharedPushKeychainChannel.setMessageHandler(nil)
     }
-    let drainDeliveredAlertsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.drainDeliveredAlerts\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let drainDeliveredAlertsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.drainDeliveredAlerts\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       drainDeliveredAlertsChannel.setMessageHandler { _, reply in
         do {
@@ -908,7 +908,7 @@ class TunnPushHostApiSetup {
     } else {
       drainDeliveredAlertsChannel.setMessageHandler(nil)
     }
-    let drainDismissedAlertsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.drainDismissedAlerts\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let drainDismissedAlertsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.drainDismissedAlerts\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       drainDismissedAlertsChannel.setMessageHandler { _, reply in
         do {
@@ -921,7 +921,7 @@ class TunnPushHostApiSetup {
     } else {
       drainDismissedAlertsChannel.setMessageHandler(nil)
     }
-    let clearDeliveredNotificationsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.clearDeliveredNotifications\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let clearDeliveredNotificationsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearDeliveredNotifications\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       clearDeliveredNotificationsChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -939,7 +939,7 @@ class TunnPushHostApiSetup {
     } else {
       clearDeliveredNotificationsChannel.setMessageHandler(nil)
     }
-    let reconcileDeliveredNotificationsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.reconcileDeliveredNotifications\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let reconcileDeliveredNotificationsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.reconcileDeliveredNotifications\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       reconcileDeliveredNotificationsChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -958,7 +958,7 @@ class TunnPushHostApiSetup {
     } else {
       reconcileDeliveredNotificationsChannel.setMessageHandler(nil)
     }
-    let clearBadgeChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.clearBadge\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let clearBadgeChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.clearBadge\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       clearBadgeChannel.setMessageHandler { _, reply in
         Task { @MainActor in
@@ -973,7 +973,7 @@ class TunnPushHostApiSetup {
     } else {
       clearBadgeChannel.setMessageHandler(nil)
     }
-    let openSettingsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.openSettings\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let openSettingsChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.openSettings\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       openSettingsChannel.setMessageHandler { _, reply in
         Task { @MainActor in
@@ -988,7 +988,7 @@ class TunnPushHostApiSetup {
     } else {
       openSettingsChannel.setMessageHandler(nil)
     }
-    let isLiveActivitySupportedChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.isLiveActivitySupported\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let isLiveActivitySupportedChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.isLiveActivitySupported\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       isLiveActivitySupportedChannel.setMessageHandler { _, reply in
         do {
@@ -1001,7 +1001,7 @@ class TunnPushHostApiSetup {
     } else {
       isLiveActivitySupportedChannel.setMessageHandler(nil)
     }
-    let setLiveActivityEnabledChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.setLiveActivityEnabled\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let setLiveActivityEnabledChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.setLiveActivityEnabled\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       setLiveActivityEnabledChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -1016,7 +1016,7 @@ class TunnPushHostApiSetup {
     } else {
       setLiveActivityEnabledChannel.setMessageHandler(nil)
     }
-    let syncLiveActivityChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.syncLiveActivity\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let syncLiveActivityChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.syncLiveActivity\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       syncLiveActivityChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -1031,7 +1031,7 @@ class TunnPushHostApiSetup {
     } else {
       syncLiveActivityChannel.setMessageHandler(nil)
     }
-    let endLiveActivityChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.endLiveActivity\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let endLiveActivityChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.endLiveActivity\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       endLiveActivityChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -1046,7 +1046,7 @@ class TunnPushHostApiSetup {
     } else {
       endLiveActivityChannel.setMessageHandler(nil)
     }
-    let getInitialDeepLinkChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnPushHostApi.getInitialDeepLink\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let getInitialDeepLinkChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnPushHostApi.getInitialDeepLink\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       getInitialDeepLinkChannel.setMessageHandler { _, reply in
         do {
@@ -1082,7 +1082,7 @@ class TunnPushFlutterApi: TunnPushFlutterApiProtocol {
   }
   @MainActor func onToken(event eventArg: BridgePushTokenEvent) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onToken\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onToken\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([eventArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -1102,7 +1102,7 @@ class TunnPushFlutterApi: TunnPushFlutterApiProtocol {
   }
   @MainActor func onNotificationTap(payload payloadArg: BridgePushTapPayload) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onNotificationTap\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onNotificationTap\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([payloadArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -1122,7 +1122,7 @@ class TunnPushFlutterApi: TunnPushFlutterApiProtocol {
   }
   @MainActor func onAlertDismiss(event eventArg: BridgePushAlertDismissEvent) async throws -> Bool {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onAlertDismiss\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onAlertDismiss\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([eventArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -1145,7 +1145,7 @@ class TunnPushFlutterApi: TunnPushFlutterApiProtocol {
   }
   @MainActor func onLiveActivityToken(event eventArg: BridgeLiveActivityTokenEvent) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onLiveActivityToken\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onLiveActivityToken\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([eventArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -1165,7 +1165,7 @@ class TunnPushFlutterApi: TunnPushFlutterApiProtocol {
   }
   @MainActor func onDeepLink(url urlArg: String) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnPushFlutterApi.onDeepLink\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.onDeepLink\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([urlArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {

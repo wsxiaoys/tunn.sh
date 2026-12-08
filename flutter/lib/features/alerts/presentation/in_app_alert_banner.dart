@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:conduit/core/domain/agent_display.dart';
-import 'package:conduit/core/presentation/agent_harness_icon.dart';
-import 'package:conduit/core/presentation/agent_status_dot.dart';
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
-import 'package:conduit/features/room/presentation/agent_widgets.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/domain/agent_display.dart';
+import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
+import 'package:tunn_app/features/room/presentation/agent_widgets.dart';
 
 /// Floating top notification banner for live `blocked` / `error` coding-agent
 /// alerts.

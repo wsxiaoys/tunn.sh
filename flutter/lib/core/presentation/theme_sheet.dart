@@ -1,10 +1,10 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/core/theme/app_theme.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
 
 Future<void> showThemeSheet({
   required BuildContext context,

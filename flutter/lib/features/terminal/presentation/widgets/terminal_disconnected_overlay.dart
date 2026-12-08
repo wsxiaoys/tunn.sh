@@ -1,6 +1,6 @@
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 
 /// A centered overlay shown over the terminal when the session is not
 /// connected — a drop or a failed connect. Replaces the old header Reconnect

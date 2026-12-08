@@ -1,6 +1,6 @@
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
 
 class TerminalComposeInputBar extends StatefulWidget {
   const TerminalComposeInputBar({

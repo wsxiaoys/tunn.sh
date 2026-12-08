@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/demo_mode.dart';
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/presentation/pairing_scanner_page.dart';
-import 'package:conduit/features/room/presentation/relay_host_key_dialog.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/demo_mode.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/room/presentation/pairing_scanner_page.dart';
+import 'package:tunn_app/features/room/presentation/relay_host_key_dialog.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Opens a QR scanner and resolves with the text it read (null = backed out).
 typedef PairingQrScanner = Future<String?> Function(BuildContext context);

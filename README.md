@@ -55,7 +55,7 @@ see [the tunn.sh guide](docs/guide.md).
 - **Browser access to remote loopback** — run `tunn web on` to open a node's
   local web services at `http://<node>.tunn:<port>` (or `https://`) without a
   VPN or root.
-- **Native app (iOS / macOS)** — end-to-end encrypted terminal, SFTP Files /
+- **Native app (iOS / macOS / Android)** — end-to-end encrypted terminal, SFTP Files /
   Git Changes / Docs drawer, an in-app browser for a node's loopback services,
   and QR pairing from the TUI.
 - **Multiplexer auto-reattach** — choose `herdr` or `zellij` during

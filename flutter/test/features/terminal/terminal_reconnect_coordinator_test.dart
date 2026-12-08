@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:conduit/core/ssh/tunn_dial.dart';
-import 'package:conduit/features/terminal/domain/network_connectivity.dart';
-import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
-import 'package:conduit/features/terminal/presentation/terminal_reconnect_coordinator.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
+import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 class _FakeConnectivity implements NetworkConnectivity {
   final controller = StreamController<void>.broadcast();

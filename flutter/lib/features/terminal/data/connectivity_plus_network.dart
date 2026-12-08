@@ -1,5 +1,5 @@
-import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
 
 class ConnectivityPlusNetwork implements NetworkConnectivity {
   ConnectivityPlusNetwork([Connectivity? connectivity])

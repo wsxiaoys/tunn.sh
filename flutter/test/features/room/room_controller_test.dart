@@ -1,15 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/room/domain/room_agents_codec.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 

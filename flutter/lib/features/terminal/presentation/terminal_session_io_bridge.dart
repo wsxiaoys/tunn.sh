@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/terminal/domain/attach_reset_preamble_detector.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
-import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
+import 'package:tunn_app/features/terminal/domain/attach_reset_preamble_detector.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_string_sequence_filter.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 
 /// Bridges a [Terminal] and [TerminalKeyboardController] with an active
 /// [SshTerminalSession]: keyboard/text input, enter-sequence normalization,

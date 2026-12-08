@@ -1,11 +1,11 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
 
 /// The mobile tab switcher: every open tab (title + host/URL, active tab
 /// highlighted, a close button each, swipe-left to close) and a `New tab`

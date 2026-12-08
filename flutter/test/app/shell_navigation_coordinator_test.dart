@@ -1,13 +1,13 @@
-import 'package:conduit/app/shell_navigation_coordinator.dart';
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/features/alerts/domain/agent_alert_event.dart';
-import 'package:conduit/features/alerts/presentation/in_app_alert_controller.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/room/domain/inbox.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/app/shell_navigation_coordinator.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/features/alerts/domain/agent_alert_event.dart';
+import 'package:tunn_app/features/alerts/presentation/in_app_alert_controller.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/room/domain/inbox.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
 import '../support/test_doubles.dart';
 

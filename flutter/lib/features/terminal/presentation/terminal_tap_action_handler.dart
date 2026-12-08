@@ -1,17 +1,17 @@
-import 'package:conduit/core/paths/posix_paths.dart';
-import 'package:conduit/core/platform/external_url_opener.dart';
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
-    show SftpUploadFile;
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
-import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_file_sheet.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/core/platform/external_url_opener.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_upload_file.dart'
+    show SftpUploadFile;
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_sheet.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_url_sheet.dart';
 
 /// Resolves [rawPath] against [cwd] / [home] synchronously for immediate display
 /// in the file confirmation sheet while remote SFTP stat resolves.

@@ -157,7 +157,7 @@ routed (multi-label names like `a.b.tunn` are rejected).
 
 ## 5. Access from a phone or Mac
 
-The native client (iOS / macOS) is the way in from a phone or a Mac. Pair it
+The native client (iOS / macOS / Android) is the way in from a phone or a Mac. Pair it
 through the **[2] devices → a** flow in `ssh tunn.sh`; the pairing secret stays
 in the URL `#fragment`, so it never reaches a server. Verify the incoming key
 fingerprint and approve it in the TUI.
@@ -171,8 +171,6 @@ it adds:
 - optional Touch ID / Face ID lock, and
 - a structured **AI Chat** view when a node runs **herdr** with Claude Code,
   Codex, OpenCode, or Pi.
-
-*(TestFlight link to come.)*
 
 ## 6. Run in containers and cloud sandboxes
 

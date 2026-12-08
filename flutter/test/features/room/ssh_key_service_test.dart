@@ -1,18 +1,18 @@
-import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
 
 void main() {
   const service = Dartssh2SshKeyService();
 
   group('generateEd25519', () {
     test('produces a parsable, unencrypted Ed25519 key', () {
-      final generated = service.generateEd25519(comment: 'me@conduit');
+      final generated = service.generateEd25519(comment: 'me@tunn');
 
-      expect(generated.details.comment, 'me@conduit');
+      expect(generated.details.comment, 'me@tunn');
       expect(generated.details.fingerprintSha256, startsWith('SHA256:'));
       expect(generated.details.publicKeyOpenSsh, startsWith('ssh-ed25519 '));
-      expect(generated.details.publicKeyOpenSsh, endsWith(' me@conduit'));
+      expect(generated.details.publicKeyOpenSsh, endsWith(' me@tunn'));
 
       expect(SSHKeyPair.isEncryptedPem(generated.privateKeyPem), isFalse);
       final pairs = SSHKeyPair.fromPem(generated.privateKeyPem);
@@ -27,7 +27,7 @@ void main() {
 
     test('encrypts the key when a passphrase is given', () {
       final generated = service.generateEd25519(
-        comment: 'locked@conduit',
+        comment: 'locked@tunn',
         passphrase: 's3cret pass',
       );
 

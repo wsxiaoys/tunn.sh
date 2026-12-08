@@ -1,9 +1,9 @@
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
-import 'package:conduit/features/room/data/secure_room_repository.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
+import 'package:tunn_app/features/room/data/secure_room_repository.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 import '../../support/test_doubles.dart';
 

@@ -1,8 +1,8 @@
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 
 void main() {
   Future<void> pumpOverlay(

@@ -1,5 +1,5 @@
-import 'package:conduit/core/app_failure.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:tunn_app/core/app_failure.dart';
 
 String describeSshConnectionError(Object error) {
   final unwrapped = _unwrapSshError(error);

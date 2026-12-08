@@ -1,4 +1,4 @@
-import 'package:conduit/features/room/domain/inbox.dart';
+import 'package:tunn_app/features/room/domain/inbox.dart';
 
 /// Persistence contract for per-room Inbox reminder entries.
 abstract interface class InboxRepository {

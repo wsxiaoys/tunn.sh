@@ -1,10 +1,10 @@
 import 'dart:convert';
 
-import 'package:conduit/core/paths/posix_paths.dart';
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/terminal_appearance.dart';
 
 /// Maximum number of recent folders kept per node.
 const int maxTerminalRecentFoldersPerNode = 12;

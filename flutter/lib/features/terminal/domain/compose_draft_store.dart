@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 
-import 'package:conduit/features/terminal/domain/compose_draft_repository.dart';
+import 'package:tunn_app/features/terminal/domain/compose_draft_repository.dart';
 
 const int defaultMaxComposeDraftEntries = 30;
 const int defaultMaxComposeDraftBytes = 8 * 1024;

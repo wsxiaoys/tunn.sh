@@ -1,19 +1,19 @@
 import 'dart:async';
 
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_panel_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_browse_view.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_changes_view.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_panel_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_paths.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_browse_view.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_changes_view.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart';
 
-export 'package:conduit/features/terminal/presentation/widgets/terminal_files_browse_view.dart'
+export 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_browse_view.dart'
     show terminalFilesOpenTabKey;
-export 'package:conduit/features/terminal/presentation/widgets/terminal_files_docs_view.dart'
+export 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_docs_view.dart'
     show TerminalFilesTab;
 
 /// A width at or above which the panel opens as a right-side drawer rather

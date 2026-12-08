@@ -1,6 +1,6 @@
-import 'package:conduit/core/presentation/tunn_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
 
 void main() {
   testWidgets('shows toast with default 2s duration', (tester) async {

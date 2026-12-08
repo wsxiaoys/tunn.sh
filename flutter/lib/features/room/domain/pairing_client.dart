@@ -1,6 +1,6 @@
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/room/domain/pairing_link.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/features/room/domain/pairing_link.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
 
 /// The relay accepted the device: it is now a member of [room] named [name].
 /// [jump] is the relay's `ssh -J` address (`tunn.sh`, `host:port`) from the

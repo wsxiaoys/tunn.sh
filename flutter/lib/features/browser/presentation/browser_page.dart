@@ -1,31 +1,31 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/core/presentation/tunn_toast.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/browser/domain/browser_socks_proxy.dart';
-import 'package:conduit/features/browser/domain/browser_storage.dart';
-import 'package:conduit/features/browser/presentation/browser_address_suggestions.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_home_widgets.dart';
-import 'package:conduit/features/browser/presentation/browser_surface_state.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/browser/presentation/native_browser_view.dart';
-import 'package:conduit/features/browser/presentation/widgets/browser_address_bar.dart';
-import 'package:conduit/features/browser/presentation/widgets/browser_find_bar.dart';
-import 'package:conduit/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
-import 'package:conduit/features/browser/presentation/widgets/browser_state_views.dart';
-import 'package:conduit/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart';
-import 'package:conduit/features/browser/presentation/widgets/browser_toolbar.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/core/presentation/tunn_toast.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/browser/domain/browser_socks_proxy.dart';
+import 'package:tunn_app/features/browser/domain/browser_storage.dart';
+import 'package:tunn_app/features/browser/presentation/browser_address_suggestions.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
+import 'package:tunn_app/features/browser/presentation/browser_surface_state.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/native_browser_view.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_address_bar.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_find_bar.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_page_actions_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_state_views.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart';
+import 'package:tunn_app/features/browser/presentation/widgets/browser_toolbar.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
-export 'package:conduit/features/browser/presentation/browser_home_widgets.dart'
+export 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart'
     show BrowserPortSheet, defaultBrowserPorts, showBrowserPortSheet;
-export 'package:conduit/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart'
+export 'package:tunn_app/features/browser/presentation/widgets/browser_tab_switcher_sheet.dart'
     show TabSwitcherSheet;
 
 /// The room-wide Browser: an editable address bar with submit-on-Enter, a thin

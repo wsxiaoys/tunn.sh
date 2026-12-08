@@ -1,6 +1,7 @@
-import 'package:conduit/features/app_lock/domain/app_authenticator.dart';
-import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
+import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
+
 import '../../support/test_doubles.dart';
 
 void main() {

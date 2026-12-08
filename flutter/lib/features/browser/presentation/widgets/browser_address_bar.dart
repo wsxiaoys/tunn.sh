@@ -1,7 +1,7 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/features/browser/presentation/browser_address_suggestions.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/features/browser/presentation/browser_address_suggestions.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 
 /// The editable address bar.
 ///

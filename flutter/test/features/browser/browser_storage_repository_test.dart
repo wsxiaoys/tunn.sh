@@ -1,8 +1,8 @@
 import 'dart:convert';
 
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/browser/data/browser_storage_repository.dart';
 
 void main() {
   late MemoryKvStore store;

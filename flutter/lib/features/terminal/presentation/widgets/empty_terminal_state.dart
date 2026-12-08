@@ -1,5 +1,5 @@
-import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
 
 class EmptyTerminalState extends StatelessWidget {
   const EmptyTerminalState({required this.onBack, super.key});

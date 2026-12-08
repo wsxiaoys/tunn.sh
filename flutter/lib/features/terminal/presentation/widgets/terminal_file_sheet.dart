@@ -1,10 +1,10 @@
 import 'dart:async';
 
-import 'package:conduit/core/paths/posix_paths.dart';
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:flutter/material.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 
 /// What the user chose in [TerminalFileSheet].
 enum TerminalFileActionKind { open, openFolder, copy }

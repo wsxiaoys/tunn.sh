@@ -1,5 +1,5 @@
-import 'package:conduit/features/sftp/domain/upload_path.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/sftp/domain/upload_path.dart';
 
 void main() {
   group('resolveUploadDirectory', () {

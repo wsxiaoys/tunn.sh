@@ -1,5 +1,5 @@
-name: conduit
-description: "tunn.sh macOS client — native SSH terminal and SFTP over the tunn.sh relay."
+name: tunn_app
+description: "tunn.sh native client — SSH terminal, SFTP, and loopback browser over the tunn.sh mesh (iOS, macOS, Android)."
 publish_to: 'none'
 version: 1.4.14+39
 

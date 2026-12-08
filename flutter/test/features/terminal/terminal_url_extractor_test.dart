@@ -1,7 +1,7 @@
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 
 void main() {
   group('extractTerminalUrlAt', () {

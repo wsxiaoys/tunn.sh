@@ -1,6 +1,6 @@
 import 'dart:typed_data';
 
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
 
 abstract class SftpSession {
   Future<List<SftpEntry>> list(String path);

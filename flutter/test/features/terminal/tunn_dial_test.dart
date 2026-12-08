@@ -3,18 +3,18 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/core/ssh/native_tunn_dial.dart';
-import 'package:conduit/core/ssh/ssh_client_factory.dart';
-import 'package:conduit/core/ssh/tunn_dial.dart';
-import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/network_connectivity.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/ssh/ssh_client_factory.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
+import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/network_connectivity.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 
 import '../../support/native_test_helpers.dart';
 import '../../support/test_doubles.dart';

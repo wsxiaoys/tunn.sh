@@ -455,7 +455,7 @@ class TunnBrowserHostApiSetup {
   /// Sets up an instance of `TunnBrowserHostApi` to handle messages through the `binaryMessenger`.
   static func setUp(binaryMessenger: FlutterBinaryMessenger, api: TunnBrowserHostApi?, messageChannelSuffix: String = "") {
     let channelSuffix = messageChannelSuffix.count > 0 ? ".\(messageChannelSuffix)" : ""
-    let loadUrlChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.loadUrl\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let loadUrlChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.loadUrl\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       loadUrlChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -470,7 +470,7 @@ class TunnBrowserHostApiSetup {
     } else {
       loadUrlChannel.setMessageHandler(nil)
     }
-    let goBackChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.goBack\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let goBackChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.goBack\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       goBackChannel.setMessageHandler { _, reply in
         do {
@@ -483,7 +483,7 @@ class TunnBrowserHostApiSetup {
     } else {
       goBackChannel.setMessageHandler(nil)
     }
-    let goForwardChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.goForward\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let goForwardChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.goForward\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       goForwardChannel.setMessageHandler { _, reply in
         do {
@@ -496,7 +496,7 @@ class TunnBrowserHostApiSetup {
     } else {
       goForwardChannel.setMessageHandler(nil)
     }
-    let reloadChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.reload\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let reloadChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.reload\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       reloadChannel.setMessageHandler { _, reply in
         do {
@@ -509,7 +509,7 @@ class TunnBrowserHostApiSetup {
     } else {
       reloadChannel.setMessageHandler(nil)
     }
-    let stopLoadingChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.stopLoading\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let stopLoadingChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.stopLoading\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       stopLoadingChannel.setMessageHandler { _, reply in
         do {
@@ -522,7 +522,7 @@ class TunnBrowserHostApiSetup {
     } else {
       stopLoadingChannel.setMessageHandler(nil)
     }
-    let findInPageChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.findInPage\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let findInPageChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.findInPage\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       findInPageChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -540,7 +540,7 @@ class TunnBrowserHostApiSetup {
     } else {
       findInPageChannel.setMessageHandler(nil)
     }
-    let clearFindInPageChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.clearFindInPage\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let clearFindInPageChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.clearFindInPage\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       clearFindInPageChannel.setMessageHandler { _, reply in
         Task { @MainActor in
@@ -555,7 +555,7 @@ class TunnBrowserHostApiSetup {
     } else {
       clearFindInPageChannel.setMessageHandler(nil)
     }
-    let setPageZoomChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.setPageZoom\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let setPageZoomChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.setPageZoom\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       setPageZoomChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -570,7 +570,7 @@ class TunnBrowserHostApiSetup {
     } else {
       setPageZoomChannel.setMessageHandler(nil)
     }
-    let clearSiteDataChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.clearSiteData\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let clearSiteDataChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.clearSiteData\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       clearSiteDataChannel.setMessageHandler { _, reply in
         Task { @MainActor in
@@ -585,7 +585,7 @@ class TunnBrowserHostApiSetup {
     } else {
       clearSiteDataChannel.setMessageHandler(nil)
     }
-    let updateProxyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.conduit.TunnBrowserHostApi.updateProxy\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    let updateProxyChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.tunn_app.TunnBrowserHostApi.updateProxy\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {
       updateProxyChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
@@ -625,7 +625,7 @@ class TunnBrowserFlutterApi: TunnBrowserFlutterApiProtocol {
   }
   @MainActor func onNavigationState(state stateArg: BridgeBrowserNavigationState) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onNavigationState\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onNavigationState\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([stateArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -645,7 +645,7 @@ class TunnBrowserFlutterApi: TunnBrowserFlutterApiProtocol {
   }
   @MainActor func onLoadError(error errorArg: BridgeBrowserLoadError) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onLoadError\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onLoadError\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([errorArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -665,7 +665,7 @@ class TunnBrowserFlutterApi: TunnBrowserFlutterApiProtocol {
   }
   @MainActor func onOpenNewTab(url urlArg: String) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onOpenNewTab\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onOpenNewTab\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([urlArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -685,7 +685,7 @@ class TunnBrowserFlutterApi: TunnBrowserFlutterApiProtocol {
   }
   @MainActor func onChromeCollapsed(collapsed collapsedArg: Bool) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onChromeCollapsed\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onChromeCollapsed\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([collapsedArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {
@@ -705,7 +705,7 @@ class TunnBrowserFlutterApi: TunnBrowserFlutterApiProtocol {
   }
   @MainActor func onFavicon(iconDataUrl iconDataUrlArg: String?) async throws {
     return try await withCheckedThrowingContinuation { continuation in
-      let channelName: String = "dev.flutter.pigeon.conduit.TunnBrowserFlutterApi.onFavicon\(messageChannelSuffix)"
+      let channelName: String = "dev.flutter.pigeon.tunn_app.TunnBrowserFlutterApi.onFavicon\(messageChannelSuffix)"
       let channel = FlutterBasicMessageChannel(name: channelName, binaryMessenger: binaryMessenger, codec: codec)
       channel.sendMessage([iconDataUrlArg] as [Any?]) { response in
         guard let listResponse = response as? [Any?] else {

@@ -1,9 +1,9 @@
 import 'dart:async';
 
-import 'package:conduit/core/platform/push_bridge.g.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/domain/push_service.dart';
 import 'package:flutter/services.dart';
+import 'package:tunn_app/core/platform/push_bridge.g.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
 
 /// Pigeon-backed implementation of [PushService] targeting `TunnPushHostApi`
 /// and `TunnPushFlutterApi`.

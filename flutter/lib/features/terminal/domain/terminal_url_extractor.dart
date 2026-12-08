@@ -1,9 +1,9 @@
 import 'dart:math' as math;
 
-import 'package:conduit/features/terminal/domain/terminal_buffer_bounds.dart';
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/domain/terminal_hard_wrap_matcher.dart';
 import 'package:conduit_vt/conduit_vt.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_buffer_bounds.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_hard_wrap_matcher.dart';
 
 /// An `http://` or `https://` link target.
 final class TerminalUrlTarget extends TerminalTapTarget {

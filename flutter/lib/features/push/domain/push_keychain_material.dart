@@ -1,9 +1,9 @@
 import 'dart:typed_data';
 
-import 'package:conduit/features/room/domain/room_agents_codec.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:crypto/crypto.dart';
+import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 /// Derives the lowercase hex of `SHA512(ed25519_seed)[0:32]`, unclamped, from
 /// [identity]'s OpenSSH Ed25519 private key PEM.

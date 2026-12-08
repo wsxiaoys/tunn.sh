@@ -1,11 +1,11 @@
 import 'dart:convert';
 import 'dart:isolate';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/features/room/domain/room_client.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/features/room/domain/room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
 
 /// The relay's SSH username. tunn.sh authenticates callers by public key and
 /// ignores the username, but the client wants a non-empty one. It matches the

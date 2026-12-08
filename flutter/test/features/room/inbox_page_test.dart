@@ -1,14 +1,14 @@
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/presentation/agent_harness_icon.dart';
-import 'package:conduit/core/presentation/agent_status_dot.dart';
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/domain/inbox.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/inbox_page.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/presentation/agent_harness_icon.dart';
+import 'package:tunn_app/core/presentation/agent_status_dot.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/room/domain/inbox.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/inbox_page.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 

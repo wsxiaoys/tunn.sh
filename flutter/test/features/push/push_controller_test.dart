@@ -2,29 +2,28 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/alert_id.dart';
-import 'package:conduit/core/platform/push_bridge.g.dart';
-import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/push/data/native_push_relay_client.dart';
-import 'package:conduit/features/push/data/pigeon_push_service.dart';
-import 'package:conduit/features/push/domain/push_keychain_material.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/domain/push_service.dart';
-import 'package:conduit/features/push/presentation/push_controller.dart';
-import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
-import 'package:conduit/features/room/data/secure_room_repository.dart';
-import 'package:conduit/features/room/domain/room_agents_codec.dart';
-import 'package:conduit/features/room/domain/room_client.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:crypto/crypto.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart' as x25519;
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/alert_id.dart';
+import 'package:tunn_app/core/platform/push_bridge.g.dart';
+import 'package:tunn_app/core/storage/local_kv_store.dart';
+import 'package:tunn_app/features/push/data/native_push_relay_client.dart';
+import 'package:tunn_app/features/push/data/pigeon_push_service.dart';
+import 'package:tunn_app/features/push/domain/push_keychain_material.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
+import 'package:tunn_app/features/push/presentation/push_controller.dart';
+import 'package:tunn_app/features/room/data/dartssh2_ssh_key_service.dart';
+import 'package:tunn_app/features/room/data/secure_room_repository.dart';
+import 'package:tunn_app/features/room/domain/room_agents_codec.dart';
+import 'package:tunn_app/features/room/domain/room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -1060,9 +1059,9 @@ void main() {
       final recordedCalls = <(String method, List<Object?>? args)>[];
 
       String hostChannel(String method) =>
-          'dev.flutter.pigeon.conduit.TunnPushHostApi.$method.$suffix';
+          'dev.flutter.pigeon.tunn_app.TunnPushHostApi.$method.$suffix';
       String flutterChannel(String method) =>
-          'dev.flutter.pigeon.conduit.TunnPushFlutterApi.$method.$suffix';
+          'dev.flutter.pigeon.tunn_app.TunnPushFlutterApi.$method.$suffix';
 
       messenger.setMockMessageHandler(
         hostChannel('drainDismissedAlerts'),

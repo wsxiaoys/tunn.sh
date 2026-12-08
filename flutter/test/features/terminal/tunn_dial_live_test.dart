@@ -2,10 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/core/native/tunn_dial_library.dart';
-import 'package:conduit/core/ssh/native_tunn_dial.dart';
-import 'package:conduit/core/ssh/tunn_dial.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/native/tunn_dial_library.dart';
+import 'package:tunn_app/core/ssh/native_tunn_dial.dart';
+import 'package:tunn_app/core/ssh/tunn_dial.dart';
 
 /// An opt-in end-to-end check that the embedded Go `dial` engine, driven
 /// through dart:ffi, carries a real session to a real room node.

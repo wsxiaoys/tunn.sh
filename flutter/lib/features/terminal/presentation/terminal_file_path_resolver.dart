@@ -1,7 +1,7 @@
-import 'package:conduit/core/paths/posix_paths.dart';
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:tunn_app/core/paths/posix_paths.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 
 /// A tapped terminal file or directory path that has been resolved and verified
 /// to exist on the remote host via SFTP `stat` or a fresh browse cache hit.

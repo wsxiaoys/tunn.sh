@@ -1,11 +1,11 @@
 import 'dart:async';
 
-import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/terminal_file_path_extractor.dart';
-import 'package:conduit/features/terminal/presentation/terminal_file_path_resolver.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/terminal/domain/node_status.dart';
+import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_file_path_resolver.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
 
 import '../../support/test_doubles.dart';
 

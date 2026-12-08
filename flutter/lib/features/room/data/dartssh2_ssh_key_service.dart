@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/features/room/domain/ssh_key.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:pinenacl/ed25519.dart' as ed25519;
+import 'package:tunn_app/features/room/domain/ssh_key.dart';
 
 /// Generates the Ed25519 identity the room enrolls as an admin key.
 class Dartssh2SshKeyService implements SshKeyService {

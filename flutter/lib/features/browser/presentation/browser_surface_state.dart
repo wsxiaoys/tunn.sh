@@ -1,5 +1,5 @@
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
-import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
+import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
 
 /// Exclusive primary body state for [BrowserPage].
 enum BrowserBodyView {

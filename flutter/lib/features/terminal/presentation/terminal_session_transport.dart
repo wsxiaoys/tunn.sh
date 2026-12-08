@@ -1,23 +1,23 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/resume_latency_tracker.dart';
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
-import 'package:conduit/features/terminal/presentation/terminal_ctrl_coordinator.dart';
-import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
-import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_reconnect_coordinator.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_focus_tracker.dart';
-import 'package:conduit/features/terminal/presentation/terminal_session_io_bridge.dart';
-import 'package:conduit/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/features/terminal/domain/roaming_terminal_session.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_ctrl_coordinator.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_reconnect_coordinator.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_focus_tracker.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
 
 /// Owns the live [SshTerminalSession] handle, stdout/stderr/done stream
 /// subscriptions, connection/disconnection lifecycle, roaming rehome, stream

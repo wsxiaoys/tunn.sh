@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/domain/agent_status.dart';
-import 'package:conduit/core/domain/alert_id.dart';
-import 'package:conduit/core/domain/resume_latency_tracker.dart';
-import 'package:conduit/features/push/domain/push_keychain_material.dart';
-import 'package:conduit/features/push/domain/push_models.dart';
-import 'package:conduit/features/push/domain/push_service.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/domain/agent_status.dart';
+import 'package:tunn_app/core/domain/alert_id.dart';
+import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
+import 'package:tunn_app/features/push/domain/push_keychain_material.dart';
+import 'package:tunn_app/features/push/domain/push_models.dart';
+import 'package:tunn_app/features/push/domain/push_service.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/presentation/room_controller.dart';
 
 /// Coordinates push permission timing, always-on device token registration
 /// (APNs on iOS, FCM on Android), shared key material syncing for background

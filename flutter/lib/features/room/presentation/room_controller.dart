@@ -1,15 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/domain/room_target.dart';
-import 'package:conduit/core/presentation/tunn_loading.dart';
-import 'package:conduit/features/room/domain/pairing_client.dart';
-import 'package:conduit/features/room/domain/pairing_link.dart';
-import 'package:conduit/features/room/domain/room_client.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
-import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/domain/room_repository.dart';
 import 'package:flutter/foundation.dart';
+import 'package:tunn_app/core/app_failure.dart';
+import 'package:tunn_app/core/domain/room_target.dart';
+import 'package:tunn_app/core/presentation/tunn_loading.dart';
+import 'package:tunn_app/features/room/domain/pairing_client.dart';
+import 'package:tunn_app/features/room/domain/pairing_link.dart';
+import 'package:tunn_app/features/room/domain/room_client.dart';
+import 'package:tunn_app/features/room/domain/room_identity.dart';
+import 'package:tunn_app/features/room/domain/room_info.dart';
+import 'package:tunn_app/features/room/domain/room_repository.dart';
 
 /// The relay is the bastion every node session hops through. It is a real
 /// [RoomTarget] so the existing bastion machinery (`SshClientFactory` →

@@ -109,8 +109,8 @@ QA_SCENARIOS   ?=
 QA_SEED        ?=
 QA_CHAOS_STEPS ?=
 QA_OUT_ROOT    ?= /tmp/tunn-qa
-FLUTTER        ?= $(shell command -v flutter 2>/dev/null || echo /opt/data/flutter-sdk/flutter/bin/flutter)
-PUB_CACHE      ?= $(if $(wildcard /opt/data/flutter-pub-cache),/opt/data/flutter-pub-cache,)
+FLUTTER        ?= flutter
+PUB_CACHE      ?=
 
 ## qa: build binaries + libtunn.so and run the headless cross-stack QA matrix (QA_RACE, QA_TUNN_BIN, QA_MUXERS, QA_NETS, QA_SCENARIOS, QA_SEED)
 .PHONY: qa

@@ -1,8 +1,8 @@
 import 'dart:ffi';
 import 'dart:isolate';
 
-import 'package:conduit/core/native/tunn_dylib_loader.dart';
 import 'package:ffi/ffi.dart';
+import 'package:tunn_app/core/native/tunn_dylib_loader.dart';
 
 /// The native SOCKS5 calls the embedded Go bridge exposes. It is an interface so
 /// a test (or a future non-FFI backend) can stand in without the dylib.

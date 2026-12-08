@@ -1,14 +1,14 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/core/theme/app_theme.dart';
-import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/app_lock/domain/app_authenticator.dart';
-import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
-import 'package:conduit/features/app_lock/presentation/lock_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/core/theme/app_theme.dart';
+import 'package:tunn_app/core/theme/theme_controller.dart';
+import 'package:tunn_app/features/app_lock/domain/app_authenticator.dart';
+import 'package:tunn_app/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:tunn_app/features/app_lock/presentation/lock_page.dart';
 
 import '../../support/test_doubles.dart';
 
