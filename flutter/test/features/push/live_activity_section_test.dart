@@ -44,17 +44,13 @@ void main() {
     testWidgets('renders Option A preview and toggles state', (tester) async {
       final repo = InMemoryRoomRepository(
         identity: _testIdentity(),
-        relay: const RelayConfig(host: 'tunn.sh', port: 22),
         paired: true,
       );
       final roomController = RoomController(repo, _StubRoomClient());
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          platform: 'ios',
-          env: 'prod',
         ),
-        liveActivitySupported: true,
       );
       final relayCmds = <String>[];
       final relayClient = NativePushRelayClient(
@@ -136,7 +132,6 @@ void main() {
     ) async {
       final repo = InMemoryRoomRepository(
         identity: _testIdentity(),
-        relay: const RelayConfig(host: 'tunn.sh', port: 22),
         paired: true,
       );
       final roomController = RoomController(repo, _StubRoomClient());
@@ -144,10 +139,7 @@ void main() {
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          platform: 'ios',
-          env: 'prod',
         ),
-        liveActivitySupported: true,
       );
       final relayCmds = <String>[];
       final relayClient = NativePushRelayClient(
@@ -236,7 +228,6 @@ void main() {
     ) async {
       final repo = InMemoryRoomRepository(
         identity: _testIdentity(),
-        relay: const RelayConfig(host: 'tunn.sh', port: 22),
         paired: true,
       );
       final roomController = RoomController(repo, _StubRoomClient());
@@ -244,9 +235,7 @@ void main() {
         status: const PushStatus(
           status: PushAuthorizationStatus.denied,
           platform: 'android',
-          env: 'prod',
         ),
-        liveActivitySupported: true,
       );
       final relayClient = NativePushRelayClient(
         invoke:

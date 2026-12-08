@@ -11,7 +11,7 @@ import 'package:tunn_app/features/room/domain/inbox.dart';
 import 'package:tunn_app/features/room/domain/room_info.dart';
 
 void main() {
-  final baseNow = DateTime.utc(2026, 12, 5, 12, 0, 0);
+  final baseNow = DateTime.utc(2026, 12, 5, 12);
 
   group('inboxEntryId', () {
     test('uses since when non-empty, pushEnvelopeId when since is empty, else live', () {
@@ -824,7 +824,6 @@ void main() {
           node: 'workstation-a',
           tab: 't-empty',
           state: 'done',
-          since: '',
           receivedAt: DateTime.utc(2026, 12, 5, 11, 51),
         ),
         // Wrong room -> ignored
@@ -838,7 +837,7 @@ void main() {
           receivedAt: DateTime.utc(2026, 12, 5, 11, 52),
         ),
         // Non-alert state -> ignored
-        DeliveredPushAlert(
+        const DeliveredPushAlert(
           id: 'env-working',
           room: 'room-1',
           node: 'workstation-a',
@@ -890,7 +889,7 @@ void main() {
         tab: 't1',
         alertState: AgentState.done,
         since: '2026-12-05T10:00:00Z',
-        receivedAt: DateTime.utc(2026, 12, 5, 10, 0),
+        receivedAt: DateTime.utc(2026, 12, 5, 10),
         resolvedAt: DateTime.utc(2026, 12, 5, 10, 5),
       );
       final e2 = InboxEntry(
@@ -1209,7 +1208,7 @@ void main() {
             tab: 'p1',
             alertState: AgentState.blocked,
             since: '2026-12-05T11:00:00Z',
-            receivedAt: DateTime.utc(2026, 12, 5, 11, 0),
+            receivedAt: DateTime.utc(2026, 12, 5, 11),
             status: InboxItemStatus.read,
             readAt: DateTime.utc(2026, 12, 5, 11, 5),
             resolvedAt: DateTime.utc(2026, 12, 5, 11, 10),
@@ -1221,7 +1220,6 @@ void main() {
             alertState: AgentState.done,
             since: '2026-12-05T11:30:00Z',
             receivedAt: DateTime.utc(2026, 12, 5, 11, 30),
-            status: InboxItemStatus.unread,
           ),
         ];
 

@@ -92,7 +92,7 @@ class _RecordingTerminalRepo implements SshTerminalRepository {
         muxer: 'herdr',
         tabs: [
           TerminalTab(id: 'tab-1', title: 'shell', active: true),
-          TerminalTab(id: 'tab-7', title: 'claude', active: false),
+          TerminalTab(id: 'tab-7', title: 'claude'),
         ],
       ),
     );
@@ -178,7 +178,6 @@ void main() {
     final identity = _makeIdentity();
     final repo = InMemoryRoomRepository(
       identity: identity,
-      relay: const RelayConfig(host: 'tunn.sh', port: 22),
       paired: true,
       cachedRoom: cachedRoom,
     );
@@ -257,7 +256,6 @@ void main() {
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.denied,
-          env: 'prod',
           token: 'deadbeef',
         ),
       );
@@ -298,7 +296,6 @@ void main() {
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          env: 'prod',
         ),
         initialNotification: const PushTapPayload(
           node: 'gpu',
@@ -354,7 +351,6 @@ void main() {
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          env: 'prod',
         ),
         initialNotification: const PushTapPayload(
           node: 'gone-node',
@@ -394,7 +390,6 @@ void main() {
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          env: 'prod',
         ),
       );
       final harness = await pumpShell(
@@ -484,7 +479,6 @@ void main() {
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          env: 'prod',
         ),
         initialNotification: const PushTapPayload(
           node: 'gpu',
@@ -546,7 +540,6 @@ void main() {
       final pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          env: 'prod',
         ),
         initialNotification: const PushTapPayload(
           node: 'gpu',

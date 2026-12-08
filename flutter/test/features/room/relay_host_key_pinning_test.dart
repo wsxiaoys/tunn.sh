@@ -278,8 +278,6 @@ void main() {
     test('RoomController.setRelay clears hostKey when host or port changes', () async {
       final repo = InMemoryRoomRepository(
         relay: const RelayConfig(
-          host: 'tunn.sh',
-          port: 22,
           hostKey: pinnedRelayKey,
         ),
         paired: false,
@@ -289,13 +287,13 @@ void main() {
       expect(controller.relay.hostKey, pinnedRelayKey);
 
       // Same host & port without explicit hostKey preserves existing pin.
-      await controller.setRelay(const RelayConfig(host: 'tunn.sh', port: 22));
+      await controller.setRelay(const RelayConfig());
       expect(controller.relay.hostKey, pinnedRelayKey);
       expect(repo.relay.hostKey, pinnedRelayKey);
 
       // Changing host clears the old relay's hostKey for fresh TOFU.
       await controller.setRelay(
-        const RelayConfig(host: 'other.example.com', port: 22),
+        const RelayConfig(host: 'other.example.com'),
       );
       expect(controller.relay.hostKey, '');
       expect(repo.relay.hostKey, '');
@@ -304,7 +302,6 @@ void main() {
       await controller.setRelay(
         const RelayConfig(
           host: 'other.example.com',
-          port: 22,
           hostKey: pinnedRelayKey,
         ),
       );
@@ -406,11 +403,11 @@ void main() {
     });
 
     test('isHostKeyMismatch requires both a pinned hostKey and a mismatch error', () async {
-      final mismatchError = const AppFailure(
+      const mismatchError = AppFailure(
         'The relay refused the room request.',
         'ssh: handshake failed: knownhosts: key mismatch',
       );
-      final unrelatedError = const AppFailure(
+      const unrelatedError = AppFailure(
         'The relay refused the room request.',
         'connection timed out',
       );
@@ -434,7 +431,6 @@ void main() {
 
       // Empty hostKey + mismatch error -> false.
       final unpinnedRepo = InMemoryRoomRepository(
-        relay: const RelayConfig(hostKey: ''),
         paired: true,
       );
       final unpinnedController = RoomController(

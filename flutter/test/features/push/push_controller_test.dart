@@ -272,7 +272,6 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
         final room = RoomInfo(
@@ -390,7 +389,7 @@ void main() {
         });
 
         await repository.createIdentity();
-        await repository.saveRelay(const RelayConfig(host: 'tunn.sh', port: 22));
+        await repository.saveRelay(const RelayConfig());
         await repository.savePaired(true);
 
         await repository.clearIdentity();
@@ -408,7 +407,6 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
         final roomController = RoomController(
@@ -420,7 +418,6 @@ void main() {
         final pushService = FakePushService(
           status: const PushStatus(
             status: PushAuthorizationStatus.denied,
-            env: 'prod',
             token: 'aabbccdd',
           ),
         );
@@ -474,7 +471,6 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: false,
         );
         final roomController = RoomController(
@@ -486,11 +482,6 @@ void main() {
         final pushService = FakePushService(
           status: const PushStatus(
             status: PushAuthorizationStatus.notDetermined,
-            env: 'prod',
-          ),
-          permissionResult: const PushPermissionResult(
-            granted: true,
-            status: PushAuthorizationStatus.authorized,
           ),
         );
         final relayClient = NativePushRelayClient(
@@ -546,7 +537,6 @@ void main() {
 
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
         final room = RoomInfo(
@@ -564,7 +554,6 @@ void main() {
         final pushService = FakePushService(
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
-            env: 'prod',
           ),
         );
         final relayClient = NativePushRelayClient(
@@ -607,15 +596,13 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
-        final room = const RoomInfo(room: 'room-1', self: 'ios', nodes: []);
+        const room = RoomInfo(room: 'room-1', self: 'ios', nodes: []);
         final roomController = RoomController(repo, _StaticRoomClient(room));
         final pushService = FakePushService(
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
-            env: 'prod',
             token: 'cafe0123',
           ),
         );
@@ -670,16 +657,11 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
-        final room = const RoomInfo(room: 'room-1', self: 'ios', nodes: []);
+        const room = RoomInfo(room: 'room-1', self: 'ios', nodes: []);
         final roomController = RoomController(repo, _StaticRoomClient(room));
         final pushService = FakePushService(
-          status: const PushStatus(
-            status: PushAuthorizationStatus.notDetermined,
-            env: 'sandbox',
-          ),
           permissionResult: const PushPermissionResult(
             granted: false,
             status: PushAuthorizationStatus.denied,
@@ -723,7 +705,6 @@ void main() {
         pushService.status = const PushStatus(
           status: PushAuthorizationStatus.authorized,
           env: 'sandbox',
-          token: null,
         );
         pushService.permissionResult = const PushPermissionResult(
           granted: true,
@@ -753,7 +734,6 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
         const sinceBlk = '2026-12-06T12:00:00Z';
@@ -1000,7 +980,6 @@ void main() {
 
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
         final roomController = RoomController(
@@ -1206,10 +1185,9 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
-        final room = const RoomInfo(
+        const room = RoomInfo(
           room: 'room-1',
           self: 'android',
           nodes: [],
@@ -1219,7 +1197,6 @@ void main() {
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             platform: 'android',
-            env: 'prod',
           ),
         );
         final execCalls = <String>[];
@@ -1273,10 +1250,9 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
-        final room = const RoomInfo(
+        const room = RoomInfo(
           room: 'room-1',
           self: 'android',
           nodes: [],
@@ -1287,7 +1263,6 @@ void main() {
           status: const PushStatus(
             status: PushAuthorizationStatus.authorized,
             platform: 'android',
-            env: 'prod',
             token: sharedHexToken,
           ),
         );
@@ -1329,7 +1304,6 @@ void main() {
           const PushTokenEvent(
             token: sharedHexToken,
             env: 'prod',
-            platform: 'ios',
           ),
         );
         await Future<void>.delayed(Duration.zero);
@@ -1347,10 +1321,9 @@ void main() {
         final identity = _realEd25519Identity();
         final repo = InMemoryRoomRepository(
           identity: identity,
-          relay: const RelayConfig(host: 'tunn.sh', port: 22),
           paired: true,
         );
-        final room = const RoomInfo(
+        const room = RoomInfo(
           room: 'room-1',
           self: 'android',
           nodes: [],
@@ -1360,7 +1333,6 @@ void main() {
           status: const PushStatus(
             status: PushAuthorizationStatus.unknown,
             platform: 'android',
-            env: 'prod',
           ),
         );
         final execCalls = <String>[];
@@ -1478,7 +1450,6 @@ void main() {
         const iosEvent = PushTokenEvent(
           token: 'deadbeef',
           env: 'prod',
-          platform: 'ios',
         );
         const androidEvent = PushTokenEvent(
           token: 'deadbeef',
@@ -1498,7 +1469,7 @@ void main() {
   });
 
   group('NativePushRelayClient validation', () {
-    const relay = RelayConfig(host: 'tunn.sh', port: 22);
+    const relay = RelayConfig();
 
     test('builds Android push register command and preserves FCM token case', () async {
       final identity = _realEd25519Identity();
@@ -1611,7 +1582,6 @@ void main() {
         client.registerToken(
           relay: relay,
           identity: identity,
-          platform: 'ios',
           env: 'prod',
           token: 'not-hex-token:123',
         ),

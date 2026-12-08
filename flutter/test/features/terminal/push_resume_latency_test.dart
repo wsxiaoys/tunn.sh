@@ -1541,7 +1541,6 @@ void main() {
               ),
             ],
           ),
-          initialTabAccepted: false,
         );
         final repo = _CapturingTerminalRepository((_, _, callIndex) async {
           return callIndex == 0 ? initialSession : reconnectedSession;
@@ -1604,7 +1603,6 @@ void main() {
         // Reconnected node has degraded ctrl (fetchState returns null).
         final degradedSession = _ControllableAuxSession(
           state: const TermState(muxer: 'rex'),
-          initialTabAccepted: false,
         )..fetchStateReturnsNull = true;
         final repo = _CapturingTerminalRepository((_, _, callIndex) async {
           return callIndex == 0 ? initialSession : degradedSession;

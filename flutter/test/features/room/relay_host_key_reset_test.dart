@@ -119,7 +119,6 @@ void main() {
       tester,
     ) async {
       final repo = InMemoryRoomRepository(
-        relay: const RelayConfig(hostKey: ''),
         paired: true,
       );
       final client = FakeRoomClient(

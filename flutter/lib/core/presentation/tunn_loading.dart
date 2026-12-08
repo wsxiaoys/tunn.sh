@@ -164,7 +164,7 @@ class TunnSurfaceOverlay extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (badge != null) badge,
+              ?badge,
               if (title.isNotEmpty) ...[
                 if (badge != null) SizedBox(height: framedIndicator ? 16 : 12),
                 Text(

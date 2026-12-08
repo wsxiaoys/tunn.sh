@@ -280,7 +280,6 @@ void main() {
           app: 'claude',
           cwd: '~/workspace/app',
           cwdLabel: 'app',
-          active: false,
         ),
       ]);
       expect(state.harnesses, const [

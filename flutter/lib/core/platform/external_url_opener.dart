@@ -1,8 +1,9 @@
 import 'package:flutter/services.dart';
 
-/// The app-wide channel the iOS (`AppDelegate.swift`) and macOS
-/// (`MainFlutterWindow.swift`) runners register to hand a URL to the system:
-/// `UIApplication.shared.open` / `NSWorkspace.shared.open`.
+/// The app-wide channel the iOS (`AppDelegate.swift`), macOS
+/// (`MainFlutterWindow.swift`), and Android (`MainActivity.kt`) runners
+/// register to hand a URL to the system: `UIApplication.shared.open` /
+/// `NSWorkspace.shared.open` / `Intent.ACTION_VIEW`.
 const MethodChannel externalUrlChannel = MethodChannel('sh.tunn/external_url');
 
 /// Opens [url] in the system browser (Safari on the phone), outside the app.

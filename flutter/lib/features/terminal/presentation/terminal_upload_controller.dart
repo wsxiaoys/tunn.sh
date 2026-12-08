@@ -1,5 +1,3 @@
-// ignore_for_file: prefer_initializing_formals
-
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -44,10 +42,9 @@ class TerminalUploadItem {
 class TerminalUploadController extends ChangeNotifier {
   TerminalUploadController({
     required this.host,
-    required SftpRepository repository,
+    required this._repository,
     DateTime Function()? now,
-  }) : _repository = repository,
-       _now = now ?? DateTime.now;
+  }) : _now = now ?? DateTime.now;
 
   final RoomTarget host;
   final SftpRepository _repository;

@@ -343,7 +343,6 @@ List<Widget> buildRoomAppBarActions({
       listenable: controller,
       builder: (context, _) => TunnRefreshButton(
         key: const ValueKey('room-appbar-refresh'),
-        tooltip: 'Refresh',
         busy: controller.status == RoomStatus.connecting,
         suppressed:
             controller.refreshTrigger == RefreshTrigger.pull ||

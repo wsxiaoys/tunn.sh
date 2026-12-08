@@ -140,7 +140,7 @@ void main() {
 
   group('NativePushRelayClient.registerLiveActivity', () {
     late RoomIdentity identity;
-    const relay = RelayConfig(host: 'tunn.sh', port: 22);
+    const relay = RelayConfig();
 
     setUp(() {
       identity = _makeIdentity();
@@ -320,7 +320,6 @@ void main() {
       identity = _makeIdentity();
       repo = InMemoryRoomRepository(
         identity: identity,
-        relay: const RelayConfig(host: 'tunn.sh', port: 22),
         paired: true,
       );
       roomClient = _MutableRoomClient(
@@ -343,10 +342,8 @@ void main() {
       pushService = FakePushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          platform: 'ios',
           env: 'sandbox',
         ),
-        liveActivitySupported: true,
       );
       relayCmds = <String>[];
       relayClient = NativePushRelayClient(
@@ -551,9 +548,7 @@ void main() {
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
           platform: 'android',
-          env: 'prod',
         ),
-        liveActivitySupported: true,
       );
       final androidController = LiveActivityController(
         pushService: androidPush,
@@ -882,8 +877,6 @@ void main() {
       final gatedPush = _GatedPushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          platform: 'ios',
-          env: 'prod',
         ),
       );
       final supportGate = Completer<bool>();
@@ -923,8 +916,6 @@ void main() {
       final gatedPush = _GatedPushService(
         status: const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          platform: 'ios',
-          env: 'prod',
         ),
       );
       final gatedController = LiveActivityController(
@@ -961,8 +952,6 @@ void main() {
       statusGate.complete(
         const PushStatus(
           status: PushAuthorizationStatus.authorized,
-          platform: 'ios',
-          env: 'prod',
         ),
       );
       await enableFuture;
@@ -1037,7 +1026,7 @@ void main() {
       expect(await service.isLiveActivitySupported(), isTrue);
       await service.setLiveActivityEnabled(true);
       await service.syncLiveActivity(
-        const LiveActivityCounts(working: 2, blocked: 1, error: 0, done: 3),
+        const LiveActivityCounts(working: 2, blocked: 1, done: 3),
       );
       await service.endLiveActivity(dismissImmediately: true);
       expect(await service.getInitialDeepLink(), 'tunn://inbox');

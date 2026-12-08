@@ -29,9 +29,8 @@ typedef RelayExecInvoker =
 /// Runs `push register` and `push unregister` over the embedded engine's shared
 /// relay connection pool (`tunn_relay_exec`).
 class NativePushRelayClient implements PushRelayClient {
-  NativePushRelayClient({RelayExecInvoker? invoke, String relayHostKey = ''})
-    : _invoke = invoke ?? isolateRelayExec,
-      _relayHostKey = relayHostKey;
+  NativePushRelayClient({RelayExecInvoker? invoke, this._relayHostKey = ''})
+    : _invoke = invoke ?? isolateRelayExec;
 
   final RelayExecInvoker _invoke;
   final String _relayHostKey;

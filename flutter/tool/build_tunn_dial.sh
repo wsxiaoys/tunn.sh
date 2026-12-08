@@ -16,8 +16,10 @@ out="$root/flutter/macos/Frameworks"
 mkdir -p "$out"
 cd "$root"
 
-# GOARCH matches the macOS slice the Runner project builds (arm64).
-CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build \
+# Default to the host architecture so both Apple Silicon (arm64) and Intel
+# (amd64) Macs work; set GOARCH=... to override.
+arch="${GOARCH:-$(go env GOARCH)}"
+CGO_ENABLED=1 GOOS=darwin GOARCH="$arch" go build \
   -buildmode=c-shared \
   -o "$out/libtunn.dylib" \
   ./cmd/libtunn
