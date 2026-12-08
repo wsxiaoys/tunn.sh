@@ -22,3 +22,39 @@ func Bool(name string, def bool) bool {
 	}
 	return def
 }
+
+// winOpenSSHFDStateSuffix is the suffix of the internal environment variable
+// Win32-OpenSSH's win32compat layer injects into ProxyCommand children
+// (<guid>_POSIX_FD_STATE=...) to pass inherited fd state. If a ProxyCommand
+// passes that variable on to a nested ssh.exe (or a detached helper that later
+// spawns ssh.exe), the inner ssh.exe misinterprets Go's synchronous pipes as
+// overlapped/nonblocking handles and deadlocks.
+const winOpenSSHFDStateSuffix = "_POSIX_FD_STATE"
+
+// CleanSubprocessEnv returns a copy of environ with Win32-OpenSSH's internal
+// *_POSIX_FD_STATE variables removed (case-insensitive key suffix match). All
+// other entries are preserved in order.
+func CleanSubprocessEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if isWinOpenSSHFDState(entry) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// SubprocessEnv returns os.Environ() sanitized with CleanSubprocessEnv for
+// child ssh / tunn subprocesses.
+func SubprocessEnv() []string {
+	return CleanSubprocessEnv(os.Environ())
+}
+
+func isWinOpenSSHFDState(entry string) bool {
+	key, _, _ := strings.Cut(entry, "=")
+	if len(key) < len(winOpenSSHFDStateSuffix) {
+		return false
+	}
+	return strings.EqualFold(key[len(key)-len(winOpenSSHFDStateSuffix):], winOpenSSHFDStateSuffix)
+}

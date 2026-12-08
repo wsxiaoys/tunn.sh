@@ -13,10 +13,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
@@ -116,8 +118,23 @@ func formatSignalIdentity(relay string, sshCmd []string, home, agentSock string)
 	return b.String()
 }
 
+const winDefaultSSHAgentPipe = `\\.\pipe\openssh-ssh-agent`
+
+// normalizeAgentSock canonicalizes SSH_AUTH_SOCK for the signal identity key.
+// On Windows, Win32-OpenSSH injects SSH_AUTH_SOCK=\\.\pipe\openssh-ssh-agent
+// into ProxyCommand children, while PowerShell / cmd runs with SSH_AUTH_SOCK=""
+// and still talks to that same default Windows OpenSSH agent pipe. Treating the
+// default pipe as "" on Windows ensures both environments compute the same
+// signalKey and share one warm `_signal` proxy.
+func normalizeAgentSock(goos, sock string) string {
+	if goos == "windows" && strings.EqualFold(sock, winDefaultSSHAgentPipe) {
+		return ""
+	}
+	return sock
+}
+
 func signalIdentity(relay string, sshCmd []string) string {
-	return formatSignalIdentity(relay, sshCmd, envHome(), os.Getenv("SSH_AUTH_SOCK"))
+	return formatSignalIdentity(relay, sshCmd, envHome(), normalizeAgentSock(runtime.GOOS, os.Getenv("SSH_AUTH_SOCK")))
 }
 
 // signalKey is the stable 16-hex-character key of the authenticated principal a
@@ -161,6 +178,7 @@ type signalClient struct {
 	hasHome    bool
 	agentSock  string
 	hasAgent   bool
+	goos       string
 	spawnFn    func(relay, sock string) error
 	execFn     func() (string, error)
 }
@@ -193,7 +211,11 @@ func (c signalClient) identity(relay string) string {
 	if !c.hasAgent {
 		agent = os.Getenv("SSH_AUTH_SOCK")
 	}
-	return formatSignalIdentity(relay, sshCmd, home, agent)
+	goos := c.goos
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	return formatSignalIdentity(relay, sshCmd, home, normalizeAgentSock(goos, agent))
 }
 
 func (c signalClient) key(relay string) string {
@@ -347,7 +369,7 @@ func (c signalClient) launch(relay, sock string) error {
 	}
 	defer devnull.Close()
 	cmd := exec.Command(exe, "_signal", "--relay", relay, "--sock", sock)
-	cmd.Env = os.Environ()
+	cmd.Env = env.SubprocessEnv()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
 	detachChild(cmd)
 	if err := cmd.Start(); err != nil {
@@ -573,6 +595,7 @@ func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, erro
 	}
 	args := signalUpstreamArgs(cfg.Relay, proxyCmd)
 	cmd := exec.Command(sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
+	cmd.Env = env.SubprocessEnv()
 	hideWindow(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

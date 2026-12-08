@@ -173,6 +173,7 @@ func fetchRoomSkill(ctx context.Context, sshCmd []string, relay string) (string,
 	args = append(args, host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
 
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
+	cmd.Env = env.SubprocessEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

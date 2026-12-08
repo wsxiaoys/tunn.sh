@@ -13,8 +13,10 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
 )
 
@@ -136,6 +138,17 @@ type sshCLI struct {
 	// signal configures the caller-side `_signal` proxy client. Zero value uses
 	// production defaults.
 	signal signalClient
+
+	// Test seams for DialRelay readiness timeout handling.
+	startTimeout     time.Duration
+	skipPipeDeadline bool
+}
+
+func (t *sshCLI) readinessTimeout() time.Duration {
+	if t.startTimeout > 0 {
+		return t.startTimeout
+	}
+	return relayStartTimeout
 }
 
 // SetResumeFallback implements resumeFallbackTransport.
@@ -220,6 +233,7 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	// CommandContext so a loser's dial is reaped when its attempt is canceled;
 	// the winner's context is never canceled, so the process outlives the race.
 	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
+	cmd.Env = env.SubprocessEnv()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -255,14 +269,36 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	p := &process{cmd: cmd}
 	br := bufio.NewReader(pr)
 	if !t.resumeFallback {
-		_ = pr.SetReadDeadline(time.Now().Add(relayStartTimeout))
-		if _, err := br.Peek(1); err != nil {
-			p.Kill()
-			_ = pr.Close()
+		timeout := t.readinessTimeout()
+		if !t.skipPipeDeadline {
+			_ = pr.SetReadDeadline(time.Now().Add(timeout))
+		}
+		// On Windows, os.Pipe does not support read deadlines (SetReadDeadline
+		// returns os.ErrNoDeadline), so a stalled `ssh -W` would block Peek(1)
+		// forever. Guard it with an explicit timer that kills the child and
+		// closes the read end once timeout elapses.
+		var timedOut atomic.Bool
+		var killOnce sync.Once
+		killAndClose := func() {
+			killOnce.Do(func() {
+				p.Kill()
+				_ = pr.Close()
+			})
+		}
+		timer := time.AfterFunc(timeout, func() {
+			timedOut.Store(true)
+			killAndClose()
+		})
+		_, err := br.Peek(1)
+		stopped := timer.Stop()
+		if err != nil || !stopped {
+			killAndClose()
+			_ = stdin.Close()
 			// The path never became ready: `ssh -W` (or the relay behind it)
-			// refused. Reap the child so its stderr is fully copied, then
-			// surface that server/ssh message instead of a bare io.EOF — the
-			// relay already said exactly why (unknown/offline/denied target).
+			// refused or timed out. Reap the child so its stderr is fully
+			// copied, then surface that server/ssh message instead of a bare
+			// io.EOF — the relay already said exactly why (unknown/offline/denied
+			// target).
 			select {
 			case <-waited:
 			case <-time.After(relayStderrGrace):
@@ -270,9 +306,14 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 			if msg := strings.TrimSpace(errb.String()); msg != "" {
 				return nil, errors.New(msg)
 			}
+			if timedOut.Load() || !stopped {
+				return nil, context.DeadlineExceeded
+			}
 			return nil, err
 		}
-		_ = pr.SetReadDeadline(time.Time{})
+		if !t.skipPipeDeadline {
+			_ = pr.SetReadDeadline(time.Time{})
+		}
 	}
 	return &relayPipe{br: br, w: stdin, rd: pr, proc: p, waited: waited}, nil
 }
@@ -359,6 +400,7 @@ func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 // killed loser does not linger as a zombie.
 func (t *sshCLI) DialDiag(ctx context.Context) (DiagStream, error) {
 	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs()...)...)
+	cmd.Env = env.SubprocessEnv()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

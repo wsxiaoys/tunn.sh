@@ -272,6 +272,7 @@ func syncBaseArgsFor(goos, relay string) []string {
 // runSSH runs the ssh command with args and returns its stdout.
 func runSSH(ctx context.Context, sshCmd, args []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
+	cmd.Env = env.SubprocessEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
@@ -310,6 +311,7 @@ func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, 
 // managed ssh config block in place.
 func runRefresh(ctx context.Context, bin, relay string) error {
 	cmd := exec.CommandContext(ctx, bin, "_refresh-ssh-config", "--relay", relay)
+	cmd.Env = env.SubprocessEnv()
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run()

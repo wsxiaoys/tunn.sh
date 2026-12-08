@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"tunn.sh/internal/env"
 )
 
 // ResolveIdentity returns the private key stock ssh would use for host:port, as
@@ -23,7 +25,9 @@ func ResolveIdentity(sshCmd []string, host, port string) string {
 		args = append(args, "-p", port)
 	}
 	args = append(args, "-G", host)
-	out, err := exec.Command(prog, args...).Output()
+	cmd := exec.Command(prog, args...)
+	cmd.Env = env.SubprocessEnv()
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

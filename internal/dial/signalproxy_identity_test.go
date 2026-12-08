@@ -201,3 +201,43 @@ func TestSignalProxyReuseSameIdentity(t *testing.T) {
 		t.Fatalf("spawned %d proxies for one identity, want 1 (warm reuse regressed)", n)
 	}
 }
+
+// TestSignalKeyNormalizesWinDefaultAgentSock pins that on Windows, an empty
+// SSH_AUTH_SOCK (PowerShell / cmd) and Win32-OpenSSH's default named pipe
+// (\\.\pipe\openssh-ssh-agent, any case, injected into ProxyCommand children)
+// hash to the same signalKey so both share one warm `_signal` proxy, while
+// non-default pipes remain distinct and Unix leaves SSH_AUTH_SOCK untouched.
+func TestSignalKeyNormalizesWinDefaultAgentSock(t *testing.T) {
+	t.Parallel()
+	newClient := func(goos, agent string) signalClient {
+		return signalClient{
+			sshCmd:    []string{"ssh"},
+			home:      `C:\Users\alice`,
+			hasHome:   true,
+			agentSock: agent,
+			hasAgent:  true,
+			goos:      goos,
+		}
+	}
+
+	winEmpty := newClient("windows", "").key("tunn.sh")
+	winDefault := newClient("windows", `\\.\pipe\openssh-ssh-agent`).key("tunn.sh")
+	winUpper := newClient("windows", `\\.\PIPE\OPENSSH-SSH-AGENT`).key("tunn.sh")
+	if winDefault != winEmpty {
+		t.Fatalf("windows default agent pipe key = %q, want %q (same as empty)", winDefault, winEmpty)
+	}
+	if winUpper != winEmpty {
+		t.Fatalf("windows uppercase default agent pipe key = %q, want %q (same as empty)", winUpper, winEmpty)
+	}
+
+	winOther := newClient("windows", `\\.\pipe\1password`).key("tunn.sh")
+	if winOther == winEmpty {
+		t.Fatalf("windows non-default agent pipe must produce a distinct key, both %q", winEmpty)
+	}
+
+	unixEmpty := newClient("linux", "").key("tunn.sh")
+	unixPipe := newClient("linux", `\\.\pipe\openssh-ssh-agent`).key("tunn.sh")
+	if unixPipe == unixEmpty {
+		t.Fatalf("unix must leave SSH_AUTH_SOCK untouched, both %q", unixEmpty)
+	}
+}
