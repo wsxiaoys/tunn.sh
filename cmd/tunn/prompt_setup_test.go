@@ -78,15 +78,19 @@ func TestSetupModelCancel(t *testing.T) {
 func TestSetupModelViewClaudeNote(t *testing.T) {
 	withClaude := newSetupModel(prefs.Default(), true).View().Content
 	for _, want := range []string{
-		"What should tunn.sh set up on this machine?",
-		"[✓]",
-		"SSH config",
+		"Set up on this machine",
+		"▸",
+		"[x]",
+		"ssh config",
 		"~/.ssh/config",
-		"Coding agent skill",
+		"agent skill",
 		"~/.agents/skills/tunn (+ ~/.claude)",
-		"Auto-update",
+		"auto-update",
 		"~/.cache/tunn.sh/tunn",
-		"↑/↓ move · space toggle · ⏎ continue · ctrl+c cancel",
+		"space",
+		"toggle",
+		"enter",
+		"continue",
 	} {
 		if !strings.Contains(withClaude, want) {
 			t.Errorf("view with claude missing %q:\n%s", want, withClaude)

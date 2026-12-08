@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"golang.org/x/sys/unix"
 
 	"tunn.sh/internal/prefs"
@@ -77,21 +78,21 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool) setupModel {
 	return setupModel{
 		items: []setupItem{
 			{
-				label:   "SSH config",
+				label:   "ssh config",
 				path:    "~/.ssh/config",
-				desc:    "Enables `ssh <node>.tunn` with faster direct QUIC and session resume",
+				desc:    "ssh <node>.tunn — direct QUIC & session resume",
 				checked: initial.SSHConfig,
 			},
 			{
-				label:   "Coding agent skill",
+				label:   "agent skill",
 				path:    skillPath,
-				desc:    "Lets coding agents discover your room and run commands/transfers on nodes",
+				desc:    "makes coding agents aware of your room — run & offload work on any node",
 				checked: initial.Skill,
 			},
 			{
-				label:   "Auto-update",
+				label:   "auto-update",
 				path:    "~/.cache/tunn.sh/tunn",
-				desc:    "Recommended while tunn.sh is in beta: security fixes, new features, and speedups",
+				desc:    "pull fixes and speedups while tunn.sh is in beta",
 				checked: initial.AutoUpdate,
 			},
 		},
@@ -131,19 +132,24 @@ func (m setupModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m setupModel) View() tea.View {
 	var b strings.Builder
-	b.WriteString(pickTitle.Render("What should tunn.sh set up on this machine?") + "\n\n")
+	b.WriteString(pickTitle.Render("Set up on this machine") + "\n\n")
+	width := 0
+	for _, item := range m.items {
+		width = max(width, lipgloss.Width(item.label))
+	}
 	for i, item := range m.items {
 		cursor, label := "  ", item.label
 		if i == m.cursor {
-			cursor, label = pickCursor.Render("❯ "), pickSel.Render(item.label)
+			cursor, label = pickCursor.Render("▸ "), pickSel.Render(item.label)
 		}
-		box := "[ ]"
+		box := pickDim.Render("[ ]")
 		if item.checked {
-			box = "[✓]"
+			box = pickGood.Render("[x]")
 		}
-		b.WriteString(cursor + box + " " + label + "  " + pickDim.Render(item.path) + "\n")
+		pad := strings.Repeat(" ", width-lipgloss.Width(item.label))
+		b.WriteString(cursor + box + " " + label + pad + "  " + pickDim.Render(item.path) + "\n")
 		b.WriteString("      " + pickDim.Render(item.desc) + "\n\n")
 	}
-	b.WriteString(pickDim.Render("  ↑/↓ move · space toggle · ⏎ continue · ctrl+c cancel") + "\n")
+	b.WriteString(pickHint("↑/↓", "move", "space", "toggle", "enter", "continue", "esc", "cancel") + "\n")
 	return tea.NewView(b.String())
 }
