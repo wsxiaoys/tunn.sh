@@ -448,6 +448,40 @@ void main() {
       expect(notifications, 1);
     });
 
+    test('flushes when ESC c (RIS) arrives inside a buffered sync block', () {
+      final t = createTerminal(cols: 20, rows: 4);
+      t.write('old');
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[?2026hpartial');
+      expect(t.synchronizedOutputMode, isTrue);
+      expect(notifications, 0);
+      expect(lineText(t, 0), 'old');
+
+      t.write('\x1bcreset');
+      expect(t.synchronizedOutputMode, isFalse);
+      expect(notifications, 1);
+      expect(lineText(t, 0), 'reset');
+    });
+
+    test('handles ?2026h opener split across chunk boundaries', () {
+      final t = createTerminal(cols: 20, rows: 4);
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[?202');
+      expect(t.synchronizedOutputMode, isFalse);
+      t.write('6hfirst ');
+      expect(t.synchronizedOutputMode, isTrue);
+      final beforeClose = notifications;
+
+      t.write('second\x1b[?2026l');
+      expect(t.synchronizedOutputMode, isFalse);
+      expect(notifications, beforeClose + 1);
+      expect(lineText(t, 0), 'first second');
+    });
+
     test('TerminalDebugger records synchronized output mode without error', () {
       final debugger = TerminalDebugger();
       debugger.write('\x1b[?2026h\x1b[?2026l');

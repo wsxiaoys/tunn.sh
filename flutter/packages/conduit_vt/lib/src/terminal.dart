@@ -184,6 +184,8 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   final StringBuffer _syncBuffer = StringBuffer();
 
+  String _syncScanTail = '';
+
   Timer? _syncTimeoutTimer;
 
   bool _inWrite = false;
@@ -284,6 +286,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   void resetParser() {
     _cancelSyncTimeout();
     _syncBuffer.clear();
+    _syncScanTail = '';
     _synchronizedOutputMode = false;
     _syncDirty = false;
     _syncBufferedBytes = 0;
@@ -299,17 +302,20 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     }
 
     if (_synchronizedOutputMode) {
-      final prevLen = _syncBuffer.length;
       _syncBuffer.write(data);
       _syncBufferedBytes = _syncBuffer.length;
-      final scanStart = max(0, prevLen - 32);
-      final buffered = _syncBuffer.toString();
-      final hasEnd = _syncEndPattern.hasMatch(buffered.substring(scanStart));
+      final window = _syncScanTail.isEmpty ? data : '$_syncScanTail$data';
+      final hasEnd = _syncEndPattern.hasMatch(window);
       if (!hasEnd && _syncBufferedBytes <= _maxSynchronizedOutputBytes) {
+        _syncScanTail = window.length <= 32
+            ? window
+            : window.substring(window.length - 32);
         return;
       }
       _cancelSyncTimeout();
+      final buffered = _syncBuffer.toString();
       _syncBuffer.clear();
+      _syncScanTail = '';
       _syncBufferedBytes = 0;
       _synchronizedOutputMode = false;
       if (!hasEnd) {
@@ -332,9 +338,10 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     if (openSyncStart != null) {
       if (openSyncStart > 0) {
         _parseDirect(data.substring(0, openSyncStart));
-        _synchronizedOutputMode = false;
-        _syncDirty = false;
-        notifyListeners();
+        if (!_synchronizedOutputMode) {
+          _syncDirty = false;
+          notifyListeners();
+        }
       }
       final tail = data.substring(openSyncStart);
       if (tail.length > _maxSynchronizedOutputBytes) {
@@ -348,6 +355,9 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
       _syncDirty = true;
       _syncBuffer.write(tail);
       _syncBufferedBytes = _syncBuffer.length;
+      _syncScanTail = tail.length <= 32
+          ? tail
+          : tail.substring(tail.length - 32);
       _armSyncTimeout();
       return;
     }
@@ -358,8 +368,12 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
       // A split `?2026h` completed inside `_parser` across chunk boundaries.
       _syncDirty = true;
       _syncBufferedBytes += data.length;
+      _syncScanTail = data.length <= 32
+          ? data
+          : data.substring(data.length - 32);
       if (_syncBufferedBytes > _maxSynchronizedOutputBytes) {
         _cancelSyncTimeout();
+        _syncScanTail = '';
         _synchronizedOutputMode = false;
         _syncDirty = false;
         _syncBufferedBytes = 0;
@@ -394,17 +408,15 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     }
     var pos = 0;
     while (pos < data.length) {
-      final start = _syncStartPattern.firstMatch(data.substring(pos));
+      final start = _syncStartPattern.allMatches(data, pos).firstOrNull;
       if (start == null) {
         return null;
       }
-      final absStart = pos + start.start;
-      final afterStart = pos + start.end;
-      final end = _syncEndPattern.firstMatch(data.substring(afterStart));
+      final end = _syncEndPattern.allMatches(data, start.end).firstOrNull;
       if (end == null) {
-        return absStart;
+        return start.start;
       }
-      pos = afterStart + end.end;
+      pos = end.end;
     }
     return null;
   }
@@ -428,6 +440,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     }
     final pending = _syncBuffer.toString();
     _syncBuffer.clear();
+    _syncScanTail = '';
     _syncBufferedBytes = 0;
     _synchronizedOutputMode = false;
     if (pending.isNotEmpty) {
@@ -700,6 +713,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     _bracketedPasteMode = false;
     _cancelSyncTimeout();
     _syncBuffer.clear();
+    _syncScanTail = '';
     _synchronizedOutputMode = false;
     _syncDirty = false;
     _syncBufferedBytes = 0;
@@ -1105,6 +1119,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
       5 => _reverseDisplayMode ? 1 : 2,
       6 => _originMode ? 1 : 2,
       7 => _autoWrapMode ? 1 : 2,
+      9 => _mouseMode == MouseMode.clickOnly ? 1 : 2,
       12 => _cursorBlinkMode ? 1 : 2,
       25 => _cursorVisibleMode ? 1 : 2,
       47 || 1047 || 1049 => isUsingAltBuffer ? 1 : 2,
