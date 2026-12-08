@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -573,15 +574,34 @@ func TestTopLevelHelp(t *testing.T) {
 	}
 }
 
-// `tunn version` prints one identification line to stdout and exits 0.
+// `tunn version` / `-version` / `--version` print one identification line to
+// stdout and exit 0, preserving the `tunn <os>/<arch>` prefix that selfupdate
+// preflight and platform checks rely on.
 func TestTopLevelVersion(t *testing.T) {
 	t.Parallel()
-	var out, errb strings.Builder
-	if code := run([]string{"version"}, &out, &errb); code != 0 {
-		t.Fatalf("version exit = %d, want 0", code)
-	}
-	if !strings.HasPrefix(out.String(), "tunn ") {
-		t.Errorf("version stdout = %q", out.String())
+	wantPrefix := fmt.Sprintf("tunn %s/%s", runtime.GOOS, runtime.GOARCH)
+	var first string
+	for _, arg := range []string{"version", "-version", "--version"} {
+		var out, errb strings.Builder
+		if code := run([]string{arg}, &out, &errb); code != 0 {
+			t.Fatalf("run(%q) exit = %d, want 0", arg, code)
+		}
+		if errb.Len() != 0 {
+			t.Errorf("run(%q) stderr = %q, want empty", arg, errb.String())
+		}
+		got := out.String()
+		if !strings.HasSuffix(got, "\n") || strings.Count(got, "\n") != 1 {
+			t.Errorf("run(%q) stdout = %q, want single newline-terminated line", arg, got)
+		}
+		line := strings.TrimSuffix(got, "\n")
+		if line != wantPrefix && !strings.HasPrefix(line, wantPrefix+" (") {
+			t.Errorf("run(%q) stdout = %q, want prefix %q", arg, got, wantPrefix)
+		}
+		if first == "" {
+			first = got
+		} else if got != first {
+			t.Errorf("run(%q) stdout = %q, want same as version %q", arg, got, first)
+		}
 	}
 }
 

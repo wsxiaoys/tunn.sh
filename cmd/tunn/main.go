@@ -44,7 +44,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
+
+	"tunn.sh/internal/buildinfo"
 )
 
 // Exit codes.
@@ -100,7 +101,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runSSH443Bridge(args[1:], stderr)
 	case "_signal":
 		return runSignal(args[1:], stderr)
-	case "version":
+	case "version", "-version", "--version":
 		runVersion(stdout)
 		return 0
 	default:
@@ -201,5 +202,5 @@ func parseFlags(fs *flag.FlagSet, args []string) int {
 // before replacing $cache/tunn, so it must stay side-effect free and always
 // succeed on a healthy build.
 func runVersion(w io.Writer) {
-	fmt.Fprintf(w, "tunn %s/%s\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintln(w, buildinfo.String("tunn"))
 }

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -245,6 +247,56 @@ func TestParseConfigErrors(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "--addr:") {
 			t.Errorf("error = %q, want --addr: prefix", err.Error())
+		}
+	})
+}
+
+func TestVersionFlag(t *testing.T) {
+	t.Parallel()
+	for _, arg := range []string{"--version", "-version"} {
+		t.Run(arg, func(t *testing.T) {
+			t.Parallel()
+			var stderr bytes.Buffer
+			_, err := parseConfig([]string{arg}, mapEnv(nil), &stderr)
+			if !errors.Is(err, errVersion) {
+				t.Fatalf("parseConfig(%q) err = %v, want errVersion", arg, err)
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("parseConfig(%q) stderr = %q, want empty", arg, stderr.String())
+			}
+		})
+	}
+
+	t.Run("help_lists_version", func(t *testing.T) {
+		t.Parallel()
+		var stderr bytes.Buffer
+		_, err := parseConfig([]string{"--help"}, mapEnv(nil), &stderr)
+		if !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("parseConfig(--help) err = %v, want flag.ErrHelp", err)
+		}
+		out := stderr.String()
+		for _, want := range []string{"tunn.sh --version", "  --version\n", "print build version and exit"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("help stderr missing %q:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, `(default "false")`) {
+			t.Errorf("help stderr should omit false default on bool flag:\n%s", out)
+		}
+	})
+
+	t.Run("runVersion_format", func(t *testing.T) {
+		t.Parallel()
+		var out bytes.Buffer
+		runVersion(&out)
+		got := out.String()
+		if !strings.HasSuffix(got, "\n") || strings.Count(got, "\n") != 1 {
+			t.Fatalf("runVersion() = %q, want single newline-terminated line", got)
+		}
+		line := strings.TrimSuffix(got, "\n")
+		wantPrefix := fmt.Sprintf("tunn.sh %s/%s", runtime.GOOS, runtime.GOARCH)
+		if line != wantPrefix && !strings.HasPrefix(line, wantPrefix+" (") {
+			t.Errorf("runVersion() = %q, want prefix %q", got, wantPrefix)
 		}
 	})
 }

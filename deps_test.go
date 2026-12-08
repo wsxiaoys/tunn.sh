@@ -158,12 +158,13 @@ func TestDialDeps(t *testing.T) {
 	}
 }
 
-// proto, relayproto, resume, diag, netmon, usersvc, and naming are
+// buildinfo, proto, relayproto, resume, diag, netmon, usersvc, and naming are
 // dependency-free (standard library only); netmon additionally uses netiface,
 // itself stdlib-only.
 func TestProtoStdlibOnly(t *testing.T) {
 	t.Parallel()
 	pkgs := []string{
+		"./internal/buildinfo",
 		"./internal/proto",
 		"./internal/relayproto",
 		"./internal/resume",
@@ -173,6 +174,7 @@ func TestProtoStdlibOnly(t *testing.T) {
 		"./internal/naming",
 	}
 	allowed := []string{
+		"tunn.sh/internal/buildinfo",
 		"tunn.sh/internal/proto",
 		"tunn.sh/internal/relayproto",
 		"tunn.sh/internal/resume",
