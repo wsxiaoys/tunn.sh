@@ -19,10 +19,14 @@ final class TunnLiveActivityManager {
   private var observing = false
   private var cachedStartToken: String?
   private var cachedUpdateToken: String?
+  private var primaryActivityID: String?
   private var observedActivityIDs: Set<String> = []
   private var rootObserverTasks: [Task<Void, Never>] = []
   private var activityObserverTasks: [String: [Task<Void, Never>]] = [:]
   private var pendingOperation: Task<Void, Never>?
+  private var lingerEndTask: Task<Void, Never>?
+  private var lingerGeneration: UInt64 = 0
+  private let endLingerInterval: TimeInterval = TunnLiveActivityLinger.defaultInterval
 
   /// Matches `IPHONEOS_DEPLOYMENT_TARGET = 17.0` for `Runner` and `TunnLiveActivity`.
   var isSupported: Bool {
@@ -58,13 +62,32 @@ final class TunnLiveActivityManager {
     if #available(iOS 16.2, *) {
       // Attach observers to any activities already running across app relaunch
       // (for example, started in the background via push-to-start).
-      for activity in Activity<TunnAgentsAttributes>.activities {
-        observeActivity(activity)
+      let existing = Activity<TunnAgentsAttributes>.activities
+      let existingActive = existing.filter {
+        $0.activityState == .active || $0.activityState == .stale
+      }
+      if let preferred = existingActive.last {
+        withLock {
+          primaryActivityID = preferred.id
+        }
+      }
+      for activity in existingActive {
+        observeActivity(activity, makePrimary: false)
+      }
+      if existingActive.count > 1 {
+        enqueueOperation { [weak self] in
+          guard let self = self else { return }
+          _ = await self.deduplicateActiveActivities()
+        }
       }
 
       let updatesTask = Task { [weak self] in
         for await activity in Activity<TunnAgentsAttributes>.activityUpdates {
-          self?.observeActivity(activity)
+          self?.observeActivity(activity, makePrimary: true)
+          self?.enqueueOperation { [weak self] in
+            guard let self = self else { return }
+            _ = await self.deduplicateActiveActivities()
+          }
         }
       }
       appendRootTask(updatesTask)
@@ -114,6 +137,7 @@ final class TunnLiveActivityManager {
       return
     }
 
+    cancelLingerEndTask()
     enqueueOperation { [weak self] in
       guard let self = self else { return }
       await self.performSync(state: state)
@@ -124,9 +148,17 @@ final class TunnLiveActivityManager {
   func end(dismissImmediately: Bool) {
     #if canImport(ActivityKit)
     guard #available(iOS 16.2, *) else { return }
-    enqueueOperation { [weak self] in
-      guard let self = self else { return }
-      await self.performEnd(dismissImmediately: dismissImmediately)
+    if dismissImmediately {
+      cancelLingerEndTask()
+      enqueueOperation { [weak self] in
+        guard let self = self else { return }
+        await self.performImmediateEnd()
+      }
+    } else {
+      enqueueOperation { [weak self] in
+        guard let self = self else { return }
+        await self.performLingerEnd()
+      }
     }
     #endif
   }
@@ -142,29 +174,134 @@ final class TunnLiveActivityManager {
     lock.unlock()
   }
 
+  private func cancelLingerEndTask() {
+    let task: Task<Void, Never>? = withLock {
+      lingerGeneration &+= 1
+      let existing = lingerEndTask
+      lingerEndTask = nil
+      return existing
+    }
+    task?.cancel()
+  }
+
+  private var hasActiveLingerTask: Bool {
+    withLock { lingerEndTask != nil }
+  }
+
+  private func isPrimaryActivity(_ id: String) -> Bool {
+    withLock { primaryActivityID == nil || primaryActivityID == id }
+  }
+
+  private func cancelObserverTasks(for id: String) {
+    let tasksToCancel: [Task<Void, Never>] = withLock {
+      observedActivityIDs.remove(id)
+      return activityObserverTasks.removeValue(forKey: id) ?? []
+    }
+    for task in tasksToCancel {
+      task.cancel()
+    }
+  }
+
   #if canImport(ActivityKit)
+  @available(iOS 16.2, *)
+  @discardableResult
+  private func deduplicateActiveActivities() async -> Activity<TunnAgentsAttributes>? {
+    let activeList = Activity<TunnAgentsAttributes>.activities.filter {
+      $0.activityState == .active || $0.activityState == .stale
+    }
+    guard !activeList.isEmpty else {
+      withLock {
+        primaryActivityID = nil
+      }
+      return nil
+    }
+
+    let currentPrimaryID = withLock { primaryActivityID }
+    let primary: Activity<TunnAgentsAttributes>
+    if let currentPrimaryID = currentPrimaryID,
+       let matched = activeList.first(where: { $0.id == currentPrimaryID }) {
+      primary = matched
+    } else {
+      primary = activeList.last!
+    }
+
+    withLock {
+      primaryActivityID = primary.id
+    }
+
+    let emptyContent: ActivityContent<TunnAgentsAttributes.ContentState>? = nil
+    for duplicate in activeList where duplicate.id != primary.id {
+      cancelObserverTasks(for: duplicate.id)
+      await duplicate.end(emptyContent, dismissalPolicy: .immediate)
+    }
+
+    if let tokenData = primary.pushToken {
+      let hex = Self.hexString(from: tokenData)
+      if !hex.isEmpty {
+        recordUpdateToken(hex)
+      }
+    }
+
+    return primary
+  }
+
+  @available(iOS 16.2, *)
+  private func scheduleLingerEnd(delay: TimeInterval) {
+    let clamped = max(0, delay)
+    let (previousTask, generation): (Task<Void, Never>?, UInt64) = withLock {
+      lingerGeneration &+= 1
+      let prev = lingerEndTask
+      lingerEndTask = nil
+      return (prev, lingerGeneration)
+    }
+    previousTask?.cancel()
+
+    let task = Task { [weak self] in
+      if clamped > 0 {
+        let nanos = UInt64(clamped * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: nanos)
+      }
+      guard !Task.isCancelled, let self = self else { return }
+      let stillCurrent: Bool = self.withLock {
+        guard self.lingerGeneration == generation else { return false }
+        self.lingerEndTask = nil
+        return true
+      }
+      guard stillCurrent else { return }
+      self.enqueueOperation { [weak self] in
+        guard let self = self else { return }
+        let shouldEnd: Bool = self.withLock {
+          self.lingerGeneration == generation
+        }
+        guard shouldEnd else { return }
+        await self.performImmediateEnd()
+      }
+    }
+
+    let cancelledBeforeStore: Bool = withLock {
+      guard lingerGeneration == generation else { return true }
+      lingerEndTask = task
+      return false
+    }
+    if cancelledBeforeStore {
+      task.cancel()
+    }
+  }
+
   @available(iOS 16.2, *)
   private func performSync(state: TunnAgentsAttributes.ContentState) async {
     // Re-check enabled inside the serialized queue so an intervening
     // `setEnabled(false)` never allows a stale queued sync to start an activity.
     guard withLock({ enabled }) else { return }
 
+    cancelLingerEndTask()
+
     let staleDate = Date().addingTimeInterval(15 * 60)
     let content = ActivityContent(state: state, staleDate: staleDate)
-    let activeList = Activity<TunnAgentsAttributes>.activities.filter {
-      $0.activityState == .active || $0.activityState == .stale
-    }
-    let emptyContent: ActivityContent<TunnAgentsAttributes.ContentState>? = nil
 
-    if let primary = activeList.last {
-      // Keep at most one active Live Activity by ending any older duplicates.
-      if activeList.count > 1 {
-        for duplicate in activeList.dropLast() {
-          await duplicate.end(emptyContent, dismissalPolicy: .immediate)
-        }
-      }
+    if let primary = await deduplicateActiveActivities() {
       await primary.update(content)
-      observeActivity(primary)
+      observeActivity(primary, makePrimary: false)
       return
     }
 
@@ -177,7 +314,7 @@ final class TunnLiveActivityManager {
         content: content,
         pushType: .token
       )
-      observeActivity(created)
+      observeActivity(created, makePrimary: true)
     } catch {
       // Non-fatal: foreground activity creation can fail if Live Activities
       // are disabled or the app just moved to the background.
@@ -185,58 +322,89 @@ final class TunnLiveActivityManager {
   }
 
   @available(iOS 16.2, *)
-  private func performEnd(dismissImmediately: Bool) async {
+  private func performImmediateEnd() async {
+    cancelLingerEndTask()
     let activities = Activity<TunnAgentsAttributes>.activities
-    let hadActivities = !activities.isEmpty
     let emptyContent: ActivityContent<TunnAgentsAttributes.ContentState>? = nil
-    let finalContent = ActivityContent(
-      state: TunnAgentsAttributes.ContentState(working: 0, blocked: 0, error: 0, done: 1),
-      staleDate: nil
-    )
 
     for activity in activities {
-      if dismissImmediately {
-        await activity.end(emptyContent, dismissalPolicy: .immediate)
-      } else {
-        await activity.end(
-          finalContent,
-          dismissalPolicy: .after(Date().addingTimeInterval(90))
-        )
-      }
+      cancelObserverTasks(for: activity.id)
+      await activity.end(emptyContent, dismissalPolicy: .immediate)
     }
 
-    guard hadActivities else { return }
-    let hasRemainingActive = Activity<TunnAgentsAttributes>.activities.contains {
-      $0.activityState == .active || $0.activityState == .stale
+    withLock {
+      primaryActivityID = nil
     }
-    if !hasRemainingActive {
-      clearUpdateTokenAndNotify()
-    }
+    clearUpdateTokenAndNotify()
   }
 
   @available(iOS 16.2, *)
-  private func observeActivity(_ activity: Activity<TunnAgentsAttributes>) {
+  private func performLingerEnd() async {
+    guard let primary = await deduplicateActiveActivities() else {
+      cancelLingerEndTask()
+      clearUpdateTokenAndNotify()
+      return
+    }
+
+    if !primary.content.state.isActive {
+      if hasActiveLingerTask {
+        return
+      }
+      guard let remaining = TunnLiveActivityLinger.remainingDelay(
+        staleDate: primary.content.staleDate,
+        now: Date(),
+        isStale: primary.activityState == .stale,
+        maxInterval: endLingerInterval
+      ) else {
+        await performImmediateEnd()
+        return
+      }
+      scheduleLingerEnd(delay: remaining)
+      return
+    }
+
+    let doneContent = ActivityContent(
+      state: TunnAgentsAttributes.ContentState(working: 0, blocked: 0, error: 0, done: 1),
+      staleDate: Date().addingTimeInterval(endLingerInterval)
+    )
+    await primary.update(doneContent)
+    scheduleLingerEnd(delay: endLingerInterval)
+  }
+
+  @available(iOS 16.2, *)
+  private func observeActivity(
+    _ activity: Activity<TunnAgentsAttributes>,
+    makePrimary: Bool
+  ) {
     let shouldObserve: Bool = withLock {
+      if makePrimary && (activity.activityState == .active || activity.activityState == .stale) {
+        primaryActivityID = activity.id
+      }
       if observedActivityIDs.contains(activity.id) {
         return false
       }
       observedActivityIDs.insert(activity.id)
       return true
     }
-    guard shouldObserve else { return }
 
-    if let existingToken = activity.pushToken {
+    let isLive = activity.activityState == .active || activity.activityState == .stale
+    if isLive, let existingToken = activity.pushToken, isPrimaryActivity(activity.id) {
       let hex = Self.hexString(from: existingToken)
       if !hex.isEmpty {
         recordUpdateToken(hex)
       }
     }
 
+    guard shouldObserve else { return }
+
     let tokenTask = Task { [weak self] in
       for await tokenData in activity.pushTokenUpdates {
+        guard let self = self,
+              activity.activityState == .active || activity.activityState == .stale,
+              self.isPrimaryActivity(activity.id) else { continue }
         let hex = Self.hexString(from: tokenData)
         guard !hex.isEmpty else { continue }
-        self?.recordUpdateToken(hex)
+        self.recordUpdateToken(hex)
       }
     }
 
@@ -261,19 +429,33 @@ final class TunnLiveActivityManager {
 
   @available(iOS 16.2, *)
   private func handleActivityEnded(id: String) {
-    let tasksToCancel: [Task<Void, Never>] = withLock {
-      observedActivityIDs.remove(id)
-      return activityObserverTasks.removeValue(forKey: id) ?? []
-    }
-    for task in tasksToCancel {
-      task.cancel()
-    }
-    let hasRemainingActive = Activity<TunnAgentsAttributes>.activities.contains {
+    cancelObserverTasks(for: id)
+
+    let remaining = Activity<TunnAgentsAttributes>.activities.filter {
       $0.id != id && ($0.activityState == .active || $0.activityState == .stale)
     }
-    if !hasRemainingActive {
-      clearUpdateTokenAndNotify()
+    if let replacement = remaining.last {
+      let promoted: Bool = withLock {
+        if primaryActivityID == id || primaryActivityID == nil {
+          primaryActivityID = replacement.id
+          return true
+        }
+        return false
+      }
+      if promoted, let tokenData = replacement.pushToken {
+        let hex = Self.hexString(from: tokenData)
+        if !hex.isEmpty {
+          recordUpdateToken(hex)
+        }
+      }
+      return
     }
+
+    cancelLingerEndTask()
+    withLock {
+      primaryActivityID = nil
+    }
+    clearUpdateTokenAndNotify()
   }
   #endif
 
@@ -327,6 +509,7 @@ final class TunnLiveActivityManager {
   }
 
   deinit {
+    lingerEndTask?.cancel()
     pendingOperation?.cancel()
     for task in rootObserverTasks {
       task.cancel()

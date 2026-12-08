@@ -111,6 +111,34 @@ public struct TunnLiveActivityDisplay: Equatable, Sendable {
   }
 }
 
+/// Pure Swift helper for calculating the remaining "All done" linger delay on
+/// an active iOS Live Activity before dismissing it immediately.
+public enum TunnLiveActivityLinger {
+  public static let defaultInterval: TimeInterval = 90
+
+  /// Returns the remaining linger delay in seconds, or `nil` when the activity
+  /// is already stale or past its `staleDate` and should be dismissed immediately.
+  public static func remainingDelay(
+    staleDate: Date?,
+    now: Date = Date(),
+    isStale: Bool,
+    maxInterval: TimeInterval = defaultInterval
+  ) -> TimeInterval? {
+    if isStale {
+      return nil
+    }
+    let cappedMax = max(0, maxInterval)
+    guard let staleDate = staleDate else {
+      return cappedMax
+    }
+    let remaining = staleDate.timeIntervalSince(now)
+    if remaining <= 0 {
+      return nil
+    }
+    return min(cappedMax, remaining)
+  }
+}
+
 #if canImport(ActivityKit) && os(iOS)
 /// ActivityKit attributes for tunn.sh room-level coding-agent counts.
 ///

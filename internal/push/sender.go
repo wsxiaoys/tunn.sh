@@ -342,6 +342,11 @@ func (s *Sender) pruneIfUnchanged(ep Endpoint) {
 	if err != nil || !found {
 		return
 	}
+	releaseClaim := func() {
+		if claimer, ok := s.registry.(store.LiveStartClaimer); ok {
+			_ = claimer.ReleaseLiveStart(ep.FP)
+		}
+	}
 	switch ep.TokenKind {
 	case TokenKindLiveStart:
 		if cur.LiveStartToken != ep.Token {
@@ -350,6 +355,7 @@ func (s *Sender) pruneIfUnchanged(ep Endpoint) {
 		cur.LiveStartToken = ""
 		cur.UpdatedAt = s.now().UTC()
 		_ = s.registry.PutPushEndpoint(cur)
+		releaseClaim()
 	case TokenKindLiveUpdate:
 		if cur.LiveUpdateToken != ep.Token {
 			return
@@ -357,10 +363,12 @@ func (s *Sender) pruneIfUnchanged(ep Endpoint) {
 		cur.LiveUpdateToken = ""
 		cur.UpdatedAt = s.now().UTC()
 		_ = s.registry.PutPushEndpoint(cur)
+		releaseClaim()
 	default:
 		if cur.Token != ep.Token {
 			return
 		}
 		_ = s.registry.DeletePushEndpoint(ep.FP)
+		releaseClaim()
 	}
 }

@@ -238,6 +238,14 @@ type PushRegistry interface {
 	DeletePushEndpoint(fp string) error
 }
 
+// LiveStartClaimer provides cross-edge deduplication for iOS ActivityKit
+// push-to-start dispatches while waiting for the device to upload its
+// LiveUpdateToken.
+type LiveStartClaimer interface {
+	ClaimLiveStart(fp, startToken string, ttl time.Duration) (bool, error)
+	ReleaseLiveStart(fp string) error
+}
+
 // Local is the Store's default implementation: one JSON file per room (the
 // `--rooms DIR` path, <dir>/room-<id>.json). An empty dir keeps state in
 // memory only.

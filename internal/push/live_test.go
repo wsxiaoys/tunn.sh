@@ -164,7 +164,10 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		return cur, reported
-	}, LiveOptions{Debounce: 25 * time.Millisecond})
+	}, LiveOptions{
+		Debounce:  25 * time.Millisecond,
+		EndLinger: 40 * time.Millisecond,
+	})
 	t.Cleanup(coord.Close)
 
 	// 1. Rapid Schedule calls coalesce into one dispatch per opted-in device.
@@ -228,16 +231,23 @@ func TestLiveCoordinatorLifecycleAndPlatforms(t *testing.T) {
 	expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
 	expectNoLivePush(t, androidProv.ch, 60*time.Millisecond)
 
-	// 6. Drop to 0 active -> both platforms receive end with Done=1, then deduped.
+	// 6. Drop to 0 active -> iOS lingers active with Done=1 then receives end
+	// after EndLinger; Android receives end immediately, then both dedupe.
 	setCounts(LiveSummary{Done: 2}, true)
 	coord.Sync(roomID)
 	iosRec = recvLivePush(t, iosProv.ch)
 	andRec = recvLivePush(t, androidProv.ch)
-	if iosRec.summary.Event != LiveEventEnd || iosRec.summary.Done != 1 || iosRec.ep.Token != "iosupd01" {
-		t.Fatalf("unexpected iOS end: %+v", iosRec)
+	if iosRec.summary.Event != LiveEventUpdate || iosRec.summary.Done != 1 || !iosRec.summary.HighPriority ||
+		iosRec.summary.StaleAfter != 40*time.Millisecond || iosRec.ep.Token != "iosupd01" {
+		t.Fatalf("unexpected iOS linger update: %+v", iosRec)
 	}
 	if andRec.summary.Event != LiveEventEnd || andRec.summary.Done != 1 || andRec.ep.Token != "fcm-live-01" {
 		t.Fatalf("unexpected Android end: %+v", andRec)
+	}
+	// After EndLinger expires, iOS receives immediate-dismissal LiveEventEnd.
+	iosRec = recvLivePush(t, iosProv.ch)
+	if iosRec.summary.Event != LiveEventEnd || iosRec.summary.Done != 1 || iosRec.ep.Token != "iosupd01" {
+		t.Fatalf("unexpected iOS end after linger: %+v", iosRec)
 	}
 	coord.Sync(roomID)
 	expectNoLivePush(t, iosProv.ch, 60*time.Millisecond)
@@ -378,7 +388,10 @@ func TestLiveEndClearsIOSUpdateTokenAndFreshEdgeStartsNewActivity(t *testing.T) 
 		return cur, reported
 	}
 
-	coordA := NewLiveCoordinator(st, senderA, getCounts, LiveOptions{Debounce: 20 * time.Millisecond})
+	coordA := NewLiveCoordinator(st, senderA, getCounts, LiveOptions{
+		Debounce:  20 * time.Millisecond,
+		EndLinger: 40 * time.Millisecond,
+	})
 	t.Cleanup(coordA.Close)
 
 	// 1. Active snapshot updates the existing activity on upd01.
@@ -390,11 +403,16 @@ func TestLiveEndClearsIOSUpdateTokenAndFreshEdgeStartsNewActivity(t *testing.T) 
 		t.Fatalf("unexpected initial update on edgeA: %+v", rec)
 	}
 
-	// 2. Active drops to 0: coordA sends LiveEventEnd to upd01 and clears
-	// LiveUpdateToken in the shared registry while preserving LiveStartToken
-	// and LiveEnabled.
+	// 2. Active drops to 0: coordA sends active "All done" linger update first,
+	// then after EndLinger sends LiveEventEnd to upd01 and clears LiveUpdateToken
+	// in the shared registry while preserving LiveStartToken and LiveEnabled.
 	setCounts(LiveSummary{Done: 1}, true)
 	coordA.Sync(roomID)
+	rec = recvLivePush(t, provA.ch)
+	if rec.ep.Token != "upd01" || rec.ep.TokenKind != TokenKindLiveUpdate ||
+		rec.summary.Event != LiveEventUpdate || rec.summary.Done != 1 || rec.summary.StaleAfter != 40*time.Millisecond {
+		t.Fatalf("unexpected linger update on edgeA: %+v", rec)
+	}
 	rec = recvLivePush(t, provA.ch)
 	if rec.ep.Token != "upd01" || rec.ep.TokenKind != TokenKindLiveUpdate ||
 		rec.summary.Event != LiveEventEnd || rec.summary.Done != 1 {
@@ -501,7 +519,10 @@ func TestLiveEndClearDoesNotClobberConcurrentUpdateToken(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		return cur, true
-	}, LiveOptions{Debounce: 20 * time.Millisecond})
+	}, LiveOptions{
+		Debounce:  20 * time.Millisecond,
+		EndLinger: -1,
+	})
 	t.Cleanup(coord.Close)
 
 	mu.Lock()
@@ -533,5 +554,300 @@ func TestLiveEndClearDoesNotClobberConcurrentUpdateToken(t *testing.T) {
 	}
 	if ep.LiveUpdateToken != "upd-new" {
 		t.Fatalf("LiveUpdateToken = %q, want upd-new (must not clobber concurrent re-registration)", ep.LiveUpdateToken)
+	}
+}
+
+func TestLiveCoordinatorIOSLingerReuseCancelsEnd(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-linger-reuse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev-reuse",
+		LiveEnabled:     true,
+		LiveStartToken:  "start-reuse",
+		LiveUpdateToken: "upd-reuse",
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	const linger = 120 * time.Millisecond
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:  20 * time.Millisecond,
+		EndLinger: linger,
+	})
+	t.Cleanup(coord.Close)
+
+	// 1. Active -> update on upd-reuse.
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.ep.Token != "upd-reuse" || rec.summary.Event != LiveEventUpdate || rec.summary.Working != 1 {
+		t.Fatalf("unexpected initial active update: %+v", rec)
+	}
+
+	// 2. Idle -> active "All done" linger update with StaleAfter == linger; token kept in Redis.
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.ep.Token != "upd-reuse" || rec.ep.TokenKind != TokenKindLiveUpdate ||
+		rec.summary.Event != LiveEventUpdate || rec.summary.Done != 1 ||
+		!rec.summary.HighPriority || rec.summary.StaleAfter != linger {
+		t.Fatalf("unexpected linger update: %+v", rec)
+	}
+	// Repeat idle flush while lingering is deduped.
+	coord.Sync(roomID)
+	expectNoLivePush(t, iosProv.ch, 25*time.Millisecond)
+
+	// 3. Active again BEFORE EndLinger expires -> reuses SAME upd-reuse via high-priority update,
+	// with NO LiveEventEnd and NO LiveEventStart.
+	setCounts(LiveSummary{Working: 2})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.ep.Token != "upd-reuse" || rec.ep.TokenKind != TokenKindLiveUpdate ||
+		rec.summary.Event != LiveEventUpdate || rec.summary.Working != 2 || !rec.summary.HighPriority {
+		t.Fatalf("unexpected reuse update: %+v", rec)
+	}
+
+	// 4. Wait past the original EndLinger deadline: no late LiveEventEnd may fire.
+	expectNoLivePush(t, iosProv.ch, linger+60*time.Millisecond)
+	ep, found, err := st.GetPushEndpoint(fp)
+	if err != nil || !found || ep.LiveUpdateToken != "upd-reuse" {
+		t.Fatalf("endpoint after linger reuse = (%+v, %v, %v), want LiveUpdateToken=upd-reuse", ep, found, err)
+	}
+}
+
+func TestLiveCoordinatorIOSLingerExpiryEndsClearsAndReleasesClaim(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-linger-exp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:              fp,
+		RoomID:          roomID,
+		Platform:        "ios",
+		Env:             "prod",
+		Token:           "dev-exp",
+		LiveEnabled:     true,
+		LiveStartToken:  "start-exp",
+		LiveUpdateToken: "upd-exp",
+		UpdatedAt:       time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an active start claim that should be released once linger ends.
+	if ok, err := st.ClaimLiveStart(fp, "start-exp", time.Minute); err != nil || !ok {
+		t.Fatalf("seed ClaimLiveStart = (%v, %v)", ok, err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	const linger = 40 * time.Millisecond
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:  20 * time.Millisecond,
+		EndLinger: linger,
+	})
+	t.Cleanup(coord.Close)
+
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	_ = recvLivePush(t, iosProv.ch)
+
+	// Drop to idle -> linger update, then LiveEventEnd after EndLinger.
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventUpdate || rec.summary.Done != 1 || rec.summary.StaleAfter != linger {
+		t.Fatalf("unexpected linger update: %+v", rec)
+	}
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventEnd || rec.summary.Done != 1 || rec.ep.Token != "upd-exp" {
+		t.Fatalf("unexpected end after linger expiry: %+v", rec)
+	}
+
+	ep, found, err := st.GetPushEndpoint(fp)
+	if err != nil || !found || ep.LiveUpdateToken != "" {
+		t.Fatalf("endpoint after linger expiry = (%+v, %v, %v), want cleared LiveUpdateToken", ep, found, err)
+	}
+
+	// Next active sends LiveEventStart (proving start claim was released).
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-exp" || rec.ep.TokenKind != TokenKindLiveStart {
+		t.Fatalf("unexpected restart after linger expiry: %+v", rec)
+	}
+}
+
+func TestLiveCoordinatorCrossEdgeStartDedup(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-multi-edge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:             iosApp.Fingerprint(),
+		RoomID:         roomID,
+		Platform:       "ios",
+		Env:            "prod",
+		Token:          "dev-multi",
+		LiveEnabled:    true,
+		LiveStartToken: "start-multi",
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := newFakeLiveProvider()
+	senderA := NewSender(prov, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	t.Cleanup(senderA.Close)
+	senderB := NewSender(prov, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
+	t.Cleanup(senderB.Close)
+
+	countsFn := func(string) (LiveSummary, bool) {
+		return LiveSummary{Working: 1}, true
+	}
+	coordA := NewLiveCoordinator(st, senderA, countsFn, LiveOptions{Debounce: 20 * time.Millisecond})
+	t.Cleanup(coordA.Close)
+	coordB := NewLiveCoordinator(st, senderB, countsFn, LiveOptions{Debounce: 20 * time.Millisecond})
+	t.Cleanup(coordB.Close)
+
+	// Both edges flush concurrently while LiveUpdateToken == "".
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		coordA.Sync(roomID)
+	}()
+	go func() {
+		defer wg.Done()
+		coordB.Sync(roomID)
+	}()
+	wg.Wait()
+
+	// Exactly ONE LiveEventStart must be dispatched across the two edges.
+	rec := recvLivePush(t, prov.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-multi" || rec.ep.TokenKind != TokenKindLiveStart {
+		t.Fatalf("unexpected start push: %+v", rec)
+	}
+	expectNoLivePush(t, prov.ch, 80*time.Millisecond)
+}
+
+func TestLiveCoordinatorSingleEdgeNoUpdateTokenCycleDedup(t *testing.T) {
+	t.Parallel()
+	st, roomID := newTestRedisStore(t)
+	iosApp, err := st.AddDevice(roomID, newTestPubKey(t), "iphone-cycle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := iosApp.Fingerprint()
+	if err := st.PutPushEndpoint(store.PushEndpoint{
+		FP:             fp,
+		RoomID:         roomID,
+		Platform:       "ios",
+		Env:            "prod",
+		Token:          "dev-cycle",
+		LiveEnabled:    true,
+		LiveStartToken: "start-cycle",
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	iosProv := newFakeLiveProvider()
+	sender := NewSender(iosProv, st, SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 20})
+	t.Cleanup(sender.Close)
+
+	var (
+		mu  sync.Mutex
+		cur LiveSummary
+	)
+	setCounts := func(c LiveSummary) {
+		mu.Lock()
+		cur = c
+		mu.Unlock()
+	}
+	coord := NewLiveCoordinator(st, sender, func(string) (LiveSummary, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur, true
+	}, LiveOptions{
+		Debounce:      20 * time.Millisecond,
+		StartCooldown: time.Minute,
+	})
+	t.Cleanup(coord.Close)
+
+	// 1. First active -> sends LiveEventStart and acquires Redis start claim.
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec := recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-cycle" {
+		t.Fatalf("unexpected first start: %+v", rec)
+	}
+
+	// 2. Drops to idle without ever uploading LiveUpdateToken, then goes active
+	// again within StartCooldown -> must NOT send a duplicate LiveEventStart.
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	expectNoLivePush(t, iosProv.ch, 80*time.Millisecond)
+
+	// 3. Releasing the claim (e.g. device ran clear-update-token or rotated start token)
+	// and transitioning idle->active allows a new LiveEventStart.
+	if err := st.ReleaseLiveStart(fp); err != nil {
+		t.Fatal(err)
+	}
+	setCounts(LiveSummary{Done: 1})
+	coord.Sync(roomID)
+	setCounts(LiveSummary{Working: 1})
+	coord.Sync(roomID)
+	rec = recvLivePush(t, iosProv.ch)
+	if rec.summary.Event != LiveEventStart || rec.ep.Token != "start-cycle" {
+		t.Fatalf("unexpected start after ReleaseLiveStart: %+v", rec)
 	}
 }

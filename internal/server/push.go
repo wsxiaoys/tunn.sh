@@ -191,6 +191,9 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 			return 1
 		}
 		if !found {
+			if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
+				_ = claimer.ReleaseLiveStart(fp)
+			}
 			return 0
 		}
 		cur.LiveEnabled = false
@@ -200,6 +203,9 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 		if err := reg.PutPushEndpoint(cur); err != nil {
 			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 			return 1
+		}
+		if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
+			_ = claimer.ReleaseLiveStart(fp)
 		}
 		s.LivePush.ClearSubscriber(roomID, fp)
 		s.Mesh.NotifyLiveChanged(roomID, fp)
@@ -240,6 +246,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
+	prevStartToken := ""
 	if !found {
 		if platform == "" || env == "" {
 			fmt.Fprintln(sess.Stderr(), pushUsage)
@@ -252,6 +259,7 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 			Env:      env,
 		}
 	} else {
+		prevStartToken = cur.LiveStartToken
 		cur.FP = fp
 		cur.RoomID = roomID
 		if platform != "" {
@@ -289,6 +297,11 @@ func (s *Server) cmdPushLive(sess ssh.Session, roomID string, mem store.Member, 
 	if err := reg.PutPushEndpoint(cur); err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
+	}
+	if updateToken != "" || clearUpdateToken || (startToken != "" && startToken != prevStartToken) {
+		if claimer, ok := s.Mesh.Store.(store.LiveStartClaimer); ok {
+			_ = claimer.ReleaseLiveStart(fp)
+		}
 	}
 	s.Mesh.SyncKeys(roomID)
 	s.LivePush.Schedule(roomID)

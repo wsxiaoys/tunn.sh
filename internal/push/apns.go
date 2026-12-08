@@ -68,6 +68,7 @@ type LiveSummary struct {
 	Done         int
 	HighPriority bool
 	Timestamp    time.Time
+	StaleAfter   time.Duration
 }
 
 func validLiveEvent(event string) bool {
@@ -417,19 +418,27 @@ func (a *APNs) PushLive(ctx context.Context, ep Endpoint, summary LiveSummary) e
 			Done:    summary.Done,
 		},
 	}
+	staleAfter := summary.StaleAfter
+	if staleAfter <= 0 {
+		staleAfter = 15 * time.Minute
+	}
 	switch summary.Event {
 	case LiveEventStart:
 		aps.AttributesType = "TunnAgentsAttributes"
 		aps.Attributes = &apnsLiveAttributes{}
-		aps.StaleDate = ts.Add(15 * time.Minute).Unix()
+		aps.StaleDate = ts.Add(staleAfter).Unix()
 		aps.Alert = &apsAlert{
 			Title: "tunn.sh",
 			Body:  formatLiveSummaryBody(summary),
 		}
 	case LiveEventUpdate:
-		aps.StaleDate = ts.Add(15 * time.Minute).Unix()
+		aps.StaleDate = ts.Add(staleAfter).Unix()
 	case LiveEventEnd:
-		aps.DismissalDate = ts.Add(90 * time.Second).Unix()
+		dismissal := ts.Add(-time.Hour).Unix()
+		if dismissal < 1 {
+			dismissal = 1
+		}
+		aps.DismissalDate = dismissal
 	}
 
 	body, err := json.Marshal(apnsLivePayload{APS: aps})
