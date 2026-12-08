@@ -59,6 +59,7 @@ type RelayPool struct {
 	idleTimeout       time.Duration
 	sweepInterval     time.Duration
 	watchSetupTimeout time.Duration
+	muxSetupTimeout   time.Duration
 	now               func() time.Time
 }
 
@@ -81,6 +82,25 @@ func (p *RelayPool) effectiveWatchSetupTimeout() time.Duration {
 		return p.watchSetupTimeout
 	}
 	return relaySetupTimeout
+}
+
+func (p *RelayPool) effectiveMuxSetupTimeout() time.Duration {
+	if p == nil {
+		return relaySetupTimeout
+	}
+	p.mu.Lock()
+	d := p.muxSetupTimeout
+	p.mu.Unlock()
+	if d > 0 {
+		return d
+	}
+	return relaySetupTimeout
+}
+
+func (p *RelayPool) setMuxSetupTimeout(d time.Duration) {
+	p.mu.Lock()
+	p.muxSetupTimeout = d
+	p.mu.Unlock()
 }
 
 func (p *RelayPool) clockNow() time.Time {
@@ -165,11 +185,6 @@ func hostKeyPinID(cb ssh.HostKeyCallback) string {
 	}
 	return fmt.Sprintf("%x", reflect.ValueOf(cb).Pointer())
 }
-
-// muxSetupTimeout bounds opening the multiplexed `signal` session on a pooled
-// relay connection (NewSession + Start("signal")). It defaults to
-// relaySetupTimeout and is a var (test seam) so tests can shrink it.
-var muxSetupTimeout = relaySetupTimeout
 
 // errRelayConnStalled marks a relay connection whose setup or signaling RPC
 // timed out (e.g. a half-open TCP socket after a network change). Unlike
@@ -281,7 +296,7 @@ func (rc *relayConn) ensureMux(ctx context.Context) (*relaySignalMux, error) {
 	}
 	rc.mu.Unlock()
 
-	sctx, cancel := context.WithTimeout(ctx, muxSetupTimeout)
+	sctx, cancel := context.WithTimeout(ctx, rc.pool.effectiveMuxSetupTimeout())
 	defer cancel()
 
 	select {

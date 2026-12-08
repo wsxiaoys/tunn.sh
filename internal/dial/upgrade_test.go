@@ -702,6 +702,7 @@ func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
 // context to r.learn so a stalled learn cannot hold r.raceMu indefinitely and
 // block redial() when the live transport drops.
 func TestProbeUpgradeBoundsLearn(t *testing.T) {
+	t.Parallel()
 	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
 	r := newPeerRelayRunner(t, Config{
 		Target:        "x",

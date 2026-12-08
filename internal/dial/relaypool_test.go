@@ -1725,9 +1725,7 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 // that a setup timeout drops the stalled connection so withRelay retries on a
 // fresh connection.
 func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
-	origTimeout := muxSetupTimeout
-	muxSetupTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { muxSetupTimeout = origTimeout })
+	t.Parallel()
 
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1810,7 +1808,7 @@ func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 		t.Fatalf("connect #1: %v", err)
 	}
 	// Use a long muxSetupTimeout temporarily so Reset races with the in-flight NewSession.
-	muxSetupTimeout = 5 * time.Second
+	pool.setMuxSetupTimeout(5 * time.Second)
 	muxErrCh := make(chan error, 1)
 	go func() {
 		_, err := rc1.ensureMux(t.Context())
@@ -1843,7 +1841,7 @@ func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 
 	// Part 2: ensureMux timeout on connection #2 drops the stalled conn and
 	// withRelay retries on connection #3 and succeeds.
-	muxSetupTimeout = 100 * time.Millisecond
+	pool.setMuxSetupTimeout(100 * time.Millisecond)
 	p, err := client.StartPunch(t.Context())
 	if err != nil {
 		t.Fatalf("StartPunch: %v", err)
@@ -1866,9 +1864,7 @@ func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 // withRelay drops the dead connection from the pool and retries once on a fresh
 // connection instead of leaving the half-open connection poisoned.
 func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
-	origPunch := punchTimeout
-	punchTimeout = 120 * time.Millisecond
-	t.Cleanup(func() { punchTimeout = origPunch })
+	t.Parallel()
 
 	hostSigner := testSigner(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1943,14 +1939,15 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
 	c := NewRelayClient(RelayClientConfig{
-		Relay:      ln.Addr().String(),
-		User:       "tunn",
-		Target:     "gpu.tunn",
-		Port:       "22",
-		Signer:     testSigner(t),
-		HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
-		HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
-		Pool:       pool,
+		Relay:        ln.Addr().String(),
+		User:         "tunn",
+		Target:       "gpu.tunn",
+		Port:         "22",
+		Signer:       testSigner(t),
+		HostKey:      ssh.FixedHostKey(hostSigner.PublicKey()),
+		HostKeyPin:   ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		Pool:         pool,
+		punchTimeout: 120 * time.Millisecond,
 	})
 
 	// Warm connection #1 and open its relaySignalMux.
@@ -2001,6 +1998,7 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 //     stream, dials a fresh connection for the retry, and closes rc only once
 //     the active stream itself closes.
 func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
+	t.Parallel()
 	echoCheck := func(t *testing.T, rw duplex, msg string) {
 		t.Helper()
 		if _, err := rw.Write([]byte(msg)); err != nil {
@@ -2026,6 +2024,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 	}
 
 	t.Run("caller-deadline-during-ensureMux-keeps-stream", func(t *testing.T) {
+		t.Parallel()
 		hostSigner := testSigner(t)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -2108,6 +2107,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 	})
 
 	t.Run("caller-deadline-during-rpc-keeps-stream", func(t *testing.T) {
+		t.Parallel()
 		fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}, func(c net.Conn) {
 			defer c.Close()
 			_, _ = io.Copy(c, c)
@@ -2162,9 +2162,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 	})
 
 	t.Run("op-timeout-retires-active-rc-without-killing-stream", func(t *testing.T) {
-		origPunch := punchTimeout
-		punchTimeout = 100 * time.Millisecond
-		t.Cleanup(func() { punchTimeout = origPunch })
+		t.Parallel()
 
 		hostSigner := testSigner(t)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2236,14 +2234,15 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		pool := &RelayPool{}
 		t.Cleanup(func() { _ = pool.Close() })
 		c := NewRelayClient(RelayClientConfig{
-			Relay:      ln.Addr().String(),
-			User:       "tunn",
-			Target:     "gpu.tunn",
-			Port:       "22",
-			Signer:     testSigner(t),
-			HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
-			HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
-			Pool:       pool,
+			Relay:        ln.Addr().String(),
+			User:         "tunn",
+			Target:       "gpu.tunn",
+			Port:         "22",
+			Signer:       testSigner(t),
+			HostKey:      ssh.FixedHostKey(hostSigner.PublicKey()),
+			HostKeyPin:   ssh.FingerprintSHA256(hostSigner.PublicKey()),
+			Pool:         pool,
+			punchTimeout: 100 * time.Millisecond,
 		})
 
 		rw, err := c.DialRelay(t.Context())
@@ -2288,9 +2287,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 	})
 
 	t.Run("concurrent-op-timeouts-preserve-active-stream", func(t *testing.T) {
-		origPunch := punchTimeout
-		punchTimeout = 120 * time.Millisecond
-		t.Cleanup(func() { punchTimeout = origPunch })
+		t.Parallel()
 
 		hostSigner := testSigner(t)
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2362,14 +2359,15 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		pool := &RelayPool{}
 		t.Cleanup(func() { _ = pool.Close() })
 		c := NewRelayClient(RelayClientConfig{
-			Relay:      ln.Addr().String(),
-			User:       "tunn",
-			Target:     "gpu.tunn",
-			Port:       "22",
-			Signer:     testSigner(t),
-			HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
-			HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
-			Pool:       pool,
+			Relay:        ln.Addr().String(),
+			User:         "tunn",
+			Target:       "gpu.tunn",
+			Port:         "22",
+			Signer:       testSigner(t),
+			HostKey:      ssh.FixedHostKey(hostSigner.PublicKey()),
+			HostKeyPin:   ssh.FingerprintSHA256(hostSigner.PublicKey()),
+			Pool:         pool,
+			punchTimeout: 120 * time.Millisecond,
 		})
 
 		rw, err := c.DialRelay(t.Context())
