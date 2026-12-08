@@ -73,6 +73,27 @@ func TestRedisPushEndpointRegistry(t *testing.T) {
 	if ttl := mr.TTL(rawKey); ttl != 0 {
 		t.Fatalf("TTL(%q) = %v; want 0 (no expiry)", rawKey, ttl)
 	}
+	// Disabled endpoint omits live fields in JSON.
+	for _, field := range []string{"live_enabled", "live_start_token", "live_update_token"} {
+		if strings.Contains(raw, field) {
+			t.Fatalf("disabled endpoint JSON should omit %q: %s", field, raw)
+		}
+	}
+
+	// Enabled endpoint with start and update tokens round-trips cleanly.
+	withLive := want
+	withLive.LiveEnabled = true
+	withLive.LiveStartToken = "aabbccdd01"
+	withLive.LiveUpdateToken = "11223344ee"
+	if err := reg.PutPushEndpoint(withLive); err != nil {
+		t.Fatalf("PutPushEndpoint(withLive): %v", err)
+	}
+	gotLive, ok, err := reg.GetPushEndpoint(fp)
+	if err != nil || !ok || !gotLive.LiveEnabled ||
+		gotLive.LiveStartToken != withLive.LiveStartToken ||
+		gotLive.LiveUpdateToken != withLive.LiveUpdateToken {
+		t.Fatalf("GetPushEndpoint live fields = (%+v, %v, %v); want %+v", gotLive, ok, err, withLive)
+	}
 
 	// Survives reload via a second Store on the same miniredis.
 	s2 := openRedis(t, mr)
@@ -186,61 +207,6 @@ func TestRedisCloseRoomCleansUpPushEndpoints(t *testing.T) {
 		if mr.Exists(redisLiveStartKey(fp)) {
 			t.Fatalf("key %q still exists after CloseRoom", redisLiveStartKey(fp))
 		}
-	}
-}
-
-func TestRedisPushEndpointLiveFieldsRoundTrip(t *testing.T) {
-	t.Parallel()
-	mr, s := newRedis(t)
-	reg := s.(PushRegistry)
-
-	room, err := s.CreateRoom(newKey(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	mem, err := s.AddDevice(room.ID, newKey(t), "iphone")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fp := mem.Fingerprint()
-	now := time.Now().UTC().Truncate(time.Second)
-
-	// Disabled endpoint omits live fields in JSON.
-	base := PushEndpoint{
-		FP:        fp,
-		RoomID:    room.ID,
-		Platform:  "ios",
-		Env:       "prod",
-		Token:     "deadbeef",
-		UpdatedAt: now,
-	}
-	if err := reg.PutPushEndpoint(base); err != nil {
-		t.Fatalf("PutPushEndpoint(base): %v", err)
-	}
-	raw, err := mr.Get("tunn:push:" + fp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range []string{"live_enabled", "live_start_token", "live_update_token"} {
-		if strings.Contains(raw, field) {
-			t.Fatalf("disabled endpoint JSON should omit %q: %s", field, raw)
-		}
-	}
-
-	// Enabled endpoint with start and update tokens round-trips cleanly.
-	withLive := base
-	withLive.LiveEnabled = true
-	withLive.LiveStartToken = "aabbccdd01"
-	withLive.LiveUpdateToken = "11223344ee"
-	if err := reg.PutPushEndpoint(withLive); err != nil {
-		t.Fatalf("PutPushEndpoint(withLive): %v", err)
-	}
-	got, ok, err := reg.GetPushEndpoint(fp)
-	if err != nil || !ok {
-		t.Fatalf("GetPushEndpoint = (%+v, %v, %v); want ok", got, ok, err)
-	}
-	if !got.LiveEnabled || got.LiveStartToken != withLive.LiveStartToken || got.LiveUpdateToken != withLive.LiveUpdateToken {
-		t.Fatalf("GetPushEndpoint live fields = %+v; want %+v", got, withLive)
 	}
 }
 

@@ -367,7 +367,6 @@ func TestSessionRunProtoConcurrentSelectNoDrop(t *testing.T) {
 	}
 }
 
-
 type ctxBlockingProtoSource struct {
 	entered   chan struct{}
 	ctxErr    chan error
@@ -467,7 +466,6 @@ func TestRunProtoHangupCancelsSourceContext(t *testing.T) {
 		}
 	})
 }
-
 
 type replayingProtoStream struct {
 	*fakeProtoStream
@@ -675,6 +673,7 @@ func TestSessionRunProtoReplayAndReset(t *testing.T) {
 // response carries no block ID.
 func TestRunProtoRetargetsOnNewTab(t *testing.T) {
 	fs := muxertest.NewFakeRexServer(t)
+	t.Cleanup(muxer.Close)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:demo",
 		Label:     "demo",
@@ -794,6 +793,7 @@ func (s *fallbackProtoSource) FallbackUnit(_ context.Context, _ muxer.Query, clo
 func TestRunProtoRetargetsOnActiveClose(t *testing.T) {
 	t.Run("active_close_retargets_when_stream_eofs_mid_close", func(t *testing.T) {
 		fs := muxertest.NewFakeRexServer(t)
+		t.Cleanup(muxer.Close)
 		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:demo",
 			Label:     "demo",
@@ -1212,4 +1212,3 @@ func TestSessionRunProtoBlurDuringInitialResizePreventsFocus(t *testing.T) {
 // a 4 MiB read limit (handling >32 KiB responses without ErrMessageTooBig),
 // routes concurrent out-of-order RPC responses by ID, and answers WebSocket
 // Pings continuously while idle via its background reader goroutine.
-

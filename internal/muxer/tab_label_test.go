@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"tunn.sh/internal/muxer/muxertest"
 )
 
 func TestResolveTabTitlePipeline(t *testing.T) {
@@ -408,9 +410,9 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 
 	t.Run("rex", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:sim",
-			Blocks: []*fakeRexBlock{
+			Blocks: []*muxertest.FakeRexBlock{
 				{
 					BlockID:     "b1",
 					Label:       "shell",
@@ -472,7 +474,7 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 				},
 			},
 		})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		tabs, _, err := Tabs(ctx, rexMuxer{}, Query{})
 		if err != nil {
@@ -491,15 +493,15 @@ func TestCrossMuxerLabelSimulation(t *testing.T) {
 
 	t.Run("hc", func(t *testing.T) {
 		srv := startFakeHCServer(t,
-			hcTerminal{Address: "t1", State: "live", Title: "dev@workstation-a: ~", Agent: "agy", Cwd: home, Status: &hcStatus{State: "working"}},
-			hcTerminal{Address: "t2", State: "live", Agent: "agy", Cwd: home, Status: &hcStatus{State: "working"}},
-			hcTerminal{Address: "t3", State: "live", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo},
-			hcTerminal{Address: "t4", State: "live", Title: "Fix auth | tunn.sh", Agent: "codex", Cwd: repo, Status: &hcStatus{State: "working"}},
-			hcTerminal{Address: "t5", State: "live", Title: "⠐ Fix login", Agent: "claude", Cwd: repo, Status: &hcStatus{State: "working"}},
-			hcTerminal{Address: "t6", State: "live", Title: "π - tunn.sh", Agent: "pi", Cwd: repo, Status: &hcStatus{State: "working"}},
-			hcTerminal{Address: "t7", State: "live", Name: "deploy", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo},
+			muxertest.HCTerminal{Address: "t1", State: "live", Title: "dev@workstation-a: ~", Agent: "agy", Cwd: home, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t2", State: "live", Agent: "agy", Cwd: home, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t3", State: "live", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo},
+			muxertest.HCTerminal{Address: "t4", State: "live", Title: "Fix auth | tunn.sh", Agent: "codex", Cwd: repo, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t5", State: "live", Title: "⠐ Fix login", Agent: "claude", Cwd: repo, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t6", State: "live", Title: "π - tunn.sh", Agent: "pi", Cwd: repo, Status: &muxertest.HCStatus{State: "working"}},
+			muxertest.HCTerminal{Address: "t7", State: "live", Name: "deploy", Title: "dev@workstation-a: ~/projects/tunn.sh", Agent: "bash", Cwd: repo},
 		)
-		withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 
 		tabs, _, err := Tabs(ctx, hcMuxer{}, Query{})
 		if err != nil {

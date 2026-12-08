@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"tunn.sh/internal/muxer/muxertest"
 )
 
 func TestAllRegisteredMuxersImplementScreenCapturer(t *testing.T) {
@@ -285,18 +287,14 @@ func TestZellijCaptureScreenPicksWinningAlertablePane(t *testing.T) {
 }
 
 func TestHCCaptureScreenViaHub(t *testing.T) {
-	srv := startFakeHCServer(t, hcTerminal{
+	srv := startFakeHCServer(t, muxertest.HCTerminal{
 		Address: "t1",
 		State:   "live",
-		Status:  &hcStatus{State: "blocked", Kind: "permission", Msg: "Allow push?"},
+		Status:  &muxertest.HCStatus{State: "blocked", Kind: "permission", Msg: "Allow push?"},
 	})
-	srv.mu.Lock()
-	srv.screens = map[string]string{
-		"t1": "Bash: git push origin main\n❯ 1. Yes\n  2. No\n",
-	}
-	srv.mu.Unlock()
+	srv.SetScreen("t1", "Bash: git push origin main\n❯ 1. Yes\n  2. No\n")
 
-	withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
 		return nil, errors.New("unexpected subprocess")
@@ -310,9 +308,7 @@ func TestHCCaptureScreenViaHub(t *testing.T) {
 		t.Errorf("got %q, want git push origin main", got)
 	}
 
-	srv.mu.Lock()
-	reqs := append([]fakeHCReadReq(nil), srv.readReqs...)
-	srv.mu.Unlock()
+	reqs := srv.ReadReqs()
 	if len(reqs) != 1 || reqs[0].Terminal != "t1" || reqs[0].Lines != 0 {
 		t.Errorf("readReqs = %+v, want [{Terminal:t1 Lines:0}]", reqs)
 	}
@@ -320,23 +316,18 @@ func TestHCCaptureScreenViaHub(t *testing.T) {
 
 func TestRexCaptureScreenSingleAndLargeTailWindow(t *testing.T) {
 	srv := newFakeRexServer(t)
-	srv.mu.Lock()
-	srv.sessions = []*fakeRexSession{
-		{
-			SessionID: "s1",
-			Label:     "main",
-			Blocks: []*fakeRexBlock{
-				{BlockID: "b1", Label: "claude", CreatorName: rexTerminalCreator},
-				{BlockID: "b2", Label: "big-log", CreatorName: rexTerminalCreator},
-			},
+	srv.SetSessions(&muxertest.FakeRexSession{
+		SessionID: "s1",
+		Label:     "main",
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "b1", Label: "claude", CreatorName: rexTerminalCreator},
+			{BlockID: "b2", Label: "big-log", CreatorName: rexTerminalCreator},
 		},
-	}
-	srv.mu.Unlock()
-	withEnviron(t, []string{"REX_SERVER=" + srv.sockPath})
+	})
+	withEnviron(t, []string{"REX_SERVER=" + srv.SockPath})
 
 	var blobOffsets []int
-	srv.mu.Lock()
-	srv.rpcHook = func(_ string, method string, payload map[string]any) (bool, any, any) {
+	srv.SetRPCHook(func(_ string, method string, payload map[string]any) (bool, any, any) {
 		switch method {
 		case "com.superlogical.terminal.format":
 			blockID, _ := payload["block_id"].(string)
@@ -372,8 +363,7 @@ func TestRexCaptureScreenSingleAndLargeTailWindow(t *testing.T) {
 			}, nil
 		}
 		return false, nil, nil
-	}
-	srv.mu.Unlock()
+	})
 
 	// Single-chunk capture on b1.
 	got, err := (rexMuxer{}).CaptureScreen(context.Background(), Query{Shell: "rex attach"}, "b1")

@@ -2,22 +2,15 @@ package muxer
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
+	"tunn.sh/internal/muxer/muxertest"
 )
 
 // readRexFixture reads a verbatim capture from testdata/rex/.
@@ -38,599 +31,22 @@ func withEnviron(t *testing.T, env []string) {
 	t.Cleanup(func() { environ = prev })
 }
 
-type fakeRexBlock struct {
-	BlockID     string
-	Label       string
-	WindowLabel string
-	CreatorName string
-	Title       string
-	TitleOwner  *rexTitleOwner
-	Foreground  *rexSnapshotProcess
-	Child       *rexSnapshotProcess
-	Records     []map[string]any
-	Owner       string
-	FormatVT    string
-}
-
-type fakeRexSession struct {
-	SessionID string
-	Label     string
-	Revision  int64
-	Blocks    []*fakeRexBlock
-}
-
-type fakeRexCall struct {
-	ClientID string
-	Method   string
-	Payload  map[string]any
-}
-
-type fakeRexClient struct {
-	id    string
-	conn  *websocket.Conn
-	wmu   sync.Mutex
-	seq   uint64
-	hello rexControlHelloMsg
-}
-
-func (c *fakeRexClient) sendJSON(v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return c.conn.Write(ctx, websocket.MessageText, b)
-}
-
-func (c *fakeRexClient) pushEvent(ev map[string]any) error {
-	c.wmu.Lock()
-	c.seq++
-	seq := c.seq
-	c.wmu.Unlock()
-	return c.sendJSON(map[string]any{
-		"type":    "event",
-		"seq":     seq,
-		"payload": ev,
-	})
-}
-
-// fakeRexServer is an in-process Rex Unix socket WebSocket server for unit
-// testing rexControl, rexHub, rexMuxer, and rexStream without forking rex.
-type fakeRexServer struct {
-	sockPath string
-	ln       net.Listener
-	srv      *http.Server
-
-	mu            sync.Mutex
-	nextClient    int
-	nextSession   int
-	nextBlock     int
-	sessions      []*fakeRexSession
-	clients       map[string]*fakeRexClient
-	calls         []fakeRexCall
-	rpcHook       func(clientID, method string, payload map[string]any) (handled bool, res any, rpcErr any)
-	dataHandler   func(conn *websocket.Conn)
-	newBlockIDs   []string
-	newBlockIdx   int
-	returnEmptyID bool
-}
-
-func newFakeRexServer(t *testing.T) *fakeRexServer {
+func newFakeRexServer(t *testing.T) *muxertest.FakeRexServer {
 	t.Helper()
-	// Keep socket path short (<104 bytes).
-	dir, err := os.MkdirTemp("/tmp", "rex-fake-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return newFakeRexServerAt(t, filepath.Join(dir, "s.sock"))
-}
-
-func newFakeRexServerAt(t *testing.T, sockPath string) *fakeRexServer {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll %s: %v", filepath.Dir(sockPath), err)
-	}
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("listen unix %s: %v", sockPath, err)
-	}
-
-	fs := &fakeRexServer{
-		sockPath: sockPath,
-		ln:       ln,
-		clients:  map[string]*fakeRexClient{},
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc(rexControlRoute, fs.handleControl)
-	mux.HandleFunc(rexDataRoute, fs.handleData)
-	fs.srv = &http.Server{Handler: mux}
-	go func() { _ = fs.srv.Serve(ln) }()
-
-	t.Cleanup(func() {
-		closeRexHub(sockPath)
-		fs.closeAllClients()
-		_ = fs.srv.Close()
-		_ = ln.Close()
-	})
+	fs := muxertest.NewFakeRexServer(t)
+	t.Cleanup(func() { closeRexHub(fs.SockPath) })
 	return fs
 }
 
-func (fs *fakeRexServer) closeAllClients() {
-	fs.mu.Lock()
-	cls := make([]*fakeRexClient, 0, len(fs.clients))
-	for _, c := range fs.clients {
-		cls = append(cls, c)
-	}
-	fs.mu.Unlock()
-	for _, c := range cls {
-		_ = c.conn.CloseNow()
-	}
-}
-
-func (fs *fakeRexServer) addSession(s *fakeRexSession) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if s.Revision == 0 {
-		s.Revision = 1
-	}
-	fs.sessions = append(fs.sessions, s)
-}
-
-func (fs *fakeRexServer) recordedCalls() []fakeRexCall {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	return append([]fakeRexCall(nil), fs.calls...)
-}
-
-func (fs *fakeRexServer) clearCalls() {
-	fs.mu.Lock()
-	fs.calls = nil
-	fs.mu.Unlock()
-}
-
-func (fs *fakeRexServer) broadcastEvent(ev map[string]any) {
-	fs.mu.Lock()
-	cls := make([]*fakeRexClient, 0, len(fs.clients))
-	for _, c := range fs.clients {
-		cls = append(cls, c)
-	}
-	fs.mu.Unlock()
-	for _, c := range cls {
-		_ = c.pushEvent(ev)
-	}
-}
-
-func (fs *fakeRexServer) handleControl(w http.ResponseWriter, r *http.Request) {
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols: []string{rexControlSubprotocol},
-	})
-	if err != nil {
-		return
-	}
-	c.SetReadLimit(rexControlReadLimit)
-	defer c.CloseNow()
-	ctx := r.Context()
-
-	_, raw, err := c.Read(ctx)
-	if err != nil {
-		return
-	}
-	var hello rexControlHelloMsg
-	if json.Unmarshal(raw, &hello) != nil || hello.Type != "hello" {
-		return
-	}
-
-	fs.mu.Lock()
-	fs.nextClient++
-	cid := fmt.Sprintf("client:%d", fs.nextClient)
-	client := &fakeRexClient{id: cid, conn: c, hello: hello}
-	fs.clients[cid] = client
-	fs.mu.Unlock()
-
-	defer func() {
-		fs.mu.Lock()
-		delete(fs.clients, cid)
-		fs.mu.Unlock()
-	}()
-
-	_ = client.sendJSON(map[string]any{
-		"type":                "welcome",
-		"protocol":            rexControlSubprotocol,
-		"api_revision":        31,
-		"api_server_revision": 31,
-		"client": map[string]any{
-			"id": cid,
-		},
-	})
-
-	for {
-		_, raw, err := c.Read(ctx)
-		if err != nil {
-			return
-		}
-		var req struct {
-			ID      string         `json:"id"`
-			Method  string         `json:"method"`
-			Payload map[string]any `json:"payload"`
-		}
-		if err := json.Unmarshal(raw, &req); err != nil {
-			return
-		}
-		res, rpcErr := fs.dispatch(cid, req.Method, req.Payload)
-		if err := client.sendJSON(map[string]any{
-			"type":    "response",
-			"id":      req.ID,
-			"payload": res,
-			"error":   rpcErr,
-		}); err != nil {
-			return
-		}
-	}
-}
-
-func (fs *fakeRexServer) handleData(w http.ResponseWriter, r *http.Request) {
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols: []string{rexDataSubprotocol},
-	})
-	if err != nil {
-		return
-	}
-	defer c.CloseNow()
-
-	fs.mu.Lock()
-	dh := fs.dataHandler
-	fs.mu.Unlock()
-	if dh != nil {
-		dh(c)
-		return
-	}
-
-	// Default minimal data handler: read 0x01 HELLO, send 0x81 WELCOME + empty
-	// GHOSTSNP FINISH + resize APC, then wait for client close.
-	ctx := r.Context()
-	_, frame, err := c.Read(ctx)
-	if err != nil || len(frame) < 1 {
-		return
-	}
-	welcome := make([]byte, 32)
-	welcome[0] = 0x81
-	for i := 1; i < 17; i++ {
-		welcome[i] = byte(i)
-	}
-	const defaultNonce uint64 = 0x1122334455667788
-	binary.LittleEndian.PutUint64(welcome[24:32], defaultNonce)
-	if err := c.Write(ctx, websocket.MessageBinary, welcome); err != nil {
-		return
-	}
-	snap := make([]byte, 20)
-	copy(snap[:8], rexSnapshotMagic)
-	binary.LittleEndian.PutUint16(snap[8:10], rexSnapshotVersion)
-	binary.LittleEndian.PutUint16(snap[10:12], rexSnapshotFinishTag)
-	apc := fmt.Sprintf("\x1b_rex1;%d;{\"type\":\"resize\",\"cols\":80,\"rows\":24,\"owner\":null}\x1b\\", defaultNonce)
-	_ = c.Write(ctx, websocket.MessageBinary, append(snap, apc...))
-	for {
-		if _, _, err := c.Read(ctx); err != nil {
-			return
-		}
-	}
-}
-
-func (fs *fakeRexServer) findSessionLocked(idOrLabel string) *fakeRexSession {
-	for _, s := range fs.sessions {
-		if s.SessionID == idOrLabel || s.Label == idOrLabel {
-			return s
-		}
-	}
-	return nil
-}
-
-func (fs *fakeRexServer) findBlockLocked(blockID string) (*fakeRexSession, *fakeRexBlock) {
-	for _, s := range fs.sessions {
-		for _, b := range s.Blocks {
-			if b.BlockID == blockID {
-				return s, b
-			}
-		}
-	}
-	return nil, nil
-}
-
-func (fs *fakeRexServer) nextBlockIDLocked() string {
-	if fs.returnEmptyID {
-		return ""
-	}
-	if fs.newBlockIdx < len(fs.newBlockIDs) {
-		id := fs.newBlockIDs[fs.newBlockIdx]
-		fs.newBlockIdx++
-		return id
-	}
-	fs.nextBlock++
-	return fmt.Sprintf("block:new-%d", fs.nextBlock)
-}
-
-func (fs *fakeRexServer) dispatch(clientID, method string, payload map[string]any) (any, any) {
-	fs.mu.Lock()
-	fs.calls = append(fs.calls, fakeRexCall{ClientID: clientID, Method: method, Payload: payload})
-	hook := fs.rpcHook
-	fs.mu.Unlock()
-
-	if hook != nil {
-		if handled, res, rpcErr := hook(clientID, method, payload); handled {
-			return res, rpcErr
-		}
-	}
-
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	str := func(k string) string {
-		v, _ := payload[k].(string)
-		return v
-	}
-
-	switch method {
-	case "session.attach_all", "session.list":
-		rows := make([]map[string]any, 0, len(fs.sessions))
-		for _, s := range fs.sessions {
-			rows = append(rows, map[string]any{
-				"session_id": s.SessionID,
-				"label":      s.Label,
-			})
-		}
-		return map[string]any{"sessions": rows}, nil
-
-	case "session.attach":
-		sid := str("session_id")
-		s := fs.findSessionLocked(sid)
-		if s == nil {
-			return nil, map[string]any{"code": "session_not_found", "message": "not found", "status": 404}
-		}
-		return map[string]any{
-			"client_id": clientID,
-			"view":      fs.buildViewLocked(s),
-		}, nil
-
-	case "session.detach":
-		return map[string]any{}, nil
-
-	case "session.view":
-		sid := str("session_id")
-		s := fs.findSessionLocked(sid)
-		if s == nil {
-			return nil, map[string]any{"code": "session_not_found", "message": "not found", "status": 404}
-		}
-		return fs.buildViewLocked(s), nil
-
-	case "session.list_blocks":
-		sid := str("session_id")
-		s := fs.findSessionLocked(sid)
-		if s == nil {
-			return nil, map[string]any{"code": "session_not_found", "message": "not found", "status": 404}
-		}
-		blocks := make([]map[string]any, 0, len(s.Blocks))
-		for _, b := range s.Blocks {
-			blocks = append(blocks, map[string]any{
-				"block_id":     b.BlockID,
-				"label":        b.Label,
-				"creator_name": firstNonEmpty(b.CreatorName, rexTerminalCreator),
-			})
-		}
-		return map[string]any{"blocks": blocks}, nil
-
-	case "target.resolve":
-		kinds, _ := payload["kinds"].([]any)
-		queries, _ := payload["queries"].([]any)
-		if len(kinds) == 0 || len(queries) == 0 {
-			return map[string]any{"results": []any{}}, nil
-		}
-		kind, _ := kinds[0].(string)
-		q, _ := queries[0].(string)
-		switch kind {
-		case "session":
-			if s := fs.findSessionLocked(q); s != nil {
-				return map[string]any{
-					"results": []any{map[string]any{
-						"status": "resolved",
-						"target": map[string]any{"session_id": s.SessionID},
-					}},
-				}, nil
-			}
-		case "block":
-			if s, b := fs.findBlockLocked(q); b != nil {
-				return map[string]any{
-					"results": []any{map[string]any{
-						"status": "resolved",
-						"target": map[string]any{"session_id": s.SessionID, "block_id": b.BlockID},
-					}},
-				}, nil
-			}
-		}
-		return map[string]any{
-			"results": []any{map[string]any{"status": "not_found", "reason": "not found"}},
-		}, nil
-
-	case "session.create":
-		fs.nextSession++
-		sid := fmt.Sprintf("session:created-%d", fs.nextSession)
-		bid := fs.nextBlockIDLocked()
-		s := &fakeRexSession{SessionID: sid, Label: "created", Revision: 1}
-		var bIDs []string
-		if bid != "" {
-			s.Blocks = append(s.Blocks, &fakeRexBlock{BlockID: bid, Label: "shell", CreatorName: rexTerminalCreator})
-			bIDs = []string{bid}
-		}
-		fs.sessions = append(fs.sessions, s)
-		return map[string]any{
-			"session_id": sid,
-			"initial_windows": []any{map[string]any{
-				"window_id": "window:1",
-				"block_ids": bIDs,
-				"revision":  1,
-			}},
-		}, nil
-
-	case "session.new_window":
-		sid := str("session_id")
-		s := fs.findSessionLocked(sid)
-		if s == nil {
-			return nil, map[string]any{"code": "session_not_found", "message": "not found", "status": 404}
-		}
-		bid := fs.nextBlockIDLocked()
-		s.Revision++
-		var bIDs []string
-		if bid != "" {
-			s.Blocks = append(s.Blocks, &fakeRexBlock{BlockID: bid, Label: "shell", CreatorName: rexTerminalCreator})
-			bIDs = []string{bid}
-		}
-		return map[string]any{
-			"window_id": fmt.Sprintf("window:%d", s.Revision),
-			"block_ids": bIDs,
-			"revision":  s.Revision,
-		}, nil
-
-	case "block.close":
-		sid := str("session_id")
-		bid := str("block_id")
-		s := fs.findSessionLocked(sid)
-		if s == nil {
-			return nil, map[string]any{"code": "session_not_found", "message": "not found", "status": 404}
-		}
-		found := false
-		s.Blocks = slices.DeleteFunc(s.Blocks, func(b *fakeRexBlock) bool {
-			if b.BlockID == bid {
-				found = true
-				return true
-			}
-			return false
-		})
-		if !found {
-			return nil, map[string]any{"code": "not_found", "message": "block not found", "status": 404}
-		}
-		s.Revision++
-		return map[string]any{"block_id": bid, "revision": s.Revision}, nil
-
-	case "session.own_block":
-		sid := str("session_id")
-		mode := str("mode")
-		s := fs.findSessionLocked(sid)
-		if s == nil {
-			return nil, map[string]any{"code": "session_not_found", "message": "not found", "status": 404}
-		}
-		rawIDs, _ := payload["block_ids"].([]any)
-		out := make([]map[string]any, 0, len(rawIDs))
-		for _, r := range rawIDs {
-			bid, _ := r.(string)
-			_, b := fs.findBlockLocked(bid)
-			if b == nil {
-				return nil, map[string]any{"code": "bad_request", "message": "block not in session", "status": 400}
-			}
-			if mode == "take" || b.Owner == "" {
-				b.Owner = clientID
-			}
-			out = append(out, map[string]any{"block_id": bid, "owner": b.Owner})
-		}
-		return map[string]any{"blocks": out}, nil
-
-	case "session.disown_block":
-		sid := str("session_id")
-		s := fs.findSessionLocked(sid)
-		if s == nil {
-			return nil, map[string]any{"code": "session_not_found", "message": "not found", "status": 404}
-		}
-		rawIDs, _ := payload["block_ids"].([]any)
-		out := make([]map[string]any, 0, len(rawIDs))
-		for _, r := range rawIDs {
-			bid, _ := r.(string)
-			_, b := fs.findBlockLocked(bid)
-			if b == nil {
-				return nil, map[string]any{"code": "bad_request", "message": "block not in session", "status": 400}
-			}
-			if b.Owner == clientID {
-				b.Owner = ""
-			}
-			out = append(out, map[string]any{"block_id": bid, "owner": b.Owner})
-		}
-		return map[string]any{"blocks": out}, nil
-
-	case "data.connect":
-		rawTicket := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-		return map[string]any{
-			"ticket":        base64.RawURLEncoding.EncodeToString(rawTicket),
-			"expires_in_ms": 5000,
-		}, nil
-
-	case "com.superlogical.terminal.title":
-		_, b := fs.findBlockLocked(str("block_id"))
-		if b == nil {
-			return nil, map[string]any{"code": "not_found", "status": 404}
-		}
-		res := map[string]any{"title": b.Title}
-		if b.TitleOwner != nil {
-			res["owner"] = b.TitleOwner
-		}
-		return res, nil
-
-	case "com.superlogical.terminal.process":
-		_, b := fs.findBlockLocked(str("block_id"))
-		if b == nil {
-			return nil, map[string]any{"code": "not_found", "status": 404}
-		}
-		return map[string]any{"foreground": b.Foreground, "child": b.Child}, nil
-
-	case "com.superlogical.terminal.program_status":
-		_, b := fs.findBlockLocked(str("block_id"))
-		if b == nil {
-			return nil, map[string]any{"code": "not_found", "status": 404}
-		}
-		recs := b.Records
-		if recs == nil {
-			recs = []map[string]any{}
-		}
-		return map[string]any{"records": recs}, nil
-
-	case "com.superlogical.terminal.format":
-		_, b := fs.findBlockLocked(str("block_id"))
-		if b == nil {
-			return nil, map[string]any{"code": "not_found", "status": 404}
-		}
-		return map[string]any{"content": b.FormatVT, "eof": true, "total": len(b.FormatVT)}, nil
-
-	case "com.superlogical.terminal.resize", "com.superlogical.terminal.write":
-		return map[string]any{}, nil
-	}
-
-	return nil, map[string]any{"code": "not_implemented", "message": "unknown method " + method, "status": 501}
-}
-
-func (fs *fakeRexServer) buildViewLocked(s *fakeRexSession) map[string]any {
-	windows := make([]map[string]any, 0, len(s.Blocks))
-	for i, b := range s.Blocks {
-		windows = append(windows, map[string]any{
-			"window_id": fmt.Sprintf("window:%d", i+1),
-			"label":     b.WindowLabel,
-			"layers": []any{map[string]any{
-				"blocks": []any{map[string]any{
-					"block_id":     b.BlockID,
-					"label":        b.Label,
-					"creator_name": firstNonEmpty(b.CreatorName, rexTerminalCreator),
-				}},
-			}},
-		})
-	}
-	return map[string]any{
-		"revision":   s.Revision,
-		"session_id": s.SessionID,
-		"label":      s.Label,
-		"windows":    windows,
-	}
+func newFakeRexServerAt(t *testing.T, sockPath string) *muxertest.FakeRexServer {
+	t.Helper()
+	fs := muxertest.NewFakeRexServerAt(t, sockPath)
+	t.Cleanup(func() { closeRexHub(sockPath) })
+	return fs
 }
 
 // loadRexSnapshotFixture populates fs from testdata/rex/rex_do_snapshot.json.
-func loadRexSnapshotFixture(t *testing.T, fs *fakeRexServer) {
+func loadRexSnapshotFixture(t *testing.T, fs *muxertest.FakeRexServer) {
 	t.Helper()
 	raw := readRexFixture(t, "rex_do_snapshot.json")
 	var parsed struct {
@@ -647,18 +63,18 @@ func loadRexSnapshotFixture(t *testing.T, fs *fakeRexServer) {
 		t.Fatalf("parse rex_do_snapshot.json: %v", err)
 	}
 	for _, s := range parsed.Sessions {
-		sess := &fakeRexSession{SessionID: s.SessionID, Label: "fixture"}
+		sess := &muxertest.FakeRexSession{SessionID: s.SessionID, Label: "fixture"}
 		for _, b := range s.Blocks {
 			var recs []map[string]any
 			_ = json.Unmarshal(b.Records, &recs)
-			sess.Blocks = append(sess.Blocks, &fakeRexBlock{
+			sess.Blocks = append(sess.Blocks, &muxertest.FakeRexBlock{
 				BlockID:     b.BlockID,
 				Label:       b.Label,
 				CreatorName: rexTerminalCreator,
 				Records:     recs,
 			})
 		}
-		fs.addSession(sess)
+		fs.AddSession(sess)
 	}
 }
 
@@ -710,7 +126,7 @@ func TestRexProviderRegistry(t *testing.T) {
 func TestRexTabsFixtures(t *testing.T) {
 	fs := newFakeRexServer(t)
 	loadRexSnapshotFixture(t, fs)
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
 		return nil, errors.New("unexpected subprocess")
@@ -784,7 +200,7 @@ func TestRexTabsFixtures(t *testing.T) {
 	}
 
 	// Second Tabs call should be served directly from rexHub cache with zero RPCs.
-	fs.clearCalls()
+	fs.ClearCalls()
 	tabs2, _, err := (rexMuxer{}).Tabs(context.Background(), Query{Unit: workerID})
 	if err != nil {
 		t.Fatalf("second Tabs err = %v", err)
@@ -792,7 +208,7 @@ func TestRexTabsFixtures(t *testing.T) {
 	if !reflect.DeepEqual(tabs, tabs2) {
 		t.Fatalf("cached Tabs differ:\n  1: %+v\n  2: %+v", tabs, tabs2)
 	}
-	if got := fs.recordedCalls(); len(got) != 0 {
+	if got := fs.RecordedCalls(); len(got) != 0 {
 		t.Errorf("second Tabs issued %d RPCs (%v), want 0 (cached)", len(got), got)
 	}
 }
@@ -809,7 +225,7 @@ func TestRexTabsFallbacks(t *testing.T) {
 
 	t.Run("zero sessions yields nil tabs", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 		tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), Query{})
 		if err != nil || tabs != nil || cwd != "" {
 			t.Errorf("Tabs = (%+v, %q, %v), want (nil, \"\", nil)", tabs, cwd, err)
@@ -818,8 +234,8 @@ func TestRexTabsFallbacks(t *testing.T) {
 
 	t.Run("session with zero blocks yields nil tabs", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{SessionID: "session:empty", Label: "empty"})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		fs.AddSession(&muxertest.FakeRexSession{SessionID: "session:empty", Label: "empty"})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 		tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), Query{})
 		if err != nil || tabs != nil || cwd != "" {
 			t.Errorf("Tabs = (%+v, %q, %v), want (nil, \"\", nil)", tabs, cwd, err)
@@ -839,14 +255,14 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 	}
 
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
 		Label:     "main",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{BlockID: "block:1", Label: "shell", WindowLabel: "Window 11111111"},
 		},
 	})
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 	ctx := context.Background()
 
 	// Initial sync.
@@ -856,8 +272,8 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 	}
 
 	// Incremental block events: title_changed, process_changed, program_status_changed (zero RPCs!).
-	fs.clearCalls()
-	fs.broadcastEvent(map[string]any{
+	fs.ClearCalls()
+	fs.BroadcastEvent(map[string]any{
 		"type": "session_event",
 		"payload": map[string]any{
 			"session_id": "session:1",
@@ -872,7 +288,7 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 			},
 		},
 	})
-	fs.broadcastEvent(map[string]any{
+	fs.BroadcastEvent(map[string]any{
 		"type": "session_event",
 		"payload": map[string]any{
 			"session_id": "session:1",
@@ -890,7 +306,7 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 			},
 		},
 	})
-	fs.broadcastEvent(map[string]any{
+	fs.BroadcastEvent(map[string]any{
 		"type": "session_event",
 		"payload": map[string]any{
 			"session_id": "session:1",
@@ -915,12 +331,12 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 		tabs, cwd, err = Tabs(ctx, rexMuxer{}, Query{Unit: "block:1", NeedCwd: true})
 		return err == nil && len(tabs) == 1 && tabs[0].Title == "nvim main.go" && cwd == dirA && tabs[0].Status != nil && tabs[0].Status.State == "blocked"
 	})
-	if calls := fs.recordedCalls(); len(calls) != 0 {
+	if calls := fs.RecordedCalls(); len(calls) != 0 {
 		t.Errorf("incremental block events triggered %d unexpected RPCs: %v", len(calls), calls)
 	}
 
 	// program_status_removed clears status without RPCs.
-	fs.broadcastEvent(map[string]any{
+	fs.BroadcastEvent(map[string]any{
 		"type": "session_event",
 		"payload": map[string]any{
 			"session_id": "session:1",
@@ -941,14 +357,14 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 	})
 
 	// session_created + block_closed + session_destroyed.
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:2",
 		Label:     "extra",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{BlockID: "block:2", Label: "runner"},
 		},
 	})
-	fs.broadcastEvent(map[string]any{
+	fs.BroadcastEvent(map[string]any{
 		"type":    "session_created",
 		"payload": map[string]any{"session": map[string]any{"session_id": "session:2", "label": "extra"}},
 	})
@@ -960,7 +376,7 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 		t.Fatalf("tabs after session_created = %+v, want 2 tabs with block:2", tabs)
 	}
 
-	fs.broadcastEvent(map[string]any{
+	fs.BroadcastEvent(map[string]any{
 		"type":    "session_destroyed",
 		"payload": map[string]any{"session_id": "session:2"},
 	})
@@ -974,19 +390,15 @@ func TestRexHubEventsAndReconnect(t *testing.T) {
 
 	// Simulate server dropping the control connection and updating server state:
 	// rexHub must auto-reconnect and refresh cleanly on the next Tabs call.
-	fs.mu.Lock()
-	fs.sessions = []*fakeRexSession{
-		{
-			SessionID: "session:1",
-			Label:     "main",
-			Revision:  5,
-			Blocks: []*fakeRexBlock{
-				{BlockID: "block:reconnected", Label: "fresh"},
-			},
+	fs.SetSessions(&muxertest.FakeRexSession{
+		SessionID: "session:1",
+		Label:     "main",
+		Revision:  5,
+		Blocks: []*muxertest.FakeRexBlock{
+			{BlockID: "block:reconnected", Label: "fresh"},
 		},
-	}
-	fs.mu.Unlock()
-	fs.closeAllClients()
+	})
+	fs.CloseAllClients()
 
 	// Wait for hub's readLoop to observe disconnect and reconnect cleanly.
 	eventually(t, 2*time.Second, "hub reconnect and refresh", func() bool {
@@ -1035,9 +447,9 @@ func TestRexHostEnvRecognition(t *testing.T) {
 // an earlier lower-priority record.
 func TestRexSnapshotFoldsAllRecords(t *testing.T) {
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{
 				BlockID: "block:1",
 				Label:   "agent",
@@ -1048,7 +460,7 @@ func TestRexSnapshotFoldsAllRecords(t *testing.T) {
 			},
 		},
 	})
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 	tabs, _, err := (rexMuxer{}).Tabs(context.Background(), Query{})
 	if err != nil || len(tabs) != 1 {
@@ -1098,16 +510,16 @@ func TestRexSampleBudget(t *testing.T) {
 // command, and empty-ID fallback), and CloseTab via block.close.
 func TestRexTabActions(t *testing.T) {
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:demo",
 		Label:     "demo",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{BlockID: "block:1", Label: "shell"},
 			{BlockID: "block:2", Label: "other"},
 		},
 	})
-	fs.newBlockIDs = []string{"block:new-1", "block:new-2", "block:new-3", ""}
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	fs.SetNewBlockIDs("block:new-1", "block:new-2", "block:new-3", "")
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
 		return nil, errors.New("unexpected subprocess")
@@ -1121,8 +533,8 @@ func TestRexTabActions(t *testing.T) {
 	if err != nil || next != "block:2" {
 		t.Fatalf("select = (%q, %v), want (block:2, nil)", next, err)
 	}
-	if len(fs.recordedCalls()) != 0 {
-		t.Errorf("select made RPCs: %v", fs.recordedCalls())
+	if len(fs.RecordedCalls()) != 0 {
+		t.Errorf("select made RPCs: %v", fs.RecordedCalls())
 	}
 
 	// NewTab with empty harness opens a plain shell window via session.new_window.
@@ -1136,14 +548,14 @@ func TestRexTabActions(t *testing.T) {
 		{"claude", "claude", "block:new-2"},
 		{"antigravity", "agy", "block:new-3"},
 	} {
-		fs.clearCalls()
+		fs.ClearCalls()
 		next, err = DoTabAction(ctx, rex, TabRequest{Action: "new", Harness: tc.harness})
 		if err != nil || next != tc.wantUnit {
 			t.Fatalf("new %s = (%q, %v), want (%q, nil)", tc.harness, next, err, tc.wantUnit)
 		}
-		var foundNewWin *fakeRexCall
-		for i := range fs.recordedCalls() {
-			c := fs.recordedCalls()[i]
+		var foundNewWin *muxertest.FakeRexCall
+		for i := range fs.RecordedCalls() {
+			c := fs.RecordedCalls()[i]
 			if c.Method == "session.new_window" {
 				foundNewWin = &c
 				break
@@ -1171,28 +583,28 @@ func TestRexTabActions(t *testing.T) {
 	}
 
 	// CloseTab of a non-active block calls block.close and preserves q.unit.
-	fs.clearCalls()
+	fs.ClearCalls()
 	next, err = DoTabAction(ctx, rex, TabRequest{Action: "close", ID: "block:2"})
 	if err != nil || next != "block:1" {
 		t.Fatalf("close non-active = (%q, %v), want (block:1, nil)", next, err)
 	}
 	var closedBlock bool
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "block.close" && c.Payload["session_id"] == "session:demo" && c.Payload["block_id"] == "block:2" {
 			closedBlock = true
 		}
 	}
 	if !closedBlock {
-		t.Errorf("expected block.close(session:demo, block:2); calls=%v", fs.recordedCalls())
+		t.Errorf("expected block.close(session:demo, block:2); calls=%v", fs.RecordedCalls())
 	}
 
 	// Unknown harness fails before any RPC.
-	fs.clearCalls()
+	fs.ClearCalls()
 	if _, err := DoTabAction(ctx, rex, TabRequest{Action: "new", Harness: "gpt"}); err == nil {
 		t.Error("rex accepted an unknown harness")
 	}
-	if len(fs.recordedCalls()) != 0 {
-		t.Errorf("unknown harness issued RPCs: %v", fs.recordedCalls())
+	if len(fs.RecordedCalls()) != 0 {
+		t.Errorf("unknown harness issued RPCs: %v", fs.RecordedCalls())
 	}
 }
 
@@ -1204,15 +616,15 @@ func TestRexCloseTabNeighbourSelection(t *testing.T) {
 
 	t.Run("scoped session picks neighbour", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:demo",
-			Blocks: []*fakeRexBlock{
+			Blocks: []*muxertest.FakeRexBlock{
 				{BlockID: "block:1"},
 				{BlockID: "block:2"},
 				{BlockID: "block:3"},
 			},
 		})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		rex := Query{Shell: "rex attach -s session:demo", Unit: "block:1"}
 		next, err := DoTabAction(ctx, rex, TabRequest{Action: "close", ID: "block:1"})
@@ -1223,11 +635,11 @@ func TestRexCloseTabNeighbourSelection(t *testing.T) {
 
 	t.Run("closing last block returns empty", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:demo",
-			Blocks:    []*fakeRexBlock{{BlockID: "block:only"}},
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:only"}},
 		})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		rex := Query{Shell: "rex attach -s session:demo", Unit: "block:only"}
 		next, err := DoTabAction(ctx, rex, TabRequest{Action: "close", ID: "block:only"})
@@ -1238,15 +650,15 @@ func TestRexCloseTabNeighbourSelection(t *testing.T) {
 
 	t.Run("unscoped multi-session falls back to surviving session block", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:1",
-			Blocks:    []*fakeRexBlock{{BlockID: "block:1"}},
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1"}},
 		})
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:2",
-			Blocks:    []*fakeRexBlock{{BlockID: "block:2"}},
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:2"}},
 		})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		rex := Query{Shell: "rex attach", Unit: "block:1"}
 		next, err := DoTabAction(ctx, rex, TabRequest{Action: "close", ID: "block:1"})
@@ -1260,8 +672,8 @@ func TestRexCloseTabNeighbourSelection(t *testing.T) {
 // no sessions yet and returns the initial window's created block ID.
 func TestRexNewTabZeroSessions(t *testing.T) {
 	fs := newFakeRexServer(t)
-	fs.newBlockIDs = []string{"block:init-1"}
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	fs.SetNewBlockIDs("block:init-1")
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 	ctx := context.Background()
 	rex := Query{Shell: "rex attach"}
@@ -1271,13 +683,13 @@ func TestRexNewTabZeroSessions(t *testing.T) {
 		t.Fatalf("new claude = (%q, %v), want (block:init-1, nil)", next, err)
 	}
 	var sawCreate bool
-	for _, c := range fs.recordedCalls() {
+	for _, c := range fs.RecordedCalls() {
 		if c.Method == "session.create" {
 			sawCreate = true
 		}
 	}
 	if !sawCreate {
-		t.Fatalf("expected session.create RPC; calls=%v", fs.recordedCalls())
+		t.Fatalf("expected session.create RPC; calls=%v", fs.RecordedCalls())
 	}
 }
 
@@ -1288,60 +700,60 @@ func TestRexNewTabZeroSessions(t *testing.T) {
 func TestRexEnsureAttachUnit(t *testing.T) {
 	t.Run("explicit empty session creates window even when another session has blocks", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{SessionID: "session:empty", Label: "empty"})
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{SessionID: "session:empty", Label: "empty"})
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:other",
-			Blocks:    []*fakeRexBlock{{BlockID: "block:other"}},
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:other"}},
 		})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "rex attach -s session:empty"})
 		if err != nil || got != "" {
 			t.Errorf("EnsureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
 		}
 		var sawNewWin bool
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method == "session.new_window" && c.Payload["session_id"] == "session:empty" && c.Payload["focus"] == false {
 				sawNewWin = true
 			}
 		}
 		if !sawNewWin {
-			t.Errorf("expected session.new_window(session:empty, focus=false); calls=%v", fs.recordedCalls())
+			t.Errorf("expected session.new_window(session:empty, focus=false); calls=%v", fs.RecordedCalls())
 		}
 	})
 
 	t.Run("zero sessions creates session via session.create", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "rex attach"})
 		if err != nil || got != "" {
 			t.Errorf("EnsureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
 		}
 		var sawCreate bool
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method == "session.create" {
 				sawCreate = true
 			}
 		}
 		if !sawCreate {
-			t.Errorf("expected session.create; calls=%v", fs.recordedCalls())
+			t.Errorf("expected session.create; calls=%v", fs.RecordedCalls())
 		}
 	})
 
 	t.Run("explicit session with existing block does not create", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{
+		fs.AddSession(&muxertest.FakeRexSession{
 			SessionID: "session:demo",
-			Blocks:    []*fakeRexBlock{{BlockID: "block:1", Label: "shell"}},
+			Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "shell"}},
 		})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		got, err := (rexMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "rex attach -s session:demo"})
 		if err != nil || got != "" {
 			t.Errorf("EnsureAttachUnit = (%q, %v), want (\"\", nil)", got, err)
 		}
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method == "session.new_window" || c.Method == "session.create" {
 				t.Errorf("unexpected create RPC %s", c.Method)
 			}
@@ -1514,9 +926,9 @@ func TestRexTabsCwdAndWorkspaceFallback(t *testing.T) {
 	}
 
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{
 				BlockID:     "block:a",
 				Label:       "shell",
@@ -1534,7 +946,7 @@ func TestRexTabsCwdAndWorkspaceFallback(t *testing.T) {
 			},
 		},
 	})
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 	tabs, cwd, err := Tabs(context.Background(), rexMuxer{}, Query{Unit: "block:b", NeedCwd: true})
 	if err != nil {
@@ -1562,15 +974,15 @@ func TestRexNewTabCwd(t *testing.T) {
 
 	t.Run("existing session", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{SessionID: "session:demo", Label: "demo"})
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		fs.AddSession(&muxertest.FakeRexSession{SessionID: "session:demo", Label: "demo"})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		rex := Query{Shell: "rex attach -s session:demo"}
 		if _, err := DoTabAction(context.Background(), rex, TabRequest{Action: "new", Cwd: workDir, Harness: "claude"}); err != nil {
 			t.Fatalf("new with cwd: %v", err)
 		}
 		var saw bool
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method != "session.new_window" {
 				continue
 			}
@@ -1583,20 +995,20 @@ func TestRexNewTabCwd(t *testing.T) {
 			}
 		}
 		if !saw {
-			t.Fatalf("session.new_window missing cwd=%q command=[claude]; calls=%v", workDir, fs.recordedCalls())
+			t.Fatalf("session.new_window missing cwd=%q command=[claude]; calls=%v", workDir, fs.RecordedCalls())
 		}
 	})
 
 	t.Run("zero sessions", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		rex := Query{Shell: "rex attach"}
 		if _, err := DoTabAction(context.Background(), rex, TabRequest{Action: "new", Cwd: workDir}); err != nil {
 			t.Fatalf("new zero-session with cwd: %v", err)
 		}
 		var saw bool
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method != "session.create" {
 				continue
 			}
@@ -1613,15 +1025,15 @@ func TestRexNewTabCwd(t *testing.T) {
 			}
 		}
 		if !saw {
-			t.Fatalf("session.create missing cwd=%q; calls=%v", workDir, fs.recordedCalls())
+			t.Fatalf("session.create missing cwd=%q; calls=%v", workDir, fs.RecordedCalls())
 		}
 	})
 
 	t.Run("prompt passed as command argv", func(t *testing.T) {
 		fs := newFakeRexServer(t)
-		fs.addSession(&fakeRexSession{SessionID: "session:demo", Label: "demo"})
-		fs.newBlockIDs = []string{"block:p1", "block:p2"}
-		withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+		fs.AddSession(&muxertest.FakeRexSession{SessionID: "session:demo", Label: "demo"})
+		fs.SetNewBlockIDs("block:p1", "block:p2")
+		withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 		rex := Query{Shell: "rex attach -s session:demo"}
 		cases := []struct {
@@ -1633,7 +1045,7 @@ func TestRexNewTabCwd(t *testing.T) {
 			{"antigravity", "--help\nsecond line", []string{"agy", "--prompt-interactive", "--help\nsecond line"}},
 		}
 		for _, tc := range cases {
-			fs.clearCalls()
+			fs.ClearCalls()
 			if _, err := DoTabAction(context.Background(), rex, TabRequest{
 				Action:  "new",
 				Cwd:     workDir,
@@ -1643,7 +1055,7 @@ func TestRexNewTabCwd(t *testing.T) {
 				t.Fatalf("new %s with prompt: %v", tc.harness, err)
 			}
 			var gotCmd []string
-			for _, c := range fs.recordedCalls() {
+			for _, c := range fs.RecordedCalls() {
 				if c.Method != "session.new_window" {
 					continue
 				}
@@ -1664,12 +1076,12 @@ func TestRexNewTabCwd(t *testing.T) {
 			}
 		}
 
-		fs.clearCalls()
+		fs.ClearCalls()
 		if _, err := DoTabAction(context.Background(), rex, TabRequest{Action: "new", Prompt: "hello"}); err == nil {
 			t.Error("rex accepted a prompt without harness")
 		}
-		if len(fs.recordedCalls()) != 0 {
-			t.Errorf("rejected prompt issued RPCs: %v", fs.recordedCalls())
+		if len(fs.RecordedCalls()) != 0 {
+			t.Errorf("rejected prompt issued RPCs: %v", fs.RecordedCalls())
 		}
 	})
 }
@@ -1685,9 +1097,9 @@ func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
 	withTabStatusClock(t, func() time.Time { return now })
 
 	fs := newFakeRexServer(t)
-	fs.addSession(&fakeRexSession{
+	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:rich",
-		Blocks: []*fakeRexBlock{
+		Blocks: []*muxertest.FakeRexBlock{
 			{
 				BlockID:     "block:1",
 				Label:       "shell",
@@ -1720,10 +1132,10 @@ func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
 			},
 		},
 	})
-	withEnviron(t, []string{"REX_SERVER=unix://" + fs.sockPath})
+	withEnviron(t, []string{"REX_SERVER=unix://" + fs.SockPath})
 
 	pushStatus := func(blockID string, rec map[string]any) {
-		fs.broadcastEvent(map[string]any{
+		fs.BroadcastEvent(map[string]any{
 			"type": "session_event",
 			"payload": map[string]any{
 				"session_id": "session:rich",
@@ -1743,7 +1155,7 @@ func TestRexProgramStatusRichFieldsAndMemory(t *testing.T) {
 		})
 	}
 	removeStatus := func(blockID string) {
-		fs.broadcastEvent(map[string]any{
+		fs.BroadcastEvent(map[string]any{
 			"type": "session_event",
 			"payload": map[string]any{
 				"session_id": "session:rich",
@@ -2030,15 +1442,15 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 	t.Run("EnsureAttachUnit preserves restored blocks without creating extra session", func(t *testing.T) {
 		_, sockPath := newColdRexEnv(t)
 		withRexSystemdScope(t, false)
-		var fs *fakeRexServer
+		var fs *muxertest.FakeRexServer
 		var cmds [][]string
 		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
 			cmds = append(cmds, append([]string{name}, args...))
 			fs = newFakeRexServerAt(t, sockPath)
-			fs.addSession(&fakeRexSession{
+			fs.AddSession(&muxertest.FakeRexSession{
 				SessionID: "session:restored",
 				Label:     "restored",
-				Blocks:    []*fakeRexBlock{{BlockID: "block:restored-1", Label: "shell"}},
+				Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:restored-1", Label: "shell"}},
 			})
 			return nil, nil
 		})
@@ -2053,7 +1465,7 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 		if fs == nil {
 			t.Fatal("fake server was not started")
 		}
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method == "session.create" || c.Method == "session.new_window" {
 				t.Errorf("unexpected create RPC %s on restored server", c.Method)
 			}
@@ -2063,7 +1475,7 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 	t.Run("EnsureAttachUnit creates one session when cold-started server is empty", func(t *testing.T) {
 		_, sockPath := newColdRexEnv(t)
 		withRexSystemdScope(t, false)
-		var fs *fakeRexServer
+		var fs *muxertest.FakeRexServer
 		var cmds [][]string
 		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
 			cmds = append(cmds, append([]string{name}, args...))
@@ -2082,13 +1494,13 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 			t.Fatal("fake server was not started")
 		}
 		var sawCreate bool
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method == "session.create" {
 				sawCreate = true
 			}
 		}
 		if !sawCreate {
-			t.Errorf("expected session.create on empty server; calls=%v", fs.recordedCalls())
+			t.Errorf("expected session.create on empty server; calls=%v", fs.RecordedCalls())
 		}
 	})
 
@@ -2096,12 +1508,12 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 		_, sockPath := newColdRexEnv(t)
 		workDir := t.TempDir()
 		withRexSystemdScope(t, true)
-		var fs *fakeRexServer
+		var fs *muxertest.FakeRexServer
 		var cmds [][]string
 		withRunDir(t, func(_ context.Context, _, name string, args ...string) ([]byte, error) {
 			cmds = append(cmds, append([]string{name}, args...))
 			fs = newFakeRexServerAt(t, sockPath)
-			fs.newBlockIDs = []string{"block:cold-1"}
+			fs.SetNewBlockIDs("block:cold-1")
 			return nil, nil
 		})
 
@@ -2123,13 +1535,13 @@ func TestRexColdStartEnsureAttachAndNewTab(t *testing.T) {
 			t.Fatal("fake server was not started")
 		}
 		var sawCreate bool
-		for _, c := range fs.recordedCalls() {
+		for _, c := range fs.RecordedCalls() {
 			if c.Method == "session.create" {
 				sawCreate = true
 			}
 		}
 		if !sawCreate {
-			t.Errorf("expected session.create via rexHub; calls=%v", fs.recordedCalls())
+			t.Errorf("expected session.create via rexHub; calls=%v", fs.RecordedCalls())
 		}
 	})
 }

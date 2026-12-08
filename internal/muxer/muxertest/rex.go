@@ -16,8 +16,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
-	"tunn.sh/internal/muxer"
 )
 
 const (
@@ -39,6 +37,9 @@ type FakeRexBlock struct {
 	WindowLabel string
 	CreatorName string
 	Title       string
+	TitleOwner  any
+	Foreground  any
+	Child       any
 	Records     []map[string]any
 	Owner       string
 	FormatVT    string
@@ -113,7 +114,8 @@ type FakeRexServer struct {
 }
 
 // NewFakeRexServer starts a FakeRexServer on a short temp Unix socket and
-// registers cleanup (including muxer.Close()) on t.
+// registers server cleanup on t. Callers that use muxer's global hub cache
+// should also register t.Cleanup(muxer.Close) after calling this.
 func NewFakeRexServer(t *testing.T) *FakeRexServer {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "rex-fake-*")
@@ -148,7 +150,6 @@ func NewFakeRexServerAt(t *testing.T, sockPath string) *FakeRexServer {
 	go func() { _ = fs.srv.Serve(ln) }()
 
 	t.Cleanup(func() {
-		muxer.Close()
 		fs.CloseAllClients()
 		_ = fs.srv.Close()
 		_ = ln.Close()
@@ -177,6 +178,18 @@ func (fs *FakeRexServer) AddSession(s *FakeRexSession) {
 		s.Revision = 1
 	}
 	fs.sessions = append(fs.sessions, s)
+}
+
+// SetSessions replaces all registered sessions on the fake server.
+func (fs *FakeRexServer) SetSessions(sessions ...*FakeRexSession) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for _, s := range sessions {
+		if s.Revision == 0 {
+			s.Revision = 1
+		}
+	}
+	fs.sessions = append([]*FakeRexSession(nil), sessions...)
 }
 
 // SetNewBlockIDs sets deterministic IDs returned by session.new_window / session.create.
@@ -618,14 +631,18 @@ func (fs *FakeRexServer) dispatch(clientID, method string, payload map[string]an
 		if b == nil {
 			return nil, map[string]any{"code": "not_found", "status": 404}
 		}
-		return map[string]any{"title": b.Title}, nil
+		res := map[string]any{"title": b.Title}
+		if b.TitleOwner != nil {
+			res["owner"] = b.TitleOwner
+		}
+		return res, nil
 
 	case "com.superlogical.terminal.process":
 		_, b := fs.findBlockLocked(str("block_id"))
 		if b == nil {
 			return nil, map[string]any{"code": "not_found", "status": 404}
 		}
-		return map[string]any{"foreground": nil, "child": nil}, nil
+		return map[string]any{"foreground": b.Foreground, "child": b.Child}, nil
 
 	case "com.superlogical.terminal.program_status":
 		_, b := fs.findBlockLocked(str("block_id"))

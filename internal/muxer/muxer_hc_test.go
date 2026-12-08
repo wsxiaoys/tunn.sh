@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/muxer/muxertest"
 )
 
 // TestHCProviderRegistry pins hc's registration as a speak-a-core ProtoSource
@@ -66,39 +68,39 @@ func TestHCTabsViaHub(t *testing.T) {
 	dirLive := t.TempDir()
 
 	srv := startFakeHCServer(t,
-		hcTerminal{
+		muxertest.HCTerminal{
 			Address: "t1",
 			Argv:    []string{"/bin/sh"},
 			Cwd:     dirInit,
 			State:   "live",
-			Status:  &hcStatus{State: "working", Msg: "running tests"},
-			Records: map[string]hcStatus{
+			Status:  &muxertest.HCStatus{State: "working", Msg: "running tests"},
+			Records: map[string]muxertest.HCStatus{
 				"gate": {State: "blocked", Kind: "permission", Msg: "Allow push?"},
 			},
-			Foreground: &hcForeground{PID: 101, Name: "sh", Cwd: dirLive},
+			Foreground: &muxertest.HCForeground{PID: 101, Name: "sh", Cwd: dirLive},
 		},
-		hcTerminal{
+		muxertest.HCTerminal{
 			Address: "t4",
 			Name:    "worker",
 			Title:   "ignored-by-name",
 			Cwd:     dirInit,
 			State:   "live",
-			Status:  &hcStatus{State: "working", Msg: "indexing"},
+			Status:  &muxertest.HCStatus{State: "working", Msg: "indexing"},
 		},
-		hcTerminal{
+		muxertest.HCTerminal{
 			Address: "t5",
 			Argv:    []string{"bash"},
 			Cwd:     dirInit,
 			State:   "live",
 		},
-		hcTerminal{
+		muxertest.HCTerminal{
 			Address: "t6",
 			Name:    "done-term",
 			Cwd:     dirInit,
 			State:   "finished",
 		},
 	)
-	withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
 		return nil, errors.New("unexpected subprocess")
@@ -144,10 +146,10 @@ func TestHCTabsViaHub(t *testing.T) {
 func TestHCTabActionsViaHub(t *testing.T) {
 	work := t.TempDir()
 	srv := startFakeHCServer(t,
-		hcTerminal{Address: "t1", Argv: []string{"bash"}, State: "live"},
-		hcTerminal{Address: "t2", Argv: []string{"bash"}, State: "live"},
+		muxertest.HCTerminal{Address: "t1", Argv: []string{"bash"}, State: "live"},
+		muxertest.HCTerminal{Address: "t2", Argv: []string{"bash"}, State: "live"},
 	)
-	withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
 		return nil, errors.New("unexpected subprocess")
@@ -185,13 +187,11 @@ func TestHCTabActionsViaHub(t *testing.T) {
 		t.Fatal("accepted prompt without harness")
 	}
 
-	srv.mu.Lock()
-	if len(srv.runReqs) != 3 {
-		srv.mu.Unlock()
-		t.Fatalf("runReqs = %d, want 3", len(srv.runReqs))
+	runReqs := srv.RunReqs()
+	if len(runReqs) != 3 {
+		t.Fatalf("runReqs = %d, want 3", len(runReqs))
 	}
-	r0, r1, r2 := srv.runReqs[0], srv.runReqs[1], srv.runReqs[2]
-	srv.mu.Unlock()
+	r0, r1, r2 := runReqs[0], runReqs[1], runReqs[2]
 
 	if r0["cwd"] != work {
 		t.Errorf("run[0].cwd = %v, want %q", r0["cwd"], work)
@@ -228,7 +228,7 @@ func TestHCTabActionsViaHub(t *testing.T) {
 func TestHCEnsureAttachUnit(t *testing.T) {
 	t.Run("zero live terminals creates one via RPC", func(t *testing.T) {
 		srv := startFakeHCServer(t)
-		withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 			t.Fatalf("unexpected CLI subprocess: %s %v", name, args)
 			return nil, errors.New("unexpected")
@@ -247,10 +247,7 @@ func TestHCEnsureAttachUnit(t *testing.T) {
 		if got, err := (hcMuxer{}).ensureAttachUnit(context.Background(), Query{Shell: "hc attach"}); err != nil || got != "" {
 			t.Fatalf("second EnsureAttachUnit = (%q, %v)", got, err)
 		}
-		srv.mu.Lock()
-		runs := len(srv.runReqs)
-		srv.mu.Unlock()
-		if runs != 1 {
+		if runs := len(srv.RunReqs()); runs != 1 {
 			t.Errorf("terminal.run calls = %d, want 1", runs)
 		}
 	})
@@ -291,14 +288,14 @@ func TestHCRichStatusTitleProgressSinceAndApp(t *testing.T) {
 	statusMs := uint64(time.Date(2026, 12, 6, 7, 30, 15, 456000000, time.UTC).UnixMilli())
 
 	srv := startFakeHCServer(t,
-		hcTerminal{
+		muxertest.HCTerminal{
 			Address:  "t1",
 			Title:    "old osc title",
 			Agent:    "bash",
 			Cwd:      workDir,
 			State:    "live",
 			StatusMs: &statusMs,
-			Status: &hcStatus{
+			Status: &muxertest.HCStatus{
 				State:    "working",
 				Msg:      "Running tests",
 				App:      "claude",
@@ -306,20 +303,20 @@ func TestHCRichStatusTitleProgressSinceAndApp(t *testing.T) {
 				Progress: &p65,
 			},
 		},
-		hcTerminal{
+		muxertest.HCTerminal{
 			Address: "t2",
 			Name:    "deploy",
 			Agent:   "codex",
 			Cwd:     workDir,
 			State:   "live",
-			Status: &hcStatus{
+			Status: &muxertest.HCStatus{
 				State:    "working",
 				Title:    "Ignored by explicit Name",
 				Progress: &pBad,
 			},
 		},
 	)
-	withEnviron(t, []string{"HC_SOCKET=" + srv.sockPath})
+	withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 
 	tabs, _, err := Tabs(context.Background(), hcMuxer{}, Query{Shell: "hc attach"})
 	if err != nil {

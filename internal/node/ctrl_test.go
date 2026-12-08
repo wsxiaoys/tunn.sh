@@ -427,6 +427,7 @@ func TestCtrlFocusAndBlurTimeout(t *testing.T) {
 // (avoiding a 0-tab flash), and clears it when muxerTabs succeeds with 0 tabs.
 func TestSessionStateRetainsTabsOnTransientError(t *testing.T) {
 	fs := muxertest.NewFakeRexServer(t)
+	t.Cleanup(muxer.Close)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
 		Blocks: []*muxertest.FakeRexBlock{

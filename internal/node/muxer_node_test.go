@@ -244,6 +244,7 @@ func TestTermStateWorkspaceFallback(t *testing.T) {
 			muxertest.HCTerminal{Address: "t1", Name: "api", Cwd: dirA, State: "live"},
 			muxertest.HCTerminal{Address: "t2", Name: "web", Cwd: dirB, State: "live"},
 		)
+		t.Cleanup(muxer.Close)
 		withEnviron(t, []string{"HC_SOCKET=" + srv.SockPath})
 		st := termState(context.Background(), term{shell: "hc attach", unit: "t1"})
 		if len(st.Tabs) != 2 {
@@ -304,6 +305,7 @@ func TestAttachCommandTuiosZeroWindows(t *testing.T) {
 
 func TestSessionResizePixelsComputesCellDimensions(t *testing.T) {
 	fs := muxertest.NewFakeRexServer(t)
+	t.Cleanup(muxer.Close)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
 		Blocks:    []*muxertest.FakeRexBlock{{BlockID: "block:1", Label: "sh"}},

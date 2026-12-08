@@ -18,24 +18,179 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-// TestRelayPoolSharesOneConnection: two RelayClients for different targets that
-// key to the same (relay, user, caller key, host-key pin) share one pooled
-// *ssh.Client — the embedded equivalent of the desktop ControlMaster's warm
-// connection — so the second client opens no new TCP/SSH connection.
+type testSSHRelay struct {
+	addr       string
+	hostSigner ssh.Signer
+	pub        ssh.PublicKey
+	connNum    atomic.Int32
+}
+
+type testSSHRelayOpts struct {
+	// echoDirectTCPIP accepts "direct-tcpip" channels and echoes bytes back.
+	echoDirectTCPIP bool
+	// onSession handles incoming "session" channels before Accept (e.g. to
+	// stall or delay channel-open). Return true if handled; false falls through
+	// to Accept + onExec.
+	onSession func(connNum int32, nc ssh.NewChannel) bool
+	// onExec handles the "exec" request on an accepted session channel.
+	// The channel is closed when onExec returns.
+	onExec func(connNum int32, cmd string, ch ssh.Channel, r *ssh.Request)
+}
+
+func startTestSSHRelay(t *testing.T, opts testSSHRelayOpts) *testSSHRelay {
+	t.Helper()
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	srv := &testSSHRelay{
+		addr:       ln.Addr().String(),
+		hostSigner: hostSigner,
+		pub:        hostSigner.PublicKey(),
+	}
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := srv.connNum.Add(1)
+			go func(c net.Conn, n int32) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					switch nc.ChannelType() {
+					case "direct-tcpip":
+						if !opts.echoDirectTCPIP {
+							_ = nc.Reject(ssh.UnknownChannelType, "")
+							continue
+						}
+						ch, dreqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						go ssh.DiscardRequests(dreqs)
+						go func() {
+							defer ch.Close()
+							_, _ = io.Copy(ch, ch)
+						}()
+					case "session":
+						if opts.onSession != nil && opts.onSession(n, nc) {
+							continue
+						}
+						ch, creqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						go func() {
+							defer ch.Close()
+							for r := range creqs {
+								if r.Type != "exec" {
+									_ = r.Reply(false, nil)
+									continue
+								}
+								if opts.onExec == nil {
+									_ = r.Reply(false, nil)
+									return
+								}
+								var p struct{ Command string }
+								_ = ssh.Unmarshal(r.Payload, &p)
+								opts.onExec(n, p.Command, ch, r)
+								return
+							}
+						}()
+					default:
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+					}
+				}
+			}(c, n)
+		}
+	}()
+
+	return srv
+}
+
+func (s *testSSHRelay) cfg(t *testing.T, pool *RelayPool) RelayClientConfig {
+	t.Helper()
+	return RelayClientConfig{
+		Relay:      s.addr,
+		User:       "tunn",
+		Target:     "gpu.tunn",
+		Port:       "22",
+		Signer:     testSigner(t),
+		HostKey:    ssh.FixedHostKey(s.pub),
+		HostKeyPin: ssh.FingerprintSHA256(s.pub),
+		Pool:       pool,
+	}
+}
+
+func writeExitStatus0(ch ssh.Channel) {
+	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+}
+
+func assertStreamEcho(t *testing.T, rw duplex, msg string) {
+	t.Helper()
+	if _, err := rw.Write([]byte(msg)); err != nil {
+		t.Fatalf("stream.Write(%q): %v", msg, err)
+	}
+	buf := make([]byte, len(msg))
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(rw, buf)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stream.Read(%q): %v", msg, err)
+		}
+		if string(buf) != msg {
+			t.Fatalf("stream echoed %q, want %q", buf, msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out reading echo for %q", msg)
+	}
+}
+
+// TestRelayPoolSharesOneConnection: two RelayClients for different targets (and
+// differently spelled but equivalent relay/user defaults) that key to the same
+// (relay, user, caller key, host-key pin) share one pooled *ssh.Client — the
+// embedded equivalent of the desktop ControlMaster's warm connection — so the
+// second client opens no new TCP/SSH connection.
 func TestRelayPoolSharesOneConnection(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	proxy := startKillableProxy(t, fr.addr)
 	pool := newTestPool(t)
 	signer := testSigner(t)
+	host, port, err := net.SplitHostPort(proxy.addr)
+	if err != nil {
+		t.Fatalf("split proxy addr %q: %v", proxy.addr, err)
+	}
 
-	mk := func(target string) *RelayClient {
+	mk := func(relay, user, target string) *RelayClient {
 		return NewRelayClient(RelayClientConfig{
-			Relay: proxy.addr, User: "tunn", Target: target, Port: "22",
+			Relay: relay, User: user, Target: target, Port: "22",
 			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
 		})
 	}
-	a, b := mk("gpu.tunn"), mk("cpu.tunn")
+	a := mk(proxy.addr, "", "gpu.tunn")             // bare host:port, default user
+	b := mk("["+host+"]:"+port, "tunn", "cpu.tunn") // bracketed host, explicit default user, different target
+	if a.key != b.key {
+		t.Fatalf("equivalent configs keyed apart:\n %q\n %q", a.key, b.key)
+	}
 
 	pa, err := a.StartPunch(context.Background())
 	if err != nil {
@@ -116,46 +271,6 @@ func TestRelayPoolSignalMultiplex(t *testing.T) {
 	}
 }
 
-// TestRelayPoolResetDropsConnections: Reset severs every pooled connection, so
-// the next operation dials fresh (the foreground-resume / network-switch path).
-func TestRelayPoolResetDropsConnections(t *testing.T) {
-	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
-	proxy := startKillableProxy(t, fr.addr)
-	pool := newTestPool(t)
-	c := NewRelayClient(RelayClientConfig{
-		Relay: proxy.addr, Target: "gpu.tunn", Port: "22",
-		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
-	})
-
-	p, err := c.StartPunch(context.Background())
-	if err != nil {
-		t.Fatalf("StartPunch: %v", err)
-	}
-	if _, err := p.Exchange(proto.PunchReq{Token: "1"}); err != nil {
-		t.Fatalf("Exchange: %v", err)
-	}
-	if got := proxy.connTotal(); got != 1 {
-		t.Fatalf("connections before Reset = %d, want 1", got)
-	}
-
-	pool.Reset()
-	if pool.cached(c.key) != nil {
-		t.Fatal("Reset left the connection cached")
-	}
-
-	p2, err := c.StartPunch(context.Background())
-	if err != nil {
-		t.Fatalf("StartPunch after Reset: %v", err)
-	}
-	if _, err := p2.Exchange(proto.PunchReq{Token: "2"}); err != nil {
-		t.Fatalf("Exchange after Reset: %v", err)
-	}
-	if got := proxy.connTotal(); got != 2 {
-		t.Fatalf("connections after Reset = %d, want 2 (a fresh dial)", got)
-	}
-}
-
 // TestRelayPoolKeyDiscriminatesIdentity: a different caller key (or relay) must
 // not share a pooled connection.
 func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
@@ -180,11 +295,10 @@ func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
 }
 
 // TestRelayPoolKeyNormalizesDefaults: the pool key must canonicalize the relay
-// address (default port 22) and the username (default "tunn") exactly as
-// RelayClient dials and authenticates, so the production pair — a room-info call
-// naming the relay "host:22" and a terminal open naming it "host" — share one
-// pooled connection instead of missing the pool and paying a second cold
-// handshake.
+// address (default port 22, bracketed host) and the username (default "tunn")
+// exactly as RelayClient dials and authenticates, so the production pair — a
+// room-info call naming the relay "host:22" and a terminal open naming it
+// "host" — share one pooled connection instead of paying a second cold handshake.
 func TestRelayPoolKeyNormalizesDefaults(t *testing.T) {
 	t.Parallel()
 	signer := testSigner(t)
@@ -200,9 +314,12 @@ func TestRelayPoolKeyNormalizesDefaults(t *testing.T) {
 		t.Fatalf("user \"\" and \"tunn\" keyed differently:\n %q\n %q", got, bare)
 	}
 	// The production quartet — the two relay spellings crossed with the two user
-	// spellings — must all collapse to one key.
+	// spellings — plus bracketed hosts must all collapse to one key.
 	if got := mk("relay.example:22", ""); got != bare {
 		t.Fatalf("the default-port/default-user quartet did not collapse to one key: %q vs %q", got, bare)
+	}
+	if got := mk("[relay.example]:22", "tunn"); got != bare {
+		t.Fatalf("bracketed host keyed differently: %q vs %q", got, bare)
 	}
 
 	// A non-default port or user must still be its own entry.
@@ -211,56 +328,6 @@ func TestRelayPoolKeyNormalizesDefaults(t *testing.T) {
 	}
 	if mk("relay.example", "alice") == bare {
 		t.Fatal("a non-default user shared the default-user key")
-	}
-}
-
-// TestRelayPoolNormalizedConfigsShareOneConnection: two clients whose relay/user
-// spellings differ but normalize to the same key (an empty vs explicit default
-// user; a bracketed vs bare host) actually share one pooled *ssh.Client, so the
-// second opens no new TCP/SSH connection.
-func TestRelayPoolNormalizedConfigsShareOneConnection(t *testing.T) {
-	t.Parallel()
-	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
-	proxy := startKillableProxy(t, fr.addr)
-	pool := newTestPool(t)
-	signer := testSigner(t)
-	host, port, err := net.SplitHostPort(proxy.addr)
-	if err != nil {
-		t.Fatalf("split proxy addr %q: %v", proxy.addr, err)
-	}
-
-	mk := func(relay, user string) *RelayClient {
-		return NewRelayClient(RelayClientConfig{
-			Relay: relay, User: user, Target: "gpu.tunn", Port: "22",
-			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
-		})
-	}
-	a := mk(proxy.addr, "")             // bare host:port, default user
-	b := mk("["+host+"]:"+port, "tunn") // bracketed host, explicit default user
-	if a.key != b.key {
-		t.Fatalf("differently-spelled but equivalent configs keyed apart:\n %q\n %q", a.key, b.key)
-	}
-
-	pa, err := a.StartPunch(context.Background())
-	if err != nil {
-		t.Fatalf("StartPunch a: %v", err)
-	}
-	if _, err := pa.Exchange(proto.PunchReq{Token: "a"}); err != nil {
-		t.Fatalf("Exchange a: %v", err)
-	}
-	pb, err := b.StartPunch(context.Background())
-	if err != nil {
-		t.Fatalf("StartPunch b: %v", err)
-	}
-	if _, err := pb.Exchange(proto.PunchReq{Token: "b"}); err != nil {
-		t.Fatalf("Exchange b: %v", err)
-	}
-
-	if got := proxy.connTotal(); got != 1 {
-		t.Fatalf("relay TCP connections = %d, want 1 (the pool must share one)", got)
-	}
-	if pool.cached(a.key) == nil || pool.cached(a.key) != pool.cached(b.key) {
-		t.Fatal("the two equivalent clients did not share one pooled connection")
 	}
 }
 
@@ -299,80 +366,27 @@ func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
 // and exits cleanly when ctx is cancelled.
 func TestRoomWatchStreamsLines(t *testing.T) {
 	t.Parallel()
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if cmd != "info --json --watch" {
+				_ = r.Reply(false, nil)
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if nc.ChannelType() != "session" {
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-						continue
-					}
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							var p struct{ Command string }
-							_ = ssh.Unmarshal(r.Payload, &p)
-							if p.Command != "info --json --watch" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
-							// Keep stream open until client cancels.
-							<-ctx.Done()
-							return
-						}
-					}()
-				}
-			}(c)
-		}
-	}()
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+			<-ctx.Done()
+		},
+	})
 
 	pool := newTestPool(t)
-
 	got := make(chan string, 4)
 	done := make(chan error, 1)
 	go func() {
-		done <- RoomWatch(ctx, RelayClientConfig{
-			Relay:   ln.Addr().String(),
-			User:    "tunn",
-			Signer:  testSigner(t),
-			HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-			Pool:    pool,
-		}, func(line []byte) {
+		done <- RoomWatch(ctx, srv.cfg(t, pool), func(line []byte) {
 			got <- string(line)
 		})
 	}()
@@ -407,74 +421,27 @@ func TestRoomWatchStreamsLines(t *testing.T) {
 func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	sendSecond := make(chan struct{})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if cmd != "info --json --watch" {
+				_ = r.Reply(false, nil)
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if nc.ChannelType() != "session" {
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-						continue
-					}
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							var p struct{ Command string }
-							_ = ssh.Unmarshal(r.Payload, &p)
-							if p.Command != "info --json --watch" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-							select {
-							case <-sendSecond:
-							case <-ctx.Done():
-								return
-							}
-							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
-							// Keep stream open until client cancels.
-							<-ctx.Done()
-							return
-						}
-					}()
-				}
-			}(c)
-		}
-	}()
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+			select {
+			case <-sendSecond:
+			case <-ctx.Done():
+				return
+			}
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+			<-ctx.Done()
+		},
+	})
 
 	pool := &RelayPool{
 		idleTimeout: 5 * time.Minute,
@@ -482,13 +449,7 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 
-	cfg := RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
+	cfg := srv.cfg(t, pool)
 	poolKey := relayPoolKey(cfg)
 
 	got := make(chan string, 4)
@@ -550,73 +511,21 @@ func TestRoomWatchSurvivesIdleReap(t *testing.T) {
 // so callers know to reconnect rather than treating it as a silent success.
 func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
 	t.Parallel()
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if cmd != "info --json --watch" {
+				_ = r.Reply(false, nil)
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if nc.ChannelType() != "session" {
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-						continue
-					}
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							var p struct{ Command string }
-							_ = ssh.Unmarshal(r.Payload, &p)
-							if p.Command != "info --json --watch" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-							return
-						}
-					}()
-				}
-			}(c)
-		}
-	}()
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+			writeExitStatus0(ch)
+		},
+	})
 
 	pool := newTestPool(t)
-
 	var lines []string
-	err = RoomWatch(t.Context(), RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}, func(line []byte) {
+	err := RoomWatch(t.Context(), srv.cfg(t, pool), func(line []byte) {
 		lines = append(lines, string(line))
 	})
 	if len(lines) != 1 {
@@ -624,93 +533,6 @@ func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
 	}
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("RoomWatch err = %v, want io.ErrUnexpectedEOF", err)
-	}
-}
-
-// TestRoomWatchCancelDuringSessionSetup verifies that cancelling ctx while
-// NewSession is blocked waiting for a channel-open reply (e.g. a half-open
-// pooled connection) interrupts RoomWatch immediately instead of lingering for
-// the transport timeout, without closing or poisoning the cached connection.
-func TestRoomWatchCancelDuringSessionSetup(t *testing.T) {
-	t.Parallel()
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
-	chanOpened := make(chan struct{})
-	var openedOnce sync.Once
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				// Deliberately never Accept/Reject incoming channels so the
-				// client's NewSession blocks waiting for a reply.
-				for range chans {
-					openedOnce.Do(func() { close(chanOpened) })
-				}
-			}(c)
-		}
-	}()
-
-	pool := newTestPool(t)
-
-	cfg := RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- RoomWatch(ctx, cfg, nil)
-	}()
-
-	// Deterministically wait until the fake server receives SSH_MSG_CHANNEL_OPEN,
-	// proving RoomWatch is inside NewSession waiting for the reply.
-	select {
-	case <-chanOpened:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for server to receive channel-open")
-	}
-
-	cancel()
-
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("RoomWatch did not return promptly after ctx cancel during NewSession")
-	}
-
-	// The pooled entry must not be a closed/poisoned connection: after a caller
-	// cancel it must remain live (or be absent).
-	if rc := pool.cached(relayPoolKey(cfg)); rc != nil {
-		if _, _, err := rc.client.SendRequest("keepalive@test", true, nil); err != nil {
-			t.Fatalf("pooled connection left closed/poisoned after cancel: %v", err)
-		}
 	}
 }
 
@@ -722,121 +544,58 @@ func TestRoomWatchCancelDuringSessionSetup(t *testing.T) {
 // live.
 func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 	t.Parallel()
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
 	sendSecondLine := make(chan struct{})
 	secondChanOpened := make(chan struct{})
 	releaseSecond := make(chan struct{})
 	secondSessionClosed := make(chan struct{})
-	testDone := make(chan struct{})
-	t.Cleanup(func() { close(testDone) })
+	testDone := t.Context().Done()
 
 	var sessionCount atomic.Int32
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		echoDirectTCPIP: true,
+		onSession: func(_ int32, nc ssh.NewChannel) bool {
+			if sessionCount.Add(1) != 2 {
+				return false
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+			// Hold the second RoomWatch's channel-open until the test cancels
+			// its context and releases it.
+			close(secondChanOpened)
+			go func(nc ssh.NewChannel) {
+				select {
+				case <-releaseSecond:
+				case <-testDone:
+					return
+				}
+				ch, creqs, err := nc.Accept()
 				if err != nil {
 					return
 				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					switch nc.ChannelType() {
-					case "direct-tcpip":
-						ch, dreqs, err := nc.Accept()
-						if err != nil {
-							return
-						}
-						go ssh.DiscardRequests(dreqs)
-						go func() {
-							defer ch.Close()
-							_, _ = io.Copy(ch, ch)
-						}()
-					case "session":
-						n := sessionCount.Add(1)
-						if n == 2 {
-							// Hold the second RoomWatch's channel-open until the
-							// test cancels its context and releases it.
-							close(secondChanOpened)
-							go func(nc ssh.NewChannel) {
-								select {
-								case <-releaseSecond:
-								case <-testDone:
-									return
-								}
-								ch, creqs, err := nc.Accept()
-								if err != nil {
-									return
-								}
-								go ssh.DiscardRequests(creqs)
-								_, _ = io.Copy(io.Discard, ch)
-								_ = ch.Close()
-								close(secondSessionClosed)
-							}(nc)
-							continue
-						}
-						ch, creqs, err := nc.Accept()
-						if err != nil {
-							return
-						}
-						go func() {
-							defer ch.Close()
-							for r := range creqs {
-								if r.Type != "exec" {
-									_ = r.Reply(false, nil)
-									continue
-								}
-								var p struct{ Command string }
-								_ = ssh.Unmarshal(r.Payload, &p)
-								if p.Command != "info --json --watch" {
-									_ = r.Reply(false, nil)
-									continue
-								}
-								_ = r.Reply(true, nil)
-								_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-								select {
-								case <-sendSecondLine:
-								case <-testDone:
-									return
-								}
-								_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
-								<-testDone
-								return
-							}
-						}()
-					default:
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-					}
-				}
-			}(c)
-		}
-	}()
+				go ssh.DiscardRequests(creqs)
+				_, _ = io.Copy(io.Discard, ch)
+				_ = ch.Close()
+				close(secondSessionClosed)
+			}(nc)
+			return true
+		},
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if cmd != "info --json --watch" {
+				_ = r.Reply(false, nil)
+				return
+			}
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+			select {
+			case <-sendSecondLine:
+			case <-testDone:
+				return
+			}
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+			<-testDone
+		},
+	})
 
 	pool := newTestPool(t)
-	signer := testSigner(t)
-	cfg := RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Target:  "gpu.tunn",
-		Port:    "22",
-		Signer:  signer,
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
+	cfg := srv.cfg(t, pool)
 	key := relayPoolKey(cfg)
 
 	// Open a live DialRelay stream on the shared pool.
@@ -846,31 +605,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 		t.Fatalf("DialRelay: %v", err)
 	}
 	defer stream.Close()
-
-	checkStream := func(msg string) {
-		t.Helper()
-		if _, err := stream.Write([]byte(msg)); err != nil {
-			t.Fatalf("stream.Write(%q): %v", msg, err)
-		}
-		buf := make([]byte, len(msg))
-		gotCh := make(chan error, 1)
-		go func() {
-			_, err := io.ReadFull(stream, buf)
-			gotCh <- err
-		}()
-		select {
-		case err := <-gotCh:
-			if err != nil {
-				t.Fatalf("stream.Read(%q): %v", msg, err)
-			}
-			if string(buf) != msg {
-				t.Fatalf("stream echoed %q, want %q", string(buf), msg)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out reading echo for %q", msg)
-		}
-	}
-	checkStream("before\n")
+	assertStreamEcho(t, stream, "before\n")
 
 	// Open a first streaming RoomWatch on the same pooled connection.
 	ctx1, cancel1 := context.WithCancel(t.Context())
@@ -941,7 +676,7 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 	}
 
 	// The live DialRelay stream must still transfer data.
-	checkStream("after\n")
+	assertStreamEcho(t, stream, "after\n")
 
 	// The first RoomWatch must still be alive and receive subsequent lines.
 	close(sendSecondLine)
@@ -971,72 +706,22 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 // pool.entries) and retries once on a fresh connection.
 func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 	t.Parallel()
-
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
-	testDone := make(chan struct{})
-	t.Cleanup(func() { close(testDone) })
-
-	var connNum atomic.Int32
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			n := connNum.Add(1)
-			go func(c net.Conn, n int32) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if n != 2 {
-						// Connections 1, 3, 4 stall NewSession forever.
-						continue
-					}
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
-							<-testDone
-							return
-						}
-					}()
-				}
-			}(c, n)
-		}
-	}()
+	testDone := t.Context().Done()
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onSession: func(n int32, _ ssh.NewChannel) bool {
+			// Connections 1, 3, 4 stall NewSession forever.
+			return n != 2
+		},
+		onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+			<-testDone
+		},
+	})
 
 	pool := &RelayPool{watchSetupTimeout: 80 * time.Millisecond}
 	t.Cleanup(func() { _ = pool.Close() })
-	cfg := RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
+	cfg := srv.cfg(t, pool)
 	key := relayPoolKey(cfg)
 
 	// Sub-case 1: connection 1 stalls, drops via pool.drop, retry dials
@@ -1062,15 +747,15 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
 	}
-	if connNum.Load() != 2 {
-		t.Fatalf("connections = %d, want 2 (stalled conn dropped and retried)", connNum.Load())
+	if srv.connNum.Load() != 2 {
+		t.Fatalf("connections = %d, want 2 (stalled conn dropped and retried)", srv.connNum.Load())
 	}
 
 	// Sub-case 2: drop the good connection and stall both attempts (conns 3 & 4):
 	// pool.cached(key) must be nil afterwards (no closed connection poisoned in
 	// the pool).
 	pool.Reset()
-	err = RoomWatch(t.Context(), cfg, nil)
+	err := RoomWatch(t.Context(), cfg, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("RoomWatch err = %v, want context.DeadlineExceeded", err)
 	}
@@ -1084,65 +769,20 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 // a raw SSH/EOF error) and keeps the shared pooled connection alive.
 func TestRoomWatchCancelDuringStart(t *testing.T) {
 	t.Parallel()
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
 	execReceived := make(chan struct{})
 	var execOnce sync.Once
-	testDone := make(chan struct{})
-	t.Cleanup(func() { close(testDone) })
+	testDone := t.Context().Done()
 
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type == "exec" {
-								execOnce.Do(func() { close(execReceived) })
-								// Deliberately hold the exec reply until test ends.
-								<-testDone
-								return
-							}
-							_ = r.Reply(false, nil)
-						}
-					}()
-				}
-			}(c)
-		}
-	}()
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, _ string, _ ssh.Channel, _ *ssh.Request) {
+			execOnce.Do(func() { close(execReceived) })
+			// Deliberately hold the exec reply until test ends.
+			<-testDone
+		},
+	})
 
 	pool := newTestPool(t)
-	cfg := RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
+	cfg := srv.cfg(t, pool)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1219,16 +859,7 @@ func TestRelayPoolDialRelaySurvivesIdleReap(t *testing.T) {
 	}
 
 	// Verify the stream still passes data after sweep.
-	if _, err := stream.Write([]byte("ping")); err != nil {
-		t.Fatalf("stream write after sweep: %v", err)
-	}
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(stream, buf); err != nil {
-		t.Fatalf("stream read after sweep: %v", err)
-	}
-	if string(buf) != "ping" {
-		t.Fatalf("echo = %q, want %q", buf, "ping")
-	}
+	assertStreamEcho(t, stream, "ping")
 
 	// Closing twice must be idempotent and release the pin exactly once.
 	_ = stream.Close()
@@ -1505,65 +1136,19 @@ func TestRelayPoolCloseStopsReaperAndClosesConns(t *testing.T) {
 // connections, and rejects a mismatched host key.
 func TestRoomInfoWithHostKey(t *testing.T) {
 	t.Parallel()
-	hostSigner := testSigner(t)
-	wantHostKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
 	wrongSigner := testSigner(t)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if cmd != "info --json" {
+				_ = r.Reply(false, nil)
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if nc.ChannelType() != "session" {
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-						continue
-					}
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							var p struct{ Command string }
-							_ = ssh.Unmarshal(r.Payload, &p)
-							if p.Command != "info --json" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							_, _ = ch.Write([]byte(`{"room":"ab12","self":"me","nodes":[]}` + "\n"))
-							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-							return
-						}
-					}()
-				}
-			}(c)
-		}
-	}()
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte(`{"room":"ab12","self":"me","nodes":[]}` + "\n"))
+			writeExitStatus0(ch)
+		},
+	})
+	wantHostKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(srv.pub)))
 
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
@@ -1571,7 +1156,7 @@ func TestRoomInfoWithHostKey(t *testing.T) {
 
 	// 1. TOFU (HostKey == nil): succeeds and reports the observed server host key.
 	out, gotHostKey, err := RoomInfoWithHostKey(t.Context(), RelayClientConfig{
-		Relay:  ln.Addr().String(),
+		Relay:  srv.addr,
 		User:   "tunn",
 		Signer: caller,
 		Pool:   pool,
@@ -1588,11 +1173,11 @@ func TestRoomInfoWithHostKey(t *testing.T) {
 
 	// 2. Pinned (matching key): succeeds and reports the verified server host key.
 	out, gotHostKey, err = RoomInfoWithHostKey(t.Context(), RelayClientConfig{
-		Relay:      ln.Addr().String(),
+		Relay:      srv.addr,
 		User:       "tunn",
 		Signer:     caller,
-		HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
-		HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		HostKey:    ssh.FixedHostKey(srv.pub),
+		HostKeyPin: ssh.FingerprintSHA256(srv.pub),
 		Pool:       pool,
 	})
 	if err != nil {
@@ -1607,7 +1192,7 @@ func TestRoomInfoWithHostKey(t *testing.T) {
 
 	// 3. Pinned (mismatched key): fails host-key verification.
 	_, _, err = RoomInfoWithHostKey(t.Context(), RelayClientConfig{
-		Relay:      ln.Addr().String(),
+		Relay:      srv.addr,
 		User:       "tunn",
 		Signer:     caller,
 		HostKey:    ssh.FixedHostKey(wrongSigner.PublicKey()),
@@ -1624,7 +1209,8 @@ func TestRoomInfoWithHostKey(t *testing.T) {
 // (activeRefs > 0, e.g. a live DialRelay Eternal Terminal stream) instead of
 // force-closing it: the existing stream keeps exchanging data cleanly, new
 // callers dial a fresh relay connection, and the retired connection closes as
-// soon as its last active stream releases it.
+// soon as its last active stream releases it. Also verifies Reset closes idle
+// connections immediately and the next op dials fresh.
 func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	t.Parallel()
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(c net.Conn) {
@@ -1653,16 +1239,7 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	if rc1 == nil {
 		t.Fatal("pooled connection missing after DialRelay")
 	}
-	if _, err := rw.Write([]byte("before-reset\n")); err != nil {
-		t.Fatalf("Write before Reset: %v", err)
-	}
-	buf := make([]byte, len("before-reset\n"))
-	if _, err := io.ReadFull(rw, buf); err != nil {
-		t.Fatalf("Read before Reset: %v", err)
-	}
-	if string(buf) != "before-reset\n" {
-		t.Fatalf("echo before Reset = %q", buf)
-	}
+	assertStreamEcho(t, rw, "before-reset\n")
 	if got := proxy.connTotal(); got != 1 {
 		t.Fatalf("relay connections before Reset = %d, want 1", got)
 	}
@@ -1674,16 +1251,7 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	}
 
 	// The live DialRelay stream must continue exchanging bytes uninterrupted.
-	if _, err := rw.Write([]byte("after-reset\n")); err != nil {
-		t.Fatalf("Write on active stream after Reset failed: %v", err)
-	}
-	buf2 := make([]byte, len("after-reset\n"))
-	if _, err := io.ReadFull(rw, buf2); err != nil {
-		t.Fatalf("Read on active stream after Reset failed: %v", err)
-	}
-	if string(buf2) != "after-reset\n" {
-		t.Fatalf("echo after Reset = %q, want %q", buf2, "after-reset\n")
-	}
+	assertStreamEcho(t, rw, "after-reset\n")
 
 	// A new operation on the pool must dial a fresh connection (#2).
 	p, err := c.StartPunch(ctx)
@@ -1705,7 +1273,8 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 		t.Fatal("retired relayConn was not closed after its last active stream released")
 	}
 
-	// Reset must still immediately close an IDLE pooled connection (activeRefs == 0).
+	// Reset must immediately close an IDLE pooled connection (activeRefs == 0),
+	// and the next operation must dial fresh (#3).
 	rc2 := pool.cached(c.key)
 	if rc2 == nil {
 		t.Fatal("expected fresh pooled connection rc2 after StartPunch")
@@ -1717,6 +1286,16 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 	if _, _, err := rc2.client.SendRequest("keepalive@test", true, nil); err == nil {
 		t.Fatal("idle relayConn was not closed immediately by Reset")
 	}
+	p3, err := c.StartPunch(ctx)
+	if err != nil {
+		t.Fatalf("StartPunch after idle Reset: %v", err)
+	}
+	if _, err := p3.Exchange(proto.PunchReq{Token: "after-idle-reset"}); err != nil {
+		t.Fatalf("Exchange after idle Reset: %v", err)
+	}
+	if got := proxy.connTotal(); got != 3 {
+		t.Fatalf("relay connections after idle Reset = %d, want 3", got)
+	}
 }
 
 // TestEnsureMuxTimeoutAndDoesNotBlockReset verifies that relayConn.ensureMux
@@ -1726,81 +1305,30 @@ func TestRelayPoolResetRetiresActiveStream(t *testing.T) {
 // fresh connection.
 func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 	t.Parallel()
-
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
-	var connNum atomic.Int32
 	conn1ChanOpened := make(chan struct{})
 	var conn1Once sync.Once
-	testDone := make(chan struct{})
-	t.Cleanup(func() { close(testDone) })
 
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onSession: func(n int32, _ ssh.NewChannel) bool {
+			if n == 1 || n == 2 {
+				// Stall NewSession forever (simulate half-open TCP).
+				if n == 1 {
+					conn1Once.Do(func() { close(conn1ChanOpened) })
+				}
+				return true
 			}
-			n := connNum.Add(1)
-			go func(c net.Conn, n int32) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					if n == 1 || n == 2 {
-						// Stall NewSession forever (simulate half-open TCP).
-						if n == 1 {
-							conn1Once.Do(func() { close(conn1ChanOpened) })
-						}
-						continue
-					}
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}}
-							fr.serveSignal(ch)
-							return
-						}
-					}()
-				}
-			}(c, n)
-		}
-	}()
+			return false
+		},
+		onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			_ = r.Reply(true, nil)
+			fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA ok"}}
+			fr.serveSignal(ch)
+		},
+	})
 
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
-	cfg := RelayClientConfig{
-		Relay:      ln.Addr().String(),
-		User:       "tunn",
-		Target:     "gpu.tunn",
-		Port:       "22",
-		Signer:     testSigner(t),
-		HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
-		HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
-		Pool:       pool,
-	}
-	client := NewRelayClient(cfg)
+	client := NewRelayClient(srv.cfg(t, pool))
 
 	// Part 1: ensureMux stalled on connection #1 must NOT block RelayPool.Reset.
 	rc1, err := client.connect(t.Context())
@@ -1854,7 +1382,7 @@ func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 	if !resp.OK || resp.HostKey != "ssh-ed25519 AAAA ok" {
 		t.Fatalf("Exchange resp = %+v, want OK", resp)
 	}
-	if got := connNum.Load(); got != 3 {
+	if got := srv.connNum.Load(); got != 3 {
 		t.Fatalf("connections = %d, want 3 (conn #1 reset, conn #2 timed out, conn #3 succeeded)", got)
 	}
 }
@@ -1865,90 +1393,39 @@ func TestEnsureMuxTimeoutAndDoesNotBlockReset(t *testing.T) {
 // connection instead of leaving the half-open connection poisoned.
 func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 	t.Parallel()
-
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
-	var connNum atomic.Int32
 	var stallConn1 atomic.Bool
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			n := connNum.Add(1)
-			go func(c net.Conn, n int32) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					ch, creqs, err := nc.Accept()
-					if err != nil {
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			_ = r.Reply(true, nil)
+			if n == 1 {
+				// Answer requests until stallConn1 is flipped on, then
+				// silently drop replies (half-open TCP socket).
+				br := bufio.NewReader(ch)
+				for {
+					var req proto.SignalReq
+					if err := proto.ReadSignalReq(br, &req); err != nil {
 						return
 					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
-							if n == 1 {
-								// Answer requests until stallConn1 is flipped on, then
-								// silently drop replies (half-open TCP socket).
-								br := bufio.NewReader(ch)
-								for {
-									var req proto.SignalReq
-									if err := proto.ReadSignalReq(br, &req); err != nil {
-										return
-									}
-									if stallConn1.Load() {
-										// Block forever until client drops the conn.
-										_, _ = io.Copy(io.Discard, br)
-										return
-									}
-									resp := proto.SignalResp{ID: req.ID, OK: true, Payload: []byte(`{"ok":true,"host_key":"ssh-ed25519 AAAA warm"}`)}
-									if err := proto.WriteSignalResp(ch, resp); err != nil {
-										return
-									}
-								}
-							}
-							fr.serveSignal(ch)
-							return
-						}
-					}()
+					if stallConn1.Load() {
+						_, _ = io.Copy(io.Discard, br)
+						return
+					}
+					resp := proto.SignalResp{ID: req.ID, OK: true, Payload: []byte(`{"ok":true,"host_key":"ssh-ed25519 AAAA warm"}`)}
+					if err := proto.WriteSignalResp(ch, resp); err != nil {
+						return
+					}
 				}
-			}(c, n)
-		}
-	}()
+			}
+			fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
+			fr.serveSignal(ch)
+		},
+	})
 
 	pool := &RelayPool{}
 	t.Cleanup(func() { _ = pool.Close() })
-	c := NewRelayClient(RelayClientConfig{
-		Relay:        ln.Addr().String(),
-		User:         "tunn",
-		Target:       "gpu.tunn",
-		Port:         "22",
-		Signer:       testSigner(t),
-		HostKey:      ssh.FixedHostKey(hostSigner.PublicKey()),
-		HostKeyPin:   ssh.FingerprintSHA256(hostSigner.PublicKey()),
-		Pool:         pool,
-		punchTimeout: 120 * time.Millisecond,
-	})
+	cfg := srv.cfg(t, pool)
+	cfg.punchTimeout = 120 * time.Millisecond
+	c := NewRelayClient(cfg)
 
 	// Warm connection #1 and open its relaySignalMux.
 	p1, err := c.StartPunch(t.Context())
@@ -1980,7 +1457,7 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 	if !resp2.OK || resp2.HostKey != "ssh-ed25519 AAAA fresh" {
 		t.Fatalf("Exchange #2 resp = %+v, want fresh OK", resp2)
 	}
-	if got := connNum.Load(); got != 2 {
+	if got := srv.connNum.Load(); got != 2 {
 		t.Fatalf("connections = %d, want 2 (stalled conn #1 dropped and retried on #2)", got)
 	}
 	if rc2 := pool.cached(c.key); rc2 == nil || rc2 == rc1 {
@@ -1997,95 +1474,19 @@ func TestRelaySignalMuxTimeoutDropsDeadConnAndRetries(t *testing.T) {
 //     still live retires rc from the pool without killing the active DialRelay
 //     stream, dials a fresh connection for the retry, and closes rc only once
 //     the active stream itself closes.
-func assertStreamEcho(t *testing.T, rw duplex, msg string) {
-	t.Helper()
-	if _, err := rw.Write([]byte(msg)); err != nil {
-		t.Fatalf("stream.Write(%q): %v", msg, err)
-	}
-	buf := make([]byte, len(msg))
-	done := make(chan error, 1)
-	go func() {
-		_, err := io.ReadFull(rw, buf)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("stream.Read(%q): %v", msg, err)
-		}
-		if string(buf) != msg {
-			t.Fatalf("stream echoed %q, want %q", buf, msg)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out reading echo for %q", msg)
-	}
-}
-
 func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 	t.Parallel()
-	echoCheck := assertStreamEcho
 
 	t.Run("caller-deadline-during-ensureMux-keeps-stream", func(t *testing.T) {
 		t.Parallel()
-		hostSigner := testSigner(t)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ln.Close() })
-
-		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-		srvCfg.AddHostKey(hostSigner)
-
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go func(c net.Conn) {
-					defer c.Close()
-					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-					if err != nil {
-						return
-					}
-					defer sc.Close()
-					go ssh.DiscardRequests(reqs)
-					for nc := range chans {
-						switch nc.ChannelType() {
-						case "direct-tcpip":
-							ch, dreqs, err := nc.Accept()
-							if err != nil {
-								return
-							}
-							go ssh.DiscardRequests(dreqs)
-							go func() {
-								defer ch.Close()
-								_, _ = io.Copy(ch, ch)
-							}()
-						case "session":
-							// Hold NewSession so ensureMux waits past the caller's deadline.
-							continue
-						default:
-							_ = nc.Reject(ssh.UnknownChannelType, "")
-						}
-					}
-				}(c)
-			}
-		}()
+		srv := startTestSSHRelay(t, testSSHRelayOpts{
+			echoDirectTCPIP: true,
+			onSession:       func(int32, ssh.NewChannel) bool { return true }, // hold NewSession
+		})
 
 		pool := &RelayPool{}
 		t.Cleanup(func() { _ = pool.Close() })
-		c := NewRelayClient(RelayClientConfig{
-			Relay:      ln.Addr().String(),
-			User:       "tunn",
-			Target:     "gpu.tunn",
-			Port:       "22",
-			Signer:     testSigner(t),
-			HostKey:    ssh.FixedHostKey(hostSigner.PublicKey()),
-			HostKeyPin: ssh.FingerprintSHA256(hostSigner.PublicKey()),
-			Pool:       pool,
-		})
+		c := NewRelayClient(srv.cfg(t, pool))
 
 		rw, err := c.DialRelay(t.Context())
 		if err != nil {
@@ -2093,7 +1494,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		}
 		defer rw.Close()
 		rc1 := pool.cached(c.key)
-		echoCheck(t, rw, "before-mux-deadline\n")
+		assertStreamEcho(t, rw, "before-mux-deadline\n")
 
 		// Short caller deadline (simulating probeUpgrade's upgradeWindow).
 		probeCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
@@ -2105,7 +1506,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		if pool.cached(c.key) != rc1 {
 			t.Fatal("caller deadline during ensureMux evicted/dropped pooled rc")
 		}
-		echoCheck(t, rw, "after-mux-deadline\n")
+		assertStreamEcho(t, rw, "after-mux-deadline\n")
 	})
 
 	t.Run("caller-deadline-during-rpc-keeps-stream", func(t *testing.T) {
@@ -2134,7 +1535,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		}
 		defer rw.Close()
 		rc1 := pool.cached(c.key)
-		echoCheck(t, rw, "before-rpc-deadline\n")
+		assertStreamEcho(t, rw, "before-rpc-deadline\n")
 
 		// Relay op is unanswered on fr (answerRelay == false), so probeCtx's
 		// short deadline expires during m.do.
@@ -2147,7 +1548,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		if pool.cached(c.key) != rc1 {
 			t.Fatal("caller deadline during signal RPC evicted/dropped pooled rc")
 		}
-		echoCheck(t, rw, "after-rpc-deadline\n")
+		assertStreamEcho(t, rw, "after-rpc-deadline\n")
 
 		// The shared mux and connection must still be healthy on the same TCP conn.
 		p, err := c.StartPunch(t.Context())
@@ -2163,96 +1564,34 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		}
 	})
 
+	hangConn1Opts := testSSHRelayOpts{
+		echoDirectTCPIP: true,
+		onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			_ = r.Reply(true, nil)
+			fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
+			if n == 1 {
+				fr.hangPunch.Store(true)
+			}
+			fr.serveSignal(ch)
+		},
+	}
+
 	t.Run("op-timeout-retires-active-rc-without-killing-stream", func(t *testing.T) {
 		t.Parallel()
-
-		hostSigner := testSigner(t)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ln.Close() })
-
-		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-		srvCfg.AddHostKey(hostSigner)
-
-		var connNum atomic.Int32
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				n := connNum.Add(1)
-				go func(c net.Conn, n int32) {
-					defer c.Close()
-					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-					if err != nil {
-						return
-					}
-					defer sc.Close()
-					go ssh.DiscardRequests(reqs)
-					for nc := range chans {
-						switch nc.ChannelType() {
-						case "direct-tcpip":
-							ch, dreqs, err := nc.Accept()
-							if err != nil {
-								return
-							}
-							go ssh.DiscardRequests(dreqs)
-							go func() {
-								defer ch.Close()
-								_, _ = io.Copy(ch, ch)
-							}()
-						case "session":
-							ch, creqs, err := nc.Accept()
-							if err != nil {
-								return
-							}
-							go func() {
-								defer ch.Close()
-								for r := range creqs {
-									if r.Type != "exec" {
-										_ = r.Reply(false, nil)
-										continue
-									}
-									_ = r.Reply(true, nil)
-									fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
-									if n == 1 {
-										fr.hangPunch.Store(true)
-									}
-									fr.serveSignal(ch)
-									return
-								}
-							}()
-						default:
-							_ = nc.Reject(ssh.UnknownChannelType, "")
-						}
-					}
-				}(c, n)
-			}
-		}()
+		srv := startTestSSHRelay(t, hangConn1Opts)
 
 		pool := &RelayPool{}
 		t.Cleanup(func() { _ = pool.Close() })
-		c := NewRelayClient(RelayClientConfig{
-			Relay:        ln.Addr().String(),
-			User:         "tunn",
-			Target:       "gpu.tunn",
-			Port:         "22",
-			Signer:       testSigner(t),
-			HostKey:      ssh.FixedHostKey(hostSigner.PublicKey()),
-			HostKeyPin:   ssh.FingerprintSHA256(hostSigner.PublicKey()),
-			Pool:         pool,
-			punchTimeout: 100 * time.Millisecond,
-		})
+		cfg := srv.cfg(t, pool)
+		cfg.punchTimeout = 100 * time.Millisecond
+		c := NewRelayClient(cfg)
 
 		rw, err := c.DialRelay(t.Context())
 		if err != nil {
 			t.Fatalf("DialRelay: %v", err)
 		}
 		rc1 := pool.cached(c.key)
-		echoCheck(t, rw, "before-op-timeout\n")
+		assertStreamEcho(t, rw, "before-op-timeout\n")
 
 		// Punch on conn #1 hits punchTimeout while caller ctx is live: rc1 is
 		// retired (NOT closed, because activeRefs == 1), and withRelay retries
@@ -2269,7 +1608,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		if !resp.OK || resp.HostKey != "ssh-ed25519 AAAA fresh" {
 			t.Fatalf("Exchange resp = %+v, want fresh OK", resp)
 		}
-		if got := connNum.Load(); got != 2 {
+		if got := srv.connNum.Load(); got != 2 {
 			t.Fatalf("connections = %d, want 2", got)
 		}
 		if rc2 := pool.cached(c.key); rc2 == nil || rc2 == rc1 {
@@ -2277,7 +1616,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		}
 
 		// The live DialRelay stream on retired rc1 must still be alive!
-		echoCheck(t, rw, "after-op-timeout\n")
+		assertStreamEcho(t, rw, "after-op-timeout\n")
 
 		// Closing the last active stream on retired rc1 closes rc1 cleanly.
 		if err := rw.Close(); err != nil {
@@ -2290,94 +1629,20 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 
 	t.Run("concurrent-op-timeouts-preserve-active-stream", func(t *testing.T) {
 		t.Parallel()
-
-		hostSigner := testSigner(t)
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ln.Close() })
-
-		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-		srvCfg.AddHostKey(hostSigner)
-
-		var connNum atomic.Int32
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				n := connNum.Add(1)
-				go func(c net.Conn, n int32) {
-					defer c.Close()
-					sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-					if err != nil {
-						return
-					}
-					defer sc.Close()
-					go ssh.DiscardRequests(reqs)
-					for nc := range chans {
-						switch nc.ChannelType() {
-						case "direct-tcpip":
-							ch, creqs, err := nc.Accept()
-							if err != nil {
-								return
-							}
-							go ssh.DiscardRequests(creqs)
-							go func() {
-								defer ch.Close()
-								_, _ = io.Copy(ch, ch)
-							}()
-						case "session":
-							ch, creqs, err := nc.Accept()
-							if err != nil {
-								return
-							}
-							go func() {
-								defer ch.Close()
-								for r := range creqs {
-									if r.Type != "exec" {
-										_ = r.Reply(false, nil)
-										continue
-									}
-									_ = r.Reply(true, nil)
-									fr := &fakeRelay{punch: proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA fresh"}}
-									if n == 1 {
-										fr.hangPunch.Store(true)
-									}
-									fr.serveSignal(ch)
-									return
-								}
-							}()
-						default:
-							_ = nc.Reject(ssh.UnknownChannelType, "")
-						}
-					}
-				}(c, n)
-			}
-		}()
+		srv := startTestSSHRelay(t, hangConn1Opts)
 
 		pool := &RelayPool{}
 		t.Cleanup(func() { _ = pool.Close() })
-		c := NewRelayClient(RelayClientConfig{
-			Relay:        ln.Addr().String(),
-			User:         "tunn",
-			Target:       "gpu.tunn",
-			Port:         "22",
-			Signer:       testSigner(t),
-			HostKey:      ssh.FixedHostKey(hostSigner.PublicKey()),
-			HostKeyPin:   ssh.FingerprintSHA256(hostSigner.PublicKey()),
-			Pool:         pool,
-			punchTimeout: 120 * time.Millisecond,
-		})
+		cfg := srv.cfg(t, pool)
+		cfg.punchTimeout = 120 * time.Millisecond
+		c := NewRelayClient(cfg)
 
 		rw, err := c.DialRelay(t.Context())
 		if err != nil {
 			t.Fatalf("DialRelay: %v", err)
 		}
 		defer rw.Close()
-		echoCheck(t, rw, "before-concurrent-timeout\n")
+		assertStreamEcho(t, rw, "before-concurrent-timeout\n")
 
 		// Launch two concurrent signaling ops on rc1 while it carries a live
 		// DialRelay stream. When one hits punchTimeout, m.stall() must deliver
@@ -2412,7 +1677,7 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 		}
 
 		// The live DialRelay stream on retired rc1 must still be alive.
-		echoCheck(t, rw, "after-concurrent-timeout\n")
+		assertStreamEcho(t, rw, "after-concurrent-timeout\n")
 	})
 }
 
@@ -2422,83 +1687,36 @@ func TestSignalTimeoutPreservesLiveDialRelayStream(t *testing.T) {
 // connection (and any concurrent DialRelay stream on it) alive.
 func TestRelayExecCancelDuringNewSessionKeepsPoolAlive(t *testing.T) {
 	t.Parallel()
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
 	chanOpened := make(chan struct{})
 	releaseSess := make(chan struct{})
 	lateClosed := make(chan struct{})
-	testDone := make(chan struct{})
-	t.Cleanup(func() { close(testDone) })
+	testDone := t.Context().Done()
 
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		echoDirectTCPIP: true,
+		onSession: func(_ int32, nc ssh.NewChannel) bool {
+			close(chanOpened)
+			go func(nc ssh.NewChannel) {
+				select {
+				case <-releaseSess:
+				case <-testDone:
+					return
+				}
+				ch, creqs, err := nc.Accept()
 				if err != nil {
 					return
 				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					switch nc.ChannelType() {
-					case "direct-tcpip":
-						ch, creqs, err := nc.Accept()
-						if err != nil {
-							return
-						}
-						go ssh.DiscardRequests(creqs)
-						go func() {
-							defer ch.Close()
-							_, _ = io.Copy(ch, ch)
-						}()
-					case "session":
-						close(chanOpened)
-						go func(nc ssh.NewChannel) {
-							select {
-							case <-releaseSess:
-							case <-testDone:
-								return
-							}
-							ch, creqs, err := nc.Accept()
-							if err != nil {
-								return
-							}
-							go ssh.DiscardRequests(creqs)
-							_, _ = io.Copy(io.Discard, ch)
-							_ = ch.Close()
-							close(lateClosed)
-						}(nc)
-					default:
-						_ = nc.Reject(ssh.UnknownChannelType, "")
-					}
-				}
-			}(c)
-		}
-	}()
+				go ssh.DiscardRequests(creqs)
+				_, _ = io.Copy(io.Discard, ch)
+				_ = ch.Close()
+				close(lateClosed)
+			}(nc)
+			return true
+		},
+	})
 
 	pool := newTestPool(t)
-	cfg := RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Target:  "gpu.tunn",
-		Port:    "22",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
+	cfg := srv.cfg(t, pool)
 	key := relayPoolKey(cfg)
 
 	rw, err := NewRelayClient(cfg).DialRelay(t.Context())
@@ -2561,90 +1779,28 @@ func TestRelayExecCancelDuringExecKeepsPoolAlive(t *testing.T) {
 	for _, phase := range []string{"start", "output"} {
 		t.Run(phase, func(t *testing.T) {
 			t.Parallel()
-			hostSigner := testSigner(t)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { ln.Close() })
-
-			srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-			srvCfg.AddHostKey(hostSigner)
-
 			execSeen := make(chan struct{})
 			var execCount atomic.Int32
-			testDone := make(chan struct{})
-			t.Cleanup(func() { close(testDone) })
+			testDone := t.Context().Done()
 
-			go func() {
-				for {
-					c, err := ln.Accept()
-					if err != nil {
+			srv := startTestSSHRelay(t, testSSHRelayOpts{
+				echoDirectTCPIP: true,
+				onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+					if execCount.Add(1) == 1 {
+						close(execSeen)
+					}
+					if phase == "start" {
+						<-testDone
 						return
 					}
-					go func(c net.Conn) {
-						defer c.Close()
-						sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-						if err != nil {
-							return
-						}
-						defer sc.Close()
-						go ssh.DiscardRequests(reqs)
-						for nc := range chans {
-							switch nc.ChannelType() {
-							case "direct-tcpip":
-								ch, creqs, err := nc.Accept()
-								if err != nil {
-									return
-								}
-								go ssh.DiscardRequests(creqs)
-								go func() {
-									defer ch.Close()
-									_, _ = io.Copy(ch, ch)
-								}()
-							case "session":
-								ch, creqs, err := nc.Accept()
-								if err != nil {
-									return
-								}
-								go func() {
-									defer ch.Close()
-									for r := range creqs {
-										if r.Type != "exec" {
-											_ = r.Reply(false, nil)
-											continue
-										}
-										if execCount.Add(1) == 1 {
-											close(execSeen)
-										}
-										if phase == "start" {
-											<-testDone
-											return
-										}
-										_ = r.Reply(true, nil)
-										_, _ = ch.Write([]byte(`{"partial":`))
-										<-testDone
-										return
-									}
-								}()
-							default:
-								_ = nc.Reject(ssh.UnknownChannelType, "")
-							}
-						}
-					}(c)
-				}
-			}()
+					_ = r.Reply(true, nil)
+					_, _ = ch.Write([]byte(`{"partial":`))
+					<-testDone
+				},
+			})
 
 			pool := newTestPool(t)
-			cfg := RelayClientConfig{
-				Relay:   ln.Addr().String(),
-				User:    "tunn",
-				Target:  "gpu.tunn",
-				Port:    "22",
-				Signer:  testSigner(t),
-				HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-				Pool:    pool,
-			}
+			cfg := srv.cfg(t, pool)
 			key := relayPoolKey(cfg)
 
 			rw, err := NewRelayClient(cfg).DialRelay(t.Context())
@@ -2707,76 +1863,25 @@ func TestRelayExecSetupTimeoutDropsStalledConnAndRetries(t *testing.T) {
 	for _, stallAt := range []string{"new_session", "start"} {
 		t.Run(stallAt, func(t *testing.T) {
 			t.Parallel()
-			hostSigner := testSigner(t)
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { ln.Close() })
-
-			srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-			srvCfg.AddHostKey(hostSigner)
-
-			testDone := make(chan struct{})
-			t.Cleanup(func() { close(testDone) })
-
-			var connNum atomic.Int32
-			go func() {
-				for {
-					c, err := ln.Accept()
-					if err != nil {
+			testDone := t.Context().Done()
+			srv := startTestSSHRelay(t, testSSHRelayOpts{
+				onSession: func(n int32, _ ssh.NewChannel) bool {
+					return n != 2 && stallAt == "new_session"
+				},
+				onExec: func(n int32, _ string, ch ssh.Channel, r *ssh.Request) {
+					if n != 2 && stallAt == "start" {
+						<-testDone
 						return
 					}
-					n := connNum.Add(1)
-					go func(c net.Conn, n int32) {
-						defer c.Close()
-						sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-						if err != nil {
-							return
-						}
-						defer sc.Close()
-						go ssh.DiscardRequests(reqs)
-						for nc := range chans {
-							if n != 2 && stallAt == "new_session" {
-								// Stall NewSession forever on connections 1, 3, 4.
-								continue
-							}
-							ch, creqs, err := nc.Accept()
-							if err != nil {
-								return
-							}
-							go func() {
-								defer ch.Close()
-								for r := range creqs {
-									if r.Type != "exec" {
-										_ = r.Reply(false, nil)
-										continue
-									}
-									if n != 2 && stallAt == "start" {
-										// Stall sess.Start forever on connections 1, 3, 4.
-										<-testDone
-										return
-									}
-									_ = r.Reply(true, nil)
-									_, _ = ch.Write([]byte(`{"ok":true}` + "\n"))
-									_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-									return
-								}
-							}()
-						}
-					}(c, n)
-				}
-			}()
+					_ = r.Reply(true, nil)
+					_, _ = ch.Write([]byte(`{"ok":true}` + "\n"))
+					writeExitStatus0(ch)
+				},
+			})
 
 			pool := &RelayPool{watchSetupTimeout: 80 * time.Millisecond}
 			t.Cleanup(func() { _ = pool.Close() })
-			cfg := RelayClientConfig{
-				Relay:   ln.Addr().String(),
-				User:    "tunn",
-				Signer:  testSigner(t),
-				HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-				Pool:    pool,
-			}
+			cfg := srv.cfg(t, pool)
 			key := relayPoolKey(cfg)
 
 			// Conn 1 stalls -> dropped -> retry dials conn 2 and succeeds.
@@ -2787,8 +1892,8 @@ func TestRelayExecSetupTimeoutDropsStalledConnAndRetries(t *testing.T) {
 			if strings.TrimSpace(string(out)) != `{"ok":true}` {
 				t.Fatalf("RoomInfoWithHostKey out = %q", out)
 			}
-			if connNum.Load() != 2 {
-				t.Fatalf("connNum = %d, want 2", connNum.Load())
+			if srv.connNum.Load() != 2 {
+				t.Fatalf("connNum = %d, want 2", srv.connNum.Load())
 			}
 
 			// Drop good conn 2; conns 3 and 4 both stall -> error and no poisoned entry left.
@@ -2810,57 +1915,18 @@ func TestRelayExecSetupTimeoutDropsStalledConnAndRetries(t *testing.T) {
 func TestRelayExecSurvivesIdleReap(t *testing.T) {
 	t.Parallel()
 	clock := newFakeClock(time.Unix(1_700_000_000, 0))
-
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
 	execInFlight := make(chan struct{})
 	releaseExec := make(chan struct{})
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							close(execInFlight)
-							<-releaseExec
-							_, _ = ch.Write([]byte(`{"room":"pinned"}` + "\n"))
-							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
-							return
-						}
-					}()
-				}
-			}(c)
-		}
-	}()
+
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			_ = r.Reply(true, nil)
+			close(execInFlight)
+			<-releaseExec
+			_, _ = ch.Write([]byte(`{"room":"pinned"}` + "\n"))
+			writeExitStatus0(ch)
+		},
+	})
 
 	pool := &RelayPool{
 		idleTimeout:   20 * time.Millisecond,
@@ -2869,13 +1935,7 @@ func TestRelayExecSurvivesIdleReap(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 
-	cfg := RelayClientConfig{
-		Relay:   ln.Addr().String(),
-		User:    "tunn",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
+	cfg := srv.cfg(t, pool)
 	key := relayPoolKey(cfg)
 
 	type execRes struct {
@@ -3001,68 +2061,23 @@ func (p *halfOpenProxy) blackhole() { p.bh.Store(true) }
 // RelayPool.Reset() can close the underlying connection promptly.
 func TestRelayExecCancelOnHalfOpenSocketUnblocksResetAndReturns(t *testing.T) {
 	t.Parallel()
-	hostSigner := testSigner(t)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-
-	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
-	srvCfg.AddHostKey(hostSigner)
-
 	execStarted := make(chan struct{})
 	var startOnce sync.Once
-	testDone := make(chan struct{})
-	t.Cleanup(func() { close(testDone) })
+	testDone := t.Context().Done()
 
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
-				if err != nil {
-					return
-				}
-				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
-				for nc := range chans {
-					ch, creqs, err := nc.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer ch.Close()
-						for r := range creqs {
-							if r.Type != "exec" {
-								_ = r.Reply(false, nil)
-								continue
-							}
-							_ = r.Reply(true, nil)
-							_, _ = ch.Write([]byte(`{"partial":`))
-							startOnce.Do(func() { close(execStarted) })
-							<-testDone
-							return
-						}
-					}()
-				}
-			}(c)
-		}
-	}()
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		onExec: func(_ int32, _ string, ch ssh.Channel, r *ssh.Request) {
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte(`{"partial":`))
+			startOnce.Do(func() { close(execStarted) })
+			<-testDone
+		},
+	})
 
-	proxy := startHalfOpenProxy(t, ln.Addr().String())
+	proxy := startHalfOpenProxy(t, srv.addr)
 	pool := newTestPool(t)
-	cfg := RelayClientConfig{
-		Relay:   proxy.addr,
-		User:    "tunn",
-		Signer:  testSigner(t),
-		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
-		Pool:    pool,
-	}
+	cfg := srv.cfg(t, pool)
+	cfg.Relay = proxy.addr
 	key := relayPoolKey(cfg)
 
 	ctx, cancel := context.WithCancel(t.Context())

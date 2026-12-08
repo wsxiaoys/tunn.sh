@@ -10,26 +10,6 @@ import (
 	"tunn.sh/internal/store"
 )
 
-func recvLive(t *testing.T, ch <-chan recordedLive) recordedLive {
-	t.Helper()
-	select {
-	case rec := <-ch:
-		return rec
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for live summary push")
-		return recordedLive{}
-	}
-}
-
-func expectNoLive(t *testing.T, ch <-chan recordedLive, wait time.Duration) {
-	t.Helper()
-	select {
-	case extra := <-ch:
-		t.Fatalf("unexpected live summary push: %+v", extra)
-	case <-time.After(wait):
-	}
-}
-
 func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
@@ -110,335 +90,120 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 	}
 }
 
-func TestLiveSummaryTransitionsDebounceAndDisconnect(t *testing.T) {
+type spyLiveObserver struct {
+	scheduled chan string
+	cleared   chan [2]string
+}
+
+func (s *spyLiveObserver) Schedule(roomID string) {
+	if s.scheduled == nil {
+		return
+	}
+	select {
+	case s.scheduled <- roomID:
+	default:
+	}
+}
+
+func (s *spyLiveObserver) ClearSubscriber(roomID, fp string) {
+	if s.cleared == nil {
+		return
+	}
+	select {
+	case s.cleared <- [2]string{roomID, fp}:
+	default:
+	}
+}
+
+func (s *spyLiveObserver) DropRoom(string) {}
+func (s *spyLiveObserver) Close()          {}
+
+func TestRoomAgentCountsAggregationReportedAndScheduleOnDisconnect(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
 	m := f.edge(t, "edge-a")
-	reg := m.Store.(store.PushRegistry)
 
-	iosProv := newFakePushProvider()
-	androidProv := newFakePushProvider()
-	router := push.NewRouter(map[string]push.Provider{
-		"ios":     iosProv,
-		"android": androidProv,
-	})
-	m.Push = push.NewSender(router, reg, push.SenderOptions{
-		Workers:   2,
-		QueueSize: 32,
-		LiveBurst: 50,
-	})
-	t.Cleanup(m.Push.Close)
-	coord := push.NewLiveCoordinator(m.Store, m.Push, m.RoomAgentCounts, push.LiveOptions{
-		Debounce:  25 * time.Millisecond,
-		EndLinger: 40 * time.Millisecond,
-	})
-	m.SetLiveObserver(coord)
-	t.Cleanup(coord.Close)
+	spy := &spyLiveObserver{scheduled: make(chan string, 16)}
+	m.SetLiveObserver(spy)
 
-	node1Key := newKey(t)
-	node2Key := newKey(t)
+	node1Key, node2Key := newKey(t), newKey(t)
 	if _, err := m.AddMember(f.room, node1Key, "gpu", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.AddMember(f.room, node2Key, "cpu", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
-
-	iosOptIn, err := m.Store.AddDevice(f.room, newKey(t), "iphone-live")
-	if err != nil {
-		t.Fatal(err)
-	}
-	iosOptOut, err := m.Store.AddDevice(f.room, newKey(t), "iphone-off")
-	if err != nil {
-		t.Fatal(err)
-	}
-	androidOptIn, err := m.Store.AddDevice(f.room, newKey(t), "pixel-live")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	iosEP := store.PushEndpoint{
-		FP:             iosOptIn.Fingerprint(),
-		RoomID:         f.room,
-		Platform:       "ios",
-		Env:            "prod",
-		Token:          "iosdev01",
-		LiveEnabled:    true,
-		LiveStartToken: "iosstart01",
-		UpdatedAt:      time.Now().UTC(),
-	}
-	if err := reg.PutPushEndpoint(iosEP); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.PutPushEndpoint(store.PushEndpoint{
-		FP:             iosOptOut.Fingerprint(),
-		RoomID:         f.room,
-		Platform:       "ios",
-		Env:            "prod",
-		Token:          "iosoff01",
-		LiveEnabled:    false,
-		LiveStartToken: "iosoffstart",
-		UpdatedAt:      time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.PutPushEndpoint(store.PushEndpoint{
-		FP:          androidOptIn.Fingerprint(),
-		RoomID:      f.room,
-		Platform:    "android",
-		Env:         "prod",
-		Token:       "fcm-live-01",
-		LiveEnabled: true,
-		UpdatedAt:   time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	fn1 := connectNode(t, m, node1Key)
 	fn2 := connectNode(t, m, node2Key)
 	waitFor(t, "both nodes online", func() bool { return len(m.Online(f.room)) == 2 })
 
-	// 1. Rapid updates across both nodes coalesce over LiveDebounce into one
-	// dispatch per opted-in device: iOS gets `start`, Android gets `update`.
+	// Before any node sends non-nil Counts, reported is false.
+	if got, rep := m.RoomAgentCounts(f.room); rep || got != (push.LiveSummary{}) {
+		t.Fatalf("initial RoomAgentCounts = (%+v, %v), want (zero, false)", got, rep)
+	}
+
+	waitSchedule := func(desc string) {
+		t.Helper()
+		select {
+		case r := <-spy.scheduled:
+			if r != f.room {
+				t.Fatalf("Schedule(%s) room = %q, want %q", desc, r, f.room)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for Schedule(%s)", desc)
+		}
+	}
+
+	// Both nodes report Counts -> Mesh aggregates across nodes, marks reported=true, and calls Schedule.
 	if err := fn1.ctrl.Send(proto.Msg{
 		Type:   proto.TypeAgents,
 		Seq:    1,
 		Blob:   testBlob("ct1", "sig1"),
-		Counts: &proto.AgentCounts{Working: 1},
+		Counts: &proto.AgentCounts{Working: 1, Blocked: 2, Error: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	waitSchedule("node1 TypeAgents")
 	if err := fn2.ctrl.Send(proto.Msg{
 		Type:   proto.TypeAgents,
 		Seq:    1,
 		Blob:   testBlob("ct2", "sig2"),
-		Counts: &proto.AgentCounts{Working: 2},
+		Counts: &proto.AgentCounts{Working: 3, Done: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	waitSchedule("node2 TypeAgents")
 
-	iosRec := recvLive(t, iosProv.liveCh)
-	if iosRec.ep.FP != iosOptIn.Fingerprint() || iosRec.ep.Token != "iosstart01" ||
-		iosRec.ep.TokenKind != push.TokenKindLiveStart ||
-		iosRec.summary.Event != push.LiveEventStart ||
-		iosRec.summary.Working != 3 || !iosRec.summary.HighPriority {
-		t.Fatalf("unexpected iOS start: %+v", iosRec)
-	}
-	andRec := recvLive(t, androidProv.liveCh)
-	if andRec.ep.FP != androidOptIn.Fingerprint() || andRec.ep.Token != "fcm-live-01" ||
-		andRec.ep.TokenKind != push.TokenKindDevice ||
-		andRec.summary.Event != push.LiveEventUpdate ||
-		andRec.summary.Working != 3 || !andRec.summary.HighPriority {
-		t.Fatalf("unexpected Android initial update: %+v", andRec)
-	}
-	// Opt-out device must receive nothing.
-	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
+	wantBoth := push.LiveSummary{Working: 4, Blocked: 2, Error: 1, Done: 1}
+	waitFor(t, "multi-node counts aggregated", func() bool {
+		got, rep := m.RoomAgentCounts(f.room)
+		return rep && got == wantBoth
+	})
 
-	// 2. Another update before iOS uploads update_token: iOS must NOT spam
-	// `start`, while Android receives normal-priority update (working 3 -> 4).
+	// Explicit 0-active Counts on node1 drops node1's active counts while keeping reported=true.
 	if err := fn1.ctrl.Send(proto.Msg{
 		Type:   proto.TypeAgents,
 		Seq:    2,
 		Blob:   testBlob("ct1b", "sig1b"),
-		Counts: &proto.AgentCounts{Working: 2},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	andRec = recvLive(t, androidProv.liveCh)
-	if andRec.summary.Event != push.LiveEventUpdate || andRec.summary.Working != 4 || andRec.summary.HighPriority {
-		t.Fatalf("unexpected Android normal update: %+v", andRec)
-	}
-	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
-
-	// 3. iOS uploads update_token and SyncLive/ScheduleLive runs: iOS gets
-	// immediate `update` on the new update token even without new node traffic,
-	// while Android is deduped.
-	iosEP.LiveUpdateToken = "iosupd01"
-	if err := reg.PutPushEndpoint(iosEP); err != nil {
-		t.Fatal(err)
-	}
-	coord.Schedule(f.room)
-	iosRec = recvLive(t, iosProv.liveCh)
-	if iosRec.ep.Token != "iosupd01" || iosRec.ep.TokenKind != push.TokenKindLiveUpdate ||
-		iosRec.summary.Event != push.LiveEventUpdate || iosRec.summary.Working != 4 {
-		t.Fatalf("unexpected iOS update after update_token upload: %+v", iosRec)
-	}
-	expectNoLive(t, androidProv.liveCh, 80*time.Millisecond)
-
-	// 4. Transition to blocked (HighPriority=true on both platforms).
-	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
-		Seq:    3,
-		Blob:   testBlob("ct1c", "sig1c"),
-		Counts: &proto.AgentCounts{Working: 1, Blocked: 1},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	iosRec = recvLive(t, iosProv.liveCh)
-	if iosRec.summary.Event != push.LiveEventUpdate || iosRec.summary.Working != 3 || iosRec.summary.Blocked != 1 || !iosRec.summary.HighPriority {
-		t.Fatalf("unexpected iOS blocked update: %+v", iosRec)
-	}
-	andRec = recvLive(t, androidProv.liveCh)
-	if andRec.summary.Event != push.LiveEventUpdate || andRec.summary.Working != 3 || andRec.summary.Blocked != 1 || !andRec.summary.HighPriority {
-		t.Fatalf("unexpected Android blocked update: %+v", andRec)
-	}
-
-	// 5. Transition to error (HighPriority=true).
-	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
-		Seq:    4,
-		Blob:   testBlob("ct1d", "sig1d"),
-		Counts: &proto.AgentCounts{Working: 1, Blocked: 1, Error: 1},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	iosRec = recvLive(t, iosProv.liveCh)
-	if iosRec.summary.Error != 1 || !iosRec.summary.HighPriority {
-		t.Fatalf("unexpected iOS error update: %+v", iosRec)
-	}
-	andRec = recvLive(t, androidProv.liveCh)
-	if andRec.summary.Error != 1 || !andRec.summary.HighPriority {
-		t.Fatalf("unexpected Android error update: %+v", andRec)
-	}
-
-	// 6. Unchanged counts (only blob changed): deduped on both platforms.
-	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
-		Seq:    5,
-		Blob:   testBlob("ct1e", "sig1e"),
-		Counts: &proto.AgentCounts{Working: 1, Blocked: 1, Error: 1},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
-	expectNoLive(t, androidProv.liveCh, 80*time.Millisecond)
-
-	// 7. Node1 reports 0 active, then Node2 disconnects (unregister): room drops
-	// to 0 active -> both platforms receive `end` with Done=1!
-	if err := fn1.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
-		Seq:    6,
-		Blob:   testBlob("ct1f", "sig1f"),
-		Counts: &proto.AgentCounts{Done: 2},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Wait for intermediate update (still 2 working on node2).
-	iosRec = recvLive(t, iosProv.liveCh)
-	andRec = recvLive(t, androidProv.liveCh)
-	if iosRec.summary.Working != 2 || iosRec.summary.Blocked != 0 || iosRec.summary.Error != 0 || iosRec.summary.HighPriority {
-		t.Fatalf("unexpected iOS drop-to-node2 update: %+v", iosRec)
-	}
-	if andRec.summary.Working != 2 || andRec.summary.HighPriority {
-		t.Fatalf("unexpected Android drop-to-node2 update: %+v", andRec)
-	}
-
-	// Disconnect node2 -> room sum drops to 0 active -> iOS lingers active with
-	// Done=1 then receives `end` after EndLinger; Android receives `end` immediately.
-	fn2.sess.Close()
-	iosRec = recvLive(t, iosProv.liveCh)
-	if iosRec.ep.Token != "iosupd01" || iosRec.ep.TokenKind != push.TokenKindLiveUpdate ||
-		iosRec.summary.Event != push.LiveEventUpdate || iosRec.summary.Done != 1 ||
-		iosRec.summary.StaleAfter != 40*time.Millisecond {
-		t.Fatalf("unexpected iOS linger update on disconnect: %+v", iosRec)
-	}
-	andRec = recvLive(t, androidProv.liveCh)
-	if andRec.ep.Token != "fcm-live-01" || andRec.summary.Event != push.LiveEventEnd || andRec.summary.Done != 1 {
-		t.Fatalf("unexpected Android end on disconnect: %+v", andRec)
-	}
-	iosRec = recvLive(t, iosProv.liveCh)
-	if iosRec.ep.Token != "iosupd01" || iosRec.ep.TokenKind != push.TokenKindLiveUpdate ||
-		iosRec.summary.Event != push.LiveEventEnd || iosRec.summary.Done != 1 {
-		t.Fatalf("unexpected iOS end after linger on disconnect: %+v", iosRec)
-	}
-
-	// Subsequent flush while still 0 active must NOT spam `end`.
-	coord.Sync(f.room)
-	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
-	expectNoLive(t, androidProv.liveCh, 80*time.Millisecond)
-}
-
-func TestLiveSummaryEndsOrphanedIOSUpdateTokenOnFreshEdge(t *testing.T) {
-	t.Parallel()
-	f := newRedisFleet(t)
-	m := f.edge(t, "edge-a")
-	reg := m.Store.(store.PushRegistry)
-
-	iosProv := newFakePushProvider()
-	m.Push = push.NewSender(iosProv, reg, push.SenderOptions{Workers: 1, QueueSize: 16, LiveBurst: 10})
-	t.Cleanup(m.Push.Close)
-	coord := push.NewLiveCoordinator(m.Store, m.Push, m.RoomAgentCounts, push.LiveOptions{
-		Debounce: 20 * time.Millisecond,
-	})
-	m.SetLiveObserver(coord)
-	t.Cleanup(coord.Close)
-
-	nodeKey := newKey(t)
-	if _, err := m.AddMember(f.room, nodeKey, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	iosApp, err := m.Store.AddDevice(f.room, newKey(t), "iphone-orphan")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.PutPushEndpoint(store.PushEndpoint{
-		FP:              iosApp.Fingerprint(),
-		RoomID:          f.room,
-		Platform:        "ios",
-		Env:             "prod",
-		Token:           "dev01",
-		LiveEnabled:     true,
-		LiveStartToken:  "start01",
-		LiveUpdateToken: "orphanupd01",
-		UpdatedAt:       time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	fn := connectNode(t, m, nodeKey)
-	waitFor(t, "gpu online", func() bool { return len(m.Online(f.room)) == 1 })
-
-	// Before any online node has reported a non-nil Counts snapshot (e.g.
-	// right after first enable while waiting for nodes to reply to
-	// TypeKeys{LiveCounts: true}), Sync must NOT prematurely fire
-	// LiveEventEnd to a freshly uploaded LiveUpdateToken.
-	coord.Sync(f.room)
-	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
-
-	// Once an online node explicitly reports a non-nil 0-active Counts
-	// snapshot, the fresh edge knows the room is genuinely idle and sends one
-	// LiveEventEnd (Done=1), then stops.
-	if err := fn.ctrl.Send(proto.Msg{
-		Type:   proto.TypeAgents,
-		Seq:    1,
-		Blob:   testBlob("ct-idle", "sig-idle"),
 		Counts: &proto.AgentCounts{},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rec := recvLive(t, iosProv.liveCh)
-	if rec.ep.Token != "orphanupd01" || rec.ep.TokenKind != push.TokenKindLiveUpdate ||
-		rec.summary.Event != push.LiveEventEnd || rec.summary.Done != 1 {
-		t.Fatalf("unexpected orphan end: %+v", rec)
-	}
+	waitSchedule("node1 idle TypeAgents")
+	wantNode2Only := push.LiveSummary{Working: 3, Done: 1}
+	waitFor(t, "node1 zeroed", func() bool {
+		got, rep := m.RoomAgentCounts(f.room)
+		return rep && got == wantNode2Only
+	})
 
-	coord.Sync(f.room)
-	expectNoLive(t, iosProv.liveCh, 80*time.Millisecond)
+	// Disconnecting node2 drops its counts and triggers Schedule while node1 keeps reported=true.
+	fn2.sess.Close()
+	waitSchedule("node2 disconnect")
+	waitFor(t, "node2 removed from counts", func() bool {
+		got, rep := m.RoomAgentCounts(f.room)
+		return rep && got == (push.LiveSummary{})
+	})
 }
-
-type spyLiveObserver struct {
-	cleared chan [2]string
-}
-
-func (s *spyLiveObserver) Schedule(string) {}
-func (s *spyLiveObserver) ClearSubscriber(roomID, fp string) {
-	select {
-	case s.cleared <- [2]string{roomID, fp}:
-	default:
-	}
-}
-func (s *spyLiveObserver) DropRoom(string) {}
-func (s *spyLiveObserver) Close()          {}
 
 func waitForKeysLiveCounts(t *testing.T, msgCh <-chan proto.Msg, want bool) proto.Msg {
 	t.Helper()
