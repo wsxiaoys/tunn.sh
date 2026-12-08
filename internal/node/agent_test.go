@@ -159,7 +159,7 @@ func TestAgentForwardingRejectedAfterStart(t *testing.T) {
 	// The session must still be running when the request is refused, so use a
 	// long stand-in. This is safe even though the test closes the channel
 	// immediately after Start: a close during launch still reaches the
-	// command's group (see recordCmd in session.go), so `sleep 30` is hung up
+	// command's group (see recordCmd in session_pty.go), so `sleep 30` is hung up
 	// with the caller instead of lingering, tracked, for its full 30s and
 	// stalling a later test's self-upgrade reapChildren.
 	if err := sess.Start("sleep 30"); err != nil {
