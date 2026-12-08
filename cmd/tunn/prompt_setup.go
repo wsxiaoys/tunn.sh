@@ -90,7 +90,7 @@ func newSetupModel(initial prefs.Prefs, hasClaude bool) setupModel {
 				checked: initial.Skill,
 			},
 			{
-				label:   "auto-update",
+				label:   "auto update",
 				path:    "~/.cache/tunn.sh/tunn",
 				desc:    "pull fixes and speedups while tunn.sh is in beta",
 				checked: initial.AutoUpdate,

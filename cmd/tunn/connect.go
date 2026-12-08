@@ -144,7 +144,7 @@ func runConnect(args []string, stderr io.Writer) int {
 			"  `ssh <node>.tunn` runs: %s\n"+
 			"  ssh config   %s\n"+
 			"  agent skill  %s\n"+
-			"  auto-update  %s\n"+
+			"  auto update  %s\n"+
 			"  re-install without prompts: %s\n",
 			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, what, sshStatus, skillStatus, autoStatus, reinstall)
 		return 0
@@ -154,7 +154,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		"  `ssh <node>.tunn` runs: %s\n"+
 		"  ssh config   %s\n"+
 		"  agent skill  %s\n"+
-		"  auto-update  %s\n"+
+		"  auto update  %s\n"+
 		"  re-install without prompts: %s\n",
 		res.Path, what, sshStatus, skillStatus, autoStatus, reinstall)
 	return 0
