@@ -1061,16 +1061,13 @@ func (m *relaySignalMux) stall(err error) {
 // close tears down the session once.
 func (m *relaySignalMux) close() {
 	m.closeOne.Do(func() {
-		// Close the session before taking writeMu so any in-flight WriteSignalReq
-		// blocked on SSH flow control unblocks; writeMu then serializes
-		// stdin.Close (which mutates ssh.channel.sentEOF) against WriteSignalReq.
+		// Close the SSH session channel directly instead of calling
+		// m.stdin.Close(): sessionStdin.Close mutates ssh.channel.sentEOF
+		// without synchronization against concurrent WriteSignalReq, and taking
+		// writeMu here could deadlock if a write is stalled on SSH flow control
+		// (remoteWin only unblocks once rc.client.Close() runs after m.close()).
 		if m.sess != nil {
 			_ = m.sess.Close()
 		}
-		m.writeMu.Lock()
-		if m.stdin != nil {
-			_ = m.stdin.Close()
-		}
-		m.writeMu.Unlock()
 	})
 }
