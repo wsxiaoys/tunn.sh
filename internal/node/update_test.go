@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 )
@@ -82,6 +83,15 @@ func TestUpgradeAvailable(t *testing.T) {
 	t.Setenv("TUNN_SYNC", "0")
 	if upgradeAvailable(managedCfg, "bbbb") {
 		t.Error("TUNN_SYNC must disable self-upgrade")
+	}
+	t.Setenv("TUNN_SYNC", "1")
+	dataDir := t.TempDir()
+	managedCfg.DataDir = dataDir
+	if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: true, Skill: true, AutoUpdate: false}); err != nil {
+		t.Fatal(err)
+	}
+	if upgradeAvailable(managedCfg, "bbbb") {
+		t.Error("prefs AutoUpdate=false must disable self-upgrade")
 	}
 }
 

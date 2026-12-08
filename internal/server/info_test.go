@@ -147,15 +147,16 @@ type fakeSession struct {
 func (f *fakeSession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func (f *fakeSession) Stderr() io.ReadWriter       { return &f.err }
 
-// cmdSSHConfig serves the dial block by default (a ProxyCommand that runs the
-// tunn dial agent), the ProxyJump block with --dial=false, and rejects an
-// unknown flag or a stray argument with a usage error on exit 2.
-func TestCmdSSHConfig(t *testing.T) {
+// cmdInstall serves the dial installer by default (downloads tunn and execs
+// `tunn install`, with a ProxyCommand fallback), the ProxyJump block with
+// --dial=false, and rejects an unknown flag or a stray argument with a usage
+// error on exit 2.
+func TestCmdInstall(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	fake := &fakeSession{}
-	if code := s.cmdSSHConfig(fake, nil); code != 0 {
-		t.Fatalf("cmdSSHConfig = %d, want 0", code)
+	if code := s.cmdInstall(fake, nil); code != 0 {
+		t.Fatalf("cmdInstall = %d, want 0", code)
 	}
 	got := fake.out.String()
 	for _, want := range []string{
@@ -163,11 +164,12 @@ func TestCmdSSHConfig(t *testing.T) {
 		"Host *.tunn",
 		"  ProxyCommand sh -c ",
 		"dial --relay tunn.sh",
-		"ssh-config | sh",
+		"install | sh",
+		`exec "$cache/tunn" install --relay 'tunn.sh'`,
 		`link=${HOME:-}/.local/bin/tunn`,
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("default ssh-config snippet missing %q:\n%s", want, got)
+			t.Errorf("default install snippet missing %q:\n%s", want, got)
 		}
 	}
 	if strings.Contains(got, "IdentityFile") {
@@ -178,11 +180,11 @@ func TestCmdSSHConfig(t *testing.T) {
 		t.Fatalf("sh -n: %v\n%s\n%s", err, out, got)
 	}
 
-	// --dial and --dial=true are the default: the dial block.
+	// --dial and --dial=true are the default: the dial installer.
 	for _, args := range [][]string{{"--dial"}, {"--dial=true"}} {
 		dial := &fakeSession{}
-		if code := s.cmdSSHConfig(dial, args); code != 0 {
-			t.Fatalf("%v cmdSSHConfig = %d, want 0", args, code)
+		if code := s.cmdInstall(dial, args); code != 0 {
+			t.Fatalf("%v cmdInstall = %d, want 0", args, code)
 		}
 		if !strings.Contains(dial.out.String(), "ProxyCommand sh -c ") {
 			t.Errorf("%v did not emit the dial snippet:\n%s", args, dial.out.String())
@@ -191,8 +193,8 @@ func TestCmdSSHConfig(t *testing.T) {
 
 	// --dial=false: the ProxyJump block.
 	plain := &fakeSession{}
-	if code := s.cmdSSHConfig(plain, []string{"--dial=false"}); code != 0 {
-		t.Fatalf("--dial=false cmdSSHConfig = %d, want 0", code)
+	if code := s.cmdInstall(plain, []string{"--dial=false"}); code != 0 {
+		t.Fatalf("--dial=false cmdInstall = %d, want 0", code)
 	}
 	if !strings.Contains(plain.out.String(), "  ProxyJump tunn.sh") {
 		t.Errorf("--dial=false snippet missing the ProxyJump:\n%s", plain.out.String())
@@ -201,14 +203,13 @@ func TestCmdSSHConfig(t *testing.T) {
 		t.Errorf("--dial=false must not write a ProxyCommand:\n%s", plain.out.String())
 	}
 
-	// An unknown flag (including the removed opt-out) and a stray positional
-	// argument are usage errors too.
+	// An unknown flag and a stray positional argument are usage errors too.
 	for _, args := range [][]string{{"--bogus"}, {"extra"}} {
 		u := &fakeSession{}
-		if code := s.cmdSSHConfig(u, args); code != 2 {
-			t.Fatalf("%v cmdSSHConfig = %d, want 2", args, code)
+		if code := s.cmdInstall(u, args); code != 2 {
+			t.Fatalf("%v cmdInstall = %d, want 2", args, code)
 		}
-		if !strings.Contains(u.err.String(), "usage: ssh-config [--dial=false]") {
+		if !strings.Contains(u.err.String(), "usage: install [--dial=false]") {
 			t.Errorf("%v error: %q", args, u.err.String())
 		}
 	}

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,7 +15,6 @@ import (
 	"tunn.sh/internal/clientsync"
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
-	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sshconfig"
 )
@@ -63,43 +61,6 @@ func runRefreshSSHConfig(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tunn.sh: _refresh-ssh-config:", err)
 		return exitErr
 	}
-	return 0
-}
-
-// runInstallSSHConfig is the internal `tunn _install-ssh-config` subcommand: it
-// atomically installs or updates the managed ~/.ssh/config block (UTF-8 without
-// BOM, LF endings) pointing at the stable cache binary path. Invoked by the
-// PowerShell bootstrapper so Go owns config editing.
-func runInstallSSHConfig(args []string, stderr io.Writer) int {
-	fs := newFlagSet("_install-ssh-config", usageInstallSSHConfig, stderr)
-	relay := fs.String("relay", "tunn.sh", "tunn.sh relay host")
-	port := fs.String("port", "", "tunn.sh relay SSH port (omitted when 22)")
-	dialMode := fs.Bool("dial", true, "install the tunn dial ProxyCommand (--dial=false writes a ProxyJump instead)")
-	if code := parseFlags(fs, args); code >= 0 {
-		return code
-	}
-	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: "+usageInstallSSHConfig)
-		return exitUsage
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		fmt.Fprintln(stderr, "tunn.sh: _install-ssh-config: cannot determine home directory")
-		return exitErr
-	}
-	host, portVal := *relay, *port
-	if portVal == "" {
-		if h, p, err := net.SplitHostPort(host); err == nil {
-			host, portVal = h, p
-		}
-	}
-	cfgPath := filepath.Join(home, ".ssh", "config")
-	binPath := filepath.Join(env.CacheDir(), selfupdate.BinaryName())
-	if _, err := sshconfig.Install(cfgPath, host, portVal, "", *dialMode, binPath); err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: _install-ssh-config:", err)
-		return exitErr
-	}
-	fmt.Fprintf(stderr, "tunn.sh: installed the ssh config block in %s\n", cfgPath)
 	return 0
 }
 

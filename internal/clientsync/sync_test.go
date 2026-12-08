@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/prefs"
 )
 
 func evalTempDir(t *testing.T) string {
@@ -336,5 +338,75 @@ func TestSyncBaseArgsForOS(t *testing.T) {
 		if !strings.Contains(winArgs, want) {
 			t.Errorf("windows syncBaseArgsFor missing %q: %s", want, winArgs)
 		}
+	}
+}
+
+func TestRunRespectsPrefsAllFalseSkipsEverything(t *testing.T) {
+	home := evalTempDir(t)
+	t.Setenv("HOME", home)
+	dataDir := filepath.Join(home, "data")
+	stateDir := filepath.Join(home, "state")
+	cacheDir := filepath.Join(home, "cache")
+	if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}); err != nil {
+		t.Fatal(err)
+	}
+	ssh := writeSyncSSH(t, home, "exit 99")
+	if err := Run(context.Background(), Config{
+		Relay:    "tunn.sh",
+		CacheDir: cacheDir,
+		StateDir: stateDir,
+		DataDir:  dataDir,
+		SSH:      []string{ssh},
+	}); err != nil {
+		t.Fatalf("Run with all prefs false = %v, want nil", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "sync.stamp")); !os.IsNotExist(err) {
+		t.Errorf("sync.stamp should not be created when all prefs are false")
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "sync.lock")); !os.IsNotExist(err) {
+		t.Errorf("sync.lock should not be created when all prefs are false")
+	}
+}
+
+func TestRunRespectsIndividualPrefs(t *testing.T) {
+	home := evalTempDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TUNN_SYNC", "1")
+	dir := evalTempDir(t)
+	dataDir := filepath.Join(dir, "data")
+
+	// Disable Skill and AutoUpdate, keep only SSHConfig enabled.
+	if err := prefs.Save(dataDir, prefs.Prefs{SSHConfig: true, Skill: false, AutoUpdate: false}); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "tunn")
+	if err := os.WriteFile(bin, []byte("ORIG"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := execPath
+	t.Cleanup(func() { execPath = old })
+	execPath = func() (string, error) { return bin, nil }
+
+	// If download is called, fail loudly.
+	ssh := writeSyncSSH(t, dir, `case "$*" in
+  *" sync "*) echo '{"build":"deadbeef","skill":"# should not install"}' ;;
+  *" download "*) exit 9 ;;
+  *) exit 1 ;;
+esac`)
+
+	if err := Run(context.Background(), Config{
+		Relay:    "tunn.sh",
+		CacheDir: dir,
+		StateDir: dir,
+		DataDir:  dataDir,
+		SSH:      []string{ssh},
+	}); err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if got, _ := os.ReadFile(bin); string(got) != "ORIG" {
+		t.Errorf("AutoUpdate=false still replaced binary: %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")); !os.IsNotExist(err) {
+		t.Errorf("Skill=false still installed skill")
 	}
 }

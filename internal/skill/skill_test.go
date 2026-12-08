@@ -22,7 +22,7 @@ func TestMarkdown(t *testing.T) {
 		"ssh <name>.tunn '<cmd>'",
 		"scp ./file <name>.tunn:~/work/",
 		"ssh -N -L <port>:127.0.0.1:<port> <name>.tunn",
-		"ssh tunn.sh ssh-config | sh",
+		"ssh tunn.sh install | sh",
 		"ssh tunn.sh skill | sh",
 	} {
 		if !strings.Contains(md, want) {
@@ -209,5 +209,52 @@ func TestSnippetPS1(t *testing.T) {
 	}
 	if strings.Index(s, "& {") > strings.Index(s, "$ErrorActionPreference = 'Stop'") {
 		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)
+	}
+}
+
+func TestUninstallIn(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+
+	// Nothing installed yet -> (false, nil).
+	removed, err := UninstallIn(home)
+	if err != nil || removed {
+		t.Fatalf("UninstallIn empty: removed=%v err=%v, want false nil", removed, err)
+	}
+
+	// Create both ~/.agents/skills/tunn and ~/.claude/skills/tunn (symlink).
+	agentsDir := filepath.Join(home, ".agents", "skills", "tunn")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentsDir, "SKILL.md"), []byte("skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	claudeSkills := filepath.Join(home, ".claude", "skills")
+	if err := os.MkdirAll(claudeSkills, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeLink := filepath.Join(claudeSkills, "tunn")
+	if err := os.Symlink("../../.agents/skills/tunn", claudeLink); err != nil {
+		// Fallback to directory if symlinks unsupported.
+		if err := os.MkdirAll(claudeLink, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	removed, err = UninstallIn(home)
+	if err != nil || !removed {
+		t.Fatalf("UninstallIn installed: removed=%v err=%v, want true nil", removed, err)
+	}
+	for _, p := range []string{agentsDir, claudeLink} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("%s still exists after UninstallIn: %v", p, err)
+		}
+	}
+
+	// Second call is a no-op.
+	removed, err = UninstallIn(home)
+	if err != nil || removed {
+		t.Fatalf("second UninstallIn: removed=%v err=%v, want false nil", removed, err)
 	}
 }

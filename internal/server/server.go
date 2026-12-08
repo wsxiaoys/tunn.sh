@@ -6,7 +6,7 @@
 // Device keys may use the client surface of this SSH front door — the TUI,
 // `info`, `resolve`, `punch`, `relay`, `signal`, `diag`, `push` and `ssh -J`
 // (direct-tcpip) — but not the node and onboarding commands (connect,
-// download, ssh-config, skill, sync).
+// download, install, skill, sync).
 package server
 
 import (
@@ -441,7 +441,7 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (mem store.Member, ok, refused 
 // appCommands are the commands a paired app (the pairing link's client) may
 // run besides the TUI: the client discovery, dial, and push registration
 // surface, plus help. The node and onboarding commands (connect, download,
-// ssh-config, skill, sync) are refused; an app may also open the TUI, and
+// install, skill, sync) are refused; an app may also open the TUI, and
 // `ssh -J` to a node is handleDirectTCPIP's. An ssh device (a key added from
 // the TUI, kind "ssh") is not limited here: it is the room owner's key, and
 // it may also be a node.
@@ -482,8 +482,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdInfo(sess, args[1:])
 	case "download":
 		code = s.cmdDownload(sess, args[1:])
-	case "ssh-config":
-		code = s.cmdSSHConfig(sess, args[1:])
+	case "install":
+		code = s.cmdInstall(sess, args[1:])
 	case "skill":
 		code = s.cmdSkill(sess, args[1:])
 	case "sync":
@@ -562,7 +562,7 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c, "the room TUI (creates a room for a new key)"},
 		{c + " connect [--foreground] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
-		{c + " ssh-config [--ps1] | sh", "install the ssh config block on this machine (once; --ps1 for PowerShell)"},
+		{c + " install [--ps1] | sh", "install tunn, ssh config, and agent skill on this machine (--ps1 for PowerShell)"},
 		{c + " skill [--ps1] | sh", "install the agent skill for coding agents (once; --ps1 for PowerShell)"},
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
 		{c + " push register --platform <ios|android> --env <prod|sandbox> --token <token>", "register an app's push token"},
@@ -577,7 +577,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	tw.Flush()
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "The <name>.tunn target needs the ssh config block once: install it with")
-	fmt.Fprintln(w, "`"+c+" ssh-config | sh` (`connect` installs it on a node). Coding agents read")
+	fmt.Fprintln(w, "`"+c+" install | sh` (`connect` installs it on a node). Coding agents read")
 	fmt.Fprintln(w, "the room's agent skill, installed with `"+c+" skill | sh` (`connect` too).")
 	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")
 	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key to bound it.")

@@ -108,31 +108,31 @@ func TestCmdSkillUnknownKey(t *testing.T) {
 	}
 }
 
-func TestCmdSSHConfigPS1(t *testing.T) {
+func TestCmdInstallPS1(t *testing.T) {
 	t.Parallel()
 	s := &Server{Public: ParsePublic("tunn.sh:2222"), clients: newClientSet()}
 
 	dialSess := &keyedSession{}
-	if code := s.cmdSSHConfig(dialSess, []string{"--ps1"}); code != 0 {
-		t.Fatalf("cmdSSHConfig --ps1 = %d, want 0 (stderr %q)", code, dialSess.err.String())
+	if code := s.cmdInstall(dialSess, []string{"--ps1"}); code != 0 {
+		t.Fatalf("cmdInstall --ps1 = %d, want 0 (stderr %q)", code, dialSess.err.String())
 	}
-	if got := dialSess.out.String(); !strings.Contains(got, "_install-ssh-config --relay 'tunn.sh' --port '2222'") {
-		t.Errorf("cmdSSHConfig --ps1 unexpected:\n%s", got)
+	if got := dialSess.out.String(); !strings.Contains(got, "& $bin install --relay 'tunn.sh:2222'") {
+		t.Errorf("cmdInstall --ps1 unexpected:\n%s", got)
 	}
 
 	jumpSess := &keyedSession{}
-	if code := s.cmdSSHConfig(jumpSess, []string{"--ps1", "--dial=false"}); code != 0 {
-		t.Fatalf("cmdSSHConfig --ps1 --dial=false = %d, want 0 (stderr %q)", code, jumpSess.err.String())
+	if code := s.cmdInstall(jumpSess, []string{"--ps1", "--dial=false"}); code != 0 {
+		t.Fatalf("cmdInstall --ps1 --dial=false = %d, want 0 (stderr %q)", code, jumpSess.err.String())
 	}
 	if got, want := jumpSess.out.String(), sshconfig.SnippetPS1("tunn.sh", "2222", ""); got != want {
-		t.Errorf("cmdSSHConfig --ps1 --dial=false mismatch:\n%s\nwant:\n%s", got, want)
+		t.Errorf("cmdInstall --ps1 --dial=false mismatch:\n%s\nwant:\n%s", got, want)
 	}
 
 	badSess := &keyedSession{}
-	if code := s.cmdSSHConfig(badSess, []string{"--nope"}); code != 2 {
-		t.Fatalf("cmdSSHConfig --nope = %d, want 2", code)
+	if code := s.cmdInstall(badSess, []string{"--nope"}); code != 2 {
+		t.Fatalf("cmdInstall --nope = %d, want 2", code)
 	}
-	if !strings.Contains(badSess.err.String(), "usage: ssh-config [--dial=false] [--ps1]") {
-		t.Errorf("cmdSSHConfig --nope stderr = %q", badSess.err.String())
+	if !strings.Contains(badSess.err.String(), "usage: install [--dial=false] [--ps1]") {
+		t.Errorf("cmdInstall --nope stderr = %q", badSess.err.String())
 	}
 }

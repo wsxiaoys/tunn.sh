@@ -430,3 +430,68 @@ func TestSnippetPS1(t *testing.T) {
 		t.Errorf("$ErrorActionPreference must be scoped inside & { ... }:\n%s", s)
 	}
 }
+
+func TestRemove(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config")
+
+	// Missing file -> (false, nil).
+	if removed, err := Remove(cfg); err != nil || removed {
+		t.Fatalf("Remove missing: removed=%v err=%v, want false nil", removed, err)
+	}
+
+	// File without managed block -> (false, nil), untouched.
+	user := "Host mybox\n  HostName 10.0.0.1\n"
+	if err := os.WriteFile(cfg, []byte(user), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := Remove(cfg); err != nil || removed {
+		t.Fatalf("Remove without block: removed=%v err=%v, want false nil", removed, err)
+	}
+	if b, _ := os.ReadFile(cfg); string(b) != user {
+		t.Fatalf("file changed unexpectedly:\n%q", string(b))
+	}
+
+	// Managed block at end -> removed cleanly, user config preserved without trailing blank lines.
+	withEnd := Replace(user, DialBlock("tunn.sh", "22", ""))
+	if err := os.WriteFile(cfg, []byte(withEnd), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := Remove(cfg); err != nil || !removed {
+		t.Fatalf("Remove at end: removed=%v err=%v, want true nil", removed, err)
+	}
+	if b, _ := os.ReadFile(cfg); string(b) != user {
+		t.Fatalf("after Remove at end:\ngot:  %q\nwant: %q", string(b), user)
+	}
+
+	// Managed block in middle -> surrounding blocks preserved with single blank line.
+	after := "Host other\n  HostName 10.0.0.2\n"
+	inMiddle := user + "\n" + DialBlock("tunn.sh", "22", "") + "\n" + after
+	if err := os.WriteFile(cfg, []byte(inMiddle), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := Remove(cfg); err != nil || !removed {
+		t.Fatalf("Remove in middle: removed=%v err=%v, want true nil", removed, err)
+	}
+	wantMiddle := user + "\n" + after
+	if b, _ := os.ReadFile(cfg); string(b) != wantMiddle {
+		t.Fatalf("after Remove in middle:\ngot:  %q\nwant: %q", string(b), wantMiddle)
+	}
+
+	// Managed block only -> empty file.
+	if err := os.WriteFile(cfg, []byte(DialBlock("tunn.sh", "22", "")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := Remove(cfg); err != nil || !removed {
+		t.Fatalf("Remove only block: removed=%v err=%v, want true nil", removed, err)
+	}
+	if b, _ := os.ReadFile(cfg); string(b) != "" {
+		t.Fatalf("after Remove only block: got %q, want empty", string(b))
+	}
+
+	// Second call is a no-op.
+	if removed, err := Remove(cfg); err != nil || removed {
+		t.Fatalf("second Remove: removed=%v err=%v, want false nil", removed, err)
+	}
+}

@@ -157,7 +157,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			//    raw binary download integrity, PATH update, and UTF-8 no-BOM config.
 			dialCmd := fmt.Sprintf(
 				`$ErrorActionPreference = 'Continue'; `+
-					`%s -p %s 127.0.0.1 ssh-config --ps1 | Out-String | iex; `+
+					`%s -p %s 127.0.0.1 install --ps1 | Out-String | iex; `+
 					`Write-Output ("EAP=" + $ErrorActionPreference); `+
 					`Write-Output ("LEAK_BIN=" + (Test-Path variable:bin)); `+
 					`Write-Output ("LEAK_CACHE=" + (Test-Path variable:cache)); `+
@@ -240,7 +240,7 @@ func TestWindowsPS1InstallersLive(t *testing.T) {
 			//    ProxyJump replacement, no BOM, and scope isolation.
 			jumpCmd := fmt.Sprintf(
 				`$ErrorActionPreference = 'Continue'; `+
-					`%s -p %s 127.0.0.1 ssh-config --dial=false --ps1 | Out-String | iex; `+
+					`%s -p %s 127.0.0.1 install --dial=false --ps1 | Out-String | iex; `+
 					`Write-Output ("EAP=" + $ErrorActionPreference); `+
 					`Write-Output ("LEAK_BLOCK=" + (Test-Path variable:block))`,
 				sshBase, port,

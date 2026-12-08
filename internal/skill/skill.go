@@ -53,6 +53,43 @@ func Install(content string) error {
 	return nil
 }
 
+// Uninstall removes the installed tunn agent skill from the current user's
+// home directory (~/.agents/skills/tunn and ~/.claude/skills/tunn, whether
+// symlink or directory). It returns (true, nil) if anything was removed and
+// (false, nil) if nothing was present.
+func Uninstall() (removed bool, err error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false, err
+	}
+	return UninstallIn(home)
+}
+
+// UninstallIn removes the tunn agent skill from home (~/.agents/skills/tunn
+// and ~/.claude/skills/tunn, symlink or directory).
+func UninstallIn(home string) (removed bool, err error) {
+	if home == "" {
+		return false, nil
+	}
+	paths := []string{
+		filepath.Join(home, ".agents", "skills", "tunn"),
+		filepath.Join(home, ".claude", "skills", "tunn"),
+	}
+	for _, p := range paths {
+		if _, err := os.Lstat(p); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return removed, err
+		}
+		if err := os.RemoveAll(p); err != nil {
+			return removed, err
+		}
+		removed = true
+	}
+	return removed, nil
+}
+
 // linkOrCopy makes dir a symlink to srcDir, falling back to a copy of
 // srcDir/SKILL.md when symlinks are unavailable.
 func linkOrCopy(dir, srcDir string) error {

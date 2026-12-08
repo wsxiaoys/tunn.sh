@@ -187,7 +187,7 @@ func TestDeviceCommands(t *testing.T) {
 	if out, stderr, code := d.run(t, c, ""); code != 0 || !strings.Contains(out, "tunn.sh") {
 		t.Errorf("device TUI = %d, %q, stderr %q; want the TUI (help over a non-pty shell)", code, out, stderr)
 	}
-	for _, cmd := range []string{"connect", "download linux/amd64", "ssh-config", "skill", "sync linux/amd64"} {
+	for _, cmd := range []string{"connect", "download linux/amd64", "install", "skill", "sync linux/amd64"} {
 		out, stderr, code := d.run(t, c, cmd)
 		if code != 1 || out != "" || !strings.Contains(stderr, "this key is a paired app (app-ios); it may not run") {
 			t.Errorf("%q = %d, stdout %q, stderr %q; want refused", cmd, code, out, stderr)

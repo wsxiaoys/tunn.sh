@@ -24,6 +24,7 @@ import (
 
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 )
@@ -37,6 +38,7 @@ type Config struct {
 	Relay    string   // relay ssh host (or host:port): "tunn.sh"
 	CacheDir string   // cache dir (binary); "" derives from TUNN_CACHE / ~/.cache/tunn.sh
 	StateDir string   // state dir (sync lock + stamp); "" derives from TUNN_STATE / ~/.local/state/tunn.sh
+	DataDir  string   // data dir (prefs.json); "" derives from TUNN_DATA / ~/.local/share/tunn.sh
 	SSH      []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 	Log      io.Writer
 	Now      func() time.Time // test seam; nil = time.Now
@@ -58,6 +60,15 @@ func Run(ctx context.Context, cfg Config) error {
 	if now == nil {
 		now = time.Now
 	}
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		dataDir = env.DataDir()
+	}
+	p, _ := prefs.Load(dataDir)
+	if !p.Skill && !p.SSHConfig && !p.AutoUpdate {
+		return nil
+	}
+
 	dir := cfg.CacheDir
 	if dir == "" {
 		dir = env.CacheDir()
@@ -110,17 +121,18 @@ func Run(ctx context.Context, cfg Config) error {
 		return fail(fmt.Errorf("sync: %w", err))
 	}
 
-	if resp.Skill != "" {
+	if p.Skill && resp.Skill != "" {
 		if err := skill.Install(resp.Skill); err != nil {
 			return fail(fmt.Errorf("sync: skill: %w", err))
 		}
 	}
 
-	// Replace $cache/tunn (or tunn.exe on Windows) only when this process *is*
-	// that binary: a dev or package-managed binary must not be clobbered.
+	// Replace $cache/tunn (or tunn.exe on Windows) only when auto-update is
+	// enabled and this process *is* that binary: a dev or package-managed
+	// binary must not be clobbered.
 	bin := filepath.Join(dir, selfupdate.BinaryName())
 	replaced := false
-	if resp.Build != "" && eligible(dir) {
+	if p.AutoUpdate && resp.Build != "" && eligible(dir) {
 		if cur, _ := selfupdate.FileSHA256(bin); cur != resp.Build {
 			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build); err != nil {
 				return fail(fmt.Errorf("sync: binary: %w", err))
@@ -132,14 +144,16 @@ func Run(ctx context.Context, cfg Config) error {
 	// Refresh the managed ssh config block with the (possibly just-replaced)
 	// binary — a no-op unless a managed block is present. The block carries the
 	// pin a node's `connect` wrote, so this keeps a dual-role machine current.
-	refreshBin := bin
-	if !replaced {
-		if exe, err := execPath(); err == nil {
-			refreshBin = exe
+	if p.SSHConfig {
+		refreshBin := bin
+		if !replaced {
+			if exe, err := execPath(); err == nil {
+				refreshBin = exe
+			}
 		}
-	}
-	if fi, err := os.Stat(refreshBin); err == nil && !fi.IsDir() {
-		_ = runRefresh(ctx, refreshBin, cfg.Relay)
+		if fi, err := os.Stat(refreshBin); err == nil && !fi.IsDir() {
+			_ = runRefresh(ctx, refreshBin, cfg.Relay)
+		}
 	}
 
 	_ = writeStamp(stampPath, stamp{last: now().Unix(), failures: 0})

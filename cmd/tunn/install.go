@@ -1,0 +1,191 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"tunn.sh/internal/dial"
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/prefs"
+	"tunn.sh/internal/selfupdate"
+	"tunn.sh/internal/skill"
+	"tunn.sh/internal/sshconfig"
+)
+
+// Test seams for runInstall and runConnect.
+var (
+	chooseSetup = ChooseSetup
+	fetchSkill  = fetchRoomSkill
+	warmSignal  = dial.WarmSignal
+)
+
+// runInstall implements `tunn install [--relay <host[:port]>]`: asks the user
+// what tunn.sh should set up on this machine (SSH config, coding agent skill,
+// auto-update), saves their choices to <DataDir>/prefs.json, applies or
+// reverses each component accordingly, warms `_signal`, and prints a concise
+// summary to stderr.
+func runInstall(args []string, stderr io.Writer) int {
+	fs := newFlagSet("install", usageInstall, stderr)
+	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: "+usageInstall)
+		return exitUsage
+	}
+
+	dataDir := env.DataDir()
+	initial, _ := prefs.Load(dataDir)
+	chosen, _, cancelled, err := chooseSetup(initial)
+	if err != nil {
+		fmt.Fprintln(stderr, "tunn.sh:", err)
+		return exitErr
+	}
+	if cancelled {
+		fmt.Fprintln(stderr, "tunn.sh: cancelled")
+		return exitErr
+	}
+
+	if err := prefs.Save(dataDir, chosen); err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: prefs:", err)
+		return exitErr
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		fmt.Fprintln(stderr, "tunn.sh: install: cannot determine home directory")
+		return exitErr
+	}
+
+	host, port := splitRelayHostPort(*relay)
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	binPath := filepath.Join(env.CacheDir(), selfupdate.BinaryName())
+
+	var sshStatus string
+	if chosen.SSHConfig {
+		if _, err := sshconfig.Install(cfgPath, host, port, "", true, binPath); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+			return exitErr
+		}
+		sshStatus = "~/.ssh/config (Host *.tunn)"
+	} else {
+		removed, err := sshconfig.Remove(cfgPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+			return exitErr
+		}
+		if removed {
+			sshStatus = "removed"
+		} else {
+			sshStatus = "off"
+		}
+	}
+
+	var skillStatus string
+	if chosen.Skill {
+		sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
+		if len(sshCmd) == 0 {
+			sshCmd = []string{"ssh"}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		md, err := fetchSkill(ctx, sshCmd, *relay)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(stderr, "tunn.sh: warning: could not fetch agent skill: %v\n", err)
+			skillStatus = "skipped (unavailable)"
+		} else if md != "" {
+			if err := skill.Install(md); err != nil {
+				fmt.Fprintf(stderr, "tunn.sh: warning: could not install agent skill: %v\n", err)
+				skillStatus = "skipped (install failed)"
+			} else {
+				skillStatus = "~/.agents/skills/tunn"
+				if claudeDirExists() {
+					skillStatus += " (+ ~/.claude/skills/tunn)"
+				}
+			}
+		} else {
+			skillStatus = "skipped (unavailable)"
+		}
+	} else {
+		removed, err := skill.Uninstall()
+		if err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: skill:", err)
+			return exitErr
+		}
+		if removed {
+			skillStatus = "removed"
+		} else {
+			skillStatus = "off"
+		}
+	}
+
+	_ = warmSignal(*relay)
+
+	binStatus := binPath
+	if runtime.GOOS == "windows" {
+		binStatus += " (added to User PATH)"
+	} else if _, err := os.Lstat(filepath.Join(home, ".local", "bin", "tunn")); err == nil {
+		binStatus += " (linked ~/.local/bin/tunn)"
+	}
+
+	autoStatus := "off"
+	if chosen.AutoUpdate {
+		autoStatus = "enabled"
+	}
+
+	fmt.Fprintf(stderr, "✔ installed tunn\n"+
+		"  binary       %s\n"+
+		"  ssh config   %s\n"+
+		"  agent skill  %s\n"+
+		"  auto-update  %s\n",
+		binStatus, sshStatus, skillStatus, autoStatus)
+	return 0
+}
+
+func splitRelayHostPort(relay string) (host, port string) {
+	if h, p, err := net.SplitHostPort(relay); err == nil {
+		return h, p
+	}
+	return relay, ""
+}
+
+func fetchRoomSkill(ctx context.Context, sshCmd []string, relay string) (string, error) {
+	host, port := splitRelayHostPort(relay)
+	args := []string{
+		"-T",
+		"-o", "ConnectTimeout=5",
+		"-o", "BatchMode=yes",
+	}
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, host, "sync", runtime.GOOS+"/"+runtime.GOARCH)
+
+	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return "", fmt.Errorf("%v: %s", err, msg)
+		}
+		return "", err
+	}
+	var resp struct {
+		Skill string `json:"skill"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+		return "", err
+	}
+	return resp.Skill, nil
+}

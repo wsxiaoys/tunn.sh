@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"tunn.sh/internal/prefs"
 	"tunn.sh/internal/sshconfig"
 )
 
@@ -40,58 +43,171 @@ func waitFor(t *testing.T, cond func() bool) {
 	t.Fatal("condition not met within 5s")
 }
 
-func TestInstallSSHConfigCmd(t *testing.T) {
+func TestInstallCmdAllEnabledAndReversibleRemoval(t *testing.T) {
 	home, _ := statusEnv(t)
+	dataDir := filepath.Join(home, "data")
 	cfg := filepath.Join(home, ".ssh", "config")
+	skillFile := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
 
-	// Dial mode (default) with custom relay and port.
-	var out, errb strings.Builder
-	if code := run([]string{"_install-ssh-config", "--relay", "example.com", "--port", "2222"}, &out, &errb); code != 0 {
-		t.Fatalf("_install-ssh-config exit = %d, want 0 (stderr %q)", code, errb.String())
+	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	t.Cleanup(func() {
+		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+	})
+
+	warmed := ""
+	warmSignal = func(relay string) error { warmed = relay; return nil }
+	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
+		return "# test skill\n", nil
 	}
-	if !strings.Contains(errb.String(), "installed the ssh config block") {
-		t.Errorf("stderr = %q, want install confirmation", errb.String())
+
+	// First run: all enabled.
+	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+		return initial, true, false, nil
+	}
+	var out, errb strings.Builder
+	if code := run([]string{"install", "--relay", "example.com:2222"}, &out, &errb); code != 0 {
+		t.Fatalf("install exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if warmed != "example.com:2222" {
+		t.Errorf("warmSignal relay = %q, want example.com:2222", warmed)
+	}
+	for _, want := range []string{
+		"✔ installed tunn",
+		"ssh config   ~/.ssh/config (Host *.tunn)",
+		"agent skill  ~/.agents/skills/tunn",
+		"auto-update  enabled",
+	} {
+		if !strings.Contains(errb.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, errb.String())
+		}
 	}
 	b, err := os.ReadFile(cfg)
 	if err != nil {
 		t.Fatalf("read config: %v", err)
 	}
-	got := string(b)
-	for _, want := range []string{
-		sshconfig.BlockStart,
-		"Host example.com\n",
-		"  Port 2222\n",
-		"Host *.tunn\n",
-		"  ProxyCommand ",
-		"  ServerAliveInterval 0\n",
-		sshconfig.BlockEnd,
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("config missing %q:\n%s", want, got)
+	for _, want := range []string{sshconfig.BlockStart, "Host example.com\n", "  Port 2222\n", "Host *.tunn\n", "ProxyCommand ", sshconfig.BlockEnd} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("config missing %q:\n%s", want, string(b))
 		}
 	}
+	if _, err := os.Stat(skillFile); err != nil {
+		t.Fatalf("skill not installed: %v", err)
+	}
+	saved, err := prefs.Load(dataDir)
+	if err != nil || saved != prefs.Default() {
+		t.Fatalf("saved prefs = %+v, err=%v", saved, err)
+	}
 
-	// --dial=false switches to ProxyJump and preserves existing user entries.
-	user := "Host mybox\n  HostName 10.0.0.1\n\n"
-	if err := os.WriteFile(cfg, []byte(user+got), 0o600); err != nil {
-		t.Fatal(err)
+	// Second run: uncheck everything -> removes ssh config & skill, saves all false.
+	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+		if initial != prefs.Default() {
+			t.Errorf("re-run initial = %+v, want Default()", initial)
+		}
+		return prefs.Prefs{SSHConfig: false, Skill: false, AutoUpdate: false}, true, false, nil
 	}
 	errb.Reset()
-	if code := run([]string{"_install-ssh-config", "--relay", "example.com", "--dial=false"}, &out, &errb); code != 0 {
-		t.Fatalf("_install-ssh-config --dial=false exit = %d, want 0 (stderr %q)", code, errb.String())
+	if code := run([]string{"install", "--relay", "example.com:2222"}, &out, &errb); code != 0 {
+		t.Fatalf("re-run install exit = %d, want 0 (stderr %q)", code, errb.String())
 	}
-	b, _ = os.ReadFile(cfg)
-	got = string(b)
-	if !strings.Contains(got, "Host mybox\n  HostName 10.0.0.1\n") || !strings.Contains(got, "  ProxyJump example.com\n") {
-		t.Errorf("--dial=false config unexpected:\n%s", got)
+	for _, want := range []string{
+		"ssh config   removed",
+		"agent skill  removed",
+		"auto-update  off",
+	} {
+		if !strings.Contains(errb.String(), want) {
+			t.Errorf("re-run stderr missing %q:\n%s", want, errb.String())
+		}
 	}
-	if strings.Contains(got, "ProxyCommand") {
-		t.Errorf("--dial=false left ProxyCommand behind:\n%s", got)
+	if b, _ := os.ReadFile(cfg); strings.Contains(string(b), sshconfig.BlockStart) {
+		t.Errorf("managed block not removed:\n%s", string(b))
+	}
+	if _, err := os.Lstat(filepath.Dir(skillFile)); !os.IsNotExist(err) {
+		t.Errorf("skill dir still exists: %v", err)
+	}
+	saved, _ = prefs.Load(dataDir)
+	if saved != (prefs.Prefs{}) {
+		t.Fatalf("saved prefs after uncheck = %+v, want all false", saved)
+	}
+
+	// Third run: still all false -> shows "off" instead of "removed".
+	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+		return initial, true, false, nil
+	}
+	errb.Reset()
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("third install exit = %d, want 0", code)
+	}
+	if !strings.Contains(errb.String(), "ssh config   off") || !strings.Contains(errb.String(), "agent skill  off") {
+		t.Errorf("third run stderr = %q, want off", errb.String())
 	}
 
 	// Extra positional arg returns usage error.
 	errb.Reset()
-	if code := run([]string{"_install-ssh-config", "extra"}, &out, &errb); code != exitUsage {
+	if code := run([]string{"install", "extra"}, &out, &errb); code != exitUsage {
 		t.Errorf("extra arg exit = %d, want %d", code, exitUsage)
+	}
+}
+
+func TestInstallCmdCancelDoesNotModifyAnything(t *testing.T) {
+	home, _ := statusEnv(t)
+	dataDir := filepath.Join(home, "data")
+	cfg := filepath.Join(home, ".ssh", "config")
+
+	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	t.Cleanup(func() {
+		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+	})
+
+	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+		return initial, true, true, nil
+	}
+	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
+		t.Error("fetchSkill must not be called when cancelled")
+		return "", nil
+	}
+	warmSignal = func(string) error {
+		t.Error("warmSignal must not be called when cancelled")
+		return nil
+	}
+
+	var out, errb strings.Builder
+	if code := run([]string{"install"}, &out, &errb); code != exitErr {
+		t.Fatalf("cancelled install exit = %d, want %d", code, exitErr)
+	}
+	if !strings.Contains(errb.String(), "tunn.sh: cancelled") {
+		t.Errorf("stderr = %q, want cancelled", errb.String())
+	}
+	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
+		t.Errorf("cancelled install created %s", cfg)
+	}
+	if _, err := os.Stat(prefs.Path(dataDir)); !os.IsNotExist(err) {
+		t.Errorf("cancelled install created prefs.json")
+	}
+}
+
+func TestInstallCmdSkillFetchWarningIsNonFatal(t *testing.T) {
+	statusEnv(t)
+	origChoose, origFetch, origWarm := chooseSetup, fetchSkill, warmSignal
+	t.Cleanup(func() {
+		chooseSetup, fetchSkill, warmSignal = origChoose, origFetch, origWarm
+	})
+
+	chooseSetup = func(initial prefs.Prefs) (prefs.Prefs, bool, bool, error) {
+		return initial, false, false, nil
+	}
+	fetchSkill = func(_ context.Context, _ []string, _ string) (string, error) {
+		return "", errors.New("not in a room")
+	}
+	warmSignal = func(string) error { return nil }
+
+	var out, errb strings.Builder
+	if code := run([]string{"install"}, &out, &errb); code != 0 {
+		t.Fatalf("install with failed skill fetch exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "warning: could not fetch agent skill") {
+		t.Errorf("expected non-fatal warning in stderr:\n%s", errb.String())
+	}
+	if !strings.Contains(errb.String(), "✔ installed tunn") {
+		t.Errorf("expected install summary in stderr:\n%s", errb.String())
 	}
 }

@@ -2,12 +2,12 @@
 // (~/.ssh/config): the identity a node pins, and the `Host *.tunn` entry
 // that gives every caller the short `ssh <name>.tunn` form. Both the node
 // client (via `connect`, which pins the node's identity) and the server
-// (which serves the block to any machine with `ssh tunn.sh ssh-config | sh`)
+// (which serves the block to any machine with `ssh tunn.sh install | sh`)
 // build the same block, so there is one format and one installer. It is the
 // ssh-config half of the room's two served installers; internal/skill serves
 // the agent skill the same way, with `ssh tunn.sh skill | sh`.
 //
-// The `Host *.tunn` entry has two modes. The default (what `ssh-config`
+// The `Host *.tunn` entry has two modes. The default (what `install`
 // and `tunn connect` install) writes a `ProxyCommand` that runs the tunn
 // client's `dial` agent (LAN direct with a relay fallback), degrading to a
 // plain `ssh -W` when that binary is absent. The opt-out `--dial=false` mode
@@ -159,6 +159,49 @@ func installFor(goos, path, relay, port, identity string, dialMode bool, binPath
 	return true, nil
 }
 
+// Remove deletes the managed block delimited by BlockStart/BlockEnd from path,
+// preserving the rest of the file and trimming excess blank lines. It returns
+// (false, nil) when the file or managed block does not exist.
+func Remove(path string) (removed bool, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	existing := normalizeConfigText(string(b))
+	start := strings.Index(existing, BlockStart)
+	if start < 0 {
+		return false, nil
+	}
+	end := strings.Index(existing, BlockEnd)
+	if end < start {
+		return false, nil
+	}
+	afterEnd := end + len(BlockEnd)
+	if afterEnd < len(existing) && existing[afterEnd] == '\n' {
+		afterEnd++
+	}
+	before := strings.TrimRight(existing[:start], "\n")
+	after := strings.TrimLeft(existing[afterEnd:], "\n")
+	var next string
+	switch {
+	case before == "" && after == "":
+		next = ""
+	case before == "":
+		next = strings.TrimRight(after, "\n") + "\n"
+	case after == "":
+		next = before + "\n"
+	default:
+		next = before + "\n\n" + strings.TrimRight(after, "\n") + "\n"
+	}
+	if err := writeAtomic(path, []byte(next)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // normalizeConfigText strips a leading UTF-8 BOM and normalizes CRLF to LF so
 // managed edits stay clean UTF-8 without BOM and LF endings.
 func normalizeConfigText(s string) string {
@@ -263,7 +306,7 @@ func writeAtomic(path string, b []byte) error {
 // Snippet is a self-contained POSIX sh program that installs the managed
 // block into $HOME/.ssh/config, replacing any prior block by its markers. It
 // needs no tunn binary: the caller pipes it to its own shell (`ssh tunn.sh
-// ssh-config | sh`). It is idempotent.
+// install --dial=false | sh`). It is idempotent.
 func Snippet(relay, port, identity string) string {
 	return InstallScript(relay, Block(relay, port, identity))
 }
@@ -273,7 +316,7 @@ func Snippet(relay, port, identity string) string {
 // the BlockInstaller part.
 func InstallScript(relay, block string) string {
 	return `#!/bin/sh
-# tunn.sh ssh config installer — pipe me to sh:  ssh ` + relay + ` ssh-config | sh
+# tunn.sh ssh config installer — pipe me to sh:  ssh ` + relay + ` install --dial=false | sh
 set -eu
 ` + BlockInstaller(relay, block)
 }
@@ -316,7 +359,7 @@ func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'
 // `& { ... }` so `$ErrorActionPreference` and local variables stay isolated
 // from the caller's interactive session when piped to `Invoke-Expression`.
 func SnippetPS1(relay, port, identity string) string {
-	return "# tunn.sh ssh config installer (PowerShell) — run:  ssh " + relay + " ssh-config --dial=false --ps1 | Out-String | iex\n" +
+	return "# tunn.sh ssh config installer (PowerShell) — run:  ssh " + relay + " install --dial=false --ps1 | Out-String | iex\n" +
 		"& {\n" +
 		"$ErrorActionPreference = 'Stop'\n" +
 		BlockInstallerPS1(relay, Block(relay, port, identity)) +
