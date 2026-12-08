@@ -58,11 +58,13 @@ type RelayTransport interface {
 // target directly.
 type resumeFallbackTransport interface{ SetResumeFallback(bool) }
 
-// poolResetter is implemented by a RelayTransport backed by a shared RelayPool
-// (RelayClient). Calling ResetPool retires stale pooled connections without
-// interrupting active streams on other sessions, so a resume redial after a
-// network switch dials fresh instead of stalling on a half-open TCP socket.
-type poolResetter interface{ ResetPool() }
+// stalePoolRetirer is implemented by a RelayTransport backed by a shared
+// RelayPool (RelayClient). Calling RetireStalePool retires this transport's
+// cached connection if it predates the current detach cutoff without cancelling
+// in-flight dials or touching other pool keys, so a resume redial after a
+// network switch dials fresh instead of stalling on a half-open TCP socket
+// while concurrent reconnects coalesce onto one fresh dial.
+type stalePoolRetirer interface{ RetireStalePool(before time.Time) }
 
 // DiagTransport is the optional relay-side capability the diagnostic runner
 // (`tunn ping`) needs beyond RelayTransport: a per-node metadata lookup and the

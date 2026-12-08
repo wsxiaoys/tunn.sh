@@ -1915,6 +1915,19 @@ func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 		t.Fatal("gen-1 writeLoop never entered blocked Write")
 	}
 
+	// Observe transport transitions so we wait until gen-2 has actually
+	// completed REATTACH (OnTransport(true) after detach) before calling
+	// SampleRTT, ensuring SampleRTT exercises gen-2 PING/PONG rather than
+	// racing reattach's own setRTT.
+	linkEv := make(chan bool, 8)
+	cl.OnTransport(func(up bool) {
+		select {
+		case linkEv <- up:
+		default:
+		}
+	})
+	defer cl.OnTransport(nil)
+
 	// Cut client gen-1 so the client redials and reattaches on gen-2 while
 	// gen-1's server-side Write() is still blocked.
 	_ = c1.Close()
@@ -1923,6 +1936,23 @@ func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 	case <-gen2Done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("client never dialed gen-2 transport")
+	}
+
+	// Wait for the detach (false) -> gen-2 reattach (true) transition.
+	reattached := false
+	deadline := time.After(5 * time.Second)
+	sawDown := false
+	for !reattached {
+		select {
+		case up := <-linkEv:
+			if !up {
+				sawDown = true
+			} else if sawDown {
+				reattached = true
+			}
+		case <-deadline:
+			t.Fatal("client never finished gen-2 reattach")
+		}
 	}
 
 	// Gen-2 must answer PING with PONG promptly without waiting on gen-1.

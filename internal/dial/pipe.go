@@ -115,20 +115,30 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	go r.probeOnNetworkChange(rctx, cl)
 
 	// Report the link state to the caller for the life of the session via
-	// event-driven callbacks (replacing the old 500ms ticker). It is registered
-	// only now, after Ready(): before that the session is still being
-	// established and the caller shows its own "connecting" state, so a
-	// not-yet-up transport must not be reported as a drop. Client.OnTransport
-	// synchronously delivers the authoritative current state (true or false)
-	// serialized under onConnMu, and OnTransport(nil) fences any in-flight
-	// callback before returning.
-	if onLink := r.cfg.OnLink; onLink != nil {
+	// event-driven callbacks (replacing the old 500ms ticker), and track the
+	// current detach cycle's start time so runner.redial only retires pooled
+	// relay connections created before the drop. Registered only now, after
+	// Ready(): before that the session is still being established and the caller
+	// shows its own "connecting" state, so a not-yet-up transport must not be
+	// reported as a drop. Client.OnTransport synchronously delivers the
+	// authoritative current state (true or false) serialized under onConnMu, and
+	// OnTransport(nil) fences any in-flight callback before returning.
+	{
+		onLink := r.cfg.OnLink
 		var (
 			linkMu      sync.Mutex
 			hasReported bool
 			lastUp      bool
 		)
 		emitLink := func(up bool) {
+			if up {
+				r.detachAt.Store(0)
+			} else {
+				r.detachAt.CompareAndSwap(0, time.Now().UnixNano())
+			}
+			if onLink == nil {
+				return
+			}
 			linkMu.Lock()
 			defer linkMu.Unlock()
 			if rctx.Err() != nil {
@@ -179,9 +189,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// transport), so the goroutine simply stops copying.
 	go func() { _, _ = io.Copy(cl.Conn(), r.cfg.Stdin) }()
 	_, cerr := io.Copy(r.cfg.Stdout, cl.Conn())
-	if r.cfg.OnLink != nil {
-		cl.OnTransport(nil)
-	}
+	cl.OnTransport(nil)
 	_ = cl.Close()
 	return cerr
 }

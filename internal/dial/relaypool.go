@@ -202,10 +202,11 @@ type muxCall struct {
 
 // relayConn is one pooled relay connection plus its lazily-opened signal mux.
 type relayConn struct {
-	pool    *RelayPool
-	key     string
-	client  *ssh.Client
-	hostKey string
+	pool      *RelayPool
+	key       string
+	client    *ssh.Client
+	hostKey   string
+	createdAt time.Time
 
 	mu         sync.Mutex
 	mux        *relaySignalMux
@@ -481,7 +482,8 @@ func (p *RelayPool) runDial(ctx context.Context, cfg RelayClientConfig, key stri
 		closed := p.closed
 		stale := closed || p.gen != gen
 		if !stale {
-			rc = &relayConn{pool: p, key: key, client: client, hostKey: hostKey, lastUsed: p.clockNow()}
+			now := p.clockNow()
+			rc = &relayConn{pool: p, key: key, client: client, hostKey: hostKey, createdAt: now, lastUsed: now}
 			p.conns()[key] = rc
 		}
 		if p.inflight[key] == call {
@@ -544,6 +546,26 @@ func (p *RelayPool) retire(rc *relayConn) {
 	}
 	p.mu.Unlock()
 	rc.retire()
+}
+
+// retireStale retires the cached connection for key if it was created before
+// before (or unconditionally when before is zero). Unlike Reset, it is scoped
+// to one key and never cancels in-flight dials or bumps p.gen, so concurrent
+// sessions reconnecting after a network switch coalesce onto one fresh dial,
+// repeated backoff retries against an offline node keep reusing a freshly
+// dialed relay connection, and other pool keys stay untouched.
+func (p *RelayPool) retireStale(key string, before time.Time) {
+	p.mu.Lock()
+	rc := p.entries[key]
+	if rc != nil && (before.IsZero() || rc.createdAt.Before(before)) {
+		delete(p.entries, key)
+	} else {
+		rc = nil
+	}
+	p.mu.Unlock()
+	if rc != nil {
+		rc.retire()
+	}
 }
 
 // Reset retires every pooled connection and invalidates any in-flight dials. An

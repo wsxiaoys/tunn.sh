@@ -82,13 +82,13 @@ type RelayClient struct {
 // SetResumeFallback implements resumeFallbackTransport.
 func (c *RelayClient) SetResumeFallback(v bool) { c.resumeFallback = v }
 
-// ResetPool implements poolResetter: it retires stale pooled relay connections
-// so a resume redial after a network switch dials fresh instead of stalling on
-// a half-open TCP socket. Active streams on other sessions keep running until
-// they close or detach on their own.
-func (c *RelayClient) ResetPool() {
+// RetireStalePool implements stalePoolRetirer: it retires this client's cached
+// pooled connection when it predates before, without cancelling in-flight dials
+// or affecting other pool keys. Active streams on the retired connection keep
+// running until they close or detach on their own.
+func (c *RelayClient) RetireStalePool(before time.Time) {
 	if c.cfg.Pool != nil {
-		c.cfg.Pool.Reset()
+		c.cfg.Pool.retireStale(c.key, before)
 	}
 }
 
