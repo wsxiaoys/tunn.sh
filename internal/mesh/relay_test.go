@@ -238,6 +238,29 @@ func TestMeshPickRelays(t *testing.T) {
 	}
 }
 
+// TestPickRelaysSkipsEmptyCandidates pins the regression where a peer-relay
+// node with zero dialable candidates (for example after cleanCandidates strips
+// unusable loopback addresses) was still offered because its observed PublicIP
+// matched the caller/target on loopback, stalling the caller's peer-relay
+// window on 0 dials.
+func TestPickRelaysSkipsEmptyCandidates(t *testing.T) {
+	t.Parallel()
+	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	peers := []relayPeer{
+		{Key: "empty", Kinds: relayKind, PublicIP: "127.0.0.1", Since: now},
+	}
+	an := relayAnchors{
+		aPublic: "127.0.0.1",
+		bPublic: "127.0.0.1",
+		aAddrs:  hostAddrs("127.0.0.1", nil),
+		bAddrs:  hostAddrs("127.0.0.1", nil),
+	}
+	if got := pickRelays(peers, "caller", "target", an, 2); len(got) != 0 {
+		t.Fatalf("pickRelays offered a relay with 0 candidates: %+v", got)
+	}
+}
+
 // TestPickRelaysLegReachability pins the both-legs reachability filter: a peer
 // relay R is offered only when BOTH the caller -> R and the target -> R legs
 // can reach it. A leg reaches R when R is on that leg's private LAN subnet (or

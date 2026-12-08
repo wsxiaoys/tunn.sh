@@ -51,8 +51,6 @@ const _allScenarios = <String>[
   'chaos',
 ];
 
-bool _includeKnownBugs() =>
-    Platform.environment['QA_INCLUDE_KNOWN_BUGS']?.trim() == '1';
 
 const _validTunnelRouteKinds = <String>{
   TunnelRouteKind.direct,
@@ -1852,7 +1850,13 @@ void main() {
           restoreSlowUdp: baseProfile == 'slow',
         );
 
-        final upgradeDeadline = DateTime.now().add(const Duration(seconds: 25));
+        // On slow networks, opening the session + echoing RELAY_BEFORE_UPGRADE_OK
+        // can exceed DefaultUpgradeDelay (2s), so the first probe fires while
+        // UDP is still blackholed and backs off DefaultUpgradeBackoff[0] (30s).
+        final upgradeWait = baseProfile == 'slow'
+            ? const Duration(seconds: 40)
+            : const Duration(seconds: 25);
+        final upgradeDeadline = DateTime.now().add(upgradeWait);
         await _waitUntilDeadline(
           () =>
               harness.disconnectCount > 0 ||
@@ -1861,7 +1865,8 @@ void main() {
                   session.isConnected &&
                   !session.isCtrlDegraded),
           deadline: upgradeDeadline,
-          description: 'background upgradeLoop transition relay -> direct within 25s',
+          description:
+              'background upgradeLoop transition relay -> direct within ${upgradeWait.inSeconds}s',
         );
 
         session.sendText(_echoMarker('DIRECT_AFTER_UPGRADE_OK'));
@@ -1925,11 +1930,6 @@ void main() {
       }
     },
       timeout: const Timeout(Duration(minutes: 2)),
-      skip: _includeKnownBugs()
-          ? null
-          : 'known bug #1: upgradeLoop fails to upgrade relay -> direct after '
-                'a prior direct session on the same RelayPool/cache '
-                '(repro: QA_INCLUDE_KNOWN_BUGS=1 QA_SCENARIOS=direct-to-relay-failover,relay-to-direct-upgrade)',
     );
   }
 
@@ -2414,15 +2414,19 @@ void main() {
           );
 
           await _postFaultJson(env.faultCtrlUrl, '/node/restart');
+          // Wait until the old session observes the node restart (disconnects
+          // via ErrInvalidSession) AND auto-reconnects to the new daemon.
           await _waitUntil(
             () =>
                 harnessB.session.status == TerminalConnectionStatus.failed ||
-                (harnessB.session.isConnected &&
+                (harnessB.disconnectCount >= 1 &&
+                    harnessB.session.isConnected &&
                     !harnessB.session.isCtrlDegraded &&
                     harnessB.session.tabs.isNotEmpty),
             timeout: const Duration(seconds: 35),
             description: 'auto-reconnect after node daemon restart',
           );
+          expect(harnessB.disconnectCount, greaterThanOrEqualTo(1));
           expect(harnessB.session.isConnected, isTrue);
 
           harnessB.session.sendText(_echoMarker('NODE_RESTART_POST_OK'));
@@ -2452,12 +2456,6 @@ void main() {
         }
       },
       timeout: const Timeout(Duration(minutes: 2)),
-      skip: _includeKnownBugs()
-          ? null
-          : 'known bug #2: after node daemon restarts (old resume session '
-                'gone), client loops indefinitely on link down=true instead of '
-                'closing the dead resume session so auto-reconnect can recover '
-                '(repro: QA_INCLUDE_KNOWN_BUGS=1 QA_SCENARIOS=node-daemon-restart)',
     );
   }
 
@@ -2660,11 +2658,6 @@ void main() {
       }
     },
       timeout: const Timeout(Duration(minutes: 2)),
-      skip: _includeKnownBugs()
-          ? null
-          : 'known bug #3: libtunn Relay-First dial falls back to central '
-                'relay after 600ms peer-relay window without dialing qa-peer-relay '
-                '(repro: QA_INCLUDE_KNOWN_BUGS=1 QA_SCENARIOS=peer-relay-failover)',
     );
   }
 

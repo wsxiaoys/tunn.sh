@@ -93,7 +93,17 @@ type UDPFaultProxy struct {
 // forwarding datagrams to upstream (when configured via upstream or later via
 // SetUpstream). logFn may be nil.
 func StartUDPFaultProxy(upstream string, logFn func(netfaultEvent)) (*UDPFaultProxy, error) {
-	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	return StartUDPFaultProxyOn(net.IPv4(127, 0, 0, 1), upstream, logFn)
+}
+
+// StartUDPFaultProxyOn binds a UDP fault proxy on ip:0. Binding on a real
+// non-loopback LAN IP lets a peer-relay node advertise a host candidate that
+// passes the relay server's cleanCandidates filter.
+func StartUDPFaultProxyOn(ip net.IP, upstream string, logFn func(netfaultEvent)) (*UDPFaultProxy, error) {
+	if ip == nil {
+		ip = net.IPv4(127, 0, 0, 1)
+	}
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: 0})
 	if err != nil {
 		return nil, fmt.Errorf("udp netfault listen: %w", err)
 	}
