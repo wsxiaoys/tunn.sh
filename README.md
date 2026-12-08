@@ -122,20 +122,6 @@ learned over authenticated signaling, and the direct link requires a one-time
 punch token, so neither a peer relay nor the central relay can decrypt the
 traffic or impersonate a node.
 
-## Documentation
-
-- [The tunn.sh guide](docs/guide.md) — complete walkthrough from first room to
-  daily use:
-  - [Create a room and add a node](docs/guide.md#1-create-a-room-and-add-a-node)
-  - [Choose how to connect](docs/guide.md#2-choose-how-to-connect)
-  - [Use the SSH tools you already know](docs/guide.md#3-use-the-ssh-tools-you-already-know)
-  - [Open remote web apps in your browser](docs/guide.md#4-open-remote-web-apps-in-your-browser)
-  - [Access from a phone or Mac](docs/guide.md#5-access-from-a-phone-or-mac)
-  - [Run in containers and cloud sandboxes](docs/guide.md#6-run-in-containers-and-cloud-sandboxes)
-  - [Use tunn.sh with coding agents](docs/guide.md#7-use-tunnsh-with-coding-agents)
-  - [Manage access](docs/guide.md#8-manage-access)
-  - [Troubleshoot in this order](docs/guide.md#troubleshoot-in-this-order)
-
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
