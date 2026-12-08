@@ -84,9 +84,15 @@ func TestHangupDuringLaunchKillsCommand(t *testing.T) {
 			continue // killed before it could start, or never launched: no leak
 		}
 		// A hung-up command dies at once; give the signal a moment to land.
-		t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+		exited := false
+		t.Cleanup(func() {
+			if !exited {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+		})
 		eventually(t, 2*time.Second, "command to exit after hangup", func() bool {
 			return syscall.Kill(pid, 0) != nil
 		})
+		exited = true
 	}
 }
