@@ -207,8 +207,8 @@ variables to wire `tunn` cleanly into a container image or startup hook:
 
 ## 7. Use tunn.sh with coding agents
 
-`connect` and dialer sync install the agent skill automatically, or you can
-install or refresh it anytime with:
+`install` and `connect` offer to install the agent skill (and keep it synced),
+or you can install or refresh it standalone anytime with:
 
 ```sh
 ssh tunn.sh skill | sh

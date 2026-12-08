@@ -590,7 +590,8 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "The <name>.tunn target needs the ssh config block once: install it with")
 	fmt.Fprintln(w, "`"+c+" install | sh` (`connect` installs it on a node). Coding agents read")
-	fmt.Fprintln(w, "the room's agent skill, installed with `"+c+" skill | sh` (`connect` too).")
+	fmt.Fprintln(w, "the room's agent skill, included in `install` and `connect` (or standalone")
+	fmt.Fprintln(w, "with `"+c+" skill | sh`).")
 	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")
 	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key to bound it.")
 }
