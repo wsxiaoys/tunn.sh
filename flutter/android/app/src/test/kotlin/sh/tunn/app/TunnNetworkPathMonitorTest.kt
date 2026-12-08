@@ -194,4 +194,50 @@ class TunnNetworkPathMonitorTest {
         assertTrue(emitted[0].contains("CELLULAR"))
         assertTrue(emitted[0].contains("rmnet_data0"))
     }
+
+    @Test
+    fun staleOnLostForPreviousNetworkDoesNotClobberNewNetwork() {
+        val scheduler = FakeScheduler()
+        val emitted = mutableListOf<String>()
+        val tracker = NetworkPathTracker(
+            debounceMs = 75L,
+            scheduler = scheduler,
+            onEmit = { emitted.add(it) },
+        )
+
+        tracker.onAvailable(100L)
+        tracker.onCapabilitiesChanged(100L, setOf("WIFI", "INTERNET"))
+        tracker.onLinkPropertiesChanged(100L, "wlan0", listOf("192.168.1.2/24"), emptyList())
+        scheduler.flush()
+
+        tracker.onAvailable(200L)
+        tracker.onCapabilitiesChanged(200L, setOf("CELLULAR", "INTERNET"))
+        tracker.onLinkPropertiesChanged(200L, "rmnet_data0", listOf("100.64.0.9/32"), emptyList())
+        // Stale onLost for previous network 100 must be ignored.
+        tracker.onLost(100L)
+        scheduler.flush()
+
+        assertEquals(1, emitted.size)
+        assertTrue(emitted[0].contains("net=200"))
+    }
+
+    @Test
+    fun coldStartOfflineEmitsFirstOnlineTransition() {
+        val scheduler = FakeScheduler()
+        val emitted = mutableListOf<String>()
+        val tracker = NetworkPathTracker(
+            debounceMs = 75L,
+            scheduler = scheduler,
+            onEmit = { emitted.add(it) },
+        )
+
+        tracker.markInitiallyOffline()
+        tracker.onAvailable(300L)
+        tracker.onCapabilitiesChanged(300L, setOf("WIFI", "INTERNET"))
+        tracker.onLinkPropertiesChanged(300L, "wlan0", listOf("192.168.1.2/24"), emptyList())
+        scheduler.flush()
+
+        assertEquals(1, emitted.size)
+        assertTrue(emitted[0].contains("net=300"))
+    }
 }

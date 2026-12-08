@@ -131,6 +131,14 @@ class NetworkPathTracker(
     }
 
     @Synchronized
+    fun markInitiallyOffline() {
+        if (!initialized) {
+            initialized = true
+            lastFingerprint = LOST_FINGERPRINT
+        }
+    }
+
+    @Synchronized
     fun reset() {
         scheduler.cancelAll()
         currentHandle = null
@@ -201,6 +209,7 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
     private val scheduler = MainHandlerScheduler(mainHandler)
     private var eventChannel: EventChannel? = null
     private var eventSink: EventChannel.EventSink? = null
+    @Volatile
     private var callback: ConnectivityManager.NetworkCallback? = null
 
     private val tracker = NetworkPathTracker(
@@ -238,6 +247,7 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (callback !== this) return
                 tracker.onAvailable(network.networkHandle)
             }
 
@@ -245,6 +255,7 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
+                if (callback !== this) return
                 tracker.onCapabilitiesChanged(
                     network.networkHandle,
                     extractCapabilities(networkCapabilities),
@@ -255,6 +266,7 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
                 network: Network,
                 linkProperties: LinkProperties,
             ) {
+                if (callback !== this) return
                 tracker.onLinkPropertiesChanged(
                     networkHandle = network.networkHandle,
                     interfaceName = linkProperties.interfaceName ?: "",
@@ -268,13 +280,17 @@ class TunnNetworkPathMonitor(context: Context) : EventChannel.StreamHandler {
             }
 
             override fun onLost(network: Network) {
+                if (callback !== this) return
                 tracker.onLost(network.networkHandle)
             }
         }
 
         try {
-            cm.registerDefaultNetworkCallback(cb)
             callback = cb
+            cm.registerDefaultNetworkCallback(cb)
+            if (cm.activeNetwork == null) {
+                tracker.markInitiallyOffline()
+            }
         } catch (_: SecurityException) {
             // Missing ACCESS_NETWORK_STATE; keep stream silent rather than crashing.
             callback = null

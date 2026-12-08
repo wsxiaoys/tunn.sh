@@ -27,13 +27,11 @@ final class TunnNetworkPathMonitor: NSObject, FlutterStreamHandler {
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     stopMonitor()
     eventSink = events
-    queue.async { [weak self] in
-      self?.lastFingerprint = nil
-    }
 
     let pathMonitor = NWPathMonitor()
-    pathMonitor.pathUpdateHandler = { [weak self] path in
-      self?.handlePathUpdate(path)
+    pathMonitor.pathUpdateHandler = { [weak self, weak pathMonitor] path in
+      guard let self, let pathMonitor, self.monitor === pathMonitor else { return }
+      self.handlePathUpdate(path)
     }
     monitor = pathMonitor
     pathMonitor.start(queue: queue)

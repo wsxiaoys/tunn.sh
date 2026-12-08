@@ -11,6 +11,11 @@ import (
 	"tunn.sh/internal/stun"
 )
 
+// maxRetiredUDP caps how many retired transports may accumulate on one live
+// QUIC connection before tryActiveMigrate defers to normal redial fallback,
+// bounding open UDP FDs across pathological rapid-roam loops.
+const maxRetiredUDP = 16
+
 // retiredUDP holds a QUIC transport + UDP socket whose close is deferred until
 // the live QUIC connection that still references it closes (or the runner tears
 // down all UDP state). In quic-go, calling Transport.Close on any transport
@@ -179,6 +184,14 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 	}
 	defer r.raceMu.Unlock()
 
+	r.udpMu.RLock()
+	retiredCount := len(r.retired)
+	r.udpMu.RUnlock()
+	if retiredCount >= maxRetiredUDP {
+		r.dbg("resume: active migrate skipped (retired=%d >= %d)", retiredCount, maxRetiredUDP)
+		return false
+	}
+
 	// Re-check under raceMu in case redial or an upgrade just changed the path.
 	if r.currentTier() != pathDirect {
 		return false
@@ -211,7 +224,11 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 	}
 
 	pctx, pcancel := context.WithTimeout(ctx, r.activeMigrateTimeout())
+	// Abort the probe immediately if qconn dies mid-probe so raceMu is not
+	// held for the remainder of ActiveMigrateTimeout while redial waits.
+	stopCancel := context.AfterFunc(qconn.Context(), pcancel)
 	err = path.Probe(pctx)
+	stopCancel()
 	pcancel()
 	if err != nil {
 		r.dbg("resume: active migrate probe failed: %v", err)
