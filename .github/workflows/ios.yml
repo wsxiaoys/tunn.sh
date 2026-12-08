@@ -1,0 +1,133 @@
+name: ios-testflight
+
+# Manual-only iOS release: archive the Flutter app, export an App Store .ipa,
+# and upload it to TestFlight. Never triggered on push — TestFlight limits
+# shareable builds and notifies internal testers on every upload.
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Build number override (default: git rev-list --count HEAD)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# Serialize manual dispatches so two runs cannot race on the same commit-count
+# build number.
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  ios-testflight:
+    name: archive + upload to TestFlight
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      # Full history is required because scripts/release-ios.sh derives the
+      # default build number from `git rev-list --count HEAD`.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: build the iOS dial engine
+        run: make dial-lib-ios
+
+      # Headless macOS runners have no signed-in Xcode account and no GUI for
+      # keychain prompts. Importing the Apple Distribution cert with `-A -t cert`
+      # alongside the WWDR G3 intermediate and setting the key partition list
+      # lets `codesign` sign without blocking on a dialog.
+      - name: import Apple Distribution certificate into temporary keychain
+        shell: bash
+        env:
+          IOS_DIST_P12_BASE64: ${{ secrets.IOS_DIST_P12_BASE64 }}
+          IOS_DIST_P12_PASS: ${{ secrets.IOS_DIST_P12_PASS }}
+        run: |
+          set -euo pipefail
+          : "${IOS_DIST_P12_BASE64:?IOS_DIST_P12_BASE64 secret is not set}"
+          : "${IOS_DIST_P12_PASS:?IOS_DIST_P12_PASS secret is not set}"
+
+          printf '%s' "$IOS_DIST_P12_BASE64" | base64 -d > "$RUNNER_TEMP/dist.p12"
+          curl -sSL -o "$RUNNER_TEMP/wwdr.cer" \
+            https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+
+          KC_PASS=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+          echo "::add-mask::$KC_PASS"
+
+          security create-keychain -p "$KC_PASS" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KC_PASS" build.keychain
+          security set-keychain-settings -lut 21600 build.keychain
+          security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
+          security import "$RUNNER_TEMP/dist.p12" -k build.keychain -P "$IOS_DIST_P12_PASS" -A -t cert -f pkcs12
+          security import "$RUNNER_TEMP/wwdr.cer" -k build.keychain -A -t cert
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" build.keychain
+
+          echo "KEYCHAIN_NAME=build.keychain" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PASS=$KC_PASS" >> "$GITHUB_ENV"
+
+      # Pass the App Store Connect API key strictly as a file path on disk;
+      # never inline or echo its contents.
+      - name: write the App Store Connect key
+        shell: bash
+        env:
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          : "${ASC_KEY_P8_BASE64:?ASC_KEY_P8_BASE64 secret is not set}"
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 -d > "$RUNNER_TEMP/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey.p8"
+          echo "TUNN_ASC_KEY_FILE=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+
+      # Put /usr/bin ahead on PATH to avoid the Homebrew rsync incompatibility
+      # with Xcode's IPA copy step (documented in scripts/release-ios.sh).
+      # Setting TUNN_IOS_PROFILE_NAME forces the manual-signing path required
+      # on an account-less runner.
+      - name: build, export and upload to TestFlight
+        shell: bash
+        env:
+          TUNN_ASC_KEY_FILE: ${{ runner.temp }}/AuthKey.p8
+          TUNN_ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          TUNN_ASC_KEY_ISSUER: ${{ secrets.ASC_KEY_ISSUER }}
+          TUNN_IOS_APP_ID: ${{ secrets.IOS_APP_ID }}
+          TUNN_IOS_PROFILE_NAME: ${{ secrets.IOS_PROFILE_NAME }}
+          TUNN_IOS_NSE_PROFILE_NAME: ${{ secrets.IOS_NSE_PROFILE_NAME }}
+          TUNN_IOS_LA_PROFILE_NAME: ${{ secrets.IOS_LA_PROFILE_NAME }}
+          TUNN_IOS_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          export PATH="/usr/bin:/usr/sbin:/bin:/sbin:$PATH"
+          make release-ios 2>&1 | tee "$RUNNER_TEMP/release-ios.log"
+
+      # scripts/release-ios.sh no-ops and exits 0 when any TUNN_ASC_* var is
+      # unset, so require its upload-confirmation line rather than trusting
+      # exit status alone.
+      - name: assert the upload happened
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/release-ios.log"
+          if ! grep -Eq '^release-ios: uploaded .+ \(.+\) to App Store Connect; it shows as \*Processing\* in TestFlight first\.$' "$log"; then
+            echo "::error::release-ios did not report a completed TestFlight upload"
+            tail -n 40 "$log" || true
+            exit 1
+          fi
+
+      - name: delete the temporary keychain
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "${KEYCHAIN_NAME:-build.keychain}" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/wwdr.cer"
