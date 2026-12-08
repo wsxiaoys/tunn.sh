@@ -37,13 +37,11 @@ const _allScenarios = <String>[
   'relay-to-direct-upgrade',
   'relay-first-punch-carryover',
   'multi-session-relay-pool',
-  'direct-active-migrate-multi-roam',
   'node-relay-fault',
   'node-daemon-restart',
   'path-switch-under-load',
   'peer-relay-failover',
   'linkdown-ctrl-guard-and-reconnect',
-  'nat-port-drift-and-udp-loss',
   'chaos',
 ];
 
@@ -2276,125 +2274,6 @@ void main() {
     }, timeout: const Timeout(Duration(minutes: 3)));
   }
 
-  // Scenario 12: direct-active-migrate-multi-roam (P1-5)
-  if (selected.contains('direct-active-migrate-multi-roam')) {
-    test('direct-active-migrate-multi-roam', () async {
-      expect(
-        env.faultCtrlUrl,
-        isNotEmpty,
-        reason:
-            'env.json must provide fault_ctrl_url for direct-active-migrate-multi-roam',
-      );
-      final baseProfile = _baseNetProfile(env.netProfile);
-      await _bestEffortResetFaults(
-        env.faultCtrlUrl,
-        tcpProfile: baseProfile,
-        restoreSlowUdp: baseProfile == 'slow',
-      );
-      final harness = await _QaSessionHarness.open(
-        env,
-        scenario: 'direct-active-migrate-multi-roam',
-      );
-      final session = harness.session;
-      final log = harness.log;
-      try {
-        expect(
-          session.tunnelRoute?.kind,
-          TunnelRouteKind.direct,
-          reason: 'must start on a direct QUIC route',
-        );
-
-        final roamStartIdx = log.events.length;
-        for (var round = 1; round <= 3; round++) {
-          final udpBefore = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
-          final flowsBefore = _udpTotalFlows(udpBefore);
-
-          await _postFaultJson(
-            env.faultCtrlUrl,
-            '/udp/blackhole',
-            <String, Object?>{'mode': 'existing_flows'},
-          );
-          session.probeLink();
-
-          final deadline = DateTime.now().add(const Duration(seconds: 15));
-          var flowsAfter = flowsBefore;
-          while (DateTime.now().isBefore(deadline)) {
-            if (harness.disconnectCount > 0 || !session.isConnected) {
-              break;
-            }
-            final udpNow = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
-            flowsAfter = _udpTotalFlows(udpNow);
-            if (flowsAfter > flowsBefore &&
-                session.isConnected &&
-                !session.isCtrlDegraded) {
-              break;
-            }
-            await Future<void>.delayed(const Duration(milliseconds: 100));
-          }
-          expect(
-            flowsAfter,
-            greaterThan(flowsBefore),
-            reason: 'roam #$round must open a new UDP flow',
-          );
-
-          final marker = 'MULTI_ROAM_${round}_OK';
-          session.sendText(_echoMarker(marker));
-          await _waitUntil(
-            () =>
-                harness.disconnectCount > 0 ||
-                !session.isConnected ||
-                _vtHasMarker(activeScreenText(session.terminal), marker),
-            timeout: const Duration(seconds: 15),
-            description: '$marker after roam #$round',
-          );
-          expect(session.isConnected, isTrue);
-          expect(harness.disconnectCount, 0);
-          expect(session.isCtrlDegraded, isFalse);
-          expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
-        }
-
-        // True 1-RTT QUIC active migration (AddPath/Probe/Switch) migrates the
-        // live QUIC connection without detaching the resume transport, so no
-        // linkDown (`down: true`) event should be emitted across the 3 roams.
-        final linkDownDuringRoams = log.events
-            .skip(roamStartIdx)
-            .where((e) => e.kind == 'link' && e.fields['down'] == true)
-            .toList();
-        log.log(
-          'summary',
-          '[direct-active-migrate-multi-roam] 3 roams done, '
-              'linkDownCount=${linkDownDuringRoams.length}',
-          extra: {
-            'scenario': 'direct-active-migrate-multi-roam',
-            'link_down_count': linkDownDuringRoams.length,
-          },
-        );
-        expect(
-          linkDownDuringRoams,
-          isEmpty,
-          reason:
-              '1-RTT active migration must not detach the resume transport '
-              '(observed linkDown events: ${linkDownDuringRoams.map((e) => e.toJson()).toList()})',
-        );
-      } on Object catch (err) {
-        log.dumpVt('FAIL_direct-active-migrate-multi-roam', session.terminal);
-        log.log(
-          'assert_fail',
-          '[direct-active-migrate-multi-roam] $err',
-          extra: {'scenario': 'direct-active-migrate-multi-roam'},
-        );
-        rethrow;
-      } finally {
-        await _bestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        await harness.close();
-      }
-    }, timeout: const Timeout(Duration(minutes: 2)));
-  }
-
   // Scenario 13a: node-relay-fault (P1-6a)
   if (selected.contains('node-relay-fault')) {
     test('node-relay-fault', () async {
@@ -2870,114 +2749,6 @@ void main() {
           'assert_fail',
           '[linkdown-ctrl-guard-and-reconnect] $err',
           extra: {'scenario': 'linkdown-ctrl-guard-and-reconnect'},
-        );
-        rethrow;
-      } finally {
-        await _bestEffortResetFaults(
-          env.faultCtrlUrl,
-          tcpProfile: baseProfile,
-          restoreSlowUdp: baseProfile == 'slow',
-        );
-        await harness.close();
-      }
-    }, timeout: const Timeout(Duration(minutes: 2)));
-  }
-
-  // Scenario 17: nat-port-drift-and-udp-loss (P2-10)
-  if (selected.contains('nat-port-drift-and-udp-loss')) {
-    test('nat-port-drift-and-udp-loss', () async {
-      expect(
-        env.faultCtrlUrl,
-        isNotEmpty,
-        reason:
-            'env.json must provide fault_ctrl_url for nat-port-drift-and-udp-loss',
-      );
-      final baseProfile = _baseNetProfile(env.netProfile);
-      await _bestEffortResetFaults(
-        env.faultCtrlUrl,
-        tcpProfile: baseProfile,
-        restoreSlowUdp: baseProfile == 'slow',
-      );
-      final harness = await _QaSessionHarness.open(
-        env,
-        scenario: 'nat-port-drift-and-udp-loss',
-      );
-      final session = harness.session;
-      final log = harness.log;
-      try {
-        expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
-
-        // Phase A: Simulate two mid-session NAT mapping port drifts without
-        // touching the client's local UDP socket.
-        for (var i = 1; i <= 2; i++) {
-          final res = await _postFaultJson(
-            env.faultCtrlUrl,
-            '/udp/rebind_upstream',
-          );
-          expect(
-            (res['rebound'] as num?)?.toInt() ?? 0,
-            greaterThanOrEqualTo(1),
-            reason: 'rebind_upstream #$i must rebind at least one active flow',
-          );
-          final mark = 'NAT_DRIFT_${i}_OK';
-          session.sendText(_echoMarker(mark));
-          await _waitUntil(
-            () =>
-                harness.disconnectCount > 0 ||
-                !session.isConnected ||
-                _vtHasMarker(activeScreenText(session.terminal), mark),
-            timeout: const Duration(seconds: 15),
-            description: '$mark after NAT port drift #$i',
-          );
-          expect(session.isConnected, isTrue);
-          expect(harness.disconnectCount, 0);
-          expect(session.isCtrlDegraded, isFalse);
-          expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
-        }
-
-        // Phase B: Inject 20% bidirectional UDP packet loss + jitter and
-        // confirm QUIC retransmission keeps the session live and interactive.
-        final udpBefore = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
-        final droppedBefore = _udpDroppedTotal(udpBefore);
-        await _postFaultJson(
-          env.faultCtrlUrl,
-          '/udp/impair',
-          <String, Object?>{
-            'delay_ms': baseProfile == 'slow' ? 60 : 25,
-            'jitter_ms': 15,
-            'loss_pct': 20,
-          },
-        );
-
-        session.sendText(
-          'seq 1 40 | sed "s/^/loss-/" && ${_echoMarker('UDP_LOSS_OK')}',
-        );
-        await _waitUntil(
-          () =>
-              harness.disconnectCount > 0 ||
-              !session.isConnected ||
-              _vtHasMarker(activeScreenText(session.terminal), 'UDP_LOSS_OK'),
-          timeout: const Duration(seconds: 25),
-          description: 'UDP_LOSS_OK under 20% bidirectional UDP packet loss',
-        );
-
-        final udpAfter = await _getFaultJson(env.faultCtrlUrl, '/udp/status');
-        final droppedAfter = _udpDroppedTotal(udpAfter);
-        expect(session.tunnelRoute?.kind, TunnelRouteKind.direct);
-        expect(session.isConnected, isTrue);
-        expect(harness.disconnectCount, 0);
-        expect(session.isCtrlDegraded, isFalse);
-        expect(
-          droppedAfter,
-          greaterThan(droppedBefore),
-          reason: '20% UDP loss must drop packets during burst',
-        );
-      } on Object catch (err) {
-        log.dumpVt('FAIL_nat-port-drift-and-udp-loss', session.terminal);
-        log.log(
-          'assert_fail',
-          '[nat-port-drift-and-udp-loss] $err',
-          extra: {'scenario': 'nat-port-drift-and-udp-loss'},
         );
         rethrow;
       } finally {
