@@ -179,13 +179,18 @@ func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
 		defer ticker.Stop()
 		timer := time.NewTimer(50 * testSweepInterval)
 		defer timer.Stop()
-		for !revoked.Load() {
+	waitSweep:
+		for {
 			select {
 			case <-ticker.C:
+				if revoked.Load() {
+					break waitSweep
+				}
 			case <-timer.C:
 				if !revoked.Load() {
 					t.Fatalf("the revoked session outlived %v of sweeps", time.Since(start))
 				}
+				break waitSweep
 			}
 		}
 	}

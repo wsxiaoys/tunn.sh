@@ -132,15 +132,20 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 		defer ticker.Stop()
 		timer := time.NewTimer(20 * time.Second)
 		defer timer.Stop()
-		for !strings.Contains(log.String(), "retrying in") {
+	waitRetry:
+		for {
 			select {
 			case <-exited:
 				t.Fatalf("node exited instead of retrying the transient initial failure (err %v):\n%s", waitErr, log.String())
 			case <-ticker.C:
+				if strings.Contains(log.String(), "retrying in") {
+					break waitRetry
+				}
 			case <-timer.C:
 				if !strings.Contains(log.String(), "retrying in") {
 					t.Fatalf("node never logged its initial-retry line:\n%s", log.String())
 				}
+				break waitRetry
 			}
 		}
 	}
