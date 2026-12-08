@@ -11,29 +11,28 @@ scope and phases, and is removed once shipped (git history keeps the record).
 
 ## Transport & NAT traversal candidates (2026-12-08)
 
-High-ROI techniques from Tailscale and NetBird not yet in `tunn.sh`, kept with
-concrete triggers (skipping items already shipped: single-socket
+High-ROI transport and NAT traversal improvements not yet in `tunn.sh`, kept
+with concrete triggers (skipping items already shipped: single-socket
 `quic.Transport` demux, relay-first + zero-drop `SwapTransport`, 0-RTT
 `earlyLink`, `natcache`/`peercache`, lateral peer-relay RTT dual-gate
 hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`):
 
-- **Dual-stack IPv4/IPv6 sockets + IPv6 STUN / Happy Eyeballs** (Tailscale
-  `magicsock` `pconn4`/`pconn6`): `internal/node/direct_stun.go` resolves STUN
-  with `"udp"` (single family). Separating IPv4 and IPv6 UDP sockets + STUN
-  lets CGNAT / mobile callers punch over globally routable IPv6 (stateful
-  firewall only, no NAT port remapping). *Trigger:* measured CGNAT / mobile
-  direct-rate gap where both ends have IPv6.
-- **Captive portal + NAT hairpinning detection** (Tailscale `netcheck`):
-  add a plaintext HTTP `:80` `GET /generate_204` handler to `internal/edgehttp`
-  echoing a challenge header (`X-Tunn-Challenge` → `X-Tunn-Response`, exempt
-  from `:80 → :443` force-HTTPS redirects) and probe it in `internal/netcheck`
-  with redirects disabled (`http.ErrUseLastResponse`) so hotel/airport Wi-Fi
-  walls surface an actionable sign-in hint + portal URL instead of opaque
-  TLS/WS timeouts (and resist spoofed `204` middleboxes). Separately, test NAT
-  hairpinning client-side by sending a small nonce from a temp UDP socket to
-  our own STUN `srflx` and caching `hairpin` in `natcache` so same-public-IP
-  dials skip futile WAN punches when AP isolation blocks LAN. *Trigger:*
-  public-Wi-Fi UX complaints or same-NAT hairpin blackholes.
+- **Dual-stack IPv4/IPv6 sockets + IPv6 STUN / Happy Eyeballs**:
+  `internal/node/direct_stun.go` resolves STUN with `"udp"` (single family).
+  Separating IPv4 and IPv6 UDP sockets + STUN lets CGNAT / mobile callers punch
+  over globally routable IPv6 (stateful firewall only, no NAT port remapping).
+  *Trigger:* measured CGNAT / mobile direct-rate gap where both ends have IPv6.
+- **Captive portal + NAT hairpinning detection**: add a plaintext HTTP `:80`
+  `GET /generate_204` handler to `internal/edgehttp` echoing a challenge header
+  (`X-Tunn-Challenge` → `X-Tunn-Response`, exempt from `:80 → :443` force-HTTPS
+  redirects) and probe it in `internal/netcheck` with redirects disabled
+  (`http.ErrUseLastResponse`) so hotel/airport Wi-Fi walls surface an actionable
+  sign-in hint + portal URL instead of opaque TLS/WS timeouts (and resist
+  spoofed `204` middleboxes). Separately, test NAT hairpinning client-side by
+  sending a small nonce from a temp UDP socket to our own STUN `srflx` and
+  caching `hairpin` in `natcache` so same-public-IP dials skip futile WAN
+  punches when AP isolation blocks LAN. *Trigger:* public-Wi-Fi UX complaints
+  or same-NAT hairpin blackholes.
 - **Native OS path monitors: Apple `NWPathMonitor` + Android
   `registerDefaultNetworkCallback`**: `connectivity_plus` collapses paths to
   coarse enums (`wifi`/`mobile`) and misses same-type roams (Wi-Fi A→B, VPN
@@ -67,16 +66,16 @@ hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`):
   mapped ports `(p1, p2)`, so spraying a small window around `p2 + Δ` is nearly
   free for linear NAT444 allocators. *Trigger:* telemetry showing frequent
   symmetric-caller → cone-node fallback to relay.
-- **Signed Room Manifest (lightweight Tailnet Lock / TKA)**: today the node's
-  QUIC cert is pinned to the host key learned over authenticated signaling, so
-  a compromised control plane could still MITM a first-time TOFU dial or inject
-  a rogue member key. Signing the room membership + node host-key manifest with
-  an admin SSH key and monotonic revision lets nodes and dialers verify offline
-  without trusting the central server. *Trigger:* security hardening milestone
-  or enterprise/self-host threat-model demand.
+- **Signed Room Manifest**: today the node's QUIC cert is pinned to the host
+  key learned over authenticated signaling, so a compromised control plane
+  could still MITM a first-time TOFU dial or inject a rogue member key. Signing
+  the room membership + node host-key manifest with an admin SSH key and
+  monotonic revision lets nodes and dialers verify offline without trusting the
+  central server. *Trigger:* security hardening milestone or
+  enterprise/self-host threat-model demand.
 
 **Consciously excluded from this layer** (so they are not re-derived):
-- **TUN / gVisor `netstack` / L3 routing / eBPF interception** — violates the
+- **TUN / userspace netstack / L3 routing / eBPF interception** — violates the
   zero-root, no-`/dev/net/tun`, single-static-binary contract.
 - **UPnP IGD / NAT-PMP / PCP port mapping** — low ROI: residential networks
   that fail STUN are overwhelmingly behind carrier CGNAT (where router port
@@ -89,12 +88,11 @@ hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`):
 - **Central relay QUIC:443 race** — central relay is a last-resort fallback
   behind direct + peer-relay; maintaining a separate server-side `443/udp`
   stack across L7 proxies/PaaS adds disproportionate ops cost.
-- **NetBird-style lazy connections** — solves $O(N^2)$ idle WireGuard mesh
-  keepalives; `tunn dial` is already on-demand.
-- **Custom WireGuard-style GSO/GRO `net/batching`** — handing the raw
-  `*net.UDPConn` straight to `quic.Transport` already inherits `quic-go`'s
-  offloads.
-- **External post-quantum daemon (Rosenpass)** — unnecessary because Go 1.24+
+- **Lazy peer-mesh connections** — solves $O(N^2)$ idle mesh keepalives;
+  `tunn dial` is already on-demand.
+- **Custom UDP GSO/GRO batching** — handing the raw `*net.UDPConn` straight to
+  `quic.Transport` already inherits `quic-go`'s offloads.
+- **External post-quantum key-exchange daemon** — unnecessary because Go 1.24+
   TLS 1.3 and OpenSSH 9.9+ already negotiate hybrid ML-KEM-768 + X25519
   natively.
 
@@ -115,8 +113,8 @@ interactive traffic, but `R` pays double TLS/QUIC CPU + receive-window memory
 and introduces split congestion control (bufferbloat on `R` when one leg stalls
 while the other pushes bulk data).
 
-**Shape (mirrors Tailscale Peer Relays `net/udprelay`, RFC 8926 Geneve).** Turn
-`R` into a stateless-crypto UDP packet forwarder that never terminates QUIC:
+**Shape (RFC 8926 Geneve).** Turn `R` into a stateless-crypto UDP packet
+forwarder that never terminates QUIC:
 
 - **Wire header (8 B fixed, `OptLen=0`).** Bytes `0..1` = `0x00 0x00`, bytes
   `2..3` = custom EtherType (control vs QUIC), bytes `4..6` = 24-bit `VNI`,
@@ -164,16 +162,61 @@ Related: `internal/node/direct_relay.go`, `internal/node/direct_quic.go`,
 
 ---
 
+## Ephemeral container / Pod node (`tunn expose`)
+
+Expose a running Docker container or Kubernetes Pod as a temporary room node
+(`tunn expose docker <container>` / `tunn expose k8s <pod>`) without rebuilding
+the image, installing `sshd`, or leaving keys inside the container.
+
+**Why `--shell` is not enough.** Today `tunn daemon --shell 'docker exec -it
+<c> sh'` only covers interactive PTY logins: SSH `exec` ignores `--shell` and
+runs on the host (`internal/node/session.go`), `-L` / `*.tunn:<port>` dials the
+host's loopback (`internal/node/sshd.go`), SFTP serves the host filesystem
+(`internal/node/session_sftp.go`), `cwd` tracks the host CLI process, and the
+single-instance daemon lock + shared node key prevent exposing multiple
+containers concurrently.
+
+**Shape (host-side proxy, zero writes into the container):**
+
+- **Pluggable `innerServer` target backend.** Abstract shell/exec launching and
+  loopback dialing in `internal/node/sshd.go` + `session.go`:
+  - `shell` & `exec` bridge directly into `docker exec` / `kubectl exec`.
+  - `-L` / `*.tunn:<port>` forwards into the container network (Docker container
+    IP / Linux `nsenter -t <pid> -n`, or Kubernetes `port-forward` API), so even
+    air-gapped, read-only-rootfs, or `FROM scratch` containers can be reached
+    and previewed in `tunn web` / the mobile Browser.
+  - SFTP either disables cleanly or bridges via container rootfs / `tar` copy
+    when available, rather than leaking host files.
+- **Ephemeral node lifecycle.** Mint a short-lived Ed25519 key in memory using
+  the caller's existing device authority to enroll an ephemeral, isolated
+  (inbound-only, `--peer-relay=false`) node under an isolated temp state dir;
+  tear down and remove the node from the room automatically on exit or idle
+  timeout.
+- **Optional in-container fallback.** When no host Docker/`kubectl` access
+  exists (e.g. inside a cloud sandbox or CI job), replacing `node.go`'s external
+  `ssh` subprocess with native `golang.org/x/crypto/ssh` uplink dialing lets the
+  single static `tunn` binary join rooms inside minimal images that lack
+  `openssh-client`.
+
+**Trigger:** recurring debugging of running containers/Pods (especially slim,
+read-only, or air-gapped workloads) where rebuilding images or installing
+`openssh-client` is impractical.
+
+Related: `cmd/tunn/connect.go`, `internal/node/sshd.go`,
+`internal/node/session.go`, `internal/node/session_sftp.go`,
+`internal/node/node.go`.
+
+---
+
 ## Multi-edge placement & drain polish (Phase 4)
 
 - **Target-aware edge selection / Home Edge probing**: BGP anycast knows
   neither edge load nor which edge already holds the target node, so callers
   can land on an edge that has to inter-edge splice. Once running a larger
-  multi-region fleet, consider client-side latency probing with hysteresis
-  (Tailscale Home DERP pattern) or a placement policy that prefers the edge
-  holding the target, then the least-loaded edge in the caller's region.
-  *Trigger:* multi-region edge scale where inter-edge splice overhead becomes
-  measurable.
+  multi-region fleet, consider client-side latency probing with hysteresis or a
+  placement policy that prefers the edge holding the target, then the
+  least-loaded edge in the caller's region. *Trigger:* multi-region edge scale
+  where inter-edge splice overhead becomes measurable.
 - **Fail health checks at drain start**: during a busy deploy, a draining edge
   keeps receiving new connections from the LB until the drain finishes (up to
   8 s) and refuses them fast. Measure whether failing `/healthz` at drain start
@@ -219,10 +262,10 @@ compute ever needs first-class support, keep it scoped to a node-side
 
 Server-API muxers (`herdr-core` / `hc` and `rex`) already shipped in
 `internal/muxer`. The remaining open questions from the 2026-12-04 discussion —
-integrating ADE/ACP-first tools (Paseo, T3 Code, Orca) and having tunn.sh own a
-session supervisor/muxer itself — are dropped: tunn.sh stays focused on
-reach/resume, attaching to the host's muxer, and node-side agent metadata
-(`OSC 7501` + local transcripts).
+integrating ADE/ACP-first tools and having tunn.sh own a session
+supervisor/muxer itself — are dropped: tunn.sh stays focused on reach/resume,
+attaching to the host's muxer, and node-side agent metadata (`OSC 7501` + local
+transcripts).
 
 ### Tell a revoked caller why its session closed (node client) — dropped 2026-11-28
 
