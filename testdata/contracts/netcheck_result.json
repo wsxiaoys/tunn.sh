@@ -1,0 +1,138 @@
+{
+  "version": 1,
+  "contract": "netcheck_result",
+  "cases": [
+    {
+      "name": "full_healthy_cone",
+      "description": "Healthy cone NAT with STUN primary/secondary, local host candidate, and reachable relay edge",
+      "wire": {
+        "nat": "cone",
+        "stun_server": "tunn.sh:3478",
+        "stun_secondary": "stun.cloudflare.com:3478",
+        "stun_rtt_ms": 12,
+        "external": "198.51.100.42:54321",
+        "local": [
+          {
+            "type": "host",
+            "host": "192.0.2.10",
+            "port": 54321
+          }
+        ],
+        "relay": {
+          "host": "tunn.sh",
+          "rtt_ms": 18,
+          "region": "sjc"
+        }
+      }
+    },
+    {
+      "name": "port22_blocked_fallback443_with_notes",
+      "description": "Symmetric NAT with TCP :22 blocked, HTTPS :443 fallback reachable, and diagnostic note",
+      "wire": {
+        "nat": "symmetric",
+        "stun_server": "tunn.sh:3478",
+        "stun_secondary": "stun.cloudflare.com:3478",
+        "stun_rtt_ms": 24,
+        "external": "192.0.2.55:41000",
+        "relay": {
+          "host": "tunn.sh",
+          "region": "fra",
+          "error": "dial tcp 203.0.113.1:22: i/o timeout",
+          "fallback_443": true
+        },
+        "notes": [
+          "mapped address is not globally routable: 192.0.2.55:41000"
+        ]
+      }
+    },
+    {
+      "name": "degraded_unclassified_offline",
+      "description": "Unclassified network with unreachable relay and two diagnostic notes",
+      "wire": {
+        "nat": "",
+        "relay": {
+          "host": "tunn.sh",
+          "error": "dial tcp: network is unreachable"
+        },
+        "notes": [
+          "udp socket: operation not permitted",
+          "stun: context deadline exceeded"
+        ]
+      }
+    },
+    {
+      "name": "stun_disabled_and_zero_rtt",
+      "description": "STUN disabled and sub-millisecond (0ms omitted) local relay RTT",
+      "wire": {
+        "nat": "disabled",
+        "stun_server": "off",
+        "relay": {
+          "host": "127.0.0.1:2222",
+          "region": "local"
+        }
+      }
+    },
+    {
+      "name": "udp_blocked_min_positive_rtt",
+      "description": "UDP egress blocked with minimum positive 1ms relay RTT and no region",
+      "wire": {
+        "nat": "udp-blocked",
+        "stun_server": "tunn.sh:3478",
+        "relay": {
+          "host": "tunn.sh",
+          "rtt_ms": 1
+        }
+      }
+    }
+  ],
+  "edge_cases": [
+    {
+      "name": "bridge_error_object",
+      "description": "Bridge error envelope rejected by NetcheckResult.fromJson and tryParse",
+      "wire": {
+        "error": "the tunn dial bridge is unavailable"
+      }
+    },
+    {
+      "name": "missing_relay_and_null_notes",
+      "description": "Explicit null external, relay, and notes fields degrade to safe defaults",
+      "wire": {
+        "external": null,
+        "nat": "unknown",
+        "notes": null,
+        "relay": null
+      }
+    },
+    {
+      "name": "zero_rtt_and_wrong_types",
+      "description": "Zero rtt_ms parses as null Duration and wrong-typed external, region, and notes entries fall back safely without TypeError",
+      "wire": {
+        "external": 123,
+        "nat": "cone",
+        "notes": [
+          "ok",
+          42,
+          null
+        ],
+        "relay": {
+          "host": "tunn.sh",
+          "region": 99,
+          "rtt_ms": 0
+        }
+      }
+    },
+    {
+      "name": "future_unknown_nat_and_ipv6_external",
+      "description": "Forward-compatible unknown NAT string, IPv6 bracketed external endpoint, and fractional rtt_ms rounded to nearest ms",
+      "wire": {
+        "external": "[2001:db8::1]:44321",
+        "nat": "carrier-grade-nat",
+        "relay": {
+          "host": "tunn.sh",
+          "region": "nrt",
+          "rtt_ms": 25.6
+        }
+      }
+    }
+  ]
+}

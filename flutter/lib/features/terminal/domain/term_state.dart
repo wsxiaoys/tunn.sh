@@ -196,7 +196,7 @@ class TermState {
   /// empty on plain shells or older nodes that omit `harnesses`.
   final List<TermHarness> harnesses;
 
-  factory TermState.fromJson(Map<String, dynamic> json) {
+  factory TermState.fromJson(Map<String, Object?> json) {
     final cwd = json['cwd'];
     final stats = json['stats'];
     final muxer = json['muxer'];
@@ -204,7 +204,9 @@ class TermState {
     final harnesses = json['harnesses'];
     return TermState(
       cwd: cwd is String ? cwd : '',
-      stats: stats is Map<String, dynamic> ? NodeStats.fromJson(stats) : null,
+      stats: stats is Map
+          ? NodeStats.fromJson(stats.cast<String, Object?>())
+          : null,
       muxer: muxer is String ? muxer : '',
       tabs: tabs is List
           ? List.unmodifiable(tabs.map(TerminalTab.fromJson).nonNulls)

@@ -63,15 +63,23 @@ class RoomInfo {
     if (room is! String || room.isEmpty) {
       throw const FormatException('room info: missing "room"');
     }
-    final nodes = (json['nodes'] as List? ?? const [])
-        .whereType<Map<Object?, Object?>>()
-        .map((node) => RoomNode.fromJson(node.cast<String, Object?>()))
-        .toList(growable: false);
+    final rawNodes = json['nodes'];
+    if (rawNodes != null && rawNodes is! List) {
+      throw const FormatException('room info: "nodes" must be a list');
+    }
+    final nodes = rawNodes is List
+        ? rawNodes
+              .whereType<Map<Object?, Object?>>()
+              .map((node) => RoomNode.fromJson(node.cast<String, Object?>()))
+              .toList(growable: false)
+        : const <RoomNode>[];
+    final self = json['self'];
+    final relayHostKey = json['relay_host_key'];
     return RoomInfo(
       room: room,
-      self: json['self'] as String? ?? '',
+      self: self is String ? self : '',
       nodes: nodes,
-      relayHostKey: (json['relay_host_key'] as String? ?? '').trim(),
+      relayHostKey: relayHostKey is String ? relayHostKey.trim() : '',
     );
   }
 
@@ -327,13 +335,18 @@ class RoomNode {
   final bool hasVerifiedAgentsSnapshot;
 
   factory RoomNode.fromJson(Map<String, Object?> json) {
+    final name = json['name'];
+    final platform = json['platform'];
+    final note = json['note'];
+    final hostKey = json['host_key'];
+    final shell = json['shell'];
     return RoomNode(
-      name: json['name'] as String? ?? '',
-      online: json['online'] as bool? ?? false,
-      platform: json['platform'] as String? ?? '',
-      note: json['note'] as String? ?? '',
-      hostKey: json['host_key'] as String? ?? '',
-      shell: json['shell'] as String? ?? '',
+      name: name is String ? name : '',
+      online: json['online'] == true,
+      platform: platform is String ? platform : '',
+      note: note is String ? note : '',
+      hostKey: hostKey is String ? hostKey : '',
+      shell: shell is String ? shell : '',
       agentsBlob: RoomAgentsBlob.fromJson(json['blob']),
     );
   }

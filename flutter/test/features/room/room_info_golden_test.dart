@@ -4,72 +4,234 @@ import 'dart:io';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+Map<String, Map<String, Object?>> _indexVectors(Object? rawList) {
+  final list = rawList! as List<Object?>;
+  final out = <String, Map<String, Object?>>{};
+  for (final item in list) {
+    final map = (item! as Map<Object?, Object?>).cast<String, Object?>();
+    final name = map['name']! as String;
+    if (out.containsKey(name)) {
+      throw StateError('duplicate vector "$name"');
+    }
+    out[name] = (map['wire']! as Map<Object?, Object?>).cast<String, Object?>();
+  }
+  return out;
+}
+
 void main() {
-  final fixtureFile = File('../internal/proto/testdata/room_info.json');
+  final doc =
+      (jsonDecode(
+                File('../testdata/contracts/room_info.json').readAsStringSync(),
+              )
+              as Map<Object?, Object?>)
+          .cast<String, Object?>();
+  final cases = _indexVectors(doc['cases']);
+  final edgeCases = _indexVectors(doc['edge_cases']);
 
-  test('RoomInfo.fromJson decodes golden fixture (room_info.json)', () {
-    final raw = fixtureFile.readAsStringSync();
-    final json = jsonDecode(raw) as Map<String, Object?>;
-    final info = RoomInfo.fromJson(json);
+  const expectedWsHostKey =
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X';
+  const expectedDevFingerprint =
+      'SHA256:Z0AReG1azeB9NlpmfJRnotTPyLgtcHd7F1I/AiXjOns';
+  const expectedRelayHostKey =
+      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIuwThwbg93fMR9bzd98UO3jwIAvR+x5bioTHPQSmNnz';
 
-    expect(info.room, 'calm-otter-42');
-    expect(info.self, 'dev');
-    expect(info.relayHostKey, isEmpty);
-    expect(info.nodes, hasLength(2));
-
-    final n0 = info.nodes[0];
-    expect(n0.name, 'workstation-a');
-    expect(n0.online, isTrue);
-    expect(n0.platform, 'linux/amd64');
-    expect(n0.note, 'primary dev box');
-    expect(
-      n0.hostKey,
-      'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
-    );
-    expect(n0.shell, 'herdr');
-    expect(n0.agents, isEmpty);
-    expect(n0.agentsBlob, isNotNull);
-    expect(n0.agentsBlob!.ct, 'dGVzdC1jaXBoZXJ0ZXh0');
-    expect(n0.agentsBlob!.sig, 'dGVzdC1zaWduYXR1cmU=');
-    expect(n0.agentsBlob!.keys, {
-      'SHA256:testfingerprint0000000000000000000000000000':
-          'dGVzdC1zZWFsZWQtZGVr',
+  group('room_info.json contract vectors', () {
+    test('envelope metadata and case inventory match expected vectors', () {
+      expect(doc['version'], 1);
+      expect(doc['contract'], 'room_info');
+      expect(cases.keys.toList(), const [
+        'full_online_and_offline_nodes',
+        'empty_nodes_list',
+        'online_node_with_empty_blob_keys',
+        'minimal_room_empty_self',
+      ]);
+      expect(edgeCases.keys.toList(), const [
+        'null_nodes_and_cached_relay_host_key',
+        'malformed_blob_and_legacy_agents_ignored',
+        'watch_error_envelope',
+        'missing_room_field',
+      ]);
     });
 
-    final n1 = info.nodes[1];
-    expect(n1.name, 'build-box');
-    expect(n1.online, isFalse);
-    expect(n1.platform, isEmpty);
-    expect(n1.note, isEmpty);
-    expect(n1.hostKey, isEmpty);
-    expect(n1.shell, isEmpty);
-    expect(n1.agents, isEmpty);
-    expect(n1.agentsBlob, isNull);
+    test('full_online_and_offline_nodes', () {
+      final wire = cases['full_online_and_offline_nodes']!;
+      final info = RoomInfo.fromJson(wire);
+      final viaTryParse = RoomInfo.tryParse(jsonEncode(wire));
+      expect(viaTryParse, isNotNull);
 
-    // Verify toJson() -> RoomInfo.fromJson round-trip preserves cached fields
-    // and intentionally omits live-only agents/blob.
-    final roundTripped = RoomInfo.fromJson(info.toJson());
-    expect(roundTripped.room, info.room);
-    expect(roundTripped.self, info.self);
-    expect(roundTripped.relayHostKey, info.relayHostKey);
-    expect(roundTripped.nodes, hasLength(2));
+      for (final parsed in [info, viaTryParse!]) {
+        expect(parsed.room, 'calm-otter-42');
+        expect(parsed.self, 'dev');
+        expect(parsed.relayHostKey, isEmpty);
+        expect(parsed.nodes, hasLength(3));
 
-    expect(roundTripped.nodes[0].name, n0.name);
-    expect(roundTripped.nodes[0].online, n0.online);
-    expect(roundTripped.nodes[0].platform, n0.platform);
-    expect(roundTripped.nodes[0].note, n0.note);
-    expect(roundTripped.nodes[0].hostKey, n0.hostKey);
-    expect(roundTripped.nodes[0].shell, n0.shell);
-    expect(roundTripped.nodes[0].agents, isEmpty);
-    expect(roundTripped.nodes[0].agentsBlob, isNull);
+        final buildBox = parsed.nodes[0];
+        expect(buildBox.name, 'build-box');
+        expect(buildBox.online, isFalse);
+        expect(buildBox.platform, isEmpty);
+        expect(buildBox.note, isEmpty);
+        expect(buildBox.hostKey, isEmpty);
+        expect(buildBox.shell, isEmpty);
+        expect(buildBox.agents, isEmpty);
+        expect(buildBox.agentsBlob, isNull);
+        expect(buildBox.hasVerifiedAgentsSnapshot, isFalse);
 
-    expect(roundTripped.nodes[1].name, n1.name);
-    expect(roundTripped.nodes[1].online, n1.online);
-    expect(roundTripped.nodes[1].platform, n1.platform);
-    expect(roundTripped.nodes[1].note, n1.note);
-    expect(roundTripped.nodes[1].hostKey, n1.hostKey);
-    expect(roundTripped.nodes[1].shell, n1.shell);
-    expect(roundTripped.nodes[1].agents, isEmpty);
-    expect(roundTripped.nodes[1].agentsBlob, isNull);
+        final legacyBox = parsed.nodes[1];
+        expect(legacyBox.name, 'legacy-box');
+        expect(legacyBox.online, isTrue);
+        expect(legacyBox.platform, 'darwin/arm64');
+        expect(legacyBox.note, 'plain shell');
+        expect(legacyBox.hostKey, isEmpty);
+        expect(legacyBox.shell, isEmpty);
+        expect(legacyBox.agents, isEmpty);
+        expect(legacyBox.agentsBlob, isNull);
+        expect(legacyBox.hasVerifiedAgentsSnapshot, isFalse);
+
+        final ws = parsed.nodes[2];
+        expect(ws.name, 'workstation-a');
+        expect(ws.online, isTrue);
+        expect(ws.platform, 'linux/amd64');
+        expect(ws.note, 'primary dev box');
+        expect(ws.hostKey, expectedWsHostKey);
+        expect(ws.shell, 'herdr');
+        expect(ws.agents, isEmpty);
+        expect(ws.hasVerifiedAgentsSnapshot, isFalse);
+        expect(ws.agentsBlob, isNotNull);
+        expect(ws.agentsBlob!.ct, 'dGVzdC1jaXBoZXJ0ZXh0');
+        expect(ws.agentsBlob!.sig, 'dGVzdC1zaWduYXR1cmU=');
+        expect(ws.agentsBlob!.keys, {
+          expectedDevFingerprint: 'dGVzdC1zZWFsZWQtZGVr',
+        });
+      }
+
+      // Verify toJson() -> RoomInfo.fromJson round-trip preserves cached fields
+      // and intentionally omits live-only agents/blob.
+      final roundTripped = RoomInfo.fromJson(info.toJson());
+      expect(roundTripped.room, info.room);
+      expect(roundTripped.self, info.self);
+      expect(roundTripped.relayHostKey, info.relayHostKey);
+      expect(roundTripped.nodes, hasLength(3));
+      for (var i = 0; i < info.nodes.length; i++) {
+        expect(roundTripped.nodes[i].name, info.nodes[i].name);
+        expect(roundTripped.nodes[i].online, info.nodes[i].online);
+        expect(roundTripped.nodes[i].platform, info.nodes[i].platform);
+        expect(roundTripped.nodes[i].note, info.nodes[i].note);
+        expect(roundTripped.nodes[i].hostKey, info.nodes[i].hostKey);
+        expect(roundTripped.nodes[i].shell, info.nodes[i].shell);
+        expect(roundTripped.nodes[i].agents, isEmpty);
+        expect(roundTripped.nodes[i].agentsBlob, isNull);
+      }
+    });
+
+    test('empty_nodes_list', () {
+      final wire = cases['empty_nodes_list']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'dev');
+      expect(info.relayHostKey, isEmpty);
+      expect(info.nodes, isEmpty);
+
+      final roundTripped = RoomInfo.fromJson(info.toJson());
+      expect(roundTripped.room, 'calm-otter-42');
+      expect(roundTripped.self, 'dev');
+      expect(roundTripped.nodes, isEmpty);
+    });
+
+    test('online_node_with_empty_blob_keys', () {
+      final wire = cases['online_node_with_empty_blob_keys']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'dev');
+      expect(info.relayHostKey, isEmpty);
+      expect(info.nodes, hasLength(1));
+
+      final ws = info.nodes.single;
+      expect(ws.name, 'workstation-a');
+      expect(ws.online, isTrue);
+      expect(ws.platform, 'linux/amd64');
+      expect(ws.note, isEmpty);
+      expect(ws.hostKey, expectedWsHostKey);
+      expect(ws.shell, 'zellij attach -c tunn');
+      expect(ws.agents, isEmpty);
+      expect(ws.agentsBlob, isNotNull);
+      expect(ws.agentsBlob!.ct, 'dGVzdC1jaXBoZXJ0ZXh0');
+      expect(ws.agentsBlob!.sig, 'dGVzdC1zaWduYXR1cmU=');
+      expect(ws.agentsBlob!.keys, isEmpty);
+    });
+
+    test('minimal_room_empty_self', () {
+      final wire = cases['minimal_room_empty_self']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, isEmpty);
+      expect(info.relayHostKey, isEmpty);
+      expect(info.nodes, hasLength(1));
+
+      final edge = info.nodes.single;
+      expect(edge.name, 'edge-node');
+      expect(edge.online, isFalse);
+      expect(edge.platform, isEmpty);
+      expect(edge.note, 'standby edge');
+      expect(edge.hostKey, isEmpty);
+      expect(edge.shell, isEmpty);
+      expect(edge.agents, isEmpty);
+      expect(edge.agentsBlob, isNull);
+    });
+
+    test('edge: null_nodes_and_cached_relay_host_key', () {
+      final wire = edgeCases['null_nodes_and_cached_relay_host_key']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, 'dev');
+      expect(info.nodes, isEmpty);
+      expect(info.relayHostKey, expectedRelayHostKey);
+
+      final roundTripped = RoomInfo.fromJson(info.toJson());
+      expect(roundTripped.relayHostKey, expectedRelayHostKey);
+      expect(roundTripped.nodes, isEmpty);
+    });
+
+    test('edge: malformed_blob_and_legacy_agents_ignored', () {
+      final wire = edgeCases['malformed_blob_and_legacy_agents_ignored']!;
+      final info = RoomInfo.fromJson(wire);
+      expect(RoomInfo.tryParse(jsonEncode(wire)), isNotNull);
+
+      expect(info.room, 'calm-otter-42');
+      expect(info.self, isEmpty);
+      expect(info.relayHostKey, isEmpty);
+      expect(info.nodes, hasLength(2));
+
+      final n0 = info.nodes[0];
+      expect(n0.name, 'workstation-a');
+      expect(n0.online, isTrue);
+      expect(n0.platform, isEmpty);
+      expect(n0.note, 'legacy fields');
+      expect(n0.hostKey, isEmpty);
+      expect(n0.shell, isEmpty);
+      expect(n0.agents, isEmpty);
+      expect(n0.agentsBlob, isNull);
+
+      final n1 = info.nodes[1];
+      expect(n1.name, isEmpty);
+      expect(n1.online, isFalse);
+      expect(n1.platform, isEmpty);
+      expect(n1.note, isEmpty);
+      expect(n1.hostKey, isEmpty);
+      expect(n1.shell, isEmpty);
+      expect(n1.agents, isEmpty);
+      expect(n1.agentsBlob, isNull);
+    });
+
+    test('edge: watch_error_envelope', () {
+      final wire = edgeCases['watch_error_envelope']!;
+      expect(() => RoomInfo.fromJson(wire), throwsA(isA<FormatException>()));
+      expect(RoomInfo.tryParse(jsonEncode(wire)), isNull);
+    });
+
+    test('edge: missing_room_field', () {
+      final wire = edgeCases['missing_room_field']!;
+      expect(() => RoomInfo.fromJson(wire), throwsA(isA<FormatException>()));
+      expect(RoomInfo.tryParse(jsonEncode(wire)), isNull);
+    });
   });
 }

@@ -128,29 +128,43 @@ class PingResult {
     return null;
   }
 
-  /// Parses the JSON `tunn_ping` returns. Returns null on a malformed reply or
-  /// an error object; use [errorOf] to read the bridge's error message.
-  static PingResult? tryParse(String json) {
-    final decoded = _decode(json);
-    if (decoded is! Map || decoded['error'] != null) {
-      return null;
+  /// Parses one already-isolated JSON object. Throws [FormatException] when
+  /// the object is an error envelope or missing required fields (`target`,
+  /// `routes`); use [tryParse] for the tolerant string path.
+  factory PingResult.fromJson(Map<String, Object?> json) {
+    if (json['error'] != null) {
+      throw const FormatException('ping result: error object');
     }
-    final target = decoded['target'];
-    final routes = decoded['routes'];
+    final target = json['target'];
+    final routes = json['routes'];
     if (target is! String || routes is! List) {
-      return null;
+      throw const FormatException('ping result: missing target or routes');
     }
     return PingResult(
       target: target,
-      callerNat: _string(decoded['caller_nat']),
-      nodeNat: _string(decoded['node_nat']),
-      region: _string(decoded['region']),
+      callerNat: _string(json['caller_nat']),
+      nodeNat: _string(json['node_nat']),
+      region: _string(json['region']),
       routes: routes
           .map(PingRouteResult._fromJson)
           .whereType<PingRouteResult>()
           .toList(growable: false),
-      verdict: _string(decoded['verdict']),
+      verdict: _string(json['verdict']),
     );
+  }
+
+  /// Parses the JSON `tunn_ping` returns. Returns null on a malformed reply or
+  /// an error object; use [errorOf] to read the bridge's error message.
+  static PingResult? tryParse(String json) {
+    final decoded = _decode(json);
+    if (decoded is! Map) {
+      return null;
+    }
+    try {
+      return PingResult.fromJson(decoded.cast<String, Object?>());
+    } on FormatException {
+      return null;
+    }
   }
 
   /// The bridge's `{"error":"..."}` message, or null when [json] is not an
