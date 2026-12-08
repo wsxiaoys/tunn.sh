@@ -90,7 +90,7 @@ func TestSpliceCallerRevocation(t *testing.T) {
 	watcher := h.startLiveSSHAs(h.watchCfg, "tunnsrv")
 	admin := h.startLiveSSH()
 	fp := fingerprintOf(t, h.peerKey)
-	revoked := "ssh -J: revoked caller " + fp
+	revoked := `msg="ssh -J caller revoked" fp=` + fp
 
 	for _, c := range []struct{ session, tui string }{
 		{"tunnsrv", "tunnsrv-b"},
@@ -160,11 +160,11 @@ func TestSpliceCallerOutageKeepsSessions(t *testing.T) {
 		}
 	}
 	for i, l := range h.logs {
-		if !strings.Contains(l.String(), "ssh -J: re-check: ") || !strings.Contains(l.String(), "keeping ") {
+		if !strings.Contains(l.String(), `msg="ssh -J re-check failed"`) || !strings.Contains(l.String(), "kept=") {
 			t.Fatalf("edge %d logged no sweep that kept its sessions over the outage:\n%s", i, l)
 		}
 		t.Logf("edge %d: %d re-check(s) could not read the store and kept the sessions over %v of outage",
-			i, strings.Count(l.String(), "ssh -J: re-check: "), time.Since(down).Round(time.Millisecond))
+			i, strings.Count(l.String(), `msg="ssh -J re-check failed"`), time.Since(down).Round(time.Millisecond))
 	}
 
 	if err := h.mr.Restart(); err != nil {
@@ -179,7 +179,7 @@ func TestSpliceCallerOutageKeepsSessions(t *testing.T) {
 		}
 	}
 	for i, l := range h.logs {
-		if strings.Contains(l.String(), "revoked caller") {
+		if strings.Contains(l.String(), `msg="ssh -J caller revoked"`) {
 			t.Fatalf("edge %d closed a session over the outage:\n%s", i, l)
 		}
 	}

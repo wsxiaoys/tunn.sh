@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -148,12 +148,12 @@ func (d *redisDirectory) resyncPresence() {
 	if err != nil {
 		// The subscribe-time resync fails closed: from a lost subscription
 		// until a rebuild succeeds, the other edges' nodes read offline here.
-		log.Printf("mesh: redis: presence resync: %v (other edges' nodes read offline until the next resync)", err)
+		slog.Warn("mesh redis presence resync failed", "mode", "subscribe", "err", err)
 		d.clearPresence()
 		return
 	}
 	d.applyPresence(view, true)
-	log.Printf("mesh: presence: %d node(s) held by other edges", len(view))
+	slog.Info("mesh presence synced", "remote_nodes", len(view))
 }
 
 // runPresenceResync refreshes the presence view from the live leases every
@@ -183,7 +183,7 @@ func (d *redisDirectory) periodicResyncPresence() {
 	}
 	view, err := d.readPresence()
 	if err != nil {
-		log.Printf("mesh: redis: presence resync: %v (keeping the current view until the next resync)", err)
+		slog.Warn("mesh redis presence resync failed", "mode", "periodic", "err", err)
 		return
 	}
 	d.applyPresence(view, false)

@@ -134,7 +134,7 @@ func TestDrainIdleEdgeExitsAtOnce(t *testing.T) {
 	x := h.terminate(edgeA)
 	took := x.wait(t, idleExitBound)
 	t.Logf("idle edge exited %v after SIGTERM", took.Round(time.Millisecond))
-	if !strings.Contains(h.logs[edgeA].String(), "draining: 0 live stream(s) (0 local, 0 spliced out), 1 node(s); up to 8s") {
+	if !strings.Contains(h.logs[edgeA].String(), `msg="drain started" live_streams=0 local_streams=0 spliced_out=0 held_nodes=1 timeout=8s`) {
 		t.Fatalf("A did not log its drain:\n%s", h.logs[edgeA])
 	}
 	t.Logf("node reachable through B %v after A exited", h.reachableThroughB(x.sent.Add(took)).Round(time.Millisecond))
@@ -149,7 +149,7 @@ func TestDrainWaitsForLocalSession(t *testing.T) {
 	live := h.startLiveSSHAs(h.adminCfg, "tunnsrv")
 
 	x := h.terminate(edgeA)
-	waitLog(t, h.logs[edgeA], "draining: 1 live stream(s) (1 local, 0 spliced out), 1 node(s)", 5*time.Second)
+	waitLog(t, h.logs[edgeA], `msg="drain started" live_streams=1 local_streams=1 spliced_out=0 held_nodes=1`, 5*time.Second)
 	h.refusesNewWork(edgeA)
 	time.Sleep(time.Until(x.sent.Add(1500 * time.Millisecond)))
 	live.echo(t, "still-up")
@@ -177,7 +177,7 @@ func TestDrainHoldsSplicedOutSessionToBound(t *testing.T) {
 	live := h.startLiveSSHAs(h.adminCfg, "tunnsrv")
 
 	x := h.terminate(edgeA)
-	waitLog(t, h.logs[edgeA], "draining: 1 live stream(s) (0 local, 1 spliced out), 0 node(s)", 5*time.Second)
+	waitLog(t, h.logs[edgeA], `msg="drain started" live_streams=1 local_streams=0 spliced_out=1 held_nodes=0`, 5*time.Second)
 	h.refusesNewWork(edgeA)
 	for _, at := range []time.Duration{1500 * time.Millisecond, drainBound - 2*time.Second} {
 		time.Sleep(time.Until(x.sent.Add(at)))
@@ -190,7 +190,7 @@ func TestDrainHoldsSplicedOutSessionToBound(t *testing.T) {
 	if took < drainBound-500*time.Millisecond {
 		t.Fatalf("A exited %v after SIGTERM; want at the %v bound", took, drainBound)
 	}
-	if !strings.Contains(h.logs[edgeA].String(), "bound reached with 1 live stream(s)") {
+	if !strings.Contains(h.logs[edgeA].String(), `msg="drain timeout reached" timeout=8s live_streams=1`) {
 		t.Fatalf("A did not log the bound:\n%s", h.logs[edgeA])
 	}
 	if _, ok := live.ended(5 * time.Second); !ok {

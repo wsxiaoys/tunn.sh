@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"time"
 )
 
@@ -37,17 +37,16 @@ func (s *Server) drain(timeout time.Duration) {
 	start := time.Now()
 	s.stopAccepting()
 	live := s.Mesh.LiveStreams()
-	log.Printf("draining: %d live stream(s) (%d local, %d spliced out), %d node(s); up to %s",
-		live.Total(), live.Local, live.SplicedOut, s.Mesh.HeldNodes(), timeout)
+	slog.Info("drain started", "live_streams", live.Total(), "local_streams", live.Local, "spliced_out", live.SplicedOut, "held_nodes", s.Mesh.HeldNodes(), "timeout", timeout)
 	deadline := start.Add(timeout)
 	for live.Total() > 0 && time.Now().Before(deadline) {
 		time.Sleep(drainPoll)
 		live = s.Mesh.LiveStreams()
 	}
 	if n := live.Total(); n > 0 {
-		log.Printf("drain: %s bound reached with %d live stream(s): closing them", timeout, n)
+		slog.Warn("drain timeout reached", "timeout", timeout, "live_streams", n)
 	} else {
-		log.Printf("drain: no live stream after %s", time.Since(start).Round(time.Millisecond))
+		slog.Info("drain streams cleared", "duration", time.Since(start).Round(time.Millisecond))
 	}
 	s.closeAll()
 	release := time.Now().Add(leaseReleaseTimeout)
@@ -55,10 +54,10 @@ func (s *Server) drain(timeout time.Duration) {
 		time.Sleep(drainPoll)
 	}
 	if n := s.Mesh.HeldNodes(); n > 0 {
-		log.Printf("drain: %d node lease(s) not released; they expire by TTL", n)
+		slog.Warn("drain node leases remaining", "held_nodes", n)
 	}
 	s.stopBackground()
-	log.Printf("drained in %s", time.Since(start).Round(time.Millisecond))
+	slog.Info("drain completed", "duration", time.Since(start).Round(time.Millisecond))
 }
 
 // Close immediately stops accepting new connections, closes active listeners

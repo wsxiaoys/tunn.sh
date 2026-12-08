@@ -326,8 +326,8 @@ func (h *spliceHarness) nodeHostKey() string {
 // splices counts the splices A opened through the tap and the splice log
 // lines on both edges: the observable inter-edge hops.
 func (h *spliceHarness) splices() (tapStreams, logLines int) {
-	n := strings.Count(h.logs[edgeA].String(), "inter-edge: splice to edge") +
-		strings.Count(h.logs[edgeB].String(), "inter-edge: splice from edge")
+	n := strings.Count(h.logs[edgeA].String(), `msg="inter-edge splice out"`) +
+		strings.Count(h.logs[edgeB].String(), `msg="inter-edge splice in"`)
 	return h.tap.streams(), n
 }
 
@@ -881,9 +881,9 @@ func TestSpliceFailure(t *testing.T) {
 	lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeB], "edge_addr": h.edge[edgeB],
 		"epoch": "0", "kinds": []string{"ssh"}})
 	h.mr.Set("tunn:node:"+h.gpuKey, string(lease))
-	before := strings.Count(h.logs[edgeB].String(), "gpu: offline")
+	before := strings.Count(h.logs[edgeB].String(), "node=gpu result=offline")
 	offline("stale lease naming B")
-	if n := strings.Count(h.logs[edgeB].String(), "gpu: offline"); n != before+1 {
+	if n := strings.Count(h.logs[edgeB].String(), "node=gpu result=offline"); n != before+1 {
 		t.Fatalf("B answered offline %d times; want 1 (no retry)", n-before)
 	}
 
@@ -1031,7 +1031,7 @@ func TestSpliceAuthorization(t *testing.T) {
 	}
 
 	// The node saw one stream: the control.
-	if n := strings.Count(h.logs[edgeB].String(), "inter-edge: splice from edge probe-edge: ssh gpu: ok"); n != 1 {
+	if n := strings.Count(h.logs[edgeB].String(), `msg="inter-edge splice in" peer=probe-edge kind=ssh node=gpu result=ok`); n != 1 {
 		t.Fatalf("B accepted %d splices from the probe; want 1 (the control)", n)
 	}
 }

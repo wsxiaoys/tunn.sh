@@ -9,7 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -126,7 +126,47 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	}, nil
 }
 
+func newLogger(getenv func(string) string, w io.Writer) (*slog.Logger, error) {
+	if w == nil {
+		w = os.Stderr
+	}
+	rawLevel := strings.TrimSpace(getenv("TUNN_LOG_LEVEL"))
+	var level slog.Level
+	switch strings.ToLower(rawLevel) {
+	case "", "info":
+		level = slog.LevelInfo
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		return nil, fmt.Errorf("invalid TUNN_LOG_LEVEL %q (want debug, info, warn, or error)", rawLevel)
+	}
+
+	opts := &slog.HandlerOptions{Level: level}
+	rawFormat := strings.TrimSpace(getenv("TUNN_LOG_FORMAT"))
+	var handler slog.Handler
+	switch strings.ToLower(rawFormat) {
+	case "", "text":
+		handler = slog.NewTextHandler(w, opts)
+	case "json":
+		handler = slog.NewJSONHandler(w, opts)
+	default:
+		return nil, fmt.Errorf("invalid TUNN_LOG_FORMAT %q (want text or json)", rawFormat)
+	}
+	return slog.New(handler), nil
+}
+
 func main() {
+	logger, err := newLogger(os.Getenv, os.Stderr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tunn.sh: %v\n", err)
+		os.Exit(2)
+	}
+	slog.SetDefault(logger)
+
 	cfg, err := parseConfig(os.Args[1:], os.Getenv, os.Stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -135,7 +175,8 @@ func main() {
 		if errors.Is(err, errUsage) {
 			os.Exit(2)
 		}
-		log.Fatal(err)
+		slog.Error("invalid config", "err", err)
+		os.Exit(1)
 	}
 
 	// filepath.Dir("") is ".", so only make room for a key file we will write.
@@ -148,16 +189,18 @@ func main() {
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			log.Fatalf("mkdir: %v", err)
+			slog.Error("mkdir failed", "dir", d, "err", err)
+			os.Exit(1)
 		}
 	}
 
 	srv, err := server.New(cfg)
 	if err != nil {
-		log.Fatalf("startup: %v", err)
+		slog.Error("startup failed", "err", err)
+		os.Exit(1)
 	}
 	for _, w := range srv.Mesh.Store.Warnings() {
-		log.Printf("warning: %s", w)
+		slog.Warn("store warning", "warning", w)
 	}
 	// Never log the key itself when it came in inline.
 	hostKeyDesc := cfg.HostKeyPath
@@ -169,27 +212,36 @@ func main() {
 	if cfg.RedisURL != "" {
 		roomsDesc = "redis (TUNN_REDIS_URL)"
 	}
-	log.Printf("tunn.sh listening on %s (public %s)", cfg.Addr, cfg.Public)
-	if cfg.ClientsDir != "" {
-		log.Printf("  rooms: %s   key: %s   clients: %s", roomsDesc, hostKeyDesc, cfg.ClientsDir)
-	} else {
-		log.Printf("  rooms: %s   key: %s   client: %s", roomsDesc, hostKeyDesc, cfg.ClientPath)
+	attrs := []any{
+		"addr", cfg.Addr,
+		"public", cfg.Public,
+		"rooms", roomsDesc,
+		"key", hostKeyDesc,
+		"live", srv.Live,
+		"tui", srv.Public.SSH(),
 	}
-	log.Printf("  store, mesh, pairing: %s", srv.Live)
-	log.Printf("  tui: %s", srv.Public.SSH())
-	if srv.InterEdge != nil {
-		log.Printf("  inter-edge: %s", srv.EdgeAddr)
+	if cfg.ClientsDir != "" {
+		attrs = append(attrs, "clients", cfg.ClientsDir)
 	} else {
-		log.Printf("  inter-edge: off")
+		attrs = append(attrs, "client", cfg.ClientPath)
+	}
+	if srv.InterEdge != nil {
+		attrs = append(attrs, "inter_edge", srv.EdgeAddr)
+	} else {
+		attrs = append(attrs, "inter_edge", "off")
 	}
 	if srv.StunAddr != "" {
-		log.Printf("  stun: %s", srv.StunAddr)
+		attrs = append(attrs, "stun", srv.StunAddr)
 	}
 	if srv.Web != nil {
-		log.Printf("  relay: %s (page %s, relay %s)", cfg.WebAddr, cfg.AppURL, cfg.RelayURL)
+		attrs = append(attrs, "web_addr", cfg.WebAddr, "app_url", cfg.AppURL, "relay_url", cfg.RelayURL)
+	}
+	slog.Info("tunn.sh listening", attrs...)
+	if srv.Web != nil {
 		go func() {
 			if err := srv.Web.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Fatalf("relay: %v", err)
+				slog.Error("relay server failed", "addr", cfg.WebAddr, "err", err)
+				os.Exit(1)
 			}
 		}()
 	}
@@ -200,7 +252,8 @@ func main() {
 	go func() { served <- srv.SSH.ListenAndServe() }()
 	select {
 	case err := <-served:
-		log.Fatalf("serve: %v", err)
+		slog.Error("ssh server failed", "err", err)
+		os.Exit(1)
 	case <-ctx.Done():
 	}
 	stop() // a second signal is not caught: it ends the process at once

@@ -1,7 +1,7 @@
 package server
 
 import (
-	"log"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,7 +44,7 @@ func (s *callerSession) log(room string) bool {
 	if !s.ended.CompareAndSwap(false, true) {
 		return false
 	}
-	log.Printf("ssh -J: revoked caller %s in room %s: closing session", s.fingerprint, room)
+	slog.Info("ssh -J caller revoked", "fp", s.fingerprint, "room", room)
 	return true
 }
 
@@ -151,7 +151,7 @@ func (c *callerSessions) recheck(roomID string) {
 		}
 	}
 	if unread != nil {
-		log.Printf("ssh -J: re-check: %v: keeping %d session(s)", unread, kept)
+		slog.Warn("ssh -J re-check failed", "err", unread, "kept", kept)
 	}
 }
 

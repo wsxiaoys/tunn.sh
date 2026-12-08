@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -207,9 +207,9 @@ func TestCallerSessionsEndOnce(t *testing.T) {
 	c.add(room.ID, &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closes.Add(1) }})
 	var buf bytes.Buffer
 	var mu sync.Mutex
-	prev := log.Writer()
-	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
-	defer log.SetOutput(prev)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+	defer slog.SetDefault(prev)
 
 	stop := c.sweep(time.Millisecond)
 	if err := m.RemoveMember(room.ID, "peer"); err != nil {
@@ -224,7 +224,7 @@ func TestCallerSessionsEndOnce(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	stop()
 	mu.Lock()
-	logged := strings.Count(buf.String(), "ssh -J: revoked caller SHA256:peer in room "+room.ID)
+	logged := strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
 	mu.Unlock()
 	if n := closes.Load(); n != 1 || logged != 1 {
 		t.Fatalf("closed %d times, logged %d times; want 1 and 1", n, logged)
@@ -254,13 +254,13 @@ func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	var mu sync.Mutex
-	prev := log.Writer()
-	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
-	defer log.SetOutput(prev)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }), nil)))
+	defer slog.SetDefault(prev)
 	count := func() int {
 		mu.Lock()
 		defer mu.Unlock()
-		return strings.Count(buf.String(), "ssh -J: revoked caller SHA256:peer in room "+room.ID)
+		return strings.Count(buf.String(), `msg="ssh -J caller revoked" fp=SHA256:peer room=`+room.ID)
 	}
 
 	// The caller is revoked, but the re-check never runs on the session: the

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -142,7 +142,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 		return nil
 	})
 	if err != nil {
-		log.Printf("mesh: redis: register node lease: %v", err)
+		slog.Warn("mesh redis register node lease failed", "room", n.Room, "err", err)
 	}
 	return old
 }
@@ -176,7 +176,7 @@ func (d *redisDirectory) remove(n *Node) {
 		return nil
 	})
 	if err != nil {
-		log.Printf("mesh: redis: delete node lease: %v", err)
+		slog.Warn("mesh redis delete node lease failed", "room", n.Room, "err", err)
 	}
 }
 
@@ -207,7 +207,7 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key)},
 		d.leaseJSON(n, h.epoch), string(h.epoch), ttl).Int()
 	if err != nil {
-		log.Printf("mesh: redis: refresh node lease: %v", err)
+		slog.Warn("mesh redis refresh node lease failed", "room", n.Room, "err", err)
 		return false
 	}
 	if res == 0 {
@@ -216,7 +216,7 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 	l := d.lease(n, h.epoch)
 	b, _ := json.Marshal(meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch, Lease: &l})
 	if err := d.c.Publish(ctx, redisEvents, b).Err(); err != nil {
-		log.Printf("mesh: redis: publish node refresh: %v", err)
+		slog.Warn("mesh redis publish node refresh failed", "room", n.Room, "err", err)
 	}
 	return true
 }
@@ -252,7 +252,7 @@ func (d *redisDirectory) holder(key string) (nodeLease, bool) {
 	}
 	l, ok, err := d.leaseOf(key)
 	if err != nil {
-		log.Printf("mesh: redis: read node lease: %v", err)
+		slog.Warn("mesh redis read node lease failed", "err", err)
 		return nodeLease{}, false
 	}
 	if !ok || l.EdgeID == d.edgeID || l.EdgeAddr == "" {
@@ -322,12 +322,12 @@ func (d *redisDirectory) refresh() bool {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	if err := refreshLeaseScript.Load(ctx, d.c).Err(); err != nil {
-		log.Printf("mesh: redis: refresh node leases: %v", err)
+		slog.Warn("mesh redis load refresh lease script failed", "err", err)
 		d.noteRefresh(false)
 		return false
 	}
 	if err := refreshAgentsScript.Load(ctx, d.c).Err(); err != nil {
-		log.Printf("mesh: redis: refresh node leases: %v", err)
+		slog.Warn("mesh redis load refresh agents script failed", "err", err)
 		d.noteRefresh(false)
 		return false
 	}
@@ -352,7 +352,7 @@ func (d *redisDirectory) refresh() bool {
 		return nil
 	})
 	if err != nil {
-		log.Printf("mesh: redis: refresh node leases: %v", err)
+		slog.Warn("mesh redis refresh node leases failed", "count", len(held), "err", err)
 		d.noteRefresh(false)
 		return false
 	}
@@ -379,15 +379,14 @@ func (d *redisDirectory) noteRefresh(ok bool) {
 	defer d.mu.Unlock()
 	if ok {
 		if d.refreshFails > 0 {
-			log.Printf("mesh: redis: node leases renewed after %d failed refresh(es) over %v",
-				d.refreshFails, time.Since(d.refreshSince).Round(time.Second))
+			slog.Info("mesh redis node leases renewed", "fails", d.refreshFails, "duration", time.Since(d.refreshSince).Round(time.Second))
 		}
 		d.refreshFails, d.refreshSince = 0, time.Time{}
 		return
 	}
 	if d.refreshFails == 0 {
 		d.refreshSince = time.Now()
-		log.Printf("mesh: redis: cannot refresh node leases: their %v TTL is no longer being renewed", leaseTTL)
+		slog.Warn("mesh redis cannot refresh node leases", "ttl", leaseTTL)
 	}
 	d.refreshFails++
 }
@@ -415,7 +414,7 @@ func (d *redisDirectory) run(ctx context.Context) {
 		if fails, _ := d.refreshState(); fails > 0 {
 			w, ok := bo.Next()
 			if !ok {
-				log.Printf("mesh: redis: node leases unrenewed for %v: this edge is losing its leases", refreshPolicy.Window)
+				slog.Error("mesh redis losing node leases", "window", refreshPolicy.Window)
 				bo.Reset()
 				w, _ = bo.Next()
 			}
@@ -466,7 +465,7 @@ func (d *redisDirectory) setAgents(n *Node, seq uint64, blob *proto.AgentsBlob, 
 	res, err := setAgentsScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key), redisNodeAgentsKey(n.Key)},
 		val, string(h.epoch), seq, ttl).Int()
 	if err != nil {
-		log.Printf("mesh: redis: set node agents: %v", err)
+		slog.Warn("mesh redis set node agents failed", "room", n.Room, "err", err)
 		return false
 	}
 	if res == 0 {
@@ -486,7 +485,7 @@ func (d *redisDirectory) scheduleAgentsWake(n *Node) {
 		defer cancel()
 		b, _ := json.Marshal(meshEvent{Type: eventAgents, Edge: d.edgeID, Room: roomID, Node: nodeKey})
 		if err := d.c.Publish(ctx, redisEvents, b).Err(); err != nil {
-			log.Printf("mesh: redis: publish agents wake: %v", err)
+			slog.Warn("mesh redis publish agents wake failed", "room", roomID, "err", err)
 		}
 	}
 	d.mu.Lock()
@@ -541,7 +540,7 @@ func (d *redisDirectory) agents(keys []string) map[string]*proto.AgentsBlob {
 	defer cancel()
 	vals, err := d.c.MGet(ctx, rkeys...).Result()
 	if err != nil {
-		log.Printf("mesh: redis: mget node agents: %v", err)
+		slog.Warn("mesh redis mget node agents failed", "count", len(keys), "err", err)
 		return nil
 	}
 	out := make(map[string]*proto.AgentsBlob, len(keys))
@@ -583,7 +582,7 @@ func (d *redisDirectory) agentCounts(keys []string) map[string]proto.AgentCounts
 	defer cancel()
 	vals, err := d.c.MGet(ctx, rkeys...).Result()
 	if err != nil {
-		log.Printf("mesh: redis: mget node agent counts: %v", err)
+		slog.Warn("mesh redis mget node agent counts failed", "count", len(keys), "err", err)
 		return nil
 	}
 	out := make(map[string]proto.AgentCounts, len(keys))
