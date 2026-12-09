@@ -355,6 +355,7 @@ func runMain(args []string) int {
 		nodeLogPath,
 		filepath.Join(absOutDir, "node-wan.log"),
 		filepath.Join(absOutDir, "node-peer-relay.log"),
+		filepath.Join(absOutDir, "node-short-grace.log"),
 	} {
 		fatalNodeLines = append(fatalNodeLines, scanNodeLogForFatal(lp)...)
 	}

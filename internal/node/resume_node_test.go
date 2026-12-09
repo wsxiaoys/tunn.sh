@@ -709,3 +709,64 @@ func TestQUICStreamConnCloseUnblocksFlowControlledWrite(t *testing.T) {
 		}
 	})
 }
+
+func TestResumeServerConfigGraceTTLEnv(t *testing.T) {
+	defaults := resume.ServerDefaults()
+
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv("TUNN_RESUME_GRACE_TTL", "")
+		cfg := resumeServerConfig()
+		if cfg.GraceTTL != defaults.GraceTTL {
+			t.Fatalf("GraceTTL = %v, want %v", cfg.GraceTTL, defaults.GraceTTL)
+		}
+		if cfg.ReapInterval != defaults.ReapInterval {
+			t.Fatalf("ReapInterval = %v, want %v", cfg.ReapInterval, defaults.ReapInterval)
+		}
+	})
+
+	t.Run("valid_short", func(t *testing.T) {
+		t.Setenv("TUNN_RESUME_GRACE_TTL", "2s")
+		cfg := resumeServerConfig()
+		if cfg.GraceTTL != 2*time.Second {
+			t.Fatalf("GraceTTL = %v, want 2s", cfg.GraceTTL)
+		}
+		if cfg.ReapInterval != 500*time.Millisecond {
+			t.Fatalf("ReapInterval = %v, want 500ms", cfg.ReapInterval)
+		}
+	})
+
+	t.Run("valid_very_short_clamps_reap", func(t *testing.T) {
+		t.Setenv("TUNN_RESUME_GRACE_TTL", "100ms")
+		cfg := resumeServerConfig()
+		if cfg.GraceTTL != 100*time.Millisecond {
+			t.Fatalf("GraceTTL = %v, want 100ms", cfg.GraceTTL)
+		}
+		if cfg.ReapInterval != 50*time.Millisecond {
+			t.Fatalf("ReapInterval = %v, want 50ms", cfg.ReapInterval)
+		}
+	})
+
+	t.Run("valid_large_keeps_default_reap", func(t *testing.T) {
+		t.Setenv("TUNN_RESUME_GRACE_TTL", "10m")
+		cfg := resumeServerConfig()
+		if cfg.GraceTTL != 10*time.Minute {
+			t.Fatalf("GraceTTL = %v, want 10m", cfg.GraceTTL)
+		}
+		if cfg.ReapInterval != defaults.ReapInterval {
+			t.Fatalf("ReapInterval = %v, want %v", cfg.ReapInterval, defaults.ReapInterval)
+		}
+	})
+
+	for _, raw := range []string{"not-a-duration", "0s", "-2s"} {
+		t.Run("invalid_"+raw, func(t *testing.T) {
+			t.Setenv("TUNN_RESUME_GRACE_TTL", raw)
+			cfg := resumeServerConfig()
+			if cfg.GraceTTL != defaults.GraceTTL {
+				t.Fatalf("GraceTTL = %v, want %v", cfg.GraceTTL, defaults.GraceTTL)
+			}
+			if cfg.ReapInterval != defaults.ReapInterval {
+				t.Fatalf("ReapInterval = %v, want %v", cfg.ReapInterval, defaults.ReapInterval)
+			}
+		})
+	}
+}

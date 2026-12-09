@@ -66,23 +66,43 @@ func (hcMuxer) Source(ctx context.Context, q Query, id string) (ProtoStream, err
 	if err != nil {
 		return nil, err
 	}
+	hub := hcHubFor(sock)
 	want := firstNonEmpty(id, q.Unit, envLookup("HC_TERMINAL_ID"))
+	usedDefault := false
 	if want == "" {
-		want, err = hcHubFor(sock).FirstLiveID(ctx)
+		want, err = hub.DefaultAttachID(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if want == "" {
 			return nil, errors.New("hc: no live terminals to attach")
 		}
+		usedDefault = true
 	}
-	return openHCStream(ctx, sock, want, q.Cols, q.Rows, q.CellW, q.CellH)
+	stream, err := openHCStream(ctx, sock, want, q.Cols, q.Rows, q.CellW, q.CellH)
+	if err != nil && usedDefault {
+		fallback, ferr := hub.FirstLiveID(ctx)
+		if ferr == nil && fallback != "" && fallback != want {
+			want = fallback
+			stream, err = openHCStream(ctx, sock, want, q.Cols, q.Rows, q.CellW, q.CellH)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	hub.NoteActive(want)
+	return stream, nil
 }
 
 // SelectTab is the identity: hc has no shared focus verb, so the session
 // remembers the client's picked terminal address and retargets any active
 // protoSource stream to it.
 func (hcMuxer) SelectTab(_ context.Context, _ Query, id string) (string, error) {
+	if id != "" {
+		if sock, err := hcSocketPath(); err == nil {
+			hcHubFor(sock).NoteActive(id)
+		}
+	}
 	return id, nil
 }
 
