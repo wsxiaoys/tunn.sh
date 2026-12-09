@@ -45,10 +45,13 @@ type Client struct {
 	swapCh chan *swapConn
 
 	// probeMu guards the network-change liveness probe state (see ProbeNow): at
-	// most one probe is in flight per transport generation.
-	probeMu  sync.Mutex
-	probing  bool
-	probeGen uint64
+	// most one probe is in flight per transport generation. Lock order is
+	// strictly probeMu -> s.mu (never s.mu -> probeMu).
+	probeMu    sync.Mutex
+	probing    bool
+	probeGen   uint64
+	probeSeq   uint64
+	probeStart time.Time
 
 	// wakeRetry wakes Run's backoff timer immediately when ProbeNow is called
 	// on an already-detached session (e.g. foreground wake or user tap).
@@ -473,37 +476,52 @@ func (c *Client) ProbeNow() {
 		}
 		return
 	}
+	start := time.Now()
 	c.probeMu.Lock()
-	if c.probing && c.probeGen == gen {
+	if c.probing && c.probeGen == gen && !c.s.receivedSince(c.probeStart) {
 		c.probeMu.Unlock()
 		return
 	}
+	c.probeSeq++
+	seq := c.probeSeq
 	c.probing = true
 	c.probeGen = gen
+	c.probeStart = start
 	c.probeMu.Unlock()
 
-	start := time.Now()
-	c.s.queuePing()
-	go func() {
-		t := time.NewTimer(c.cfg.ProbeTimeout)
-		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-c.s.done:
-			return
-		}
+	clearProbing := func() {
 		c.probeMu.Lock()
-		if c.probeGen == gen {
+		if c.probeSeq == seq {
 			c.probing = false
 		}
 		c.probeMu.Unlock()
-		if c.s.receivedSince(start) {
-			return
+	}
+
+	timeout := c.s.effectiveProbeTimeout()
+	c.s.queuePing()
+	go func() {
+		defer clearProbing()
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		for {
+			resolved, recvWake := c.s.probeStatus(gen, start)
+			if resolved {
+				return
+			}
+			select {
+			case <-recvWake:
+				continue
+			case <-c.s.done:
+				return
+			case <-t.C:
+				clearProbing()
+				// Nothing arrived in the probe window: if the transport is
+				// still connected, un-answered, unfrozen, and not backpressured,
+				// sever it so Run immediately enters redial.
+				c.s.severIfStale(gen, start)
+				return
+			}
 		}
-		// Nothing arrived in the probe window: the transport is stale (the
-		// link moved or the host woke onto a dead path). Sever it so Run
-		// immediately enters redial rather than serving a black hole.
-		c.s.severTransport(gen)
 	}()
 }
 
@@ -566,18 +584,112 @@ func invalidFrom(pl []byte) error {
 	return ErrInvalidSession
 }
 
-// startWatchdog runs a heartbeat for one transport generation: it pings the peer
-// every PingInterval and, if nothing has been received for DeadTimeout, severs
-// the transport so Run reconnects.
+// startWatchdog runs a heartbeat and write-triggered active liveness probe for
+// one transport generation: it pings the peer every PingInterval, severs the
+// transport if nothing has been received for DeadTimeout, and triggers ProbeNow
+// if a DATA frame goes unanswered by any peer frame for WriteProbeDelay
+// (throttled by WriteProbeCooldown and adapted to measured RTT).
 func (c *Client) startWatchdog(tr net.Conn, gen uint64) {
 	go func() {
-		t := time.NewTicker(c.cfg.PingInterval)
-		defer t.Stop()
-		for {
+		pingTicker := time.NewTicker(c.cfg.PingInterval)
+		defer pingTicker.Stop()
+
+		probeTimer := time.NewTimer(time.Hour)
+		if !probeTimer.Stop() {
 			select {
-			case <-t.C:
+			case <-probeTimer.C:
+			default:
+			}
+		}
+		defer probeTimer.Stop()
+
+		var (
+			timerArmed     bool
+			armedTarget    time.Time
+			lastWriteProbe time.Time
+		)
+		disarmTimer := func() {
+			if !timerArmed {
+				return
+			}
+			if !probeTimer.Stop() {
+				select {
+				case <-probeTimer.C:
+				default:
+				}
+			}
+			timerArmed = false
+			armedTarget = time.Time{}
+		}
+		armTimer := func(target time.Time, d time.Duration) {
+			if timerArmed && target.Equal(armedTarget) {
+				return
+			}
+			if !probeTimer.Stop() {
+				select {
+				case <-probeTimer.C:
+				default:
+				}
+			}
+			probeTimer.Reset(d)
+			timerArmed = true
+			armedTarget = target
+		}
+
+		for {
+			c.s.mu.Lock()
+			if !c.s.connected || c.s.closed || c.s.gen != gen {
+				c.s.mu.Unlock()
+				disarmTimer()
+				return
+			}
+			paused := c.s.frozen || c.s.backpressuredLocked()
+			if c.s.awaitingPeer && paused {
+				c.s.awaitingPeer = false
+				c.s.awaitingSince = time.Time{}
+			}
+			awaiting := c.s.awaitingPeer
+			awaitingSince := c.s.awaitingSince
+			recvWake := c.s.recvWake
+			writeProbeCh := c.s.writeProbeCh
+			delay, cooldown := c.s.effectiveWriteProbeTimingLocked()
+			c.s.mu.Unlock()
+
+			if awaiting && !paused {
+				fireAt := awaitingSince.Add(delay)
+				if !lastWriteProbe.IsZero() {
+					if cd := lastWriteProbe.Add(cooldown); cd.After(fireAt) {
+						fireAt = cd
+					}
+				}
+				if rem := time.Until(fireAt); rem <= 0 {
+					c.s.mu.Lock()
+					shouldProbe := c.s.connected && !c.s.closed && c.s.gen == gen &&
+						!c.s.frozen && !c.s.backpressuredLocked() &&
+						c.s.awaitingPeer && c.s.awaitingSince.Equal(awaitingSince)
+					if shouldProbe {
+						c.s.awaitingPeer = false
+						c.s.awaitingSince = time.Time{}
+					}
+					c.s.mu.Unlock()
+					disarmTimer()
+					if shouldProbe {
+						lastWriteProbe = time.Now()
+						c.ProbeNow()
+					}
+					continue
+				} else {
+					armTimer(fireAt, rem)
+				}
+			} else {
+				disarmTimer()
+			}
+
+			select {
+			case <-pingTicker.C:
 				connected, g := c.s.connectedAndGen()
 				if !connected || g != gen {
+					disarmTimer()
 					return
 				}
 				if time.Since(c.s.lastRecvTime()) > c.cfg.DeadTimeout {
@@ -591,11 +703,18 @@ func (c *Client) startWatchdog(tr net.Conn, gen uint64) {
 						c.s.queuePing()
 						continue
 					}
+					disarmTimer()
 					tr.Close()
 					return
 				}
 				c.s.queuePing()
+			case <-writeProbeCh:
+			case <-recvWake:
+			case <-probeTimer.C:
+				timerArmed = false
+				armedTarget = time.Time{}
 			case <-c.s.done:
+				disarmTimer()
 				return
 			}
 		}

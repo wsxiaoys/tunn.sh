@@ -62,6 +62,15 @@ type Config struct {
 	// transport is severed so Run reconnects immediately instead of waiting out
 	// DeadTimeout. It must stay well under DeadTimeout.
 	ProbeTimeout time.Duration
+	// WriteProbeDelay is how long after sending a DATA frame with no peer
+	// frame received in response the client triggers an active liveness probe
+	// (ProbeNow) to detect silent blackholes without waiting for DeadTimeout.
+	WriteProbeDelay time.Duration
+	// WriteProbeCooldown is the minimum interval between consecutive
+	// write-triggered probes on a healthy one-way stream. When <= 0, it is
+	// derived automatically as max(2*effectiveWriteProbeDelay,
+	// effectiveProbeTimeout) so fast tests scale down without hardcoding.
+	WriteProbeCooldown time.Duration
 	// ReapInterval is how often a Manager scans for expired detached sessions.
 	ReapInterval time.Duration
 	// Backoff is the client's reconnect schedule; the last entry repeats.
@@ -119,6 +128,7 @@ func ClientDefaults() Config {
 		PingInterval:         5 * time.Second,
 		DeadTimeout:          15 * time.Second,
 		ProbeTimeout:         2 * time.Second,
+		WriteProbeDelay:      1500 * time.Millisecond,
 		ReapInterval:         time.Minute,
 		Backoff:              []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second},
 	}
@@ -171,6 +181,12 @@ func (c Config) merge(d Config) Config {
 	if c.ProbeTimeout <= 0 {
 		c.ProbeTimeout = d.ProbeTimeout
 	}
+	if c.WriteProbeDelay <= 0 {
+		c.WriteProbeDelay = d.WriteProbeDelay
+	}
+	if c.WriteProbeCooldown <= 0 {
+		c.WriteProbeCooldown = d.WriteProbeCooldown
+	}
 	if c.ReapInterval <= 0 {
 		c.ReapInterval = d.ReapInterval
 	}
@@ -204,8 +220,14 @@ type session struct {
 	secret []byte
 	cfg    Config
 
-	mu   sync.Mutex
-	wake chan struct{}
+	mu       sync.Mutex
+	wake     chan struct{}
+	recvWake chan struct{}
+
+	// write-triggered liveness probe state (client only; writeProbeCh is nil on server).
+	writeProbeCh  chan struct{}
+	awaitingPeer  bool
+	awaitingSince time.Time
 
 	// outgoing (local app → peer): bytes the app has written, retained for
 	// replay, in offset range [out.start, sendOffset).
@@ -275,13 +297,19 @@ func newSession(id SID, secret []byte, cfg Config, r role) *session {
 	} else {
 		cfg = cfg.merge(ServerDefaults())
 	}
+	var writeProbeCh chan struct{}
+	if r == roleClient {
+		writeProbeCh = make(chan struct{}, 1)
+	}
 	return &session{
-		sid:    id,
-		secret: secret,
-		cfg:    cfg,
-		wake:   make(chan struct{}),
-		done:   make(chan struct{}),
-		rttCh:  make(chan time.Duration, 1),
+		sid:          id,
+		secret:       secret,
+		cfg:          cfg,
+		wake:         make(chan struct{}),
+		recvWake:     make(chan struct{}),
+		writeProbeCh: writeProbeCh,
+		done:         make(chan struct{}),
+		rttCh:        make(chan time.Duration, 1),
 	}
 }
 
@@ -289,6 +317,38 @@ func newSession(id SID, secret []byte, cfg Config, r role) *session {
 func (s *session) broadcastLocked() {
 	close(s.wake)
 	s.wake = make(chan struct{})
+}
+
+// broadcastRecvLocked wakes every waiter listening for peer frame arrival or
+// transport lifecycle changes. mu must be held.
+func (s *session) broadcastRecvLocked() {
+	close(s.recvWake)
+	s.recvWake = make(chan struct{})
+}
+
+// resetWriteProbeLocked clears pending write-triggered probe state and drains
+// any buffered notification. mu must be held.
+func (s *session) resetWriteProbeLocked() {
+	s.awaitingPeer = false
+	s.awaitingSince = time.Time{}
+	if s.writeProbeCh != nil {
+		select {
+		case <-s.writeProbeCh:
+		default:
+		}
+	}
+}
+
+// rotateWriteProbeLocked resets write-triggered probe state and allocates a
+// fresh notification channel for a newly installed transport generation so an
+// exiting previous generation's watchdog cannot steal a wakeup from the new
+// generation. mu must be held.
+func (s *session) rotateWriteProbeLocked() {
+	s.awaitingPeer = false
+	s.awaitingSince = time.Time{}
+	if s.writeProbeCh != nil {
+		s.writeProbeCh = make(chan struct{}, 1)
+	}
 }
 
 // queueLocked appends a control frame for the writer. mu must be held.
@@ -324,7 +384,9 @@ func (s *session) terminate(err error) {
 	s.connected = false
 	tr := s.tr
 	s.tr = nil
+	s.resetWriteProbeLocked()
 	s.broadcastLocked()
+	s.broadcastRecvLocked()
 	s.mu.Unlock()
 
 	close(s.done)
@@ -356,6 +418,31 @@ func (s *session) closeGraceful() {
 	s.terminate(net.ErrClosed)
 }
 
+// detachLocked transitions a connected session to detached while mu is held
+// and returns the old transport and whether a graceful close was pending.
+func (s *session) detachLocked() (tr net.Conn, closing bool) {
+	closing = s.closeSent
+	s.connected = false
+	s.detachedAt = time.Now()
+	tr = s.tr
+	s.tr = nil
+	s.resetWriteProbeLocked()
+	s.broadcastLocked()
+	s.broadcastRecvLocked()
+	return tr, closing
+}
+
+// finishDetach completes post-unlock cleanup for a detach transition.
+func (s *session) finishDetach(tr net.Conn, closing bool) {
+	if tr != nil {
+		tr.Close()
+	}
+	s.notifyConn()
+	if closing {
+		s.terminate(net.ErrClosed)
+	}
+}
+
 // detach marks the current transport dead but keeps the session alive. It is a
 // no-op if the generation is stale or the session already terminated. If a
 // graceful CLOSE was already requested before the transport dropped, terminate
@@ -366,20 +453,9 @@ func (s *session) detach(gen uint64) {
 		s.mu.Unlock()
 		return
 	}
-	closing := s.closeSent
-	s.connected = false
-	s.detachedAt = time.Now()
-	tr := s.tr
-	s.tr = nil
-	s.broadcastLocked()
+	tr, closing := s.detachLocked()
 	s.mu.Unlock()
-	if tr != nil {
-		tr.Close()
-	}
-	s.notifyConn()
-	if closing {
-		s.terminate(net.ErrClosed)
-	}
+	s.finishDetach(tr, closing)
 }
 
 // trimLocked caps the outgoing replay buffer while connected: the retained
@@ -421,7 +497,9 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.lastData = now
 	s.lastPingSent = time.Time{}
 	s.detachedAt = time.Time{}
+	s.rotateWriteProbeLocked()
 	s.broadcastLocked()
+	s.broadcastRecvLocked()
 	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
@@ -442,6 +520,7 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	s.lastRecv = now
 	s.lastData = now
 	s.lastPingSent = time.Time{}
+	s.rotateWriteProbeLocked()
 	s.broadcastLocked()
 	s.mu.Unlock()
 	s.notifyConn()
@@ -536,11 +615,83 @@ func (s *session) receivedSince(t time.Time) bool {
 	return s.lastRecv.After(t)
 }
 
-// severTransport severs the transport of generation gen, detaching the session
-// so the reconnect loop replaces it. It is a no-op once the generation has been
-// superseded or the session has ended.
-func (s *session) severTransport(gen uint64) {
-	s.detach(gen)
+// probeStatus checks whether a probe started at since on generation gen is
+// already resolved (any frame received since, or generation no longer active).
+// When unresolved it returns the current recvWake channel to select on.
+func (s *session) probeStatus(gen uint64, since time.Time) (resolved bool, recvWake <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.connected || s.gen != gen || s.lastRecv.After(since) {
+		return true, nil
+	}
+	return false, s.recvWake
+}
+
+// backpressuredLocked reports whether the incoming byte queue is at its cap.
+// mu must be held.
+func (s *session) backpressuredLocked() bool {
+	return s.cfg.MaxInbuf > 0 && s.inc.len() >= s.cfg.MaxInbuf
+}
+
+// severIfStale atomically checks whether generation gen is still connected,
+// has received no frame since, and is neither frozen nor backpressured, and if
+// so detaches it so Run immediately enters redial.
+func (s *session) severIfStale(gen uint64, since time.Time) {
+	s.mu.Lock()
+	if s.closed || !s.connected || s.gen != gen || s.lastRecv.After(since) || s.frozen || s.backpressuredLocked() {
+		s.mu.Unlock()
+		return
+	}
+	tr, closing := s.detachLocked()
+	s.mu.Unlock()
+	s.finishDetach(tr, closing)
+}
+
+// adaptTimeoutForRTT scales a base liveness timeout upward on high-latency
+// links to 2*rtt, capped at deadTimeout/2 (only when deadTimeout/2 exceeds
+// base, so explicit small DeadTimeout values in tests are never shrunk below
+// base or exceeded).
+func adaptTimeoutForRTT(base, deadTimeout, rtt time.Duration, haveRTT bool) time.Duration {
+	d := base
+	if haveRTT && rtt > 0 && deadTimeout > d {
+		if capD := deadTimeout / 2; capD > d {
+			if rttBound := 2 * rtt; rttBound > d {
+				if rttBound > capD {
+					d = capD
+				} else {
+					d = rttBound
+				}
+			}
+		}
+	}
+	return d
+}
+
+// effectiveProbeTimeoutLocked returns the liveness probe timeout adapted to
+// measured RTT. mu must be held.
+func (s *session) effectiveProbeTimeoutLocked() time.Duration {
+	return adaptTimeoutForRTT(s.cfg.ProbeTimeout, s.cfg.DeadTimeout, s.rtt, s.haveRTT)
+}
+
+// effectiveProbeTimeout returns the RTT-adapted probe timeout.
+func (s *session) effectiveProbeTimeout() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effectiveProbeTimeoutLocked()
+}
+
+// effectiveWriteProbeTimingLocked returns the RTT-adapted write-probe delay
+// and cooldown. mu must be held.
+func (s *session) effectiveWriteProbeTimingLocked() (delay, cooldown time.Duration) {
+	delay = adaptTimeoutForRTT(s.cfg.WriteProbeDelay, s.cfg.DeadTimeout, s.rtt, s.haveRTT)
+	cooldown = s.cfg.WriteProbeCooldown
+	if cooldown <= 0 {
+		cooldown = 2 * delay
+		if pt := s.effectiveProbeTimeoutLocked(); pt > cooldown {
+			cooldown = pt
+		}
+	}
+	return delay, cooldown
 }
 
 // isDetached reports whether the session is alive but has no transport.

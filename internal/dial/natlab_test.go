@@ -1797,3 +1797,157 @@ func TestNatlabStalePeerCacheAndTicketRecovery(t *testing.T) {
 		t.Fatalf("peerCache after Run 2 = (%+v, %v), want refreshed nodeEP2 %s", ent2, ok, nodeEP2.PublicAddr())
 	}
 }
+
+// TestNatlabWriteTriggeredProbeSilentBlackhole verifies that when a live
+// direct-wan QUIC resume session hits a silent blackhole (no OS network-change
+// event, no netmon/Probe signal), writing interactive data triggers an active
+// liveness probe and fails over to the relay far faster than DeadTimeout (15s)
+// with zero byte loss, zero duplication, and the same server session reattached.
+func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
+	t.Setenv("TUNN_PEER_RELAY", "0")
+	w := natlab.New(57)
+	primary, secondary := natStunServers(w)
+	key := testHostKey(t)
+
+	nodeEP := w.Add("node", natlab.Public)
+	defer nodeEP.Close()
+
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+	_ = startSim(t, key, "", nodeEP, nil, func(c net.Conn) {
+		_ = mgr.Serve(softClose{c})
+	})
+
+	var (
+		epMu       sync.Mutex
+		eps        []*natlab.Endpoint
+		relayReady atomic.Bool
+		rtMu       sync.Mutex
+		routes     []string
+		relayWonCh = make(chan struct{}, 1)
+	)
+	newEP := func() (net.PacketConn, error) {
+		epMu.Lock()
+		defer epMu.Unlock()
+		ep := w.Add(fmt.Sprintf("caller-%d", len(eps)), natlab.Cone)
+		eps = append(eps, ep)
+		return ep, nil
+	}
+	t.Cleanup(func() {
+		epMu.Lock()
+		defer epMu.Unlock()
+		for _, ep := range eps {
+			_ = ep.Close()
+		}
+	})
+
+	pr, pw := io.Pipe()
+	out := &bufWriter{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{
+			Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+			CacheDir:             t.TempDir(),
+			StunPrimary:          primary,
+			StunSecondary:        secondary,
+			HeadStart:            150 * time.Millisecond,
+			UpgradeDelay:         30 * time.Second,
+			ActiveMigrateTimeout: 200 * time.Millisecond,
+			Probe:                nil, // NO external netmon/Probe signal
+			Stdin:                pr,
+			Stdout:               out,
+			Log:                  io.Discard,
+			OnRoute: func(rt Route) {
+				rtMu.Lock()
+				routes = append(routes, rt.Kind)
+				rtMu.Unlock()
+				if rt.Kind == "relay" {
+					select {
+					case relayWonCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+			newSocket: newEP,
+			learnPeer: func(context.Context) (peer, error) {
+				return peer{
+					wan:     true,
+					resume:  true,
+					hostPub: key.Public().(ed25519.PublicKey),
+					cands:   []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+				}, nil
+			},
+			startRelayFn: func(rctx context.Context, ch chan<- *winner) {
+				if !relayReady.Load() {
+					return
+				}
+				c, srv := net.Pipe()
+				go func() { _ = mgr.Serve(softClose{srv}) }()
+				select {
+				case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+				case <-rctx.Done():
+					_ = c.Close()
+				}
+			},
+		})
+	}()
+
+	// Establish baseline on direct-wan QUIC.
+	if _, err := pw.Write([]byte("before-blackhole\n")); err != nil {
+		t.Fatal(err)
+	}
+	if !out.waitFor(len("before-blackhole\n"), 10*time.Second) {
+		t.Fatalf("no baseline echo on direct-wan path; got %q", out.String())
+	}
+	rtMu.Lock()
+	firstKind := ""
+	if len(routes) > 0 {
+		firstKind = routes[0]
+	}
+	rtMu.Unlock()
+	if firstKind != "direct-wan" {
+		t.Fatalf("initial route = %q, want %q", firstKind, "direct-wan")
+	}
+
+	// Enable relay fallback and create a silent blackhole on the active direct path.
+	relayReady.Store(true)
+	nodeEP.Blackhole(true)
+
+	// Immediately write interactive data without triggering Probe/netmon.
+	start := time.Now()
+	if _, err := pw.Write([]byte("after-blackhole\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for failover recovery (route switches to relay and echoed bytes arrive).
+	select {
+	case <-relayWonCh:
+	case <-time.After(25 * time.Second):
+		rtMu.Lock()
+		seen := append([]string(nil), routes...)
+		rtMu.Unlock()
+		t.Fatalf("did not fail over to relay under silent blackhole; routes: %v", seen)
+	}
+
+	want := "before-blackhole\nafter-blackhole\n"
+	if !out.waitFor(len(want), 10*time.Second) {
+		t.Fatalf("timed out waiting for post-blackhole echo; got %q, want %q", out.String(), want)
+	}
+	elapsed := time.Since(start)
+	t.Logf("silent blackhole recovery elapsed: %s", elapsed)
+
+	if elapsed >= 7*time.Second {
+		t.Fatalf("silent blackhole recovery took %s, want < 7s (DeadTimeout is 15s)", elapsed)
+	}
+	if got := out.String(); got != want {
+		t.Fatalf("byte stream mismatch after failover: got %q, want %q", got, want)
+	}
+	if n := mgr.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1 (same session reattached)", n)
+	}
+	cancel()
+	<-done
+}
