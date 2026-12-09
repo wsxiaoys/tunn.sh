@@ -585,6 +585,10 @@ class _TerminalTabSelectorSheetState extends State<TerminalTabSelectorSheet> {
       onOpenNewTab: (workspaceCwd) =>
           _openNewTabView(cwd: workspaceCwd ?? _quickLaunchCwd()),
       onReconnect: () {
+        if (!mounted || _submitting) {
+          return;
+        }
+        _submitting = true;
         Navigator.of(context).pop();
         unawaited(widget.session.reconnect());
       },
