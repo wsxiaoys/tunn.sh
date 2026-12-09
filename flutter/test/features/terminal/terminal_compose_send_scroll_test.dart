@@ -1,11 +1,12 @@
 import 'dart:convert';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:vt/vt.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
@@ -19,9 +20,13 @@ class _NoopWakelock extends WakelockPlusPlatformInterface {
 }
 
 void main() {
-  void writeLines(Terminal terminal, int count, {String prefix = 'line'}) {
+  void writeLines(
+    TerminalSessionController session,
+    int count, {
+    String prefix = 'line',
+  }) {
     for (var i = 0; i < count; i++) {
-      terminal.write('$prefix $i\r\n');
+      session.writeTerminal('$prefix $i\r\n');
     }
   }
 
@@ -32,8 +37,8 @@ void main() {
   Future<({
     TrackableTerminalSession wireSession,
     ScrollController scrollController,
-    TerminalViewState viewState,
-    Terminal terminal,
+    VtTerminalViewState viewState,
+    TerminalSessionController session,
   })> pumpTerminalPage(WidgetTester tester) async {
     final prevWakelock = WakelockPlusPlatformInterface.instance;
     WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -65,14 +70,14 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    writeLines(session.terminal, 140, prefix: 'history');
+    writeLines(session, 140, prefix: 'history');
     await tester.pump();
 
     final scrollController = tester
-        .widget<TerminalView>(find.byType(TerminalView))
+        .widget<VtTerminalView>(find.byType(VtTerminalView))
         .scrollController!;
-    final viewState = tester.state<TerminalViewState>(
-      find.byType(TerminalView),
+    final viewState = tester.state<VtTerminalViewState>(
+      find.byType(VtTerminalView),
     );
 
     expect(scrollController.position.maxScrollExtent, greaterThan(0));
@@ -80,13 +85,13 @@ void main() {
       scrollController.offset,
       closeTo(scrollController.position.maxScrollExtent, 0.5),
     );
-    expect(viewState.renderTerminal.stickToBottom, isTrue);
+    expect(viewState.isStickingToBottom, isTrue);
 
     return (
       wireSession: wireSession,
       scrollController: scrollController,
       viewState: viewState,
-      terminal: session.terminal,
+      session: session,
     );
   }
 
@@ -99,10 +104,10 @@ void main() {
       final initialMax = scrollController.position.maxScrollExtent;
 
       // Scroll up into history.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(scrollController.offset, lessThan(initialMax - 50));
-      expect(viewState.renderTerminal.stickToBottom, isFalse);
+      expect(viewState.isStickingToBottom, isFalse);
 
       // Enter text in the compose input line and tap Send.
       await tester.enterText(find.byType(TextField), 'hello from compose');
@@ -116,7 +121,7 @@ void main() {
         scrollController.offset,
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
-      expect(viewState.renderTerminal.stickToBottom, isTrue);
+      expect(viewState.isStickingToBottom, isTrue);
 
       // Flush the 120 ms delayed Enter and verify both writes were recorded.
       await tester.pump(const Duration(milliseconds: 150));
@@ -125,13 +130,13 @@ void main() {
       expect(writes, contains('\r'));
 
       // Follow-bottom remains armed for the agent's reply arriving right after.
-      writeLines(harness.terminal, 30, prefix: 'reply');
+      writeLines(harness.session, 30, prefix: 'reply');
       await tester.pump();
       expect(
         scrollController.offset,
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
-      expect(viewState.renderTerminal.stickToBottom, isTrue);
+      expect(viewState.isStickingToBottom, isTrue);
     },
   );
 
@@ -144,10 +149,10 @@ void main() {
       final initialMax = scrollController.position.maxScrollExtent;
 
       // Scroll up into history.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(scrollController.offset, lessThan(initialMax - 50));
-      expect(viewState.renderTerminal.stickToBottom, isFalse);
+      expect(viewState.isStickingToBottom, isFalse);
 
       // Enter text in the compose input line and tap Insert without Enter.
       await tester.enterText(find.byType(TextField), 'partial command');
@@ -159,20 +164,20 @@ void main() {
         scrollController.offset,
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
-      expect(viewState.renderTerminal.stickToBottom, isTrue);
+      expect(viewState.isStickingToBottom, isTrue);
 
       final writes = sentStrings(harness.wireSession);
       expect(writes, contains('partial command'));
       expect(writes, isNot(contains('\r')));
 
       // Follow-bottom remains armed for subsequent output.
-      writeLines(harness.terminal, 30, prefix: 'echo');
+      writeLines(harness.session, 30, prefix: 'echo');
       await tester.pump();
       expect(
         scrollController.offset,
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
-      expect(viewState.renderTerminal.stickToBottom, isTrue);
+      expect(viewState.isStickingToBottom, isTrue);
     },
   );
 }

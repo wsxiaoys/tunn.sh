@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_buffer_bounds.dart';
+import 'package:vt/vt.dart';
 
 /// Matches a list bullet, numbered list item, shell prompt, or comment marker
 /// followed by whitespace (e.g. `- `, `* `, `2. `, `$ `, `# `), which starts a
@@ -83,17 +83,17 @@ class TerminalHardWrapMatch {
   final int? inferredRightEdge;
 }
 
-/// Checks whether `buffer.lines[lowerRow]` looks like a hard-wrapped
-/// continuation of a URL token ending on `buffer.lines[upperRow]` inside
+/// Checks whether `frame.viewportRows[lowerRow]` looks like a hard-wrapped
+/// continuation of a URL token ending on `frame.viewportRows[upperRow]` inside
 /// [bounds].
 TerminalHardWrapMatch checkHardWrappedContinuation(
-  Buffer buffer, {
+  VtFrame frame, {
   required int upperRow,
   required int lowerRow,
   required TerminalHorizontalBounds bounds,
   required int? inferredRightEdge,
 }) {
-  final lines = buffer.lines;
+  final lines = frame.viewportRows;
   final upper = lines[upperRow];
   final lower = lines[lowerRow];
   final upperRight = bounds.rightFor(upper);
@@ -111,8 +111,8 @@ TerminalHardWrapMatch checkHardWrappedContinuation(
     return TerminalHardWrapMatch.none;
   }
 
-  final upperEndChar = upper.getCodePoint(upperEnd);
-  final lowerStartChar = lower.getCodePoint(lowerStart);
+  final upperEndChar = upper.codePointAt(upperEnd);
+  final lowerStartChar = lower.codePointAt(lowerStart);
   if (!isUrlCodePoint(upperEndChar) || !isUrlCodePoint(lowerStartChar)) {
     return TerminalHardWrapMatch.none;
   }
@@ -166,7 +166,7 @@ TerminalHardWrapMatch checkHardWrappedContinuation(
   // Never glue a new home-relative path (`~/...`) onto the previous line.
   if (lowerStartChar == 0x7E /* '~' */ &&
       lowerStart + 1 < lowerRight &&
-      lower.getCodePoint(lowerStart + 1) == 0x2F /* '/' */) {
+      lower.codePointAt(lowerStart + 1) == 0x2F /* '/' */) {
     return TerminalHardWrapMatch.none;
   }
 
@@ -216,7 +216,7 @@ TerminalHardWrapMatch checkHardWrappedContinuation(
   final endsWithColonSlash =
       upperEndChar == 0x2F /* '/' */ &&
       upperEnd > bounds.contentLeft &&
-      upper.getCodePoint(upperEnd - 1) == 0x3A /* ':' */;
+      upper.codePointAt(upperEnd - 1) == 0x3A /* ':' */;
   final isDoubleSlashSeam =
       upperEndChar == 0x2F /* '/' */ &&
       lowerStartChar == 0x2F /* '/' */ &&
@@ -246,7 +246,7 @@ TerminalHardWrapMatch checkHardWrappedContinuation(
   final isContinuationDash =
       lowerStartChar == 0x2D /* '-' */ &&
       lowerStart + 1 < lowerRight &&
-      isAsciiWordCodePoint(lower.getCodePoint(lowerStart + 1));
+      isAsciiWordCodePoint(lower.codePointAt(lowerStart + 1));
   final isBreakBoundary =
       !isDoubleSlashSeam &&
       (upperIsBreakDelimiter ||
@@ -308,7 +308,7 @@ TerminalHardWrapMatch checkHardWrappedContinuation(
 /// within ±2 columns of [targetEnd], and (when [requireNoInteriorSpaces] is
 /// true) contains no spaces inside its content.
 int? matchingRowEnd(
-  BufferLine line,
+  VtFrameRow line,
   TerminalHorizontalBounds bounds,
   int targetEnd, {
   required bool requireNoInteriorSpaces,
@@ -333,11 +333,11 @@ int? matchingRowEnd(
   return end;
 }
 
-bool hasInteriorSpace(BufferLine line, int start, int endInclusive) {
+bool hasInteriorSpace(VtFrameRow line, int start, int endInclusive) {
   for (var i = start; i <= endInclusive; i++) {
-    final cp = line.getCodePoint(i);
+    final cp = line.codePointAt(i);
     if (cp == 0 || cp == 0x20) {
-      if (i > start && line.getWidth(i - 1) == 2) {
+      if (i > start && line.widthAt(i - 1) == CellWidth.wide) {
         continue;
       }
       return true;
@@ -346,17 +346,17 @@ bool hasInteriorSpace(BufferLine line, int start, int endInclusive) {
   return false;
 }
 
-int trailingUrlTokenStart(BufferLine line, int contentLeft, int endCol) {
+int trailingUrlTokenStart(VtFrameRow line, int contentLeft, int endCol) {
   var start = endCol;
-  while (start > contentLeft && isUrlCodePoint(line.getCodePoint(start - 1))) {
+  while (start > contentLeft && isUrlCodePoint(line.codePointAt(start - 1))) {
     start--;
   }
   return start;
 }
 
-int? findHttpSchemeInRange(BufferLine line, int from, int to) {
+int? findHttpSchemeInRange(VtFrameRow line, int from, int to) {
   for (var i = from; i < to; i++) {
-    if (line.getCodePoint(i) == 0x68 /* 'h' */ &&
+    if (line.codePointAt(i) == 0x68 /* 'h' */ &&
         startsWithHttpScheme(line, i, to)) {
       return i;
     }
@@ -365,7 +365,7 @@ int? findHttpSchemeInRange(BufferLine line, int from, int to) {
 }
 
 bool endsWithUnbalancedCloser(
-  BufferLine upper,
+  VtFrameRow upper,
   int contentLeft,
   int urlTokenStart,
   int upperEnd,
@@ -375,7 +375,7 @@ bool endsWithUnbalancedCloser(
     var open = 0;
     var close = 0;
     for (var i = urlTokenStart; i <= upperEnd; i++) {
-      final cp = upper.getCodePoint(i);
+      final cp = upper.codePointAt(i);
       if (cp == 0x28) {
         open++;
       } else if (cp == 0x29) {
@@ -388,7 +388,7 @@ bool endsWithUnbalancedCloser(
     var open = 0;
     var close = 0;
     for (var i = urlTokenStart; i <= upperEnd; i++) {
-      final cp = upper.getCodePoint(i);
+      final cp = upper.codePointAt(i);
       if (cp == 0x5B) {
         open++;
       } else if (cp == 0x5D) {
@@ -399,35 +399,35 @@ bool endsWithUnbalancedCloser(
   }
   if (upperEndChar == 0x27 /* '\'' */) {
     return urlTokenStart > contentLeft &&
-        upper.getCodePoint(urlTokenStart - 1) == 0x27;
+        upper.codePointAt(urlTokenStart - 1) == 0x27;
   }
   return false;
 }
 
-bool endsWithPercent20(BufferLine line, int contentLeft, int endCol) {
+bool endsWithPercent20(VtFrameRow line, int contentLeft, int endCol) {
   if (endCol - 2 < contentLeft) {
     return false;
   }
-  return line.getCodePoint(endCol - 2) == 0x25 /* '%' */ &&
-      line.getCodePoint(endCol - 1) == 0x32 /* '2' */ &&
-      line.getCodePoint(endCol) == 0x30 /* '0' */;
+  return line.codePointAt(endCol - 2) == 0x25 /* '%' */ &&
+      line.codePointAt(endCol - 1) == 0x32 /* '2' */ &&
+      line.codePointAt(endCol) == 0x30 /* '0' */;
 }
 
-bool containsCodePoint(BufferLine line, int from, int to, int target) {
+bool containsCodePoint(VtFrameRow line, int from, int to, int target) {
   for (var i = from; i < to; i++) {
-    if (line.getCodePoint(i) == target) {
+    if (line.codePointAt(i) == target) {
       return true;
     }
   }
   return false;
 }
 
-int firstTokenLength(BufferLine line, int start, int limit) {
+int firstTokenLength(VtFrameRow line, int start, int limit) {
   var i = start;
   while (i < limit) {
-    final cp = line.getCodePoint(i);
+    final cp = line.codePointAt(i);
     if (cp == 0 || cp == 0x20) {
-      if (i > start && line.getWidth(i - 1) == 2) {
+      if (i > start && line.widthAt(i - 1) == CellWidth.wide) {
         i++;
         continue;
       }
@@ -440,12 +440,12 @@ int firstTokenLength(BufferLine line, int start, int limit) {
 
 /// Length of the leading `/`-delimited path segment starting at [start]
 /// (e.g. `/api/v1/health` -> `/api` = 4, `/callback/complete` -> `/callback` = 9).
-int firstSlashSegmentLength(BufferLine line, int start, int limit) {
+int firstSlashSegmentLength(VtFrameRow line, int start, int limit) {
   var i = start + 1;
   while (i < limit) {
-    final cp = line.getCodePoint(i);
+    final cp = line.codePointAt(i);
     if (cp == 0 || cp == 0x20) {
-      if (line.getWidth(i - 1) == 2) {
+      if (line.widthAt(i - 1) == CellWidth.wide) {
         i++;
         continue;
       }
@@ -459,19 +459,19 @@ int firstSlashSegmentLength(BufferLine line, int start, int limit) {
   return i - start;
 }
 
-bool startsWithHttpScheme(BufferLine line, int from, int to) {
+bool startsWithHttpScheme(VtFrameRow line, int from, int to) {
   const http = 'http://';
   const https = 'https://';
   return matchesAsciiPrefix(line, from, to, https) ||
       matchesAsciiPrefix(line, from, to, http);
 }
 
-bool matchesAsciiPrefix(BufferLine line, int from, int to, String prefix) {
+bool matchesAsciiPrefix(VtFrameRow line, int from, int to, String prefix) {
   if (from + prefix.length > to) {
     return false;
   }
   for (var i = 0; i < prefix.length; i++) {
-    if (line.getCodePoint(from + i) != prefix.codeUnitAt(i)) {
+    if (line.codePointAt(from + i) != prefix.codeUnitAt(i)) {
       return false;
     }
   }

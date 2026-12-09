@@ -1,5 +1,131 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
+import 'package:vt/vt.dart' show RgbColor, TerminalTheme, VtTerminal;
+
+RgbColor _colorToRgb(Color color) {
+  final argb = color.toARGB32();
+  return RgbColor((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
+}
+
+/// Full 16-colour ANSI + UI terminal palette owned by the app.
+///
+/// Converts to [TerminalTheme] (for `VtTerminalView`) via [toVtTheme] and
+/// applies its default foreground, background, cursor, and 16 ANSI colours to
+/// a [VtTerminal] via [applyTo].
+@immutable
+class AppTerminalTheme {
+  const AppTerminalTheme({
+    required this.cursor,
+    required this.selection,
+    required this.foreground,
+    required this.background,
+    required this.black,
+    required this.red,
+    required this.green,
+    required this.yellow,
+    required this.blue,
+    required this.magenta,
+    required this.cyan,
+    required this.white,
+    required this.brightBlack,
+    required this.brightRed,
+    required this.brightGreen,
+    required this.brightYellow,
+    required this.brightBlue,
+    required this.brightMagenta,
+    required this.brightCyan,
+    required this.brightWhite,
+    required this.searchHitBackground,
+    required this.searchHitBackgroundCurrent,
+    required this.searchHitForeground,
+  });
+
+  final Color cursor;
+  final Color selection;
+  final Color foreground;
+  final Color background;
+  final Color black;
+  final Color red;
+  final Color green;
+  final Color yellow;
+  final Color blue;
+  final Color magenta;
+  final Color cyan;
+  final Color white;
+  final Color brightBlack;
+  final Color brightRed;
+  final Color brightGreen;
+  final Color brightYellow;
+  final Color brightBlue;
+  final Color brightMagenta;
+  final Color brightCyan;
+  final Color brightWhite;
+  final Color searchHitBackground;
+  final Color searchHitBackgroundCurrent;
+  final Color searchHitForeground;
+
+  /// Converts to `vt`'s [TerminalTheme] for [VtTerminalView].
+  TerminalTheme toVtTheme() => TerminalTheme(
+    cursor: cursor,
+    selection: selection,
+    foreground: foreground,
+    background: background,
+  );
+
+  /// The 16 ANSI colours in standard index order (0..15).
+  List<RgbColor> get ansi16 => <RgbColor>[
+    _colorToRgb(black),
+    _colorToRgb(red),
+    _colorToRgb(green),
+    _colorToRgb(yellow),
+    _colorToRgb(blue),
+    _colorToRgb(magenta),
+    _colorToRgb(cyan),
+    _colorToRgb(white),
+    _colorToRgb(brightBlack),
+    _colorToRgb(brightRed),
+    _colorToRgb(brightGreen),
+    _colorToRgb(brightYellow),
+    _colorToRgb(brightBlue),
+    _colorToRgb(brightMagenta),
+    _colorToRgb(brightCyan),
+    _colorToRgb(brightWhite),
+  ];
+
+  /// Syncs the terminal's default foreground, background, cursor, and 16 ANSI
+  /// palette slots so both rendered cells and OSC 10 / 11 / 12 queries match
+  /// this theme.
+  void applyTo(VtTerminal terminal) {
+    if (terminal.isDisposed) return;
+    final fg = _colorToRgb(foreground);
+    final bg = _colorToRgb(background);
+    final cur = _colorToRgb(cursor);
+    if (terminal.colorForegroundDefault != fg) {
+      terminal.colorForegroundDefault = fg;
+    }
+    if (terminal.colorBackgroundDefault != bg) {
+      terminal.colorBackgroundDefault = bg;
+    }
+    if (terminal.colorCursorDefault != cur) {
+      terminal.colorCursorDefault = cur;
+    }
+    final currentPalette = terminal.colorPaletteDefault;
+    final ansi = ansi16;
+    var paletteDiffers = false;
+    for (var i = 0; i < 16; i++) {
+      if (currentPalette[i] != ansi[i]) {
+        paletteDiffers = true;
+        break;
+      }
+    }
+    if (paletteDiffers) {
+      final updated = List<RgbColor>.of(currentPalette);
+      for (var i = 0; i < 16; i++) {
+        updated[i] = ansi[i];
+      }
+      terminal.colorPaletteDefault = updated;
+    }
+  }
+}
 
 enum AppPalette {
   tunn,
@@ -89,8 +215,8 @@ class PaletteSpec {
   final Color danger;
   final Color canvasLight;
   final Color foregroundLight;
-  final TerminalTheme terminalDark;
-  final TerminalTheme terminalLight;
+  final AppTerminalTheme terminalDark;
+  final AppTerminalTheme terminalLight;
 
   /// Optional light-mode / brightness-aware overrides. When null the derived
   /// value in [AppPaletteDetails] is used, so palettes that do not author them
@@ -118,7 +244,7 @@ class PaletteSpec {
 }
 
 /// Shared light terminal theme for palettes that do not author their own.
-const TerminalTheme _lightFallbackTerminal = TerminalTheme(
+const AppTerminalTheme _lightFallbackTerminal = AppTerminalTheme(
   cursor: Color(0xFF383A42),
   selection: Color(0x66C8CCD4),
   foreground: Color(0xFF383A42),
@@ -236,11 +362,11 @@ extension AppPaletteDetails on AppPalette {
   Color terminalMutedForegroundFor(Brightness b) => mutedForegroundFor(b);
   Color terminalBorderFor(Brightness b) => hairlineFor(b);
 
-  TerminalTheme terminalThemeFor(Brightness brightness) =>
+  AppTerminalTheme terminalThemeFor(Brightness brightness) =>
       brightness == Brightness.dark ? terminalTheme : lightTerminalTheme;
 
-  TerminalTheme get terminalTheme => _spec.terminalDark;
-  TerminalTheme get lightTerminalTheme => _spec.terminalLight;
+  AppTerminalTheme get terminalTheme => _spec.terminalDark;
+  AppTerminalTheme get lightTerminalTheme => _spec.terminalLight;
 
   PaletteSpec get _spec => switch (this) {
     AppPalette.tunn => const PaletteSpec(
@@ -278,7 +404,7 @@ extension AppPaletteDetails on AppPalette {
       keyBackgroundLight: Color(0xFFFFFFFF),
       keyEdgeLight: Color(0xFFC9C9C4),
       keyActiveLight: Color(0xFFE7E7E3),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFF7DD3A8),
         selection: Color(0x664A4A4A),
         foreground: Color(0xFFE4E4E4),
@@ -303,7 +429,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFF7DD3A8),
         searchHitForeground: Color(0xFF161616),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF177A52),
         selection: Color(0x66C9C9C4),
         foreground: Color(0xFF1F1F1F),
@@ -347,7 +473,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFF38BA8),
       canvasLight: Color(0xFFEFF1F5),
       foregroundLight: Color(0xFF1E1E2E),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFF5E0DC),
         selection: Color(0x6645475A),
         foreground: Color(0xFFCDD6F4),
@@ -372,7 +498,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFFA6E3A1),
         searchHitForeground: Color(0xFF0F0F18),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF4C4F69),
         selection: Color(0x66ACB0BE),
         foreground: Color(0xFF4C4F69),
@@ -416,7 +542,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFF7768E),
       canvasLight: Color(0xFFE9ECF5),
       foregroundLight: Color(0xFF111A2D),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFC0CAF5),
         selection: Color(0x66565F89),
         foreground: Color(0xFFC0CAF5),
@@ -441,7 +567,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFF7AA2F7),
         searchHitForeground: Color(0xFF0A0E1A),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF3760BF),
         selection: Color(0x66899AD6),
         foreground: Color(0xFF3760BF),
@@ -485,7 +611,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFFF5555),
       canvasLight: Color(0xFFF7F7F4),
       foregroundLight: Color(0xFF1F2029),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFF8F8F2),
         selection: Color(0x66565F89),
         foreground: Color(0xFFF8F8F2),
@@ -510,7 +636,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFF50FA7B),
         searchHitForeground: Color(0xFF15161E),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF282A36),
         selection: Color(0x66C7C8D1),
         foreground: Color(0xFF282A36),
@@ -554,7 +680,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFBF616A),
       canvasLight: Color(0xFFECEFF4),
       foregroundLight: Color(0xFF2E3440),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFD8DEE9),
         selection: Color(0x664C566A),
         foreground: Color(0xFFE5E9F0),
@@ -579,7 +705,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFF88C0D0),
         searchHitForeground: Color(0xFF1E222B),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF2E3440),
         selection: Color(0x66D8DEE9),
         foreground: Color(0xFF2E3440),
@@ -623,7 +749,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFFB4934),
       canvasLight: Color(0xFFFBF1C7),
       foregroundLight: Color(0xFF3C3836),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFEBDBB2),
         selection: Color(0x66504945),
         foreground: Color(0xFFEBDBB2),
@@ -648,7 +774,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFF98971A),
         searchHitForeground: Color(0xFF1A1B1B),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF3C3836),
         selection: Color(0x66D5C4A1),
         foreground: Color(0xFF3C3836),
@@ -692,7 +818,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFDC322F),
       canvasLight: Color(0xFFFDF6E3),
       foregroundLight: Color(0xFF073642),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFF93A1A1),
         selection: Color(0x66586E75),
         foreground: Color(0xFFEEE8D5),
@@ -717,7 +843,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFF268BD2),
         searchHitForeground: Color(0xFF002731),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF586E75),
         selection: Color(0x66EEE8D5),
         foreground: Color(0xFF586E75),
@@ -761,7 +887,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFE06C75),
       canvasLight: Color(0xFFECEFF4),
       foregroundLight: Color(0xFF282C34),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFABB2BF),
         selection: Color(0x665C6370),
         foreground: Color(0xFFABB2BF),
@@ -806,7 +932,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFEB6F92),
       canvasLight: Color(0xFFFFFAF3),
       foregroundLight: Color(0xFF191724),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFE0DEF4),
         selection: Color(0x66524F67),
         foreground: Color(0xFFE0DEF4),
@@ -831,7 +957,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFFC4A7E7),
         searchHitForeground: Color(0xFF191724),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF575279),
         selection: Color(0x66DFDAD9),
         foreground: Color(0xFF575279),
@@ -875,7 +1001,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFE67E80),
       canvasLight: Color(0xFFFDF6E3),
       foregroundLight: Color(0xFF3A464C),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFD3C6AA),
         selection: Color(0x66543A48),
         foreground: Color(0xFFD3C6AA),
@@ -900,7 +1026,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFFA7C080),
         searchHitForeground: Color(0xFF1E2326),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF5C6A72),
         selection: Color(0x66D8D3BA),
         foreground: Color(0xFF5C6A72),
@@ -944,7 +1070,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFF92672),
       canvasLight: Color(0xFFF7F7EF),
       foregroundLight: Color(0xFF272822),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFF8F8F2),
         selection: Color(0x6649435C),
         foreground: Color(0xFFF8F8F2),
@@ -969,7 +1095,7 @@ extension AppPaletteDetails on AppPalette {
         searchHitBackgroundCurrent: Color(0xFFA6E22E),
         searchHitForeground: Color(0xFF1B1C1A),
       ),
-      terminalLight: TerminalTheme(
+      terminalLight: AppTerminalTheme(
         cursor: Color(0xFF272822),
         selection: Color(0x66D7D7C7),
         foreground: Color(0xFF272822),
@@ -1013,7 +1139,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFFF3333),
       canvasLight: Color(0xFFFFF8E7),
       foregroundLight: Color(0xFF191E2A),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFE6B673),
         selection: Color(0x66409FFF),
         foreground: Color(0xFFB3B1AD),
@@ -1058,7 +1184,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFC34043),
       canvasLight: Color(0xFFF2ECBC),
       foregroundLight: Color(0xFF1F1F28),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFDCD7BA),
         selection: Color(0x6654546D),
         foreground: Color(0xFFDCD7BA),
@@ -1103,7 +1229,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFEF5350),
       canvasLight: Color(0xFFEAF4FF),
       foregroundLight: Color(0xFF011627),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFF80A4C2),
         selection: Color(0x664B6479),
         foreground: Color(0xFFD6DEEB),
@@ -1148,7 +1274,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFF07178),
       canvasLight: Color(0xFFF2F0FF),
       foregroundLight: Color(0xFF292D3E),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFFFCC00),
         selection: Color(0x66444A73),
         foreground: Color(0xFFA6ACCD),
@@ -1193,7 +1319,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFFF5370),
       canvasLight: Color(0xFFFFF0FB),
       foregroundLight: Color(0xFF241B3D),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFFF7EDB),
         selection: Color(0x665A3D8E),
         foreground: Color(0xFFF4F4F7),
@@ -1238,7 +1364,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFF85149),
       canvasLight: Color(0xFFF0F3F6),
       foregroundLight: Color(0xFF24292F),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFC9D1D9),
         selection: Color(0x66388BFD),
         foreground: Color(0xFFC9D1D9),
@@ -1283,7 +1409,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFE95678),
       canvasLight: Color(0xFFFDF0ED),
       foregroundLight: Color(0xFF1C1E26),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFE95678),
         selection: Color(0x662E303E),
         foreground: Color(0xFFD5D8DA),
@@ -1328,7 +1454,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFE27878),
       canvasLight: Color(0xFFE8E9EC),
       foregroundLight: Color(0xFF33374C),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFC6C8D1),
         selection: Color(0x661E2132),
         foreground: Color(0xFFC6C8D1),
@@ -1373,7 +1499,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFFC5D7C),
       canvasLight: Color(0xFFF4F3F1),
       foregroundLight: Color(0xFF33353F),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFE2E2E3),
         selection: Color(0x66414550),
         foreground: Color(0xFFE2E2E3),
@@ -1418,7 +1544,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFDCA3A3),
       canvasLight: Color(0xFFF2F1E9),
       foregroundLight: Color(0xFF3F3F3F),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFDCDCCC),
         selection: Color(0x66709080),
         foreground: Color(0xFFDCDCCC),
@@ -1463,7 +1589,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFEE5396),
       canvasLight: Color(0xFFF4F4F5),
       foregroundLight: Color(0xFF161616),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFFF2F4F8),
         selection: Color(0x662A2A2A),
         foreground: Color(0xFFF2F4F8),
@@ -1508,7 +1634,7 @@ extension AppPaletteDetails on AppPalette {
       danger: Color(0xFFD0679D),
       canvasLight: Color(0xFFEFF3F9),
       foregroundLight: Color(0xFF1B1E28),
-      terminalDark: TerminalTheme(
+      terminalDark: AppTerminalTheme(
         cursor: Color(0xFF5DE4C7),
         selection: Color(0x66303340),
         foreground: Color(0xFFE4F0FB),

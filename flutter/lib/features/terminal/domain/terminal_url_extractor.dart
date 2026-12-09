@@ -1,9 +1,9 @@
 import 'dart:math' as math;
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_buffer_bounds.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_hard_wrap_matcher.dart';
+import 'package:vt/vt.dart';
 
 /// An `http://` or `https://` link target.
 final class TerminalUrlTarget extends TerminalTapTarget {
@@ -45,8 +45,12 @@ const _loopbackHosts = {'localhost', '127.0.0.1', '0.0.0.0', '::1'};
 ///
 /// File paths and OSC 8 `file://` links are intentionally excluded here; use
 /// [extractTerminalTapTargetAt] to extract both URLs and file paths.
-String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
-  return switch (extractTerminalTapTargetAt(terminal, offset)) {
+String? extractTerminalUrlAt(
+  VtTerminal terminal,
+  VtCellOffset offset, {
+  VtFrame? frame,
+}) {
+  return switch (extractTerminalTapTargetAt(terminal, offset, frame: frame)) {
     TerminalUrlTarget(:final url) => url,
     _ => null,
   };
@@ -71,35 +75,55 @@ String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
 /// column accurately across double-width characters (CJK, emoji) and surrogate
 /// pairs. Out-of-range offsets yield null rather than throwing.
 TerminalTapTarget? extractTerminalTapTargetAt(
-  Terminal terminal,
-  CellOffset offset,
-) {
+  VtTerminal terminal,
+  VtCellOffset offset, {
+  VtFrame? frame,
+}) {
+  if (terminal.isDisposed || offset.x < 0 || offset.y < 0) {
+    return null;
+  }
   // An OSC 8 hyperlink wins: its visible label (`#376` or a short filename)
   // usually carries no full target at all, and when it does the program's own
   // target is authoritative.
-  final hyperlink = terminal.linkAt(offset);
-  if (hyperlink != null) {
-    final uri = Uri.tryParse(hyperlink);
-    if (uri != null) {
-      if (uri.scheme == 'http' || uri.scheme == 'https') {
-        return TerminalUrlTarget(hyperlink);
-      }
-      if (uri.scheme == 'file') {
-        return parseOsc8FileUri(uri);
+  if (offset.x < terminal.cols && offset.y < terminal.rows) {
+    final hyperlink = terminal.gridRef(offset.toGridPoint())?.hyperlinkUri;
+    if (hyperlink != null && hyperlink.isNotEmpty) {
+      final uri = Uri.tryParse(hyperlink);
+      if (uri != null) {
+        if (uri.scheme == 'http' || uri.scheme == 'https') {
+          return TerminalUrlTarget(hyperlink);
+        }
+        if (uri.scheme == 'file' &&
+            uri.hasAuthority &&
+            _hasExplicitFilePath(hyperlink, uri)) {
+          return parseOsc8FileUri(uri);
+        }
       }
     }
   }
-  final buffer = terminal.buffer;
-  final lines = buffer.lines;
+
+  late final VtFrame resolvedFrame;
+  if (frame != null) {
+    resolvedFrame = frame;
+  } else {
+    final viewport = VtViewport(terminal: terminal);
+    try {
+      resolvedFrame = viewport.update();
+    } finally {
+      viewport.dispose();
+    }
+  }
+
+  final lines = resolvedFrame.viewportRows;
   if (offset.y < 0 || offset.y >= lines.length) {
     return null;
   }
   final tappedLine = lines[offset.y];
-  final width = math.min(tappedLine.length, terminal.viewWidth);
+  final width = math.min(tappedLine.cells.length, resolvedFrame.cols);
   if (offset.x < 0 || offset.x >= width) {
     return null;
   }
-  final tappedCp = tappedLine.getCodePoint(offset.x);
+  final tappedCp = tappedLine.codePointAt(offset.x);
   if (isVerticalBorder(tappedCp)) {
     return null;
   }
@@ -108,10 +132,10 @@ TerminalTapTarget? extractTerminalTapTargetAt(
   }
 
   final bounds = detectTerminalHorizontalBounds(
-    buffer,
+    resolvedFrame,
     offset.y,
     offset.x,
-    terminal.viewWidth,
+    resolvedFrame.cols,
   );
   if (offset.x < bounds.contentLeft ||
       offset.x >= bounds.rightFor(tappedLine)) {
@@ -140,7 +164,7 @@ TerminalTapTarget? extractTerminalTapTargetAt(
       }
       if (hardStepsUp < _maxHardWrapRows) {
         final match = checkHardWrappedContinuation(
-          buffer,
+          resolvedFrame,
           upperRow: first - 1,
           lowerRow: first,
           bounds: bounds,
@@ -176,7 +200,7 @@ TerminalTapTarget? extractTerminalTapTargetAt(
     }
     if (hardStepsDown < _maxHardWrapRows) {
       final match = checkHardWrappedContinuation(
-        buffer,
+        resolvedFrame,
         upperRow: last,
         lowerRow: last + 1,
         bounds: bounds,
@@ -257,6 +281,21 @@ TerminalTapTarget? extractTerminalTapTargetAt(
   }
 
   return extractPlainTextFilePathAt(text, tappedIndex);
+}
+
+/// True when a `file://` [uri] carries an explicit path segment in [raw] rather
+/// than an empty authority-only string (`file://`, `file://host`, `file://#a`).
+bool _hasExplicitFilePath(String raw, Uri uri) {
+  final afterScheme = raw.indexOf('://');
+  if (afterScheme < 0) return false;
+  final rest = raw.substring(afterScheme + 3);
+  final slash = rest.indexOf('/');
+  if (slash < 0) return false;
+  final query = rest.indexOf('?');
+  final frag = rest.indexOf('#');
+  if (query >= 0 && query < slash) return false;
+  if (frag >= 0 && frag < slash) return false;
+  return uri.path.isNotEmpty;
 }
 
 /// True when [url] has a non-empty host after `://`, rejecting degenerate

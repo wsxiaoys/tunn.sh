@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -12,6 +11,7 @@ import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -479,11 +479,13 @@ void main() {
       expect(_sharedCropMatchRatio(before, whileHeld), greaterThan(0.99));
 
       // User drags to scroll up -> releases immediately and shows scrolled live buffer.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 120));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 120));
       await tester.pump();
 
       final afterScroll = await _captureBoundary(tester, env.boundaryKey);
       expect(_sharedCropMatchRatio(before, afterScroll), lessThan(0.95));
+      // Drain VtTerminalView's gesture recognizer timer before teardown.
+      await tester.pump(const Duration(milliseconds: 500));
     },
   );
 
@@ -500,27 +502,28 @@ void main() {
       expect(initialMax, greaterThan(500));
 
       // User scrolls up near the top of scrollback (well below post-resize max).
-      await tester.drag(find.byType(TerminalView), const Offset(0, 260));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 260));
       await tester.pumpAndSettle();
       env.scrollController.jumpTo(120);
       await tester.pump();
       expect(env.scrollController.offset, closeTo(120, 1.0));
 
-      final render =
-          tester.state<TerminalViewState>(find.byType(TerminalView)).renderTerminal;
-      expect(render.stickToBottom, isFalse, reason: 'step 0: stickToBottom');
+      final viewState = tester.state<VtTerminalViewState>(
+        find.byType(VtTerminalView),
+      );
+      expect(viewState.isStickingToBottom, isFalse, reason: 'step 0: stickToBottom');
 
       // Trigger resize hold.
       env.sizeNotifier.value = const Size(620, 520);
       await tester.pump();
-      expect(render.stickToBottom, isFalse, reason: 'step 1: stickToBottom');
+      expect(viewState.isStickingToBottom, isFalse, reason: 'step 1: stickToBottom');
       expect(
         env.scrollController.offset,
         closeTo(120, 1.0),
         reason: 'step 1: after resize layout',
       );
       await tester.pump(const Duration(milliseconds: 260));
-      expect(render.stickToBottom, isFalse, reason: 'step 2: stickToBottom');
+      expect(viewState.isStickingToBottom, isFalse, reason: 'step 2: stickToBottom');
       expect(
         env.scrollController.offset,
         closeTo(120, 1.0),
@@ -531,7 +534,7 @@ void main() {
       env.session.emit(_damageChunk);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
-      expect(render.stickToBottom, isFalse, reason: 'step 3: stickToBottom');
+      expect(viewState.isStickingToBottom, isFalse, reason: 'step 3: stickToBottom');
       expect(
         env.scrollController.offset,
         closeTo(120, 1.0),
@@ -542,7 +545,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 2));
       env.session.emit(_buildFullRepaint(90));
       await tester.pump();
-      expect(render.stickToBottom, isFalse, reason: 'step 4: stickToBottom');
+      expect(viewState.isStickingToBottom, isFalse, reason: 'step 4: stickToBottom');
       expect(
         env.scrollController.offset,
         closeTo(120, 1.0),
@@ -551,7 +554,7 @@ void main() {
 
       // Wait for healthy 60ms release.
       await tester.pump(const Duration(milliseconds: 80));
-      expect(render.stickToBottom, isFalse, reason: 'step 5: stickToBottom');
+      expect(viewState.isStickingToBottom, isFalse, reason: 'step 5: stickToBottom');
 
       final newMax = env.scrollController.position.maxScrollExtent;
       expect(newMax, greaterThan(200));
@@ -577,7 +580,7 @@ void main() {
       final env = await mountConnectedSurface(tester, connect: false);
       final bg = AppPalette.catppuccin.terminalBackgroundFor(Brightness.dark);
       // No live session: write directly to terminal buffer.
-      env.controller.terminal.write(_buildInitialScreen(24));
+      env.controller.writeTerminal(_buildInitialScreen(24));
       await tester.pump();
 
       final before = await _captureBoundary(tester, env.boundaryKey);
@@ -589,7 +592,7 @@ void main() {
       await tester.pump();
 
       // Mutate buffer right away and pump 1 frame: live buffer must paint immediately.
-      env.controller.terminal.write('\x1b[2J\x1b[Hdone\r\n');
+      env.controller.writeTerminal('\x1b[2J\x1b[Hdone\r\n');
       await tester.pump();
 
       final after = await _captureBoundary(tester, env.boundaryKey);

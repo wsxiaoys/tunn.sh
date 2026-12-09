@@ -1,9 +1,9 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keyboard_bar_keys.dart';
+import 'package:vt/vt.dart';
 
 /// Compact 2-row quick-reply keypad shown while an agent is blocked waiting
 /// for user input and the soft keyboard is down. Key taps send directly
@@ -75,7 +75,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     brightness: brightness,
                     minWidth: 0,
                     horizontalPadding: 4,
-                    onPressed: () => controller.sendKey(TerminalKey.escape),
+                    onPressed: () => controller.sendKey(VtKey.escape),
                   ),
                 ),
                 Expanded(
@@ -85,9 +85,9 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     brightness: brightness,
                     minWidth: 0,
                     horizontalPadding: 4,
-                    onPressed: () => controller.sendKey(TerminalKey.tab),
+                    onPressed: () => controller.sendKey(VtKey.tab),
                     onLongPress: () =>
-                        controller.sendKey(TerminalKey.tab, shift: true),
+                        controller.sendKey(VtKey.tab, shift: true),
                   ),
                 ),
                 Expanded(
@@ -108,7 +108,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
-                    onPressed: () => controller.sendKey(TerminalKey.arrowUp),
+                    onPressed: () => controller.sendKey(VtKey.arrowUp),
                   ),
                 ),
                 Expanded(
@@ -118,7 +118,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
-                    onPressed: () => controller.sendKey(TerminalKey.arrowDown),
+                    onPressed: () => controller.sendKey(VtKey.arrowDown),
                   ),
                 ),
                 Expanded(
@@ -128,7 +128,7 @@ class TerminalBlockedKeypad extends StatelessWidget {
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
-                    onPressed: () => controller.sendKey(TerminalKey.enter),
+                    onPressed: () => controller.sendKey(VtKey.enter),
                   ),
                 ),
                 const SizedBox(width: terminalKeyboardDockGap),

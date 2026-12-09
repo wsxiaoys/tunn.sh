@@ -1,19 +1,31 @@
-import 'package:conduit_vt/conduit_vt.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:vt/vt.dart';
 
-/// Pumps a scrollback-filled [TerminalView] at a compact/mobile width so the
+void _write(VtTerminal terminal, String text) {
+  terminal.write(Uint8List.fromList(utf8.encode(text)));
+}
+
+/// Pumps a scrollback-filled [VtTerminalView] at a compact/mobile width so the
 /// selection handles can be driven with synthetic pointer gestures.
-Future<({Terminal terminal, TerminalController controller})> pumpTerminal(
+Future<({VtTerminal terminal, ChangeNotifier repaint})> pumpTerminal(
   WidgetTester tester, {
   int lines = 120,
   String Function(int i)? line,
   AlignmentGeometry alignment = Alignment.center,
   Widget Function(Widget app)? wrap,
 }) async {
-  final terminal = Terminal();
-  final controller = TerminalController();
-  addTearDown(controller.dispose);
+  final terminal = VtTerminal(cols: 80, rows: 24)
+    ..scrollbackMaxBytes = null
+    ..scrollbackMaxLines = 10000;
+  final repaint = ChangeNotifier();
+  addTearDown(() {
+    repaint.dispose();
+    terminal.dispose();
+  });
   final app = MaterialApp(
     home: Scaffold(
       body: Align(
@@ -21,7 +33,7 @@ Future<({Terminal terminal, TerminalController controller})> pumpTerminal(
         child: SizedBox(
           width: 360,
           height: 480,
-          child: TerminalView(terminal, controller: controller),
+          child: VtTerminalView(terminal, repaint: repaint),
         ),
       ),
     ),
@@ -29,50 +41,56 @@ Future<({Terminal terminal, TerminalController controller})> pumpTerminal(
   await tester.pumpWidget(wrap?.call(app) ?? app);
   await tester.pump();
   for (var i = 0; i < lines; i++) {
-    terminal.write(
+    _write(
+      terminal,
       '${line?.call(i) ?? 'alpha bravo charlie delta echo $i'}\r\n',
     );
   }
+  repaint.notifyListeners();
   await tester.pump();
   await tester.pump();
-  return (terminal: terminal, controller: controller);
+  return (terminal: terminal, repaint: repaint);
 }
-
-/// The buffer row currently at the top of the viewport.
-int topVisibleRow(Terminal terminal) =>
-    terminal.buffer.absoluteCursorY - (terminal.viewHeight - 1);
 
 /// Pumps a terminal whose lines are short enough to occupy one buffer row each,
 /// with a single blank row at [blankIndex].
-Future<({Terminal terminal, TerminalController controller})>
+Future<({VtTerminal terminal, ChangeNotifier repaint})>
 pumpTerminalWithBlankRow(
   WidgetTester tester, {
   int lines = 140,
   int blankIndex = 115,
 }) async {
-  final terminal = Terminal();
-  final controller = TerminalController();
-  addTearDown(controller.dispose);
-  await tester.pumpWidget(
-    MaterialApp(
-      home: Scaffold(
-        body: Center(
-          child: SizedBox(
-            width: 360,
-            height: 480,
-            child: TerminalView(terminal, controller: controller),
-          ),
-        ),
-      ),
-    ),
+  return pumpTerminal(
+    tester,
+    lines: lines,
+    line: (i) => i == blankIndex ? '' : 'word$i',
   );
-  await tester.pump();
-  for (var i = 0; i < lines; i++) {
-    terminal.write(i == blankIndex ? '\r\n' : 'word$i\r\n');
-  }
-  await tester.pump();
-  await tester.pump();
-  return (terminal: terminal, controller: controller);
+}
+
+/// The screen-space row currently at the top of the viewport.
+int topVisibleRow(VtTerminalViewState state) => state.scrollbar.offset;
+
+/// Raw (non-ordered) screen-space endpoints of the active selection.
+({GridPoint start, GridPoint end}) rawSelectionPoints(
+  VtTerminalViewState state,
+) {
+  final sel = state.selection!;
+  return (
+    start: sel.start.pointIn(PointSpace.screen)!,
+    end: sel.end.pointIn(PointSpace.screen)!,
+  );
+}
+
+/// Ordered (top-left to bottom-right) screen-space endpoints of the active
+/// selection.
+({GridPoint start, GridPoint end}) orderedSelectionPoints(
+  VtTerminalViewState state,
+) {
+  final ordered = state.selection!.ordered();
+  return (
+    start: ordered.start.pointIn(PointSpace.screen)!,
+    end: ordered.end.pointIn(PointSpace.screen)!,
+  );
 }
 
 /// Drags from [from] to [to] in [steps] moves, then releases.
@@ -103,7 +121,7 @@ Offset handleCircle(Offset anchor) => anchor.translate(0.0, 11.0);
 ScrollPosition terminalScroll(WidgetTester tester) => tester
     .state<ScrollableState>(
       find.descendant(
-        of: find.byType(TerminalView),
+        of: find.byType(VtTerminalView),
         matching: find.byType(Scrollable),
       ),
     )
@@ -113,87 +131,97 @@ void main() {
   testWidgets(
     'dragging the start handle to the top edge selects the top visible cell',
     (tester) async {
-      final env = await pumpTerminal(tester);
-      final render = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cell = render.cellSize;
-      final topRow = topVisibleRow(env.terminal);
+      await pumpTerminal(tester);
+      final viewFinder = find.byType(VtTerminalView);
+      final state = tester.state<VtTerminalViewState>(viewFinder);
+      final box = tester.renderObject<RenderBox>(viewFinder);
+      final cell = state.cellSize;
+      final topRow = topVisibleRow(state);
+      final targetViewportRow = state.scrollbar.length - 4;
 
-      render.selectWord(render.cursorOffset.translate(0.0, -cell.height * 3.0));
+      state.selectWord(
+        Offset(cell.width * 2.0, (targetViewportRow + 0.5) * cell.height),
+      );
       await tester.pump();
-      expect(env.controller.selection!.begin.y, greaterThan(topRow));
+      expect(rawSelectionPoints(state).start.y, greaterThan(topRow));
 
-      final handle = render.selectionStartHandleOffset!;
+      final handle = state.selectionStartHandleOffset!;
       await dragHandle(
         tester,
-        handle.translate(0.0, 11.0),
-        render.localToGlobal(Offset(cell.width * 4.0, 1.0)),
+        handleCircle(handle),
+        box.localToGlobal(Offset(cell.width * 4.0, 1.0)),
       );
 
-      expect(env.controller.selection!.begin.y, topRow);
+      expect(rawSelectionPoints(state).start.y, topRow);
     },
   );
 
   testWidgets(
     'dragging the end handle past the start extends the range to the finger',
     (tester) async {
-      final env = await pumpTerminal(tester);
-      final render = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cell = render.cellSize;
-      final topRow = topVisibleRow(env.terminal);
+      await pumpTerminal(tester);
+      final viewFinder = find.byType(VtTerminalView);
+      final state = tester.state<VtTerminalViewState>(viewFinder);
+      final box = tester.renderObject<RenderBox>(viewFinder);
+      final cell = state.cellSize;
+      final topRow = topVisibleRow(state);
+      final targetViewportRow = state.scrollbar.length - 4;
 
-      render.selectWord(render.cursorOffset.translate(0.0, -cell.height * 3.0));
+      state.selectWord(
+        Offset(cell.width * 2.0, (targetViewportRow + 0.5) * cell.height),
+      );
       await tester.pump();
-      final wordRow = env.controller.selection!.end.y;
-      expect(wordRow, greaterThan(topRow));
+      final wordStartRow = rawSelectionPoints(state).start.y;
+      expect(rawSelectionPoints(state).end.y, greaterThan(topRow));
 
-      final handle = render.selectionEndHandleOffset!;
+      final handle = state.selectionEndHandleOffset!;
       await dragHandle(
         tester,
-        handle.translate(0.0, 11.0),
-        render.localToGlobal(Offset(cell.width * 20.0, 1.0)),
+        handleCircle(handle),
+        box.localToGlobal(Offset(cell.width * 20.0, 1.0)),
       );
 
-      final selection = env.controller.selection!;
+      final raw = rawSelectionPoints(state);
+      final ordered = orderedSelectionPoints(state);
       // The extent endpoint followed the finger while the base stayed put.
-      expect(selection.end.y, topRow);
-      expect(selection.begin.y, wordRow);
-      expect(selection.normalized.begin.y, topRow);
+      expect(raw.end.y, topRow);
+      expect(raw.start.y, wordStartRow);
+      expect(ordered.start.y, topRow);
     },
   );
 
   testWidgets(
     'holding a handle at the top edge auto-scrolls and keeps extending',
     (tester) async {
-      final env = await pumpTerminal(tester);
-      final render = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cell = render.cellSize;
-      final topRow = topVisibleRow(env.terminal);
+      await pumpTerminal(tester);
+      final viewFinder = find.byType(VtTerminalView);
+      final state = tester.state<VtTerminalViewState>(viewFinder);
+      final box = tester.renderObject<RenderBox>(viewFinder);
+      final cell = state.cellSize;
+      final topRow = topVisibleRow(state);
+      final targetViewportRow = state.scrollbar.length - 4;
 
-      render.selectWord(render.cursorOffset.translate(0.0, -cell.height * 3.0));
+      state.selectWord(
+        Offset(cell.width * 2.0, (targetViewportRow + 0.5) * cell.height),
+      );
       await tester.pump();
-      expect(env.controller.selection!.begin.y, greaterThan(topRow));
+      expect(rawSelectionPoints(state).start.y, greaterThan(topRow));
 
-      final handle = render.selectionStartHandleOffset!;
-      final gesture = await tester.startGesture(handle.translate(0.0, 11.0));
+      final handle = state.selectionStartHandleOffset!;
+      final gesture = await tester.startGesture(handleCircle(handle));
       await tester.pump();
-      await gesture.moveTo(render.localToGlobal(Offset(cell.width * 4.0, 1.0)));
+      await gesture.moveTo(box.localToGlobal(Offset(cell.width * 4.0, 1.0)));
       await tester.pump();
 
       // Park the finger at the top edge: the viewport scrolls and the selection
       // start crosses past the row that was visible when the drag began.
       await tester.pump(const Duration(milliseconds: 400));
-      final parked = env.controller.selection!.begin.y;
+      final parked = rawSelectionPoints(state).start.y;
       expect(parked, lessThan(topRow));
 
       // Still held at the edge, the selection keeps growing.
       await tester.pump(const Duration(milliseconds: 200));
-      expect(env.controller.selection!.begin.y, lessThan(parked));
+      expect(rawSelectionPoints(state).start.y, lessThan(parked));
 
       await gesture.up();
       await tester.pump();
@@ -204,23 +232,27 @@ void main() {
     'long-press drag follows the finger onto a blank line and past words',
     (tester) async {
       final env = await pumpTerminalWithBlankRow(tester);
-      final render = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cell = render.cellSize;
-      final buffer = env.terminal.buffer;
-      final topRow = topVisibleRow(env.terminal);
-      final lastRow = buffer.absoluteCursorY;
+      final viewFinder = find.byType(VtTerminalView);
+      final state = tester.state<VtTerminalViewState>(viewFinder);
+      final box = tester.renderObject<RenderBox>(viewFinder);
+      final cell = state.cellSize;
+      final topRow = topVisibleRow(state);
+      final bottomRow = topRow + state.scrollbar.length - 1;
 
-      Offset pointAt(int col, int row) => render.localToGlobal(
-        render.getOffset(CellOffset(col, row)) +
-            Offset(cell.width / 2, cell.height / 2),
-      );
+      Offset pointAt(int col, int screenRow) {
+        final viewportRow = screenRow - state.scrollbar.offset;
+        return box.localToGlobal(
+          Offset(
+            col * cell.width + cell.width / 2,
+            viewportRow * cell.height + cell.height / 2,
+          ),
+        );
+      }
 
       // Locate the blank line inside the visible window.
       var blankRow = -1;
-      for (var row = topRow + 2; row < lastRow - 4; row++) {
-        if (buffer.getWordBoundary(CellOffset(0, row)) == null) {
+      for (var row = topRow + 2; row < bottomRow - 4; row++) {
+        if (env.terminal.selectWord(GridPoint.screen(0, row)) == null) {
           blankRow = row;
           break;
         }
@@ -229,28 +261,28 @@ void main() {
       final wordRow = blankRow + 3;
       final targetRow = blankRow - 3;
 
-      // A long press selects the word under the finger.
+      // A long press starts a selection on the row under the finger.
       final gesture = await tester.startGesture(pointAt(1, wordRow));
       await tester.pump(const Duration(milliseconds: 600));
-      final pressed = env.controller.selection;
-      expect(pressed, isNotNull);
-      expect(pressed!.begin.y, wordRow);
+      expect(state.selection, isNotNull);
+      expect(rawSelectionPoints(state).start.y, wordRow);
 
       // Dragging the finger onto the blank line must still move the range.
       await gesture.moveTo(pointAt(7, blankRow));
       await tester.pump();
-      expect(env.controller.selection!.normalized.begin.y, blankRow);
+      expect(orderedSelectionPoints(state).start.y, blankRow);
 
       // The moving endpoint tracks the finger's own cell, not a word boundary.
       await gesture.moveTo(pointAt(7, targetRow));
       await tester.pump();
       expect(
-        env.controller.selection!.normalized.begin,
-        CellOffset(7, targetRow),
+        orderedSelectionPoints(state).start,
+        GridPoint.screen(7, targetRow),
       );
 
       await gesture.up();
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(toolbar, findsOneWidget);
     },
   );
 
@@ -258,14 +290,14 @@ void main() {
     testWidgets(
       'handles follow the text on scroll and hide once scrolled out of view',
       (tester) async {
-        final env = await pumpTerminal(tester);
-        final render = tester
-            .state<TerminalViewState>(find.byType(TerminalView))
-            .renderTerminal;
-        final cell = render.cellSize;
+        await pumpTerminal(tester);
+        final viewFinder = find.byType(VtTerminalView);
+        final state = tester.state<VtTerminalViewState>(viewFinder);
+        final cell = state.cellSize;
+        final targetViewportRow = state.scrollbar.length - 4;
 
-        render.selectWord(
-          render.cursorOffset.translate(cell.width * 14, -cell.height * 3.0),
+        state.selectWord(
+          Offset(cell.width * 14, (targetViewportRow + 0.5) * cell.height),
         );
         await tester.pump(const Duration(milliseconds: 200));
         expect(toolbar, findsOneWidget);
@@ -282,7 +314,7 @@ void main() {
         position.jumpTo(position.pixels - cell.height * 2);
         await tester.pump();
         expect(toolbar, findsNothing);
-        final highlight = render.globalSelectionRect!;
+        final highlight = state.globalSelectionRect!;
         expect(
           circleOf(startHandle),
           startBefore.translate(0, cell.height * 2),
@@ -302,14 +334,14 @@ void main() {
         expect(endHandle, findsNothing);
         await tester.pump(const Duration(milliseconds: 200));
         expect(toolbar, findsNothing);
-        expect(env.controller.selection, isNotNull);
+        expect(state.selection, isNotNull);
 
         // Back into view, the handles return at the text.
         position.jumpTo(position.pixels + cell.height * 20);
         await tester.pump();
         expect(
           circleOf(startHandle),
-          render.globalSelectionRect!.bottomLeft.translate(0, 11),
+          state.globalSelectionRect!.bottomLeft.translate(0, 11),
         );
       },
     );
@@ -317,25 +349,26 @@ void main() {
     testWidgets('on a short word each handle circle drags its own endpoint', (
       tester,
     ) async {
-      final env = await pumpTerminal(tester, line: (i) => 'ab cd efgh ijkl $i');
-      final render = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cell = render.cellSize;
-      final row = env.terminal.buffer.absoluteCursorY - 4;
-      Offset pointAt(int col, int r) => render.localToGlobal(
-        render.getOffset(CellOffset(col, r)) +
-            Offset(cell.width / 2, cell.height / 2),
-      );
+      await pumpTerminal(tester, line: (i) => 'ab cd efgh ijkl $i');
+      final viewFinder = find.byType(VtTerminalView);
+      final state = tester.state<VtTerminalViewState>(viewFinder);
+      final cell = state.cellSize;
+      final viewportRow = state.scrollbar.length - 5;
+      final screenRow = state.scrollbar.offset + viewportRow;
 
       // "cd" occupies cells 3..4; its handles are two cells apart, well
       // inside one 72pt touch target.
-      render.selectWord(render.globalToLocal(pointAt(3, row)));
+      state.selectWord(
+        Offset(
+          3 * cell.width + cell.width / 2,
+          viewportRow * cell.height + cell.height / 2,
+        ),
+      );
       await tester.pump();
-      expect(env.controller.selection!.normalized.begin, CellOffset(3, row));
-      expect(env.controller.selection!.normalized.end, CellOffset(5, row));
-      final startCircle = handleCircle(render.selectionStartHandleOffset!);
-      final endCircle = handleCircle(render.selectionEndHandleOffset!);
+      expect(orderedSelectionPoints(state).start, GridPoint.screen(3, screenRow));
+      expect(orderedSelectionPoints(state).end, GridPoint.screen(4, screenRow));
+      final startCircle = handleCircle(state.selectionStartHandleOffset!);
+      final endCircle = handleCircle(state.selectionEndHandleOffset!);
       expect((endCircle - startCircle).distance, lessThan(36));
 
       // Grabbing the left circle and dragging left moves the start only.
@@ -344,65 +377,71 @@ void main() {
         startCircle,
         startCircle.translate(-cell.width * 3, 0),
       );
-      expect(env.controller.selection!.normalized.begin, CellOffset(0, row));
-      expect(env.controller.selection!.normalized.end, CellOffset(5, row));
+      expect(orderedSelectionPoints(state).start, GridPoint.screen(0, screenRow));
+      expect(orderedSelectionPoints(state).end, GridPoint.screen(4, screenRow));
 
       // Grabbing the right circle and dragging right moves the end only.
-      final endNow = handleCircle(render.selectionEndHandleOffset!);
+      final endNow = handleCircle(state.selectionEndHandleOffset!);
       await dragHandle(tester, endNow, endNow.translate(cell.width * 5, 0));
-      expect(env.controller.selection!.normalized.begin, CellOffset(0, row));
-      expect(env.controller.selection!.normalized.end, CellOffset(10, row));
+      expect(orderedSelectionPoints(state).start, GridPoint.screen(0, screenRow));
+      expect(orderedSelectionPoints(state).end, GridPoint.screen(9, screenRow));
     });
 
     testWidgets('nudging a handle circle keeps the endpoint on its own row', (
       tester,
     ) async {
-      final env = await pumpTerminal(tester);
-      final render = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cell = render.cellSize;
+      await pumpTerminal(tester);
+      final viewFinder = find.byType(VtTerminalView);
+      final state = tester.state<VtTerminalViewState>(viewFinder);
+      final cell = state.cellSize;
+      final viewportRow = state.scrollbar.length - 7;
 
-      render.selectWord(
-        render.cursorOffset.translate(cell.width * 7, -cell.height * 6.0),
+      state.selectWord(
+        Offset(cell.width * 7, (viewportRow + 0.5) * cell.height),
       );
       await tester.pump();
-      final before = env.controller.selection!;
+      final before = rawSelectionPoints(state);
 
       for (final dx in [1.0, 2.0, -2.0]) {
-        final end = handleCircle(render.selectionEndHandleOffset!);
+        final end = handleCircle(state.selectionEndHandleOffset!);
         await dragHandle(tester, end, end.translate(dx, 0), steps: 2);
-        expect(env.controller.selection!.end, before.end, reason: 'end dx=$dx');
-        expect(env.controller.selection!.begin, before.begin);
+        expect(
+          rawSelectionPoints(state).end,
+          before.end,
+          reason: 'end dx=$dx',
+        );
+        expect(rawSelectionPoints(state).start, before.start);
 
-        final start = handleCircle(render.selectionStartHandleOffset!);
+        final start = handleCircle(state.selectionStartHandleOffset!);
         await dragHandle(tester, start, start.translate(dx, 0), steps: 2);
         expect(
-          env.controller.selection!.begin,
-          before.begin,
+          rawSelectionPoints(state).start,
+          before.start,
           reason: 'start dx=$dx',
         );
-        expect(env.controller.selection!.end, before.end);
+        expect(rawSelectionPoints(state).end, before.end);
       }
     });
 
     testWidgets('the magnifier stays on screen near the top and side edges', (
       tester,
     ) async {
-      final env = await pumpTerminal(tester, alignment: Alignment.topLeft);
-      final render = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cell = render.cellSize;
+      await pumpTerminal(tester, alignment: Alignment.topLeft);
+      final viewFinder = find.byType(VtTerminalView);
+      final state = tester.state<VtTerminalViewState>(viewFinder);
+      final box = tester.renderObject<RenderBox>(viewFinder);
+      final cell = state.cellSize;
       final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final viewportRow = state.scrollbar.length - 7;
 
-      render.selectWord(
-        render.cursorOffset.translate(cell.width * 7, -cell.height * 6.0),
+      state.selectWord(
+        Offset(cell.width * 7, (viewportRow + 0.5) * cell.height),
       );
       await tester.pump();
-      final selectedRow = env.controller.selection!.begin.y;
+      final selectedViewportRow =
+          rawSelectionPoints(state).start.y - state.scrollbar.offset;
 
-      final start = handleCircle(render.selectionStartHandleOffset!);
+      final start = handleCircle(state.selectionStartHandleOffset!);
       final gesture = await tester.startGesture(start);
       await tester.pump();
       expect(magnifier, findsOneWidget);
@@ -412,7 +451,10 @@ void main() {
       );
       final loupeRect = tester.getRect(magnifier);
       final focal = loupeRect.center + loupe.focalPointOffset;
-      expect(render.getCellOffset(render.globalToLocal(focal)).y, selectedRow);
+      expect(
+        state.localPositionToCell(box.globalToLocal(focal)).y,
+        selectedViewportRow,
+      );
 
       // Top-left corner of the screen (and of the terminal).
       await gesture.moveTo(start.translate(-start.dx + 2, -start.dy + 2));
@@ -422,7 +464,7 @@ void main() {
       expect(rect.top, greaterThanOrEqualTo(0));
 
       // Right edge of the terminal.
-      await gesture.moveTo(Offset(render.size.width - 2, start.dy));
+      await gesture.moveTo(Offset(box.size.width - 2, start.dy));
       await tester.pump();
       rect = tester.getRect(magnifier);
       expect(rect.right, lessThanOrEqualTo(screen.width));
@@ -437,21 +479,26 @@ void main() {
       'long-press on whitespace selects a cell and the drag extends from it',
       (tester) async {
         final env = await pumpTerminalWithBlankRow(tester);
-        final render = tester
-            .state<TerminalViewState>(find.byType(TerminalView))
-            .renderTerminal;
-        final cell = render.cellSize;
-        final buffer = env.terminal.buffer;
-        final topRow = topVisibleRow(env.terminal);
-        final lastRow = buffer.absoluteCursorY;
-        Offset pointAt(int col, int row) => render.localToGlobal(
-          render.getOffset(CellOffset(col, row)) +
-              Offset(cell.width / 2, cell.height / 2),
-        );
+        final viewFinder = find.byType(VtTerminalView);
+        final state = tester.state<VtTerminalViewState>(viewFinder);
+        final box = tester.renderObject<RenderBox>(viewFinder);
+        final cell = state.cellSize;
+        final topRow = topVisibleRow(state);
+        final bottomRow = topRow + state.scrollbar.length - 1;
+
+        Offset pointAt(int col, int screenRow, {double colFraction = 0.5}) {
+          final viewportRow = screenRow - state.scrollbar.offset;
+          return box.localToGlobal(
+            Offset(
+              (col + colFraction) * cell.width,
+              viewportRow * cell.height + cell.height / 2,
+            ),
+          );
+        }
 
         var blankRow = -1;
-        for (var row = topRow + 2; row < lastRow - 4; row++) {
-          if (buffer.getWordBoundary(CellOffset(0, row)) == null) {
+        for (var row = topRow + 2; row < bottomRow - 4; row++) {
+          if (env.terminal.selectWord(GridPoint.screen(0, row)) == null) {
             blankRow = row;
             break;
           }
@@ -461,32 +508,37 @@ void main() {
         // A long press on the blank line selects the cell under the finger.
         final gesture = await tester.startGesture(pointAt(4, blankRow));
         await tester.pump(const Duration(milliseconds: 600));
-        final pressed = env.controller.selection;
-        expect(pressed, isNotNull);
-        expect(pressed!.normalized.begin, CellOffset(4, blankRow));
-        expect(pressed.normalized.end, CellOffset(5, blankRow));
-
-        // Dragging down across lines extends from that cell to the finger.
-        await gesture.moveTo(pointAt(2, blankRow + 2));
-        await tester.pump();
+        expect(state.selection, isNotNull);
         expect(
-          env.controller.selection!.normalized.begin,
-          CellOffset(4, blankRow),
+          orderedSelectionPoints(state).start,
+          GridPoint.screen(4, blankRow),
         );
         expect(
-          env.controller.selection!.normalized.end,
-          CellOffset(3, blankRow + 2),
+          orderedSelectionPoints(state).end,
+          GridPoint.screen(4, blankRow),
+        );
+
+        // Dragging down across lines extends from that cell to the finger.
+        await gesture.moveTo(pointAt(2, blankRow + 2, colFraction: 0.8));
+        await tester.pump();
+        expect(
+          orderedSelectionPoints(state).start,
+          GridPoint.screen(4, blankRow),
+        );
+        expect(
+          orderedSelectionPoints(state).end,
+          GridPoint.screen(2, blankRow + 2),
         );
 
         await gesture.up();
         await tester.pump();
 
         // Past the end of a line's text counts as whitespace too.
-        render.selectWord(render.globalToLocal(pointAt(20, blankRow + 1)));
+        state.selectWord(box.globalToLocal(pointAt(20, blankRow + 1)));
         await tester.pump();
         expect(
-          env.controller.selection!.normalized.begin,
-          CellOffset(20, blankRow + 1),
+          orderedSelectionPoints(state).start,
+          GridPoint.screen(20, blankRow + 1),
         );
       },
     );
@@ -495,29 +547,28 @@ void main() {
       'a cancelled handle drag clears the drag state and stops auto-scroll',
       (tester) async {
         var swipeWon = false;
-        final env = await pumpTerminal(
+        await pumpTerminal(
           tester,
           wrap: (app) => GestureDetector(
             onHorizontalDragStart: (_) => swipeWon = true,
             child: app,
           ),
         );
-        final render = tester
-            .state<TerminalViewState>(find.byType(TerminalView))
-            .renderTerminal;
-        final cell = render.cellSize;
+        final viewFinder = find.byType(VtTerminalView);
+        final state = tester.state<VtTerminalViewState>(viewFinder);
+        final box = tester.renderObject<RenderBox>(viewFinder);
+        final cell = state.cellSize;
+        final targetViewportRow = state.scrollbar.length - 4;
 
-        render.selectWord(
-          render.cursorOffset.translate(0.0, -cell.height * 3.0),
+        state.selectWord(
+          Offset(cell.width * 2.0, (targetViewportRow + 0.5) * cell.height),
         );
         await tester.pump();
 
-        final start = handleCircle(render.selectionStartHandleOffset!);
+        final start = handleCircle(state.selectionStartHandleOffset!);
         final gesture = await tester.startGesture(start);
         await tester.pump();
-        await gesture.moveTo(
-          render.localToGlobal(Offset(cell.width * 4.0, 1.0)),
-        );
+        await gesture.moveTo(box.localToGlobal(Offset(cell.width * 4.0, 1.0)));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
         expect(magnifier, findsOneWidget);
@@ -536,16 +587,16 @@ void main() {
         final stopped = position.pixels;
         await tester.pump(const Duration(milliseconds: 400));
         expect(position.pixels, stopped, reason: 'auto-scroll stopped');
-        expect(env.controller.selection, isNotNull);
+        expect(state.selection, isNotNull);
         expect(toolbar, findsOneWidget);
 
         // A competing gesture (here an ancestor horizontal swipe, like the iOS
         // back gesture) can win the arena from a handle touch; the handle
         // then sees onPanCancel and must drop the loupe and drag state.
-        render.selectWord(Offset(cell.width * 7, render.size.height / 2));
+        state.selectWord(Offset(cell.width * 7, box.size.height / 2));
         await tester.pump(const Duration(milliseconds: 200));
         expect(endHandle, findsOneWidget);
-        final end = handleCircle(render.selectionEndHandleOffset!);
+        final end = handleCircle(state.selectionEndHandleOffset!);
         final swipe = await tester.startGesture(end);
         await tester.pump();
         expect(magnifier, findsOneWidget);
@@ -569,17 +620,18 @@ void main() {
           lines: 60,
           line: (i) => 'row$i target$i',
         );
-        final render = tester
-            .state<TerminalViewState>(find.byType(TerminalView))
-            .renderTerminal;
-        final cell = render.cellSize;
+        final viewFinder = find.byType(VtTerminalView);
+        final state = tester.state<VtTerminalViewState>(viewFinder);
+        final box = tester.renderObject<RenderBox>(viewFinder);
+        final cell = state.cellSize;
 
         // Clear scrollback via CSI 3 J (ED 3), as clear / tmux / TUIs do.
-        expect(env.terminal.buffer.scrollBack, greaterThan(0));
-        env.terminal.write('\x1b[3J');
+        expect(env.terminal.scrollbackRows, greaterThan(0));
+        _write(env.terminal, '\x1b[3J');
+        env.repaint.notifyListeners();
         await tester.pump();
         await tester.pump();
-        expect(env.terminal.buffer.scrollBack, 0);
+        expect(env.terminal.scrollbackRows, 0);
 
         // Select a word on visible row 5 and verify both the selected row and
         // handle position match row 5 (not shifted down by the trimmed count).
@@ -588,27 +640,27 @@ void main() {
           cell.width * 2.0,
           cell.height * targetRow + cell.height / 2,
         );
-        render.selectWord(touchLocal);
+        state.selectWord(touchLocal);
         await tester.pump();
 
-        final selection = env.controller.selection!;
-        expect(selection.begin.y, targetRow);
-        expect(selection.end.y, targetRow);
+        final raw = rawSelectionPoints(state);
+        expect(raw.start.y, targetRow);
+        expect(raw.end.y, targetRow);
 
         final expectedAnchorY =
-            render.localToGlobal(Offset(0, cell.height * (targetRow + 1))).dy;
+            box.localToGlobal(Offset(0, cell.height * (targetRow + 1))).dy;
         expect(
-          render.selectionStartHandleOffset!.dy,
+          state.selectionStartHandleOffset!.dy,
           closeTo(expectedAnchorY, 1.0),
         );
 
         // Dragging the end handle down to row 8 lands on row 8.
         const dragRow = 8;
-        final endCenter = handleCircle(render.selectionEndHandleOffset!);
+        final endCenter = handleCircle(state.selectionEndHandleOffset!);
         await dragHandle(
           tester,
           endCenter,
-          render
+          box
               .localToGlobal(
                 Offset(
                   cell.width * 8.0,
@@ -617,7 +669,7 @@ void main() {
               )
               .translate(0.0, 11.0),
         );
-        expect(env.controller.selection!.end.y, dragRow);
+        expect(rawSelectionPoints(state).end.y, dragRow);
       },
     );
 
@@ -629,29 +681,72 @@ void main() {
           lines: 60,
           line: (i) => 'row$i alpha bravo',
         );
-        env.terminal.write('\x1b[3J');
+        _write(env.terminal, '\x1b[3J');
+        env.repaint.notifyListeners();
         await tester.pump();
 
-        // Trigger reflow (replaceWith) while _startIndex != 0.
-        env.terminal.resize(
-          env.terminal.viewWidth + 4,
-          env.terminal.viewHeight,
+        // Trigger reflow while scrollback is empty.
+        env.terminal.resize(env.terminal.cols + 4, env.terminal.rows);
+        env.repaint.notifyListeners();
+        await tester.pump();
+
+        final state = tester.state<VtTerminalViewState>(
+          find.byType(VtTerminalView),
         );
-        await tester.pump();
-
-        final render = tester
-            .state<TerminalViewState>(find.byType(TerminalView))
-            .renderTerminal;
-        final cell = render.cellSize;
+        final cell = state.cellSize;
         const targetRow = 4;
-        render.selectWord(
+        state.selectWord(
           Offset(cell.width * 1.0, cell.height * targetRow + cell.height / 2),
         );
         await tester.pump();
 
-        expect(env.controller.selection, isNotNull);
-        expect(env.controller.selection!.begin.y, targetRow);
-        expect(env.controller.selection!.end.y, targetRow);
+        expect(state.selection, isNotNull);
+        final raw = rawSelectionPoints(state);
+        expect(raw.start.y, targetRow);
+        expect(raw.end.y, targetRow);
+      },
+    );
+
+    testWidgets(
+      'swapping terminals while selection handles are showing does not throw',
+      (tester) async {
+        final env = await pumpTerminal(tester);
+        final viewFinder = find.byType(VtTerminalView);
+        final state = tester.state<VtTerminalViewState>(viewFinder);
+        final cell = state.cellSize;
+        final targetViewportRow = state.scrollbar.length - 4;
+
+        state.selectWord(
+          Offset(cell.width * 2.0, (targetViewportRow + 0.5) * cell.height),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(startHandle, findsOneWidget);
+        expect(toolbar, findsOneWidget);
+
+        final replacement = VtTerminal(cols: 80, rows: 24)
+          ..scrollbackMaxBytes = null
+          ..scrollbackMaxLines = 10000;
+        addTearDown(replacement.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                child: SizedBox(
+                  width: 360,
+                  height: 480,
+                  child: VtTerminalView(replacement, repaint: env.repaint),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+        expect(startHandle, findsNothing);
+        expect(endHandle, findsNothing);
+        expect(toolbar, findsNothing);
       },
     );
   });

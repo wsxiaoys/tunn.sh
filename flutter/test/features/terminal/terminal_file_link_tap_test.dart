@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -19,6 +18,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -131,26 +131,30 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    controller.terminal.write(output);
+    controller.writeTerminal(output);
     await tester.pump();
     return (workspace: workspace, controller: controller, wire: wire);
   }
 
   Future<void> tapCell(
     WidgetTester tester,
-    CellOffset cell, {
+    VtCellOffset cell, {
     bool settle = true,
   }) async {
-    final render = tester
-        .state<TerminalViewState>(find.byType(TerminalView))
-        .renderTerminal;
-    final local =
-        render.getOffset(cell) +
-        Offset(render.cellSize.width / 2, render.cellSize.height / 2);
-    await tester.tapAt(render.localToGlobal(local));
+    final viewFinder = find.byType(VtTerminalView);
+    final viewState = tester.state<VtTerminalViewState>(viewFinder);
+    final cellSize = viewState.cellSize;
+    final viewBox = tester.renderObject<RenderBox>(viewFinder);
+    final padding = tester.widget<VtTerminalView>(viewFinder).padding ?? EdgeInsets.zero;
+    final local = Offset(
+      padding.left + cell.x * cellSize.width + cellSize.width / 2,
+      padding.top + cell.y * cellSize.height + cellSize.height / 2,
+    );
+    await tester.tapAt(viewBox.localToGlobal(local));
+    // Wait for VtTerminalView's double-tap disambiguation timer to fire onTapUp.
+    await tester.pump(const Duration(milliseconds: 350));
     if (settle) {
       await tester.pumpAndSettle();
-      await tester.pump(const Duration(seconds: 1));
     } else {
       await tester.pump();
     }
@@ -183,7 +187,7 @@ void main() {
           '${osc8('file://workstation-a/home/dev/docs/guide.md#L12-L20', 'guide.md')}\r\n',
     );
 
-    await tapCell(tester, const CellOffset(2, 0), settle: false);
+    await tapCell(tester, const VtCellOffset(2, 0), settle: false);
     // Let the bottom-sheet transition finish while stat is still pending.
     await tester.pump(const Duration(milliseconds: 350));
 
@@ -238,7 +242,7 @@ void main() {
     );
     await pumpPage(tester, sftp: sftp, output: 'see ~/docs/notes.txt\r\n');
 
-    await tapCell(tester, const CellOffset(8, 0));
+    await tapCell(tester, const VtCellOffset(8, 0));
     expect(find.text('~/docs/notes.txt'), findsOneWidget);
 
     await tester.tap(find.text('Copy'));
@@ -267,7 +271,7 @@ void main() {
       output: 'edit src/app.dart:42\r\n',
     );
 
-    await tapCell(tester, const CellOffset(8, 0));
+    await tapCell(tester, const VtCellOffset(8, 0));
     expect(find.text('app.dart'), findsOneWidget);
     expect(find.text('Folder'), findsOneWidget);
 
@@ -298,7 +302,7 @@ void main() {
       output: 'dir /home/dev/project/docs\r\n',
     );
 
-    await tapCell(tester, const CellOffset(10, 0));
+    await tapCell(tester, const VtCellOffset(10, 0));
 
     expect(find.text('docs'), findsOneWidget);
     expect(find.text('Copy'), findsOneWidget);
@@ -327,12 +331,12 @@ void main() {
       );
 
       // Plain-text miss: silent.
-      await tapCell(tester, const CellOffset(10, 1));
+      await tapCell(tester, const VtCellOffset(10, 1));
       expect(find.text('File not found on node'), findsNothing);
       expect(find.text('Open'), findsNothing);
 
       // OSC 8 miss: sheet opens with inline status and enabled Copy.
-      await tapCell(tester, const CellOffset(2, 0));
+      await tapCell(tester, const VtCellOffset(2, 0));
       expect(find.text('missing.txt'), findsOneWidget);
       expect(find.text('File not found on node'), findsOneWidget);
       expect(find.text('Copy'), findsOneWidget);
@@ -355,7 +359,7 @@ void main() {
       output: '${osc8('file:///tmp/a.txt', 'a.txt')}\r\n',
     );
 
-    await tapCell(tester, const CellOffset(1, 0));
+    await tapCell(tester, const VtCellOffset(1, 0));
     expect(find.text('Could not inspect file'), findsOneWidget);
     expect(find.text('Copy'), findsOneWidget);
     expect(find.text('Unavailable'), findsOneWidget);
@@ -384,8 +388,8 @@ void main() {
       ),
     );
     await tester.pump();
-    final oscRow = controller.terminal.buffer.absoluteCursorY;
-    controller.terminal.write(
+    final oscRow = controller.terminal.cursorY;
+    controller.writeTerminal(
       '${osc8('file:///tmp/a.txt', 'osc')}\r\n'
       '/tmp/a.txt\r\n',
     );
@@ -398,12 +402,12 @@ void main() {
     );
 
     // Plain-text tap while not connected: silent (no toast, no sheet).
-    await tapCell(tester, CellOffset(2, oscRow + 1));
+    await tapCell(tester, VtCellOffset(2, oscRow + 1));
     expect(toastFinder, findsNothing);
     expect(find.text('Open'), findsNothing);
 
     // OSC 8 tap while not connected: toasts Not connected.
-    await tapCell(tester, CellOffset(1, oscRow));
+    await tapCell(tester, VtCellOffset(1, oscRow));
     expect(toastFinder, findsOneWidget);
     expect(find.text('Open'), findsNothing);
   });
@@ -424,9 +428,9 @@ void main() {
     );
 
     // Tap the path (starts slow stat).
-    await tapCell(tester, const CellOffset(4, 0), settle: false);
+    await tapCell(tester, const VtCellOffset(4, 0), settle: false);
     // Tap plain text before stat finishes -> increments tap generation.
-    await tapCell(tester, const CellOffset(16, 0), settle: false);
+    await tapCell(tester, const VtCellOffset(16, 0), settle: false);
 
     statCompleter.complete(_file('/tmp/slow.txt', 'slow.txt'));
     await tester.pumpAndSettle();
@@ -456,7 +460,7 @@ void main() {
     );
 
     // Start slow plain-text stat.
-    await tapCell(tester, const CellOffset(4, 0), settle: false);
+    await tapCell(tester, const VtCellOffset(4, 0), settle: false);
 
     // Open the Files panel before stat completes.
     await tester.tap(find.byTooltip('Files'));
@@ -493,7 +497,7 @@ void main() {
           .toList();
 
       // Tap OSC 8 file link: reserved (no mouse click forwarded).
-      await tapCell(tester, const CellOffset(1, 0));
+      await tapCell(tester, const VtCellOffset(1, 0));
       expect(mouseReports(), isEmpty);
       expect(find.text('a.txt'), findsOneWidget);
 
@@ -502,12 +506,12 @@ void main() {
       await tester.pumpAndSettle();
 
       // Tap plain-text slash command `/help`: NOT reserved (mouse click forwarded).
-      await tapCell(tester, const CellOffset(6, 0));
+      await tapCell(tester, const VtCellOffset(6, 0));
       expect(mouseReports(), isNotEmpty);
 
       // Tap plain-text `y/n`: NOT reserved (mouse click forwarded).
       final countAfterHelp = mouseReports().length;
-      await tapCell(tester, const CellOffset(12, 0));
+      await tapCell(tester, const VtCellOffset(12, 0));
       expect(mouseReports().length, greaterThan(countAfterHelp));
     },
   );
@@ -533,7 +537,7 @@ void main() {
       output: '~/docs/very_long_file_name_for_mobile.md\r\n',
     );
 
-    await tapCell(tester, const CellOffset(5, 0));
+    await tapCell(tester, const VtCellOffset(5, 0));
 
     final copyRect = tester.getRect(find.text('Copy'));
     final folderRect = tester.getRect(find.text('Folder'));

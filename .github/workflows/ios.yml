@@ -27,14 +27,30 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
-      - name: require a green `release` run for this commit
+      # A TestFlight upload must be a commit CI already proved. master keeps the stricter
+      # rule (its release run must be green). Any OTHER ref (the vt ghostty line is kept
+      # out of master on purpose) may instead be released off a green build run, which
+      # `gh workflow run build.yml --ref <branch>` produces - without that allowance a
+      # branch release is unsatisfiable, since release.yml only ever runs off master.
+      - name: require a proven commit (master - green release, other refs - green build)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
-          if [ "$n" -eq 0 ]; then
-            echo "::error::no successful release run for $GITHUB_SHA - wait for the release to go green before uploading to TestFlight"
+          green() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count'
+          }
+          build=$(green build.yml)
+          release=$(green release.yml)
+          echo "green runs for $GITHUB_SHA on $GITHUB_REF_NAME: build=$build release=$release"
+          ok=1
+          if [ "$GITHUB_REF_NAME" = "master" ]; then
+            [ "$release" -gt 0 ] || ok=0
+          else
+            { [ "$build" -gt 0 ] || [ "$release" -gt 0 ]; } || ok=0
+          fi
+          if [ "$ok" -eq 0 ]; then
+            echo "::error::no successful build or release run proves $GITHUB_SHA on $GITHUB_REF_NAME"
             exit 1
           fi
 

@@ -1,7 +1,7 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart';
+import 'package:vt/vt.dart';
 
 void main() {
   group('partitionTerminalKeyboardItems', () {
@@ -71,9 +71,9 @@ void main() {
   });
 
   group('controlKeyFor and built-in action mappings', () {
-    test('maps uppercase A-Z to TerminalKey and rejects invalid inputs', () {
-      expect(controlKeyFor('A'), TerminalKey.keyA);
-      expect(controlKeyFor('Z'), TerminalKey.keyZ);
+    test('maps uppercase A-Z to VtKey and rejects invalid inputs', () {
+      expect(controlKeyFor('A'), VtKey.a);
+      expect(controlKeyFor('Z'), VtKey.z);
       expect(controlKeyFor('a'), isNull);
       expect(controlKeyFor('1'), isNull);
       expect(controlKeyFor(null), isNull);
@@ -82,11 +82,11 @@ void main() {
     test('maps built-in key, control, and symbol actions cleanly', () {
       expect(
         terminalKeyForBuiltInAction(TerminalKeyboardAction.escape),
-        TerminalKey.escape,
+        VtKey.escape,
       );
       expect(
         controlKeyForBuiltInAction(TerminalKeyboardAction.controlC),
-        TerminalKey.keyC,
+        VtKey.c,
       );
       expect(textForBuiltInAction(TerminalKeyboardAction.pipe), '|');
       expect(

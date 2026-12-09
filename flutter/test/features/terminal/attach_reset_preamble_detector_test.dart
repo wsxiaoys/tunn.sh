@@ -20,14 +20,24 @@ void main() {
 
     test('detects reset split across chunks and resets cleanly', () {
       final detector = AttachResetPreambleDetector();
+      expect(detector.resetMarkerEnd, -1);
       expect(detector.inspect('\x1b[?1049h\x1b['), isFalse);
       expect(detector.isDone, isFalse);
-      expect(detector.inspect('2J'), isTrue);
+      expect(detector.resetMarkerEnd, -1);
+      expect(detector.inspect('2Jtail'), isTrue);
       expect(detector.isDone, isTrue);
+      expect(detector.resetMarkerEnd, 2);
 
       detector.reset();
       expect(detector.isDone, isFalse);
-      expect(detector.inspect('\x1b]0;title\x07\x1bc'), isTrue);
+      expect(detector.resetMarkerEnd, -1);
+      expect(detector.inspect('\x1b]0;title\x07\x1bcbody'), isTrue);
+      expect(detector.resetMarkerEnd, '\x1b]0;title\x07\x1bc'.length);
+
+      // Unterminated OSC aborted by ESC c reports offset past `c`.
+      detector.reset();
+      expect(detector.inspect('\x1b]0;unterminated\x1bcbody'), isTrue);
+      expect(detector.resetMarkerEnd, '\x1b]0;unterminated\x1bc'.length);
     });
 
     test('stops after exceeding budget', () {

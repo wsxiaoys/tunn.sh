@@ -1,10 +1,12 @@
-import 'package:conduit_vt/conduit_vt.dart';
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_file_path_extractor.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:vt/vt.dart';
 
 class TerminalSurface extends StatefulWidget {
   const TerminalSurface({
@@ -35,7 +37,7 @@ class TerminalSurface extends StatefulWidget {
   final FocusNode? focusNode;
   final ScrollController? scrollController;
 
-  /// Notifies the inner [TerminalView] to snap to the bottom and re-arm
+  /// Notifies the inner [VtTerminalView] to snap to the bottom and re-arm
   /// follow-bottom, even when `pixels == maxScrollExtent` already.
   final ValueListenable<int>? scrollToBottomSignal;
 
@@ -61,56 +63,28 @@ class TerminalSurface extends StatefulWidget {
 }
 
 class _TerminalSurfaceState extends State<TerminalSurface> {
-  final _terminalViewKey = GlobalKey<TerminalViewState>();
+  GlobalKey<VtTerminalViewState> _terminalViewKey =
+      GlobalKey<VtTerminalViewState>();
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
-  late final TerminalController _terminalController;
-
-  static PointerInputs _pointerInputsFor(bool terminalMouseInput) {
-    return terminalMouseInput
-        ? const PointerInputs({PointerInput.tap})
-        : const PointerInputs.none();
-  }
 
   @override
   void initState() {
     super.initState();
-    _terminalController = TerminalController(
-      pointerInputs: _pointerInputsFor(widget.terminalMouseInput),
-    );
-    widget.scrollToBottomSignal?.addListener(_handleScrollToBottomSignal);
     WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
   }
 
   @override
   void didUpdateWidget(covariant TerminalSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.terminalMouseInput != widget.terminalMouseInput) {
-      _terminalController.setPointerInputs(
-        _pointerInputsFor(widget.terminalMouseInput),
-      );
-    }
-    if (oldWidget.scrollToBottomSignal != widget.scrollToBottomSignal) {
-      oldWidget.scrollToBottomSignal?.removeListener(
-        _handleScrollToBottomSignal,
-      );
-      widget.scrollToBottomSignal?.addListener(_handleScrollToBottomSignal);
-    }
     if (oldWidget.session != widget.session) {
+      // Mount a fresh VtTerminalView for the new session so a disposed
+      // previous session's VtTerminal is never dereferenced by the old
+      // render box during build().
+      _terminalViewKey = GlobalKey<VtTerminalViewState>();
       WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
     }
-  }
-
-  @override
-  void dispose() {
-    widget.scrollToBottomSignal?.removeListener(_handleScrollToBottomSignal);
-    _terminalController.dispose();
-    super.dispose();
-  }
-
-  void _handleScrollToBottomSignal() {
-    _terminalViewKey.currentState?.scrollToBottom();
   }
 
   Future<void> _connectIfNeeded() async {
@@ -158,36 +132,26 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     return (points[0] - points[1]).distance;
   }
 
-  void _handleTapUp(TapUpDetails details, CellOffset cellOffset) {
-    // A tap always keeps its existing job (e.g. dismissing the soft keyboard in
-    // Input line mode); link and file-path detection is additive.
-    widget.onTapTerminal?.call();
-    if (widget.onTapUrl != null || widget.onTapFilePath != null) {
-      final target = extractTerminalTapTargetAt(
-        widget.session.terminal,
-        cellOffset,
-      );
-      switch (target) {
-        case TerminalUrlTarget(:final url):
-          widget.onTapUrl?.call(url);
-        case TerminalFilePathTarget():
-          widget.onTapFilePath?.call(target);
-        case null:
-          break;
-      }
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (widget.readOnly || !widget.session.keyboard.hasModifiers) {
+      return KeyEventResult.ignored;
     }
+    final bytes = widget.session.keyboard.encodeKeyEvent(event);
+    if (bytes.isEmpty) {
+      return KeyEventResult.ignored;
+    }
+    _terminalViewKey.currentState?.releaseResizeHold();
+    _terminalViewKey.currentState?.scrollToBottom();
+    widget.session.sendInputBytes(bytes);
+    return KeyEventResult.handled;
   }
 
   /// A tap on an unambiguous link (URL or explicit OSC 8 `file://` hyperlink)
   /// is the app's, not the pane's: it must not also reach a mouse-reporting
   /// program as a click, or the program (herdr, a TUI) opens the same link on
   /// the node's own host. Plain-text slash tokens (e.g. `/help`, `y/n`) are
-  /// intentionally NOT reserved at press time so TUI buttons stay interactive.
-  bool _reservesTap(CellOffset cellOffset) {
-    final target = extractTerminalTapTargetAt(
-      widget.session.terminal,
-      cellOffset,
-    );
+  /// intentionally NOT reserved so TUI buttons stay interactive.
+  bool _isReservedTapTarget(TerminalTapTarget? target) {
     return switch (target) {
       TerminalUrlTarget() => widget.onTapUrl != null,
       TerminalFilePathTarget(:final fromOsc8) =>
@@ -196,14 +160,65 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     };
   }
 
+  bool _tryForwardMouseTap(VtCellOffset cellOffset) {
+    final terminal = widget.session.terminal;
+    if (!widget.terminalMouseInput ||
+        terminal.isDisposed ||
+        !terminal.isMouseTracking) {
+      return false;
+    }
+    final col = cellOffset.x + 1;
+    final row = cellOffset.y + 1;
+    if (terminal.isModeEnabled(TerminalMode.mouseFormatSgr)) {
+      final press = utf8.encode('\x1b[<0;$col;${row}M');
+      final release = utf8.encode('\x1b[<0;$col;${row}m');
+      widget.session.sendInputBytes(Uint8List.fromList(press));
+      widget.session.sendInputBytes(Uint8List.fromList(release));
+      return true;
+    }
+    if (col <= 223 && row <= 223) {
+      final press = Uint8List.fromList([0x1B, 0x5B, 0x4D, 32, col + 32, row + 32]);
+      final release = Uint8List.fromList([0x1B, 0x5B, 0x4D, 35, col + 32, row + 32]);
+      widget.session.sendInputBytes(press);
+      widget.session.sendInputBytes(release);
+      return true;
+    }
+    return false;
+  }
+
+  void _handleTapUp(TapUpDetails details, VtCellOffset cellOffset) {
+    TerminalTapTarget? target;
+    if (widget.onTapUrl != null || widget.onTapFilePath != null) {
+      target = extractTerminalTapTargetAt(
+        widget.session.terminal,
+        cellOffset,
+        frame: widget.session.viewport.update(),
+      );
+    }
+
+    if (!_isReservedTapTarget(target) && _tryForwardMouseTap(cellOffset)) {
+      return;
+    }
+
+    // A tap always keeps its existing job (e.g. dismissing the soft keyboard in
+    // Input line mode); link and file-path detection is additive.
+    widget.onTapTerminal?.call();
+    switch (target) {
+      case TerminalUrlTarget(:final url):
+        widget.onTapUrl?.call(url);
+      case TerminalFilePathTarget():
+        widget.onTapFilePath?.call(target);
+      case null:
+        break;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final terminalTheme = widget.palette.terminalThemeFor(widget.brightness);
-    // Keep the terminal's reported colors in sync so OSC 10 / OSC 11 queries
-    // from remote programs match what is on screen.
-    widget.session.terminal
-      ..foregroundColor = terminalTheme.foreground
-      ..backgroundColor = terminalTheme.background;
+    final appTheme = widget.palette.terminalThemeFor(widget.brightness);
+    // Keep the terminal's reported colors and 16-color ANSI palette in sync so
+    // rendered cells and OSC 10 / OSC 11 queries match what is on screen.
+    appTheme.applyTo(widget.session.terminal);
     return ClipRect(
       child: Listener(
         behavior: HitTestBehavior.translucent,
@@ -211,41 +226,42 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         onPointerMove: _handlePointerMove,
         onPointerUp: _handlePointerEnd,
         onPointerCancel: _handlePointerEnd,
-        child: TerminalView(
-              widget.session.terminal,
-              key: _terminalViewKey,
-              controller: _terminalController,
-              resizeHoldController: widget.session.resizeHold,
-              scrollController: widget.scrollController,
-              lockMainBufferHeight:
-                  defaultTargetPlatform == TargetPlatform.iOS ||
-                  defaultTargetPlatform == TargetPlatform.android,
-              focusNode: widget.focusNode,
-              autofocus:
-                  !widget.readOnly &&
-                  widget.focusNode != null &&
-                  !widget.session.isActiveTabBlocked,
-              readOnly: widget.readOnly,
-              onTapUp:
-                  (widget.onTapTerminal == null &&
-                      widget.onTapUrl == null &&
-                      widget.onTapFilePath == null)
-                  ? null
-                  : _handleTapUp,
-              reservesTap:
-                  (widget.onTapUrl == null && widget.onTapFilePath == null)
-                  ? null
-                  : _reservesTap,
-              deleteDetection: true,
-              keyboardType: TextInputType.visiblePassword,
-              theme: terminalTheme,
-              textStyle: TerminalStyle(
-                fontFamily: widget.fontFamily,
-                fontSize: widget.fontSize,
-              ),
-              padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
-              alwaysShowCursor: true,
-            ),
+        child: VtTerminalView(
+          widget.session.terminal,
+          key: _terminalViewKey,
+          viewport: widget.session.viewport,
+          imageLayer: widget.session.imageLayer,
+          repaint: widget.session.terminalRepaint,
+          resizeHoldController: widget.session.resizeHold,
+          scrollController: widget.scrollController,
+          scrollToBottomSignal: widget.scrollToBottomSignal,
+          lockMainBufferHeight:
+              defaultTargetPlatform == TargetPlatform.iOS ||
+              defaultTargetPlatform == TargetPlatform.android,
+          focusNode: widget.focusNode,
+          autofocus:
+              !widget.readOnly &&
+              widget.focusNode != null &&
+              !widget.session.isActiveTabBlocked,
+          readOnly: widget.readOnly,
+          onResize: widget.session.handleViewportResize,
+          onKeyEvent: _handleKeyEvent,
+          onInput: widget.session.sendInputBytes,
+          onTapUp:
+              (widget.onTapTerminal == null &&
+                  widget.onTapUrl == null &&
+                  widget.onTapFilePath == null &&
+                  !widget.terminalMouseInput)
+              ? null
+              : _handleTapUp,
+          theme: appTheme.toVtTheme(),
+          textStyle: TerminalStyle(
+            fontFamily: widget.fontFamily,
+            fontSize: widget.fontSize,
+          ),
+          padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
+          alwaysShowCursor: true,
+        ),
       ),
     );
   }

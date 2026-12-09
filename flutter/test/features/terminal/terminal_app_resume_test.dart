@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/ssh/tunn_dial.dart';
@@ -12,6 +11,7 @@ import 'package:tunn_app/features/terminal/domain/ssh_session_aux.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -206,7 +206,7 @@ void main() {
 
       // A sentinel written into the on-screen buffer must survive the silent
       // reconnect: connect() must not clear the buffer on a silent reconnect.
-      controller.terminal.write('SENTINEL-BUFFER\r\n');
+      controller.writeTerminal('SENTINEL-BUFFER\r\n');
       final bannersBefore = _countOccurrences(
         _terminalText(controller.terminal),
         'Connecting to',
@@ -246,7 +246,7 @@ void main() {
       addTearDown(controller.dispose);
 
       await controller.connect();
-      controller.terminal.write('KEEP-ME\r\n');
+      controller.writeTerminal('KEEP-ME\r\n');
       expect(controller.status, TerminalConnectionStatus.connected);
 
       // Simulate an unexpected remote/socket drop.
@@ -483,8 +483,10 @@ void main() {
           }
         }
 
-        controller.terminal.addListener(checkNoBlankFrame);
-        addTearDown(() => controller.terminal.removeListener(checkNoBlankFrame));
+        controller.terminalRepaint.addListener(checkNoBlankFrame);
+        addTearDown(
+          () => controller.terminalRepaint.removeListener(checkNoBlankFrame),
+        );
 
         // 1st consecutive silent reconnect.
         sessions[0].alive = false;
@@ -846,19 +848,24 @@ void main() {
 
         sessions[3].emitStdout('\x1b[?1049h\x1b[2');
         await Future<void>.delayed(Duration.zero);
-        expect(controller.terminal.isUsingAltBuffer, isTrue);
+        expect(controller.terminal.activeScreen, TerminalScreen.alternate);
 
         sessions[3].emitStdout('J\x1b[HALT-REPLAY-BODY');
         await Future<void>.delayed(Duration.zero);
-        expect(controller.terminal.isUsingAltBuffer, isTrue);
-        expect(controller.terminal.mainBuffer.scrollBack, 0);
-        final mainAfterAlt = _bufferText(controller.terminal.mainBuffer);
-        expect(mainAfterAlt, isNot(contains('LOGO-BANNER')));
-        expect(mainAfterAlt, isNot(contains('SCROLLBACK-LINE-30')));
+        expect(controller.terminal.activeScreen, TerminalScreen.alternate);
         expect(
-          _bufferText(controller.terminal.altBuffer),
+          _terminalText(controller.terminal),
           contains('ALT-REPLAY-BODY'),
         );
+
+        // Exiting alt-screen must reveal a cleared primary buffer and scrollback.
+        sessions[3].emitStdout('\x1b[?1049l');
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.terminal.activeScreen, TerminalScreen.primary);
+        expect(controller.terminal.scrollbackRows, 0);
+        final primaryText = _terminalText(controller.terminal);
+        expect(primaryText, isNot(contains('LOGO-BANNER')));
+        expect(primaryText, isNot(contains('SCROLLBACK-LINE-30')));
 
         // 4th silent reconnect: unterminated OSC aborted by `CSI 2 J` must
         // still detect `CSI 2 J` and clear stale scrollback.
@@ -926,7 +933,7 @@ void main() {
         // is still false when the silent reconnect begins.
         sessions[0].emitStdout(_buildScrollbackReplay());
         await Future<void>.delayed(Duration.zero);
-        expect(controller.terminal.mainBuffer.scrollBack, greaterThan(0));
+        expect(controller.terminal.scrollbackRows, greaterThan(0));
 
         sessions[0].alive = false;
         await controller.handleAppResumed();
@@ -935,7 +942,7 @@ void main() {
         // Chunk 1 enters alt-screen and starts a split CSI 2 J.
         sessions[1].emitStdout('\x1b[?1049h\x1b[2');
         await Future<void>.delayed(Duration.zero);
-        expect(controller.terminal.isUsingAltBuffer, isTrue);
+        expect(controller.terminal.activeScreen, TerminalScreen.alternate);
 
         // Now fetchState resolves muxer: 'rex' BETWEEN chunk 1 and chunk 2!
         reconnectGate.complete();
@@ -946,15 +953,53 @@ void main() {
         sessions[1].emitStdout('J\x1b[HALT-REPLAY-BODY');
         await Future<void>.delayed(Duration.zero);
 
-        expect(controller.terminal.isUsingAltBuffer, isTrue);
-        expect(controller.terminal.mainBuffer.scrollBack, 0);
-        final mainText = _bufferText(controller.terminal.mainBuffer);
-        expect(mainText, isNot(contains('LOGO-BANNER')));
-        expect(mainText, isNot(contains('SCROLLBACK-LINE-30')));
-
-        final altText = _bufferText(controller.terminal.altBuffer);
+        expect(controller.terminal.activeScreen, TerminalScreen.alternate);
+        final altText = _terminalText(controller.terminal);
         expect(altText, contains('ALT-REPLAY-BODY'));
         expect(altText, isNot(contains('JALT-REPLAY-BODY')));
+
+        // Exiting alt-screen must reveal a cleared primary buffer and scrollback.
+        sessions[1].emitStdout('\x1b[?1049l');
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.terminal.activeScreen, TerminalScreen.primary);
+        expect(controller.terminal.scrollbackRows, 0);
+        final primaryText = _terminalText(controller.terminal);
+        expect(primaryText, isNot(contains('LOGO-BANNER')));
+        expect(primaryText, isNot(contains('SCROLLBACK-LINE-30')));
+      },
+    );
+
+    test(
+      'split CSI 2 J without following home sequence does not print orphaned completion byte',
+      () async {
+        final sessions = <_EmittingTerminalSession>[];
+        final repository = CountingTerminalRepository((_) {
+          final session = _EmittingTerminalSession();
+          sessions.add(session);
+          return session;
+        });
+        final controller = TerminalSessionController(
+          host: buildHost('split-csi-no-home'),
+          repository: repository,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        sessions[0].alive = false;
+        await controller.handleAppResumed();
+        expect(sessions.length, 2);
+
+        // Chunk 1 ends mid-CSI (`CSI 2`).
+        sessions[1].emitStdout('\x1b[?2004h\x1b[2');
+        await Future<void>.delayed(Duration.zero);
+
+        // Chunk 2 sends ONLY the completion byte `J` (no `\x1b[H`, no body).
+        sessions[1].emitStdout('J');
+        await Future<void>.delayed(Duration.zero);
+
+        final text = _terminalText(controller.terminal);
+        expect(text, isNot(contains('J')));
+        expect(text.trim(), isEmpty);
       },
     );
 
@@ -1247,11 +1292,13 @@ void main() {
           '${_buildScrollbackReplay()}\x1b[?1049hALT-SCREEN-TEXT\x1b[?2026h',
         );
         await Future<void>.delayed(Duration.zero);
-        expect(controller.terminal.isUsingAltBuffer, isTrue);
-        expect(controller.terminal.synchronizedOutputMode, isTrue);
-        expect(controller.terminal.mainBuffer.scrollBack, greaterThan(0));
+        expect(controller.terminal.activeScreen, TerminalScreen.alternate);
         expect(
-          _bufferText(controller.terminal.altBuffer),
+          controller.terminal.isModeEnabled(TerminalMode.synchronizedOutput),
+          isTrue,
+        );
+        expect(
+          _terminalText(controller.terminal),
           contains('ALT-SCREEN-TEXT'),
         );
 
@@ -1260,20 +1307,22 @@ void main() {
         await controller.reconnect();
         expect(sessions.length, 2);
         expect(controller.status, TerminalConnectionStatus.connected);
-        expect(controller.terminal.isUsingAltBuffer, isFalse);
-        expect(controller.terminal.synchronizedOutputMode, isFalse);
-        expect(controller.terminal.mainBuffer.scrollBack, 0);
-        expect(controller.terminal.altBuffer.scrollBack, 0);
+        expect(controller.terminal.activeScreen, TerminalScreen.primary);
         expect(
-          _bufferText(controller.terminal.mainBuffer),
+          controller.terminal.isModeEnabled(TerminalMode.synchronizedOutput),
+          isFalse,
+        );
+        expect(controller.terminal.scrollbackRows, 0);
+        expect(
+          _terminalText(controller.terminal),
           isNot(contains('LOGO-BANNER')),
         );
         expect(
-          _bufferText(controller.terminal.altBuffer),
+          _terminalText(controller.terminal),
           isNot(contains('ALT-SCREEN-TEXT')),
         );
-        expect(controller.terminal.cursorColumn, 0);
-        expect(controller.terminal.cursorRow, 0);
+        expect(controller.terminal.cursorX, 0);
+        expect(controller.terminal.cursorY, 0);
       },
     );
   });
@@ -1292,34 +1341,34 @@ Future<void> _waitUntil(
   }
 }
 
-String _bufferText(Buffer buffer) {
-  final lines = buffer.lines;
-  final out = StringBuffer();
-  for (var row = 0; row < lines.length; row += 1) {
-    final line = lines[row];
-    final codePoints = <int>[];
-    for (var column = 0; column < line.length; column += 1) {
-      final codePoint = line.getCodePoint(column);
-      codePoints.add(codePoint == 0 ? 0x20 : codePoint);
+String _terminalText(VtTerminal terminal) {
+  final vp = VtViewport(terminal: terminal);
+  try {
+    final bar = vp.scrollbar;
+    final total = bar.total;
+    final page = bar.length;
+    if (total <= page) {
+      return vp.update().viewportRows.map((r) => r.text).join('\n');
     }
-    out.writeln(String.fromCharCodes(codePoints));
-  }
-  return out.toString();
-}
-
-String _terminalText(Terminal terminal) {
-  final lines = terminal.buffer.lines;
-  final buffer = StringBuffer();
-  for (var row = 0; row < lines.length; row += 1) {
-    final line = lines[row];
-    final codePoints = <int>[];
-    for (var column = 0; column < line.length; column += 1) {
-      final codePoint = line.getCodePoint(column);
-      codePoints.add(codePoint == 0 ? 0x20 : codePoint);
+    final lines = <String>[];
+    var offset = 0;
+    while (offset < total) {
+      vp.scrollViewport(ViewportScroll.row(offset));
+      final frame = vp.update();
+      final actualOffset = vp.scrollbar.offset;
+      final skip = offset - actualOffset;
+      for (var i = skip;
+          i < frame.viewportRows.length && lines.length < total;
+          i++) {
+        lines.add(frame.viewportRows[i].text);
+      }
+      offset += page;
     }
-    buffer.writeln(String.fromCharCodes(codePoints));
+    vp.scrollToBottom();
+    return lines.join('\n');
+  } finally {
+    vp.dispose();
   }
-  return buffer.toString();
 }
 
 int _countOccurrences(String haystack, String needle) {

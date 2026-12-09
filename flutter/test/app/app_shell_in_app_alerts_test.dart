@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
@@ -22,6 +21,7 @@ import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:vt/vt.dart';
 
 import '../support/test_doubles.dart';
 
@@ -1538,7 +1538,7 @@ void main() {
       await tester.tap(find.byTooltip('Hide input line'));
       await settle(tester);
       final terminalFocusNode = tester
-          .widget<TerminalView>(find.byType(TerminalView))
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
           .focusNode!;
       void syncKeyboardInsets() {
         tester.view.viewInsets = terminalFocusNode.hasFocus

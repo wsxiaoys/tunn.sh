@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,6 +24,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:vt/vt.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
@@ -149,15 +149,21 @@ class _RoamingControllableAuxSession extends _ControllableAuxSession
   }
 }
 
-String _terminalText(Terminal terminal) {
-  final lines = <String>[];
-  for (var i = 0; i < terminal.buffer.lines.length; i++) {
-    final text = terminal.buffer.lines[i].getText().trimRight();
-    if (text.isNotEmpty) {
-      lines.add(text);
+String _terminalText(VtTerminal terminal) {
+  final viewport = VtViewport(terminal: terminal);
+  try {
+    final frame = viewport.update();
+    final lines = <String>[];
+    for (final row in frame.viewportRows) {
+      final text = row.text.trimRight();
+      if (text.isNotEmpty) {
+        lines.add(text);
+      }
     }
+    return lines.join('\n');
+  } finally {
+    viewport.dispose();
   }
-  return lines.join('\n');
 }
 
 const _sampleAgents = <RoomAgent>[
@@ -997,7 +1003,7 @@ void main() {
       // Tapping while already focused still forces aux.focus() so mobile can
       // reclaim ownership after desktop took focus without backgrounding.
       final focusWhileFocused = aux.focusCalls;
-      await tester.tap(find.byType(TerminalView));
+      await tester.tap(find.byType(VtTerminalView));
       await tester.pump(const Duration(milliseconds: 350));
       expect(aux.focusCalls, greaterThan(focusWhileFocused));
 
@@ -1006,7 +1012,7 @@ void main() {
       await tester.pump();
       final focusBefore = aux.focusCalls;
 
-      await tester.tap(find.byType(TerminalView));
+      await tester.tap(find.byType(VtTerminalView));
       await tester.pump(const Duration(milliseconds: 350));
 
       expect(aux.focusCalls, greaterThan(focusBefore));

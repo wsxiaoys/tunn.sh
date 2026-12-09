@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/presentation/tunn_toast.dart';
@@ -22,6 +21,7 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_pane.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
+import 'package:vt/vt.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 /// Picks local files for upload; injectable so tests can avoid the native
@@ -517,7 +517,7 @@ class _TerminalPageState extends State<TerminalPage>
     // submits regardless of line length.
     session.sendText(line);
     Future.delayed(const Duration(milliseconds: 120), () {
-      session.sendKey(TerminalKey.enter);
+      session.sendKey(VtKey.enter);
     });
   }
 

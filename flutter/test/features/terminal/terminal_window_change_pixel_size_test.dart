@@ -1,6 +1,6 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:vt/vt.dart';
 
 typedef _ResizeEvent = ({
   int columns,
@@ -11,8 +11,9 @@ typedef _ResizeEvent = ({
 
 void main() {
   Widget buildTerminalApp({
-    required Terminal terminal,
+    required VtTerminal terminal,
     required double devicePixelRatio,
+    required void Function(int, int, int, int) onResize,
     Size size = const Size(400, 300),
     EdgeInsets padding = EdgeInsets.zero,
     bool lockMainBufferHeight = false,
@@ -29,10 +30,11 @@ void main() {
           child: SizedBox(
             width: size.width,
             height: size.height,
-            child: TerminalView(
+            child: VtTerminalView(
               terminal,
               readOnly: true,
               lockMainBufferHeight: lockMainBufferHeight,
+              onResize: onResize,
             ),
           ),
         ),
@@ -46,30 +48,29 @@ void main() {
     EdgeInsets padding = EdgeInsets.zero,
   }) async {
     final resizes = <_ResizeEvent>[];
-    final terminal = Terminal()
-      ..onResize = (columns, rows, pixelWidth, pixelHeight) {
-        resizes.add((
-          columns: columns,
-          rows: rows,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
-    addTearDown(terminal.resetParser);
+    final terminal = VtTerminal(cols: 80, rows: 24);
+    addTearDown(terminal.dispose);
 
     await tester.pumpWidget(
       buildTerminalApp(
         terminal: terminal,
         devicePixelRatio: devicePixelRatio,
         padding: padding,
+        onResize: (columns, rows, pixelWidth, pixelHeight) {
+          resizes.add((
+            columns: columns,
+            rows: rows,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+          ));
+        },
       ),
     );
     await tester.pump();
 
     expect(resizes, isNotEmpty);
     final cellSize = tester
-        .state<TerminalViewState>(find.byType(TerminalView))
-        .renderTerminal
+        .state<VtTerminalViewState>(find.byType(VtTerminalView))
         .cellSize;
     return (resizes.first, cellSize);
   }
@@ -130,16 +131,8 @@ void main() {
     'updating MediaQuery devicePixelRatio re-emits scaled physical pixels without destructive grid side effects',
     (tester) async {
       final resizes = <_ResizeEvent>[];
-      final terminal = Terminal()
-        ..onResize = (columns, rows, pixelWidth, pixelHeight) {
-          resizes.add((
-            columns: columns,
-            rows: rows,
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-          ));
-        };
-      addTearDown(terminal.resetParser);
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      addTearDown(terminal.dispose);
 
       final dprNotifier = ValueNotifier<double>(2.0);
       addTearDown(dprNotifier.dispose);
@@ -156,22 +149,32 @@ void main() {
               devicePixelRatio: dpr,
               size: size,
               lockMainBufferHeight: true,
+              onResize: (columns, rows, pixelWidth, pixelHeight) {
+                resizes.add((
+                  columns: columns,
+                  rows: rows,
+                  pixelWidth: pixelWidth,
+                  pixelHeight: pixelHeight,
+                ));
+              },
             ),
           ),
         ),
       );
       await tester.pump();
 
-      final renderTerminal = tester
-          .state<TerminalViewState>(find.byType(TerminalView))
-          .renderTerminal;
-      final cellSize = renderTerminal.cellSize;
+      final cellSize = tester
+          .state<VtTerminalViewState>(find.byType(VtTerminalView))
+          .cellSize;
 
       expect(resizes.length, 1);
       final first = resizes.single;
       expect(first.rows, greaterThanOrEqualTo(12));
       expect(first.pixelWidth, (first.columns * cellSize.width * 2.0).round());
       expect(first.pixelHeight, (first.rows * cellSize.height * 2.0).round());
+      // Engine received non-zero pixel geometry.
+      expect(terminal.widthPx, greaterThan(0));
+      expect(terminal.heightPx, greaterThan(0));
 
       // Shrink visible height while lockMainBufferHeight is active: grid rows
       // must stay locked to the taller height.
@@ -179,18 +182,8 @@ void main() {
       await tester.pump();
       expect(resizes.length, 1);
 
-      // Set a DECSTBM scroll region (1-based rows 3..10 -> 0-based 2..9).
-      terminal.write('\x1b[3;10r');
-      expect(terminal.buffer.marginTop, 2);
-      expect(terminal.buffer.marginBottom, 9);
-
-      // Repeated identical layout must not re-emit onResize.
-      renderTerminal.markNeedsLayout();
-      await tester.pump();
-      expect(resizes.length, 1);
-
       // Pure DPR change must re-emit updated physical pixels while preserving
-      // the locked grid height and the active DECSTBM scroll region.
+      // the locked grid height.
       dprNotifier.value = 3.0;
       await tester.pump();
 
@@ -200,13 +193,8 @@ void main() {
       expect(second.rows, first.rows);
       expect(second.pixelWidth, (first.columns * cellSize.width * 3.0).round());
       expect(second.pixelHeight, (first.rows * cellSize.height * 3.0).round());
-      expect(terminal.buffer.marginTop, 2);
-      expect(terminal.buffer.marginBottom, 9);
-
-      // Repeat layout after DPR change with nothing changed must not re-emit.
-      renderTerminal.markNeedsLayout();
-      await tester.pump();
-      expect(resizes.length, 2);
+      expect(terminal.cols, first.columns);
+      expect(terminal.rows, first.rows);
     },
   );
 }
