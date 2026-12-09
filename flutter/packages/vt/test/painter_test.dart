@@ -19,10 +19,13 @@ class _RecordingCanvas implements Canvas {
   final List<(Paragraph, Offset)> drawnParagraphs = [];
   final List<Offset> drawnParagraphOffsets = [];
   final List<(Offset, Offset, Color)> drawnLines = [];
+  final List<(Image, Rect, Rect)> drawnImageRects = [];
+  final List<String> drawOrder = [];
 
   @override
   void drawRect(Rect rect, Paint paint) {
     drawnRects.add((rect, paint.color));
+    drawOrder.add('rect:${paint.color.toARGB32().toRadixString(16)}');
     _inner.drawRect(rect, paint);
   }
 
@@ -30,13 +33,22 @@ class _RecordingCanvas implements Canvas {
   void drawParagraph(Paragraph paragraph, Offset offset) {
     drawnParagraphs.add((paragraph, offset));
     drawnParagraphOffsets.add(offset);
+    drawOrder.add('paragraph');
     _inner.drawParagraph(paragraph, offset);
   }
 
   @override
   void drawLine(Offset p1, Offset p2, Paint paint) {
     drawnLines.add((p1, p2, paint.color));
+    drawOrder.add('line');
     _inner.drawLine(p1, p2, paint);
+  }
+
+  @override
+  void drawImageRect(Image image, Rect src, Rect dst, Paint paint) {
+    drawnImageRects.add((image, src, dst));
+    drawOrder.add('image:${dst.left.round()},${dst.top.round()}');
+    _inner.drawImageRect(image, src, dst, paint);
   }
 
   @override
@@ -766,6 +778,370 @@ void main() {
         final picture = recorder.endRecording();
         picture.dispose();
       } finally {
+        painter.dispose();
+      }
+    },
+  );
+
+  test(
+    'paints Kitty image placement at expected rect and ImageLayer z-order, and evicts on generation bump',
+    () async {
+      final rgba2x2 = Uint8List.fromList([
+        0xFF, 0x00, 0x00, 0xFF,
+        0x00, 0xFF, 0x00, 0xFF,
+        0x00, 0x00, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF,
+      ]);
+
+      final imageLayer = TerminalImageLayer(
+        pixelResolver: (imageId) {
+          if (imageId == 1 || imageId == 2 || imageId == 3) {
+            return VtImagePixels(
+              bytes: rgba2x2,
+              width: 2,
+              height: 2,
+              format: KittyImageFormat.rgba,
+            );
+          }
+          return null;
+        },
+      );
+      final painter = TerminalPainter(
+        theme: _kTheme,
+        textStyle: _kStyle,
+        imageLayer: imageLayer,
+      );
+      try {
+        final cellW = painter.cellSize.width;
+        final cellH = painter.cellSize.height;
+
+        final row = _makeRow(
+          viewportY: 0,
+          cells: const ['A', 'B', 'C'],
+          widths: const [
+            CellWidth.narrow,
+            CellWidth.narrow,
+            CellWidth.narrow,
+          ],
+        );
+
+        // Single placement in belowText layer at cell (1, 0) + offset (3, 4),
+        // painted as 12x10px from full 2x2 source.
+        const placement = VtImagePlacement(
+          protocol: ImageProtocol.kitty,
+          imageId: 1,
+          imageGeneration: 1,
+          layer: ImageLayer.belowText,
+          z: -1,
+          viewportCol: 1,
+          viewportRow: 0,
+          gridCols: 2,
+          gridRows: 1,
+          cellOffsetX: 3,
+          cellOffsetY: 4,
+          pixelWidth: 12,
+          pixelHeight: 10,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 2,
+          sourceHeight: 2,
+        );
+
+        final frame1 = VtFrame(
+          cols: 3,
+          rows: 1,
+          widthPx: cellW * 3,
+          heightPx: cellH,
+          viewportRows: [row],
+          cursor: const RenderCursor(
+            style: VtCursorStyle.block,
+            isVisible: true,
+            isBlinking: false,
+            isPasswordInput: false,
+            position: GridPoint.viewport(0, 0),
+          ),
+          defaultForeground: _kTheme.foreground,
+          defaultBackground: _kTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+          imagePlacements: const [placement],
+          imagePlacementsGeneration: 1,
+        );
+
+        await imageLayer.prime(frame1);
+        expect(imageLayer.cachedImageCount, 1);
+        expect(imageLayer.containsImage(1, 1), isTrue);
+
+        final recorder1 = PictureRecorder();
+        final canvas1 = _RecordingCanvas(Canvas(recorder1));
+        final painted1 = painter.paint(
+          canvas1,
+          frame1,
+          offset: const Offset(5, 7),
+        );
+        expect(painted1, isTrue);
+
+        // Exactly one drawImageRect at expected src/dst rects.
+        expect(canvas1.drawnImageRects.length, 1);
+        final (drawnImage1, src1, dst1) = canvas1.drawnImageRects.single;
+        expect(src1, const Rect.fromLTWH(0, 0, 2, 2));
+        expect(
+          dst1,
+          Rect.fromLTWH(5 + cellW + 3, 7 + 4, 12, 10),
+        );
+
+        // Verify ImageLayer.belowText z-order:
+        // cell backgrounds (3 rects) -> image -> glyphs (3 paragraphs) -> cursor (1 rect).
+        final bgHex = _kTheme.background.toARGB32().toRadixString(16);
+        final cursorHex = _kTheme.cursor.toARGB32().toRadixString(16);
+        final imgIdx = canvas1.drawOrder.indexWhere((e) => e.startsWith('image:'));
+        final lastBgIdx = canvas1.drawOrder.lastIndexOf('rect:$bgHex');
+        final firstParaIdx = canvas1.drawOrder.indexOf('paragraph');
+        final cursorIdx = canvas1.drawOrder.indexOf('rect:$cursorHex');
+        expect(imgIdx, greaterThan(lastBgIdx));
+        expect(imgIdx, lessThan(firstParaIdx));
+        expect(cursorIdx, greaterThan(firstParaIdx));
+
+        final picture1 = recorder1.endRecording();
+        picture1.dispose();
+
+        // Generation bump: imageGeneration 1 -> 2, imagePlacementsGeneration 1 -> 2.
+        // Eviction must drop and dispose the stale ui.Image handle immediately.
+        const updatedPlacement = VtImagePlacement(
+          protocol: ImageProtocol.kitty,
+          imageId: 1,
+          imageGeneration: 2,
+          layer: ImageLayer.aboveText,
+          z: 0,
+          viewportCol: 0,
+          viewportRow: 0,
+          gridCols: 1,
+          gridRows: 1,
+          cellOffsetX: 0,
+          cellOffsetY: 0,
+          pixelWidth: 2,
+          pixelHeight: 2,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 2,
+          sourceHeight: 2,
+        );
+        final frame2 = VtFrame(
+          cols: 3,
+          rows: 1,
+          widthPx: cellW * 3,
+          heightPx: cellH,
+          viewportRows: [row],
+          cursor: null,
+          defaultForeground: _kTheme.foreground,
+          defaultBackground: _kTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+          imagePlacements: const [updatedPlacement],
+          imagePlacementsGeneration: 2,
+        );
+
+        imageLayer.evictStale(frame2);
+        expect(imageLayer.containsImage(1, 1), isFalse);
+        expect(imageLayer.cachedImageCount, 0);
+        expect(drawnImage1.debugDisposed, isTrue);
+
+        // Prime generation 2 and verify aboveText paints after glyphs.
+        await imageLayer.prime(frame2);
+        expect(imageLayer.containsImage(1, 2), isTrue);
+        expect(imageLayer.cachedImageCount, 1);
+
+        final recorder2 = PictureRecorder();
+        final canvas2 = _RecordingCanvas(Canvas(recorder2));
+        expect(painter.paint(canvas2, frame2), isTrue);
+        expect(canvas2.drawnImageRects.length, 1);
+        final (drawnImage2, _, _) = canvas2.drawnImageRects.single;
+        final imgIdx2 = canvas2.drawOrder.indexWhere((e) => e.startsWith('image:'));
+        final lastParaIdx2 = canvas2.drawOrder.lastIndexOf('paragraph');
+        expect(imgIdx2, greaterThan(lastParaIdx2));
+
+        final picture2 = recorder2.endRecording();
+        picture2.dispose();
+
+        // Removing placements on a generation bump evicts and disposes image 2.
+        final frame3 = VtFrame(
+          cols: 3,
+          rows: 1,
+          widthPx: cellW * 3,
+          heightPx: cellH,
+          viewportRows: [row],
+          cursor: null,
+          defaultForeground: _kTheme.foreground,
+          defaultBackground: _kTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+          imagePlacementsGeneration: 3,
+        );
+        final recorder3 = PictureRecorder();
+        final canvas3 = _RecordingCanvas(Canvas(recorder3));
+        expect(painter.paint(canvas3, frame3), isTrue);
+        expect(canvas3.drawnImageRects, isEmpty);
+        expect(imageLayer.cachedImageCount, 0);
+        expect(drawnImage2.debugDisposed, isTrue);
+
+        final picture3 = recorder3.endRecording();
+        picture3.dispose();
+      } finally {
+        imageLayer.dispose();
+        painter.dispose();
+      }
+    },
+  );
+
+  test(
+    'paints all three ImageLayer bands in z-order and skips unknown protocol',
+    () async {
+      final rgba1x1 = Uint8List.fromList([0xFF, 0x80, 0x40, 0xFF]);
+      final imageLayer = TerminalImageLayer(
+        pixelResolver: (_) => VtImagePixels(
+          bytes: rgba1x1,
+          width: 1,
+          height: 1,
+          format: KittyImageFormat.rgba,
+        ),
+      );
+      final painter = TerminalPainter(
+        theme: _kTheme,
+        textStyle: _kStyle,
+        imageLayer: imageLayer,
+      );
+      try {
+        final cellW = painter.cellSize.width;
+        final cellH = painter.cellSize.height;
+        final row = _makeRow(
+          viewportY: 0,
+          cells: const ['X'],
+          widths: const [CellWidth.narrow],
+        );
+
+        const belowBg = VtImagePlacement(
+          protocol: ImageProtocol.kitty,
+          imageId: 10,
+          imageGeneration: 1,
+          layer: ImageLayer.belowBackground,
+          z: -2000000000,
+          viewportCol: 0,
+          viewportRow: 0,
+          gridCols: 1,
+          gridRows: 1,
+          cellOffsetX: 1,
+          cellOffsetY: 0,
+          pixelWidth: 4,
+          pixelHeight: 4,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 1,
+          sourceHeight: 1,
+        );
+        const belowText = VtImagePlacement(
+          protocol: ImageProtocol.kitty,
+          imageId: 11,
+          imageGeneration: 1,
+          layer: ImageLayer.belowText,
+          z: -1,
+          viewportCol: 0,
+          viewportRow: 0,
+          gridCols: 1,
+          gridRows: 1,
+          cellOffsetX: 2,
+          cellOffsetY: 0,
+          pixelWidth: 4,
+          pixelHeight: 4,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 1,
+          sourceHeight: 1,
+        );
+        const aboveText = VtImagePlacement(
+          protocol: ImageProtocol.kitty,
+          imageId: 12,
+          imageGeneration: 1,
+          layer: ImageLayer.aboveText,
+          z: 0,
+          viewportCol: 0,
+          viewportRow: 0,
+          gridCols: 1,
+          gridRows: 1,
+          cellOffsetX: 3,
+          cellOffsetY: 0,
+          pixelWidth: 4,
+          pixelHeight: 4,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 1,
+          sourceHeight: 1,
+        );
+        const unknownProtocol = VtImagePlacement(
+          protocol: ImageProtocol.unknown,
+          imageId: 13,
+          imageGeneration: 1,
+          layer: ImageLayer.aboveText,
+          z: 1,
+          viewportCol: 0,
+          viewportRow: 0,
+          gridCols: 1,
+          gridRows: 1,
+          cellOffsetX: 4,
+          cellOffsetY: 0,
+          pixelWidth: 4,
+          pixelHeight: 4,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 1,
+          sourceHeight: 1,
+        );
+
+        final frame = VtFrame(
+          cols: 1,
+          rows: 1,
+          widthPx: cellW,
+          heightPx: cellH,
+          viewportRows: [row],
+          cursor: const RenderCursor(
+            style: VtCursorStyle.block,
+            isVisible: true,
+            isBlinking: false,
+            isPasswordInput: false,
+            position: GridPoint.viewport(0, 0),
+          ),
+          defaultForeground: _kTheme.foreground,
+          defaultBackground: _kTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+          imagePlacements: const [aboveText, belowBg, unknownProtocol, belowText],
+          imagePlacementsGeneration: 1,
+        );
+
+        await imageLayer.prime(frame);
+        expect(imageLayer.cachedImageCount, 3);
+
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        expect(painter.paint(canvas, frame), isTrue);
+
+        // Exactly 3 images drawn (unknown protocol skipped).
+        expect(canvas.drawnImageRects.length, 3);
+
+        final bgHex = _kTheme.background.toARGB32().toRadixString(16);
+        final cursorHex = _kTheme.cursor.toARGB32().toRadixString(16);
+        expect(canvas.drawOrder, [
+          'image:1,0', // belowBackground
+          'rect:$bgHex', // cell background
+          'image:2,0', // belowText
+          'paragraph', // cell glyph
+          'image:3,0', // aboveText
+          'rect:$cursorHex', // cursor
+        ]);
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      } finally {
+        imageLayer.dispose();
         painter.dispose();
       }
     },

@@ -2,7 +2,8 @@ import 'dart:ui';
 
 import 'package:flutter/painting.dart';
 import 'package:ghostty_dart/ghostty_dart.dart'
-    show CellWidth, RenderDirtyState, VtCursorStyle;
+    show CellWidth, ImageLayer, RenderDirtyState, VtCursorStyle;
+import 'package:vt/src/image_layer.dart';
 import 'package:vt/src/paragraph_cache.dart';
 import 'package:vt/src/terminal_text_style.dart';
 import 'package:vt/src/terminal_theme.dart';
@@ -17,7 +18,14 @@ class TerminalPainter {
     required this._theme,
     required this._textStyle,
     this._textScaler = TextScaler.noScaling,
+    this.imageLayer,
   });
+
+  /// Optional Kitty graphics image layer. When supplied, [paint] draws cached
+  /// image placements in z-order around cell backgrounds and glyphs. The caller
+  /// retains ownership and is responsible for calling
+  /// [TerminalImageLayer.dispose].
+  final TerminalImageLayer? imageLayer;
 
   /// Size of one narrow terminal cell in logical pixels.
   late Size _cellSize = _measureCharSize();
@@ -105,29 +113,77 @@ class TerminalPainter {
       for (final row in frame.viewportRows) row.viewportY: row,
     };
 
+    final List<VtFrameRow> rowsToPaint;
     if (frame.dirty == RenderDirtyState.partial) {
-      for (final viewportY in frame.dirtyRowIndices) {
-        final row = rowsByY[viewportY];
-        if (row == null) continue;
-        paintLine(
-          canvas,
-          offset.translate(0, row.viewportY * _cellSize.height),
-          row,
-          defaultForeground: frame.defaultForeground,
-          defaultBackground: frame.defaultBackground,
-        );
-      }
+      rowsToPaint = [
+        for (final viewportY in frame.dirtyRowIndices) ?rowsByY[viewportY],
+      ];
     } else {
-      for (final row in frame.viewportRows) {
-        paintLine(
-          canvas,
-          offset.translate(0, row.viewportY * _cellSize.height),
-          row,
-          defaultForeground: frame.defaultForeground,
-          defaultBackground: frame.defaultBackground,
-        );
-      }
+      rowsToPaint = frame.viewportRows;
     }
+
+    final images = imageLayer;
+    final hasImages = images != null && frame.imagePlacements.isNotEmpty;
+    if (images != null) {
+      images.sync(frame);
+    }
+
+    // (1) belowBackground images
+    if (hasImages) {
+      images.paintLayer(
+        canvas,
+        frame,
+        ImageLayer.belowBackground,
+        cellSize: _cellSize,
+        offset: offset,
+      );
+    }
+
+    // (2) cell backgrounds
+    for (final row in rowsToPaint) {
+      paintLineBackgrounds(
+        canvas,
+        offset.translate(0, row.viewportY * _cellSize.height),
+        row,
+        defaultForeground: frame.defaultForeground,
+        defaultBackground: frame.defaultBackground,
+      );
+    }
+
+    // (3) belowText images
+    if (hasImages) {
+      images.paintLayer(
+        canvas,
+        frame,
+        ImageLayer.belowText,
+        cellSize: _cellSize,
+        offset: offset,
+      );
+    }
+
+    // (4) cell glyphs
+    for (final row in rowsToPaint) {
+      paintLineForegrounds(
+        canvas,
+        offset.translate(0, row.viewportY * _cellSize.height),
+        row,
+        defaultForeground: frame.defaultForeground,
+        defaultBackground: frame.defaultBackground,
+      );
+    }
+
+    // (5) aboveText images (also draws ImageLayer.unknown)
+    if (hasImages) {
+      images.paintLayer(
+        canvas,
+        frame,
+        ImageLayer.aboveText,
+        cellSize: _cellSize,
+        offset: offset,
+      );
+    }
+
+    // (6) cursor
 
     final cursor = frame.cursor;
     if (cursor != null && cursor.isVisible && cursor.position != null) {
@@ -191,6 +247,62 @@ class TerminalPainter {
       case VtCursorStyle.blockHollow:
         paint.style = PaintingStyle.stroke;
         canvas.drawRect(offset & size, paint);
+    }
+  }
+
+  /// Paints only the cell background rectangles of [row] at [offset].
+  void paintLineBackgrounds(
+    Canvas canvas,
+    Offset offset,
+    VtFrameRow row, {
+    Color? defaultForeground,
+    Color? defaultBackground,
+  }) {
+    final cellWidth = _cellSize.width;
+    for (var x = 0; x < row.cells.length; x++) {
+      final width = row.widths[x];
+      if (width.isSpacer) continue;
+
+      final attributes = row.attributes[x];
+      final resolvedBackground = attributes.inverse
+          ? (row.foregrounds[x] ?? defaultForeground ?? _theme.foreground)
+          : (row.backgrounds[x] ?? defaultBackground ?? _theme.background);
+
+      paintCellBackground(
+        canvas,
+        offset.translate(x * cellWidth, 0),
+        width: width,
+        background: resolvedBackground,
+      );
+    }
+  }
+
+  /// Paints only the foreground glyphs of [row] at [offset].
+  void paintLineForegrounds(
+    Canvas canvas,
+    Offset offset,
+    VtFrameRow row, {
+    Color? defaultForeground,
+    Color? defaultBackground,
+  }) {
+    final cellWidth = _cellSize.width;
+    for (var x = 0; x < row.cells.length; x++) {
+      final width = row.widths[x];
+      if (width.isSpacer) continue;
+
+      final attributes = row.attributes[x];
+      final resolvedForeground = attributes.inverse
+          ? (row.backgrounds[x] ?? defaultBackground ?? _theme.background)
+          : (row.foregrounds[x] ?? defaultForeground ?? _theme.foreground);
+
+      paintCellForeground(
+        canvas,
+        offset.translate(x * cellWidth, 0),
+        text: row.cells[x],
+        width: width,
+        foreground: resolvedForeground,
+        attributes: attributes,
+      );
     }
   }
 

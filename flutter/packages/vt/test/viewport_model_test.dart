@@ -401,4 +401,74 @@ void main() {
       terminal.dispose();
     }
   });
+
+  test('reads Kitty graphics 2x2 f=32 placement and imagePixels after resize', () {
+    final terminal = VtTerminal(cols: 80, rows: 24);
+    final state = RenderState();
+    final viewport = VtViewport(terminal: terminal, state: state);
+    try {
+      const cellWidthPx = 8;
+      const cellHeightPx = 16;
+      terminal.resize(
+        80,
+        24,
+        cellWidthPx: cellWidthPx,
+        cellHeightPx: cellHeightPx,
+      );
+
+      // 2x2 RGBA pixels (16 bytes): red, green, blue, white.
+      final rgba = Uint8List.fromList([
+        0xFF, 0x00, 0x00, 0xFF, // (0,0) red
+        0x00, 0xFF, 0x00, 0xFF, // (1,0) green
+        0x00, 0x00, 0xFF, 0xFF, // (0,1) blue
+        0xFF, 0xFF, 0xFF, 0xFF, // (1,1) white
+      ]);
+      final payload = base64Encode(rgba);
+      terminal.write(_bytes('\x1b_Ga=T,f=32,s=2,v=2,i=1;$payload\x1b\\'));
+
+      final frame = viewport.update();
+      final enginePlacements = state.imagePlacements();
+
+      expect(enginePlacements.length, 1);
+      expect(frame.imagePlacements.length, 1);
+      expect(frame.imagePlacementsGeneration, greaterThan(0));
+
+      final enginePlacement = enginePlacements.single;
+      final placement = frame.imagePlacements.single;
+      print(
+        'kitty placement: $enginePlacement '
+        '(cellSize=${cellWidthPx}x${cellHeightPx}px, '
+        'viewport=${frame.widthPx.toInt()}x${frame.heightPx.toInt()}px, '
+        'gen=${frame.imagePlacementsGeneration})',
+      );
+
+      expect(placement.protocol, ImageProtocol.kitty);
+      expect(placement.imageId, 1);
+      expect(placement.layer, ImageLayer.aboveText);
+      expect(placement.z, 0);
+      expect(placement.viewportCol, 0);
+      expect(placement.viewportRow, 0);
+      expect(placement.gridCols, 1);
+      expect(placement.gridRows, 1);
+      expect(placement.pixelWidth, 2);
+      expect(placement.pixelHeight, 2);
+      expect(placement.sourceX, 0);
+      expect(placement.sourceY, 0);
+      expect(placement.sourceWidth, 2);
+      expect(placement.sourceHeight, 2);
+      expect(placement, VtImagePlacement.fromRender(enginePlacement));
+
+      final pixels = viewport.imagePixels(1);
+      expect(pixels, isNotNull);
+      expect(pixels!.width, 2);
+      expect(pixels.height, 2);
+      expect(pixels.format, KittyImageFormat.rgba);
+      expect(pixels.bytes, rgba);
+      expect(viewport.imagePixels(999), isNull);
+    } finally {
+      viewport.dispose();
+      state.dispose();
+      terminal.dispose();
+    }
+  });
 }
