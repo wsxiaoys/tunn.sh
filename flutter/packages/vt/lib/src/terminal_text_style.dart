@@ -55,7 +55,23 @@ class TerminalStyle {
     bool bold = false,
     bool italic = false,
     bool underline = false,
+    bool strikethrough = false,
+    Color? decorationColor,
   }) {
+    final TextDecoration decoration;
+    if (underline && strikethrough) {
+      decoration = TextDecoration.combine(const [
+        TextDecoration.underline,
+        TextDecoration.lineThrough,
+      ]);
+    } else if (underline) {
+      decoration = TextDecoration.underline;
+    } else if (strikethrough) {
+      decoration = TextDecoration.lineThrough;
+    } else {
+      decoration = TextDecoration.none;
+    }
+
     return TextStyle(
       fontSize: fontSize,
       height: height,
@@ -65,7 +81,8 @@ class TerminalStyle {
       backgroundColor: backgroundColor,
       fontWeight: bold ? FontWeight.bold : FontWeight.normal,
       fontStyle: italic ? FontStyle.italic : FontStyle.normal,
-      decoration: underline ? TextDecoration.underline : TextDecoration.none,
+      decoration: decoration,
+      decorationColor: decorationColor,
     );
   }
 

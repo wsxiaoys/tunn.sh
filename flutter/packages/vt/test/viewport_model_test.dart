@@ -306,4 +306,99 @@ void main() {
       terminal.dispose();
     }
   });
+
+  test('copies SGR text attributes per cell matching engine styleAt(x)', () {
+    final terminal = VtTerminal(cols: 40, rows: 4);
+    final state = RenderState();
+    final viewport = VtViewport(terminal: terminal, state: state);
+    try {
+      // Plain + SGR 1 (bold), 3 (italic), 4 (underline), 7 (inverse),
+      // 2 (faint), 9 (strikethrough), 8 (invisible), and combined bold+underline
+      // with TrueColor underline colour (SGR 58:2::255:80:40).
+      terminal.write(
+        _bytes(
+          'P'
+          '\x1b[1mB\x1b[0m'
+          '\x1b[3mI\x1b[0m'
+          '\x1b[4mU\x1b[0m'
+          '\x1b[7mV\x1b[0m'
+          '\x1b[2mF\x1b[0m'
+          '\x1b[9mS\x1b[0m'
+          '\x1b[8mH\x1b[0m'
+          '\x1b[1;4;58:2::255:80:40mC\x1b[0m',
+        ),
+      );
+      final frame = viewport.update();
+      final row0 = frame.viewportRows[0];
+
+      // Compare every column in row 0 against the engine's RenderRow.styleAt(x).
+      final engineStyles = <CellStyle>[];
+      final colors = state.colors;
+      for (final r in state.allRows) {
+        if (r.viewportY == 0) {
+          for (var x = 0; x < 9; x++) {
+            engineStyles.add(r.styleAt(x));
+          }
+          break;
+        }
+      }
+
+      const labels = [
+        'plain',
+        'SGR 1 (bold)',
+        'SGR 3 (italic)',
+        'SGR 4 (underline)',
+        'SGR 7 (inverse)',
+        'SGR 2 (faint)',
+        'SGR 9 (strikethrough)',
+        'SGR 8 (invisible)',
+        'SGR 1;4;58:2::255:80:40 (combined)',
+      ];
+      for (var x = 0; x < labels.length; x++) {
+        final attr = row0.attributes[x];
+        final eng = engineStyles[x];
+        print(
+          'col $x "${row0.cells[x]}" ${labels[x]} -> $attr (engine: $eng)',
+        );
+        expect(attr.bold, eng.bold);
+        expect(attr.italic, eng.italic);
+        expect(attr.faint, eng.faint);
+        expect(attr.inverse, eng.inverse);
+        expect(attr.invisible, eng.invisible);
+        expect(attr.strikethrough, eng.strikethrough);
+        expect(attr.underline, eng.underline);
+        final expectedUl = colors.resolve(eng.underlineColor);
+        expect(
+          attr.underlineColor,
+          expectedUl != null
+              ? Color.fromARGB(0xFF, expectedUl.r, expectedUl.g, expectedUl.b)
+              : null,
+        );
+      }
+
+      expect(row0.attributes[0], VtCellAttributes.none);
+      expect(row0.attributes[1], const VtCellAttributes(bold: true));
+      expect(row0.attributes[2], const VtCellAttributes(italic: true));
+      expect(
+        row0.attributes[3],
+        const VtCellAttributes(underline: UnderlineStyle.single),
+      );
+      expect(row0.attributes[4], const VtCellAttributes(inverse: true));
+      expect(row0.attributes[5], const VtCellAttributes(faint: true));
+      expect(row0.attributes[6], const VtCellAttributes(strikethrough: true));
+      expect(row0.attributes[7], const VtCellAttributes(invisible: true));
+      expect(
+        row0.attributes[8],
+        const VtCellAttributes(
+          bold: true,
+          underline: UnderlineStyle.single,
+          underlineColor: Color.fromARGB(0xFF, 255, 80, 40),
+        ),
+      );
+    } finally {
+      viewport.dispose();
+      state.dispose();
+      terminal.dispose();
+    }
+  });
 }

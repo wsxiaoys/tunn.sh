@@ -8,6 +8,7 @@ export 'package:ghostty_dart/ghostty_dart.dart'
         GridPoint,
         RenderCursor,
         RenderDirtyState,
+        UnderlineStyle,
         ViewportScroll,
         ViewportScrollbar,
         VtCursorStyle;
@@ -16,4 +17,5 @@ export 'src/paragraph_cache.dart' show ParagraphCache;
 export 'src/terminal_painter.dart' show TerminalPainter;
 export 'src/terminal_text_style.dart' show TerminalStyle;
 export 'src/terminal_theme.dart' show TerminalTheme;
-export 'src/viewport_model.dart' show VtFrame, VtFrameRow, VtViewport;
+export 'src/viewport_model.dart'
+    show VtCellAttributes, VtFrame, VtFrameRow, VtViewport;

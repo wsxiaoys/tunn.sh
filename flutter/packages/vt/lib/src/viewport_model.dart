@@ -6,6 +6,96 @@ import 'package:ghostty_dart/ghostty_dart.dart';
 /// Flutter [Color].
 Color _rgbToColor(RgbColor rgb) => Color.fromARGB(0xFF, rgb.r, rgb.g, rgb.b);
 
+/// Plain-Dart per-cell visual attributes copied from `ghostty_dart`'s
+/// [CellStyle] during [VtViewport.update].
+///
+/// Holds no engine handles. [VtCellAttributes.none] represents the default
+/// style (no attributes set).
+class VtCellAttributes {
+  const VtCellAttributes({
+    this.bold = false,
+    this.italic = false,
+    this.faint = false,
+    this.inverse = false,
+    this.invisible = false,
+    this.strikethrough = false,
+    this.underline = UnderlineStyle.none,
+    this.underlineColor,
+  });
+
+  /// Default cell attributes (no flags, no underline, no underline colour).
+  static const VtCellAttributes none = VtCellAttributes();
+
+  /// Bold text (SGR 1).
+  final bool bold;
+
+  /// Italic text (SGR 3).
+  final bool italic;
+
+  /// Faint / dim text (SGR 2).
+  final bool faint;
+
+  /// Swapped foreground and background colours (SGR 7).
+  final bool inverse;
+
+  /// Hidden glyph (SGR 8); background is still painted.
+  final bool invisible;
+
+  /// Struck-through text (SGR 9).
+  final bool strikethrough;
+
+  /// Underline style (SGR 4 / 4:n); [UnderlineStyle.none] when not underlined.
+  final UnderlineStyle underline;
+
+  /// Resolved underline colour (SGR 58); `null` means use the foreground colour.
+  final Color? underlineColor;
+
+  /// Whether any underline style is active.
+  bool get hasUnderline => underline != UnderlineStyle.none;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is VtCellAttributes &&
+        other.bold == bold &&
+        other.italic == italic &&
+        other.faint == faint &&
+        other.inverse == inverse &&
+        other.invisible == invisible &&
+        other.strikethrough == strikethrough &&
+        other.underline == underline &&
+        other.underlineColor == underlineColor;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    bold,
+    italic,
+    faint,
+    inverse,
+    invisible,
+    strikethrough,
+    underline,
+    underlineColor,
+  );
+
+  @override
+  String toString() {
+    if (this == none) return 'VtCellAttributes.none';
+    final parts = <String>[
+      if (bold) 'bold',
+      if (italic) 'italic',
+      if (faint) 'faint',
+      if (inverse) 'inverse',
+      if (invisible) 'invisible',
+      if (strikethrough) 'strikethrough',
+      if (underline != UnderlineStyle.none) 'underline: ${underline.name}',
+      if (underlineColor != null) 'underlineColor: $underlineColor',
+    ];
+    return 'VtCellAttributes(${parts.join(', ')})';
+  }
+}
+
 /// One copied viewport row. Plain Dart — holds no engine handles.
 class VtFrameRow {
   const VtFrameRow({
@@ -14,6 +104,7 @@ class VtFrameRow {
     required this.widths,
     required this.foregrounds,
     required this.backgrounds,
+    required this.attributes,
     required this.isDirty,
   });
 
@@ -33,6 +124,9 @@ class VtFrameRow {
   /// Resolved per-column background colour; `null` means use the frame's
   /// [VtFrame.defaultBackground].
   final List<Color?> backgrounds;
+
+  /// Per-column text attributes copied from the engine's `CellStyle`.
+  final List<VtCellAttributes> attributes;
 
   /// Whether this row changed since the last [VtViewport.clearDirty].
   final bool isDirty;
@@ -162,12 +256,17 @@ class VtViewport {
       final widths = List<CellWidth>.filled(length, CellWidth.narrow);
       final foregrounds = List<Color?>.filled(length, null);
       final backgrounds = List<Color?>.filled(length, null);
+      final attributes = List<VtCellAttributes>.filled(
+        length,
+        VtCellAttributes.none,
+      );
 
       for (var x = 0; x < length; x++) {
         cells[x] = row.textAt(x);
         widths[x] = row.widthAt(x);
 
-        final fgRgb = colors.resolve(row.styleAt(x).foreground);
+        final style = row.styleAt(x);
+        final fgRgb = colors.resolve(style.foreground);
         if (fgRgb != null) {
           foregrounds[x] = _rgbToColor(fgRgb);
         }
@@ -175,6 +274,27 @@ class VtViewport {
         final bgRgb = colors.resolve(row.backgroundAt(x));
         if (bgRgb != null) {
           backgrounds[x] = _rgbToColor(bgRgb);
+        }
+
+        final ulRgb = colors.resolve(style.underlineColor);
+        if (style.bold ||
+            style.italic ||
+            style.faint ||
+            style.inverse ||
+            style.invisible ||
+            style.strikethrough ||
+            style.underline != UnderlineStyle.none ||
+            ulRgb != null) {
+          attributes[x] = VtCellAttributes(
+            bold: style.bold,
+            italic: style.italic,
+            faint: style.faint,
+            inverse: style.inverse,
+            invisible: style.invisible,
+            strikethrough: style.strikethrough,
+            underline: style.underline,
+            underlineColor: ulRgb != null ? _rgbToColor(ulRgb) : null,
+          );
         }
       }
 
@@ -185,6 +305,7 @@ class VtViewport {
           widths: List<CellWidth>.unmodifiable(widths),
           foregrounds: List<Color?>.unmodifiable(foregrounds),
           backgrounds: List<Color?>.unmodifiable(backgrounds),
+          attributes: List<VtCellAttributes>.unmodifiable(attributes),
           isDirty: row.isDirty,
         ),
       );

@@ -221,6 +221,7 @@ class TerminalPainter {
         background: row.backgrounds[x],
         defaultForeground: defaultForeground,
         defaultBackground: defaultBackground,
+        attributes: row.attributes[x],
       );
     }
   }
@@ -235,22 +236,34 @@ class TerminalPainter {
     Color? background,
     Color? defaultForeground,
     Color? defaultBackground,
+    VtCellAttributes attributes = VtCellAttributes.none,
   }) {
     if (width.isSpacer) return;
+
+    var resolvedForeground =
+        foreground ?? defaultForeground ?? _theme.foreground;
+    var resolvedBackground =
+        background ?? defaultBackground ?? _theme.background;
+
+    if (attributes.inverse) {
+      final swapped = resolvedForeground;
+      resolvedForeground = resolvedBackground;
+      resolvedBackground = swapped;
+    }
+
     paintCellBackground(
       canvas,
       offset,
       width: width,
-      background: background,
-      defaultBackground: defaultBackground,
+      background: resolvedBackground,
     );
     paintCellForeground(
       canvas,
       offset,
       text: text,
       width: width,
-      foreground: foreground,
-      defaultForeground: defaultForeground,
+      foreground: resolvedForeground,
+      attributes: attributes,
     );
   }
 
@@ -281,20 +294,34 @@ class TerminalPainter {
     required CellWidth width,
     Color? foreground,
     Color? defaultForeground,
+    VtCellAttributes attributes = VtCellAttributes.none,
   }) {
-    if (width.isSpacer || text.isEmpty) return;
+    if (width.isSpacer || text.isEmpty || attributes.invisible) return;
 
-    final resolvedForeground =
+    var resolvedForeground =
         foreground ?? defaultForeground ?? _theme.foreground;
+    if (attributes.faint) {
+      resolvedForeground = resolvedForeground.withValues(alpha: 0.5);
+    }
+
     final cacheKey = Object.hash(
       text,
       resolvedForeground.toARGB32(),
       _textScaler,
+      attributes,
     );
 
     var paragraph = _paragraphCache.getLayoutFromCache(cacheKey);
     if (paragraph == null) {
-      final style = _textStyle.toTextStyle(color: resolvedForeground);
+      final hasUnderline = attributes.hasUnderline;
+      final style = _textStyle.toTextStyle(
+        color: resolvedForeground,
+        bold: attributes.bold,
+        italic: attributes.italic,
+        underline: hasUnderline,
+        strikethrough: attributes.strikethrough,
+        decorationColor: hasUnderline ? attributes.underlineColor : null,
+      );
       paragraph = _paragraphCache.performAndCacheLayout(
         text,
         style,

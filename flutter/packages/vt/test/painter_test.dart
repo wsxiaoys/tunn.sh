@@ -1,5 +1,9 @@
+// ignore_for_file: avoid_print
+
+import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:flutter/painting.dart' show TextDecoration, TextStyle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vt/vt.dart';
 
@@ -12,6 +16,7 @@ class _RecordingCanvas implements Canvas {
   final Canvas _inner;
 
   final List<(Rect, Color)> drawnRects = [];
+  final List<(Paragraph, Offset)> drawnParagraphs = [];
   final List<Offset> drawnParagraphOffsets = [];
   final List<(Offset, Offset, Color)> drawnLines = [];
 
@@ -23,6 +28,7 @@ class _RecordingCanvas implements Canvas {
 
   @override
   void drawParagraph(Paragraph paragraph, Offset offset) {
+    drawnParagraphs.add((paragraph, offset));
     drawnParagraphOffsets.add(offset);
     _inner.drawParagraph(paragraph, offset);
   }
@@ -51,6 +57,7 @@ VtFrameRow _makeRow({
   required List<CellWidth> widths,
   List<Color?>? foregrounds,
   List<Color?>? backgrounds,
+  List<VtCellAttributes>? attributes,
   bool isDirty = true,
 }) {
   return VtFrameRow(
@@ -59,8 +66,35 @@ VtFrameRow _makeRow({
     widths: widths,
     foregrounds: foregrounds ?? List<Color?>.filled(cells.length, null),
     backgrounds: backgrounds ?? List<Color?>.filled(cells.length, null),
+    attributes:
+        attributes ??
+        List<VtCellAttributes>.filled(cells.length, VtCellAttributes.none),
     isDirty: isDirty,
   );
+}
+
+Paragraph _buildParagraph(String text, TextStyle style) {
+  final builder = ParagraphBuilder(style.getParagraphStyle())
+    ..pushStyle(style.getTextStyle())
+    ..addText(text);
+  return builder.build()
+    ..layout(const ParagraphConstraints(width: double.infinity));
+}
+
+Future<Uint8List> _rasterizeParagraph(
+  Paragraph paragraph, {
+  int width = 32,
+  int height = 32,
+}) async {
+  final recorder = PictureRecorder();
+  final canvas = Canvas(recorder);
+  canvas.drawParagraph(paragraph, Offset.zero);
+  final picture = recorder.endRecording();
+  final image = await picture.toImage(width, height);
+  final bytes = await image.toByteData();
+  image.dispose();
+  picture.dispose();
+  return bytes!.buffer.asUint8List();
 }
 
 void main() {
@@ -342,6 +376,196 @@ void main() {
           if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
       ];
       expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
+
+      final picture = recorder.endRecording();
+      picture.dispose();
+    } finally {
+      painter.dispose();
+    }
+  });
+
+  test('paints bold, italic, underline, strikethrough, faint, inverse, and invisible', () async {
+    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+    final recorder = PictureRecorder();
+    final canvas = _RecordingCanvas(Canvas(recorder));
+    try {
+      const defaultFg = Color(0xFFEEEEEE);
+      const defaultBg = Color(0xFF112233);
+      const ulColor = Color(0xFFFF4422);
+
+      const styledAttrs = VtCellAttributes(
+        bold: true,
+        italic: true,
+        underline: UnderlineStyle.single,
+        strikethrough: true,
+        underlineColor: ulColor,
+      );
+      const boldOnly = VtCellAttributes(bold: true);
+      const faintOnly = VtCellAttributes(faint: true);
+      const inverseOnly = VtCellAttributes(inverse: true);
+      const invisibleOnly = VtCellAttributes(invisible: true);
+
+      // Same glyph 'A' across columns to also verify cache-key separation.
+      final row = _makeRow(
+        viewportY: 0,
+        cells: const ['A', 'A', 'A', 'A', 'A', 'A'],
+        widths: List<CellWidth>.filled(6, CellWidth.narrow),
+        attributes: const [
+          VtCellAttributes.none,
+          styledAttrs,
+          boldOnly,
+          faintOnly,
+          inverseOnly,
+          invisibleOnly,
+        ],
+      );
+
+      final frame = VtFrame(
+        cols: 6,
+        rows: 1,
+        widthPx: painter.cellSize.width * 6,
+        heightPx: painter.cellSize.height,
+        viewportRows: [row],
+        cursor: null,
+        defaultForeground: defaultFg,
+        defaultBackground: defaultBg,
+        dirty: RenderDirtyState.full,
+        dirtyRowIndices: const [0],
+      );
+
+      final painted = painter.paint(canvas, frame);
+      expect(painted, isTrue);
+
+      // All 6 columns paint a background rect; invisible (col 5) skips glyph
+      // so only 5 paragraphs are drawn.
+      expect(canvas.drawnRects.length, 6);
+      expect(canvas.drawnParagraphs.length, 5);
+
+      // Inverse cell (col 4) swapped defaultFg and defaultBg for background.
+      expect(canvas.drawnRects[0].$2.toARGB32(), defaultBg.toARGB32());
+      expect(canvas.drawnRects[4].$2.toARGB32(), defaultFg.toARGB32());
+      // Invisible cell (col 5) still painted its background.
+      expect(canvas.drawnRects[5].$2.toARGB32(), defaultBg.toARGB32());
+
+      final expectedDefaultStyle = _kStyle.toTextStyle(color: defaultFg);
+      final expectedStyledStyle = _kStyle.toTextStyle(
+        color: defaultFg,
+        bold: true,
+        italic: true,
+        underline: true,
+        strikethrough: true,
+        decorationColor: ulColor,
+      );
+      final expectedBoldStyle = _kStyle.toTextStyle(
+        color: defaultFg,
+        bold: true,
+      );
+      final expectedFaintStyle = _kStyle.toTextStyle(
+        color: defaultFg.withValues(alpha: 0.5),
+      );
+      final expectedInverseStyle = _kStyle.toTextStyle(color: defaultBg);
+
+      print('default TextStyle: $expectedDefaultStyle');
+      print('styled  TextStyle: $expectedStyledStyle');
+      print('faint   TextStyle: $expectedFaintStyle');
+      print('inverse TextStyle: $expectedInverseStyle');
+
+      // Compare rasterized bytes of each drawn Paragraph against independently
+      // built expected Paragraphs.
+      final expectedParagraphs = [
+        _buildParagraph('A', expectedDefaultStyle),
+        _buildParagraph('A', expectedStyledStyle),
+        _buildParagraph('A', expectedBoldStyle),
+        _buildParagraph('A', expectedFaintStyle),
+        _buildParagraph('A', expectedInverseStyle),
+      ];
+      try {
+        final actualBytes = <Uint8List>[];
+        for (var i = 0; i < expectedParagraphs.length; i++) {
+          final actual = await _rasterizeParagraph(canvas.drawnParagraphs[i].$1);
+          final expected = await _rasterizeParagraph(expectedParagraphs[i]);
+          actualBytes.add(actual);
+          expect(actual, expected, reason: 'column $i raster mismatch');
+        }
+
+        // Styled, bold, faint, and inverse must each render differently from
+        // the default cell (verifies the style genuinely changes pixels and
+        // cache keys do not collide).
+        expect(actualBytes[1], isNot(actualBytes[0]));
+        expect(actualBytes[2], isNot(actualBytes[0]));
+        expect(actualBytes[3], isNot(actualBytes[0]));
+        expect(actualBytes[4], isNot(actualBytes[0]));
+        expect(actualBytes[1], isNot(actualBytes[2]));
+      } finally {
+        for (final p in expectedParagraphs) {
+          p.dispose();
+        }
+      }
+
+      final picture = recorder.endRecording();
+      picture.dispose();
+    } finally {
+      painter.dispose();
+    }
+  });
+
+  test('default-path guard: VtCellAttributes.none matches pre-change default output', () async {
+    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+    final recorder = PictureRecorder();
+    final canvas = _RecordingCanvas(Canvas(recorder));
+    try {
+      const defaultFg = Color(0xFFCCCCCC);
+      const defaultBg = Color(0xFF181818);
+
+      final defaultStyle = _kStyle.toTextStyle(color: defaultFg);
+      final preChangeStyle = TextStyle(
+        fontSize: _kStyle.fontSize,
+        height: _kStyle.height,
+        fontFamily: _kStyle.fontFamily,
+        fontFamilyFallback: _kStyle.fontFamilyFallback,
+        color: defaultFg,
+        fontWeight: FontWeight.normal,
+        fontStyle: FontStyle.normal,
+        decoration: TextDecoration.none,
+      );
+      expect(defaultStyle, preChangeStyle);
+      expect(defaultStyle.fontWeight, FontWeight.normal);
+      expect(defaultStyle.fontStyle, FontStyle.normal);
+      expect(defaultStyle.decoration, TextDecoration.none);
+      expect(defaultStyle.decorationColor, isNull);
+
+      final row = _makeRow(
+        viewportY: 0,
+        cells: const ['H'],
+        widths: const [CellWidth.narrow],
+        attributes: const [VtCellAttributes.none],
+      );
+      final frame = VtFrame(
+        cols: 1,
+        rows: 1,
+        widthPx: painter.cellSize.width,
+        heightPx: painter.cellSize.height,
+        viewportRows: [row],
+        cursor: null,
+        defaultForeground: defaultFg,
+        defaultBackground: defaultBg,
+        dirty: RenderDirtyState.full,
+        dirtyRowIndices: const [0],
+      );
+
+      expect(painter.paint(canvas, frame), isTrue);
+      expect(canvas.drawnParagraphs.length, 1);
+
+      final preChangeParagraph = _buildParagraph('H', preChangeStyle);
+      try {
+        final actualBytes = await _rasterizeParagraph(
+          canvas.drawnParagraphs[0].$1,
+        );
+        final expectedBytes = await _rasterizeParagraph(preChangeParagraph);
+        expect(actualBytes, expectedBytes);
+      } finally {
+        preChangeParagraph.dispose();
+      }
 
       final picture = recorder.endRecording();
       picture.dispose();
