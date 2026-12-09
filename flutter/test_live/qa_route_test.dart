@@ -123,7 +123,7 @@ void main() {
               !session.isConnected ||
               qaVtHasMarker(activeScreenText(session.terminal), 'ROAM_LOAD_OK'),
           deadline: roamDeadline,
-          description: 'ROAM_LOAD_OK in conduit_vt within 15s after roam',
+          description: 'ROAM_LOAD_OK in vt within 15s after roam',
         );
         log.dumpVt('6_direct_roam_under_load', session.terminal);
 
@@ -171,7 +171,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'ROAM_LOAD_OK'),
           isTrue,
-          reason: 'ROAM_LOAD_OK must appear in active conduit_vt screen',
+          reason: 'ROAM_LOAD_OK must appear in active vt screen',
         );
       } on Object catch (err) {
         log.dumpVt('FAIL_direct-roam-under-load', session.terminal);
@@ -273,7 +273,7 @@ void main() {
                 'SILENT_ROAM_OK',
               ),
           timeout: const Duration(seconds: 15),
-          description: 'SILENT_ROAM_OK in conduit_vt after silent roam',
+          description: 'SILENT_ROAM_OK in vt after silent roam',
         );
         log.dumpVt('7_direct_silent_roam', session.terminal);
 
@@ -322,7 +322,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'SILENT_ROAM_OK'),
           isTrue,
-          reason: 'SILENT_ROAM_OK must appear in active conduit_vt screen',
+          reason: 'SILENT_ROAM_OK must appear in active vt screen',
         );
       } on Object catch (err) {
         log.dumpVt('FAIL_direct-silent-roam-ctrl-probe', session.terminal);
@@ -417,7 +417,7 @@ void main() {
                 'FAILOVER_RELAY_OK',
               ),
           deadline: failoverDeadline,
-          description: 'FAILOVER_RELAY_OK in conduit_vt within 20s',
+          description: 'FAILOVER_RELAY_OK in vt within 20s',
         );
         log.dumpVt('8_direct_to_relay_failover', session.terminal);
 
@@ -460,7 +460,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'FAILOVER_RELAY_OK'),
           isTrue,
-          reason: 'FAILOVER_RELAY_OK must appear in active conduit_vt screen',
+          reason: 'FAILOVER_RELAY_OK must appear in active vt screen',
         );
       } on Object catch (err) {
         log.dumpVt('FAIL_direct-to-relay-failover', session.terminal);
@@ -615,7 +615,7 @@ void main() {
                   hasPostUpgradeCtrlStateOk()),
           deadline: deadline,
           description:
-              'RELAY_BLACKHOLE_DIRECT_OK in conduit_vt and post-upgrade '
+              'RELAY_BLACKHOLE_DIRECT_OK in vt and post-upgrade '
               'ctrl_req(state, ok=true) within 15s',
         );
 
@@ -666,7 +666,7 @@ void main() {
           qaVtHasMarker(screen, 'RELAY_BLACKHOLE_DIRECT_OK'),
           isTrue,
           reason:
-              'RELAY_BLACKHOLE_DIRECT_OK must appear in active conduit_vt screen',
+              'RELAY_BLACKHOLE_DIRECT_OK must appear in active vt screen',
         );
         expect(
           hasPostUpgradeCtrlStateOk(),
@@ -1201,7 +1201,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'TCP_RST_RECOVERED_OK'),
           isTrue,
-          reason: 'TCP_RST_RECOVERED_OK must appear in active conduit_vt screen',
+          reason: 'TCP_RST_RECOVERED_OK must appear in active vt screen',
         );
       } on Object catch (err) {
         if (harness != null) {

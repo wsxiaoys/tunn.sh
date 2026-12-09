@@ -2,7 +2,7 @@ name: vt
 description: >-
   tunn.sh terminal viewport package: drives our renderer from ghostty_dart's
   RenderState (visible-viewport frame read, incremental dirty rows, colours,
-  cursor and resize). Independent of conduit_vt.
+  cursor and resize).
 publish_to: 'none'
 version: 0.1.0
 
