@@ -383,9 +383,10 @@ func TestHostKeyPinRejectsImpostor(t *testing.T) {
 
 // ── symmetric-NAT detection (STUN) ──────────────────────────────────────────
 
-// TestGatherStunSymmetric: two STUN servers reporting different mappings (a
-// per-destination NAT) yields symmetric=true and no srflx candidate, so the
-// caller skips WAN punching; agreeing servers yield a srflx.
+// TestGatherStunSymmetric: two STUN servers reporting different ports on the
+// same IP (a per-destination NAT) yields symmetric=true and advertises both
+// mappings ("srflx" + "srflx-alt") via callerCandidates for port-stride
+// prediction; agreeing servers yield a single srflx with no alt.
 func TestGatherStunSymmetric(t *testing.T) {
 	t.Parallel()
 	a := startLyingStun(t)
@@ -398,11 +399,21 @@ func TestGatherStunSymmetric(t *testing.T) {
 	if !symmetric {
 		t.Fatalf("expected symmetric NAT, got srflx=%+v symmetric=%v", srflx, symmetric)
 	}
-	if srflx != nil {
-		t.Fatalf("a symmetric NAT must not advertise a srflx, got %+v", srflx)
+	if srflx == nil || srflx.Type != "srflx" {
+		t.Fatalf("expected primary srflx candidate for symmetric stride pair, got %+v", srflx)
+	}
+	var sawAlt bool
+	for _, c := range r.callerCandidates(srflx, nil) {
+		if c.Type == proto.CandidateSRFLXAlt && c.Host == srflx.Host && c.Port != srflx.Port {
+			sawAlt = true
+		}
+	}
+	if !sawAlt {
+		t.Fatalf("expected %q companion in callerCandidates(%+v), got %+v",
+			proto.CandidateSRFLXAlt, srflx, r.callerCandidates(srflx, nil))
 	}
 
-	// The same server twice: non-symmetric, with a srflx.
+	// The same server twice: non-symmetric, with a single srflx and no alt.
 	r2 := newStunRunner(t, a.String(), a.String())
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel2()
@@ -412,6 +423,11 @@ func TestGatherStunSymmetric(t *testing.T) {
 	}
 	if srflx2 == nil || srflx2.Type != "srflx" {
 		t.Fatalf("expected a srflx candidate, got %+v", srflx2)
+	}
+	for _, c := range r2.callerCandidates(srflx2, nil) {
+		if c.Type == proto.CandidateSRFLXAlt {
+			t.Fatalf("non-symmetric NAT unexpectedly advertised %+v", c)
+		}
 	}
 }
 
