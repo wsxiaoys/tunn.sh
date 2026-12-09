@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,6 +65,20 @@ func waitPending(t *testing.T, l *Link) Claim {
 			}
 			t.Fatal("no pending claim")
 		}
+	}
+}
+
+// waitCommand blocks until the Redis server has executed at least n commands.
+// It gates a test on a specific background read having completed, without a
+// fixed sleep.
+func waitCommand(t *testing.T, mr *miniredis.Miniredis, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for mr.CommandCount() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d Redis commands (at %d)", n, mr.CommandCount())
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -261,7 +276,22 @@ func TestRedisApprovalWakesClaimer(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
 	changed := make(chan struct{})
-	watch := func() <-chan struct{} { return changed }
+	// The seam records the command count at the claim loop's first wake take,
+	// which is the last thing before its first link read. That read (and only
+	// it) follows, so once the server has executed one more command the loop is
+	// demonstrably parked on the change feed.
+	var (
+		base      int
+		watched   = make(chan struct{})
+		watchOnce sync.Once
+	)
+	watch := func() <-chan struct{} {
+		watchOnce.Do(func() {
+			base = mr.CommandCount()
+			close(watched)
+		})
+		return changed
+	}
 	edge := func() *Registry {
 		c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 		t.Cleanup(func() { c.Close() })
@@ -273,6 +303,13 @@ func TestRedisApprovalWakesClaimer(t *testing.T) {
 	l := a.Create("room-1", KindDevice)
 	got := claimAsync(context.Background(), b, l.Secret, Claim{Kind: KindDevice, Key: "k"})
 	waitPending(t, l)
+	// Park the claimer on the change feed before approving. Without this gate a
+	// loaded runner can resume the claim goroutine only after Approve has
+	// written the result, so its FIRST read resolves the claim and the "must not
+	// resolve before the room change" window below fails even though the change
+	// feed is doing its job.
+	<-watched
+	waitCommand(t, mr, base+1)
 	if err := l.Approve(func(Claim) (string, error) { return "chrome-macos", nil }); err != nil {
 		t.Fatal(err)
 	}
