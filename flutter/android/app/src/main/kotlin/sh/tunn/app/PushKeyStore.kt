@@ -35,6 +35,28 @@ class PushKeyStore(context: Context) {
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private val inboxQueue = PushQueue(
+        prefix = INBOX_PREFIX,
+        toJson = { it.toJson() },
+        fromJson = { DeliveredPushAlert.fromJson(it) },
+        idOf = { it.id },
+        nodeOf = { it.node },
+        roomOf = { it.room },
+        timestampOf = { it.receivedAt },
+        order = ALERT_ORDER,
+    )
+
+    private val dismissedQueue = PushQueue(
+        prefix = DISMISSED_PREFIX,
+        toJson = { it.toJson() },
+        fromJson = { DismissedPushAlert.fromJson(it) },
+        idOf = { it.id },
+        nodeOf = { it.node },
+        roomOf = { it.room },
+        timestampOf = { it.dismissedAt },
+        order = DISMISSED_ORDER,
+    )
+
     fun writeKeychainData(data: ByteArray): Boolean {
         if (data.isEmpty()) return false
         synchronized(lock) {
@@ -84,7 +106,7 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (alert.id.isEmpty()) return false
         synchronized(lock) {
-            return enqueueAlertLocked(alert, maxItems)
+            return inboxQueue.enqueueLocked(alert, maxItems)
         }
     }
 
@@ -100,10 +122,10 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (alert.id.isEmpty()) return false
         synchronized(lock) {
-            if (containsDismissedLocked(id = alert.id, node = alert.node, room = alert.room)) {
+            if (dismissedQueue.containsLocked(id = alert.id, node = alert.node, room = alert.room)) {
                 return false
             }
-            return enqueueAlertLocked(alert, maxItems)
+            return inboxQueue.enqueueLocked(alert, maxItems)
         }
     }
 
@@ -113,31 +135,7 @@ class PushKeyStore(context: Context) {
      */
     fun drainAll(): List<DeliveredPushAlert> {
         synchronized(lock) {
-            val snapshot = LinkedHashMap<String, String>()
-            for ((key, value) in prefs.all) {
-                if (key.startsWith(INBOX_PREFIX) && value is String) {
-                    snapshot[key] = value
-                }
-            }
-            if (snapshot.isEmpty()) return emptyList()
-
-            val alerts = ArrayList<DeliveredPushAlert>(snapshot.size)
-            val keysToDelete = ArrayList<String>(snapshot.size)
-            for ((key, encoded) in snapshot) {
-                keysToDelete.add(key)
-                val plain = decrypt(encoded) ?: continue
-                val alert = DeliveredPushAlert.fromJson(String(plain, Charsets.UTF_8)) ?: continue
-                alerts.add(alert)
-            }
-
-            val editor = prefs.edit()
-            for (key in keysToDelete) {
-                editor.remove(key)
-            }
-            editor.commit()
-
-            alerts.sortWith(ALERT_ORDER)
-            return alerts
+            return inboxQueue.drainAllLocked()
         }
     }
 
@@ -148,19 +146,13 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (id.isEmpty()) return false
         synchronized(lock) {
-            return removeAlertLocked(id = id, node = node, room = room)
+            return inboxQueue.removeLocked(id = id, node = node, room = room)
         }
     }
 
     fun clearInbox(): Boolean {
         synchronized(lock) {
-            val keys = prefs.all.keys.filter { it.startsWith(INBOX_PREFIX) }
-            if (keys.isEmpty()) return true
-            val editor = prefs.edit()
-            for (key in keys) {
-                editor.remove(key)
-            }
-            return editor.commit()
+            return inboxQueue.clearLocked()
         }
     }
 
@@ -170,7 +162,7 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (record.id.isEmpty()) return false
         synchronized(lock) {
-            return enqueueDismissedLocked(record, maxItems)
+            return dismissedQueue.enqueueLocked(record, maxItems)
         }
     }
 
@@ -185,8 +177,8 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (record.id.isEmpty()) return false
         synchronized(lock) {
-            val recorded = enqueueDismissedLocked(record, maxItems)
-            removeAlertLocked(id = record.id, node = record.node, room = record.room)
+            val recorded = dismissedQueue.enqueueLocked(record, maxItems)
+            inboxQueue.removeLocked(id = record.id, node = record.node, room = record.room)
             return recorded
         }
     }
@@ -198,7 +190,7 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (id.isEmpty()) return false
         synchronized(lock) {
-            return containsDismissedLocked(id = id, node = node, room = room)
+            return dismissedQueue.containsLocked(id = id, node = node, room = room)
         }
     }
 
@@ -209,7 +201,7 @@ class PushKeyStore(context: Context) {
     ): Boolean {
         if (id.isEmpty()) return false
         synchronized(lock) {
-            return removeDismissedLocked(id = id, node = node, room = room)
+            return dismissedQueue.removeLocked(id = id, node = node, room = room)
         }
     }
 
@@ -219,43 +211,13 @@ class PushKeyStore(context: Context) {
      */
     fun drainAllDismissed(): List<DismissedPushAlert> {
         synchronized(lock) {
-            val snapshot = LinkedHashMap<String, String>()
-            for ((key, value) in prefs.all) {
-                if (key.startsWith(DISMISSED_PREFIX) && value is String) {
-                    snapshot[key] = value
-                }
-            }
-            if (snapshot.isEmpty()) return emptyList()
-
-            val records = ArrayList<DismissedPushAlert>(snapshot.size)
-            val keysToDelete = ArrayList<String>(snapshot.size)
-            for ((key, encoded) in snapshot) {
-                keysToDelete.add(key)
-                val plain = decrypt(encoded) ?: continue
-                val record = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8)) ?: continue
-                records.add(record)
-            }
-
-            val editor = prefs.edit()
-            for (key in keysToDelete) {
-                editor.remove(key)
-            }
-            editor.commit()
-
-            records.sortWith(DISMISSED_ORDER)
-            return records
+            return dismissedQueue.drainAllLocked()
         }
     }
 
     fun clearDismissed(): Boolean {
         synchronized(lock) {
-            val keys = prefs.all.keys.filter { it.startsWith(DISMISSED_PREFIX) }
-            if (keys.isEmpty()) return true
-            val editor = prefs.edit()
-            for (key in keys) {
-                editor.remove(key)
-            }
-            return editor.commit()
+            return dismissedQueue.clearLocked()
         }
     }
 
@@ -273,155 +235,132 @@ class PushKeyStore(context: Context) {
         }
     }
 
-    private fun enqueueAlertLocked(
-        alert: DeliveredPushAlert,
-        maxItems: Int,
-    ): Boolean {
-        val plain = alert.toJson().toByteArray(Charsets.UTF_8)
-        val encoded = encrypt(plain) ?: return false
-        val ok = prefs.edit().putString(INBOX_PREFIX + alert.id, encoded).commit()
-        if (ok && maxItems > 0) {
-            pruneExcessLocked(maxItems)
-        }
-        return ok
-    }
+    private data class SortableQueueEntry(
+        val prefKey: String,
+        val itemId: String,
+        val timestampMillis: Long,
+    )
 
-    private fun removeAlertLocked(
-        id: String,
-        node: String? = null,
-        room: String? = null,
-    ): Boolean {
-        val prefKey = INBOX_PREFIX + id
-        val raw = prefs.getString(prefKey, null) ?: return true
-        if (node != null || room != null) {
-            val plain = decrypt(raw)
-            val decoded = plain?.let { DeliveredPushAlert.fromJson(String(it, Charsets.UTF_8)) }
-            if (decoded != null) {
-                if (node != null && decoded.node != node) return true
-                if (room != null && decoded.room != room) return true
+    private inner class PushQueue<T>(
+        private val prefix: String,
+        private val toJson: (T) -> String,
+        private val fromJson: (String) -> T?,
+        private val idOf: (T) -> String,
+        private val nodeOf: (T) -> String,
+        private val roomOf: (T) -> String,
+        private val timestampOf: (T) -> String,
+        private val order: Comparator<T>,
+    ) {
+        fun enqueueLocked(item: T, maxItems: Int): Boolean {
+            val plain = toJson(item).toByteArray(Charsets.UTF_8)
+            val encoded = encrypt(plain) ?: return false
+            val ok = prefs.edit().putString(prefix + idOf(item), encoded).commit()
+            if (ok && maxItems > 0) {
+                pruneExcessLocked(maxItems)
             }
-            // If the stored entry cannot be decrypted or decoded, fall through
-            // and delete the corrupted entry rather than leaving garbage behind.
+            return ok
         }
-        return prefs.edit().remove(prefKey).commit()
-    }
 
-    private fun enqueueDismissedLocked(
-        record: DismissedPushAlert,
-        maxItems: Int,
-    ): Boolean {
-        val plain = record.toJson().toByteArray(Charsets.UTF_8)
-        val encoded = encrypt(plain) ?: return false
-        val ok = prefs.edit().putString(DISMISSED_PREFIX + record.id, encoded).commit()
-        if (ok && maxItems > 0) {
-            pruneExcessDismissedLocked(maxItems)
-        }
-        return ok
-    }
-
-    private fun containsDismissedLocked(
-        id: String,
-        node: String? = null,
-        room: String? = null,
-    ): Boolean {
-        val raw = prefs.getString(DISMISSED_PREFIX + id, null) ?: return false
-        if (node == null && room == null) return true
-        val plain = decrypt(raw) ?: return false
-        val decoded = DismissedPushAlert.fromJson(String(plain, Charsets.UTF_8))
-            ?: return false
-        if (node != null && decoded.node != node) return false
-        if (room != null && decoded.room != room) return false
-        return true
-    }
-
-    private fun removeDismissedLocked(
-        id: String,
-        node: String? = null,
-        room: String? = null,
-    ): Boolean {
-        val prefKey = DISMISSED_PREFIX + id
-        val raw = prefs.getString(prefKey, null) ?: return true
-        if (node != null || room != null) {
-            val plain = decrypt(raw)
-            val decoded = plain?.let { DismissedPushAlert.fromJson(String(it, Charsets.UTF_8)) }
-            if (decoded != null) {
-                if (node != null && decoded.node != node) return true
-                if (room != null && decoded.room != room) return true
+        fun drainAllLocked(): List<T> {
+            val snapshot = LinkedHashMap<String, String>()
+            for ((key, value) in prefs.all) {
+                if (key.startsWith(prefix) && value is String) {
+                    snapshot[key] = value
+                }
             }
-            // If the stored entry cannot be decrypted or decoded, fall through
-            // and delete the corrupted entry rather than leaving garbage behind.
-        }
-        return prefs.edit().remove(prefKey).commit()
-    }
+            if (snapshot.isEmpty()) return emptyList()
 
-    private fun pruneExcessLocked(maxItems: Int) {
-        val entries = ArrayList<Pair<String, String>>()
-        for ((key, value) in prefs.all) {
-            if (key.startsWith(INBOX_PREFIX) && value is String) {
-                entries.add(key to value)
+            val items = ArrayList<T>(snapshot.size)
+            val keysToDelete = ArrayList<String>(snapshot.size)
+            for ((key, encoded) in snapshot) {
+                keysToDelete.add(key)
+                val plain = decrypt(encoded) ?: continue
+                val item = fromJson(String(plain, Charsets.UTF_8)) ?: continue
+                items.add(item)
             }
-        }
-        if (entries.size <= maxItems) return
 
-        data class SortableItem(
-            val prefKey: String,
-            val alertId: String,
-            val receivedAtMillis: Long,
-        )
-
-        val sortable = entries.map { (prefKey, encoded) ->
-            val alertId = prefKey.removePrefix(INBOX_PREFIX)
-            val receivedAtMillis = decrypt(encoded)
-                ?.let { DeliveredPushAlert.fromJson(String(it, Charsets.UTF_8)) }
-                ?.let { DeliveredPushAlert.parseTimestampMillis(it.receivedAt) }
-                ?: Long.MIN_VALUE
-            SortableItem(prefKey, alertId, receivedAtMillis)
-        }.sortedWith(
-            compareBy<SortableItem> { it.receivedAtMillis }
-                .thenBy { it.alertId }
-        )
-
-        val dropCount = sortable.size - maxItems
-        val editor = prefs.edit()
-        for (i in 0 until dropCount) {
-            editor.remove(sortable[i].prefKey)
-        }
-        editor.commit()
-    }
-
-    private fun pruneExcessDismissedLocked(maxItems: Int) {
-        val entries = ArrayList<Pair<String, String>>()
-        for ((key, value) in prefs.all) {
-            if (key.startsWith(DISMISSED_PREFIX) && value is String) {
-                entries.add(key to value)
+            val editor = prefs.edit()
+            for (key in keysToDelete) {
+                editor.remove(key)
             }
+            editor.commit()
+
+            items.sortWith(order)
+            return items
         }
-        if (entries.size <= maxItems) return
 
-        data class SortableDismissedItem(
-            val prefKey: String,
-            val alertId: String,
-            val dismissedAtMillis: Long,
-        )
-
-        val sortable = entries.map { (prefKey, encoded) ->
-            val alertId = prefKey.removePrefix(DISMISSED_PREFIX)
-            val dismissedAtMillis = decrypt(encoded)
-                ?.let { DismissedPushAlert.fromJson(String(it, Charsets.UTF_8)) }
-                ?.let { DeliveredPushAlert.parseTimestampMillis(it.dismissedAt) }
-                ?: Long.MIN_VALUE
-            SortableDismissedItem(prefKey, alertId, dismissedAtMillis)
-        }.sortedWith(
-            compareBy<SortableDismissedItem> { it.dismissedAtMillis }
-                .thenBy { it.alertId }
-        )
-
-        val dropCount = sortable.size - maxItems
-        val editor = prefs.edit()
-        for (i in 0 until dropCount) {
-            editor.remove(sortable[i].prefKey)
+        fun containsLocked(
+            id: String,
+            node: String? = null,
+            room: String? = null,
+        ): Boolean {
+            val raw = prefs.getString(prefix + id, null) ?: return false
+            if (node == null && room == null) return true
+            val plain = decrypt(raw) ?: return false
+            val decoded = fromJson(String(plain, Charsets.UTF_8)) ?: return false
+            if (node != null && nodeOf(decoded) != node) return false
+            if (room != null && roomOf(decoded) != room) return false
+            return true
         }
-        editor.commit()
+
+        fun removeLocked(
+            id: String,
+            node: String? = null,
+            room: String? = null,
+        ): Boolean {
+            val prefKey = prefix + id
+            val raw = prefs.getString(prefKey, null) ?: return true
+            if (node != null || room != null) {
+                val plain = decrypt(raw)
+                val decoded = plain?.let { fromJson(String(it, Charsets.UTF_8)) }
+                if (decoded != null) {
+                    if (node != null && nodeOf(decoded) != node) return true
+                    if (room != null && roomOf(decoded) != room) return true
+                }
+                // If the stored entry cannot be decrypted or decoded, fall through
+                // and delete the corrupted entry rather than leaving garbage behind.
+            }
+            return prefs.edit().remove(prefKey).commit()
+        }
+
+        fun clearLocked(): Boolean {
+            val keys = prefs.all.keys.filter { it.startsWith(prefix) }
+            if (keys.isEmpty()) return true
+            val editor = prefs.edit()
+            for (key in keys) {
+                editor.remove(key)
+            }
+            return editor.commit()
+        }
+
+        private fun pruneExcessLocked(maxItems: Int) {
+            val entries = ArrayList<Pair<String, String>>()
+            for ((key, value) in prefs.all) {
+                if (key.startsWith(prefix) && value is String) {
+                    entries.add(key to value)
+                }
+            }
+            if (entries.size <= maxItems) return
+
+            val sortable = entries.map { (prefKey, encoded) ->
+                val itemId = prefKey.removePrefix(prefix)
+                val timestampMillis = decrypt(encoded)
+                    ?.let { fromJson(String(it, Charsets.UTF_8)) }
+                    ?.let { DeliveredPushAlert.parseTimestampMillis(timestampOf(it)) }
+                    ?: Long.MIN_VALUE
+                SortableQueueEntry(prefKey, itemId, timestampMillis)
+            }.sortedWith(
+                compareBy<SortableQueueEntry> { it.timestampMillis }
+                    .thenBy { it.itemId }
+            )
+
+            val dropCount = sortable.size - maxItems
+            val editor = prefs.edit()
+            for (i in 0 until dropCount) {
+                editor.remove(sortable[i].prefKey)
+            }
+            editor.commit()
+        }
     }
 
     private fun encrypt(plaintext: ByteArray): String? {
