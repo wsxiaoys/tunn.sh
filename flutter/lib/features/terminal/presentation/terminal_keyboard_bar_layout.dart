@@ -1,7 +1,7 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
+import 'package:vt/vt.dart';
 
 /// Identifies the collapsible drawer's toggle.
 const keyboardBarToggleKey = Key('keyboardBarToggle');
@@ -71,18 +71,18 @@ const terminalKeyboardRepeatInitialDelay = Duration(milliseconds: 250);
 const terminalKeyboardRepeatInterval = Duration(milliseconds: 60);
 
 const terminalKeyboardFunctionKeys = [
-  (label: 'F1', key: TerminalKey.f1),
-  (label: 'F2', key: TerminalKey.f2),
-  (label: 'F3', key: TerminalKey.f3),
-  (label: 'F4', key: TerminalKey.f4),
-  (label: 'F5', key: TerminalKey.f5),
-  (label: 'F6', key: TerminalKey.f6),
-  (label: 'F7', key: TerminalKey.f7),
-  (label: 'F8', key: TerminalKey.f8),
-  (label: 'F9', key: TerminalKey.f9),
-  (label: 'F10', key: TerminalKey.f10),
-  (label: 'F11', key: TerminalKey.f11),
-  (label: 'F12', key: TerminalKey.f12),
+  (label: 'F1', key: VtKey.f1),
+  (label: 'F2', key: VtKey.f2),
+  (label: 'F3', key: VtKey.f3),
+  (label: 'F4', key: VtKey.f4),
+  (label: 'F5', key: VtKey.f5),
+  (label: 'F6', key: VtKey.f6),
+  (label: 'F7', key: VtKey.f7),
+  (label: 'F8', key: VtKey.f8),
+  (label: 'F9', key: VtKey.f9),
+  (label: 'F10', key: VtKey.f10),
+  (label: 'F11', key: VtKey.f11),
+  (label: 'F12', key: VtKey.f12),
 ];
 
 const terminalKeyboardRepeatableActions = {
@@ -253,82 +253,82 @@ bool _hasAction(
       actions.contains(action);
 }
 
-/// Maps an uppercase ASCII letter (`'A'`..`'Z'`) to its [TerminalKey], or null
+/// Maps an uppercase ASCII letter (`'A'`..`'Z'`) to its [VtKey], or null
 /// when unrecognized.
-TerminalKey? controlKeyFor(String? key) {
+VtKey? controlKeyFor(String? key) {
   return switch (key) {
-    'A' => TerminalKey.keyA,
-    'B' => TerminalKey.keyB,
-    'C' => TerminalKey.keyC,
-    'D' => TerminalKey.keyD,
-    'E' => TerminalKey.keyE,
-    'F' => TerminalKey.keyF,
-    'G' => TerminalKey.keyG,
-    'H' => TerminalKey.keyH,
-    'I' => TerminalKey.keyI,
-    'J' => TerminalKey.keyJ,
-    'K' => TerminalKey.keyK,
-    'L' => TerminalKey.keyL,
-    'M' => TerminalKey.keyM,
-    'N' => TerminalKey.keyN,
-    'O' => TerminalKey.keyO,
-    'P' => TerminalKey.keyP,
-    'Q' => TerminalKey.keyQ,
-    'R' => TerminalKey.keyR,
-    'S' => TerminalKey.keyS,
-    'T' => TerminalKey.keyT,
-    'U' => TerminalKey.keyU,
-    'V' => TerminalKey.keyV,
-    'W' => TerminalKey.keyW,
-    'X' => TerminalKey.keyX,
-    'Y' => TerminalKey.keyY,
-    'Z' => TerminalKey.keyZ,
+    'A' => VtKey.a,
+    'B' => VtKey.b,
+    'C' => VtKey.c,
+    'D' => VtKey.d,
+    'E' => VtKey.e,
+    'F' => VtKey.f,
+    'G' => VtKey.g,
+    'H' => VtKey.h,
+    'I' => VtKey.i,
+    'J' => VtKey.j,
+    'K' => VtKey.k,
+    'L' => VtKey.l,
+    'M' => VtKey.m,
+    'N' => VtKey.n,
+    'O' => VtKey.o,
+    'P' => VtKey.p,
+    'Q' => VtKey.q,
+    'R' => VtKey.r,
+    'S' => VtKey.s,
+    'T' => VtKey.t,
+    'U' => VtKey.u,
+    'V' => VtKey.v,
+    'W' => VtKey.w,
+    'X' => VtKey.x,
+    'Y' => VtKey.y,
+    'Z' => VtKey.z,
     _ => null,
   };
 }
 
-/// Icon and [TerminalKey] pair for an arrow [TerminalKeyboardAction].
-(IconData, TerminalKey) terminalKeyboardArrowGlyph(
+/// Icon and [VtKey] pair for an arrow [TerminalKeyboardAction].
+(IconData, VtKey) terminalKeyboardArrowGlyph(
   TerminalKeyboardAction action,
 ) {
   return switch (action) {
     TerminalKeyboardAction.arrowUp => (
       Icons.keyboard_arrow_up_rounded,
-      TerminalKey.arrowUp,
+      VtKey.arrowUp,
     ),
     TerminalKeyboardAction.arrowDown => (
       Icons.keyboard_arrow_down_rounded,
-      TerminalKey.arrowDown,
+      VtKey.arrowDown,
     ),
     TerminalKeyboardAction.arrowLeft => (
       Icons.keyboard_arrow_left_rounded,
-      TerminalKey.arrowLeft,
+      VtKey.arrowLeft,
     ),
-    _ => (Icons.keyboard_arrow_right_rounded, TerminalKey.arrowRight),
+    _ => (Icons.keyboard_arrow_right_rounded, VtKey.arrowRight),
   };
 }
 
-/// Maps a built-in action that sends a plain [TerminalKey], or null otherwise.
-TerminalKey? terminalKeyForBuiltInAction(TerminalKeyboardAction action) {
+/// Maps a built-in action that sends a plain [VtKey], or null otherwise.
+VtKey? terminalKeyForBuiltInAction(TerminalKeyboardAction action) {
   return switch (action) {
-    TerminalKeyboardAction.escape => TerminalKey.escape,
-    TerminalKeyboardAction.tab => TerminalKey.tab,
-    TerminalKeyboardAction.enter => TerminalKey.enter,
-    TerminalKeyboardAction.home => TerminalKey.home,
-    TerminalKeyboardAction.end => TerminalKey.end,
-    TerminalKeyboardAction.pageUp => TerminalKey.pageUp,
-    TerminalKeyboardAction.pageDown => TerminalKey.pageDown,
+    TerminalKeyboardAction.escape => VtKey.escape,
+    TerminalKeyboardAction.tab => VtKey.tab,
+    TerminalKeyboardAction.enter => VtKey.enter,
+    TerminalKeyboardAction.home => VtKey.home,
+    TerminalKeyboardAction.end => VtKey.end,
+    TerminalKeyboardAction.pageUp => VtKey.pageUp,
+    TerminalKeyboardAction.pageDown => VtKey.pageDown,
     _ => null,
   };
 }
 
-/// Maps a built-in Ctrl+key action to its [TerminalKey], or null otherwise.
-TerminalKey? controlKeyForBuiltInAction(TerminalKeyboardAction action) {
+/// Maps a built-in Ctrl+key action to its [VtKey], or null otherwise.
+VtKey? controlKeyForBuiltInAction(TerminalKeyboardAction action) {
   return switch (action) {
-    TerminalKeyboardAction.controlC => TerminalKey.keyC,
-    TerminalKeyboardAction.controlD => TerminalKey.keyD,
-    TerminalKeyboardAction.controlZ => TerminalKey.keyZ,
-    TerminalKeyboardAction.controlL => TerminalKey.keyL,
+    TerminalKeyboardAction.controlC => VtKey.c,
+    TerminalKeyboardAction.controlD => VtKey.d,
+    TerminalKeyboardAction.controlZ => VtKey.z,
+    TerminalKeyboardAction.controlL => VtKey.l,
     _ => null,
   };
 }

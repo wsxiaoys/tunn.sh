@@ -42,7 +42,11 @@ void main() {
     final surface = tester.widget<TerminalSurface>(
       find.byType(TerminalSurface),
     );
-    return surface.session.terminal.buffer.getText();
+    return surface.session.viewport
+        .update()
+        .viewportRows
+        .map((row) => row.text)
+        .join('\n');
   }
 
   testWidgets('the demo runs its bundled session and opens no SSH client', (

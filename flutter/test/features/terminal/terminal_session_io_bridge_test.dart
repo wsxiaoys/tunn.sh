@@ -1,7 +1,10 @@
-import 'package:conduit_vt/conduit_vt.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -18,9 +21,14 @@ void main() {
   group('TerminalSessionIoBridge resize deduplication and dispose', () {
     test('flushResize skips unchanged dimensions and sends on change', () {
       final session = _RecordingResizeSession();
-      final terminal = Terminal(maxLines: 100)..resize(80, 24, 10, 20);
-      final keyboard = TerminalKeyboardController(defaultInputHandler);
-      addTearDown(keyboard.dispose);
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final vtKeyboard = VtKeyboard(terminal);
+      final keyboard = TerminalKeyboardController(vtKeyboard);
+      addTearDown(() {
+        keyboard.dispose();
+        vtKeyboard.dispose();
+        terminal.dispose();
+      });
 
       final bridge = TerminalSessionIoBridge(
         hostName: 'workstation-a',
@@ -40,14 +48,14 @@ void main() {
 
       // Transient resize away and back within the 250ms debounce window settles
       // on (80, 24) again -> flushResize must skip the redundant resize.
-      terminal.resize(80, 18, 0, 0);
-      terminal.resize(80, 24, 0, 0);
+      bridge.handleViewportResize(80, 18, 0, 0);
+      bridge.handleViewportResize(80, 24, 0, 0);
       bridge.cancelPendingResize();
       bridge.flushResize();
       expect(session.resizes, [(80, 24, 0, 0)]);
 
       // Changing rows triggers a real resize.
-      terminal.resize(80, 18, 0, 0);
+      bridge.handleViewportResize(80, 18, 0, 0);
       bridge.cancelPendingResize();
       bridge.flushResize();
       expect(session.resizes, [(80, 24, 0, 0), (80, 18, 0, 0)]);
@@ -56,14 +64,19 @@ void main() {
       bridge.flushResize();
       expect(session.resizes, [(80, 24, 0, 0), (80, 18, 0, 0)]);
 
-      // Changing pixel dimensions sends even when cols/rows match.
-      terminal.resize(80, 18, 12, 24);
+      // Changing pixel dimensions sends even when cols/rows match, and feeds
+      // non-zero cell metrics into VtTerminal.resize.
+      bridge.handleViewportResize(80, 18, 960, 432);
+      expect(terminal.cols, 80);
+      expect(terminal.rows, 18);
+      expect(terminal.widthPx, 960);
+      expect(terminal.heightPx, 432);
       bridge.cancelPendingResize();
       bridge.flushResize();
       expect(session.resizes, [
         (80, 24, 0, 0),
         (80, 18, 0, 0),
-        (80, 18, 12, 24),
+        (80, 18, 960, 432),
       ]);
 
       // forceResize always sends even when dimensions are unchanged.
@@ -71,8 +84,8 @@ void main() {
       expect(session.resizes, [
         (80, 24, 0, 0),
         (80, 18, 0, 0),
-        (80, 18, 12, 24),
-        (80, 18, 12, 24),
+        (80, 18, 960, 432),
+        (80, 18, 960, 432),
       ]);
 
       // resetForConnect clears last-sent state so subsequent flushResize sends.
@@ -81,43 +94,46 @@ void main() {
       expect(session.resizes, [
         (80, 24, 0, 0),
         (80, 18, 0, 0),
-        (80, 18, 12, 24),
-        (80, 18, 12, 24),
-        (80, 18, 12, 24),
+        (80, 18, 960, 432),
+        (80, 18, 960, 432),
+        (80, 18, 960, 432),
       ]);
     });
 
-    test('dispose cancels an active Terminal sync-output safety timer', () async {
-      final terminal = Terminal(
-        maxLines: 100,
-        syncOutputTimeout: const Duration(milliseconds: 25),
-      )..resize(20, 4);
-      final keyboard = TerminalKeyboardController(defaultInputHandler);
-      addTearDown(keyboard.dispose);
-
-      var notifications = 0;
-      terminal.addListener(() => notifications++);
+    test('dispose detaches onWritePty and cancels pending resize timer', () async {
+      final session = _RecordingResizeSession();
+      final terminal = VtTerminal(cols: 20, rows: 4);
+      final vtKeyboard = VtKeyboard(terminal);
+      final keyboard = TerminalKeyboardController(vtKeyboard);
+      addTearDown(() {
+        keyboard.dispose();
+        vtKeyboard.dispose();
+        terminal.dispose();
+      });
 
       final bridge = TerminalSessionIoBridge(
         hostName: 'workstation-a',
         terminal: terminal,
         keyboard: keyboard,
-        getSession: () => null,
-        isConnected: () => false,
+        getSession: () => session,
+        isConnected: () => true,
         hadMuxer: () => false,
         onNotifyStatus: () {},
         onTerminalOutput: (_) {},
         onStreamError: (_, [_]) {},
       )..configureTerminal();
 
-      terminal.write('\x1b[?2026hpending');
-      expect(terminal.synchronizedOutputMode, isTrue);
+      bridge.handleViewportResize(30, 8, 300, 160);
+      expect(terminal.onWritePty, isNotNull);
 
       bridge.dispose();
-      expect(terminal.synchronizedOutputMode, isFalse);
+      expect(terminal.onWritePty, isNull);
 
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(notifications, 0);
+      // Sending DA1 after dispose must not write to the session.
+      terminal.write(Uint8List.fromList(utf8.encode('\x1b[c')));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(session.resizes, isEmpty);
+      expect(session.sent, isEmpty);
     });
   });
 }

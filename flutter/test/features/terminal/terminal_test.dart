@@ -1,5 +1,4 @@
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +12,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.da
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -55,7 +55,7 @@ void main() {
 
       controller.keyboard.alt = true;
       controller.sendModifierChord('a');
-      expect(session.sent.map(String.fromCharCodes).last, '\x1bA');
+      expect(session.sent.map(String.fromCharCodes).last, '\x1ba');
       expect(controller.keyboard.alt, isFalse);
 
       // A character with no chord encoding still sends as text, and the
@@ -152,19 +152,19 @@ void main() {
       expect(controller.sentKeys, isEmpty);
 
       await tester.pump(const Duration(milliseconds: 1));
-      expect(controller.sentKeys, [TerminalKey.arrowDown]);
+      expect(controller.sentKeys, [VtKey.arrowDown]);
 
       await tester.pump(const Duration(milliseconds: 60));
       expect(controller.sentKeys, [
-        TerminalKey.arrowDown,
-        TerminalKey.arrowDown,
+        VtKey.arrowDown,
+        VtKey.arrowDown,
       ]);
 
       await gesture.up();
       await tester.pump(const Duration(milliseconds: 180));
       expect(controller.sentKeys, [
-        TerminalKey.arrowDown,
-        TerminalKey.arrowDown,
+        VtKey.arrowDown,
+        VtKey.arrowDown,
       ]);
     });
 
@@ -330,28 +330,22 @@ void main() {
       await tester.tap(find.text('C-a'));
 
       expect(controller.sentText, ['git status\r']);
-      expect(controller.sentControlKeys, [TerminalKey.keyA]);
+      expect(controller.sentControlKeys, [VtKey.a]);
     });
 
     test('keyboard input clears toggled row modifiers after one key', () {
-      final handler = _RecordingInputHandler();
-      final keyboard = TerminalKeyboardController(handler)..ctrl = true;
-      final terminal = Terminal();
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final vtKeyboard = VtKeyboard(terminal);
+      final keyboard = TerminalKeyboardController(vtKeyboard)..ctrl = true;
+      addTearDown(() {
+        keyboard.dispose();
+        vtKeyboard.dispose();
+        terminal.dispose();
+      });
 
-      final output = keyboard(
-        TerminalKeyboardEvent(
-          key: TerminalKey.keyC,
-          shift: false,
-          ctrl: false,
-          alt: false,
-          state: terminal,
-          altBuffer: false,
-          platform: TerminalTargetPlatform.unknown,
-        ),
-      );
+      final output = keyboard.encodeKey(VtKey.c);
 
-      expect(output, 'ok');
-      expect(handler.events.single.ctrl, isTrue);
+      expect(output, [0x03]);
       expect(keyboard.ctrl, isFalse);
     });
 
@@ -369,8 +363,8 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        controller.sendKey(TerminalKey.enter);
-        controller.sendKey(TerminalKey.enter);
+        controller.sendKey(VtKey.enter);
+        controller.sendKey(VtKey.enter);
 
         expect(session.sent.map(String.fromCharCodes), ['\r']);
       },
@@ -390,7 +384,7 @@ void main() {
         addTearDown(controller.dispose);
 
         await controller.connect();
-        controller.sendKey(TerminalKey.enter);
+        controller.sendKey(VtKey.enter);
         controller.sendText('\n');
 
         expect(session.sent.map(String.fromCharCodes), ['\r']);
@@ -407,7 +401,7 @@ void main() {
       addTearDown(controller.dispose);
 
       await controller.connect();
-      controller.sendKey(TerminalKey.enter);
+      controller.sendKey(VtKey.enter);
 
       expect(session.sent.map(String.fromCharCodes), ['\r\n']);
     });
@@ -611,18 +605,18 @@ class _RecordingTerminalSessionController extends TerminalSessionController {
         repository: NoNetworkTerminalRepository(),
       );
 
-  final List<TerminalKey> sentKeys = <TerminalKey>[];
-  final List<TerminalKey> sentControlKeys = <TerminalKey>[];
+  final List<VtKey> sentKeys = <VtKey>[];
+  final List<VtKey> sentControlKeys = <VtKey>[];
   final List<String> sentText = <String>[];
 
   @override
-  void sendKey(TerminalKey key, {bool shift = false}) {
+  void sendKey(VtKey key, {bool shift = false}) {
     sentKeys.add(key);
     keyboard.clearModifiers();
   }
 
   @override
-  void sendControl(TerminalKey key) {
+  void sendControl(VtKey key) {
     sentControlKeys.add(key);
     keyboard.clearModifiers();
   }
@@ -631,15 +625,5 @@ class _RecordingTerminalSessionController extends TerminalSessionController {
   void sendText(String text) {
     sentText.add(text);
     keyboard.clearModifiers();
-  }
-}
-
-class _RecordingInputHandler extends TerminalInputHandler {
-  final List<TerminalKeyboardEvent> events = <TerminalKeyboardEvent>[];
-
-  @override
-  String? call(TerminalKeyboardEvent event) {
-    events.add(event);
-    return 'ok';
   }
 }

@@ -1,6 +1,6 @@
 // Headless cross-stack QA test suite for the real Flutter terminal stack:
 //   NativeTunnDial -> DartSshTerminalRepository -> TunnCtrlClient ->
-//   TerminalSessionController -> conduit_vt Terminal.
+//   TerminalSessionController -> vt VtTerminal.
 //
 // Driven by `e2e/qaharness` via `make qa` (sets TUNN_QA_ENV=<out>/env.json,
 // TUNN_DIAL_LIB=<repo>/bin/libtunn.so, and optionally QA_SCENARIOS=<csv>).
@@ -9,7 +9,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/domain/room_target.dart';
 import 'package:tunn_app/core/domain/terminal_event.dart';
@@ -22,6 +21,7 @@ import 'package:tunn_app/features/room/domain/room_repository.dart';
 import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:vt/vt.dart';
 
 const qaAllScenarios = <String>[
   'attach',
@@ -200,24 +200,25 @@ class QaEventLogger {
     );
   }
 
-  void dumpVt(String step, Terminal terminal) {
+  void dumpVt(String step, VtTerminal terminal) {
     final screen = activeScreenText(terminal);
     File('$_outDir/vt_dump_$step.txt').writeAsStringSync(screen);
   }
 }
 
 /// Returns the visible viewport rows of [terminal] (excluding scrollback).
-String activeScreenText(Terminal terminal) {
-  final buffer = terminal.buffer;
-  final start = buffer.scrollBack;
-  final out = StringBuffer();
-  for (var i = 0; i < buffer.viewHeight; i++) {
-    final idx = start + i;
-    if (idx >= 0 && idx < buffer.lines.length) {
-      out.writeln(buffer.lines[idx].getText().trimRight());
+String activeScreenText(VtTerminal terminal) {
+  final viewport = VtViewport(terminal: terminal);
+  try {
+    final frame = viewport.update();
+    final out = StringBuffer();
+    for (final row in frame.viewportRows) {
+      out.writeln(row.text.trimRight());
     }
+    return out.toString();
+  } finally {
+    viewport.dispose();
   }
-  return out.toString();
 }
 
 /// Shell command that PRINTS [marker] while the ECHOED command line never
@@ -237,35 +238,34 @@ String qaEchoMarker(String marker) {
 /// contains the contiguous marker.
 bool qaVtHasMarker(String screen, String marker) => screen.contains(marker);
 
-void qaAssertTerminalBufferSane(Terminal terminal, {required String context}) {
-  final buffer = terminal.buffer;
+void qaAssertTerminalBufferSane(VtTerminal terminal, {required String context}) {
   expect(
-    buffer.viewHeight,
+    terminal.rows,
     greaterThan(0),
-    reason: '$context: viewHeight must be positive',
+    reason: '$context: rows must be positive',
   );
   expect(
-    buffer.scrollBack,
+    terminal.scrollbackRows,
     greaterThanOrEqualTo(0),
-    reason: '$context: scrollBack must be non-negative',
+    reason: '$context: scrollbackRows must be non-negative',
   );
   expect(
-    buffer.lines.length,
+    terminal.totalRows,
     greaterThan(0),
-    reason: '$context: buffer.lines must be non-empty',
+    reason: '$context: totalRows must be non-empty',
   );
   expect(
-    buffer.scrollBack,
-    lessThan(buffer.lines.length),
-    reason: '$context: scrollBack must stay within buffer.lines',
+    terminal.scrollbackRows,
+    lessThan(terminal.totalRows),
+    reason: '$context: scrollbackRows must stay within totalRows',
   );
   expect(
-    buffer.cursorY,
-    inInclusiveRange(0, buffer.viewHeight - 1),
+    terminal.cursorY,
+    inInclusiveRange(0, terminal.rows - 1),
     reason: '$context: cursorY must stay within viewport height',
   );
   expect(
-    buffer.cursorX,
+    terminal.cursorX,
     greaterThanOrEqualTo(0),
     reason: '$context: cursorX must be non-negative',
   );

@@ -1,4 +1,3 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
@@ -7,6 +6,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_la
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_blocked_keypad.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keyboard_bar_keys.dart';
+import 'package:vt/vt.dart';
 
 export 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_layout.dart'
     show
@@ -472,8 +472,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           label: action.label,
           palette: palette,
           brightness: brightness,
-          onPressed: () => _sendKey(TerminalKey.tab),
-          onLongPress: () => _sendKey(TerminalKey.tab, shift: true),
+          onPressed: () => _sendKey(VtKey.tab),
+          onLongPress: () => _sendKey(VtKey.tab, shift: true),
         );
       case TerminalKeyboardAction.enter:
         return TerminalKeyboardKey(
@@ -481,7 +481,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           icon: Icons.keyboard_return_rounded,
           palette: palette,
           brightness: brightness,
-          onPressed: () => _sendKey(TerminalKey.enter),
+          onPressed: () => _sendKey(VtKey.enter),
         );
       case TerminalKeyboardAction.arrowUp:
       case TerminalKeyboardAction.arrowDown:
@@ -510,7 +510,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           onPressed: onUpload == null ? null : () => onUpload!(),
         );
       case TerminalKeyboardAction.functionKeys:
-        return TerminalKeyboardMenuKey<TerminalKey>(
+        return TerminalKeyboardMenuKey<VtKey>(
           label: 'Fn',
           tooltip: 'Function keys',
           palette: palette,
@@ -585,12 +585,12 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     }
   }
 
-  void _sendKey(TerminalKey key, {bool shift = false}) {
+  void _sendKey(VtKey key, {bool shift = false}) {
     controller.sendKey(key, shift: shift);
     _focusTerminal();
   }
 
-  void _sendControl(TerminalKey key) {
+  void _sendControl(VtKey key) {
     controller.sendControl(key);
     _focusTerminal();
   }

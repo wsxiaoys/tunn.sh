@@ -1,18 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/features/terminal/domain/attach_reset_preamble_detector.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/terminal_string_sequence_filter.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_controller.dart';
+import 'package:vt/vt.dart';
 
-/// Bridges a [Terminal] and [TerminalKeyboardController] with an active
+/// Bridges a [VtTerminal] and [TerminalKeyboardController] with an active
 /// [SshTerminalSession]: keyboard/text input, enter-sequence normalization,
-/// iOS duplicate-enter suppression, debounced PTY resize, stdout filtering,
-/// and silent-reconnect attach preamble reset handling.
+/// iOS duplicate-enter suppression, debounced PTY resize with cell metrics,
+/// stdout filtering, and silent-reconnect attach preamble reset handling.
 class TerminalSessionIoBridge {
   TerminalSessionIoBridge({
     required this.hostName,
@@ -25,12 +25,13 @@ class TerminalSessionIoBridge {
     required this._onTerminalOutput,
     required this._onStreamError,
     this._onFilteredStdout,
+    this._onTerminalChanged,
     this._enterSequence = TerminalEnterSequence.cr,
     this.resizeHold,
   });
 
   final String hostName;
-  final Terminal terminal;
+  final VtTerminal terminal;
   final TerminalKeyboardController keyboard;
   final TerminalResizeHoldController? resizeHold;
   final SshTerminalSession? Function() _getSession;
@@ -40,6 +41,7 @@ class TerminalSessionIoBridge {
   final void Function(String data) _onTerminalOutput;
   final void Function(Object error, [StackTrace? stackTrace]) _onStreamError;
   final VoidCallback? _onFilteredStdout;
+  final VoidCallback? _onTerminalChanged;
 
   final _outputFilter = TerminalStringSequenceFilter();
   final _attachPreambleDetector = AttachResetPreambleDetector();
@@ -76,43 +78,83 @@ class TerminalSessionIoBridge {
   }
 
   void configureTerminal() {
-    terminal.inputHandler = keyboard;
-    terminal.onResize = (columns, rows, pixelWidth, pixelHeight) {
-      _pixelWidth = pixelWidth;
-      _pixelHeight = pixelHeight;
-      _pendingColumns = columns;
-      _pendingRows = rows;
-      _resizeTimer?.cancel();
-      if (_getSession() == null) {
-        resizeHold?.releaseResizeHold();
-        return;
-      }
-      _resizeTimer = Timer(const Duration(milliseconds: 250), flushResize);
-    };
-    terminal.onOutput = _sendTerminalOutput;
+    if (!terminal.isDisposed) {
+      terminal.onWritePty = _handlePtyWrite;
+    }
   }
 
-  void sendKey(TerminalKey key, {bool shift = false}) {
+  /// Handles a viewport resize from [VtTerminalView.onResize] (or a direct
+  /// caller): updates the engine with derived cell pixel metrics when pixel
+  /// dimensions are known, then debounces remote PTY resize dispatch by 250 ms.
+  void handleViewportResize(
+    int columns,
+    int rows,
+    int pixelWidth,
+    int pixelHeight,
+  ) {
+    if (columns <= 0 || rows <= 0) {
+      return;
+    }
+    final int? cellWidthPx = pixelWidth > 0
+        ? (pixelWidth / columns).round().clamp(1, 0xFFFF)
+        : null;
+    final int? cellHeightPx = pixelHeight > 0
+        ? (pixelHeight / rows).round().clamp(1, 0xFFFF)
+        : null;
+
+    if (!terminal.isDisposed) {
+      final expectedWidthPx = cellWidthPx != null ? columns * cellWidthPx : null;
+      final expectedHeightPx = cellHeightPx != null ? rows * cellHeightPx : null;
+      final needsEngineResize =
+          terminal.cols != columns ||
+          terminal.rows != rows ||
+          (expectedWidthPx != null && terminal.widthPx != expectedWidthPx) ||
+          (expectedHeightPx != null && terminal.heightPx != expectedHeightPx);
+      if (needsEngineResize) {
+        terminal.resize(
+          columns,
+          rows,
+          cellWidthPx: cellWidthPx,
+          cellHeightPx: cellHeightPx,
+        );
+        _onTerminalChanged?.call();
+      }
+    }
+
+    _pixelWidth = pixelWidth;
+    _pixelHeight = pixelHeight;
+    _pendingColumns = columns;
+    _pendingRows = rows;
+    _resizeTimer?.cancel();
+    if (_getSession() == null) {
+      resizeHold?.releaseResizeHold();
+      return;
+    }
+    _resizeTimer = Timer(const Duration(milliseconds: 250), flushResize);
+  }
+
+  void sendKey(VtKey key, {bool shift = false}) {
     resizeHold?.releaseResizeHold();
-    terminal.keyInput(
-      key,
-      shift: shift,
-      ctrl: keyboard.ctrl,
-      alt: keyboard.alt,
-    );
-    keyboard.clearModifiers();
+    final bytes = keyboard.encodeKey(key, shift: shift);
+    if (bytes.isNotEmpty) {
+      _sendUserInputBytes(bytes);
+    }
   }
 
   void sendText(String text) {
     resizeHold?.releaseResizeHold();
-    terminal.textInput(text);
     keyboard.clearModifiers();
+    if (text.isNotEmpty) {
+      _sendUserInputString(text);
+    }
   }
 
-  void sendControl(TerminalKey key) {
+  void sendControl(VtKey key) {
     resizeHold?.releaseResizeHold();
-    terminal.keyInput(key, ctrl: true);
-    keyboard.clearModifiers();
+    final bytes = keyboard.encodeKey(key, ctrl: true);
+    if (bytes.isNotEmpty) {
+      _sendUserInputBytes(bytes);
+    }
   }
 
   /// Sends [char] as a key with the latched Ctrl/Alt applied and consumes those
@@ -125,21 +167,26 @@ class TerminalSessionIoBridge {
       return;
     }
     resizeHold?.releaseResizeHold();
-    final handled = terminal.charInput(
-      char.codeUnitAt(0),
-      ctrl: keyboard.ctrl,
-      alt: keyboard.alt,
-    );
-    if (!handled) {
-      terminal.textInput(char);
+    final bytes = keyboard.encodeModifierChord(char);
+    if (bytes.isNotEmpty) {
+      _sendUserInputBytes(bytes);
     }
-    keyboard.clearModifiers();
+  }
+
+  /// Sends pre-encoded user input bytes (e.g. from [VtTerminalView.onInput] or
+  /// [TerminalKeyboardController.encodeKeyEvent]) through enter normalization
+  /// and iOS duplicate-enter suppression.
+  void sendInputBytes(Uint8List bytes) {
+    if (bytes.isEmpty) {
+      return;
+    }
+    resizeHold?.releaseResizeHold();
+    _sendUserInputBytes(bytes);
   }
 
   void paste(String text) {
     resizeHold?.releaseResizeHold();
-    terminal.paste(text);
-    keyboard.clearModifiers();
+    keyboard.paste(text);
   }
 
   void releaseResizeHold() {
@@ -149,7 +196,11 @@ class TerminalSessionIoBridge {
   void resetForConnect() {
     resizeHold?.releaseResizeHold();
     _outputFilter.reset();
-    terminal.resetParser();
+    if (!terminal.isDisposed && !terminal.isVtGround) {
+      // Abort any partial escape sequence left in the parser without clearing
+      // the screen or modes.
+      terminal.write(Uint8List.fromList(const [0x18]));
+    }
     disarmSilentReconnectReset();
     _clearLastSentResize();
   }
@@ -162,7 +213,7 @@ class TerminalSessionIoBridge {
     _warnedNoLiveSession = false;
     if (!silentReconnect) {
       disarmSilentReconnectReset();
-      terminal.fullReset();
+      resetTerminal();
     } else {
       armSilentReconnectReset();
     }
@@ -170,19 +221,12 @@ class TerminalSessionIoBridge {
   }
 
   void sendInitialResize(SshTerminalSession session) {
+    final cols = terminal.cols;
+    final rows = terminal.rows;
     if (kDebugMode) {
-      debugPrint(
-        '[term $hostName] connect size -> '
-        '${terminal.viewWidth}x${terminal.viewHeight}',
-      );
+      debugPrint('[term $hostName] connect size -> ${cols}x$rows');
     }
-    _sendResize(
-      session,
-      terminal.viewWidth,
-      terminal.viewHeight,
-      _pixelWidth,
-      _pixelHeight,
-    );
+    _sendResize(session, cols, rows, _pixelWidth, _pixelHeight);
   }
 
   void forceResize() {
@@ -190,8 +234,8 @@ class TerminalSessionIoBridge {
     if (session == null || !_isConnected()) {
       return;
     }
-    _pendingColumns = terminal.viewWidth;
-    _pendingRows = terminal.viewHeight;
+    _pendingColumns = terminal.cols;
+    _pendingRows = terminal.rows;
     _resizeTimer?.cancel();
     if (kDebugMode) {
       debugPrint(
@@ -284,7 +328,9 @@ class TerminalSessionIoBridge {
     if (_pendingSilentReconnectReset) {
       if (!_wrotePreambleChunk && (_resetOnFirstStdout || _hadMuxer())) {
         disarmSilentReconnectReset();
-        terminal.fullReset();
+        if (!terminal.isDisposed) {
+          terminal.reset();
+        }
       } else {
         final shouldReset = _attachPreambleDetector.inspect(filtered);
         if (shouldReset) {
@@ -293,19 +339,22 @@ class TerminalSessionIoBridge {
           if (wroteEarlierChunk) {
             // An earlier control-only chunk of this preamble was already fed
             // to `terminal.write` (e.g. `?1049h` or `?2004h` before a split
-            // `\x1b[2J`). Preserve modes/alt-screen/parser queue from that
-            // chunk and only clear stale pre-reconnect buffer state; the
-            // incoming `CSI 2 J` / `ESC c` clears the active viewport.
-            if (terminal.isUsingAltBuffer) {
-              terminal.mainBuffer.clear();
-              terminal.mainBuffer.setCursor(0, 0);
-            } else {
-              terminal.mainBuffer.clearScrollback();
-              terminal.altBuffer.clear();
-              terminal.altBuffer.setCursor(0, 0);
+            // `\x1b[2J`). Preserve modes/alt-screen from that chunk and clear
+            // stale pre-reconnect scrollback/primary buffer; the incoming
+            // `CSI 2 J` / `ESC c` clears the active viewport.
+            if (!terminal.isDisposed) {
+              if (terminal.activeScreen == TerminalScreen.alternate) {
+                terminal.write(
+                  Uint8List.fromList(
+                    utf8.encode('\x1b[?47l\x1b[2J\x1b[3J\x1b[H\x1b[?47h'),
+                  ),
+                );
+              } else {
+                terminal.write(Uint8List.fromList(utf8.encode('\x1b[3J')));
+              }
             }
-          } else {
-            terminal.fullReset();
+          } else if (!terminal.isDisposed) {
+            terminal.reset();
           }
         } else if (_attachPreambleDetector.isDone) {
           final wroteEarlierChunk = _wrotePreambleChunk;
@@ -313,12 +362,13 @@ class TerminalSessionIoBridge {
           if (wroteEarlierChunk && _hadMuxer()) {
             // Control-only chunk 1 arrived before `fetchState()` resolved a
             // muxer (e.g. `hc` emitting an OSC title before raw history without
-            // `CSI 2 J`). Clear both buffers and home cursors without resetting
-            // the VT parser or clobbering chunk 1's modes/alt-screen.
-            terminal.mainBuffer.clear();
-            terminal.mainBuffer.setCursor(0, 0);
-            terminal.altBuffer.clear();
-            terminal.altBuffer.setCursor(0, 0);
+            // `CSI 2 J`). Clear the active screen, scrollback, and home cursor
+            // without clobbering chunk 1's modes/alt-screen.
+            if (!terminal.isDisposed) {
+              terminal.write(
+                Uint8List.fromList(utf8.encode('\x1b[2J\x1b[3J\x1b[H')),
+              );
+            }
           }
         } else {
           _wrotePreambleChunk = true;
@@ -328,12 +378,67 @@ class TerminalSessionIoBridge {
     writeTerminalOutput(filtered);
   }
 
+  /// Writes [data] directly to the terminal emulator and notifies listeners
+  /// without firing [_onTerminalOutput].
+  void writeTerminal(String data) {
+    if (terminal.isDisposed || data.isEmpty) {
+      return;
+    }
+    terminal.write(Uint8List.fromList(utf8.encode(data)));
+    _onTerminalChanged?.call();
+  }
+
+  /// Performs a full terminal reset (RIS) and notifies listeners.
+  void resetTerminal() {
+    if (terminal.isDisposed) {
+      return;
+    }
+    terminal.reset();
+    _onTerminalChanged?.call();
+  }
+
   void writeTerminalOutput(String data) {
-    terminal.write(data);
+    writeTerminal(data);
     _onTerminalOutput(data);
   }
 
-  void _sendTerminalOutput(String data) {
+  /// Handles synchronous PTY writes initiated by `VtTerminal` itself (protocol
+  /// replies such as DA1 / DSR / OSC 10-11, and [VtKeyboard.paste]).
+  void _handlePtyWrite(Uint8List bytes) {
+    if (bytes.isEmpty) {
+      return;
+    }
+    final session = _getSession();
+    if (session == null) {
+      if (!_warnedNoLiveSession) {
+        _warnedNoLiveSession = true;
+        // Schedule outside the native callback because VtTerminal.write is not
+        // reentrant from inside onWritePty.
+        scheduleMicrotask(() {
+          writeTerminal('\r\n[no live session: input was not sent]\r\n');
+          _onNotifyStatus();
+        });
+      }
+      return;
+    }
+    unawaited(session.send(bytes).catchError(_onStreamError));
+  }
+
+  void _sendUserInputBytes(Uint8List bytes) {
+    if (_isEnterBytes(bytes)) {
+      _sendUserInputString(utf8.decode(bytes));
+      return;
+    }
+    _lastIosEnterOutputMs = null;
+    final session = _getSession();
+    if (session == null) {
+      _reportNoLiveSession();
+      return;
+    }
+    unawaited(session.send(bytes).catchError(_onStreamError));
+  }
+
+  void _sendUserInputString(String data) {
     final normalized = _normalizeEnterOutput(data);
     if (_shouldSuppressDuplicateIosEnter(normalized)) {
       return;
@@ -341,20 +446,24 @@ class TerminalSessionIoBridge {
 
     final session = _getSession();
     if (session == null) {
-      // No live session to carry the keystroke. Say so once instead of dropping
-      // it in silence: a terminal that accepts input and does nothing with it is
-      // exactly the "frozen" feel this controller must never produce. A session
-      // that is merely reconnecting still holds its live SSH socket (the bridge
-      // buffers and replays), so input never lands here while the link is down.
-      if (!_warnedNoLiveSession) {
-        _warnedNoLiveSession = true;
-        terminal.write('\r\n[no live session: input was not sent]\r\n');
-        _onNotifyStatus();
-      }
+      _reportNoLiveSession();
       return;
     }
 
     unawaited(session.send(utf8.encode(normalized)).catchError(_onStreamError));
+  }
+
+  void _reportNoLiveSession() {
+    // No live session to carry the keystroke. Say so once instead of dropping
+    // it in silence: a terminal that accepts input and does nothing with it is
+    // exactly the "frozen" feel this controller must never produce. A session
+    // that is merely reconnecting still holds its live SSH socket (the bridge
+    // buffers and replays), so input never lands here while the link is down.
+    if (!_warnedNoLiveSession) {
+      _warnedNoLiveSession = true;
+      writeTerminal('\r\n[no live session: input was not sent]\r\n');
+      _onNotifyStatus();
+    }
   }
 
   bool _shouldSuppressDuplicateIosEnter(String data) {
@@ -373,6 +482,16 @@ class TerminalSessionIoBridge {
         now - last <= _iosDuplicateEnterWindow.inMilliseconds;
   }
 
+  bool _isEnterBytes(Uint8List bytes) {
+    if (bytes.length == 1) {
+      return bytes[0] == 0x0D || bytes[0] == 0x0A;
+    }
+    if (bytes.length == 2) {
+      return bytes[0] == 0x0D && bytes[1] == 0x0A;
+    }
+    return false;
+  }
+
   bool _isEnterOutput(String data) {
     return data == '\r' || data == '\n' || data == '\r\n';
   }
@@ -385,6 +504,8 @@ class TerminalSessionIoBridge {
     resizeHold?.releaseResizeHold();
     disarmSilentReconnectReset();
     cancelPendingResize();
-    terminal.resetParser();
+    if (!terminal.isDisposed) {
+      terminal.onWritePty = null;
+    }
   }
 }

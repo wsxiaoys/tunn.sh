@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
@@ -18,6 +17,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_control
 import 'package:tunn_app/features/terminal/presentation/terminal_session_focus_tracker.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
+import 'package:vt/vt.dart';
 
 /// Owns the live [SshTerminalSession] handle, stdout/stderr/done stream
 /// subscriptions, connection/disconnection lifecycle, roaming rehome, stream
@@ -48,7 +48,7 @@ class TerminalSessionTransport {
   final SshTerminalRepository repository;
   final Duration prefetchDebounce;
   final TerminalKeyboardController keyboard;
-  final Terminal terminal;
+  final VtTerminal terminal;
   final ResumeLatencyTracker? latencyTracker;
 
   final TerminalCtrlCoordinator _ctrl;
@@ -111,15 +111,15 @@ class TerminalSessionTransport {
       reason: silentReconnect ? 'reconnect' : 'connect',
     );
     if (!silentReconnect) {
-      terminal.write('Connecting to ${host.endpoint}...\r\n');
+      _io.writeTerminal('Connecting to ${host.endpoint}...\r\n');
     }
     _notifyStatus();
 
     try {
       final session = await repository.connect(
         host,
-        columns: terminal.viewWidth,
-        rows: terminal.viewHeight,
+        columns: terminal.cols,
+        rows: terminal.rows,
         initialTabId: requestedInitialTab,
       );
       if (_isDisposed() || generation != _connectionGeneration || _disconnecting) {
@@ -224,7 +224,7 @@ class TerminalSessionTransport {
       reason: 'user_disconnect',
     );
     if (!reconnect.isSilentReconnect && !_isDisposed()) {
-      terminal.write('\r\nDisconnected.\r\n');
+      _io.writeTerminal('\r\nDisconnected.\r\n');
       _notifyStatus();
     }
     _disconnecting = false;
@@ -343,7 +343,7 @@ class TerminalSessionTransport {
     unawaited(resetFilesCache());
     _setStatus(TerminalConnectionStatus.failed, reason: 'stream_error');
     if (reconnect.userDisconnected) {
-      terminal.write('\r\n$error\r\n');
+      _io.writeTerminal('\r\n$error\r\n');
       _notifyStatus();
       return;
     }

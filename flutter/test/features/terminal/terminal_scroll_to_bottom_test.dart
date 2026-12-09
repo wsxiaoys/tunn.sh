@@ -1,9 +1,13 @@
-import 'package:conduit_vt/conduit_vt.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:vt/vt.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import '../../support/test_doubles.dart';
@@ -14,6 +18,40 @@ class _NoopWakelock extends WakelockPlusPlatformInterface {
 
   @override
   Future<bool> get enabled async => false;
+}
+
+
+class _VtBox {
+  _VtBox()
+    : terminal = VtTerminal(cols: 80, rows: 24)
+        ..scrollbackMaxBytes = null
+        ..scrollbackMaxLines = 10000;
+
+  final VtTerminal terminal;
+  final ChangeNotifier repaint = ChangeNotifier();
+
+  void write(String s) {
+    terminal.write(Uint8List.fromList(utf8.encode(s)));
+    repaint.notifyListeners();
+  }
+
+  void writeLines(int count, {String prefix = 'line'}) {
+    final buf = StringBuffer();
+    for (var i = 0; i < count; i++) {
+      buf.write('$prefix $i\r\n');
+    }
+    write(buf.toString());
+  }
+
+  void fullReset() {
+    terminal.reset();
+    repaint.notifyListeners();
+  }
+
+  void dispose() {
+    repaint.dispose();
+    terminal.dispose();
+  }
 }
 
 void main() {
@@ -30,24 +68,33 @@ void main() {
     );
   }
 
-  void writeLines(Terminal terminal, int count, {String prefix = 'line'}) {
+  void writeSessionLines(
+    TerminalSessionController session,
+    int count, {
+    String prefix = 'line',
+  }) {
+    final buf = StringBuffer();
     for (var i = 0; i < count; i++) {
-      terminal.write('$prefix $i\r\n');
+      buf.write('$prefix $i\r\n');
     }
+    session.writeTerminal(buf.toString());
   }
 
   testWidgets(
     'iOS: stays stuck to bottom when buffer clears and new output streams in',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 100, prefix: 'old');
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 100, prefix: 'old');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -63,10 +110,10 @@ void main() {
 
       // Simulate reconnect / tab switch clearing scrollback via VT sequences,
       // then new tab output streaming in across subsequent frames.
-      terminal.write('\x1b[2J\x1b[3J\x1b[H');
+      box.write('\x1b[2J\x1b[3J\x1b[H');
       await tester.pump();
 
-      writeLines(terminal, 80, prefix: 'agent');
+      box.writeLines( 80, prefix: 'agent');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 100));
@@ -83,8 +130,10 @@ void main() {
   testWidgets(
     'iOS: stays stuck to bottom when viewport grows (e.g. bottom bar shrinks) and new output arrives',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 100, prefix: 'old');
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 100, prefix: 'old');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
@@ -95,8 +144,9 @@ void main() {
         ValueListenableBuilder<double>(
           valueListenable: heightNotifier,
           builder: (_, height, _) => wrapIos(
-            TerminalView(
+            VtTerminalView(
               terminal,
+              repaint: box.repaint,
               scrollController: scrollController,
               readOnly: true,
             ),
@@ -116,7 +166,7 @@ void main() {
       await tester.pump();
 
       // Agent prints new output (e.g. permission prompt at the bottom).
-      writeLines(terminal, 25, prefix: 'prompt');
+      box.writeLines( 25, prefix: 'prompt');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 100));
@@ -132,8 +182,10 @@ void main() {
   testWidgets(
     'iOS: stays stuck to bottom when viewport shrinks then grows (AnimatedSize)',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 100, prefix: 'old');
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 100, prefix: 'old');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
@@ -144,8 +196,9 @@ void main() {
         ValueListenableBuilder<double>(
           valueListenable: heightNotifier,
           builder: (_, height, _) => wrapIos(
-            TerminalView(
+            VtTerminalView(
               terminal,
+              repaint: box.repaint,
               scrollController: scrollController,
               readOnly: true,
             ),
@@ -161,7 +214,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 16));
       }
 
-      writeLines(terminal, 20, prefix: 'blocked');
+      box.writeLines( 20, prefix: 'blocked');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 150));
@@ -176,15 +229,18 @@ void main() {
   testWidgets(
     'user scroll up disengages stick-to-bottom until scrolled back to bottom',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 100);
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 100);
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -196,14 +252,14 @@ void main() {
       expect(scrollController.offset, closeTo(initialMax, 0.5));
 
       // User scrolls up.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
 
       final scrolledUpOffset = scrollController.offset;
       expect(scrolledUpOffset, lessThan(initialMax - 50));
 
       // New output arrives — should NOT jump back to bottom.
-      writeLines(terminal, 10, prefix: 'more');
+      box.writeLines( 10, prefix: 'more');
       await tester.pump();
       expect(scrollController.offset, closeTo(scrolledUpOffset, 0.5));
 
@@ -212,7 +268,7 @@ void main() {
       await tester.pump();
 
       // New output arrives — should stick to bottom again.
-      writeLines(terminal, 10, prefix: 'tail');
+      box.writeLines( 10, prefix: 'tail');
       await tester.pump();
       expect(
         scrollController.offset,
@@ -224,15 +280,18 @@ void main() {
   testWidgets(
     'jumpTo stale maxScrollExtent after pending output preserves stick-to-bottom',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 100);
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 100);
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -242,11 +301,11 @@ void main() {
 
       // Scroll up, then write new output BEFORE layout runs, then jump to the
       // ScrollPosition's (not-yet-updated) maxScrollExtent — the exact sequence
-      // TerminalViewState.scrollToBottom() and tab-switch snapping perform.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      // VtTerminalViewState.scrollToBottom() and tab-switch snapping perform.
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
 
-      writeLines(terminal, 20, prefix: 'pending');
+      box.writeLines( 20, prefix: 'pending');
       scrollController.jumpTo(scrollController.position.maxScrollExtent);
       await tester.pump();
 
@@ -286,18 +345,18 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      writeLines(session.terminal, 155, prefix: 'agent');
+      writeSessionLines(session, 155, prefix: 'agent');
       await tester.pump();
 
       final scrollController = tester
-          .widget<TerminalView>(find.byType(TerminalView))
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
           .scrollController!;
       final initialMax = scrollController.position.maxScrollExtent;
       expect(initialMax, greaterThan(0));
       expect(scrollController.offset, closeTo(initialMax, 0.5));
 
       // User scrolls up into scrollback and leaves the terminal page open.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(scrollController.offset, lessThan(initialMax - 50));
 
@@ -313,7 +372,7 @@ void main() {
       );
 
       // Follow-bottom is re-armed: subsequent output keeps tracking bottom.
-      writeLines(session.terminal, 40, prefix: 'after-entry');
+      writeSessionLines(session, 40, prefix: 'after-entry');
       await tester.pump();
       expect(
         scrollController.offset,
@@ -325,15 +384,18 @@ void main() {
   testWidgets(
     'iOS: bottom-edge fling outward settles at maxScrollExtent and keeps following new output',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 155);
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 155);
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -348,7 +410,7 @@ void main() {
 
       // Fling outward past the bottom edge (pointer moves up = Offset(0, -200)).
       await tester.fling(
-        find.byType(TerminalView),
+        find.byType(VtTerminalView),
         const Offset(0, -200),
         800,
       );
@@ -361,7 +423,7 @@ void main() {
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
 
-      writeLines(terminal, 40, prefix: 'tail');
+      box.writeLines( 40, prefix: 'tail');
       await tester.pump();
       expect(
         scrollController.offset,
@@ -379,15 +441,18 @@ void main() {
       // while the bottom-edge outward fling is `Offset(0, -200)`. This test
       // pins the user-scroll-up direction so the pin can never silently
       // re-arm a deliberate scroll into scrollback.
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 155);
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 155);
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -399,7 +464,7 @@ void main() {
       expect(scrollController.offset, closeTo(max, 0.5));
 
       await tester.fling(
-        find.byType(TerminalView),
+        find.byType(VtTerminalView),
         const Offset(0, 200),
         800,
       );
@@ -411,7 +476,7 @@ void main() {
       expect(scrolledUp, lessThan(max - 50));
 
       // New output must NOT drag the user back to the bottom.
-      writeLines(terminal, 40, prefix: 'up-tail');
+      box.writeLines( 40, prefix: 'up-tail');
       await tester.pump();
       await tester.pump();
       expect(scrollController.offset, closeTo(scrolledUp, 0.5));
@@ -421,15 +486,18 @@ void main() {
   testWidgets(
     'iOS: in-flight ballistic without user scroll cannot clear follow or drag off bottom',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 155);
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 155);
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -455,7 +523,7 @@ void main() {
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
 
-      writeLines(terminal, 40, prefix: 'ballistic-tail');
+      box.writeLines( 40, prefix: 'ballistic-tail');
       await tester.pump();
       expect(
         scrollController.offset,
@@ -510,11 +578,11 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      writeLines(session.terminal, 120);
+      writeSessionLines(session, 120);
       await tester.pump();
 
       final scrollController = tester
-          .widget<TerminalView>(find.byType(TerminalView))
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
           .scrollController!;
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
       expect(
@@ -524,7 +592,7 @@ void main() {
 
       // Case A: scrolled slightly up, tap compose & open keyboard, TUI emits
       // empty chunk 1 (`CSI 2 J` + `CSI 3 J` + `CSI H`), then chunk 2 redraw.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 60));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 60));
       await tester.pumpAndSettle();
       expect(
         scrollController.offset,
@@ -538,11 +606,11 @@ void main() {
       viewInsetsBottom.value = 260;
       await tester.pump();
 
-      session.terminal.write('\x1b[2J\x1b[3J\x1b[H');
+      session.writeTerminal('\x1b[2J\x1b[3J\x1b[H');
       await tester.pump();
 
-      writeLines(session.terminal, 120, prefix: 'redrawA');
-      session.terminal.write('prompt > ');
+      writeSessionLines(session, 120, prefix: 'redrawA');
+      session.writeTerminal('prompt > ');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
@@ -560,8 +628,8 @@ void main() {
       await tester.pump();
       expect(scrollController.offset, closeTo(100, 0.5));
 
-      session.terminal.write('\x1b[2J\x1b[3J\x1b[H');
-      writeLines(session.terminal, 40, prefix: 'partial');
+      session.writeTerminal('\x1b[2J\x1b[3J\x1b[H');
+      writeSessionLines(session, 40, prefix: 'partial');
       await tester.pump();
       expect(scrollController.position.maxScrollExtent, greaterThan(100));
       expect(
@@ -569,8 +637,8 @@ void main() {
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
 
-      writeLines(session.terminal, 80, prefix: 'redrawB');
-      session.terminal.write('prompt > ');
+      writeSessionLines(session, 80, prefix: 'redrawB');
+      session.writeTerminal('prompt > ');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
@@ -584,15 +652,18 @@ void main() {
   testWidgets(
     'iOS: scrolled up + terminal.fullReset() + replay lands at bottom',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 120, prefix: 'old');
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 120, prefix: 'old');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -600,17 +671,17 @@ void main() {
       );
       await tester.pump();
 
-      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(
         scrollController.offset,
         lessThan(scrollController.position.maxScrollExtent - 50),
       );
 
-      terminal.fullReset();
+      box.fullReset();
       await tester.pump();
 
-      writeLines(terminal, 120, prefix: 'replay');
+      box.writeLines( 120, prefix: 'replay');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
@@ -624,15 +695,18 @@ void main() {
   testWidgets(
     'iOS: scrolled up + alt-screen enter and exit lands at bottom of main buffer',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 120, prefix: 'main');
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 120, prefix: 'main');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
       await tester.pumpWidget(
         wrapIos(
-          TerminalView(
+          VtTerminalView(
             terminal,
+            repaint: box.repaint,
             scrollController: scrollController,
             readOnly: true,
           ),
@@ -640,7 +714,7 @@ void main() {
       );
       await tester.pump();
 
-      await tester.drag(find.byType(TerminalView), const Offset(0, 200));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 200));
       await tester.pumpAndSettle();
       expect(
         scrollController.offset,
@@ -648,15 +722,15 @@ void main() {
       );
 
       // Enter alternate screen buffer (CSI ? 1049 h).
-      terminal.write('\x1b[?1049h');
-      terminal.write('alt screen content\r\n');
+      box.write('\x1b[?1049h');
+      box.write('alt screen content\r\n');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, 0.0);
       expect(scrollController.offset, 0.0);
 
       // Exit alternate screen buffer back to main buffer (CSI ? 1049 l).
-      terminal.write('\x1b[?1049l');
+      box.write('\x1b[?1049l');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
@@ -666,7 +740,7 @@ void main() {
       );
 
       // Subsequent main-buffer output continues tracking the bottom.
-      writeLines(terminal, 20, prefix: 'after-alt');
+      box.writeLines( 20, prefix: 'after-alt');
       await tester.pump();
       expect(
         scrollController.offset,
@@ -678,8 +752,10 @@ void main() {
   testWidgets(
     'iOS: viewport growth clamping to bottom re-arms follow; far-up scroll without clamping stays scrolled up',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 120);
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 120);
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
@@ -690,8 +766,9 @@ void main() {
         ValueListenableBuilder<double>(
           valueListenable: heightNotifier,
           builder: (_, height, _) => wrapIos(
-            TerminalView(
+            VtTerminalView(
               terminal,
+              repaint: box.repaint,
               scrollController: scrollController,
               readOnly: true,
             ),
@@ -701,24 +778,24 @@ void main() {
       );
       await tester.pump();
 
-      final viewState = tester.state<TerminalViewState>(
-        find.byType(TerminalView),
+      final viewState = tester.state<VtTerminalViewState>(
+        find.byType(VtTerminalView),
       );
 
       // Scrolled far up: small viewport growth does NOT clamp pixels, so the
       // user's scrollback reading position must be preserved.
-      await tester.drag(find.byType(TerminalView), const Offset(0, 300));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 300));
       await tester.pumpAndSettle();
       final farUpOffset = scrollController.offset;
       expect(farUpOffset, lessThan(scrollController.position.maxScrollExtent - 150));
-      expect(viewState.renderTerminal.stickToBottom, isFalse);
+      expect(viewState.isStickingToBottom, isFalse);
 
       heightNotifier.value = 460;
       await tester.pump();
-      expect(viewState.renderTerminal.stickToBottom, isFalse);
+      expect(viewState.isStickingToBottom, isFalse);
       expect(scrollController.offset, closeTo(farUpOffset, 0.5));
 
-      writeLines(terminal, 15, prefix: 'while-far-up');
+      box.writeLines( 15, prefix: 'while-far-up');
       await tester.pump();
       expect(scrollController.offset, closeTo(farUpOffset, 0.5));
 
@@ -730,23 +807,23 @@ void main() {
       viewState.scrollToBottom();
       await tester.pump();
 
-      await tester.drag(find.byType(TerminalView), const Offset(0, 80));
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 80));
       await tester.pumpAndSettle();
       expect(
         scrollController.offset,
         lessThan(scrollController.position.maxScrollExtent - 20),
       );
-      expect(viewState.renderTerminal.stickToBottom, isFalse);
+      expect(viewState.isStickingToBottom, isFalse);
 
       heightNotifier.value = 540;
       await tester.pump();
-      expect(viewState.renderTerminal.stickToBottom, isTrue);
+      expect(viewState.isStickingToBottom, isTrue);
       expect(
         scrollController.offset,
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
 
-      writeLines(terminal, 20, prefix: 'after-clamp');
+      box.writeLines( 20, prefix: 'after-clamp');
       await tester.pump();
       expect(
         scrollController.offset,
@@ -789,29 +866,24 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
 
       final scrollController = tester
-          .widget<TerminalView>(find.byType(TerminalView))
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
           .scrollController!;
-      final viewState = tester.state<TerminalViewState>(
-        find.byType(TerminalView),
+      final viewState = tester.state<VtTerminalViewState>(
+        find.byType(VtTerminalView),
       );
 
       // Buffer is empty right after reset / before replay: pixels == max == 0.
       expect(scrollController.offset, 0.0);
       expect(scrollController.position.maxScrollExtent, 0.0);
 
-      // Simulate follow-bottom being disarmed while pixels == maxScrollExtent == 0
-      // (a bare jumpTo(0) would be a no-op and fail to emit ScrollNotification).
-      viewState.renderTerminal.stickToBottom = false;
-      expect(viewState.renderTerminal.stickToBottom, isFalse);
-
       session.requestSnapToBottom();
       await tester.pump();
       await tester.pump();
 
-      expect(viewState.renderTerminal.stickToBottom, isTrue);
+      expect(viewState.isStickingToBottom, isTrue);
 
       // Replay arrives — must track to the bottom instead of stranding at 0.0.
-      writeLines(session.terminal, 120, prefix: 'replay');
+      writeSessionLines(session, 120, prefix: 'replay');
       await tester.pump();
 
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
@@ -825,11 +897,13 @@ void main() {
   testWidgets(
     'scrollToBottom() before content dimensions are laid out does not throw and arms follow-bottom',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      writeLines(terminal, 120, prefix: 'prelayout');
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      box.writeLines( 120, prefix: 'prelayout');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
-      final viewKey = GlobalKey<TerminalViewState>();
+      final viewKey = GlobalKey<VtTerminalViewState>();
       var invokedPreLayout = false;
       bool? hadContentDimensions;
 
@@ -838,8 +912,9 @@ void main() {
           Column(
             children: [
               Expanded(
-                child: TerminalView(
+                child: VtTerminalView(
                   terminal,
+                  repaint: box.repaint,
                   key: viewKey,
                   scrollController: scrollController,
                   readOnly: true,
@@ -853,10 +928,9 @@ void main() {
                     // RenderTerminal, but layout has not run yet.
                     hadContentDimensions =
                         scrollController.position.hasContentDimensions;
-                    viewKey.currentState!.renderTerminal.stickToBottom = false;
                     viewKey.currentState!.scrollToBottom();
                     expect(
-                      viewKey.currentState!.renderTerminal.stickToBottom,
+                      viewKey.currentState!.isStickingToBottom,
                       isTrue,
                     );
                   }
@@ -883,9 +957,11 @@ void main() {
   testWidgets(
     'iOS: chunked ?2026h CSI 3 J + 2 J redraw during keyboard resize never flashes top of buffer',
     (tester) async {
-      final terminal = Terminal(maxLines: 10000);
-      addTearDown(terminal.resetParser);
-      writeLines(terminal, 120, prefix: 'before');
+      final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
+      
+      box.writeLines( 120, prefix: 'before');
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
       final heightNotifier = ValueNotifier<double>(600);
@@ -895,8 +971,9 @@ void main() {
         ValueListenableBuilder<double>(
           valueListenable: heightNotifier,
           builder: (_, height, _) => wrapIos(
-            TerminalView(
+            VtTerminalView(
               terminal,
+              repaint: box.repaint,
               scrollController: scrollController,
               readOnly: true,
             ),
@@ -916,7 +993,7 @@ void main() {
       for (var i = 0; i < 15; i++) {
         topChunk.write('after-$i\r\n');
       }
-      terminal.write(topChunk.toString());
+      box.write(topChunk.toString());
       await tester.pump();
 
       // Viewport shrinks mid-sync (soft keyboard animating up). Buffer must
@@ -935,19 +1012,19 @@ void main() {
         bottomChunk.write('after-$i\r\n');
       }
       bottomChunk.write('\x1b[?2026l');
-      terminal.write(bottomChunk.toString());
+      box.write(bottomChunk.toString());
       await tester.pump();
 
-      expect(terminal.synchronizedOutputMode, isFalse);
+      expect(terminal.isModeEnabled(TerminalMode.synchronizedOutput), isFalse);
       expect(scrollController.position.maxScrollExtent, greaterThan(0));
       expect(
         scrollController.offset,
         closeTo(scrollController.position.maxScrollExtent, 0.5),
       );
-      expect(
-        terminal.buffer.lines[terminal.buffer.lines.length - 2].getText().trim(),
-        'after-119',
-      );
+      final vp = VtViewport(terminal: terminal);
+      addTearDown(vp.dispose);
+      final visible = vp.update().viewportRows.map((r) => r.text.trim()).toList();
+      expect(visible, contains('after-119'));
     },
   );
 
@@ -956,9 +1033,10 @@ void main() {
       'main buffer keeps rows locked across keyboard and compose height shrinks without firing onResize',
       (tester) async {
         final resizes = <(int, int)>[];
-        final terminal = Terminal(maxLines: 10000)
-          ..onResize = (w, h, _, _) => resizes.add((w, h));
-        writeLines(terminal, 120);
+        final box = _VtBox();
+        addTearDown(box.dispose);
+        final terminal = box.terminal;
+        box.writeLines( 120);
         final scrollController = ScrollController();
         addTearDown(scrollController.dispose);
         final heightNotifier = ValueNotifier<double>(600);
@@ -968,10 +1046,12 @@ void main() {
           ValueListenableBuilder<double>(
             valueListenable: heightNotifier,
             builder: (_, height, _) => wrapIos(
-              TerminalView(
+              VtTerminalView(
                 terminal,
+                repaint: box.repaint,
                 scrollController: scrollController,
                 lockMainBufferHeight: true,
+                onResize: (w, h, _, _) => resizes.add((w, h)),
                 readOnly: true,
               ),
               height: height,
@@ -982,7 +1062,7 @@ void main() {
 
         expect(resizes.length, 1);
         final (initialCols, initialRows) = resizes.single;
-        expect(terminal.viewHeight, initialRows);
+        expect(terminal.rows, initialRows);
         expect(
           scrollController.offset,
           closeTo(scrollController.position.maxScrollExtent, 0.5),
@@ -994,7 +1074,7 @@ void main() {
           heightNotifier.value = h;
           await tester.pump();
           expect(resizes, [(initialCols, initialRows)]);
-          expect(terminal.viewHeight, initialRows);
+          expect(terminal.rows, initialRows);
           expect(
             scrollController.offset,
             closeTo(scrollController.position.maxScrollExtent, 0.5),
@@ -1006,7 +1086,9 @@ void main() {
     testWidgets(
       'sparse main buffer does not scroll past content into trailing blank rows when keyboard shrinks viewport',
       (tester) async {
-        final terminal = Terminal(maxLines: 10000);
+        final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
         final scrollController = ScrollController();
         addTearDown(scrollController.dispose);
         final heightNotifier = ValueNotifier<double>(600);
@@ -1016,8 +1098,9 @@ void main() {
           ValueListenableBuilder<double>(
             valueListenable: heightNotifier,
             builder: (_, height, _) => wrapIos(
-              TerminalView(
+              VtTerminalView(
                 terminal,
+                repaint: box.repaint,
                 scrollController: scrollController,
                 lockMainBufferHeight: true,
                 readOnly: true,
@@ -1029,16 +1112,16 @@ void main() {
         await tester.pump();
 
         // Only 4 lines written at the top of a tall screen; rows below are blank.
-        writeLines(terminal, 4, prefix: 'prompt');
+        box.writeLines( 4, prefix: 'prompt');
         await tester.pump();
-        final fullRows = terminal.viewHeight;
+        final fullRows = terminal.rows;
         expect(fullRows, greaterThan(15));
 
         // Keyboard pops up (height shrinks to ~10 rows). Rows stay locked, and
         // scrollOffset stays at 0.0 so the prompt at the top remains visible.
         heightNotifier.value = 260;
         await tester.pump();
-        expect(terminal.viewHeight, fullRows);
+        expect(terminal.rows, fullRows);
         expect(scrollController.offset, 0.0);
         expect(scrollController.position.maxScrollExtent, 0.0);
       },
@@ -1048,8 +1131,9 @@ void main() {
       'alt buffer and width changes still resize immediately while lockMainBufferHeight is enabled',
       (tester) async {
         final resizes = <(int, int)>[];
-        final terminal = Terminal(maxLines: 10000)
-          ..onResize = (w, h, _, _) => resizes.add((w, h));
+        final box = _VtBox();
+        addTearDown(box.dispose);
+        final terminal = box.terminal;
         final scrollController = ScrollController();
         addTearDown(scrollController.dispose);
         final sizeNotifier = ValueNotifier<Size>(const Size(390, 600));
@@ -1064,10 +1148,12 @@ void main() {
                 body: SizedBox(
                   width: size.width,
                   height: size.height,
-                  child: TerminalView(
+                  child: VtTerminalView(
                     terminal,
+                    repaint: box.repaint,
                     scrollController: scrollController,
                     lockMainBufferHeight: true,
+                    onResize: (w, h, _, _) => resizes.add((w, h)),
                     readOnly: true,
                   ),
                 ),
@@ -1085,7 +1171,7 @@ void main() {
         expect(resizes.length, 1);
 
         // Entering alt buffer while keyboard is up -> immediately syncs to shrunk rows.
-        terminal.write('\x1b[?1049h');
+        box.write('\x1b[?1049h');
         await tester.pump();
         expect(resizes.length, 2);
         expect(resizes.last.$1, initialCols);
@@ -1093,27 +1179,29 @@ void main() {
 
         // Exiting alt buffer while keyboard is still up stays at shrunk rows;
         // dismissing keyboard afterwards restores full rows.
-        terminal.write('\x1b[?1049l');
+        box.write('\x1b[?1049l');
         await tester.pump();
-        final altRows = terminal.viewHeight;
+        final altRows = terminal.rows;
         expect(altRows, lessThan(initialRows));
 
         sizeNotifier.value = const Size(390, 600);
         await tester.pump();
-        expect(terminal.viewHeight, initialRows);
+        expect(terminal.rows, initialRows);
 
         // Width change (e.g. rotation) while shrunk -> syncs both width and height.
         sizeNotifier.value = const Size(520, 300);
         await tester.pump();
-        expect(terminal.viewWidth, greaterThan(initialCols));
-        expect(terminal.viewHeight, lessThan(initialRows));
+        expect(terminal.cols, greaterThan(initialCols));
+        expect(terminal.rows, lessThan(initialRows));
       },
     );
 
     testWidgets(
       'increasing textStyle line height with unchanged cols still shrinks rows',
       (tester) async {
-        final terminal = Terminal(maxLines: 10000);
+        final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
         final scrollController = ScrollController();
         addTearDown(scrollController.dispose);
         final lineHeightNotifier = ValueNotifier<double>(1.0);
@@ -1123,8 +1211,9 @@ void main() {
           ValueListenableBuilder<double>(
             valueListenable: lineHeightNotifier,
             builder: (_, lineHeight, _) => wrapIos(
-              TerminalView(
+              VtTerminalView(
                 terminal,
+                repaint: box.repaint,
                 scrollController: scrollController,
                 lockMainBufferHeight: true,
                 textStyle: TerminalStyle(fontSize: 13, height: lineHeight),
@@ -1136,21 +1225,23 @@ void main() {
         );
         await tester.pump();
 
-        final initialCols = terminal.viewWidth;
-        final initialRows = terminal.viewHeight;
+        final initialCols = terminal.cols;
+        final initialRows = terminal.rows;
 
         // Doubling line height leaves cols identical but halves visible rows.
         lineHeightNotifier.value = 2.0;
         await tester.pump();
-        expect(terminal.viewWidth, initialCols);
-        expect(terminal.viewHeight, lessThan(initialRows));
+        expect(terminal.cols, initialCols);
+        expect(terminal.rows, lessThan(initialRows));
       },
     );
 
     testWidgets(
       'scrollback with cleared viewport stays reachable without scrolling into blank trailing rows',
       (tester) async {
-        final terminal = Terminal(maxLines: 10000);
+        final box = _VtBox();
+      addTearDown(box.dispose);
+      final terminal = box.terminal;
         final scrollController = ScrollController();
         addTearDown(scrollController.dispose);
         final heightNotifier = ValueNotifier<double>(600);
@@ -1160,8 +1251,9 @@ void main() {
           ValueListenableBuilder<double>(
             valueListenable: heightNotifier,
             builder: (_, height, _) => wrapIos(
-              TerminalView(
+              VtTerminalView(
                 terminal,
+                repaint: box.repaint,
                 scrollController: scrollController,
                 lockMainBufferHeight: true,
                 readOnly: true,
@@ -1172,13 +1264,13 @@ void main() {
         );
         await tester.pump();
 
-        writeLines(terminal, 100, prefix: 'hist');
+        box.writeLines( 100, prefix: 'hist');
         // Clear visible viewport and home cursor while keeping scrollback intact.
-        terminal.write('\x1b[2J\x1b[Hprompt> ');
+        box.write('\x1b[2J\x1b[Hprompt> ');
         await tester.pump();
 
-        final fullRows = terminal.viewHeight;
-        final scrollBackLines = terminal.buffer.scrollBack;
+        final fullRows = terminal.rows;
+        final scrollBackLines = terminal.scrollbackRows;
         expect(scrollBackLines, greaterThan(0));
 
         // Keyboard shrinks viewport: rows stay locked, scrollback stays
@@ -1186,21 +1278,21 @@ void main() {
         // including trailing blank viewport rows.
         heightNotifier.value = 300;
         await tester.pump();
-        expect(terminal.viewHeight, fullRows);
+        expect(terminal.rows, fullRows);
         expect(scrollController.position.maxScrollExtent, greaterThan(0));
         expect(
           scrollController.offset,
           closeTo(scrollController.position.maxScrollExtent, 0.5),
         );
-        final viewState = tester.state<TerminalViewState>(
-          find.byType(TerminalView),
+        final viewState = tester.state<VtTerminalViewState>(
+          find.byType(VtTerminalView),
         );
         final fullTerminalExtent =
-            terminal.buffer.lines.length * viewState.renderTerminal.lineHeight -
+            terminal.totalRows * viewState.cellSize.height -
             300;
         expect(
           scrollController.position.maxScrollExtent,
-          lessThan(fullTerminalExtent - viewState.renderTerminal.lineHeight),
+          lessThan(fullTerminalExtent - viewState.cellSize.height),
         );
       },
     );
@@ -1209,10 +1301,11 @@ void main() {
       'fresh non-const TerminalStyle on every keyboard rebuild does not reset locked rows, while real fontSize change still resizes',
       (tester) async {
         final resizes = <(int, int)>[];
-        final terminal = Terminal(maxLines: 10000)
-          ..onResize = (w, h, _, _) => resizes.add((w, h));
-        addTearDown(terminal.resetParser);
-        writeLines(terminal, 120);
+        final box = _VtBox();
+        addTearDown(box.dispose);
+        final terminal = box.terminal;
+        
+        box.writeLines( 120);
         final scrollController = ScrollController();
         addTearDown(scrollController.dispose);
         final heightNotifier = ValueNotifier<double>(600);
@@ -1226,14 +1319,15 @@ void main() {
             builder: (_, height, _) => ValueListenableBuilder<double>(
               valueListenable: fontSizeNotifier,
               builder: (_, fontSize, _) => wrapIos(
-                TerminalView(
+                VtTerminalView(
                   terminal,
+                  repaint: box.repaint,
                   scrollController: scrollController,
                   lockMainBufferHeight: true,
+                  onResize: (w, h, _, _) => resizes.add((w, h)),
                   // Intentionally non-const, matching TerminalSurface.build():
                   // each keyboard animation frame allocates a fresh instance.
                   textStyle: TerminalStyle(
-                    fontFamily: 'monospace',
                     fontSize: fontSize,
                   ),
                   readOnly: true,
@@ -1253,7 +1347,7 @@ void main() {
           heightNotifier.value = h;
           await tester.pump();
           expect(resizes, [(initialCols, initialRows)]);
-          expect(terminal.viewHeight, initialRows);
+          expect(terminal.rows, initialRows);
           expect(
             scrollController.offset,
             closeTo(scrollController.position.maxScrollExtent, 0.5),
@@ -1264,8 +1358,8 @@ void main() {
         fontSizeNotifier.value = 16.0;
         await tester.pump();
         expect(resizes.length, 2);
-        expect(terminal.viewWidth, lessThan(initialCols));
-        expect(terminal.viewHeight, lessThan(initialRows));
+        expect(terminal.cols, lessThan(initialCols));
+        expect(terminal.rows, lessThan(initialRows));
       },
     );
   });

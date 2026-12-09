@@ -1,4 +1,3 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/domain/resume_latency_tracker.dart';
@@ -22,6 +21,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_session_focus_t
 import 'package:tunn_app/features/terminal/presentation/terminal_session_io_bridge.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_transport.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_tunnel_route_tracker.dart';
+import 'package:vt/vt.dart';
 
 enum TerminalConnectionStatus {
   idle,
@@ -48,8 +48,16 @@ class TerminalSessionController extends ChangeNotifier {
     List<RoomAgent> snapshotAgents = const [],
     this.eventSink,
     this.latencyTracker,
-  }) : keyboard = TerminalKeyboardController(defaultInputHandler),
-       terminal = Terminal(maxLines: 10000) {
+  }) : terminal = VtTerminal(cols: 80, rows: 24)
+         ..scrollbackMaxBytes = null
+         ..scrollbackMaxLines = 10000 {
+    viewport = VtViewport(terminal: terminal);
+    imageLayer = TerminalImageLayer(
+      pixelResolver: viewport.imagePixels,
+      onImageReady: notifyTerminalChanged,
+    );
+    vtKeyboard = VtKeyboard(terminal);
+    keyboard = TerminalKeyboardController(vtKeyboard);
     _branchResolver = RemoteGitBranchResolver(onBranchChanged: _notifyStatus);
     _ctrl = TerminalCtrlCoordinator(
       statePollInterval: statePollInterval,
@@ -94,6 +102,7 @@ class TerminalSessionController extends ChangeNotifier {
       onStreamError: (error, [stackTrace]) =>
           _transport.handleStreamError(error, stackTrace),
       onFilteredStdout: () => _transport.recordFirstStdoutIfNeeded(),
+      onTerminalChanged: notifyTerminalChanged,
       enterSequence: enterSequence,
       resizeHold: resizeHold,
     );
@@ -127,7 +136,7 @@ class TerminalSessionController extends ChangeNotifier {
       closeSessionForReconnect: _transport.closeSessionForReconnect,
       markReconnectDisconnected: _markReconnectDisconnected,
       connect: connect,
-      writeTerminal: terminal.write,
+      writeTerminal: _io.writeTerminal,
       onNotifyListeners: _notifyStatus,
       onRehome: _transport.rehome,
       onAppPaused: notifyBlur,
@@ -181,10 +190,27 @@ class TerminalSessionController extends ChangeNotifier {
     nodePlatform: host.platform,
   );
 
-  final TerminalKeyboardController keyboard;
-  final Terminal terminal;
+  late final TerminalKeyboardController keyboard;
+  late final VtKeyboard vtKeyboard;
+  final VtTerminal terminal;
+  late final VtViewport viewport;
+  late final TerminalImageLayer imageLayer;
   final TerminalResizeHoldController resizeHold =
       TerminalResizeHoldController();
+  final ChangeNotifier _terminalRepaint = ChangeNotifier();
+
+  /// Notifies [VtTerminalView] whenever [terminal] receives output, resets, or
+  /// finishes decoding a Kitty image so it pulls a fresh [VtFrame].
+  Listenable get terminalRepaint => _terminalRepaint;
+
+  /// Signals that the terminal buffer or image layer changed and should be
+  /// repainted.
+  void notifyTerminalChanged() {
+    if (_disposed) {
+      return;
+    }
+    _terminalRepaint.notifyListeners();
+  }
 
   late final RemoteGitBranchResolver _branchResolver;
   late final TerminalCtrlCoordinator _ctrl;
@@ -500,12 +526,27 @@ class TerminalSessionController extends ChangeNotifier {
   Future<void> handleAppResumed({bool isActive = true}) =>
       _reconnect.handleAppResumed(isActive: isActive);
 
-  void sendKey(TerminalKey key, {bool shift = false}) =>
+  void sendKey(VtKey key, {bool shift = false}) =>
       _io.sendKey(key, shift: shift);
 
   void sendText(String text) => _io.sendText(text);
 
-  void sendControl(TerminalKey key) => _io.sendControl(key);
+  void sendControl(VtKey key) => _io.sendControl(key);
+
+  /// Sends pre-encoded user input bytes (e.g. from [VtTerminalView.onInput]).
+  void sendInputBytes(Uint8List bytes) => _io.sendInputBytes(bytes);
+
+  /// Feeds viewport resize dimensions and pixel geometry into the engine and
+  /// debounced remote PTY resize path.
+  void handleViewportResize(
+    int columns,
+    int rows,
+    int pixelWidth,
+    int pixelHeight,
+  ) => _io.handleViewportResize(columns, rows, pixelWidth, pixelHeight);
+
+  /// Writes [data] into the local terminal emulator and triggers a repaint.
+  void writeTerminal(String data) => _io.writeTerminal(data);
 
   /// Sends [char] as a key with the latched Ctrl/Alt applied and consumes those
   /// modifiers — the input line's armed-modifier path (Web mobile's
@@ -606,7 +647,7 @@ class TerminalSessionController extends ChangeNotifier {
     _ctrl.onConnectionFailed();
     _setStatus(TerminalConnectionStatus.failed, reason: 'failure');
     if (!_reconnect.isSilentReconnect) {
-      terminal.write('\r\n$message\r\n');
+      _io.writeTerminal('\r\n$message\r\n');
     }
     notifyListeners();
   }
@@ -621,6 +662,11 @@ class TerminalSessionController extends ChangeNotifier {
     _routeTracker.dispose();
     _transport.dispose();
     keyboard.dispose();
+    vtKeyboard.dispose();
+    imageLayer.dispose();
+    viewport.dispose();
+    terminal.dispose();
+    _terminalRepaint.dispose();
     super.dispose();
   }
 }

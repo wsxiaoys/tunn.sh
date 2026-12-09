@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +9,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar_la
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:vt/vt.dart';
 
 /// The one keycap label style: 13pt semibold, accent when [selected].
 TextStyle terminalKeycapLabelStyle(
@@ -570,7 +570,7 @@ class TerminalKeyboardDock extends StatelessWidget {
   final List<TerminalKeyboardItem> arrows;
   final AppPalette palette;
   final Brightness brightness;
-  final ValueChanged<TerminalKey> onSendKey;
+  final ValueChanged<VtKey> onSendKey;
   final VoidCallback onToggleDrawer;
   final VoidCallback? onDismissKeyboard;
 

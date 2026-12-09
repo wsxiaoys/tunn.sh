@@ -1,6 +1,5 @@
 import 'dart:convert';
 
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/platform/external_url_opener.dart';
@@ -8,6 +7,7 @@ import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -70,23 +70,27 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    controller.terminal.write(output);
+    controller.writeTerminal(output);
     await tester.pump();
     return controller;
   }
 
   /// A real touch tap at the centre of [cell].
-  Future<void> tapCell(WidgetTester tester, CellOffset cell) async {
-    final render = tester
-        .state<TerminalViewState>(find.byType(TerminalView))
-        .renderTerminal;
-    final local =
-        render.getOffset(cell) +
-        Offset(render.cellSize.width / 2, render.cellSize.height / 2);
-    await tester.tapAt(render.localToGlobal(local));
+  Future<void> tapCell(WidgetTester tester, VtCellOffset cell) async {
+    final viewFinder = find.byType(VtTerminalView);
+    final viewState = tester.state<VtTerminalViewState>(viewFinder);
+    final cellSize = viewState.cellSize;
+    final viewBox = tester.renderObject<RenderBox>(viewFinder);
+    final padding = tester.widget<VtTerminalView>(viewFinder).padding ?? EdgeInsets.zero;
+    final local = Offset(
+      padding.left + cell.x * cellSize.width + cellSize.width / 2,
+      padding.top + cell.y * cellSize.height + cellSize.height / 2,
+    );
+    await tester.tapAt(viewBox.localToGlobal(local));
+    // Wait for VtTerminalView's double-tap disambiguation timer before settling
+    // the sheet animation.
+    await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
-    // Let the double-tap window and any send timers expire.
-    await tester.pump(const Duration(seconds: 1));
   }
 
   /// The SGR mouse reports (`ESC [ < … M|m`) the session was sent.
@@ -103,7 +107,7 @@ void main() {
       '$enableMouseReporting${osc8(pr, '#376')} plain text\r\n',
     );
 
-    await tapCell(tester, const CellOffset(1, 0));
+    await tapCell(tester, const VtCellOffset(1, 0));
 
     expect(mouseReports(), isEmpty);
     // The app took the tap instead: the link sheet is up.
@@ -117,7 +121,7 @@ void main() {
       '$enableMouseReporting${osc8(pr, '#376')} plain text\r\n',
     );
 
-    await tapCell(tester, const CellOffset(8, 0));
+    await tapCell(tester, const VtCellOffset(8, 0));
 
     final reports = mouseReports().join();
     // Press and release, both at column 9 / row 1 (1-based).
@@ -134,7 +138,7 @@ void main() {
       '${enableMouseReporting}go https://example.com/x\r\n',
     );
 
-    await tapCell(tester, const CellOffset(6, 0));
+    await tapCell(tester, const VtCellOffset(6, 0));
 
     expect(mouseReports(), isEmpty);
     expect(find.text('https://example.com/x'), findsOneWidget);
@@ -147,7 +151,7 @@ void main() {
       '${osc8('http://localhost:5173/app?a=1', 'dev server')}\r\n',
     );
 
-    await tapCell(tester, const CellOffset(2, 0));
+    await tapCell(tester, const VtCellOffset(2, 0));
 
     expect(find.text('http://box.tunn:5173/app?a=1'), findsOneWidget);
     await tester.tap(find.text('Open in Browser'));
@@ -162,7 +166,7 @@ void main() {
   ) async {
     await pumpTerminal(tester, '${osc8(pr, '#376')}\r\n');
 
-    await tapCell(tester, const CellOffset(0, 0));
+    await tapCell(tester, const VtCellOffset(0, 0));
 
     expect(find.text(pr), findsOneWidget);
     expect(find.text('Open in Browser'), findsNothing);
@@ -181,7 +185,7 @@ void main() {
       (call) async => false,
     );
 
-    await tapCell(tester, const CellOffset(0, 0));
+    await tapCell(tester, const VtCellOffset(0, 0));
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
 

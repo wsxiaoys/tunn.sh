@@ -1,4 +1,3 @@
-import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -15,6 +14,7 @@ import 'package:tunn_app/features/terminal/presentation/terminal_workspace_contr
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:vt/vt.dart';
 
 import '../../support/test_doubles.dart';
 
@@ -56,7 +56,7 @@ void main() {
       expect(find.byType(TextField), findsOneWidget);
       expect(find.byType(TerminalKeyboardBar), findsOneWidget);
       expect(
-        tester.widget<TerminalView>(find.byType(TerminalView)).readOnly,
+        tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
         isTrue,
       );
 
@@ -177,7 +177,7 @@ void main() {
     expect(find.byType(TextField), findsNothing);
     expect(find.byType(TerminalKeyboardBar), findsOneWidget);
     expect(
-      tester.widget<TerminalView>(find.byType(TerminalView)).readOnly,
+      tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
       isFalse,
     );
 
@@ -186,7 +186,7 @@ void main() {
     await tester.pump();
 
     expect(
-      tester.widget<TerminalView>(find.byType(TerminalView)).readOnly,
+      tester.widget<VtTerminalView>(find.byType(VtTerminalView)).readOnly,
       isTrue,
     );
     expect(
@@ -267,11 +267,11 @@ void main() {
     await tester.pump();
     expect(fieldNode.hasFocus, isTrue);
 
-    await tester.tap(find.byType(TerminalView));
+    await tester.tap(find.byType(VtTerminalView));
+    // Let the terminal's tap-recognition timer elapse so onTapUp fires.
+    await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
     expect(fieldNode.hasFocus, isFalse);
-    // Let the terminal's tap-recognition timer elapse before teardown.
-    await tester.pump(const Duration(milliseconds: 400));
   });
 
   testWidgets('pinch zoom changes the terminal appearance font size', (
@@ -297,7 +297,7 @@ void main() {
     await tester.pump();
 
     final initialFontSize = themeController.terminalFontSize;
-    final terminalCenter = tester.getCenter(find.byType(TerminalView));
+    final terminalCenter = tester.getCenter(find.byType(VtTerminalView));
     final firstFinger = await tester.createGesture(pointer: 1);
     final secondFinger = await tester.createGesture(pointer: 2);
 
@@ -363,7 +363,7 @@ void main() {
     // buffer); A is left in the background with scrollback, B is active.
     await sessionA.connect();
     await sessionB.connect();
-    sessionA.terminal.write('scrollback-from-a\r\n');
+    sessionA.writeTerminal('scrollback-from-a\r\n');
 
     await tester.pumpWidget(
       MaterialApp(
@@ -394,7 +394,10 @@ void main() {
     );
     expect(surface.session, same(sessionA));
     expect(surface.session.terminal, same(sessionA.terminal));
-    expect(sessionA.terminal.buffer.getText(), contains('scrollback-from-a'));
+    expect(
+      sessionA.viewport.update().viewportRows.map((r) => r.text).join('\n'),
+      contains('scrollback-from-a'),
+    );
   });
 
   test('terminal font size supports the wider zoom range', () async {
@@ -436,15 +439,15 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      controller.terminal.write(output);
+      controller.writeTerminal(output);
       await tester.pump();
       return controller;
     }
 
     /// Drives the terminal's own tap handler at [cell], which normally comes
     /// from a real tap's pixel position.
-    Future<void> tapCell(WidgetTester tester, CellOffset cell) async {
-      final view = tester.widget<TerminalView>(find.byType(TerminalView));
+    Future<void> tapCell(WidgetTester tester, VtCellOffset cell) async {
+      final view = tester.widget<VtTerminalView>(find.byType(VtTerminalView));
       view.onTapUp!(TapUpDetails(kind: PointerDeviceKind.touch), cell);
       await tester.pumpAndSettle();
     }
@@ -458,7 +461,7 @@ void main() {
         opened,
       );
 
-      await tapCell(tester, const CellOffset(20, 0));
+      await tapCell(tester, const VtCellOffset(20, 0));
 
       expect(find.text('Open in Browser'), findsOneWidget);
       expect(find.text('Copy'), findsOneWidget);
@@ -491,7 +494,7 @@ void main() {
         'VITE ready at http://localhost:5173\r\n',
         opened,
       );
-      await tapCell(tester, const CellOffset(20, 0));
+      await tapCell(tester, const VtCellOffset(20, 0));
 
       await tester.tap(find.text('Copy'));
       await tester.pumpAndSettle();
@@ -510,7 +513,7 @@ void main() {
         'VITE ready at http://localhost:5173\r\n',
         opened,
       );
-      await tapCell(tester, const CellOffset(20, 0));
+      await tapCell(tester, const VtCellOffset(20, 0));
 
       await tester.tap(find.text('Open in Browser'));
       await tester.pumpAndSettle();
@@ -542,7 +545,7 @@ void main() {
         opened,
       );
 
-      await tapCell(tester, const CellOffset(12, 0));
+      await tapCell(tester, const VtCellOffset(12, 0));
 
       expect(find.text('https://example.com/guide'), findsOneWidget);
       expect(find.textContaining('Rewritten from'), findsNothing);
@@ -566,7 +569,7 @@ void main() {
         opened,
       );
 
-      await tapCell(tester, const CellOffset(0, 0));
+      await tapCell(tester, const VtCellOffset(0, 0));
 
       expect(find.text('Open in Browser'), findsNothing);
       expect(opened, isEmpty);
@@ -667,7 +670,7 @@ void main() {
       await tester.tap(find.byTooltip('Hide input line'));
       await tester.pump();
       final terminalFocusNode = tester
-          .widget<TerminalView>(find.byType(TerminalView))
+          .widget<VtTerminalView>(find.byType(VtTerminalView))
           .focusNode!;
       void syncKeyboardInsets() {
         tester.view.viewInsets = terminalFocusNode.hasFocus
