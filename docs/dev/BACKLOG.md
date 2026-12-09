@@ -50,11 +50,6 @@ probe (#704)):
   caching `hairpin` in `natcache` so same-public-IP dials skip futile WAN
   punches when AP isolation blocks LAN. *Trigger:* public-Wi-Fi UX complaints
   or same-NAT hairpin blackholes.
-- **Node uplink Make-Before-Break edge handoff**: when a central relay edge
-  signals drain (or the node's single SSH+yamux uplink degrades), dial a fresh
-  uplink to a healthy edge before tearing down the old one so edge deploys cause
-  zero signaling or relay interruption for online nodes. *Trigger:* user-visible
-  reconnect blips during edge deploys.
 - **iOS background grace & `NWPathMonitor` noise filtering**: request a short
   `beginBackgroundTask` (~30 s) on app backgrounding so brief app switches keep
   the live socket up with zero reconnect before handing off to `resume`'s
@@ -205,6 +200,11 @@ Related: `cmd/tunn/connect.go`, `internal/node/sshd.go`,
 
 ## Multi-edge placement & drain polish (Phase 4)
 
+- **Node uplink Make-Before-Break edge handoff**: when a central relay edge
+  signals drain (or the node's single SSH+yamux uplink degrades), dial a fresh
+  uplink to a healthy edge before tearing down the old one so edge deploys cause
+  zero signaling or relay interruption for online nodes. *Trigger:* user-visible
+  reconnect blips during edge deploys.
 - **Target-aware edge selection / Home Edge probing**: BGP anycast knows
   neither edge load nor which edge already holds the target node, so callers
   can land on an edge that has to inter-edge splice. Once running a larger
