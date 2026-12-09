@@ -55,6 +55,8 @@ class TerminalTabBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final count = session.tabs.length;
+    final degraded = session.isCtrlDegraded || session.isUsingSnapshotTabs;
+    final tint = degraded ? palette.warningFor(brightness) : foreground;
     final badge = Container(
       constraints: BoxConstraints(minWidth: minWidth),
       height: height,
@@ -62,12 +64,12 @@ class TerminalTabBadge extends StatelessWidget {
       alignment: Alignment.center,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(radius),
-        border: Border.all(color: foreground, width: 1.6),
+        border: Border.all(color: tint, width: 1.6),
       ),
       child: Text(
         count > 99 ? '99+' : '$count',
         style: TextStyle(
-          color: foreground,
+          color: tint,
           fontSize: fontSize,
           height: 1,
           fontWeight: FontWeight.w800,
