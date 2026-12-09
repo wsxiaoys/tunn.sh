@@ -4,8 +4,19 @@ import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  /// Short background grace window so a brief app switch (~30 s) keeps the live
+  /// terminal socket warm without dropping and rebuilding it. The keepalive
+  /// cadence (`PingInterval` in `internal/dial`) is intentionally unchanged:
+  /// keeping the process unsuspended for this bounded window lets existing
+  /// keepalives hold the socket open without scheduling reconnect or probe work
+  /// during the grace, before handing off to the 15-minute resume grace once
+  /// the window elapses or iOS expires the task.
+  private let backgroundGraceSeconds: TimeInterval = 30
+
   private let pushBridge = TunnPushBridge()
   private let networkPathMonitor = TunnNetworkPathMonitor()
+  private var backgroundGraceTask: UIBackgroundTaskIdentifier = .invalid
+  private var backgroundGraceEndWorkItem: DispatchWorkItem?
 
   override func application(
     _ application: UIApplication,
@@ -17,6 +28,73 @@ import UserNotifications
     UNUserNotificationCenter.current().delegate = pushBridge
     pushBridge.startLiveActivityObservers()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  // MARK: - Scene life-cycle grace hooks
+  //
+  // The app adopts the UIKit scene life cycle (Info.plist `UIApplicationSceneManifest` ->
+  // `SceneDelegate`), so UIKit does NOT call the UIApplicationDelegate
+  // background/foreground/active overrides on iOS 13+. SceneDelegate forwards the scene
+  // transitions here instead.
+  func handleSceneDidEnterBackground() {
+    beginBackgroundGraceTask(on: .shared)
+  }
+
+  func handleSceneWillEnterForeground() {
+    endBackgroundGraceTask(on: .shared)
+  }
+
+  func handleSceneDidBecomeActive() {
+    endBackgroundGraceTask(on: .shared)
+  }
+
+  private func beginBackgroundGraceTask(on application: UIApplication) {
+    var newTaskID: UIBackgroundTaskIdentifier = .invalid
+    newTaskID = application.beginBackgroundTask(
+      withName: "sh.tunn.backgroundGrace"
+    ) { [weak self] in
+      let expiredID = newTaskID
+      if Thread.isMainThread {
+        self?.endBackgroundGraceTask(on: application, matching: expiredID)
+      } else {
+        DispatchQueue.main.sync {
+          self?.endBackgroundGraceTask(on: application, matching: expiredID)
+        }
+      }
+    }
+    guard newTaskID != .invalid else {
+      return
+    }
+    let oldTaskID = backgroundGraceTask
+    backgroundGraceEndWorkItem?.cancel()
+    backgroundGraceTask = newTaskID
+    let workItem = DispatchWorkItem { [weak self] in
+      self?.endBackgroundGraceTask(on: application, matching: newTaskID)
+    }
+    backgroundGraceEndWorkItem = workItem
+    DispatchQueue.main.asyncAfter(deadline: .now() + backgroundGraceSeconds, execute: workItem)
+    if oldTaskID != .invalid {
+      application.endBackgroundTask(oldTaskID)
+    }
+  }
+
+  private func endBackgroundGraceTask(
+    on application: UIApplication,
+    matching expectedID: UIBackgroundTaskIdentifier? = nil
+  ) {
+    let currentID = backgroundGraceTask
+    guard currentID != .invalid else {
+      backgroundGraceEndWorkItem?.cancel()
+      backgroundGraceEndWorkItem = nil
+      return
+    }
+    if let expectedID = expectedID, expectedID != currentID {
+      return
+    }
+    backgroundGraceEndWorkItem?.cancel()
+    backgroundGraceEndWorkItem = nil
+    backgroundGraceTask = .invalid
+    application.endBackgroundTask(currentID)
   }
 
   override func application(
