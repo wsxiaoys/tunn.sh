@@ -655,7 +655,11 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
-			return nil, r.detectSTUNV6(ctx, primary, secondary, v6CacheStunTimeout), true
+			// Keep probing both STUN servers: a symmetric caller's port-stride
+			// pair (p1, p2) is a property of the current socket's mapping, so a
+			// repeat dial must re-learn the fresh pair the node predicts the
+			// caller's next NAT port from. Skipping STUN would leave the caller
+			// with no srflx and force the relay fallback.
 		case natCacheBlocked:
 			return nil, r.detectSTUNV6(ctx, primary, secondary, v6CacheStunTimeout), false
 		case natCacheCone, natCachePrimaryOnly:

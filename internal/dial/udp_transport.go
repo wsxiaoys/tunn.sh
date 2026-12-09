@@ -144,6 +144,7 @@ func (u *udpTransport) installLocked(b udpBundle) {
 	u.udpClosed = b.closed
 	u.udpCtx = b.ctx
 	u.udpCancel = b.cancel
+	u.srflxAlt = nil
 }
 
 // initUDP binds a local UDP socket, installs quic.Transport + STUN channel
@@ -496,6 +497,9 @@ func natAltCandidate(res stun.NATResult) *proto.Candidate {
 // same IP with distinct ports, which is required to estimate a port stride.
 func symmetricStridePair(res stun.NATResult) bool {
 	if !res.Mapped.IsValid() || !res.Mapped2.IsValid() {
+		return false
+	}
+	if res.Mapped.Port() == 0 || res.Mapped2.Port() == 0 {
 		return false
 	}
 	return res.Mapped.Addr().Unmap() == res.Mapped2.Addr().Unmap() && res.Mapped.Port() != res.Mapped2.Port()
