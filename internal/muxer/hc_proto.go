@@ -183,12 +183,6 @@ type hcChannelEntry struct {
 	closeEr error
 }
 
-type hcRPCResult struct {
-	result   json.RawMessage
-	errBytes json.RawMessage
-	connErr  error
-}
-
 // hcConn is a framed JSON-RPC 2.0 + multiplexed channel connection to local
 // herdr-core. A single dedicated background reader goroutine reads all frames
 // after the plain-mode hello handshake, dispatching channel 0 RPC responses by
@@ -206,9 +200,9 @@ type hcConn struct {
 
 	writeMu sync.Mutex
 
+	pending rpcPending
+
 	mu       sync.Mutex
-	nextID   uint64
-	pending  map[string]chan hcRPCResult
 	channels map[uint32]*hcChannelEntry
 	closed   bool
 	closeErr error
@@ -316,8 +310,7 @@ func hcHandshake(ctx context.Context, conn net.Conn, onNotify func(method string
 		features: feats,
 		onNotify: onNotify,
 		done:     make(chan struct{}),
-		nextID:   1, // 1 was used by hello
-		pending:  make(map[string]chan hcRPCResult),
+		pending:  newRPCPending(1), // 1 was used by hello
 		channels: make(map[uint32]*hcChannelEntry),
 	}
 	go c.readLoop()
@@ -425,15 +418,7 @@ func (c *hcConn) readLoop() {
 				continue
 			}
 			if hasID {
-				c.mu.Lock()
-				waiter, ok := c.pending[idStr]
-				if ok {
-					delete(c.pending, idStr)
-				}
-				c.mu.Unlock()
-				if ok {
-					waiter <- hcRPCResult{result: env.Result, errBytes: env.Error}
-				}
+				c.pending.resolve(idStr, rpcResult{payload: env.Result, errBytes: env.Error})
 			}
 			continue
 		}
@@ -459,22 +444,19 @@ func (c *hcConn) readLoop() {
 }
 
 func (c *hcConn) failAll(err error) {
+	c.pending.failAll(err)
+
 	c.mu.Lock()
 	c.closed = true
 	if c.closeErr == nil {
 		c.closeErr = err
 	}
-	waiters := c.pending
-	c.pending = nil
 	entries := make([]*hcChannelEntry, 0, len(c.channels))
 	for _, entry := range c.channels {
 		entries = append(entries, entry)
 	}
 	c.mu.Unlock()
 
-	for _, ch := range waiters {
-		ch <- hcRPCResult{connErr: err}
-	}
 	for _, entry := range entries {
 		entry.mu.Lock()
 		entry.closed = true
@@ -495,21 +477,10 @@ func (c *hcConn) Call(ctx context.Context, method string, params any) (json.RawM
 	callCtx, cancel := context.WithTimeout(ctx, hcRPCTimeout)
 	defer cancel()
 
-	c.mu.Lock()
-	if c.closed {
-		err := c.closeErr
-		c.mu.Unlock()
-		if err == nil {
-			err = errors.New("connection closed")
-		}
+	numID, idKey, ch, err := c.pending.alloc()
+	if err != nil {
 		return nil, fmt.Errorf("hc: %s: %w", method, err)
 	}
-	c.nextID++
-	numID := c.nextID
-	idKey := strconv.FormatUint(numID, 10)
-	ch := make(chan hcRPCResult, 1)
-	c.pending[idKey] = ch
-	c.mu.Unlock()
 
 	if params == nil {
 		params = map[string]any{}
@@ -526,16 +497,12 @@ func (c *hcConn) Call(ctx context.Context, method string, params any) (json.RawM
 		Params:  params,
 	})
 	if err != nil {
-		c.mu.Lock()
-		delete(c.pending, idKey)
-		c.mu.Unlock()
+		c.pending.remove(idKey)
 		return nil, err
 	}
 
 	if err := c.SendFrame(0, hcFrameData, reqBytes); err != nil {
-		c.mu.Lock()
-		delete(c.pending, idKey)
-		c.mu.Unlock()
+		c.pending.remove(idKey)
 		return nil, fmt.Errorf("hc: send %s: %w", method, err)
 	}
 
@@ -547,11 +514,9 @@ func (c *hcConn) Call(ctx context.Context, method string, params any) (json.RawM
 		if len(res.errBytes) > 0 && string(bytes.TrimSpace(res.errBytes)) != "null" {
 			return nil, parseHCRPCError(method, res.errBytes)
 		}
-		return res.result, nil
+		return res.payload, nil
 	case <-callCtx.Done():
-		c.mu.Lock()
-		delete(c.pending, idKey)
-		c.mu.Unlock()
+		c.pending.remove(idKey)
 		return nil, fmt.Errorf("hc: %s: %w", method, callCtx.Err())
 	}
 }
@@ -577,6 +542,7 @@ func (c *hcConn) SendCredit(channel uint32, n uint32) error {
 func (c *hcConn) Close() error {
 	var closeErr error
 	c.closeOnce.Do(func() {
+		c.pending.markClosed()
 		c.mu.Lock()
 		c.closed = true
 		c.mu.Unlock()

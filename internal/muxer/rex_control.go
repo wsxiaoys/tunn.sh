@@ -1,0 +1,529 @@
+package muxer
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"tunn.sh/internal/usersvc"
+)
+
+const (
+	rexControlRoute       = "/api/control"
+	rexControlSubprotocol = "rex.control.v1"
+
+	rexAPIMinRevision = 0
+	rexAPIMaxRevision = 37
+
+	rexControlReadLimit = 4 * 1024 * 1024
+	rexRPCTimeout       = 10 * time.Second
+	rexClientKind       = "other"
+	rexClientName       = "tunn.sh"
+	rexClientVersion    = "0.1"
+)
+
+// rexRPCError is an error returned in a rex.control.v1 response envelope.
+type rexRPCError struct {
+	Method  string
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Status  int    `json:"status"`
+	Raw     string `json:"-"`
+}
+
+func (e *rexRPCError) Error() string {
+	return fmt.Sprintf("rex: %s: %s", e.Method, e.Raw)
+}
+
+func parseRexRPCError(method string, raw json.RawMessage) error {
+	e := &rexRPCError{Method: method, Raw: string(raw)}
+	_ = json.Unmarshal(raw, e)
+	return e
+}
+
+func isRexBadRequest(err error) bool {
+	var re *rexRPCError
+	return errors.As(err, &re) && (re.Code == "bad_request" || re.Code == "not_found" || re.Code == "session_not_found")
+}
+
+var (
+	rexStartMu sync.Mutex
+
+	// rexGOOS is runtime.GOOS, overridden in tests so macOS socket discovery
+	// is exercised deterministically on every platform.
+	rexGOOS = runtime.GOOS
+
+	// rexRunUserDir returns the Linux fallback runtime directory
+	// (/run/user/<uid>) checked by rexSocketPath. Overridden in tests so
+	// cold-start tests never probe a host's live rex server.
+	rexRunUserDir = func() string {
+		return fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+
+	// rexCanUseSystemdScope reports whether this Linux host has systemd-run
+	// and a reachable systemd --user manager, allowing `rex server start` to
+	// run in its own transient scope outside tunn.service's cgroup. Overridden
+	// in tests.
+	rexCanUseSystemdScope = func() bool {
+		if runtime.GOOS != "linux" {
+			return false
+		}
+		if _, err := exec.LookPath("systemd-run"); err != nil {
+			return false
+		}
+		return usersvc.SystemdReachable(func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		})
+	}
+)
+
+// rexSocketPath resolves the local rex server Unix socket:
+//  1. $REX_SERVER when non-empty.
+//  2. $XDG_RUNTIME_DIR/rex/server.sock
+//  3. /run/user/<uid>/rex/server.sock
+//  4. $XDG_STATE_HOME/rex/server.sock (or $HOME/.local/state/rex/server.sock)
+//  5. $HOME/Library/Application Support/rex/server.sock (on macOS)
+//
+// Note on remote clients: rex's own remote client address form is
+// `ssh://[USER@]HOST[:PORT][/SOCKET]` with no jump component, so a remote rex
+// client can only reach the server through tunn.sh via the managed ssh-config
+// block. The node-local protoSource always attaches over the local Unix socket.
+func rexSocketPath() (string, error) {
+	if raw := envLookup("REX_SERVER"); raw != "" {
+		return parseRexSocketEnv(raw)
+	}
+	var candidates []string
+	if xdg := envLookup("XDG_RUNTIME_DIR"); xdg != "" {
+		candidates = append(candidates, filepath.Join(xdg, "rex", "server.sock"))
+	}
+	if runUser := rexRunUserDir(); runUser != "" {
+		candidates = append(candidates, filepath.Join(runUser, "rex", "server.sock"))
+	}
+	if state := envLookup("XDG_STATE_HOME"); state != "" {
+		candidates = append(candidates, filepath.Join(state, "rex", "server.sock"))
+	} else if home := envLookup("HOME"); home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "state", "rex", "server.sock"))
+	}
+	if rexGOOS == "darwin" {
+		if home := envLookup("HOME"); home != "" {
+			candidates = append(candidates, filepath.Join(home, "Library", "Application Support", "rex", "server.sock"))
+		}
+	}
+
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && info.Mode()&os.ModeSocket != 0 {
+			return p, nil
+		}
+	}
+	return "", errors.New("rex: no local server socket found")
+}
+
+// rexEnsureSocket returns the local rex Unix socket path, starting the local
+// server once via `rex server start` when no socket exists yet and REX_SERVER
+// is unset. On Linux hosts with a reachable systemd --user manager, it wraps
+// the start in a transient systemd user scope so the rex server explicitly
+// escapes tunn.service's cgroup and survives tunn restarts while tunn.service
+// keeps default control-group teardown for its own children.
+func rexEnsureSocket(ctx context.Context) (string, error) {
+	if sock, err := rexSocketPath(); err == nil {
+		return sock, nil
+	} else if strings.TrimSpace(envLookup("REX_SERVER")) != "" {
+		return "", err
+	}
+	rexStartMu.Lock()
+	defer rexStartMu.Unlock()
+	if sock, err := rexSocketPath(); err == nil {
+		return sock, nil
+	}
+	if err := rexStartServer(ctx); err != nil {
+		return "", err
+	}
+	return rexSocketPath()
+}
+
+func rexStartServer(ctx context.Context) error {
+	if rexCanUseSystemdScope() {
+		err := runMuxer(ctx, "systemd-run", "--user", "--scope", "--quiet", "--collect", "--description=rex server", "--", "rex", "server", "start")
+		if err == nil {
+			return nil
+		}
+		if _, serr := rexSocketPath(); serr == nil {
+			return nil
+		}
+	}
+	return runMuxer(ctx, "rex", "server", "start")
+}
+
+// parseRexSocketEnv decodes $REX_SERVER as an absolute path or a (possibly
+// percent-encoded) unix:// socket address.
+func parseRexSocketEnv(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("rex: empty REX_SERVER")
+	}
+	switch {
+	case strings.HasPrefix(s, "unix://"):
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", fmt.Errorf("rex: invalid REX_SERVER %q: %w", raw, err)
+		}
+		// url.Parse puts the path in u.Path (unescaped) for unix:///abs/path.
+		p := u.Path
+		if u.Host != "" {
+			if unesc, err := url.PathUnescape(u.Host + u.Path); err == nil {
+				p = unesc
+			}
+		}
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("rex: REX_SERVER %q is not an absolute unix socket path", raw)
+		}
+		return p, nil
+	case strings.HasPrefix(s, "unix:"):
+		rest := strings.TrimPrefix(s, "unix:")
+		p, err := url.PathUnescape(rest)
+		if err != nil {
+			return "", fmt.Errorf("rex: invalid REX_SERVER %q: %w", raw, err)
+		}
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("rex: REX_SERVER %q is not an absolute unix socket path", raw)
+		}
+		return p, nil
+	case strings.HasPrefix(s, "%2F") || strings.HasPrefix(s, "%2f"):
+		p, err := url.PathUnescape(s)
+		if err != nil {
+			return "", fmt.Errorf("rex: invalid REX_SERVER %q: %w", raw, err)
+		}
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("rex: REX_SERVER %q is not an absolute unix socket path", raw)
+		}
+		return p, nil
+	default:
+		if !filepath.IsAbs(s) {
+			return "", fmt.Errorf("rex: REX_SERVER %q is not a local unix socket path", raw)
+		}
+		return s, nil
+	}
+}
+
+// envLookup reads key from environ() (allowing tests to override the node env).
+func envLookup(key string) string {
+	prefix := key + "="
+	for _, kv := range environ() {
+		if strings.HasPrefix(kv, prefix) {
+			return kv[len(prefix):]
+		}
+	}
+	return ""
+}
+
+// rexDialWS opens a WebSocket over the local rex Unix socket and verifies the
+// negotiated subprotocol.
+func rexDialWS(ctx context.Context, sockPath, route, subprotocol string) (*websocket.Conn, error) {
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", sockPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	httpClient := &http.Client{Transport: transport}
+	conn, _, err := websocket.Dial(ctx, "ws://localhost"+route, &websocket.DialOptions{
+		HTTPClient:   httpClient,
+		Subprotocols: []string{subprotocol},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("rex: dial %s (%s): %w", route, sockPath, err)
+	}
+	if conn.Subprotocol() != subprotocol {
+		_ = conn.Close(websocket.StatusProtocolError, "unexpected subprotocol")
+		return nil, fmt.Errorf("rex: server did not negotiate %s (got %q)", subprotocol, conn.Subprotocol())
+	}
+	return conn, nil
+}
+
+type rexControlClientInfo struct {
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Platform string `json:"platform"`
+}
+
+type rexControlHelloMsg struct {
+	Type           string               `json:"type"`
+	APIRevision    int                  `json:"api_revision"`
+	APIMinRevision int                  `json:"api_min_revision"`
+	Client         rexControlClientInfo `json:"client"`
+}
+
+type rexControlWelcomeMsg struct {
+	Type        string `json:"type"`
+	APIRevision *int   `json:"api_revision"`
+	ClientID    string `json:"client_id"`
+	Client      *struct {
+		ID string `json:"id"`
+	} `json:"client"`
+}
+
+type rexControlWelcome struct {
+	APIRevision int
+	ClientID    string
+}
+
+// rexEncodeControlHello encodes the rex.control.v1 client HELLO JSON frame.
+// Uses kind="other" so rev 17+ servers never route interactive rex.ui modal
+// prompts to headless/daemon control connections.
+func rexEncodeControlHello(version string) ([]byte, error) {
+	if version == "" {
+		version = rexClientVersion
+	}
+	return json.Marshal(rexControlHelloMsg{
+		Type:           "hello",
+		APIRevision:    rexAPIMaxRevision,
+		APIMinRevision: rexAPIMinRevision,
+		Client: rexControlClientInfo{
+			Kind:     rexClientKind,
+			Name:     rexClientName,
+			Version:  version,
+			Platform: runtime.GOOS,
+		},
+	})
+}
+
+// rexParseControlWelcome validates the rex.control.v1 server WELCOME JSON frame,
+// checks that the negotiated api_revision is within [0, 37], and extracts the
+// server-assigned client_id.
+func rexParseControlWelcome(data []byte) (rexControlWelcome, error) {
+	var msg rexControlWelcomeMsg
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return rexControlWelcome{}, fmt.Errorf("rex: decode control welcome: %w", err)
+	}
+	if msg.Type != "welcome" {
+		return rexControlWelcome{}, fmt.Errorf("rex: control handshake rejected (type=%q)", msg.Type)
+	}
+	if msg.APIRevision == nil {
+		return rexControlWelcome{}, errors.New("rex: control welcome missing api_revision")
+	}
+	rev := *msg.APIRevision
+	if rev < rexAPIMinRevision || rev > rexAPIMaxRevision {
+		return rexControlWelcome{}, fmt.Errorf("rex: unsupported negotiated api_revision %d (want %d..=%d)", rev, rexAPIMinRevision, rexAPIMaxRevision)
+	}
+	cid := msg.ClientID
+	if msg.Client != nil && msg.Client.ID != "" {
+		cid = msg.Client.ID
+	}
+	return rexControlWelcome{APIRevision: rev, ClientID: cid}, nil
+}
+
+// rexControlEvent is one server event frame delivered on /api/control.
+type rexControlEvent struct {
+	Seq     uint64
+	Payload json.RawMessage
+}
+
+// rexControl is a concurrent RPC + event client on /api/control. A dedicated
+// background reader goroutine consumes all incoming frames (responses, events,
+// and WebSocket pings) continuously after HELLO/WELCOME.
+type rexControl struct {
+	conn        *websocket.Conn
+	apiRevision int
+	clientID    string
+	onEvent     func(rexControlEvent)
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	writeMu sync.Mutex
+
+	pending rpcPending
+
+	closeOnce sync.Once
+}
+
+// rexConnectControl dials /api/control on sockPath and completes HELLO/WELCOME.
+func rexConnectControl(ctx context.Context, sockPath string) (*rexControl, error) {
+	return rexConnectControlWithEvents(ctx, sockPath, nil)
+}
+
+// rexConnectControlWithEvents dials /api/control on sockPath, completes
+// HELLO/WELCOME, and routes incoming event frames to onEvent (if non-nil).
+// onEvent is invoked from the control reader goroutine and must not block or
+// perform RPCs directly.
+func rexConnectControlWithEvents(ctx context.Context, sockPath string, onEvent func(rexControlEvent)) (*rexControl, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, rexRPCTimeout)
+	defer cancel()
+	conn, err := rexDialWS(dialCtx, sockPath, rexControlRoute, rexControlSubprotocol)
+	if err != nil {
+		return nil, err
+	}
+	ctrl, err := rexControlHandshakeWithEvents(dialCtx, conn, onEvent)
+	if err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	return ctrl, nil
+}
+
+// rexControlHandshake performs the rex.control.v1 HELLO/WELCOME exchange on an
+// established WebSocket connection and starts the background reader goroutine.
+func rexControlHandshake(ctx context.Context, conn *websocket.Conn) (*rexControl, error) {
+	return rexControlHandshakeWithEvents(ctx, conn, nil)
+}
+
+// rexControlHandshakeWithEvents performs HELLO/WELCOME, sets the 4 MiB control
+// read limit, and starts the background reader goroutine with onEvent.
+func rexControlHandshakeWithEvents(ctx context.Context, conn *websocket.Conn, onEvent func(rexControlEvent)) (*rexControl, error) {
+	conn.SetReadLimit(rexControlReadLimit)
+	hello, err := rexEncodeControlHello(rexClientVersion)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
+		return nil, fmt.Errorf("rex: send control hello: %w", err)
+	}
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("rex: read control welcome: %w", err)
+	}
+	if typ != websocket.MessageText {
+		return nil, fmt.Errorf("rex: unexpected control welcome frame type %v", typ)
+	}
+	welcome, err := rexParseControlWelcome(data)
+	if err != nil {
+		return nil, err
+	}
+	readCtx, cancel := context.WithCancel(context.Background())
+	c := &rexControl{
+		conn:        conn,
+		apiRevision: welcome.APIRevision,
+		clientID:    welcome.ClientID,
+		onEvent:     onEvent,
+		ctx:         readCtx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		pending:     newRPCPending(0),
+	}
+	go c.readLoop()
+	return c, nil
+}
+
+func (c *rexControl) readLoop() {
+	defer close(c.done)
+	for {
+		typ, data, err := c.conn.Read(c.ctx)
+		if err != nil {
+			c.failAllPending(err)
+			return
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var env struct {
+			Type    string          `json:"type"`
+			ID      string          `json:"id"`
+			Seq     uint64          `json:"seq"`
+			Payload json.RawMessage `json:"payload"`
+			Error   json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal(data, &env); err != nil {
+			continue
+		}
+		switch env.Type {
+		case "event":
+			if c.onEvent != nil {
+				c.onEvent(rexControlEvent{Seq: env.Seq, Payload: env.Payload})
+			}
+		case "response":
+			c.pending.resolve(env.ID, rpcResult{payload: env.Payload, errBytes: env.Error})
+		}
+	}
+}
+
+func (c *rexControl) failAllPending(err error) {
+	c.pending.failAll(err)
+}
+
+// Done returns a channel that is closed when the control reader goroutine exits.
+func (c *rexControl) Done() <-chan struct{} {
+	return c.done
+}
+
+// Call sends one JSON RPC request and awaits the response routed by request ID.
+// Multiple goroutines may invoke Call concurrently on the same rexControl.
+func (c *rexControl) Call(ctx context.Context, method string, payload any) (json.RawMessage, error) {
+	callCtx, cancel := context.WithTimeout(ctx, rexRPCTimeout)
+	defer cancel()
+
+	_, id, ch, err := c.pending.alloc()
+	if err != nil {
+		return nil, fmt.Errorf("rex: %s: %w", method, err)
+	}
+
+	reqBytes, err := json.Marshal(struct {
+		Type    string `json:"type"`
+		ID      string `json:"id"`
+		Method  string `json:"method"`
+		Payload any    `json:"payload"`
+	}{
+		Type:    "request",
+		ID:      id,
+		Method:  method,
+		Payload: payload,
+	})
+	if err != nil {
+		c.pending.remove(id)
+		return nil, err
+	}
+
+	c.writeMu.Lock()
+	writeErr := c.conn.Write(callCtx, websocket.MessageText, reqBytes)
+	c.writeMu.Unlock()
+	if writeErr != nil {
+		c.pending.remove(id)
+		return nil, fmt.Errorf("rex: send %s: %w", method, writeErr)
+	}
+
+	select {
+	case res := <-ch:
+		if res.connErr != nil {
+			return nil, fmt.Errorf("rex: %s: %w", method, res.connErr)
+		}
+		if len(res.errBytes) > 0 && string(bytes.TrimSpace(res.errBytes)) != "null" {
+			return nil, parseRexRPCError(method, res.errBytes)
+		}
+		return res.payload, nil
+	case <-callCtx.Done():
+		c.pending.remove(id)
+		return nil, fmt.Errorf("rex: %s: %w", method, callCtx.Err())
+	}
+}
+
+func (c *rexControl) Close() error {
+	var closeErr error
+	c.closeOnce.Do(func() {
+		c.pending.markClosed()
+		closeErr = c.conn.Close(websocket.StatusNormalClosure, "")
+		c.cancel()
+		select {
+		case <-c.done:
+		case <-time.After(500 * time.Millisecond):
+			_ = c.conn.CloseNow()
+			<-c.done
+		}
+	})
+	return closeErr
+}
