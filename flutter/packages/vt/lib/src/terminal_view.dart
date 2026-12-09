@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:ghostty_dart/ghostty_dart.dart';
+import 'package:vt/src/contrast.dart';
 import 'package:vt/src/image_layer.dart';
 import 'package:vt/src/input.dart';
 import 'package:vt/src/resize_hold_controller.dart';
@@ -136,6 +137,7 @@ class VtTerminalView extends StatefulWidget {
     this.textScaler,
     this.padding,
     this.backgroundOpacity = 1.0,
+    this.minimumContrastRatio = kDefaultMinimumContrastRatio,
     this.focusNode,
     this.autofocus = false,
     this.readOnly = false,
@@ -184,6 +186,11 @@ class VtTerminalView extends StatefulWidget {
 
   /// Opacity multiplier for [TerminalTheme.background].
   final double backgroundOpacity;
+
+  /// Minimum WCAG contrast ratio enforced by [TerminalPainter] for text on a
+  /// program's own background (or under reverse video). Pass `1.0` to disable
+  /// contrast adjustment.
+  final double minimumContrastRatio;
 
   /// Optional focus node for keyboard input.
   final FocusNode? focusNode;
@@ -343,6 +350,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
       theme: widget.theme,
       textStyle: widget.textStyle,
       imageLayer: widget.imageLayer,
+      minimumContrastRatio: widget.minimumContrastRatio,
     );
     _selectionMode = widget.selectionMode;
     _frame = _viewport.update();
@@ -444,9 +452,11 @@ class VtTerminalViewState extends State<VtTerminalView> {
         theme: widget.theme,
         textStyle: widget.textStyle,
         imageLayer: widget.imageLayer,
+        minimumContrastRatio: widget.minimumContrastRatio,
       );
     } else {
       _painter.theme = widget.theme;
+      _painter.minimumContrastRatio = widget.minimumContrastRatio;
       if (oldWidget.textStyle != widget.textStyle) {
         final box = _renderBox;
         if (box != null) {

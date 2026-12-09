@@ -1555,4 +1555,410 @@ void main() {
       }
     },
   );
+
+  group('WCAG contrast legibility', () {
+    const darkTheme = TerminalTheme(
+      cursor: Color(0xFFFFFFFF),
+      foreground: Color(0xFFE4E4E4),
+      background: Color(0xFF161616),
+    );
+    const lightTheme = TerminalTheme(
+      cursor: Color(0xFF1F1F1F),
+      foreground: Color(0xFF1F1F1F),
+      background: Color(0xFFF6F6F4),
+    );
+
+    test(
+      'cell with own background and unreadable ink is painted adjusted',
+      () async {
+        const boxBg = Color(0xFF282C34);
+        const darkInk = Color(0xFF1F1F1F);
+        final expectedInk = readable(darkInk, boxBg)!;
+        expect(contrastRatio(expectedInk, boxBg), greaterThanOrEqualTo(4.5));
+
+        final painter = TerminalPainter(theme: darkTheme, textStyle: _kStyle);
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        try {
+          final row = _makeRow(
+            viewportY: 0,
+            cells: const ['A'],
+            widths: const [CellWidth.narrow],
+            foregrounds: const [darkInk],
+            backgrounds: const [boxBg],
+          );
+          final frame = VtFrame(
+            cols: 1,
+            rows: 1,
+            widthPx: painter.cellSize.width,
+            heightPx: painter.cellSize.height,
+            viewportRows: [row],
+            cursor: null,
+            defaultForeground: darkTheme.foreground,
+            defaultBackground: darkTheme.background,
+            dirty: RenderDirtyState.full,
+            dirtyRowIndices: const [0],
+          );
+
+          painter.paint(canvas, frame);
+          expect(canvas.drawnRects.single.$2.toARGB32(), boxBg.toARGB32());
+
+          final adjustedPara = _buildParagraph(
+            'A',
+            _rawTextStyle(color: expectedInk),
+          );
+          final rawPara = _buildParagraph('A', _rawTextStyle(color: darkInk));
+          try {
+            final actual = await _rasterizeParagraph(
+              canvas.drawnParagraphs.single.$1,
+            );
+            final expected = await _rasterizeParagraph(adjustedPara);
+            final unadjusted = await _rasterizeParagraph(rawPara);
+            expect(actual, expected);
+            expect(actual, isNot(unadjusted));
+          } finally {
+            adjustedPara.dispose();
+            rawPara.dispose();
+          }
+
+          final picture = recorder.endRecording();
+          picture.dispose();
+        } finally {
+          painter.dispose();
+        }
+      },
+    );
+
+    test('cell on default background is untouched', () async {
+      const lowContrastInk = Color(0xFF222222);
+      final painter = TerminalPainter(theme: darkTheme, textStyle: _kStyle);
+      final recorder = PictureRecorder();
+      final canvas = _RecordingCanvas(Canvas(recorder));
+      try {
+        final row = _makeRow(
+          viewportY: 0,
+          cells: const ['A'],
+          widths: const [CellWidth.narrow],
+          foregrounds: const [lowContrastInk],
+          backgrounds: const [null],
+        );
+        final frame = VtFrame(
+          cols: 1,
+          rows: 1,
+          widthPx: painter.cellSize.width,
+          heightPx: painter.cellSize.height,
+          viewportRows: [row],
+          cursor: null,
+          defaultForeground: darkTheme.foreground,
+          defaultBackground: darkTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+        );
+
+        painter.paint(canvas, frame);
+        expect(
+          canvas.drawnRects.single.$2.toARGB32(),
+          darkTheme.background.toARGB32(),
+        );
+
+        final rawPara = _buildParagraph(
+          'A',
+          _rawTextStyle(color: lowContrastInk),
+        );
+        try {
+          final actual = await _rasterizeParagraph(
+            canvas.drawnParagraphs.single.$1,
+          );
+          final expected = await _rasterizeParagraph(rawPara);
+          expect(actual, expected);
+        } finally {
+          rawPara.dispose();
+        }
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      } finally {
+        painter.dispose();
+      }
+    });
+
+    test(
+      'reverse-video cell adjusts in the background slot (glyph) and keeps highlight rect',
+      () async {
+        // Under reverse video, cellFg is painted as the background rect and
+        // cellBg is painted as the glyph. Contrast adjustment nudges the glyph
+        // (background slot) without flipping or altering the highlight rect.
+        const cellFg = Color(0xFF282C34);
+        const cellBg = Color(0xFF1F1F1F);
+        final expectedGlyphColor = readable(cellBg, cellFg)!;
+        expect(
+          contrastRatio(expectedGlyphColor, cellFg),
+          greaterThanOrEqualTo(4.5),
+        );
+
+        final painter = TerminalPainter(theme: lightTheme, textStyle: _kStyle);
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        try {
+          final row = _makeRow(
+            viewportY: 0,
+            cells: const ['R'],
+            widths: const [CellWidth.narrow],
+            foregrounds: const [cellFg],
+            backgrounds: const [cellBg],
+            attributes: const [VtCellAttributes(inverse: true)],
+          );
+          final frame = VtFrame(
+            cols: 1,
+            rows: 1,
+            widthPx: painter.cellSize.width,
+            heightPx: painter.cellSize.height,
+            viewportRows: [row],
+            cursor: null,
+            defaultForeground: lightTheme.foreground,
+            defaultBackground: lightTheme.background,
+            dirty: RenderDirtyState.full,
+            dirtyRowIndices: const [0],
+          );
+
+          painter.paint(canvas, frame);
+          // Highlight rect stays cellFg (never panel-flipped under reverse).
+          expect(canvas.drawnRects.single.$2.toARGB32(), cellFg.toARGB32());
+
+          final expectedPara = _buildParagraph(
+            'R',
+            _rawTextStyle(color: expectedGlyphColor),
+          );
+          final unadjustedPara = _buildParagraph(
+            'R',
+            _rawTextStyle(color: cellBg),
+          );
+          try {
+            final actual = await _rasterizeParagraph(
+              canvas.drawnParagraphs.single.$1,
+            );
+            final expected = await _rasterizeParagraph(expectedPara);
+            final unadjusted = await _rasterizeParagraph(unadjustedPara);
+            expect(actual, expected);
+            expect(actual, isNot(unadjusted));
+          } finally {
+            expectedPara.dispose();
+            unadjustedPara.dispose();
+          }
+
+          final picture = recorder.endRecording();
+          picture.dispose();
+        } finally {
+          painter.dispose();
+        }
+      },
+    );
+
+    test(
+      'box-drawing cell in a fixed neutral gray is flipped on default background',
+      () async {
+        const darkLineGray = Color(0xFF3A3E46);
+        const blueInk = Color(0xFF89B4FA);
+        final flippedGray = flipPanel(darkLineGray, lightTheme.background)!;
+
+        final painter = TerminalPainter(theme: lightTheme, textStyle: _kStyle);
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        try {
+          // Col 0: fixed neutral gray box-drawing -> flipped.
+          // Col 1: default (null) ink box-drawing -> untouched.
+          // Col 2: coloured (blue) box-drawing -> untouched.
+          final row = _makeRow(
+            viewportY: 0,
+            cells: const ['\u2500', '\u2500', '\u2500'],
+            widths: const [
+              CellWidth.narrow,
+              CellWidth.narrow,
+              CellWidth.narrow,
+            ],
+            foregrounds: const [darkLineGray, null, blueInk],
+            backgrounds: const [null, null, null],
+          );
+          final frame = VtFrame(
+            cols: 3,
+            rows: 1,
+            widthPx: painter.cellSize.width * 3,
+            heightPx: painter.cellSize.height,
+            viewportRows: [row],
+            cursor: null,
+            defaultForeground: lightTheme.foreground,
+            defaultBackground: lightTheme.background,
+            dirty: RenderDirtyState.full,
+            dirtyRowIndices: const [0],
+          );
+
+          painter.paint(canvas, frame);
+
+          final expectedFlipped = _buildParagraph(
+            '\u2500',
+            _rawTextStyle(color: flippedGray),
+          );
+          final unflipped = _buildParagraph(
+            '\u2500',
+            _rawTextStyle(color: darkLineGray),
+          );
+          final expectedDefault = _buildParagraph(
+            '\u2500',
+            _rawTextStyle(color: lightTheme.foreground),
+          );
+          final expectedBlue = _buildParagraph(
+            '\u2500',
+            _rawTextStyle(color: blueInk),
+          );
+          try {
+            final actual0 = await _rasterizeParagraph(
+              canvas.drawnParagraphs[0].$1,
+            );
+            final actual1 = await _rasterizeParagraph(
+              canvas.drawnParagraphs[1].$1,
+            );
+            final actual2 = await _rasterizeParagraph(
+              canvas.drawnParagraphs[2].$1,
+            );
+
+            expect(actual0, await _rasterizeParagraph(expectedFlipped));
+            expect(actual0, isNot(await _rasterizeParagraph(unflipped)));
+            expect(actual1, await _rasterizeParagraph(expectedDefault));
+            expect(actual2, await _rasterizeParagraph(expectedBlue));
+          } finally {
+            expectedFlipped.dispose();
+            unflipped.dispose();
+            expectedDefault.dispose();
+            expectedBlue.dispose();
+          }
+
+          final picture = recorder.endRecording();
+          picture.dispose();
+        } finally {
+          painter.dispose();
+        }
+      },
+    );
+
+    test(
+      'repro guard: dark theme cell with #282c34 bg and #1f1f1f fg paints at >= 4.5:1',
+      () async {
+        const boxBg = Color(0xFF282C34);
+        const rawFg = Color(0xFF1F1F1F);
+        expect(contrastRatio(rawFg, boxBg), lessThan(1.5));
+        final adjustedFg = readable(rawFg, boxBg)!;
+        expect(contrastRatio(adjustedFg, boxBg), greaterThanOrEqualTo(4.5));
+
+        final terminal = VtTerminal(cols: 16, rows: 1);
+        final viewport = VtViewport(terminal: terminal);
+        final painter = TerminalPainter(theme: darkTheme, textStyle: _kStyle);
+        try {
+          terminal.write(
+            Uint8List.fromList(
+              '\x1b[48;2;40;44;52m\x1b[38;2;31;31;31mX\x1b[0m'.codeUnits,
+            ),
+          );
+          final frame = viewport.update();
+
+          final recorder = PictureRecorder();
+          final canvas = _RecordingCanvas(Canvas(recorder));
+          painter.paint(canvas, frame, paintAll: true);
+
+          expect(canvas.drawnRects.first.$2.toARGB32(), boxBg.toARGB32());
+
+          final expectedPara = _buildParagraph(
+            'X',
+            _rawTextStyle(color: adjustedFg),
+          );
+          final unadjustedPara = _buildParagraph(
+            'X',
+            _rawTextStyle(color: rawFg),
+          );
+          try {
+            final actual = await _rasterizeParagraph(
+              canvas.drawnParagraphs.first.$1,
+            );
+            expect(actual, await _rasterizeParagraph(expectedPara));
+            expect(actual, isNot(await _rasterizeParagraph(unadjustedPara)));
+          } finally {
+            expectedPara.dispose();
+            unadjustedPara.dispose();
+          }
+
+          final picture = recorder.endRecording();
+          picture.dispose();
+        } finally {
+          painter.dispose();
+          viewport.dispose();
+          terminal.dispose();
+        }
+      },
+    );
+
+    test('minimumContrastRatio: 1 disables contrast adjustment and panel flip', () async {
+      const boxBg = Color(0xFF282C34);
+      const darkInk = Color(0xFF1F1F1F);
+
+      final painter = TerminalPainter(
+        theme: lightTheme,
+        textStyle: _kStyle,
+        minimumContrastRatio: 1.0,
+      );
+      final recorder = PictureRecorder();
+      final canvas = _RecordingCanvas(Canvas(recorder));
+      try {
+        final row = _makeRow(
+          viewportY: 0,
+          cells: const ['A'],
+          widths: const [CellWidth.narrow],
+          foregrounds: const [darkInk],
+          backgrounds: const [boxBg],
+        );
+        final frame = VtFrame(
+          cols: 1,
+          rows: 1,
+          widthPx: painter.cellSize.width,
+          heightPx: painter.cellSize.height,
+          viewportRows: [row],
+          cursor: null,
+          defaultForeground: lightTheme.foreground,
+          defaultBackground: lightTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+        );
+
+        painter.paint(canvas, frame);
+        // Neither panel flip nor contrast push occurred.
+        expect(canvas.drawnRects.single.$2.toARGB32(), boxBg.toARGB32());
+
+        final rawPara = _buildParagraph('A', _rawTextStyle(color: darkInk));
+        try {
+          final actual = await _rasterizeParagraph(
+            canvas.drawnParagraphs.single.$1,
+          );
+          expect(actual, await _rasterizeParagraph(rawPara));
+        } finally {
+          rawPara.dispose();
+        }
+
+        // Raising minimumContrastRatio via setter clears caches and enables
+        // panel flip + contrast adjustment.
+        painter.minimumContrastRatio = kDefaultMinimumContrastRatio;
+        final recorder2 = PictureRecorder();
+        final canvas2 = _RecordingCanvas(Canvas(recorder2));
+        painter.paint(canvas2, frame);
+        final expectedFlippedBg = flipPanel(boxBg, lightTheme.background)!;
+        expect(
+          canvas2.drawnRects.single.$2.toARGB32(),
+          expectedFlippedBg.toARGB32(),
+        );
+        recorder2.endRecording().dispose();
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      } finally {
+        painter.dispose();
+      }
+    });
+  });
 }

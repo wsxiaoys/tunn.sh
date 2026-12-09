@@ -36,6 +36,17 @@ export 'package:ghostty_dart/ghostty_dart.dart'
         VtTerminalGrid,
         VtTerminalSelection;
 
+export 'src/contrast.dart'
+    show
+        Oklab,
+        contrastRatio,
+        flipPanel,
+        fromLab,
+        isBoxDrawingLine,
+        kDefaultMinimumContrastRatio,
+        luminance,
+        readable,
+        toLab;
 export 'src/image_layer.dart' show TerminalImageLayer, VtImagePixelResolver;
 export 'src/input.dart' show VtKeyEventMapper, VtKeyboard;
 export 'src/paragraph_cache.dart' show ParagraphCache;

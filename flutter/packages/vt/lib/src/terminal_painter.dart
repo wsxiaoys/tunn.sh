@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/painting.dart';
 import 'package:ghostty_dart/ghostty_dart.dart'
     show CellWidth, ImageLayer, RenderDirtyState, VtCursorStyle;
+import 'package:vt/src/contrast.dart';
 import 'package:vt/src/image_layer.dart';
 import 'package:vt/src/paragraph_cache.dart';
 import 'package:vt/src/terminal_text_style.dart';
@@ -19,6 +20,7 @@ class TerminalPainter {
     required this._textStyle,
     this._textScaler = TextScaler.noScaling,
     this.imageLayer,
+    this._minimumContrastRatio = kDefaultMinimumContrastRatio,
   });
 
   /// Optional Kitty graphics image layer. When supplied, [paint] draws cached
@@ -32,6 +34,15 @@ class TerminalPainter {
 
   /// Cache of laid-out cell paragraphs.
   final _paragraphCache = ParagraphCache(10240);
+
+  /// Contrast adjustments for cells with their own background or under reverse
+  /// video, keyed by `(cellFg, cellBg, inverse, ownBackground)`. Cleared when
+  /// [theme] or [minimumContrastRatio] changes.
+  final _contrastCache = <int, (Color?, Color?)>{};
+
+  /// Flipped box-drawing ink on the default background, keyed by the resolved
+  /// ink ARGB value. Cleared when [theme] or [minimumContrastRatio] changes.
+  final _lineFlipCache = <int, Color?>{};
 
   TerminalStyle get textStyle => _textStyle;
   TerminalStyle _textStyle;
@@ -57,6 +68,21 @@ class TerminalPainter {
     if (value == _theme) return;
     _theme = value;
     _paragraphCache.clear();
+    _contrastCache.clear();
+    _lineFlipCache.clear();
+  }
+
+  /// Minimum WCAG contrast ratio enforced for text on a program's own
+  /// background (or under reverse video). Set to `1` (or lower) to disable
+  /// contrast adjustment and panel flipping completely.
+  double get minimumContrastRatio => _minimumContrastRatio;
+  double _minimumContrastRatio;
+  set minimumContrastRatio(double value) {
+    if (value == _minimumContrastRatio) return;
+    _minimumContrastRatio = value;
+    _paragraphCache.clear();
+    _contrastCache.clear();
+    _lineFlipCache.clear();
   }
 
   /// The measured size of one narrow terminal cell.
@@ -90,6 +116,8 @@ class TerminalPainter {
   /// Disposes cached native [Paragraph] resources.
   void dispose() {
     _paragraphCache.clear();
+    _contrastCache.clear();
+    _lineFlipCache.clear();
   }
 
   /// Paints [frame] onto [canvas] at [offset].
@@ -293,6 +321,84 @@ class TerminalPainter {
     canvas.drawRect(rect, paint);
   }
 
+  /// Resolves the painted `(foreground, background)` colours for a single cell,
+  /// applying inverse-video swapping, neutral-panel lightness flipping, WCAG
+  /// minimum-contrast adjustment, and box-drawing divider flipping.
+  @pragma('vm:prefer-inline')
+  (Color, Color) _resolveCellColors({
+    required String text,
+    required Color? foreground,
+    required Color? background,
+    required Color? defaultForeground,
+    required Color? defaultBackground,
+    required bool inverse,
+  }) {
+    final cellFg = foreground ?? defaultForeground ?? _theme.foreground;
+    final cellBg = background ?? defaultBackground ?? _theme.background;
+    final paintedFg = inverse ? cellBg : cellFg;
+    final paintedBg = inverse ? cellFg : cellBg;
+
+    if (_minimumContrastRatio <= 1.0) {
+      return (paintedFg, paintedBg);
+    }
+
+    final ownBackground = background != null;
+
+    // Skip cells on the default background, except box-drawing lines drawn in a
+    // program-set neutral grey made for the other theme.
+    if (!ownBackground && !inverse) {
+      if (foreground != null &&
+          text.isNotEmpty &&
+          isBoxDrawingLine(text.codeUnitAt(0))) {
+        // VtFrame exposes only resolved Colors, so we cannot distinguish ANSI
+        // palette 0-15 from truecolor/256-color ink; gate on program-set
+        // foreground plus flipPanel's neutral-chroma check.
+        final key = cellFg.toARGB32();
+        final Color? flipped;
+        if (_lineFlipCache.containsKey(key)) {
+          flipped = _lineFlipCache[key];
+        } else {
+          flipped = flipPanel(cellFg, _theme.background);
+          _lineFlipCache[key] = flipped;
+        }
+        if (flipped != null) {
+          return (flipped, paintedBg);
+        }
+      }
+      return (paintedFg, paintedBg);
+    }
+
+    final cacheKey = Object.hash(
+      cellFg.toARGB32(),
+      cellBg.toARGB32(),
+      inverse,
+      ownBackground,
+    );
+    final cached = _contrastCache[cacheKey];
+    if (cached != null) {
+      return (cached.$1 ?? paintedFg, cached.$2 ?? paintedBg);
+    }
+
+    // A program's own neutral background, picked for the other theme, flips to
+    // this one. Not under reverse video: that is a highlight.
+    final flippedBackground = inverse
+        ? null
+        : flipPanel(paintedBg, _theme.background);
+    final effectiveBackground = flippedBackground ?? paintedBg;
+    final adjustedText = readable(
+      paintedFg,
+      effectiveBackground,
+      ratio: _minimumContrastRatio,
+    );
+
+    // Under reverse video the background slot carries the painted text colour
+    // (`paintedFg`), while the foreground slot (`paintedBg`, the painted
+    // background rect) stays untouched.
+    final result = (adjustedText, flippedBackground);
+    _contrastCache[cacheKey] = result;
+    return (adjustedText ?? paintedFg, flippedBackground ?? paintedBg);
+  }
+
   /// Paints only the cell background rectangles of [row] at [offset].
   void paintLineBackgrounds(
     Canvas canvas,
@@ -307,9 +413,14 @@ class TerminalPainter {
       if (width.isSpacer) continue;
 
       final attributes = row.attributes[x];
-      final resolvedBackground = attributes.inverse
-          ? (row.foregrounds[x] ?? defaultForeground ?? _theme.foreground)
-          : (row.backgrounds[x] ?? defaultBackground ?? _theme.background);
+      final (_, resolvedBackground) = _resolveCellColors(
+        text: row.cells[x],
+        foreground: row.foregrounds[x],
+        background: row.backgrounds[x],
+        defaultForeground: defaultForeground,
+        defaultBackground: defaultBackground,
+        inverse: attributes.inverse,
+      );
 
       paintCellBackground(
         canvas,
@@ -334,9 +445,14 @@ class TerminalPainter {
       if (width.isSpacer) continue;
 
       final attributes = row.attributes[x];
-      final resolvedForeground = attributes.inverse
-          ? (row.backgrounds[x] ?? defaultBackground ?? _theme.background)
-          : (row.foregrounds[x] ?? defaultForeground ?? _theme.foreground);
+      final (resolvedForeground, _) = _resolveCellColors(
+        text: row.cells[x],
+        foreground: row.foregrounds[x],
+        background: row.backgrounds[x],
+        defaultForeground: defaultForeground,
+        defaultBackground: defaultBackground,
+        inverse: attributes.inverse,
+      );
 
       paintCellForeground(
         canvas,
@@ -395,16 +511,14 @@ class TerminalPainter {
   }) {
     if (width.isSpacer) return;
 
-    var resolvedForeground =
-        foreground ?? defaultForeground ?? _theme.foreground;
-    var resolvedBackground =
-        background ?? defaultBackground ?? _theme.background;
-
-    if (attributes.inverse) {
-      final swapped = resolvedForeground;
-      resolvedForeground = resolvedBackground;
-      resolvedBackground = swapped;
-    }
+    final (resolvedForeground, resolvedBackground) = _resolveCellColors(
+      text: text,
+      foreground: foreground,
+      background: background,
+      defaultForeground: defaultForeground,
+      defaultBackground: defaultBackground,
+      inverse: attributes.inverse,
+    );
 
     paintCellBackground(
       canvas,
