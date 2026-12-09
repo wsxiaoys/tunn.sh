@@ -265,15 +265,16 @@ func (c *RelayClient) invalidate(rc *relayConn, err error) {
 // setup runs one connection-touching setup step (NewSession, Start,
 // OpenChannel) against the shared connection under relaySetupTimeout, so a
 // stalled connection fails fast instead of pinning the caller past its own
-// handshake deadline. A timeout drops the connection so the next call reaches
-// dial(); a connection-level error drops it too. A relay-level refusal passes
-// through with the connection kept.
+// handshake deadline. A setup-bound timeout retires the connection, so the next
+// call reaches dial() while any live stream sharing it keeps running; a
+// connection-level error drops it. A relay-level refusal passes through with the
+// connection kept.
 //
 // A step cut short by the CALLER's context ending is neither: it is an
 // abandoned request (the race moved on to another path, or `probeUpgrade` gave
 // up on a background probe), and the connection it is running on is shared with
 // the live fallback stream, so dropping it would close that stream out from
-// under the caller. Only the setup bound's own expiry drops.
+// under the caller. Only the setup bound's own expiry retires it, activeRefs-aware.
 func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() (T, error)) (T, error) {
 	// The caller already abandoned this request: do not start the step at all.
 	// Launching fn here would race it against ctx.Done and, losing that race,
@@ -312,7 +313,10 @@ func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() 
 		// that the connection stalled: keep the shared client (see this
 		// function's comment).
 		if ctx.Err() == nil && rc != nil && c != nil && c.cfg.Pool != nil {
-			c.cfg.Pool.drop(rc)
+			// Retire (activeRefs-aware), not drop: the connection is shared
+			// with the live fallback stream, so a slow setup step must not tear
+			// it down under a sibling. Matches the pooled watch path.
+			c.cfg.Pool.retire(rc)
 		}
 		var zero T
 		return zero, sctx.Err()

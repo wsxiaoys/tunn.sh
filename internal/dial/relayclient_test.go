@@ -612,8 +612,9 @@ func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
 // TestSetupAbandonedStepKeepsSharedConnection: a setup step (NewSession,
 // StdinPipe, …) cut short because the CALLER's context ended is an abandoned
 // request, not a stalled connection. The client is shared with the live stream,
-// so it must survive — the setup bound expiring is the other case and still
-// drops (TestRelayClientRebuildsDeadConn covers the connection-level one).
+// so it must survive — the setup bound expiring is the other case and retires
+// it (activeRefs-aware; see TestSetupTimeoutRetiresSharedConnection), while
+// TestRelayClientRebuildsDeadConn covers the connection-level drop.
 func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	t.Parallel()
 	pool := newTestPool(t)
@@ -643,6 +644,49 @@ func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	}
 	if pool.cached(c.key) != rc {
 		t.Fatal("an abandoned setup step dropped the shared connection")
+	}
+}
+
+// TestSetupTimeoutRetiresSharedConnection: when a setup step's OWN bound
+// expires while the caller's context is still live on a connection that also
+// carries an active long-lived stream (activeRefs > 0), setup must retire the
+// connection from the pool rather than hard-drop it — the shared stream keeps
+// running until its pin releases, while the next call dials a fresh connection.
+func TestSetupTimeoutRetiresSharedConnection(t *testing.T) {
+	t.Parallel()
+	pool := newTestPool(t)
+	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "gpu.tunn", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+	rc, err := c.connect(context.Background())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	// Pin a live long-lived stream sharing the pooled connection.
+	rc.acquire()
+	defer rc.release()
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	// No caller deadline: only the setup bound expires, so the shared
+	// connection must be retired, not hard-dropped.
+	_, err = setup(c, context.Background(), rc, func() (struct{}, error) {
+		<-release // still in flight when the setup bound expires
+		return struct{}{}, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("setup err = %v, want context.DeadlineExceeded", err)
+	}
+
+	rc.mu.Lock()
+	retired, refs, closed := rc.retired, rc.activeRefs, rc.closed
+	rc.mu.Unlock()
+	if !retired || refs != 1 || closed {
+		t.Fatalf("rc state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+	}
+	if pool.cached(c.key) == rc {
+		t.Fatal("setup timeout left the retired connection cached in the pool")
 	}
 }
 
