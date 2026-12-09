@@ -664,6 +664,10 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 			// out — is skipped instead of stalling the gather. Resolve only the
 			// primary: the secondary's DNS is never consulted.
 			probeSecondary = ""
+		case natCacheSplit:
+			// Keep probing both servers so a split-tunnel routing-rule change is
+			// noticed, while retaining the primary mapping and never treating
+			// the NAT as symmetric.
 		case natCacheHairpin:
 			// Same primary-only fast path as "cone", plus remember that this
 			// NAT does not hairpin so same-public-IPv4 WAN punches are skipped.
@@ -704,6 +708,8 @@ func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEnt
 	switch class {
 	case stun.NATCone:
 		cache.put(key, natCacheCone)
+	case stun.NATSplitExit:
+		cache.put(key, natCacheSplit)
 	case stun.NATSymmetric:
 		cache.put(key, natCacheSymmetric)
 	case stun.NATUDPBlocked, stun.NATStunTimeout:

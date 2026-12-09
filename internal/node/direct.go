@@ -216,8 +216,9 @@ type directLink struct {
 	ctrl           *proto.Conn // active control stream, for a live candidates refresh
 	pendingPublish bool        // srflx changed while ctrl was nil (e.g. during hello↔welcome)
 
-	punchMu   sync.Mutex
-	punchSeen map[string]chan struct{}
+	punchMu    sync.Mutex
+	punchSeen  map[string]chan struct{}
+	punchPrflx map[string]proto.Candidate // observed prflx source per punch token (bounded)
 
 	prefaceTimeout time.Duration
 	stun           StunConfig
@@ -256,6 +257,7 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		relays:         newRelayTable(relaySlotTTL, relayMaxPairs),
 		relayIdle:      relayIdleTimeout,
 		punchSeen:      map[string]chan struct{}{},
+		punchPrflx:     map[string]proto.Candidate{},
 		prefaceTimeout: directPrefaceTimeout,
 		stun:           sc,
 		closed:         make(chan struct{}),

@@ -88,9 +88,10 @@ type Result struct {
 	STUNServer    string      `json:"stun_server,omitempty"`
 	STUNSecondary string      `json:"stun_secondary,omitempty"`
 	STUNRTTMs     int64       `json:"stun_rtt_ms,omitempty"`
-	External      string      `json:"external,omitempty"`    // mapped IPv4 ip:port
-	ExternalV6    string      `json:"external_v6,omitempty"` // mapped IPv6 [ip]:port
-	Hairpin       *bool       `json:"hairpin,omitempty"`     // whether NAT hairpins UDP to own srflx
+	External      string      `json:"external,omitempty"`     // mapped IPv4 ip:port
+	ExternalAlt   string      `json:"external_alt,omitempty"` // alternate mapped IPv4 ip:port (split-exit)
+	ExternalV6    string      `json:"external_v6,omitempty"`  // mapped IPv6 [ip]:port
+	Hairpin       *bool       `json:"hairpin,omitempty"`      // whether NAT hairpins UDP to own srflx
 	Local         []Candidate `json:"local,omitempty"`
 	Relay         Relay       `json:"relay"`
 	CaptivePortal bool        `json:"captive_portal,omitempty"` // HTTP :80 /generate_204 intercepted
@@ -190,6 +191,9 @@ func classify(ctx context.Context, pc net.PacketConn, primary, secondary string,
 			r.Notes = append(r.Notes, "mapped address is not globally routable: "+r.External)
 		}
 		r.Hairpin = probeHairpin(ctx, pc, res.V4.Mapped)
+	}
+	if res.V4.Class == stun.NATSplitExit && res.V4.Mapped2.IsValid() && res.V4.Mapped2 != res.V4.Mapped {
+		r.ExternalAlt = res.V4.Mapped2.String()
 	}
 	if res.V6.IsValid() {
 		r.ExternalV6 = res.V6.String()
@@ -410,6 +414,9 @@ func (r Result) WriteHuman(w io.Writer) {
 	}
 	if r.External != "" {
 		fmt.Fprintf(w, "external     %s\n", r.External)
+	}
+	if r.ExternalAlt != "" {
+		fmt.Fprintf(w, "external alt %s\n", r.ExternalAlt)
 	}
 	if r.ExternalV6 != "" {
 		fmt.Fprintf(w, "external v6  %s\n", r.ExternalV6)

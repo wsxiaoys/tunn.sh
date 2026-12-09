@@ -15,18 +15,86 @@ import (
 	"tunn.sh/internal/stun"
 )
 
-// handleProbe answers a valid ping with a pong and signals the punch as seen
-// (so its spray can stop). A pong only signals. An invalid/expired token is
-// ignored, so the node never answers a scanner or a stale peer.
+// handleProbe answers a valid ping with a pong, records the observed source
+// address as a peer-reflexive (prflx) candidate at most once per token, and
+// signals the punch as seen (so any previous spray stops). On the first valid
+// ping for a token it also starts a single bounded spray to the learned prflx
+// address so the node's path reaches back to the caller's actual NAT mapping
+// even if the caller's advertised srflx came from a different (split-tunnel)
+// exit or the initial pong is lost. A pong only records/signals. An
+// invalid/expired token or oversized probe is ignored, so the node never
+// answers a scanner or a stale peer.
 func (d *directLink) handleProbe(b []byte, addr net.Addr) {
 	tok := proto.PunchToken(b)
 	if len(tok) == 0 || len(b) > punchProbeMax || (!d.tokens.valid(tok) && !d.relays.valid(tok) && !d.validLANToken(tok, addr)) {
 		return
 	}
+	prflx, learned := d.learnPrflx(tok, addr)
 	d.signalPunch(tok)
 	if proto.PunchKind(b) == proto.PunchKindPing {
 		_, _ = d.quicTr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+		if learned {
+			d.startSpray(tok, []proto.Candidate{prflx})
+		}
 	}
+}
+
+// learnPrflx records the observed source address of a valid-token probe as a
+// prflx candidate for tok, at most once per token and bounded by punchTokenMax.
+// It returns (cand, true) only when tok had no prflx recorded yet.
+func (d *directLink) learnPrflx(tok string, addr net.Addr) (proto.Candidate, bool) {
+	ap, ok := parseProbeAddr(addr)
+	if !ok {
+		return proto.Candidate{}, false
+	}
+	cand := proto.Candidate{Type: "prflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+	d.punchMu.Lock()
+	defer d.punchMu.Unlock()
+	if d.punchPrflx == nil {
+		d.punchPrflx = map[string]proto.Candidate{}
+	}
+	if _, exists := d.punchPrflx[tok]; exists {
+		return proto.Candidate{}, false
+	}
+	for k := range d.punchPrflx {
+		if (d.tokens == nil || !d.tokens.valid(k)) && (d.relays == nil || !d.relays.valid(k)) {
+			delete(d.punchPrflx, k)
+		}
+	}
+	if len(d.punchPrflx) >= punchTokenMax {
+		for k := range d.punchPrflx {
+			delete(d.punchPrflx, k)
+			break
+		}
+	}
+	d.punchPrflx[tok] = cand
+	return cand, true
+}
+
+// parseProbeAddr extracts a usable unicast IP:port from a received probe's
+// source address, unmapping IPv4-in-IPv6 addresses.
+func parseProbeAddr(addr net.Addr) (netip.AddrPort, bool) {
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	var ap netip.AddrPort
+	if ua, ok := addr.(*net.UDPAddr); ok && ua.IP != nil {
+		ip, ok := netip.AddrFromSlice(ua.IP)
+		if !ok || ua.Port <= 0 || ua.Port > 65535 {
+			return netip.AddrPort{}, false
+		}
+		ap = netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port))
+	} else {
+		parsed, err := netip.ParseAddrPort(addr.String())
+		if err != nil {
+			return netip.AddrPort{}, false
+		}
+		ap = netip.AddrPortFrom(parsed.Addr().Unmap(), parsed.Port())
+	}
+	if !ap.IsValid() || ap.Port() == 0 || ap.Addr().IsUnspecified() || ap.Addr().IsMulticast() {
+		return netip.AddrPort{}, false
+	}
+	return ap, true
 }
 
 // signalPunch wakes any spray waiting on tok, non-blocking.

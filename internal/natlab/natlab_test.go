@@ -64,6 +64,53 @@ func TestDetectNATSymmetric(t *testing.T) {
 	if res.Class != stun.NATSymmetric {
 		t.Fatalf("class = %q, want %q", res.Class, stun.NATSymmetric)
 	}
+	if !res.Mapped.IsValid() || !res.Mapped2.IsValid() {
+		t.Fatalf("mapped=%v mapped2=%v, want both valid", res.Mapped, res.Mapped2)
+	}
+	if res.Mapped.Addr() != res.Mapped2.Addr() || res.Mapped.Port() == res.Mapped2.Port() {
+		t.Fatalf("symmetric NAT should have same IP and different ports: %v vs %v", res.Mapped, res.Mapped2)
+	}
+}
+
+// TestDetectNATSplitExit models a dev machine behind a rule-based split-tunnel
+// VPN where one STUN server exits DIRECT and the other exits via a PROXY with a
+// different public IP. The classifier must report split-exit (not symmetric)
+// and DetectSymmetric must report symmetric == false so the srflx candidate is
+// retained.
+func TestDetectNATSplitExit(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(1)
+	primaryAP := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
+	secondaryAP := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
+	ep := w.AddSplit("split", natlab.Cone)
+	defer ep.Close()
+	ep.ProxyRoute(secondaryAP)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := stun.DetectNAT(ctx, ep, udpAddr(primaryAP), udpAddr(secondaryAP))
+	if err != nil {
+		t.Fatalf("DetectNAT: %v", err)
+	}
+	if res.Class != stun.NATSplitExit {
+		t.Fatalf("class = %q, want %q (mapped=%v mapped2=%v)", res.Class, stun.NATSplitExit, res.Mapped, res.Mapped2)
+	}
+	if !res.Mapped.IsValid() || res.Mapped != ep.PublicAddr() {
+		t.Fatalf("mapped = %v, want direct public addr %v", res.Mapped, ep.PublicAddr())
+	}
+	if !res.Mapped2.IsValid() || res.Mapped2.Addr() == res.Mapped.Addr() {
+		t.Fatalf("mapped2 = %v, want a distinct proxy external IP from %v", res.Mapped2, res.Mapped)
+	}
+	mapped, symmetric, err := stun.DetectSymmetric(ctx, ep, udpAddr(primaryAP), udpAddr(secondaryAP))
+	if err != nil {
+		t.Fatalf("DetectSymmetric: %v", err)
+	}
+	if symmetric {
+		t.Fatalf("DetectSymmetric reported symmetric=true for split-exit (mapped=%v)", mapped)
+	}
+	if mapped != ep.PublicAddr() {
+		t.Fatalf("DetectSymmetric mapped = %v, want %v", mapped, ep.PublicAddr())
+	}
 }
 
 // TestDetectNATStunTimeout drives the classifier against a STUN address with no
@@ -269,6 +316,62 @@ func TestIPv6DirectAndStatefulFirewall(t *testing.T) {
 	}
 	if got := readFrom(t, a); got != bV6 {
 		t.Fatalf("a saw source %v, want %v", got, bV6)
+	}
+}
+
+// TestSplitExitInboundAdmissionRoutesByDestination pins that inbound admission
+// on a split-exit endpoint checks the pinhole table of the NAT router owning
+// the datagram's DESTINATION external IP (not the sender's source IP): opening
+// a direct pinhole for peer P must not admit packets from P addressed to the
+// proxy external IP.
+func TestSplitExitInboundAdmissionRoutesByDestination(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(1)
+	e := w.AddSplit("e", natlab.Cone)
+	p := w.Add("p", natlab.Public)
+	defer e.Close()
+	defer p.Close()
+
+	stunSrv := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
+	e.ProxyRoute(stunSrv)
+
+	// Query the proxied STUN server to allocate and learn E's proxy external
+	// mapping (opens proxyNat's pinhole for stunSrv only, NOT for P).
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proxyAddr, err := stun.Bind(ctx, e, udpAddr(stunSrv))
+	if err != nil {
+		t.Fatalf("stun.Bind via proxy: %v", err)
+	}
+	directAddr := e.PublicAddr()
+	if proxyAddr.Addr() == directAddr.Addr() {
+		t.Fatalf("proxy external IP %v equals direct IP %v", proxyAddr, directAddr)
+	}
+
+	// E sends directly to P, opening E's DIRECT pinhole for P's mapping.
+	if _, err := e.WriteTo([]byte("hi-direct"), udpAddr(p.PublicAddr())); err != nil {
+		t.Fatalf("e write to p: %v", err)
+	}
+	if got := readFrom(t, p); got != directAddr {
+		t.Fatalf("p saw source %v, want direct mapping %v", got, directAddr)
+	}
+
+	// A datagram from P addressed to E's PROXY external IP must be dropped:
+	// proxyNat has no pinhole for P even though direct nat does.
+	if _, err := p.WriteTo([]byte("to-proxy"), udpAddr(proxyAddr)); err != nil {
+		t.Fatalf("p write to proxy addr: %v", err)
+	}
+	e.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, _, err := e.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("datagram from P to E's proxy external IP was admitted (err=%v); want drop", err)
+	}
+
+	// A datagram from P addressed to E's DIRECT external IP must be admitted.
+	if _, err := p.WriteTo([]byte("to-direct"), udpAddr(directAddr)); err != nil {
+		t.Fatalf("p write to direct addr: %v", err)
+	}
+	if got := readFrom(t, e); got != p.PublicAddr() {
+		t.Fatalf("e saw source %v, want %v", got, p.PublicAddr())
 	}
 }
 
