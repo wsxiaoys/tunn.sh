@@ -29,7 +29,6 @@ import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconn
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_folder_browser_view.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_switching_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
@@ -126,25 +125,27 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 1600));
 
-        // Before switching, only the reconnecting banner is shown and route
-        // chip shows Reconnecting (not stale Relay · 368ms).
-        expect(
-          resolveTerminalOverlayState(ctrl),
-          isA<TerminalOverlayReconnectingBanner>(),
-        );
-        expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        // Before switching, there is no floating banner over the terminal and
+        // the route chip shows Resuming (not stale Relay · 368ms).
+        expect(resolveTerminalOverlayState(ctrl), isA<TerminalOverlayLive>());
         expect(
           find.descendant(
             of: find.byType(TunnelRouteChip),
-            matching: find.text('Reconnecting'),
+            matching: find.text('Resuming'),
           ),
           findsOneWidget,
         );
+        expect(
+          find.descendant(
+            of: find.byType(TunnelRouteChip),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsNothing,
+        );
         expect(find.textContaining('368ms'), findsNothing);
 
-        // Start a tab switch while link is down: banner yields to the merged
-        // switching overlay so strictly 1 spinner is shown.
+        // Start a tab switch while link is down: switching overlay takes over
+        // with linkReconnecting copy.
         unawaited(ctrl.selectTab('t2'));
         await tester.pump();
 
@@ -156,9 +157,14 @@ void main() {
             TerminalSwitchBlocker.linkReconnecting,
           ),
         );
-        expect(find.byType(TerminalReconnectingNotice), findsNothing);
         expect(find.byType(TerminalSwitchingOverlay), findsOneWidget);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(TerminalSwitchingOverlay),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsOneWidget,
+        );
         expect(find.text('Reconnecting…'), findsOneWidget);
         expect(
           find.text('Will switch to dev@workstation-a: ~ once the link returns.'),
@@ -232,7 +238,7 @@ void main() {
     );
 
     testWidgets(
-      'suppresses background TerminalReconnectingNotice when Files sheet is open',
+      'Files sheet explains the link blocker when link is down',
       (tester) async {
         final theme = ThemeController(InMemoryThemePreferences());
         await theme.load();
@@ -268,16 +274,10 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 1600));
 
-        expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
-
         await tester.tap(find.byTooltip('Files'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
-        // Background banner yields to the modal sheet; only 1 spinner remains
-        // and the sheet explains the link blocker.
-        expect(find.byType(TerminalReconnectingNotice), findsNothing);
-        expect(find.byType(CircularProgressIndicator), findsOneWidget);
         expect(find.text('Waiting for link to reconnect…'), findsOneWidget);
       },
     );
@@ -386,7 +386,7 @@ void main() {
     );
 
     testWidgets(
-      'TerminalTabSelectorSheet renders only one banner when degraded and actionError coexist',
+      'TerminalTabSelectorSheet renders actionError banner without a degraded notice or Reconnect button',
       (tester) async {
         final session = ControllableAuxSession(
           failFetchState: true,
@@ -429,7 +429,7 @@ void main() {
         await tester.pump();
 
         expect(find.byKey(terminalTabActionErrorKey), findsOneWidget);
-        expect(find.byKey(terminalTabDegradedNoticeKey), findsNothing);
+        expect(find.text('Reconnect'), findsNothing);
       },
     );
 

@@ -22,7 +22,8 @@ import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.d
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:tunn_app/features/terminal/presentation/widgets/terminal_recovery_sheet.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:vt/vt.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
@@ -269,16 +270,11 @@ void main() {
         );
         expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
 
-        // Open sheet: degraded notice and both snapshot tabs render.
+        // Open sheet: both snapshot tabs render without a degraded banner.
         await tester.tap(tabButton);
         await tester.pumpAndSettle();
 
         expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
-        expect(find.byKey(terminalTabDegradedNoticeKey), findsOneWidget);
-        expect(
-          find.text('Control channel unavailable · showing room snapshot'),
-          findsOneWidget,
-        );
         expect(find.byKey(terminalTabRowKey('pane-1')), findsOneWidget);
         expect(find.byKey(terminalTabRowKey('pane-2')), findsOneWidget);
 
@@ -690,7 +686,7 @@ void main() {
     );
 
     testWidgets(
-      'TerminalReconnectingNotice renders when linkReconnecting is true even while ctrl is degraded',
+      'when linkDown is true, header shows Resuming and [N] badge stays normal (no double-yellow) even if ctrl is degraded',
       (tester) async {
         final previousWakelock = WakelockPlusPlatformInterface.instance;
         WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -746,11 +742,43 @@ void main() {
 
         expect(session.linkReconnecting, isTrue);
         expect(session.isCtrlDegraded, isTrue);
+        expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
         expect(
-          resolveTerminalOverlayState(session),
-          isA<TerminalOverlayReconnectingBanner>(),
+          find.descendant(
+            of: find.byType(TunnelRouteChip),
+            matching: find.text('Resuming'),
+          ),
+          findsOneWidget,
         );
-        expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
+
+        // No double-yellow: [N] badge keeps normal foreground color while
+        // linkDown == true.
+        final brightness = Theme.of(
+          tester.element(find.byType(TerminalPage)),
+        ).brightness;
+        final healthyColor = theme.palette.foregroundFor(brightness);
+        final badgeText = tester.widget<Text>(
+          find.descendant(
+            of: find.byType(TerminalTabBadge),
+            matching: find.text('2'),
+          ),
+        );
+        expect(badgeText.style?.color, healthyColor);
+        final badgeContainer = tester.widget<Container>(
+          find
+              .ancestor(
+                of: find.descendant(
+                  of: find.byType(TerminalTabBadge),
+                  matching: find.text('2'),
+                ),
+                matching: find.byType(Container),
+              )
+              .first,
+        );
+        expect(
+          (badgeContainer.decoration! as BoxDecoration).border!.top.color,
+          healthyColor,
+        );
       },
     );
 
@@ -1213,7 +1241,7 @@ void main() {
     );
 
     testWidgets(
-      'tab sheet degraded banner renders Reconnect button and tapping it pops the sheet and triggers session.reconnect()',
+      'tapping yellow [N] when linkDown is false and ctrl is degraded opens unified recovery sheet and Reconnect recovers session',
       (tester) async {
         final previousWakelock = WakelockPlusPlatformInterface.instance;
         WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -1258,7 +1286,8 @@ void main() {
 
         expect(connectCount, 1);
 
-        // Degrade ctrl -> open tab sheet -> degraded banner shows Reconnect.
+        // Degrade ctrl while link is healthy -> tapping [N] opens the unified
+        // recovery sheet in ctrlDegraded mode instead of the tab selector.
         first.state = null;
         session.refreshState();
         await tester.runAsync(
@@ -1271,9 +1300,18 @@ void main() {
         await tester.tap(find.byKey(terminalTabCountButtonKey));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
-        expect(find.byKey(terminalTabDegradedNoticeKey), findsOneWidget);
-        final reconnectButton = find.byKey(terminalTabDegradedReconnectKey);
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
+        expect(find.text('Control channel unavailable'), findsOneWidget);
+        expect(
+          find.text(
+            'The terminal is still live, but tab and status sync is retrying.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.byKey(terminalRecoveryDiagnosticsKey), findsNothing);
+
+        final reconnectButton = find.byKey(terminalRecoveryReconnectKey);
         expect(reconnectButton, findsOneWidget);
         expect(
           find.descendant(
@@ -1291,7 +1329,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(find.byKey(terminalRecoverySheetKey), findsNothing);
         expect(connectCount, 2);
         expect(first.alive, isFalse);
         expect(session.isConnected, isTrue);
@@ -1300,7 +1338,7 @@ void main() {
     );
 
     testWidgets(
-      'tab sheet actionError banner keeps Reconnect button accessible while ctrl is degraded',
+      'unified recovery sheet in ctrlDegraded mode auto-dismisses when ctrl recovers',
       (tester) async {
         final previousWakelock = WakelockPlusPlatformInterface.instance;
         WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -1316,14 +1354,10 @@ void main() {
             TerminalTab(id: 'pane-2', title: 'shell'),
           ],
         );
-        final first = _ControllableAuxSession(state: liveState);
-        final second = _ControllableAuxSession(state: liveState);
-        var connectCount = 0;
-        final repo = CountingTerminalRepository((_) {
-          connectCount += 1;
-          return connectCount == 1 ? first : second;
-        });
-        final workspace = TerminalWorkspaceController(repo);
+        final aux = _ControllableAuxSession(state: liveState);
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(aux),
+        );
         addTearDown(workspace.dispose);
         final session = workspace.open(buildHost('workstation-a'));
 
@@ -1346,8 +1380,8 @@ void main() {
         );
         await tester.pump();
 
-        // Degrade ctrl and open the tab sheet.
-        first.state = null;
+        // Degrade ctrl and tap [N] to open the recovery sheet.
+        aux.state = null;
         session.refreshState();
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
@@ -1357,30 +1391,18 @@ void main() {
 
         await tester.tap(find.byKey(terminalTabCountButtonKey));
         await tester.pumpAndSettle();
+        expect(find.byKey(terminalRecoverySheetKey), findsOneWidget);
 
-        // Closing a tab while ctrl is degraded fails and replaces the degraded
-        // banner with the red actionError banner, which must still expose
-        // Reconnect so the user does not lose the recovery action.
-        await tester.tap(find.byKey(terminalTabCloseKey('pane-2')));
+        // Control channel recovers -> sheet auto-dismisses cleanly.
+        aux.state = liveState;
+        session.refreshState();
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
-        await tester.pump();
-
-        expect(find.byKey(terminalTabActionErrorKey), findsOneWidget);
-        expect(find.byKey(terminalTabDegradedNoticeKey), findsNothing);
-        final reconnectButton = find.byKey(terminalTabDegradedReconnectKey);
-        expect(reconnectButton, findsOneWidget);
-
-        await tester.tap(reconnectButton);
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 40)),
-        );
         await tester.pumpAndSettle();
 
-        expect(find.byKey(terminalTabSelectorKey), findsNothing);
-        expect(connectCount, 2);
         expect(session.isCtrlDegraded, isFalse);
+        expect(find.byKey(terminalRecoverySheetKey), findsNothing);
       },
     );
 

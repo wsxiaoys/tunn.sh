@@ -15,6 +15,7 @@ class TerminalHeader extends StatelessWidget {
     required this.onBack,
     this.onOpenFiles,
     this.onOpenTabs,
+    this.onTapResuming,
     this.inputLineActive = false,
     this.onToggleKeyboardCompose,
     super.key,
@@ -33,6 +34,10 @@ class TerminalHeader extends StatelessWidget {
   /// while a muxer reports tabs, a horizontal swipe on the header switches to
   /// the previous / next tab. Null disables the swipe.
   final VoidCallback? onOpenTabs;
+
+  /// Opens the recovery sheet when the user taps the header's yellow `Resuming`
+  /// chip while the transport link is detached.
+  final VoidCallback? onTapResuming;
 
   /// Whether the Input line (soft-keyboard-free compose field) is active; the
   /// button is tinted with the accent while it is.
@@ -95,6 +100,7 @@ class TerminalHeader extends StatelessWidget {
                           route: route,
                           palette: palette,
                           brightness: brightness,
+                          onTap: route.linkDown ? onTapResuming : null,
                         ),
                       ],
                     ],
@@ -476,6 +482,7 @@ class TunnelRouteChip extends StatelessWidget {
     required this.route,
     required this.palette,
     required this.brightness,
+    this.onTap,
     super.key,
   });
 
@@ -483,10 +490,14 @@ class TunnelRouteChip extends StatelessWidget {
   final AppPalette palette;
   final Brightness brightness;
 
+  /// Tap handler invoked only while [route.linkDown] is true. Healthy route
+  /// chips (`Direct`, `Relay`, `Peer relay`) are never tappable.
+  final VoidCallback? onTap;
+
   @override
   Widget build(BuildContext context) {
-    final reconnecting = route.linkDown;
-    final color = reconnecting
+    final resuming = route.linkDown;
+    final color = resuming
         ? palette.warningFor(brightness)
         : switch (route.kind) {
             TunnelRouteKind.direct ||
@@ -494,8 +505,8 @@ class TunnelRouteChip extends StatelessWidget {
             TunnelRouteKind.peerRelay => palette.warningFor(brightness),
             _ => palette.mutedForegroundFor(brightness),
           };
-    final label = reconnecting ? 'Reconnecting' : tunnelRouteLabel(route);
-    return Container(
+    final label = resuming ? 'Resuming' : tunnelRouteLabel(route);
+    final pill = Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.14),
@@ -509,6 +520,20 @@ class TunnelRouteChip extends StatelessWidget {
           fontSize: 10.5,
           fontWeight: FontWeight.w600,
           height: 1.1,
+        ),
+      ),
+    );
+    if (!resuming || onTap == null) {
+      return pill;
+    }
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
+          child: pill,
         ),
       ),
     );

@@ -55,7 +55,9 @@ class TerminalTabBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final count = session.tabs.length;
-    final degraded = session.isCtrlDegraded || session.isUsingSnapshotTabs;
+    final linkDown = session.tunnelRoute?.linkDown ?? false;
+    final degraded =
+        !linkDown && (session.isCtrlDegraded || session.isUsingSnapshotTabs);
     final tint = degraded ? palette.warningFor(brightness) : foreground;
     final badge = Container(
       constraints: BoxConstraints(minWidth: minWidth),

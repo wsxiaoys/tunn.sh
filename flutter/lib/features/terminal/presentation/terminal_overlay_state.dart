@@ -23,14 +23,9 @@ sealed class TerminalOverlayState {
   const TerminalOverlayState();
 }
 
-/// Live terminal with no overlay or banner.
+/// Live terminal with no overlay.
 final class TerminalOverlayLive extends TerminalOverlayState {
   const TerminalOverlayLive();
-}
-
-/// Live terminal with the non-destructive top reconnecting banner.
-final class TerminalOverlayReconnectingBanner extends TerminalOverlayState {
-  const TerminalOverlayReconnectingBanner();
 }
 
 /// Full-bleed scrim covering the terminal while switching/opening a target tab.
@@ -69,10 +64,8 @@ final class TerminalOverlayDisconnected extends TerminalOverlayState {
 ///    keeps the overlay stable across the `connecting` phase so retries never
 ///    flash the dead buffer).
 /// 2. Full-surface tab switch (merges `linkReconnecting` or initial
-///    `connecting` into one causal overlay instead of stacking a second
-///    banner).
-/// 3. Non-destructive `linkReconnecting` banner when the live shell is visible.
-/// 4. Live terminal.
+///    `connecting` into one causal overlay).
+/// 3. Live terminal.
 TerminalOverlayState resolveTerminalOverlayState(
   TerminalSessionController session,
 ) {
@@ -100,10 +93,6 @@ TerminalOverlayState resolveTerminalOverlayState(
       previewTimestamp: session.switchingPreviewTimestamp,
       previewAlertState: session.switchingPreviewAlertState,
     );
-  }
-
-  if (session.linkReconnecting) {
-    return const TerminalOverlayReconnectingBanner();
   }
 
   return const TerminalOverlayLive();

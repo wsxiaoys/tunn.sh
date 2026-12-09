@@ -177,9 +177,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// while waiting for the target tab's redraw bytes on stdout.
   final Duration switchRedrawGrace;
 
-  /// Grace period before surfacing [linkReconnecting] (and the non-destructive
-  /// `TerminalReconnectingNotice`) after the resume link drops, so sub-second
-  /// foreground wake or roam reattaches stay visually seamless.
+  /// Grace period before surfacing [linkReconnecting] (dimmed header meta
+  /// row, files link-wait state, and tab-switch link blocker) after the resume
+  /// link drops, so sub-second foreground wake or roam reattaches stay visually
+  /// seamless.
   final Duration linkReconnectNoticeDelay;
 
   /// The session's files cache and prefetch coordinator. Created on first use
