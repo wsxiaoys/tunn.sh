@@ -3,6 +3,7 @@ package mesh
 import (
 	"maps"
 	"sync"
+	"time"
 
 	"tunn.sh/internal/proto"
 )
@@ -50,6 +51,8 @@ type nodeDirectory interface {
 	// agentCounts batch-reads the opt-in desensitized AgentCounts for keys in
 	// one round trip (MGET on Redis, in-memory map locally).
 	agentCounts(keys []string) map[string]proto.AgentCounts
+	// lastSeen returns when node key was last seen going offline, if known.
+	lastSeen(key string) (since time.Time, ok bool)
 }
 
 // localAgents is one node's latest sealed agent blob in the in-process directory.
@@ -66,12 +69,14 @@ type localDirectory struct {
 	mu        sync.Mutex
 	nodes     map[string]map[string]*Node // room → member key → node
 	agentsMap map[string]localAgents      // member key → latest agent snapshot
+	seenAt    map[string]time.Time        // member key → last clean disconnect time
 }
 
 func newLocalDirectory() *localDirectory {
 	return &localDirectory{
 		nodes:     map[string]map[string]*Node{},
 		agentsMap: map[string]localAgents{},
+		seenAt:    map[string]time.Time{},
 	}
 }
 
@@ -85,6 +90,7 @@ func (d *localDirectory) put(n *Node) *Node {
 	}
 	old := room[n.Key]
 	room[n.Key] = n
+	delete(d.seenAt, n.Key)
 	if old != nil {
 		delete(d.agentsMap, n.Key)
 	}
@@ -102,7 +108,15 @@ func (d *localDirectory) remove(n *Node) {
 		if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n {
 			delete(d.agentsMap, n.Key)
 		}
+		d.seenAt[n.Key] = time.Now()
 	}
+}
+
+func (d *localDirectory) lastSeen(key string) (time.Time, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	t, ok := d.seenAt[key]
+	return t, ok
 }
 
 func (d *localDirectory) get(roomID, key string) *Node {

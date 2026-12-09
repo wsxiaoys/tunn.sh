@@ -142,11 +142,11 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 		return t, nil
 	}
 	if m.peers == nil {
-		return nil, t.offline() // no inter-edge address: a node held elsewhere is offline
+		return nil, m.offline(t) // no inter-edge address: a node held elsewhere is offline
 	}
 	l, ok := m.nodes.holder(target.Key)
 	if !ok {
-		return nil, t.offline()
+		return nil, m.offline(t)
 	}
 	t.lease = &l
 	return t, nil
