@@ -51,6 +51,31 @@ const _kTheme = TerminalTheme(
 
 const _kStyle = TerminalStyle(fontSize: 14);
 
+/// Independent, hand-written oracle for the base typography.
+///
+/// Deliberately built from raw [TextStyle] values instead of
+/// [TerminalStyle.toTextStyle] so that a bug inside the builder cannot mask
+/// itself by producing a matching "expected" style.
+TextStyle _rawTextStyle({
+  required Color? color,
+  FontWeight weight = FontWeight.normal,
+  FontStyle fontStyle = FontStyle.normal,
+  TextDecoration decoration = TextDecoration.none,
+  Color? decorationColor,
+}) {
+  return TextStyle(
+    fontSize: _kStyle.fontSize,
+    height: _kStyle.height,
+    fontFamily: _kStyle.fontFamily,
+    fontFamilyFallback: _kStyle.fontFamilyFallback,
+    color: color,
+    fontWeight: weight,
+    fontStyle: fontStyle,
+    decoration: decoration,
+    decorationColor: decorationColor,
+  );
+}
+
 VtFrameRow _makeRow({
   required int viewportY,
   required List<String> cells,
@@ -447,23 +472,27 @@ void main() {
       // Invisible cell (col 5) still painted its background.
       expect(canvas.drawnRects[5].$2.toARGB32(), defaultBg.toARGB32());
 
-      final expectedDefaultStyle = _kStyle.toTextStyle(color: defaultFg);
-      final expectedStyledStyle = _kStyle.toTextStyle(
+      // Expected styles are raw literals, NOT `_kStyle.toTextStyle(...)`, so a
+      // bug inside the builder cannot make actual and expected agree.
+      final expectedDefaultStyle = _rawTextStyle(color: defaultFg);
+      final expectedStyledStyle = _rawTextStyle(
         color: defaultFg,
-        bold: true,
-        italic: true,
-        underline: true,
-        strikethrough: true,
+        weight: FontWeight.bold,
+        fontStyle: FontStyle.italic,
+        decoration: TextDecoration.combine(const [
+          TextDecoration.underline,
+          TextDecoration.lineThrough,
+        ]),
         decorationColor: ulColor,
       );
-      final expectedBoldStyle = _kStyle.toTextStyle(
+      final expectedBoldStyle = _rawTextStyle(
         color: defaultFg,
-        bold: true,
+        weight: FontWeight.bold,
       );
-      final expectedFaintStyle = _kStyle.toTextStyle(
+      final expectedFaintStyle = _rawTextStyle(
         color: defaultFg.withValues(alpha: 0.5),
       );
-      final expectedInverseStyle = _kStyle.toTextStyle(color: defaultBg);
+      final expectedInverseStyle = _rawTextStyle(color: defaultBg);
 
       print('default TextStyle: $expectedDefaultStyle');
       print('styled  TextStyle: $expectedStyledStyle');
@@ -573,4 +602,172 @@ void main() {
       painter.dispose();
     }
   });
+
+  test(
+    'toTextStyle maps each attribute flag to the raw TextStyle (independent oracle)',
+    () {
+      const style = _kStyle;
+      const fg = Color(0xFFABCDEF);
+      const ul = Color(0xFF00FF00);
+
+      // (flag args, expected raw TextStyle, human label)
+      final cases = <(String, TextStyle Function(), TextStyle)>[
+        (
+          'plain',
+          () => style.toTextStyle(color: fg),
+          _rawTextStyle(color: fg),
+        ),
+        (
+          'bold',
+          () => style.toTextStyle(color: fg, bold: true),
+          _rawTextStyle(color: fg, weight: FontWeight.bold),
+        ),
+        (
+          'italic',
+          () => style.toTextStyle(color: fg, italic: true),
+          _rawTextStyle(color: fg, fontStyle: FontStyle.italic),
+        ),
+        (
+          'underline-only',
+          () => style.toTextStyle(color: fg, underline: true),
+          _rawTextStyle(color: fg, decoration: TextDecoration.underline),
+        ),
+        (
+          'strikethrough-only',
+          () => style.toTextStyle(color: fg, strikethrough: true),
+          _rawTextStyle(color: fg, decoration: TextDecoration.lineThrough),
+        ),
+        (
+          'underline+strikethrough',
+          () => style.toTextStyle(
+            color: fg,
+            underline: true,
+            strikethrough: true,
+          ),
+          _rawTextStyle(
+            color: fg,
+            decoration: TextDecoration.combine(const [
+              TextDecoration.underline,
+              TextDecoration.lineThrough,
+            ]),
+          ),
+        ),
+        (
+          'underline with decorationColor',
+          () => style.toTextStyle(
+            color: fg,
+            underline: true,
+            decorationColor: ul,
+          ),
+          _rawTextStyle(
+            color: fg,
+            decoration: TextDecoration.underline,
+            decorationColor: ul,
+          ),
+        ),
+      ];
+
+      for (final (label, build, expected) in cases) {
+        final actual = build();
+        print('$label -> $actual');
+        // Whole-style equality against the raw literal...
+        expect(actual, expected, reason: '$label style mismatch');
+        // ...and explicit per-property asserts so a dropped attribute reports
+        // precisely which one regressed.
+        expect(actual.fontWeight, expected.fontWeight, reason: '$label weight');
+        expect(actual.fontStyle, expected.fontStyle, reason: '$label style');
+        expect(actual.decoration, expected.decoration, reason: '$label deco');
+        expect(
+          actual.decorationColor,
+          expected.decorationColor,
+          reason: '$label decoColor',
+        );
+        expect(actual.color, expected.color, reason: '$label color');
+      }
+
+      // decorationColor is carried only when a decoration needs it.
+      expect(style.toTextStyle(color: fg).decorationColor, isNull);
+      expect(
+        style.toTextStyle(color: fg, strikethrough: true).decorationColor,
+        isNull,
+      );
+      expect(
+        style.toTextStyle(color: fg, underline: true, decorationColor: ul)
+            .decorationColor,
+        ul,
+      );
+    },
+  );
+
+  test(
+    'painter drops underlineColor when cell is not underlined',
+    () async {
+      final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+      final recorder = PictureRecorder();
+      final canvas = _RecordingCanvas(Canvas(recorder));
+      try {
+        const defaultFg = Color(0xFFEEEEEE);
+        const defaultBg = Color(0xFF112233);
+        const ulColor = Color(0xFF00FF00);
+
+        final row = _makeRow(
+          viewportY: 0,
+          cells: const ['A'],
+          widths: const [CellWidth.narrow],
+          attributes: const [
+            VtCellAttributes(
+              strikethrough: true,
+              underlineColor: ulColor,
+            ),
+          ],
+        );
+        final frame = VtFrame(
+          cols: 1,
+          rows: 1,
+          widthPx: painter.cellSize.width,
+          heightPx: painter.cellSize.height,
+          viewportRows: [row],
+          cursor: null,
+          defaultForeground: defaultFg,
+          defaultBackground: defaultBg,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+        );
+
+        expect(painter.paint(canvas, frame), isTrue);
+        expect(canvas.drawnParagraphs.length, 1);
+
+        final expectedNoDecoColor = _buildParagraph(
+          'A',
+          _rawTextStyle(
+            color: defaultFg,
+            decoration: TextDecoration.lineThrough,
+          ),
+        );
+        final wrongWithDecoColor = _buildParagraph(
+          'A',
+          _rawTextStyle(
+            color: defaultFg,
+            decoration: TextDecoration.lineThrough,
+            decorationColor: ulColor,
+          ),
+        );
+        try {
+          final actual = await _rasterizeParagraph(canvas.drawnParagraphs[0].$1);
+          final expected = await _rasterizeParagraph(expectedNoDecoColor);
+          final wrong = await _rasterizeParagraph(wrongWithDecoColor);
+          expect(actual, expected);
+          expect(actual, isNot(wrong));
+        } finally {
+          expectedNoDecoColor.dispose();
+          wrongWithDecoColor.dispose();
+        }
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      } finally {
+        painter.dispose();
+      }
+    },
+  );
 }
