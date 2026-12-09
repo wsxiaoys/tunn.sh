@@ -202,6 +202,29 @@ func TestAlwaysKeepAliveVariants(t *testing.T) {
 	}
 }
 
+// KeepChildren=false (default) omits KillMode=process and AbandonProcessGroup;
+// KeepChildren=true emits both so user muxers and SSH child processes survive
+// service restarts.
+func TestKeepChildrenVariants(t *testing.T) {
+	t.Parallel()
+	base := nodeSpec()
+	if unit := RenderSystemd(base); strings.Contains(unit, "KillMode=process") {
+		t.Errorf("KeepChildren=false systemd unit unexpectedly contains KillMode=process:\n%s", unit)
+	}
+	if plist := RenderLaunchd(base); strings.Contains(plist, "AbandonProcessGroup") {
+		t.Errorf("KeepChildren=false launchd plist unexpectedly contains AbandonProcessGroup:\n%s", plist)
+	}
+
+	keep := nodeSpec()
+	keep.KeepChildren = true
+	if unit := RenderSystemd(keep); !strings.Contains(unit, "\nKillMode=process\n") {
+		t.Errorf("KeepChildren=true systemd unit missing KillMode=process:\n%s", unit)
+	}
+	if plist := RenderLaunchd(keep); !strings.Contains(plist, "  <key>AbandonProcessGroup</key><true/>\n") {
+		t.Errorf("KeepChildren=true launchd plist missing AbandonProcessGroup:\n%s", plist)
+	}
+}
+
 // XML metacharacters in an argument, an env key/value and the log path are
 // escaped, so a value can never break out of its element.
 func TestRenderLaunchdEscapesXML(t *testing.T) {

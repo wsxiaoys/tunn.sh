@@ -52,6 +52,12 @@ type Spec struct {
 	// which brings a crashed service back without relaunching one that exited
 	// cleanly on purpose.
 	AlwaysKeepAlive bool
+	// KeepChildren, when true, configures the supervisor to kill only the main
+	// service process on stop/restart (systemd KillMode=process, launchd
+	// AbandonProcessGroup=true) so user muxers (rex, tmux, zellij, hc) and
+	// background processes spawned via SSH survive node restarts. False by
+	// default so services like tunn-web retain full process-group teardown.
+	KeepChildren bool
 }
 
 // Options carries an install's injected side effects, plus the two policy

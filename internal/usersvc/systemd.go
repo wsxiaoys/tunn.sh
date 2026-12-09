@@ -31,6 +31,9 @@ func RenderSystemd(spec Spec) string {
 		restart = "always"
 	}
 	fmt.Fprintf(&b, "ExecStart=%s\nRestart=%s\nRestartSec=5\n", strings.Join(q, " "), restart)
+	if spec.KeepChildren {
+		b.WriteString("KillMode=process\n")
+	}
 	b.WriteString("\n[Install]\nWantedBy=default.target\n")
 	return b.String()
 }

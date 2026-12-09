@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"tunn.sh/internal/usersvc"
 )
 
 const (
@@ -72,22 +70,6 @@ var (
 	rexRunUserDir = func() string {
 		return fmt.Sprintf("/run/user/%d", os.Getuid())
 	}
-
-	// rexCanUseSystemdScope reports whether this Linux host has systemd-run
-	// and a reachable systemd --user manager, allowing `rex server start` to
-	// run in its own transient scope outside tunn.service's cgroup. Overridden
-	// in tests.
-	rexCanUseSystemdScope = func() bool {
-		if runtime.GOOS != "linux" {
-			return false
-		}
-		if _, err := exec.LookPath("systemd-run"); err != nil {
-			return false
-		}
-		return usersvc.SystemdReachable(func(name string, args ...string) ([]byte, error) {
-			return exec.Command(name, args...).CombinedOutput()
-		})
-	}
 )
 
 // rexSocketPath resolves the local rex server Unix socket:
@@ -133,10 +115,9 @@ func rexSocketPath() (string, error) {
 
 // rexEnsureSocket returns the local rex Unix socket path, starting the local
 // server once via `rex server start` when no socket exists yet and REX_SERVER
-// is unset. On Linux hosts with a reachable systemd --user manager, it wraps
-// the start in a transient systemd user scope so the rex server explicitly
-// escapes tunn.service's cgroup and survives tunn restarts while tunn.service
-// keeps default control-group teardown for its own children.
+// is unset. Node service restarts use KillMode=process (systemd) /
+// AbandonProcessGroup (launchd), so rex — whether cold-started by tunn or
+// restarted manually over SSH — survives node restarts.
 func rexEnsureSocket(ctx context.Context) (string, error) {
 	if sock, err := rexSocketPath(); err == nil {
 		return sock, nil
@@ -148,23 +129,10 @@ func rexEnsureSocket(ctx context.Context) (string, error) {
 	if sock, err := rexSocketPath(); err == nil {
 		return sock, nil
 	}
-	if err := rexStartServer(ctx); err != nil {
+	if err := runMuxer(ctx, "rex", "server", "start"); err != nil {
 		return "", err
 	}
 	return rexSocketPath()
-}
-
-func rexStartServer(ctx context.Context) error {
-	if rexCanUseSystemdScope() {
-		err := runMuxer(ctx, "systemd-run", "--user", "--scope", "--quiet", "--collect", "--description=rex server", "--", "rex", "server", "start")
-		if err == nil {
-			return nil
-		}
-		if _, serr := rexSocketPath(); serr == nil {
-			return nil
-		}
-	}
-	return runMuxer(ctx, "rex", "server", "start")
 }
 
 // parseRexSocketEnv decodes $REX_SERVER as an absolute path or a (possibly
