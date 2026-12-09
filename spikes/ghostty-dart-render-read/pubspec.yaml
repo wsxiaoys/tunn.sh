@@ -1,0 +1,13 @@
+name: ghostty_dart_render_read
+description: >-
+  Probe: drive our terminal renderer from ghostty_dart's RenderState read path
+  (visible-viewport frame read, incremental dirty rows, colours, cursor,
+  resize). Evidence for the `vt` package.
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: ^3.11.0
+
+dependencies:
+  ghostty_dart: ^0.1.1

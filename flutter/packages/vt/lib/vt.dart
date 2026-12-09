@@ -1,0 +1,12 @@
+/// tunn.sh terminal viewport package: drives our renderer from
+/// `ghostty_dart`'s `RenderState` read path.
+library;
+
+export 'package:ghostty_dart/ghostty_dart.dart'
+    show CellWidth, GridPoint, RenderCursor, RenderDirtyState, VtCursorStyle;
+
+export 'src/paragraph_cache.dart' show ParagraphCache;
+export 'src/terminal_painter.dart' show TerminalPainter;
+export 'src/terminal_text_style.dart' show TerminalStyle;
+export 'src/terminal_theme.dart' show TerminalTheme;
+export 'src/viewport_model.dart' show VtFrame, VtFrameRow, VtViewport;
