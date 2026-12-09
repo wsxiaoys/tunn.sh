@@ -46,6 +46,10 @@ const (
 	DirectRecoverRTTCeiling = 240 * time.Millisecond
 )
 
+// maxPortHops bounds how many fresh-source-port hops a single direct-path
+// lifetime may attempt before falling back to the relay downgrade.
+const maxPortHops = 2
+
 // DefaultDegradeBackoff is the retry schedule after a confirmed degradation
 // could not find an acceptable relay/peer-relay swap; the last entry repeats.
 var DefaultDegradeBackoff = []time.Duration{10 * time.Second, 20 * time.Second, 30 * time.Second}
@@ -57,6 +61,7 @@ const (
 	directHealthKicked
 	directHealthDowngraded
 	directHealthConfirmedNoSwap
+	directHealthHopped
 )
 
 type directDegradeInfo struct {
@@ -533,10 +538,48 @@ func (r *runner) handleDirectHealth(ctx context.Context, cl *resume.Client) dire
 	if !confirmed {
 		return directHealthOK
 	}
+	if r.tryPortHop(ctx, cl, info) {
+		return directHealthHopped
+	}
 	if r.probeDowngrade(ctx, cl, info) {
 		return directHealthDowngraded
 	}
 	return directHealthConfirmedNoSwap
+}
+
+// tryPortHop attempts a make-before-break source-port hop on a confirmed soft
+// degradation: it binds a fresh UDP socket (a new 5-tuple, escaping per-5-tuple
+// carrier QoS) and probes the direct path on it, promoting the new path only
+// when the hop yields a healthy direct RTT. Bounded to maxPortHops attempts per
+// direct-path lifetime; when the hop fails or is unhealthy the caller proceeds
+// to the existing relay downgrade unchanged.
+func (r *runner) tryPortHop(ctx context.Context, cl *resume.Client, info directDegradeInfo) bool {
+	if ctx.Err() != nil || r.currentTier() != pathDirect || !cl.Connected() {
+		return false
+	}
+	if r.portHops.Add(1) > maxPortHops {
+		r.dbg("degrade: source-port hop budget exhausted (%d)", maxPortHops)
+		return false
+	}
+	hopRTT, ok := r.tryActiveMigrateGate(ctx, func(probeRTT time.Duration) bool {
+		return healthyHopRTT(probeRTT, info)
+	})
+	if !ok {
+		r.dbg("degrade: source-port hop failed or unhealthy (probe=%s vs direct=%s loss=%v)", hopRTT, info.rtt, info.lossDegraded)
+		return false
+	}
+	r.dbg("degrade: hopped direct to a fresh source port (probe=%s vs direct=%s loss=%v)", hopRTT, info.rtt, info.lossDegraded)
+	return true
+}
+
+// healthyHopRTT reports whether a fresh-source-port hop's 1-RTT path probe is
+// healthy enough to keep the session direct: a real, non-zero RTT below the
+// direct-degrade threshold, and no worse than the degraded link it replaces.
+func healthyHopRTT(probeRTT time.Duration, info directDegradeInfo) bool {
+	if probeRTT <= 0 || probeRTT >= DirectDegradeRTTThreshold {
+		return false
+	}
+	return info.rtt <= 0 || probeRTT <= info.rtt
 }
 
 func (r *runner) probeDowngrade(ctx context.Context, cl *resume.Client, info directDegradeInfo) bool {

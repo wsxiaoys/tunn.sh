@@ -317,6 +317,9 @@ type runner struct {
 	// when the session is on relay/peer-relay or detached).
 	activeDirectMu sync.Mutex
 	activeDirect   *quicPipe
+	// portHops counts source-port hops attempted on the current direct-path
+	// lifetime, bounding the degrade-time hop before the relay downgrade.
+	portHops atomic.Int32
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
