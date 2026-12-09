@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"tunn.sh/internal/proto"
@@ -53,6 +54,40 @@ func TestHealthzRegion(t *testing.T) {
 		}
 		if got := w.Header().Get(proto.RegionHeader); got != region {
 			t.Errorf("region %q: %s = %q, want %q", region, proto.RegionHeader, got, region)
+		}
+	}
+}
+
+// TestHealthzDraining: /healthz answers 200 with the region header while
+// healthy, then switches to 503 without the region header once Draining turns
+// true on the same handler.
+func TestHealthzDraining(t *testing.T) {
+	t.Parallel()
+	for _, region := range []string{"", "sin"} {
+		var draining atomic.Bool
+		h := New(Config{
+			EdgeRegion: region,
+			Draining:   func() bool { return draining.Load() },
+		}).Handler()
+
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w.Code != http.StatusOK || w.Body.String() != "ok\n" {
+			t.Fatalf("region %q before drain: %d %q", region, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get(proto.RegionHeader); got != region {
+			t.Errorf("region %q before drain: %s = %q, want %q", region, proto.RegionHeader, got, region)
+		}
+
+		draining.Store(true)
+
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("region %q while draining: code = %d, want %d (body %q)", region, w.Code, http.StatusServiceUnavailable, w.Body.String())
+		}
+		if got := w.Header().Get(proto.RegionHeader); got != "" {
+			t.Errorf("region %q while draining: %s = %q, want empty", region, proto.RegionHeader, got)
 		}
 	}
 }

@@ -2,8 +2,10 @@ package server
 
 import (
 	"net"
+	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 )
@@ -131,5 +133,87 @@ func TestServerShutdownStopsBackground(t *testing.T) {
 				return mr.PubSubNumSub("tunn:events")["tunn:events"] == 0
 			})
 		})
+	}
+}
+
+// TestDrainMarksDraining verifies that Drain sets the server's draining flag.
+func TestDrainMarksDraining(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(Config{
+		Addr:        "127.0.0.1:0",
+		RoomsDir:    dir,
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		Public:      "tunn.sh",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if s.draining.Load() {
+		t.Fatal("draining = true before Drain, want false")
+	}
+	s.Drain()
+	if !s.draining.Load() {
+		t.Fatal("draining = false after Drain, want true")
+	}
+}
+
+// TestDrainHealthzStaysReachable verifies that the first two steps of drain
+// (setting draining and calling stopAccepting) leave the HTTP listener up so a
+// real GET /healthz against the same listener observes 503 rather than a
+// refused connection.
+func TestDrainHealthzStaysReachable(t *testing.T) {
+	// Hold the listener here and hand it to the server, rather than closing a
+	// probe listener and letting ListenAndServe re-bind the port: between the
+	// two a concurrent test could take it.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	webAddr := ln.Addr().String()
+
+	dir := t.TempDir()
+	s, err := New(Config{
+		Addr:        "127.0.0.1:0",
+		RoomsDir:    dir,
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		Public:      "tunn.sh",
+		WebAddr:     webAddr,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	go func() { _ = s.Web.Serve(ln) }()
+
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	healthURL := "http://" + webAddr + "/healthz"
+	deadline := time.Now().Add(2 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(healthURL)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("GET %s never returned 200 within 2s", healthURL)
+	}
+
+	s.draining.Store(true)
+	s.stopAccepting()
+
+	resp, err := client.Get(healthURL)
+	if err != nil {
+		t.Fatalf("GET %s while draining failed: %v", healthURL, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET %s while draining: status = %d, want %d", healthURL, resp.StatusCode, http.StatusServiceUnavailable)
 	}
 }

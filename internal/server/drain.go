@@ -20,20 +20,23 @@ const (
 	drainPoll = 50 * time.Millisecond
 )
 
-// Drain is the edge's graceful shutdown on SIGTERM. It stops accepting new
-// work (the SSH, web and inter-edge listeners close; live connections stay
-// up), waits up to drainTimeout for this edge's live streams to end
-// (Mesh.LiveStreams: on the nodes it holds, and the caller streams it splices
-// out to nodes held elsewhere), then closes what remains: the node tunnels,
-// whose normal close removes their leases so the nodes reconnect to another
-// edge, and the streams on them. With no live stream it returns at once.
-// Authorization keeps running throughout: a caller revoked while draining
-// is still closed.
+// Drain is the edge's graceful shutdown on SIGTERM. It immediately marks the
+// edge as draining so GET /healthz answers 503 and the load balancer stops
+// routing new connections to it, stops accepting new work on the SSH,
+// inter-edge and STUN listeners (live connections stay up, and the HTTP
+// listener stays up to answer /healthz), waits up to drainTimeout for this
+// edge's live streams to end (Mesh.LiveStreams: on the nodes it holds, and the
+// caller streams it splices out to nodes held elsewhere), then closes what
+// remains: the HTTP listener, the node tunnels (whose normal close removes
+// their leases so the nodes reconnect to another edge), and the streams on
+// them. With no live stream it returns at once. Authorization keeps running
+// throughout: a caller revoked while draining is still closed.
 func (s *Server) Drain() {
 	s.drain(drainTimeout)
 }
 
 func (s *Server) drain(timeout time.Duration) {
+	s.draining.Store(true)
 	start := time.Now()
 	s.stopAccepting()
 	live := s.Mesh.LiveStreams()
@@ -71,18 +74,21 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// stopAccepting closes the listeners only. An already canceled context makes
-// Shutdown close the listeners and return without waiting: neither server
-// closes its active connections there (the relay's WebSockets are hijacked,
-// so http.Server does not track them at all).
+// stopAccepting closes the SSH relay listener, the inter-edge listener and
+// the STUN socket, without closing active SSH connections (an already canceled
+// context makes SSH.Shutdown close the listener and return without waiting).
+//
+// The tunn.sh HTTP listener (s.Web) is deliberately left up during the drain
+// window so it can keep answering GET /healthz with 503: if it were closed at
+// drain start, the load balancer's health check would see a refused connection
+// and the "report draining" signal would never exist. Its active (hijacked)
+// connections are not tracked by http.Server anyway, and closeAll() closes the
+// listener at the end of the drain (and immediately in Close()).
 func (s *Server) stopAccepting() {
 	now, cancel := context.WithCancel(context.Background())
 	cancel()
 	if s.SSH != nil {
 		_ = s.SSH.Shutdown(now)
-	}
-	if s.Web != nil {
-		_ = s.Web.Shutdown(now)
 	}
 	if s.InterEdge != nil {
 		_ = s.InterEdge.Close()

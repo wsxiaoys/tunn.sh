@@ -23,6 +23,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"text/tabwriter"
 	"time"
 
@@ -113,6 +114,7 @@ type Server struct {
 	meshStop  func()
 	sweepStop func()
 	stopOnce  sync.Once
+	draining  atomic.Bool // set by Drain, read by the HTTP /healthz handler
 
 	clients *clientSet
 	callers *callerSessions // the live ssh -J sessions this edge granted
@@ -334,7 +336,8 @@ func New(cfg Config) (*Server, error) {
 		}
 		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
-			SSHAddr: net.JoinHostPort("127.0.0.1", port), AppUpstream: appUpstream})
+			SSHAddr: net.JoinHostPort("127.0.0.1", port), AppUpstream: appUpstream,
+			Draining: s.draining.Load})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}
 	// The optional STUN server for the direct (rung 2) path. It binds here, at

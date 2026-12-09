@@ -57,7 +57,11 @@ type Config struct {
 	// serves /app, /app/*, /pair, and the Universal Links / App Links
 	// /.well-known files on siteHost. Nil disables those routes (404).
 	AppUpstream *url.URL
-	Log         *slog.Logger
+	// Draining, when non-nil, reports whether the edge is shutting down; while
+	// it returns true GET /healthz answers 503 so the platform's load balancer
+	// stops routing new connections to a draining instance. Nil = never draining.
+	Draining func() bool
+	Log      *slog.Logger
 }
 
 // Server is the relay's HTTP handler.
@@ -82,6 +86,10 @@ func (s *Server) log() *slog.Logger {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if s.cfg.Draining != nil && s.cfg.Draining() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
 		if s.cfg.EdgeRegion != "" {
 			w.Header().Set(proto.RegionHeader, s.cfg.EdgeRegion)
 		}

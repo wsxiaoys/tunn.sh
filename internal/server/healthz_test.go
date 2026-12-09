@@ -39,3 +39,41 @@ func TestHealthzRegionWiring(t *testing.T) {
 		}
 	}
 }
+
+// TestHealthzDrainingWiring: Server.draining is wired into the relay's
+// /healthz handler, flipping the same handler from 200 to 503.
+func TestHealthzDrainingWiring(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	s, err := New(Config{
+		Addr:        "127.0.0.1:0",
+		HostKeyPath: filepath.Join(dir, "host_ed25519"),
+		RoomsDir:    dir,
+		WebAddr:     "127.0.0.1:0",
+		EdgeRegion:  "sin",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if s.Web == nil {
+		t.Fatal("WebAddr set but no web server")
+	}
+
+	w := httptest.NewRecorder()
+	s.Web.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "ok\n" {
+		t.Fatalf("before drain: %d %q", w.Code, w.Body.String())
+	}
+
+	s.draining.Store(true)
+
+	w = httptest.NewRecorder()
+	s.Web.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("while draining: code = %d, want %d (body %q)", w.Code, http.StatusServiceUnavailable, w.Body.String())
+	}
+	if got := w.Header().Get(proto.RegionHeader); got != "" {
+		t.Errorf("while draining: %s = %q, want empty", proto.RegionHeader, got)
+	}
+}
