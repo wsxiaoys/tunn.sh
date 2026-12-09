@@ -974,11 +974,12 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
 
     final cell = _painter.cellSize;
+    final intraScrollY = box.intraScrollY;
     final localRect = Rect.fromLTRB(
       minCol * cell.width,
-      minRow * cell.height,
+      minRow * cell.height - intraScrollY,
       (maxCol + 1) * cell.width,
-      (maxRow + 1) * cell.height,
+      (maxRow + 1) * cell.height - intraScrollY,
     );
     return box.localToGlobal(localRect.topLeft) & localRect.size;
   }
@@ -1594,9 +1595,14 @@ class _VtViewportRenderBox extends RenderBox {
       return null;
     }
     final intraScrollY = _intraScrollY(_painter.cellSize.height);
+    final lockedOverflow =
+        _lockMainBufferHeight &&
+        !_isUsingAltBuffer &&
+        hasSize &&
+        size.height < _frame.rows * _painter.cellSize.height;
     final recorder = PictureRecorder();
     final canvas = Canvas(recorder, Offset.zero & size);
-    if (intraScrollY > 0) {
+    if (intraScrollY > 0 || lockedOverflow) {
       canvas.clipRect(Offset.zero & size);
       canvas.translate(0.0, -intraScrollY);
     }
@@ -1858,6 +1864,8 @@ class _VtViewportRenderBox extends RenderBox {
     if (!_lockMainBufferHeight ||
         _isUsingAltBuffer ||
         lineHeight <= 0 ||
+        !hasSize ||
+        size.height >= _terminal.rows * lineHeight ||
         !_offset.hasPixels) {
       return 0.0;
     }
@@ -1885,7 +1893,12 @@ class _VtViewportRenderBox extends RenderBox {
       canvas.restore();
       return;
     }
-    if (intraScrollY > 0) {
+    final lockedOverflow =
+        _lockMainBufferHeight &&
+        !_isUsingAltBuffer &&
+        hasSize &&
+        size.height < _frame.rows * _painter.cellSize.height;
+    if (intraScrollY > 0 || lockedOverflow) {
       final canvas = context.canvas;
       canvas.save();
       canvas.clipRect(offset & size);

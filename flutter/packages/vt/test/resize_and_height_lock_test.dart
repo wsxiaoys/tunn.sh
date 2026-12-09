@@ -3,6 +3,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vt/vt.dart';
@@ -25,31 +26,102 @@ Widget _buildApp({
   Size size = const Size(400, 300),
   bool lockMainBufferHeight = false,
   GlobalKey<VtTerminalViewState>? viewKey,
+  GlobalKey? repaintBoundaryKey,
+  Size? repaintBoundarySize,
   ScrollController? scrollController,
   Listenable? repaint,
 }) {
+  Widget child = SizedBox(
+    width: size.width,
+    height: size.height,
+    child: VtTerminalView(
+      terminal,
+      key: viewKey,
+      scrollController: scrollController,
+      readOnly: true,
+      lockMainBufferHeight: lockMainBufferHeight,
+      repaint: repaint,
+      onResize: onResize,
+    ),
+  );
+  if (repaintBoundarySize != null) {
+    child = SizedBox(
+      width: repaintBoundarySize.width,
+      height: repaintBoundarySize.height,
+      child: ColoredBox(
+        color: const Color(0xFF000000),
+        child: Align(alignment: Alignment.topLeft, child: child),
+      ),
+    );
+  }
+  if (repaintBoundaryKey != null) {
+    child = RepaintBoundary(key: repaintBoundaryKey, child: child);
+  }
   return WidgetsApp(
     color: const Color(0xFF000000),
     builder: (context, _) => MediaQuery(
       data: MediaQuery.of(context).copyWith(devicePixelRatio: devicePixelRatio),
-      child: Align(
-        alignment: Alignment.topLeft,
-        child: SizedBox(
-          width: size.width,
-          height: size.height,
-          child: VtTerminalView(
-            terminal,
-            key: viewKey,
-            scrollController: scrollController,
-            readOnly: true,
-            lockMainBufferHeight: lockMainBufferHeight,
-            repaint: repaint,
-            onResize: onResize,
-          ),
-        ),
-      ),
+      child: Align(alignment: Alignment.topLeft, child: child),
     ),
   );
+}
+
+Future<({int width, int height, Uint8List rgba})> _captureBoundaryRgba(
+  WidgetTester tester,
+  GlobalKey boundaryKey,
+) async {
+  final boundary =
+      boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+  final result = await tester.runAsync(() async {
+    final image = await boundary.toImage();
+    try {
+      final byteData = await image.toByteData();
+      return (
+        width: image.width,
+        height: image.height,
+        rgba: byteData!.buffer.asUint8List(),
+      );
+    } finally {
+      image.dispose();
+    }
+  });
+  return result!;
+}
+
+({int litCells, int maxLitCol}) _measureLitCellsInBand({
+  required ({int width, int height, Uint8List rgba}) image,
+  required Size cellSize,
+  required int cols,
+  required int yStart,
+  required int yEnd,
+}) {
+  var litCells = 0;
+  var maxLitCol = -1;
+  final clampedYStart = yStart.clamp(0, image.height);
+  final clampedYEnd = yEnd.clamp(0, image.height);
+
+  for (var col = 0; col < cols; col++) {
+    final xStart = (col * cellSize.width).floor().clamp(0, image.width);
+    final xEnd = ((col + 1) * cellSize.width).ceil().clamp(0, image.width);
+    var cellLit = false;
+    for (var y = clampedYStart; y < clampedYEnd && !cellLit; y++) {
+      for (var x = xStart; x < xEnd; x++) {
+        final i = (y * image.width + x) * 4;
+        final r = image.rgba[i];
+        final g = image.rgba[i + 1];
+        final b = image.rgba[i + 2];
+        if (r > 0x80 || g > 0x80 || b > 0x80) {
+          cellLit = true;
+          break;
+        }
+      }
+    }
+    if (cellLit) {
+      litCells++;
+      maxLitCol = col;
+    }
+  }
+  return (litCells: litCells, maxLitCol: maxLitCol);
 }
 
 String _viewportRowText(VtTerminal terminal, int row) {
@@ -275,6 +347,7 @@ void main() {
       final resizes = <_ResizeEvent>[];
       final terminal = VtTerminal(cols: 80, rows: 24);
       final viewKey = GlobalKey<VtTerminalViewState>();
+      final boundaryKey = GlobalKey();
       final scrollController = ScrollController();
       final sizeNotifier = ValueNotifier<Size>(initialSize);
       final repaint = ValueNotifier<int>(0);
@@ -294,6 +367,7 @@ void main() {
             size: size,
             lockMainBufferHeight: true,
             viewKey: viewKey,
+            repaintBoundaryKey: boundaryKey,
             scrollController: scrollController,
             repaint: repaint,
             onResize: (c, r, pw, ph) => resizes.add((
@@ -332,38 +406,68 @@ void main() {
       final maxExtent = scrollController.position.maxScrollExtent;
       expect(maxExtent, greaterThan(0));
 
+      final cellSize = viewKey.currentState!.cellSize;
+      final bottomBandStart = (shrunkSize.height - cellSize.height).floor();
+      final bottomBandEnd = shrunkSize.height.floor();
+
       // Scroll to the top of the scrollback / viewport first (offset 0) so we
-      // verify that pre-scroll tapping the bottom strip maps to an upper row.
+      // verify that pre-scroll tapping the bottom strip maps to an upper row
+      // and the rendered bottom band shows only a short `line-NN` row.
       scrollController.jumpTo(0);
       await tester.pump();
       final preScrollCell = viewKey.currentState!.localPositionToCell(
         Offset(1, shrunkSize.height - 1),
       );
       final preScrollText = _viewportRowText(terminal, preScrollCell.y);
+      final preScrollImg = await _captureBoundaryRgba(tester, boundaryKey);
+      final preScrollBand = _measureLitCellsInBand(
+        image: preScrollImg,
+        cellSize: cellSize,
+        cols: terminal.cols,
+        yStart: bottomBandStart,
+        yEnd: bottomBandEnd,
+      );
       print(
         'pre-scroll (pixels=${scrollController.position.pixels}): '
         'bottom-strip tap -> cell=(${preScrollCell.x}, ${preScrollCell.y}) '
-        'rowText="$preScrollText"',
+        'rowText="$preScrollText" '
+        'paintedBottomBand=(litCells=${preScrollBand.litCells}, '
+        'maxLitCol=${preScrollBand.maxLitCol})',
       );
       expect(preScrollCell.y, lessThan(promptRow));
       expect(preScrollText, isNot(bottomPrompt));
+      expect(preScrollBand.litCells, lessThanOrEqualTo(10));
+      expect(preScrollBand.maxLitCol, lessThan(15));
 
       // Now jump to maxScrollExtent: the intra-viewport scroll must shift the
-      // locked frame so the bottom prompt row is reachable in the bottom strip.
+      // locked frame so the bottom prompt row is reachable in the bottom strip
+      // AND painted into the bottom band of the shrunk box.
       scrollController.jumpTo(maxExtent);
       await tester.pump();
       final postScrollCell = viewKey.currentState!.localPositionToCell(
         Offset(1, shrunkSize.height - 1),
       );
       final postScrollText = _viewportRowText(terminal, postScrollCell.y);
+      final postScrollImg = await _captureBoundaryRgba(tester, boundaryKey);
+      final postScrollBand = _measureLitCellsInBand(
+        image: postScrollImg,
+        cellSize: cellSize,
+        cols: terminal.cols,
+        yStart: bottomBandStart,
+        yEnd: bottomBandEnd,
+      );
       print(
         'post-scroll (pixels=${scrollController.position.pixels}, '
         'maxScrollExtent=$maxExtent, promptRow=$promptRow): '
         'bottom-strip tap -> cell=(${postScrollCell.x}, ${postScrollCell.y}) '
-        'rowText="$postScrollText"',
+        'rowText="$postScrollText" '
+        'paintedBottomBand=(litCells=${postScrollBand.litCells}, '
+        'maxLitCol=${postScrollBand.maxLitCol})',
       );
       expect(postScrollCell.y, promptRow);
       expect(postScrollText, bottomPrompt);
+      expect(postScrollBand.litCells, greaterThanOrEqualTo(20));
+      expect(postScrollBand.maxLitCol, greaterThanOrEqualTo(22));
 
       // Control case: with lockMainBufferHeight: false, height-only shrink
       // still resizes terminal.rows as before.
@@ -398,6 +502,99 @@ void main() {
       await tester.pump();
       expect(unlockedResizes.length, 2);
       expect(unlockedTerm.rows, lessThan(unlockedInitialRows));
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight clips overflow below shrunk viewport when intraScrollY is zero',
+    (tester) async {
+      const parentSize = Size(400, 300);
+      const shrunkSize = Size(400, 120);
+
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final boundaryKey = GlobalKey();
+      final scrollController = ScrollController();
+      final sizeNotifier = ValueNotifier<Size>(parentSize);
+      final repaint = ValueNotifier<int>(0);
+      addTearDown(() {
+        scrollController.dispose();
+        sizeNotifier.dispose();
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<Size>(
+          valueListenable: sizeNotifier,
+          builder: (_, size, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: size,
+            lockMainBufferHeight: true,
+            repaintBoundaryKey: boundaryKey,
+            repaintBoundarySize: parentSize,
+            scrollController: scrollController,
+            repaint: repaint,
+            onResize: (_, _, _, _) {},
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final lockedRows = terminal.rows;
+      for (var i = 0; i < lockedRows + 12; i++) {
+        _write(terminal, 'line-${i.toString().padLeft(2, '0')}\r\n');
+      }
+      _write(terminal, 'PROMPT> ready-at-bottom');
+      repaint.value++;
+      await tester.pump();
+
+      // Shrink the locked child to 120px inside the 300px parent and jump to
+      // offset 0 so intraScrollY == 0 while the locked frame overflows.
+      sizeNotifier.value = shrunkSize;
+      await tester.pump();
+      expect(terminal.rows, lockedRows);
+
+      scrollController.jumpTo(0);
+      await tester.pump();
+
+      final img = await _captureBoundaryRgba(tester, boundaryKey);
+      expect(img.width, parentSize.width.toInt());
+      expect(img.height, parentSize.height.toInt());
+
+      var inkInside = 0;
+      for (var y = 0; y < shrunkSize.height.toInt(); y++) {
+        for (var x = 0; x < img.width; x++) {
+          final i = (y * img.width + x) * 4;
+          if (img.rgba[i] > 0x80 ||
+              img.rgba[i + 1] > 0x80 ||
+              img.rgba[i + 2] > 0x80) {
+            inkInside++;
+          }
+        }
+      }
+      expect(inkInside, greaterThan(0));
+
+      var nonBlackBelow = 0;
+      var maxOverflowY = -1;
+      for (var y = shrunkSize.height.toInt(); y < img.height; y++) {
+        for (var x = 0; x < img.width; x++) {
+          final i = (y * img.width + x) * 4;
+          if (img.rgba[i] != 0 ||
+              img.rgba[i + 1] != 0 ||
+              img.rgba[i + 2] != 0) {
+            nonBlackBelow++;
+            maxOverflowY = y;
+          }
+        }
+      }
+      print(
+        'clip check (shrunkHeight=${shrunkSize.height.toInt()}, '
+        'parentHeight=${img.height}): '
+        'inkInside=$inkInside nonBlackBelow=$nonBlackBelow '
+        'maxOverflowY=$maxOverflowY',
+      );
+      expect(nonBlackBelow, 0);
     },
   );
 
