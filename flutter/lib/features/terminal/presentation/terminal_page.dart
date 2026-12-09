@@ -481,6 +481,7 @@ class _TerminalPageState extends State<TerminalPage>
     _draftBinder.deleteCurrentImmediately(
       TerminalComposeDraftBinder.scopeKeyOf(session),
     );
+    _snapTerminalToBottom();
     // Send the line, then deliver Enter as a SEPARATE write a short moment
     // later. Some remote TUIs (e.g. Claude Code and other Ink/readline apps)
     // classify a single terminal read that contains a long line ending in CR
@@ -498,6 +499,7 @@ class _TerminalPageState extends State<TerminalPage>
     _draftBinder.deleteCurrentImmediately(
       TerminalComposeDraftBinder.scopeKeyOf(session),
     );
+    _snapTerminalToBottom();
     // Insert without Enter: raw text, no trailing CR, so it can be completed
     // before submitting (Web mobile's button).
     session.sendText(text);
