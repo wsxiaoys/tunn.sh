@@ -74,7 +74,8 @@ func errSurfaceConfig(t *testing.T, tr RelayTransport) Config {
 		PeerCachePath: filepath.Join(dir, "peers.json"),
 		Stdin:         strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond, WanWindow: 50 * time.Millisecond,
-		RelayTransport: tr,
+		ColdStartBackoff: []time.Duration{5 * time.Millisecond, 5 * time.Millisecond},
+		RelayTransport:   tr,
 		newSocket: func() (net.PacketConn, error) {
 			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		},

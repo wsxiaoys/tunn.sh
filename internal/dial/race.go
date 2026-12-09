@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -159,7 +158,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 		if rerr := run.relayFailure(); rerr != nil {
 			return nil, rerr
 		}
-		return nil, fmt.Errorf("tunn.sh: no path to %s (no candidate answered and the relay failed)", r.cfg.Target)
+		return nil, &noPathError{target: r.cfg.Target}
 	case <-ctx.Done():
 		run.abortLosers(nil)
 		return nil, ctx.Err()
