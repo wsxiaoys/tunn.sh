@@ -284,6 +284,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
   static const _bottomEpsilon = 0.5;
   static const _doubleTapInterval = Duration(milliseconds: 500);
   static const _doubleTapDistance = 24.0;
+  static const _autoScrollInterval = Duration(milliseconds: 16);
 
   final _scrollableKey = GlobalKey<ScrollableState>();
   final _viewportKey = GlobalKey();
@@ -302,6 +303,8 @@ class VtTerminalViewState extends State<VtTerminalView> {
   bool _syncingScrollOffset = false;
   bool _selectionClearedByTapDown = false;
   bool _longPressActive = false;
+  Offset? _longPressLocalPosition;
+  Timer? _autoScrollTimer;
   bool _renderHoldActive = false;
   void Function(bool held)? _previousOnRenderHold;
   void Function(bool held)? _installedOnRenderHold;
@@ -437,6 +440,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
       _detachRenderHoldCallback(oldWidget.terminal);
       _attachRenderHoldCallback(widget.terminal);
       _stickToBottom = true;
+      _longPressActive = false;
+      _longPressLocalPosition = null;
+      _stopAutoScroll();
       _selectionGesture.dispose();
       _selectionGesture = SelectionGesture(
         widget.terminal,
@@ -478,6 +484,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
   @override
   void dispose() {
+    _stopAutoScroll();
     _hideSelectionToolbar();
     _detachRenderHoldCallback(widget.terminal);
     widget.scrollToBottomSignal?.removeListener(_handleScrollToBottomSignal);
@@ -781,7 +788,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
     final point = cell.toGridPoint();
     final pos = _surfacePos(details.localPosition);
 
+    _stopAutoScroll();
     _longPressActive = true;
+    _longPressLocalPosition = details.localPosition;
     _hideSelectionToolbar();
     _selectionGesture.reset();
     _selectionGesture.press(point, position: pos, time: Duration.zero);
@@ -797,9 +806,35 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
   void _handleLongPressMoveUpdate(LongPressMoveUpdateDetails details) {
     if (!_longPressActive) return;
+    _longPressLocalPosition = details.localPosition;
+    _applyLongPressDrag(details.localPosition);
+    _updateAutoScroll();
+  }
+
+  void _handleLongPressEnd(LongPressEndDetails details) {
+    if (!_longPressActive) return;
+    _longPressActive = false;
+    _longPressLocalPosition = null;
+    _stopAutoScroll();
     final cell = localPositionToCell(details.localPosition);
+    _selectionGesture.release(cell.toGridPoint());
+    if (hasSelection) {
+      _showSelectionToolbar();
+    }
+  }
+
+  void _handleLongPressCancel() {
+    _stopAutoScroll();
+    _longPressLocalPosition = null;
+    if (!_longPressActive) return;
+    _longPressActive = false;
+    _selectionGesture.reset();
+  }
+
+  void _applyLongPressDrag(Offset localPosition) {
+    final cell = localPositionToCell(localPosition);
     final point = cell.toGridPoint();
-    final pos = _surfacePos(details.localPosition);
+    final pos = _surfacePos(localPosition);
     final sel = _selectionGesture.drag(
       point,
       geometry: _selectionGeometry(),
@@ -812,20 +847,72 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
   }
 
-  void _handleLongPressEnd(LongPressEndDetails details) {
-    if (!_longPressActive) return;
-    _longPressActive = false;
-    final cell = localPositionToCell(details.localPosition);
-    _selectionGesture.release(cell.toGridPoint());
-    if (hasSelection) {
-      _showSelectionToolbar();
+  void _updateAutoScroll() {
+    if (_autoScrollStep() == 0) {
+      _stopAutoScroll();
+      return;
     }
+    _autoScrollTimer ??= Timer.periodic(
+      _autoScrollInterval,
+      (_) => _onAutoScrollTick(),
+    );
   }
 
-  void _handleLongPressCancel() {
-    if (!_longPressActive) return;
-    _longPressActive = false;
-    _selectionGesture.reset();
+  void _stopAutoScroll() {
+    _autoScrollTimer?.cancel();
+    _autoScrollTimer = null;
+  }
+
+  void _onAutoScrollTick() {
+    if (!mounted || !_longPressActive) {
+      _stopAutoScroll();
+      return;
+    }
+    final position = _scrollableKey.currentState?.position;
+    final localPosition = _longPressLocalPosition;
+    final step = _autoScrollStep();
+    if (position == null ||
+        !position.hasPixels ||
+        !position.hasContentDimensions ||
+        localPosition == null ||
+        step == 0) {
+      _stopAutoScroll();
+      return;
+    }
+    final target = (position.pixels + step).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if (target == position.pixels) {
+      _stopAutoScroll();
+      return;
+    }
+    position.jumpTo(target);
+    _applyLongPressDrag(localPosition);
+  }
+
+  double _autoScrollStep() {
+    final local = _longPressLocalPosition;
+    final box = _renderBox;
+    if (local == null || box == null || !box.hasSize) {
+      return 0;
+    }
+    final lineHeight = _painter.cellSize.height;
+    final threshold = lineHeight * 2;
+    final height = box.size.height;
+    if (threshold <= 0 || height <= threshold) {
+      return 0;
+    }
+    if (local.dy < threshold) {
+      final intensity = ((threshold - local.dy) / threshold).clamp(0.0, 1.0);
+      return -lineHeight * (0.5 + 0.5 * intensity);
+    }
+    if (local.dy > height - threshold) {
+      final intensity =
+          ((local.dy - (height - threshold)) / threshold).clamp(0.0, 1.0);
+      return lineHeight * (0.5 + 0.5 * intensity);
+    }
+    return 0;
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
@@ -1106,6 +1193,12 @@ class VtTerminalViewState extends State<VtTerminalView> {
       onLongPressMoveUpdate: _handleLongPressMoveUpdate,
       onLongPressEnd: _handleLongPressEnd,
       onLongPressCancel: _handleLongPressCancel,
+      child: child,
+    );
+
+    child = Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerCancel: (_) => _handleLongPressCancel(),
       child: child,
     );
 
