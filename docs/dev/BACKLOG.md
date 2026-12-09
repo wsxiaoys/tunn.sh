@@ -39,6 +39,16 @@ probe (#704)):
   `p2 + Δ` is nearly free for linear NAT444/CGNAT allocators (distinct from
   256-port birthday probing). *Trigger:* telemetry showing frequent
   symmetric-caller → cone-node fallback to relay.
+- **mDNS LAN peer discovery (offline / zero-relay local direct)**: when the
+  central relay is unreachable or the LAN has no internet (flights, air-gapped
+  labs, relay outages), cold-start dials without a warm `peercache` currently
+  cannot discover local peers. Following `iroh`'s `swarm-discovery` mDNS model
+  (`224.0.0.251:5353` / `ff02::fb:5353`), let nodes advertise a room-derived
+  hashed token + local QUIC `IP:Port` (avoiding plaintext room/node-name
+  leakage on public Wi-Fi) with adaptive rate control, while clients default to
+  passive listen mode (`advertise=false`) to save mobile battery and preserve
+  privacy. *Trigger:* offline/LAN-only usage demand or resilience against
+  central-relay outages.
 - **Captive portal + NAT hairpinning detection**: add a plaintext HTTP `:80`
   `GET /generate_204` handler to `internal/edgehttp` echoing a challenge header
   (`X-Tunn-Challenge` → `X-Tunn-Response`, exempt from `:80 → :443` force-HTTPS
