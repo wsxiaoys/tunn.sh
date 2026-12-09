@@ -944,6 +944,36 @@ void main() {
       },
     );
 
+    testWidgets(
+      'requestSnapToBottom resets dismissed blocked keypad on the same blocked tab',
+      (tester) async {
+        usePhoneViewport(tester);
+        final session = TrackableTerminalSession();
+        final controller = _BlockedController(
+          session: session,
+          status: blockedStatus,
+        );
+        addTearDown(controller.dispose);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+        // Dismiss the blocked keypad via "Standard keys".
+        await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+
+        // Re-entering the same blocked tab via alert/push triggers
+        // requestSnapToBottom(), which re-opens the blocked keypad.
+        controller.requestSnapToBottom();
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+      },
+    );
+
     for (final viewport in const [Size(390, 844), Size(320, 568)]) {
       testWidgets(
         'renders without layout overflow at ${viewport.width.toInt()}x${viewport.height.toInt()}',

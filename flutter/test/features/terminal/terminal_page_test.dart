@@ -7,6 +7,7 @@ import 'package:tunn_app/core/platform/external_url_opener.dart';
 import 'package:tunn_app/core/theme/terminal_appearance.dart';
 import 'package:tunn_app/core/theme/theme_controller.dart';
 import 'package:tunn_app/features/sftp/domain/sftp_entry.dart';
+import 'package:tunn_app/features/terminal/domain/term_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
@@ -623,6 +624,116 @@ void main() {
       expect(session.sent, isEmpty);
       final field = tester.widget<TextField>(find.byType(TextField));
       expect(field.controller!.text, "cat '/home/u/my notes.md' ");
+    },
+  );
+
+  testWidgets(
+    'transitioning a focused Direct-mode tab to blocked unfocuses the terminal to show the blocked keypad, and Show keyboard keeps focus across TermState polls',
+    (tester) async {
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+      final session = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'agent',
+              active: true,
+              status: AgentStatus(state: AgentState.working),
+            ),
+          ],
+        ),
+      );
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      final controller = workspace.open(buildHost('blocked-direct'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Switch to Direct mode and focus the terminal (simulating soft keyboard).
+      await tester.tap(find.byTooltip('Hide input line'));
+      await tester.pump();
+      final terminalFocusNode = tester
+          .widget<TerminalView>(find.byType(TerminalView))
+          .focusNode!;
+      void syncKeyboardInsets() {
+        tester.view.viewInsets = terminalFocusNode.hasFocus
+            ? const FakeViewPadding(bottom: 300)
+            : FakeViewPadding.zero;
+      }
+
+      terminalFocusNode.addListener(syncKeyboardInsets);
+      addTearDown(() {
+        terminalFocusNode.removeListener(syncKeyboardInsets);
+        tester.view.resetViewInsets();
+      });
+
+      terminalFocusNode.requestFocus();
+      await tester.pump();
+      expect(terminalFocusNode.hasFocus, isTrue);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+
+      // Transition the active tab from working -> blocked.
+      session.state = const TermState(
+        muxer: 'herdr',
+        tabs: [
+          TerminalTab(
+            id: 'pane-1',
+            title: 'agent',
+            active: true,
+            status: AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              msg: 'Allow command?',
+            ),
+          ),
+        ],
+      );
+      controller.refreshState();
+      await tester.pumpAndSettle();
+
+      expect(terminalFocusNode.hasFocus, isFalse);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+      // User explicitly taps "Show keyboard" while blocked -> regains focus.
+      await tester.tap(find.byKey(keyboardBarShowKeyboardKey));
+      await tester.pumpAndSettle();
+      expect(terminalFocusNode.hasFocus, isTrue);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+
+      // Subsequent TermState poll while still blocked must NOT dismiss focus.
+      session.state = const TermState(
+        muxer: 'herdr',
+        tabs: [
+          TerminalTab(
+            id: 'pane-1',
+            title: 'agent (still waiting)',
+            active: true,
+            status: AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+              msg: 'Allow command?',
+            ),
+          ),
+        ],
+      );
+      controller.refreshState();
+      await tester.pumpAndSettle();
+
+      expect(terminalFocusNode.hasFocus, isTrue);
     },
   );
 }
