@@ -42,6 +42,9 @@ func (r *runner) run(ctx context.Context) error {
 	// run (TUNN_RESUME=false forces the legacy raw pipe). A punch failure is not a
 	// resume-capable peer, so it keeps the exact previous behavior.
 	r.resumeMode = p.resume && env.Bool("TUNN_RESUME", true)
+	if p.token != "" {
+		r.token = p.token
+	}
 	if p.hostPub != nil {
 		// The direct dial carries the token and the hello flags in the QUIC
 		// handshake (rung 3) when the node supports it, so the TLS config must
@@ -243,10 +246,94 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		}
 	}
 
-	// Start ssh (ControlMaster + punch stream).
-	pch, err := r.transport.StartPunch(ctx)
-	if err != nil {
-		return peer{}, err
+	// Start passive mDNS LAN discovery independently of the relay so a dead or
+	// unreachable relay never blocks local direct discovery.
+	var mdnsCh <-chan mdnsResult
+	var mdnsCancel context.CancelFunc
+	if allowEarly {
+		var mdnsCtx context.Context
+		mdnsCtx, mdnsCancel = context.WithCancel(ctx)
+		defer mdnsCancel()
+		mdnsCh = r.startMDNSDiscovery(mdnsCtx)
+	}
+
+	// Start ssh (ControlMaster + punch stream). When mDNS discovery is active,
+	// run StartPunch concurrently so a hanging dead relay never stalls a LAN
+	// discovery win.
+	var pch RelayPunch
+	var err error
+	if mdnsCh != nil {
+		type startRes struct {
+			pch RelayPunch
+			err error
+		}
+		pctx, pcancel := context.WithCancel(ctx)
+		sch := make(chan startRes, 1)
+		go func() {
+			p, e := r.transport.StartPunch(pctx)
+			sch <- startRes{pch: p, err: e}
+		}()
+		select {
+		case mr := <-mdnsCh:
+			mdnsCh = nil
+			if mr.win != nil {
+				pcancel()
+				go func() {
+					if sr := <-sch; sr.pch != nil {
+						_ = sr.pch.Close()
+					}
+				}()
+				r.earlyW = mr.win
+				return mr.peer, nil
+			}
+			// mDNS finished without a winner; wait for StartPunch.
+			sr := <-sch
+			pcancel()
+			pch, err = sr.pch, sr.err
+		case sr := <-sch:
+			pcancel()
+			pch, err = sr.pch, sr.err
+		case <-ctx.Done():
+			pcancel()
+			mdnsCancel()
+			go drainMDNSResult(mdnsCh)
+			return peer{}, ctx.Err()
+		}
+		if err != nil {
+			if definitiveRefusal(err) || mdnsCh == nil {
+				mdnsCancel()
+				go drainMDNSResult(mdnsCh)
+				return peer{}, err
+			}
+			// Relay failed (possibly offline): give mDNS discovery its bounded
+			// window to find the peer on the LAN.
+			t := time.NewTimer(r.mdnsTimeout())
+			defer t.Stop()
+			select {
+			case mr := <-mdnsCh:
+				mdnsCh = nil
+				if mr.win != nil {
+					r.earlyW = mr.win
+					return mr.peer, nil
+				}
+				if len(mr.peer.cands) > 0 {
+					return mr.peer, nil
+				}
+			case <-t.C:
+				mdnsCancel()
+				go drainMDNSResult(mdnsCh)
+			case <-ctx.Done():
+				mdnsCancel()
+				go drainMDNSResult(mdnsCh)
+				return peer{}, ctx.Err()
+			}
+			return peer{}, err
+		}
+	} else {
+		pch, err = r.transport.StartPunch(ctx)
+		if err != nil {
+			return peer{}, err
+		}
 	}
 	nat := <-natCh
 	srflx, srflx6, symmetric := nat.srflx, nat.srflx6, nat.symmetric
@@ -326,11 +413,12 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 			cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 		}
 	}
-	if hit || warmCh != nil {
+	if hit || warmCh != nil || mdnsCh != nil {
 		// Race the relay's PunchResp against whichever early path is running:
-		// the cold early-punch (earlyCh, when a cached candidate is dialable)
-		// and/or the warm ticket-only dial (warmCh, when the head start above
-		// did not already settle it). A nil channel never fires in the select.
+		// the cold early-punch (earlyCh, when a cached candidate is dialable),
+		// the warm ticket-only dial (warmCh, when the head start above did not
+		// already settle it), and/or passive mDNS LAN discovery (mdnsCh). A nil
+		// channel never fires in the select.
 	race:
 		for {
 			select {
@@ -343,6 +431,10 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 				// the winner to run() and let the punch finish in the
 				// background to refresh the cache.
 				r.earlyW = w
+				if mdnsCancel != nil {
+					mdnsCancel()
+				}
+				go drainMDNSResult(mdnsCh)
 				go refresh()
 				return cached, nil
 			case w := <-warmCh:
@@ -352,8 +444,22 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 				}
 				// The warm ticket-only dial won before the relay answered.
 				r.earlyW = w
+				if mdnsCancel != nil {
+					mdnsCancel()
+				}
+				go drainMDNSResult(mdnsCh)
 				go refresh()
 				return warmPeer, nil
+			case mr := <-mdnsCh:
+				mdnsCh = nil
+				if mr.win == nil {
+					continue
+				}
+				r.earlyW = mr.win
+				go drainEarlyWinner(earlyCh)
+				go drainEarlyWinner(warmCh)
+				go refresh()
+				return mr.peer, nil
 			case res = <-ech:
 				// The relay answered. Prefer an early winner that landed at
 				// the same instant (it already consumed the node's token) over
@@ -365,6 +471,10 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 					if w != nil {
 						foldResp()
 						r.earlyW = w
+						if mdnsCancel != nil {
+							mdnsCancel()
+						}
+						go drainMDNSResult(mdnsCh)
 						_ = pch.Close()
 						return cached, nil
 					}
@@ -373,13 +483,59 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 					if w != nil {
 						foldResp()
 						r.earlyW = w
+						if mdnsCancel != nil {
+							mdnsCancel()
+						}
+						go drainMDNSResult(mdnsCh)
 						_ = pch.Close()
 						return warmPeer, nil
 					}
+				case mr := <-mdnsCh:
+					mdnsCh = nil
+					if mr.win != nil {
+						foldResp()
+						r.earlyW = mr.win
+						go drainEarlyWinner(earlyCh)
+						go drainEarlyWinner(warmCh)
+						_ = pch.Close()
+						return mr.peer, nil
+					}
 				default:
+				}
+				// If the relay failed (not a definitive refusal) and mDNS is
+				// still listening, give mDNS its bounded window to discover
+				// the peer on the LAN before giving up.
+				if mdnsCh != nil && res.err != nil && !definitiveRefusal(res.err) {
+					t := time.NewTimer(r.mdnsTimeout())
+					select {
+					case mr := <-mdnsCh:
+						t.Stop()
+						mdnsCh = nil
+						if mr.win != nil {
+							r.earlyW = mr.win
+							go drainEarlyWinner(earlyCh)
+							go drainEarlyWinner(warmCh)
+							_ = pch.Close()
+							return mr.peer, nil
+						}
+						if len(mr.peer.cands) > 0 {
+							go drainEarlyWinner(earlyCh)
+							go drainEarlyWinner(warmCh)
+							_ = pch.Close()
+							return mr.peer, nil
+						}
+					case <-t.C:
+						t.Stop()
+					case <-ctx.Done():
+						t.Stop()
+					}
+				}
+				if mdnsCancel != nil {
+					mdnsCancel()
 				}
 				go drainEarlyWinner(earlyCh)
 				go drainEarlyWinner(warmCh)
+				go drainMDNSResult(mdnsCh)
 				break race
 			}
 		}

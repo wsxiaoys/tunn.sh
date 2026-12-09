@@ -50,6 +50,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/proto"
 )
 
@@ -221,6 +222,14 @@ type Config struct {
 	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.
 	RelayTransport RelayTransport
 
+	// Room optionally names the room for passive mDNS LAN discovery when the
+	// relay is unreachable (fallback: TUNN_ROOM env, then $StateDir/daemon.json).
+	Room string
+
+	// MDNSTimeout bounds how long mDNS LAN discovery waits after a fast relay
+	// failure (0 = defaultMDNSTimeout).
+	MDNSTimeout time.Duration
+
 	// OnRoute is called whenever the session's live path is set or changes: the
 	// initial race winner, a resume reattach, and a background path upgrade. It
 	// must not block (it runs on the race/upgrade goroutine).
@@ -248,15 +257,17 @@ type Config struct {
 	Probe <-chan struct{}
 
 	// Test seams. Nil in production, where Run wires the real implementations.
-	newSocket    func() (net.PacketConn, error)
-	learnPeer    func(ctx context.Context) (peer, error)
-	startRelayFn func(ctx context.Context, ch chan<- *winner)
-	hasPublicV6  func() bool
-	signal       *signalClient
+	newSocket      func() (net.PacketConn, error)
+	learnPeer      func(ctx context.Context) (peer, error)
+	startRelayFn   func(ctx context.Context, ch chan<- *winner)
+	hasPublicV6    func() bool
+	signal         *signalClient
+	mdnsTransports []mdns.Transport
 }
 
-// peer is what the caller learned about the node over the relay: its direct
-// candidates, its pinned host key, and whether WAN punching is worth trying.
+// peer is what the caller learned about the node over the relay (or mDNS on the
+// LAN): its direct candidates, its pinned host key, whether WAN punching is
+// worth trying, and an optional off-relay LAN admission token.
 type peer struct {
 	cands   []proto.Candidate
 	hostPub ed25519.PublicKey
@@ -265,6 +276,9 @@ type peer struct {
 	// StreamSSH and direct-QUIC legs, so the caller may hold its session in a
 	// resume.Client and survive a transport drop.
 	resume bool
+	// token, when non-empty, overrides r.token for direct dials (used by
+	// off-relay mDNS LAN discovery to carry mdns.LANAuthToken(room)).
+	token string
 }
 
 // duplex is one live path: a byte stream to the node's inner sshd with a
