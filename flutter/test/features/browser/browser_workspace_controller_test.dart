@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/core/app_failure.dart';
 import 'package:tunn_app/core/storage/local_kv_store.dart';
@@ -103,6 +105,30 @@ void main() {
       await controller.updateProxyEndpoint(testSocksEndpoint);
 
       expect(factory.drivers.single.proxyUpdates, isEmpty);
+    });
+
+    test('updateProxyEndpoint survives a tab closed while it awaits', () async {
+      final controller = build();
+      await controller.ensureProxy();
+      final first = controller.newTab();
+      controller.newTab();
+      final gate = Completer<void>();
+      factory.drivers[0].proxyGate = gate.future;
+
+      const rebound = TunnSocksEndpoint(
+        addr: '127.0.0.1:60000',
+        user: 'abcd',
+        password: 'ef01',
+      );
+      final pending = controller.updateProxyEndpoint(rebound);
+      await pumpEventQueue();
+      await controller.closeTab(first.id);
+      gate.complete();
+
+      await expectLater(pending, completes);
+      expect(factory.drivers[1].proxyUpdates, const <(String, int, String, String)>[
+        ('127.0.0.1', 60000, 'abcd', 'ef01'),
+      ]);
     });
   });
 
