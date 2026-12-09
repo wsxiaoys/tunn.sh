@@ -13,8 +13,10 @@ class AttachResetPreambleDetector {
   bool _csiHasIntermediate = false;
   int _inspectedUnits = 0;
   bool _done = false;
+  int _markerEnd = -1;
 
   bool get isDone => _done;
+  int get resetMarkerEnd => _markerEnd;
 
   void reset() {
     _state = _PreambleState.ground;
@@ -22,6 +24,7 @@ class AttachResetPreambleDetector {
     _csiHasIntermediate = false;
     _inspectedUnits = 0;
     _done = false;
+    _markerEnd = -1;
   }
 
   bool inspect(String chunk) {
@@ -47,6 +50,7 @@ class AttachResetPreambleDetector {
           }
         case _PreambleState.sawEsc:
           if (_handleEscNext(code)) {
+            _markerEnd = i + 1;
             return true;
           }
         case _PreambleState.escIntermediate:
@@ -78,6 +82,7 @@ class AttachResetPreambleDetector {
                 !hasIntermediate &&
                 (params == '2' || params == '3')) {
               _done = true;
+              _markerEnd = i + 1;
               return true;
             }
           } else if (code == 0x1b) {
@@ -108,6 +113,7 @@ class AttachResetPreambleDetector {
             // Abort the unterminated OSC and process `code` as the next byte
             // after ESC (matching VT500 / EscapeParser._consumeOsc).
             if (_handleEscNext(code)) {
+              _markerEnd = i + 1;
               return true;
             }
           }

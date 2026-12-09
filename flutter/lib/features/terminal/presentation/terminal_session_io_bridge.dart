@@ -320,7 +320,7 @@ class TerminalSessionIoBridge {
   }
 
   void handleStdout(String chunk) {
-    final filtered = _outputFilter.process(chunk);
+    var filtered = _outputFilter.process(chunk);
     if (filtered.isEmpty) {
       return;
     }
@@ -335,23 +335,30 @@ class TerminalSessionIoBridge {
         final shouldReset = _attachPreambleDetector.inspect(filtered);
         if (shouldReset) {
           final wroteEarlierChunk = _wrotePreambleChunk;
+          final markerEnd = _attachPreambleDetector.resetMarkerEnd;
           disarmSilentReconnectReset();
           if (wroteEarlierChunk) {
             // An earlier control-only chunk of this preamble was already fed
             // to `terminal.write` (e.g. `?1049h` or `?2004h` before a split
-            // `\x1b[2J`). Preserve modes/alt-screen from that chunk and clear
-            // stale pre-reconnect scrollback/primary buffer; the incoming
-            // `CSI 2 J` / `ESC c` clears the active viewport.
-            if (!terminal.isDisposed) {
-              if (terminal.activeScreen == TerminalScreen.alternate) {
-                terminal.write(
-                  Uint8List.fromList(
-                    utf8.encode('\x1b[?47l\x1b[2J\x1b[3J\x1b[H\x1b[?47h'),
-                  ),
-                );
-              } else {
-                terminal.write(Uint8List.fromList(utf8.encode('\x1b[3J')));
+            // `\x1b[2J`). Feed through the marker's completion byte first so
+            // the VT parser returns to ground state (the injected ESC must not
+            // abort a pending sequence) and the incoming `CSI 2 J` / `ESC c`
+            // clears the active viewport, then inject clear bytes for stale
+            // pre-reconnect scrollback/primary buffer.
+            if (markerEnd > 0 && markerEnd <= filtered.length) {
+              writeTerminalOutput(filtered.substring(0, markerEnd));
+              if (!terminal.isDisposed) {
+                if (terminal.activeScreen == TerminalScreen.alternate) {
+                  terminal.write(
+                    Uint8List.fromList(
+                      utf8.encode('\x1b[?47l\x1b[2J\x1b[3J\x1b[H\x1b[?47h'),
+                    ),
+                  );
+                } else {
+                  terminal.write(Uint8List.fromList(utf8.encode('\x1b[3J')));
+                }
               }
+              filtered = filtered.substring(markerEnd);
             }
           } else if (!terminal.isDisposed) {
             terminal.reset();
@@ -363,8 +370,9 @@ class TerminalSessionIoBridge {
             // Control-only chunk 1 arrived before `fetchState()` resolved a
             // muxer (e.g. `hc` emitting an OSC title before raw history without
             // `CSI 2 J`). Clear the active screen, scrollback, and home cursor
-            // without clobbering chunk 1's modes/alt-screen.
-            if (!terminal.isDisposed) {
+            // without clobbering chunk 1's modes/alt-screen; guard with
+            // `isVtGround` so the injected ESC never aborts a pending sequence.
+            if (!terminal.isDisposed && terminal.isVtGround) {
               terminal.write(
                 Uint8List.fromList(utf8.encode('\x1b[2J\x1b[3J\x1b[H')),
               );

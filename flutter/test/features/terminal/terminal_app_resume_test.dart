@@ -858,6 +858,15 @@ void main() {
           contains('ALT-REPLAY-BODY'),
         );
 
+        // Exiting alt-screen must reveal a cleared primary buffer and scrollback.
+        sessions[3].emitStdout('\x1b[?1049l');
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.terminal.activeScreen, TerminalScreen.primary);
+        expect(controller.terminal.scrollbackRows, 0);
+        final primaryText = _terminalText(controller.terminal);
+        expect(primaryText, isNot(contains('LOGO-BANNER')));
+        expect(primaryText, isNot(contains('SCROLLBACK-LINE-30')));
+
         // 4th silent reconnect: unterminated OSC aborted by `CSI 2 J` must
         // still detect `CSI 2 J` and clear stale scrollback.
         sessions[3].emitStdout('\x1b[?1049l$replay');
@@ -948,6 +957,49 @@ void main() {
         final altText = _terminalText(controller.terminal);
         expect(altText, contains('ALT-REPLAY-BODY'));
         expect(altText, isNot(contains('JALT-REPLAY-BODY')));
+
+        // Exiting alt-screen must reveal a cleared primary buffer and scrollback.
+        sessions[1].emitStdout('\x1b[?1049l');
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.terminal.activeScreen, TerminalScreen.primary);
+        expect(controller.terminal.scrollbackRows, 0);
+        final primaryText = _terminalText(controller.terminal);
+        expect(primaryText, isNot(contains('LOGO-BANNER')));
+        expect(primaryText, isNot(contains('SCROLLBACK-LINE-30')));
+      },
+    );
+
+    test(
+      'split CSI 2 J without following home sequence does not print orphaned completion byte',
+      () async {
+        final sessions = <_EmittingTerminalSession>[];
+        final repository = CountingTerminalRepository((_) {
+          final session = _EmittingTerminalSession();
+          sessions.add(session);
+          return session;
+        });
+        final controller = TerminalSessionController(
+          host: buildHost('split-csi-no-home'),
+          repository: repository,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        sessions[0].alive = false;
+        await controller.handleAppResumed();
+        expect(sessions.length, 2);
+
+        // Chunk 1 ends mid-CSI (`CSI 2`).
+        sessions[1].emitStdout('\x1b[?2004h\x1b[2');
+        await Future<void>.delayed(Duration.zero);
+
+        // Chunk 2 sends ONLY the completion byte `J` (no `\x1b[H`, no body).
+        sessions[1].emitStdout('J');
+        await Future<void>.delayed(Duration.zero);
+
+        final text = _terminalText(controller.terminal);
+        expect(text, isNot(contains('J')));
+        expect(text.trim(), isEmpty);
       },
     );
 
