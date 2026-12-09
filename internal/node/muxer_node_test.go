@@ -304,6 +304,15 @@ func TestAttachCommandTuiosZeroWindows(t *testing.T) {
 }
 
 func TestSessionResizePixelsComputesCellDimensions(t *testing.T) {
+	if cw, ch := cellPixelSize(80, 24, 80*9, 24*18); cw != 9 || ch != 18 {
+		t.Fatalf("cellPixelSize(80, 24, 720, 432) = (%d, %d), want (9, 18)", cw, ch)
+	}
+	// Regression pin: a single-cell width/height (instead of whole-window
+	// pixels per RFC 4254) integer-divides to 0x0 and drops pixel dimensions.
+	if cw, ch := cellPixelSize(80, 24, 8, 16); cw != 0 || ch != 0 {
+		t.Fatalf("cellPixelSize(80, 24, 8, 16) = (%d, %d), want (0, 0)", cw, ch)
+	}
+
 	fs := muxertest.NewFakeRexServer(t)
 	t.Cleanup(muxer.Close)
 	fs.AddSession(&muxertest.FakeRexSession{
@@ -336,5 +345,26 @@ func TestSessionResizePixelsComputesCellDimensions(t *testing.T) {
 	}
 	if gotArgs["cell_width_px"] != float64(10) || gotArgs["cell_height_px"] != float64(20) {
 		t.Fatalf("session resizePixels args = %+v, want cell 10x20", gotArgs)
+	}
+
+	// Second whole-window geometry (e.g. mobile Retina physical pixels):
+	// resize args must carry the per-cell dimensions, not the whole-window size.
+	const cols, rows, cellW, cellH uint32 = 60, 32, 24, 48
+	wholeW, wholeH := cols*cellW, rows*cellH
+	fs.ClearCalls()
+	sess.resizePixels(cols, rows, wholeW, wholeH)
+	gotArgs = nil
+	for _, c := range fs.RecordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			gotArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if gotArgs["columns"] != float64(cols) || gotArgs["rows"] != float64(rows) ||
+		gotArgs["cell_width_px"] != float64(cellW) || gotArgs["cell_height_px"] != float64(cellH) {
+		t.Fatalf("session resizePixels(%d, %d, %d, %d) args = %+v, want %dx%d cell %dx%d",
+			cols, rows, wholeW, wholeH, gotArgs, cols, rows, cellW, cellH)
+	}
+	if gotArgs["cell_width_px"] == float64(wholeW) || gotArgs["cell_height_px"] == float64(wholeH) {
+		t.Fatalf("session resizePixels leaked whole-window pixels into cell dims: %+v", gotArgs)
 	}
 }

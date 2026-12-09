@@ -30,6 +30,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     required EdgeInsets padding,
     required bool autoResize,
     bool lockMainBufferHeight = false,
+    double devicePixelRatio = 1.0,
     required TerminalStyle textStyle,
     required TextScaler textScaler,
     required TerminalTheme theme,
@@ -45,6 +46,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         _padding = padding,
         _autoResize = autoResize,
         _lockMainBufferHeight = lockMainBufferHeight,
+        _devicePixelRatio = devicePixelRatio,
         _overlays = overlays,
         _focusNode = focusNode,
         _cursorType = cursorType,
@@ -108,6 +110,14 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   set lockMainBufferHeight(bool value) {
     if (value == _lockMainBufferHeight) return;
     _lockMainBufferHeight = value;
+    markNeedsLayout();
+  }
+
+  double _devicePixelRatio;
+  set devicePixelRatio(double value) {
+    if (value == _devicePixelRatio) return;
+    _devicePixelRatio = value;
+    _viewportSize = null;
     markNeedsLayout();
   }
 
@@ -476,8 +486,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       _terminal.resize(
         _viewportSize!.width,
         _viewportSize!.height,
-        _painter.cellSize.width.round(),
-        _painter.cellSize.height.round(),
+        (size.width * _devicePixelRatio).round(),
+        (size.height * _devicePixelRatio).round(),
       );
     }
   }
