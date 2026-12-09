@@ -77,4 +77,32 @@ void main() {
     expect(events, isEmpty);
     await sub.cancel();
   });
+
+  test('suppresses benign reordered or duplicate fingerprints into a single event', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(channelName),
+          (MethodCall call) async => null,
+        );
+
+    final connectivity = NativeNetworkConnectivity();
+    var count = 0;
+    final sub = connectivity.onNetworkChanged.listen((_) => count++);
+    await Future<void>.delayed(Duration.zero);
+
+    for (final fp in [
+      'satisfied|if=en0:wifi,pdp_ip0:cellular|gw=192.168.1.1|exp=0,con=0',
+      'satisfied|if=pdp_ip0:cellular,en0:wifi,en0:wifi|gw=fe80::1%en0,192.168.1.1|con=0,exp=0',
+    ]) {
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+            channelName,
+            codec.encodeSuccessEnvelope(fp),
+            (_) {},
+          );
+    }
+
+    expect(count, 1);
+    await sub.cancel();
+  });
 }
