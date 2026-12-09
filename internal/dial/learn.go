@@ -283,6 +283,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 						_ = sr.pch.Close()
 					}
 				}()
+				go drainEarlyWinner(warmCh)
 				r.earlyW = mr.win
 				return mr.peer, nil
 			}
@@ -295,13 +296,20 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 			pch, err = sr.pch, sr.err
 		case <-ctx.Done():
 			pcancel()
+			go func() {
+				if sr := <-sch; sr.pch != nil {
+					_ = sr.pch.Close()
+				}
+			}()
 			mdnsCancel()
+			go drainEarlyWinner(warmCh)
 			go drainMDNSResult(mdnsCh)
 			return peer{}, ctx.Err()
 		}
 		if err != nil {
 			if definitiveRefusal(err) || mdnsCh == nil {
 				mdnsCancel()
+				go drainEarlyWinner(warmCh)
 				go drainMDNSResult(mdnsCh)
 				return peer{}, err
 			}
@@ -313,10 +321,12 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 			case mr := <-mdnsCh:
 				mdnsCh = nil
 				if mr.win != nil {
+					go drainEarlyWinner(warmCh)
 					r.earlyW = mr.win
 					return mr.peer, nil
 				}
 				if len(mr.peer.cands) > 0 {
+					go drainEarlyWinner(warmCh)
 					return mr.peer, nil
 				}
 			case <-t.C:
@@ -324,9 +334,11 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 				go drainMDNSResult(mdnsCh)
 			case <-ctx.Done():
 				mdnsCancel()
+				go drainEarlyWinner(warmCh)
 				go drainMDNSResult(mdnsCh)
 				return peer{}, ctx.Err()
 			}
+			go drainEarlyWinner(warmCh)
 			return peer{}, err
 		}
 	} else {

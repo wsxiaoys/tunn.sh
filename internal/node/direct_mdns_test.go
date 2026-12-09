@@ -161,8 +161,17 @@ func TestDirectLANTokenRoomScopeAndPublicRejection(t *testing.T) {
 	d, _ := testDirectNode(t, hub, room, "node-s")
 	pub := d.srv.hostPriv.Public().(ed25519.PublicKey)
 
-	// 1. Public WAN IP must be rejected by validLANToken even with the right token.
+	// 1. Public WAN IP and nil addresses must be rejected by validLANToken even with the right token.
 	lanTok := mdns.LANAuthToken(room)
+	if d.validLANToken(lanTok, nil) {
+		t.Fatal("validLANToken must reject nil remote address")
+	}
+	if d.validLANToken(lanTok, (*net.UDPAddr)(nil)) {
+		t.Fatal("validLANToken must reject typed-nil *net.UDPAddr")
+	}
+	if d.validLANToken(lanTok, (*net.TCPAddr)(nil)) {
+		t.Fatal("validLANToken must reject typed-nil *net.TCPAddr")
+	}
 	if d.validLANToken(lanTok, &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 40000}) {
 		t.Fatal("validLANToken must reject public IPv4 source")
 	}

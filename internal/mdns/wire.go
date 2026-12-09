@@ -121,15 +121,14 @@ func EncodeResponse(p Peer) ([]byte, error) {
 		return nil, errors.New("mdns: no usable addresses")
 	}
 
-	// Answer: PTR, SRV, TXT. Additional: A and AAAA records.
+	// Answer: PTR, SRV, TXT. Additional: A and AAAA records (capped to maxWirePacket).
 	anCount := uint16(3)
-	arCount := uint16(len(v4s) + len(v6s))
+	var arCount uint16
 
 	var b []byte
 	var hdr [dnsHeaderLen]byte
 	binary.BigEndian.PutUint16(hdr[2:4], dnsFlagQR|dnsFlagAA)
 	binary.BigEndian.PutUint16(hdr[6:8], anCount)
-	binary.BigEndian.PutUint16(hdr[10:12], arCount)
 	b = append(b, hdr[:]...)
 
 	// PTR: _tunn._udp.local. -> <peerTag>._tunn._udp.local.
@@ -163,20 +162,33 @@ func EncodeResponse(p Peer) ([]byte, error) {
 	}
 	b = appendRR(b, inst, dnsTypeTXT, dnsClassIN|dnsClassCacheFlush, ttl, txtData)
 
-	// A records.
+	// A records (cap to maxWirePacket so hosts with many interfaces still advertise).
 	for _, a := range v4s {
 		arr := a.As4()
+		prev := len(b)
 		b = appendRR(b, host, dnsTypeA, dnsClassIN|dnsClassCacheFlush, ttl, arr[:])
+		if len(b) > maxWirePacket {
+			b = b[:prev]
+			break
+		}
+		arCount++
 	}
 	// AAAA records.
 	for _, a := range v6s {
 		arr := a.As16()
+		prev := len(b)
 		b = appendRR(b, host, dnsTypeAAAA, dnsClassIN|dnsClassCacheFlush, ttl, arr[:])
+		if len(b) > maxWirePacket {
+			b = b[:prev]
+			break
+		}
+		arCount++
 	}
 
-	if len(b) > maxWirePacket {
+	if arCount == 0 {
 		return nil, fmt.Errorf("mdns: packet exceeds %d bytes (%d)", maxWirePacket, len(b))
 	}
+	binary.BigEndian.PutUint16(b[10:12], arCount)
 	return b, nil
 }
 

@@ -117,6 +117,55 @@ func TestWireRoundTripAndNoPlaintextLeak(t *testing.T) {
 	}
 }
 
+func TestEncodeResponseCapsManyAddresses(t *testing.T) {
+	room := "wide-host-7"
+	node := "docker-box"
+	pub := testKey(t)
+
+	addrs := make([]netip.Addr, 0, 40)
+	for i := 1; i <= 25; i++ {
+		addrs = append(addrs, netip.AddrFrom4([4]byte{192, 168, 10, byte(i)}))
+	}
+	for i := 1; i <= 15; i++ {
+		addrs = append(addrs, netip.AddrFrom16([16]byte{0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, byte(i)}))
+	}
+
+	want := Peer{
+		RoomToken: RoomToken(room),
+		PeerTag:   PeerTag(room, node),
+		HostPub:   pub,
+		Addrs:     addrs,
+		Port:      41234,
+		Resume:    true,
+		TTL:       DefaultTTL,
+	}
+
+	pkt, err := EncodeResponse(want)
+	if err != nil {
+		t.Fatalf("EncodeResponse with 40 addrs: %v", err)
+	}
+	if len(pkt) > maxWirePacket {
+		t.Fatalf("encoded packet exceeds maxWirePacket: %d > %d", len(pkt), maxWirePacket)
+	}
+
+	isQ, queries, peers, err := DecodePacket(pkt)
+	if err != nil {
+		t.Fatalf("DecodePacket: %v", err)
+	}
+	if isQ || len(queries) != 0 || len(peers) != 1 {
+		t.Fatalf("unexpected decode result: isQ=%v queries=%v peers=%d", isQ, queries, len(peers))
+	}
+	got := peers[0]
+	if len(got.Addrs) == 0 || len(got.Addrs) >= len(addrs) {
+		t.Fatalf("expected capped address count in (0, %d), got %d", len(addrs), len(got.Addrs))
+	}
+	for i, a := range got.Addrs {
+		if a != addrs[i] {
+			t.Fatalf("addr[%d] = %v, want %v", i, a, addrs[i])
+		}
+	}
+}
+
 func TestHubDiscoveryRoomIsolationAndGoodbye(t *testing.T) {
 	hub := NewHub()
 	roomA := "amber-fox-42"

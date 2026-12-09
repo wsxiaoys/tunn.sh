@@ -31,9 +31,9 @@ func (d *directLink) setRoom(room, nodeName string) {
 }
 
 // validLANToken reports whether tok matches this node's current room-scoped
-// off-relay LAN admission token and remote (when known) is a non-public
-// (LAN/loopback) address. Never weakens the relay-minted punch token path and
-// never admits a token outside the node's current room.
+// off-relay LAN admission token and remote is a non-public (LAN/loopback)
+// address. Never weakens the relay-minted punch token path and never admits a
+// token outside the node's current room.
 func (d *directLink) validLANToken(tok string, remote net.Addr) bool {
 	if d == nil || tok == "" {
 		return false
@@ -52,18 +52,17 @@ func (d *directLink) validLANToken(tok string, remote net.Addr) bool {
 
 // isLANRemoteAddr reports whether remote is a non-public address (loopback,
 // RFC1918, ULA, link-local, or overlay/CGNAT). A nil or unparseable address is
-// allowed only when the transport does not expose a peer IP; any globally
-// routable public IP is rejected so a WAN peer cannot use a room-derived LAN
-// token.
+// rejected (fail-closed), and any globally routable public IP is rejected so a
+// WAN peer cannot use a room-derived LAN token.
 func isLANRemoteAddr(remote net.Addr) bool {
 	if remote == nil {
-		return true
+		return false
 	}
 	var ip netip.Addr
 	switch a := remote.(type) {
 	case *net.UDPAddr:
 		if a == nil {
-			return true
+			return false
 		}
 		var ok bool
 		ip, ok = netip.AddrFromSlice(a.IP)
@@ -72,7 +71,7 @@ func isLANRemoteAddr(remote net.Addr) bool {
 		}
 	case *net.TCPAddr:
 		if a == nil {
-			return true
+			return false
 		}
 		var ok bool
 		ip, ok = netip.AddrFromSlice(a.IP)
