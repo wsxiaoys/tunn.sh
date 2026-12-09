@@ -477,4 +477,151 @@ void main() {
       terminal.dispose();
     }
   });
+
+  test(
+    'reads wide-char row text, per-cell codePointAt/widthAt, and CJK wrap',
+    () {
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      final viewport = VtViewport(terminal: terminal);
+      try {
+        terminal.write(_bytes('打开这个链接https://example.com/long/pat'));
+        terminal.write(_bytes('h/after-cjk\r\n'));
+        final frame = viewport.update();
+
+        final row0 = frame.viewportRows[0];
+        final row1 = frame.viewportRows[1];
+        print(
+          'wide row0="${row0.text}" isWrapped=${row0.isWrapped} '
+          'isWrapContinuation=${row0.isWrapContinuation}',
+        );
+        print(
+          'wide row1="${row1.text}" isWrapped=${row1.isWrapped} '
+          'isWrapContinuation=${row1.isWrapContinuation}',
+        );
+
+        expect(row0.text, '打开这个链接https://example.com/long/pat');
+        expect(row1.text, 'h/after-cjk');
+
+        expect(row0.widths[0], CellWidth.wide);
+        expect(row0.widths[1], CellWidth.spacerTail);
+        expect(row0.widthAt(0), CellWidth.wide);
+        expect(row0.widthAt(1), CellWidth.spacerTail);
+        expect(row0.widthAt(12), CellWidth.narrow);
+
+        expect(row0.codePointAt(0), 0x6253); // 打
+        expect(row0.codePointAt(1), 0); // spacerTail
+        expect(row0.codePointAt(12), 0x68); // h of https
+        expect(row1.codePointAt(11), 0); // trailing empty cell
+
+        expect(row0.isWrapped, isFalse);
+        expect(row0.isWrapContinuation, isFalse);
+        expect(row1.isWrapped, isTrue);
+        expect(row1.isWrapContinuation, isTrue);
+
+        // Out-of-range column accessors throw RangeError.
+        expect(() => row0.codePointAt(-1), throwsRangeError);
+        expect(() => row0.codePointAt(40), throwsRangeError);
+        expect(() => row0.widthAt(-1), throwsRangeError);
+        expect(() => row0.widthAt(40), throwsRangeError);
+        expect(() => row0.hasHyperlinkAt(-1), throwsRangeError);
+        expect(() => row0.hasHyperlinkAt(40), throwsRangeError);
+
+        // Interior erased/unwritten gaps become U+0020 spaces, trailing blanks trimmed.
+        terminal.write(_bytes('\x1b[4;1Hab\x1b[4;6Hc'));
+        final gapFrame = viewport.update();
+        expect(gapFrame.viewportRows[3].text, 'ab   c');
+      } finally {
+        viewport.dispose();
+        terminal.dispose();
+      }
+    },
+  );
+
+  test(
+    'sets isWrapped only on soft-wrap continuation rows and pins GridRow source',
+    () {
+      final terminal = VtTerminal(cols: 10, rows: 6);
+      final viewport = VtViewport(terminal: terminal);
+      try {
+        // 25 chars across 10-col rows => 3-row soft wrap (rows 0, 1, 2),
+        // followed by a hard-broken line on row 3.
+        terminal.write(_bytes('0123456789abcdefghijABCDE\r\nshort\r\n'));
+        final frame = viewport.update();
+
+        for (var y = 0; y < frame.rows; y++) {
+          final row = frame.viewportRows[y];
+          final gridRow = terminal.gridRef(GridPoint.viewport(0, y))!.row;
+          print(
+            'wrap row $y: text="${row.text}" isWrapped=${row.isWrapped} '
+            'isWrapContinuation=${row.isWrapContinuation} '
+            '(engine GridRow: isWrapped=${gridRow.isWrapped}, '
+            'isWrapContinuation=${gridRow.isWrapContinuation})',
+          );
+          // Pin the exact engine source: VtFrameRow.isWrapped and
+          // isWrapContinuation both mirror GridRow.isWrapContinuation.
+          expect(row.isWrapped, gridRow.isWrapContinuation);
+          expect(row.isWrapContinuation, gridRow.isWrapContinuation);
+        }
+
+        expect(frame.viewportRows[0].text, '0123456789');
+        expect(frame.viewportRows[1].text, 'abcdefghij');
+        expect(frame.viewportRows[2].text, 'ABCDE');
+        expect(frame.viewportRows[3].text, 'short');
+
+        expect(frame.viewportRows[0].isWrapped, isFalse);
+        expect(frame.viewportRows[0].isWrapContinuation, isFalse);
+        expect(frame.viewportRows[1].isWrapped, isTrue);
+        expect(frame.viewportRows[1].isWrapContinuation, isTrue);
+        expect(frame.viewportRows[2].isWrapped, isTrue);
+        expect(frame.viewportRows[2].isWrapContinuation, isTrue);
+        expect(frame.viewportRows[3].isWrapped, isFalse);
+        expect(frame.viewportRows[3].isWrapContinuation, isFalse);
+
+        // Confirm engine's GridRow.isWrapped is the *other* side (row 0 wraps
+        // onto row 1; row 2 does not wrap onto row 3).
+        expect(
+          terminal.gridRef(const GridPoint.viewport(0, 0))!.row.isWrapped,
+          isTrue,
+        );
+        expect(
+          terminal.gridRef(const GridPoint.viewport(0, 2))!.row.isWrapped,
+          isFalse,
+        );
+      } finally {
+        viewport.dispose();
+        terminal.dispose();
+      }
+    },
+  );
+
+  test('reports OSC 8 hyperlink presence via hasHyperlinkAt(x)', () {
+    final terminal = VtTerminal(cols: 40, rows: 4);
+    final viewport = VtViewport(terminal: terminal);
+    try {
+      terminal.write(
+        _bytes(
+          'pre \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ post\r\n',
+        ),
+      );
+      final frame = viewport.update();
+      final row0 = frame.viewportRows[0];
+
+      final flags = [for (var x = 0; x < 13; x++) row0.hasHyperlinkAt(x)];
+      print('osc8 text="${row0.text}" hyperlinks[0..12]=$flags');
+
+      expect(row0.text, 'pre link post');
+      for (var x = 0; x < 4; x++) {
+        expect(row0.hasHyperlinkAt(x), isFalse, reason: 'col $x before link');
+      }
+      for (var x = 4; x < 8; x++) {
+        expect(row0.hasHyperlinkAt(x), isTrue, reason: 'col $x inside link');
+      }
+      for (var x = 8; x < 13; x++) {
+        expect(row0.hasHyperlinkAt(x), isFalse, reason: 'col $x after link');
+      }
+    } finally {
+      viewport.dispose();
+      terminal.dispose();
+    }
+  });
 }

@@ -104,7 +104,53 @@ class VtCellAttributes {
   }
 }
 
+/// Converts a [CellWidth] into its terminal column span (`2` for wide, `1` for
+/// narrow, `0` for spacer cells).
+int _cellColumnWidth(CellWidth width) => switch (width) {
+  CellWidth.wide => 2,
+  CellWidth.narrow => 1,
+  CellWidth.spacerTail || CellWidth.spacerHead || CellWidth.unknown => 0,
+};
+
+/// Builds a row's UTF-16 text from its per-column [cells] and [widths],
+/// matching `conduit_vt`'s `BufferLine.getText` rules: trailing blank cells are
+/// trimmed, wide characters are emitted once (skipping their trailing spacer
+/// cell), and erased/never-written interior cells become U+0020 spaces.
+String _buildRowText(List<String> cells, List<CellWidth> widths) {
+  final cols = cells.length;
+  var lastNonBlank = -1;
+  for (var i = 0; i < cols; i++) {
+    if (cells[i].isNotEmpty) {
+      lastNonBlank = i;
+    }
+  }
+  if (lastNonBlank < 0) return '';
+
+  final buffer = StringBuffer();
+  for (var i = 0; i <= lastNonBlank; i++) {
+    final cell = cells[i];
+    final cellWidth = _cellColumnWidth(widths[i]);
+    if (cell.isNotEmpty && i + cellWidth <= cols) {
+      buffer.write(cell);
+    } else if (i > 0 && widths[i - 1] == CellWidth.wide) {
+      // Second cell of a wide (double-width) character: already emitted.
+    } else {
+      // Erased or never-written interior cell: preserve on-screen spacing.
+      buffer.writeCharCode(0x20);
+    }
+  }
+  return buffer.toString();
+}
+
 /// One copied viewport row. Plain Dart — holds no engine handles.
+///
+/// **Row-coordinate contract:** [VtFrame] snapshots are **viewport-only**.
+/// Every [VtFrameRow] is indexed by its visible viewport coordinate
+/// ([viewportY], where `0` is the top row of the visible viewport), *not* a
+/// scrollback/buffer row index. There is no scrollback row list on [VtFrame]:
+/// rows outside the visible viewport must first be scrolled into view via
+/// [VtViewport.scrollViewport] or [VtViewport.scrollToBottom], followed by a
+/// fresh [VtViewport.update], before they can be read.
 class VtFrameRow {
   const VtFrameRow({
     required this.viewportY,
@@ -116,9 +162,13 @@ class VtFrameRow {
     required this.isDirty,
     this.selectionStart,
     this.selectionEnd,
+    this.isWrapped = false,
+    this.isWrapContinuation = false,
+    this._text,
+    this._hyperlinks,
   });
 
-  /// 0-based row index in the visible viewport.
+  /// 0-based row index in the visible viewport (`0` == top visible row).
   final int viewportY;
 
   /// Per-column text (`''` for an empty cell or spacer).
@@ -148,6 +198,69 @@ class VtFrameRow {
   /// Last selected column (inclusive) in this row, or `null` when no cell in
   /// this row is selected.
   final int? selectionEnd;
+
+  /// Whether this row is a soft-wrap continuation of the row above (its text
+  /// is the tail of a line that reached the right margin).
+  ///
+  /// Matches `conduit_vt`'s `BufferLine.isWrapped` parity semantic and is
+  /// backed by the engine's `GridRow.isWrapContinuation` bit: `false` on the
+  /// first row of a soft-wrapped pair, `true` on every continuation row.
+  ///
+  /// Note: the engine's own `GridRow.isWrapped` flag marks the *other* side of
+  /// a soft wrap (the row that wraps onto the next row) and is deliberately
+  /// **not** what this field returns.
+  ///
+  /// Defaults to `false`.
+  final bool isWrapped;
+
+  /// The engine's own `GridRow.isWrapContinuation` flag, exposed under the
+  /// engine's name.
+  ///
+  /// Always equal to [isWrapped] on rows produced by [VtViewport.update]
+  /// ([isWrapped] is the app-parity name for the same bit). Defaults to
+  /// `false`.
+  final bool isWrapContinuation;
+
+  final String? _text;
+  final List<bool>? _hyperlinks;
+
+  /// Exact UTF-16 text of this row, wide-character aware.
+  ///
+  /// Follows `conduit_vt`'s `BufferLine.getText` rules: trailing blank cells
+  /// are omitted, each wide character is emitted once (its trailing spacer
+  /// cell is skipped rather than turning into a space), and erased or
+  /// never-written interior cells emit U+0020 spaces to preserve on-screen
+  /// spacing. Because [cells] already holds each cell's full grapheme,
+  /// surrogate pairs and combining marks are preserved intact.
+  String get text => _text ?? _buildRowText(cells, widths);
+
+  /// Base Unicode code point at column [x], or `0` for an empty or spacer cell
+  /// (matches `conduit_vt`'s `BufferLine.getCodePoint`).
+  ///
+  /// Throws a [RangeError] if [x] is out of bounds (`0 <= x < cells.length`).
+  int codePointAt(int x) {
+    RangeError.checkValidIndex(x, cells, 'x');
+    final cell = cells[x];
+    return cell.isEmpty ? 0 : cell.runes.first;
+  }
+
+  /// [CellWidth] at column [x].
+  ///
+  /// Throws a [RangeError] if [x] is out of bounds (`0 <= x < widths.length`).
+  CellWidth widthAt(int x) {
+    RangeError.checkValidIndex(x, widths, 'x');
+    return widths[x];
+  }
+
+  /// Whether column [x] belongs to an OSC 8 hyperlink.
+  ///
+  /// Throws a [RangeError] if [x] is out of bounds (`0 <= x < cells.length`).
+  bool hasHyperlinkAt(int x) {
+    RangeError.checkValidIndex(x, cells, 'x');
+    final hyperlinks = _hyperlinks;
+    if (hyperlinks == null || x >= hyperlinks.length) return false;
+    return hyperlinks[x];
+  }
 
   /// Whether column [x] is inside this row's selection span.
   bool isSelectedAt(int x) {
@@ -473,6 +586,12 @@ class VtViewport {
 
   /// Updates the underlying `RenderState` from the terminal and returns an
   /// immutable [VtFrame] snapshot of the visible viewport.
+  ///
+  /// **Row-coordinate contract:** the returned [VtFrame.viewportRows] contains
+  /// only visible viewport rows (`viewportY == 0` at the top of the viewport),
+  /// not scrollback buffer rows. To read rows outside the current viewport,
+  /// scroll them into view with [scrollViewport] or [scrollToBottom] and call
+  /// [update] again.
   VtFrame update() {
     _state.update(_terminal);
 
@@ -493,10 +612,12 @@ class VtViewport {
         length,
         VtCellAttributes.none,
       );
+      final hyperlinks = List<bool>.filled(length, false);
 
       for (var x = 0; x < length; x++) {
         cells[x] = row.textAt(x);
         widths[x] = row.widthAt(x);
+        hyperlinks[x] = row.hasHyperlinkAt(x);
 
         final style = row.styleAt(x);
         final fgRgb = colors.resolve(style.foreground);
@@ -533,6 +654,13 @@ class VtViewport {
         }
       }
 
+      // Borrowed GridRef: coerce immediately to plain GridRow value; never
+      // retain the GridRef handle across mutations.
+      final gridRow = _terminal
+          .gridRef(GridPoint.viewport(0, row.viewportY))
+          ?.row;
+      final isWrapContinuation = gridRow?.isWrapContinuation ?? false;
+
       viewportRows.add(
         VtFrameRow(
           viewportY: row.viewportY,
@@ -544,6 +672,10 @@ class VtViewport {
           isDirty: row.isDirty,
           selectionStart: row.selectionStart,
           selectionEnd: row.selectionEnd,
+          isWrapped: isWrapContinuation,
+          isWrapContinuation: isWrapContinuation,
+          text: _buildRowText(cells, widths),
+          hyperlinks: List<bool>.unmodifiable(hyperlinks),
         ),
       );
     }
