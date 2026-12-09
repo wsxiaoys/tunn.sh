@@ -98,6 +98,11 @@ class VtFrame {
 /// `RenderRow` (`lib/src/render/render_row.dart`) is iteration-scoped and
 /// reused across rows; [update] copies every field into plain Dart lists inside
 /// a single pass over `RenderState.allRows` so no native row handle escapes.
+///
+/// History is reached by scrolling the engine into the visible viewport via
+/// [scrollViewport] or [scrollToBottom], then calling [update]. A scroll takes
+/// effect only on the next [update] call; any [VtFrame] returned before a
+/// scroll remains a valid immutable snapshot of the pre-scroll viewport.
 class VtViewport {
   VtViewport({required this._terminal, RenderState? state})
     : _state = state ?? RenderState(),
@@ -118,6 +123,26 @@ class VtViewport {
 
   /// Current terminal height in pixels.
   double get heightPx => _terminal.heightPx.toDouble();
+
+  /// Current viewport scrollbar state (`total`, `offset`, `length`,
+  /// `isAtBottom`) from the underlying terminal.
+  ViewportScrollbar get scrollbar => _terminal.scrollbar;
+
+  /// Scrolls the terminal viewport to [target].
+  ///
+  /// The scrolled rows are reflected by the next [update] call; any [VtFrame]
+  /// returned before this call remains a valid snapshot of the pre-scroll
+  /// viewport.
+  void scrollViewport(ViewportScroll target) {
+    _terminal.scrollViewport(target);
+  }
+
+  /// Scrolls the terminal viewport to the bottom (active area).
+  ///
+  /// Equivalent to `scrollViewport(const ViewportScroll.bottom())`.
+  void scrollToBottom() {
+    scrollViewport(const ViewportScroll.bottom());
+  }
 
   /// Updates the underlying `RenderState` from the terminal and returns an
   /// immutable [VtFrame] snapshot of the visible viewport.

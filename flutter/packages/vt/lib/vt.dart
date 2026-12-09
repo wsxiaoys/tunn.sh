@@ -3,7 +3,14 @@
 library;
 
 export 'package:ghostty_dart/ghostty_dart.dart'
-    show CellWidth, GridPoint, RenderCursor, RenderDirtyState, VtCursorStyle;
+    show
+        CellWidth,
+        GridPoint,
+        RenderCursor,
+        RenderDirtyState,
+        ViewportScroll,
+        ViewportScrollbar,
+        VtCursorStyle;
 
 export 'src/paragraph_cache.dart' show ParagraphCache;
 export 'src/terminal_painter.dart' show TerminalPainter;

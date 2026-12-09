@@ -192,4 +192,118 @@ void main() {
       terminal.dispose();
     }
   });
+
+  test('scrolls history into viewport, exposes scrollbar, and marks dirty full', () {
+    final terminal = VtTerminal(cols: 40, rows: 4);
+    final viewport = VtViewport(terminal: terminal);
+    try {
+      for (var i = 0; i < 20; i++) {
+        terminal.write(_bytes('scroll line $i\r\n'));
+      }
+
+      final bar0 = viewport.scrollbar;
+      final f0 = viewport.update();
+      final f0First = f0.viewportRows.first.cells.join().trimRight();
+      print(
+        'bar0=$bar0 isAtBottom=${bar0.isAtBottom} '
+        'dirty=${f0.dirty} rows=${f0.viewportRows.length} first="$f0First"',
+      );
+
+      expect(bar0.total, 21);
+      expect(bar0.offset, 17);
+      expect(bar0.length, 4);
+      expect(bar0.length, f0.viewportRows.length);
+      expect(bar0.isAtBottom, isTrue);
+      expect(bar0.total, greaterThan(bar0.length));
+      expect(f0.dirty, RenderDirtyState.full);
+      expect(f0First, 'scroll line 17');
+      expect(f0.viewportRows.first.viewportY, 0);
+
+      // Clear dirty and confirm a clean update before scrolling so the
+      // subsequent RenderDirtyState.full is caused by the scroll itself.
+      viewport.clearDirty();
+      final beforeScroll = viewport.update();
+      final beforeFirst = beforeScroll.viewportRows.first.cells
+          .join()
+          .trimRight();
+      print(
+        'before scroll: dirty=${beforeScroll.dirty} first="$beforeFirst"',
+      );
+      expect(beforeScroll.dirty, RenderDirtyState.clean);
+      expect(beforeFirst, 'scroll line 17');
+
+      viewport.scrollViewport(const ViewportScroll.delta(-6));
+      final afterScroll = viewport.update();
+      final afterFirst = afterScroll.viewportRows.first.cells
+          .join()
+          .trimRight();
+      final barAfterScroll = viewport.scrollbar;
+      print(
+        'after scroll -6: dirty=${afterScroll.dirty} '
+        'first="$afterFirst" '
+        'viewportY0=${afterScroll.viewportRows.first.viewportY} '
+        'bar=$barAfterScroll isAtBottom=${barAfterScroll.isAtBottom}',
+      );
+
+      expect(afterScroll.dirty, RenderDirtyState.full);
+      expect(afterFirst, 'scroll line 11');
+      expect(afterScroll.viewportRows.first.viewportY, 0);
+      expect(barAfterScroll.total, 21);
+      expect(barAfterScroll.offset, 11);
+      expect(barAfterScroll.length, 4);
+      expect(barAfterScroll.isAtBottom, isFalse);
+
+      // Frame from before the scroll is not reused and remains a valid
+      // immutable snapshot of the pre-scroll viewport.
+      final beforeSnapshotAfter = beforeScroll.viewportRows.first.cells
+          .join()
+          .trimRight();
+      print(
+        'frame isolation: identical=${identical(beforeScroll, afterScroll)} '
+        'before="$beforeSnapshotAfter" after="$afterFirst"',
+      );
+      expect(identical(beforeScroll, afterScroll), isFalse);
+      expect(beforeSnapshotAfter, 'scroll line 17');
+      expect(afterFirst, 'scroll line 11');
+
+      // scrollToBottom returns to the tail and marks dirty full.
+      viewport.clearDirty();
+      expect(viewport.update().dirty, RenderDirtyState.clean);
+
+      viewport.scrollToBottom();
+      final bottomFrame = viewport.update();
+      final bottomFirst = bottomFrame.viewportRows.first.cells
+          .join()
+          .trimRight();
+      final barBottom = viewport.scrollbar;
+      print(
+        'after bottom: dirty=${bottomFrame.dirty} '
+        'first="$bottomFirst" bar=$barBottom isAtBottom=${barBottom.isAtBottom}',
+      );
+      expect(bottomFrame.dirty, RenderDirtyState.full);
+      expect(bottomFirst, 'scroll line 17');
+      expect(barBottom.offset, 17);
+      expect(barBottom.isAtBottom, isTrue);
+
+      // ScrollToTop moves to the very first scrollback row.
+      viewport.scrollViewport(const ViewportScroll.top());
+      final topFrame = viewport.update();
+      final topFirst = topFrame.viewportRows.first.cells.join().trimRight();
+      final barTop = viewport.scrollbar;
+      print(
+        'after top: dirty=${topFrame.dirty} '
+        'first="$topFirst" bar=$barTop isAtBottom=${barTop.isAtBottom}',
+      );
+      expect(topFrame.dirty, RenderDirtyState.full);
+      expect(topFirst, 'scroll line 0');
+      expect(topFrame.viewportRows.first.viewportY, 0);
+      expect(barTop.total, 21);
+      expect(barTop.offset, 0);
+      expect(barTop.length, 4);
+      expect(barTop.isAtBottom, isFalse);
+    } finally {
+      viewport.dispose();
+      terminal.dispose();
+    }
+  });
 }
