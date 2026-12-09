@@ -26,6 +26,9 @@ Key terminalTabStatusDotKey(String id) => Key('terminalTabStatusDot:$id');
 /// The subtle degraded-control-channel notice banner inside the tab sheet.
 const terminalTabDegradedNoticeKey = Key('terminalTabDegradedNotice');
 
+/// The compact Reconnect action button inside the tab sheet's degraded banner.
+const terminalTabDegradedReconnectKey = Key('terminalTabDegradedReconnect');
+
 /// The inline tab-action failure banner inside the tab sheet.
 const terminalTabActionErrorKey = Key('terminalTabActionError');
 
@@ -41,6 +44,7 @@ class TerminalTabListView extends StatelessWidget {
     required this.onSelectTab,
     required this.onCloseTab,
     required this.onOpenNewTab,
+    this.onReconnect,
     super.key,
   });
 
@@ -52,6 +56,7 @@ class TerminalTabListView extends StatelessWidget {
   final ValueChanged<TerminalTab> onSelectTab;
   final Future<bool> Function(String tabId) onCloseTab;
   final ValueChanged<String?> onOpenNewTab;
+  final VoidCallback? onReconnect;
 
   static String _title(String muxer, int count) {
     final noun = count == 1 ? 'tab' : 'tabs';
@@ -107,6 +112,9 @@ class TerminalTabListView extends StatelessWidget {
               message: session.isUsingSnapshotTabs
                   ? 'Control channel unavailable · showing room snapshot'
                   : 'Control channel unavailable · retrying',
+              actionLabel: onReconnect != null ? 'Reconnect' : null,
+              onAction: onReconnect,
+              actionKey: terminalTabDegradedReconnectKey,
             ),
           ),
         Flexible(
@@ -272,6 +280,9 @@ class TerminalTabSheetStatusBanner extends StatelessWidget {
     required this.color,
     required this.textColor,
     required this.message,
+    this.actionLabel,
+    this.onAction,
+    this.actionKey,
     super.key,
   });
 
@@ -279,6 +290,9 @@ class TerminalTabSheetStatusBanner extends StatelessWidget {
   final Color color;
   final Color textColor;
   final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+  final Key? actionKey;
 
   @override
   Widget build(BuildContext context) {
@@ -304,6 +318,29 @@ class TerminalTabSheetStatusBanner extends StatelessWidget {
               ),
             ),
           ),
+          if (actionLabel != null && onAction != null) ...[
+            const SizedBox(width: 8),
+            TextButton(
+              key: actionKey,
+              onPressed: onAction,
+              style: TextButton.styleFrom(
+                foregroundColor: color,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 4,
+                ),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: Text(
+                actionLabel!,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

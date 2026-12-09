@@ -10,7 +10,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.da
 import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_compose_input_bar.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_surface.dart';
@@ -139,20 +138,6 @@ class TerminalPane extends StatelessWidget {
                     ),
                   ),
                 ),
-                TerminalOverlayCtrlDegradedBanner(:final usingSnapshotTabs) =>
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: TunnTransientBanner(
-                      child: TerminalCtrlDegradedNotice(
-                        palette: palette,
-                        brightness: brightness,
-                        usingSnapshotTabs: usingSnapshotTabs,
-                        onReconnect: () => unawaited(session.reconnect()),
-                      ),
-                    ),
-                  ),
                 TerminalOverlayDisconnected(
                   :final isReconnecting,
                   :final failed,

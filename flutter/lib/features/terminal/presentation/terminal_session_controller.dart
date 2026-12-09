@@ -257,10 +257,6 @@ class TerminalSessionController extends ChangeNotifier {
   bool get isCtrlDegraded =>
       _ctrl.ctrlDegraded || (isConnected && _aux == null && muxer.isEmpty);
 
-  /// Whether a degraded control channel should be surfaced as a transient
-  /// non-destructive banner over the terminal.
-  bool get showCtrlDegradedNotice => _ctrl.showCtrlDegradedNotice;
-
   /// The latest user-facing tab action failure message, or null when the last
   /// tab action succeeded (or was cleared).
   String? get tabActionFailure => _ctrl.tabActionFailure;

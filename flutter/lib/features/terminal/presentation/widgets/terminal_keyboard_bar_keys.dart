@@ -522,7 +522,9 @@ class TerminalKeyboardTabButton extends StatelessWidget {
                     ? Text(
                         'Tabs',
                         style: TextStyle(
-                          color: foreground,
+                          color: degraded
+                              ? palette.warningFor(brightness)
+                              : foreground,
                           fontSize: 11,
                           height: 1,
                           fontWeight: FontWeight.w800,

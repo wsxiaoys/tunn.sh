@@ -137,15 +137,6 @@ class TerminalCtrlCoordinator {
   bool get isCtrlDegraded =>
       _ctrlDegraded || (_isConnected() && _getAux() == null && muxer.isEmpty);
 
-  /// Whether a degraded control channel should be surfaced as a transient
-  /// terminal banner. True only while connected and once this session is
-  /// known to have control-channel features (live state, a muxer, or room
-  /// snapshot tabs), so plain SSH hosts without `tunn.ctrl:0` stay quiet.
-  bool get showCtrlDegradedNotice =>
-      _isConnected() &&
-      isCtrlDegraded &&
-      (_hasLiveState || _snapshotTabs.isNotEmpty || _muxer.isNotEmpty);
-
   String? get tabActionFailure => _tabActions.tabActionFailure;
 
   List<TerminalTab> get tabs => isUsingSnapshotTabs ? _snapshotTabs : _tabs;
@@ -202,14 +193,11 @@ class TerminalCtrlCoordinator {
       return;
     }
     final wasUsing = isUsingSnapshotTabs;
-    final wasShowingNotice = showCtrlDegradedNotice;
     _snapshotTabs = next;
     if (isUsingSnapshotTabs) {
       _emitStateApplied();
     }
-    if (wasUsing ||
-        isUsingSnapshotTabs ||
-        wasShowingNotice != showCtrlDegradedNotice) {
+    if (wasUsing || isUsingSnapshotTabs) {
       _onNotifyStatus();
     }
   }
@@ -423,7 +411,6 @@ class TerminalCtrlCoordinator {
   void _markCtrlDegraded() {
     final wasDegraded = _ctrlDegraded;
     final wasUsingSnapshot = isUsingSnapshotTabs;
-    final wasShowingNotice = showCtrlDegradedNotice;
     final clearedPendingId = _switchTracker.clearReconnectPendingOnDegraded();
     if (clearedPendingId != null && _expectedBlockedTabId == clearedPendingId) {
       _expectedBlockedTabId = null;
@@ -436,9 +423,7 @@ class TerminalCtrlCoordinator {
     if (!wasUsingSnapshot && isUsingSnapshotTabs) {
       _emitStateApplied();
     }
-    if (!wasDegraded ||
-        wasShowingNotice != showCtrlDegradedNotice ||
-        clearedPendingId != null) {
+    if (!wasDegraded || clearedPendingId != null) {
       _onNotifyStatus();
     }
   }

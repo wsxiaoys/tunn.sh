@@ -23,7 +23,6 @@ import 'package:tunn_app/features/terminal/presentation/terminal_overlay_state.d
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:tunn_app/features/terminal/presentation/widgets/terminal_ctrl_degraded_notice.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:tunn_app/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
@@ -214,7 +213,6 @@ void main() {
         // surfaces the degraded state via overlay notice — NEVER writing into
         // the live terminal VT buffer.
         expect(controller.isCtrlDegraded, isTrue);
-        expect(controller.showCtrlDegradedNotice, isTrue);
         expect(controller.isUsingSnapshotTabs, isTrue);
         expect(controller.hasMuxer, isTrue);
         expect(controller.tabs, hasLength(2));
@@ -409,7 +407,7 @@ void main() {
         await controller.connect();
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(controller.isUsingSnapshotTabs, isTrue);
-        expect(controller.showCtrlDegradedNotice, isTrue);
+        expect(controller.isCtrlDegraded, isTrue);
         expect(controller.tabs, hasLength(2));
 
         // Control channel recovers with live TermState -> authoritative.
@@ -427,7 +425,6 @@ void main() {
 
         expect(controller.isUsingSnapshotTabs, isFalse);
         expect(controller.isCtrlDegraded, isFalse);
-        expect(controller.showCtrlDegradedNotice, isFalse);
         expect(controller.muxer, 'herdr');
         expect(controller.tabs, hasLength(3));
         expect(controller.activeTab?.id, 'pane-1');
@@ -442,7 +439,6 @@ void main() {
         expect(controller.tabs.map((t) => t.id), ['pane-1', 'pane-2', 'pane-3']);
         expect(controller.activeTab?.id, 'pane-1');
         expect(controller.isCtrlDegraded, isTrue);
-        expect(controller.showCtrlDegradedNotice, isTrue);
         expect(controller.tabActionFailure, isNotNull);
         expect(
           _terminalText(controller.terminal),
@@ -491,7 +487,7 @@ void main() {
     });
 
     testWidgets(
-      'ctrl degrade on live TUI shows TerminalCtrlDegradedNotice without touching VT buffer and clears on recovery',
+      'ctrl degrade on live TUI stays quiet on main pane, tints [N] badge with warning color, and recovers cleanly',
       (tester) async {
         final previousWakelock = WakelockPlusPlatformInterface.instance;
         WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -540,12 +536,46 @@ void main() {
         );
         await tester.pump();
 
+        final palette = theme.palette;
+        final brightness = Theme.of(
+          tester.element(find.byType(TerminalPage)),
+        ).brightness;
+        final healthyColor = palette.foregroundFor(brightness);
+        final warningColor = palette.warningFor(brightness);
+
+        Color badgeTextColor() =>
+            tester
+                .widget<Text>(
+                  find.descendant(
+                    of: find.byType(TerminalTabBadge),
+                    matching: find.text('2'),
+                  ),
+                )
+                .style!
+                .color!;
+
+        Color badgeBorderColor() =>
+            (tester
+                    .widget<Container>(
+                      find.descendant(
+                        of: find.byType(TerminalTabBadge),
+                        matching: find.byType(Container),
+                      ),
+                    )
+                    .decoration!
+                as BoxDecoration)
+                .border!
+                .top
+                .color;
+
         final bufferBefore = _terminalText(session.terminal);
         expect(bufferBefore, 'Claude Code TUI Screen');
-        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
         expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
+        expect(badgeTextColor(), healthyColor);
+        expect(badgeBorderColor(), healthyColor);
 
-        // Control channel degrades -> banner appears, VT buffer stays intact.
+        // Control channel degrades -> no overlay banner on main pane, VT buffer
+        // stays intact, and [N] badge switches to warning tint.
         aux.state = null;
         session.refreshState();
         await tester.runAsync(
@@ -553,25 +583,14 @@ void main() {
         );
         await tester.pump();
 
-        expect(
-          resolveTerminalOverlayState(session),
-          isA<TerminalOverlayCtrlDegradedBanner>().having(
-            (s) => s.usingSnapshotTabs,
-            'usingSnapshotTabs',
-            isFalse,
-          ),
-        );
-        expect(find.byType(TerminalCtrlDegradedNotice), findsOneWidget);
-        expect(find.text('Control channel unavailable'), findsOneWidget);
-        expect(
-          find.text(
-            'The shell keeps running; tab controls and status are retrying.',
-          ),
-          findsOneWidget,
-        );
+        expect(session.isCtrlDegraded, isTrue);
+        expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
+        expect(find.text('Control channel unavailable'), findsNothing);
         expect(_terminalText(session.terminal), bufferBefore);
+        expect(badgeTextColor(), warningColor);
+        expect(badgeBorderColor(), warningColor);
 
-        // Control channel recovers -> banner disappears automatically without switching tabs.
+        // Control channel recovers -> [N] badge returns to normal foreground.
         aux.state = liveState;
         session.refreshState();
         await tester.runAsync(
@@ -579,14 +598,16 @@ void main() {
         );
         await tester.pump();
 
+        expect(session.isCtrlDegraded, isFalse);
         expect(resolveTerminalOverlayState(session), isA<TerminalOverlayLive>());
-        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
+        expect(badgeTextColor(), healthyColor);
+        expect(badgeBorderColor(), healthyColor);
         expect(_terminalText(session.terminal), bufferBefore);
       },
     );
 
     testWidgets(
-      'opening tab selector modal sheet hides TerminalCtrlDegradedNotice via TunnTransientBanner',
+      '[N] tab badge preserves blocked corner alert dot alongside degraded warning tint',
       (tester) async {
         final previousWakelock = WakelockPlusPlatformInterface.instance;
         WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -594,24 +615,28 @@ void main() {
           () => WakelockPlusPlatformInterface.instance = previousWakelock,
         );
 
-        final aux = _ControllableAuxSession();
+        const blockedState = TermState(
+          cwd: '/repo/app',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'shell', active: true),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'claude',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                msg: 'Approve edit?',
+              ),
+            ),
+          ],
+        );
+        final aux = _ControllableAuxSession(state: blockedState);
         final workspace = TerminalWorkspaceController(
           ImmediateTerminalRepository(aux),
         );
         addTearDown(workspace.dispose);
-        workspace.syncRoomNodes(const [
-          RoomNode(
-            name: 'workstation-a',
-            online: true,
-            agents: _sampleAgents,
-          ),
-        ]);
-        workspace.open(
-          buildHost('workstation-a').copyWith(
-            id: roomNodeHostId('workstation-a'),
-            name: 'workstation-a',
-          ),
-        );
+        final session = workspace.open(buildHost('workstation-a'));
 
         final theme = ThemeController(InMemoryThemePreferences());
         await theme.load();
@@ -632,27 +657,34 @@ void main() {
         );
         await tester.pump();
 
-        expect(find.byType(TerminalCtrlDegradedNotice), findsOneWidget);
-        expect(
-          find.text(
-            'The shell keeps running; showing room snapshot for tabs while retrying.',
-          ),
-          findsOneWidget,
+        // Degrade ctrl while a background tab is blocked.
+        aux.state = null;
+        session.refreshState();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
         );
+        await tester.pump();
 
-        // Opening the tab selector modal sheet yields the background banner so
-        // only the sheet's own degraded banner is shown.
-        await tester.tap(find.byKey(terminalTabCountButtonKey));
-        await tester.pumpAndSettle();
+        final brightness = Theme.of(
+          tester.element(find.byType(TerminalPage)),
+        ).brightness;
+        final warningColor = theme.palette.warningFor(brightness);
 
-        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
-        expect(find.byKey(terminalTabDegradedNoticeKey), findsOneWidget);
-        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
+        expect(session.isCtrlDegraded, isTrue);
+        expect(session.hasBackgroundBlockedTab, isTrue);
+        expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
+        final badgeText = tester.widget<Text>(
+          find.descendant(
+            of: find.byType(TerminalTabBadge),
+            matching: find.text('2'),
+          ),
+        );
+        expect(badgeText.style?.color, warningColor);
       },
     );
 
     testWidgets(
-      'TerminalReconnectingNotice takes priority over TerminalCtrlDegradedNotice when linkReconnecting is true',
+      'TerminalReconnectingNotice renders when linkReconnecting is true even while ctrl is degraded',
       (tester) async {
         final previousWakelock = WakelockPlusPlatformInterface.instance;
         WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -707,13 +739,12 @@ void main() {
         await tester.pump(const Duration(milliseconds: 1600));
 
         expect(session.linkReconnecting, isTrue);
-        expect(session.showCtrlDegradedNotice, isTrue);
+        expect(session.isCtrlDegraded, isTrue);
         expect(
           resolveTerminalOverlayState(session),
           isA<TerminalOverlayReconnectingBanner>(),
         );
         expect(find.byType(TerminalReconnectingNotice), findsOneWidget);
-        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
       },
     );
 
@@ -1004,7 +1035,6 @@ void main() {
         await controller.connect();
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(controller.isCtrlDegraded, isTrue);
-        expect(controller.showCtrlDegradedNotice, isTrue);
         final resetsBefore = aux.resetBackoffCalls;
         final fetchesBefore = aux.fetchCalls;
 
@@ -1024,7 +1054,6 @@ void main() {
         expect(aux.resetBackoffCalls, resetsBefore + 1);
         expect(aux.fetchCalls, greaterThan(fetchesBefore));
         expect(controller.isCtrlDegraded, isFalse);
-        expect(controller.showCtrlDegradedNotice, isFalse);
         expect(controller.cwd, '/repo/recovered');
         expect(controller.muxer, 'rex');
       },
@@ -1053,7 +1082,6 @@ void main() {
         await controller.connect();
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(controller.isCtrlDegraded, isTrue);
-        expect(controller.showCtrlDegradedNotice, isTrue);
         final resetsBefore = aux.resetBackoffCalls;
         final fetchesBefore = aux.fetchCalls;
 
@@ -1074,7 +1102,6 @@ void main() {
         expect(aux.resetBackoffCalls, resetsBefore + 1);
         expect(aux.fetchCalls, greaterThan(fetchesBefore));
         expect(controller.isCtrlDegraded, isFalse);
-        expect(controller.showCtrlDegradedNotice, isFalse);
         expect(controller.cwd, '/repo/upgraded');
         expect(controller.muxer, 'rex');
 
@@ -1180,7 +1207,7 @@ void main() {
     );
 
     testWidgets(
-      'TerminalCtrlDegradedNotice renders Reconnect button and tapping it triggers session.reconnect()',
+      'tab sheet degraded banner renders Reconnect button and tapping it pops the sheet and triggers session.reconnect()',
       (tester) async {
         final previousWakelock = WakelockPlusPlatformInterface.instance;
         WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -1224,9 +1251,8 @@ void main() {
         await tester.pump();
 
         expect(connectCount, 1);
-        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
 
-        // Degrade ctrl -> banner with Reconnect button appears.
+        // Degrade ctrl -> open tab sheet -> degraded banner shows Reconnect.
         first.state = null;
         session.refreshState();
         await tester.runAsync(
@@ -1234,10 +1260,14 @@ void main() {
         );
         await tester.pump();
 
-        expect(find.byType(TerminalCtrlDegradedNotice), findsOneWidget);
-        final reconnectButton = find.byKey(
-          const ValueKey('ctrl_degraded_notice_reconnect'),
-        );
+        expect(session.isCtrlDegraded, isTrue);
+
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
+        expect(find.byKey(terminalTabDegradedNoticeKey), findsOneWidget);
+        final reconnectButton = find.byKey(terminalTabDegradedReconnectKey);
         expect(reconnectButton, findsOneWidget);
         expect(
           find.descendant(
@@ -1247,18 +1277,19 @@ void main() {
           findsOneWidget,
         );
 
-        // Tapping Reconnect tears down the degraded session and connects fresh.
+        // Tapping Reconnect pops the sheet, tears down the degraded session,
+        // and connects fresh.
         await tester.tap(reconnectButton);
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 40)),
         );
-        await tester.pump();
+        await tester.pumpAndSettle();
 
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
         expect(connectCount, 2);
         expect(first.alive, isFalse);
         expect(session.isConnected, isTrue);
         expect(session.isCtrlDegraded, isFalse);
-        expect(find.byType(TerminalCtrlDegradedNotice), findsNothing);
       },
     );
   });
