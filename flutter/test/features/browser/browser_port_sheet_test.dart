@@ -32,42 +32,29 @@ void main() {
   }
 
   group('BrowserDetectedPort', () {
-    test('fromJson parses port, name, and known flag', () {
+    test('fromJson parses port and trimmed name', () {
       final vite = BrowserDetectedPort.fromJson(const {
         'port': 5173,
-        'name': 'vite',
-        'known': true,
+        'name': ' vite ',
       });
       expect(vite.port, 5173);
       expect(vite.name, 'vite');
-      expect(vite.known, isTrue);
 
-      final generic = BrowserDetectedPort.fromJson(const {
-        'port': 4000,
-        'name': ' node ',
-      });
-      expect(generic.port, 4000);
-      expect(generic.name, 'node');
-      expect(generic.known, isFalse);
-
-      expect(
-        vite,
-        const BrowserDetectedPort(port: 5173, name: 'vite', known: true),
-      );
+      expect(vite, const BrowserDetectedPort(port: 5173, name: 'vite'));
       expect(
         vite.hashCode,
-        const BrowserDetectedPort(
-          port: 5173,
-          name: 'vite',
-          known: true,
-        ).hashCode,
+        const BrowserDetectedPort(port: 5173, name: 'vite').hashCode,
       );
       expect(vite.toString(), contains('5173'));
       expect(vite.toString(), contains('vite'));
     });
 
     test('fromJson guards non-finite num values', () {
-      for (final bad in [double.nan, double.infinity, double.negativeInfinity]) {
+      for (final bad in [
+        double.nan,
+        double.infinity,
+        double.negativeInfinity,
+      ]) {
         final parsed = BrowserDetectedPort.fromJson({
           'port': bad,
           'name': 'broken',
@@ -79,7 +66,7 @@ void main() {
   });
 
   group('BrowserPortSheet', () {
-    testWidgets('renders detected services and pops port on tap', (
+    testWidgets('renders detected services uniformly and pops port on tap', (
       tester,
     ) async {
       int? picked;
@@ -105,14 +92,20 @@ void main() {
       expect(find.text(':5173'), findsOneWidget);
       expect(find.text('jupyter'), findsOneWidget);
       expect(find.text(':8888'), findsOneWidget);
-      expect(find.text('node'), findsOneWidget);
-      expect(find.text(':4000'), findsOneWidget);
 
-      // Known services show an accent dot; generic processes do not.
-      expect(find.byKey(const ValueKey('detected-port-dot-3773')), findsOneWidget);
-      expect(find.byKey(const ValueKey('detected-port-dot-5173')), findsOneWidget);
-      expect(find.byKey(const ValueKey('detected-port-dot-8888')), findsOneWidget);
-      expect(find.byKey(const ValueKey('detected-port-dot-4000')), findsNothing);
+      // Every detected service chip shows the uniform accent dot.
+      expect(
+        find.byKey(const ValueKey('detected-port-dot-3773')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('detected-port-dot-5173')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('detected-port-dot-8888')),
+        findsOneWidget,
+      );
 
       await tester.tap(find.byKey(const ValueKey('detected-port-3773')));
       await tester.pumpAndSettle();
@@ -131,7 +124,7 @@ void main() {
               node: testNode,
               ports: const [3000, 5173, 8000, 8080],
               initialDetectedPorts: const [
-                BrowserDetectedPort(port: 5173, name: 'vite', known: true),
+                BrowserDetectedPort(port: 5173, name: 'vite'),
               ],
             ),
           ),
@@ -159,8 +152,8 @@ void main() {
               node: testNode,
               ports: const [3000, 5173],
               initialDetectedPorts: const [
-                BrowserDetectedPort(port: 3000, name: 'next', known: true),
-                BrowserDetectedPort(port: 5173, name: 'vite', known: true),
+                BrowserDetectedPort(port: 3000, name: 'next'),
+                BrowserDetectedPort(port: 5173, name: 'vite'),
               ],
             ),
           ),
@@ -197,18 +190,24 @@ void main() {
         await tester.pump(const Duration(milliseconds: 300));
 
         expect(find.text('Running'), findsOneWidget);
-        expect(find.byKey(const ValueKey('browser-ports-loading')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('browser-ports-loading')),
+          findsOneWidget,
+        );
         // Common ports and Custom port remain interactive while loading.
         expect(find.text('3000'), findsOneWidget);
         expect(find.text('5173'), findsOneWidget);
         expect(find.text('Custom port'), findsOneWidget);
 
         completer.complete(const [
-          BrowserDetectedPort(port: 5173, name: 'vite', known: true),
+          BrowserDetectedPort(port: 5173, name: 'vite'),
         ]);
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('browser-ports-loading')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('browser-ports-loading')),
+          findsNothing,
+        );
         expect(find.text('vite'), findsOneWidget);
         expect(find.text(':5173'), findsOneWidget);
         expect(find.text('5173'), findsNothing);
@@ -219,37 +218,38 @@ void main() {
       },
     );
 
-    testWidgets('Common ports can be tapped while async loader is still in flight', (
-      tester,
-    ) async {
-      final completer = Completer<List<BrowserDetectedPort>>();
-      int? picked;
-      await tester.pumpWidget(
-        wrapSheetHost(
-          onResult: (value) => picked = value,
-          openSheet: (context) => showBrowserPortSheet(
-            context,
-            node: testNode,
-            ports: defaultBrowserPorts,
-            loadDetectedPorts: (_) => completer.future,
+    testWidgets(
+      'Common ports can be tapped while async loader is still in flight',
+      (tester) async {
+        final completer = Completer<List<BrowserDetectedPort>>();
+        int? picked;
+        await tester.pumpWidget(
+          wrapSheetHost(
+            onResult: (value) => picked = value,
+            openSheet: (context) => showBrowserPortSheet(
+              context,
+              node: testNode,
+              ports: defaultBrowserPorts,
+              loadDetectedPorts: (_) => completer.future,
+            ),
           ),
-        ),
-      );
+        );
 
-      await tester.tap(find.text('open'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.text('open'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
 
-      await tester.tap(find.text('8000'));
-      await tester.pumpAndSettle();
+        await tester.tap(find.text('8000'));
+        await tester.pumpAndSettle();
 
-      expect(picked, 8000);
+        expect(picked, 8000);
 
-      // Resolving after dispose must not throw setState after dispose.
-      completer.complete(mockBrowserDetectedPorts);
-      await tester.pump();
-      expect(tester.takeException(), isNull);
-    });
+        // Resolving after dispose must not throw setState after dispose.
+        completer.complete(mockBrowserDetectedPorts);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('empty loader result hides Running section cleanly', (
       tester,
@@ -327,7 +327,7 @@ void main() {
     });
 
     testWidgets(
-      'filters out-of-range ports and deduplicates duplicate detected ports',
+      'filters out-of-range ports, blank names, and deduplicates duplicate detected ports',
       (tester) async {
         await tester.pumpWidget(
           wrapSheetHost(
@@ -340,8 +340,10 @@ void main() {
                 BrowserDetectedPort(port: 0, name: 'zero'),
                 BrowserDetectedPort(port: -1, name: 'neg'),
                 BrowserDetectedPort(port: 70000, name: 'high'),
-                BrowserDetectedPort(port: 5173, name: 'vite', known: true),
-                BrowserDetectedPort(port: 5173, name: 'node'),
+                BrowserDetectedPort(port: 9000, name: ''),
+                BrowserDetectedPort(port: 9001, name: '   '),
+                BrowserDetectedPort(port: 5173, name: 'vite'),
+                BrowserDetectedPort(port: 5173, name: 'storybook'),
               ],
             ),
           ),
@@ -353,11 +355,39 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.byKey(const ValueKey('detected-port-5173')), findsOneWidget);
         expect(find.text('vite'), findsOneWidget);
-        expect(find.text('node'), findsNothing);
+        expect(find.text('storybook'), findsNothing);
         expect(find.text('zero'), findsNothing);
         expect(find.text('neg'), findsNothing);
         expect(find.text('high'), findsNothing);
         expect(find.text(':0'), findsNothing);
+        expect(find.byKey(const ValueKey('detected-port-9000')), findsNothing);
+        expect(find.byKey(const ValueKey('detected-port-9001')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'hides Running section when all entries are filtered out as invalid or blank',
+      (tester) async {
+        await tester.pumpWidget(
+          wrapSheetHost(
+            onResult: (_) {},
+            openSheet: (context) => showBrowserPortSheet(
+              context,
+              node: testNode,
+              ports: defaultBrowserPorts,
+              initialDetectedPorts: const [
+                BrowserDetectedPort(port: 0, name: 'zero'),
+                BrowserDetectedPort(port: 9000, name: '  '),
+              ],
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Running'), findsNothing);
+        expect(find.text('Common ports'), findsOneWidget);
       },
     );
 
@@ -378,7 +408,7 @@ void main() {
               node: testNode,
               ports: defaultBrowserPorts,
               initialDetectedPorts: const [
-                BrowserDetectedPort(port: 4321, name: longName, known: true),
+                BrowserDetectedPort(port: 4321, name: longName),
               ],
             ),
           ),
@@ -392,34 +422,5 @@ void main() {
         expect(find.text(':4321'), findsOneWidget);
       },
     );
-
-    testWidgets('renders empty-name detected port cleanly and pops port on tap', (
-      tester,
-    ) async {
-      int? picked;
-      await tester.pumpWidget(
-        wrapSheetHost(
-          onResult: (value) => picked = value,
-          openSheet: (context) => showBrowserPortSheet(
-            context,
-            node: testNode,
-            ports: defaultBrowserPorts,
-            initialDetectedPorts: const [
-              BrowserDetectedPort(port: 9000, name: ''),
-            ],
-          ),
-        ),
-      );
-
-      await tester.tap(find.text('open'));
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const ValueKey('detected-port-9000')), findsOneWidget);
-      expect(find.text(':9000'), findsOneWidget);
-
-      await tester.tap(find.byKey(const ValueKey('detected-port-9000')));
-      await tester.pumpAndSettle();
-      expect(picked, 9000);
-    });
   });
 }

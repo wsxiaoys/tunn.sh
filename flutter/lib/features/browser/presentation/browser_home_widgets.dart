@@ -625,7 +625,10 @@ class _BrowserPortSheetState extends State<BrowserPortSheet> {
     final seen = <int>{};
     return <BrowserDetectedPort>[
       for (final service in ports)
-        if (service.port > 0 && service.port <= 65535 && seen.add(service.port))
+        if (service.port > 0 &&
+            service.port <= 65535 &&
+            service.name.trim().isNotEmpty &&
+            seen.add(service.port))
           service,
     ];
   }
@@ -796,38 +799,33 @@ class _DetectedPortChip extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final muted = scheme.onSurfaceVariant;
-    final hasName = service.name.isNotEmpty;
     return ActionChip(
       key: ValueKey('detected-port-${service.port}'),
       onPressed: onPressed,
       label: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (service.known) ...[
-            Container(
-              key: ValueKey('detected-port-dot-${service.port}'),
-              width: 6,
-              height: 6,
-              decoration: BoxDecoration(
-                color: scheme.primary,
-                shape: BoxShape.circle,
+          Container(
+            key: ValueKey('detected-port-dot-${service.port}'),
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              color: scheme.primary,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              service.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: scheme.onSurface,
               ),
             ),
-            const SizedBox(width: 6),
-          ],
-          if (hasName) ...[
-            Flexible(
-              child: Text(
-                service.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: scheme.onSurface,
-                ),
-              ),
-            ),
-            const SizedBox(width: 3),
-          ],
+          ),
+          const SizedBox(width: 3),
           Text(
             ':${service.port}',
             style: theme.textTheme.labelMedium?.copyWith(
