@@ -85,7 +85,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		pr.RetireStalePool(r.ensureDetachTime())
 	}
 	r.token = newToken()
-	r.resetRace()
+	r.earlyW = nil
 	p, err := r.learn(ctx)
 	if err != nil {
 		// A failed re-punch (a transient relay outage, or the caller having been
@@ -130,30 +130,14 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	return newTransportConn(w.rw), nil
 }
 
-// resetRace clears the per-race state so race can run again for a reconnect.
-// Each race allocates its own counter, so late goroutines from an earlier race
-// can still finish safely without disturbing the new race's counter.
-func (r *runner) resetRace() {
-	r.mu.Lock()
-	// Bump the race sequence before clearing aborted/chosen so any late
-	// goroutine from an earlier race sees the new seq under r.mu and refuses
-	// to claim this race's r.chosen or publish a stale carryover winner.
-	r.raceSeq.Add(1)
-	r.attempts = nil
-	r.aborted = false
-	r.relayErr = nil
-	r.chosen.Store(nil)
-	r.mu.Unlock()
-	r.earlyW = nil
-}
-
 // takeEarlyWinner returns and clears any winner learnPeer established from the
-// local peer cache, recording it as the chosen path.
+// local peer cache, recording it as the chosen path on a fresh raceRun.
 func (r *runner) takeEarlyWinner() *winner {
 	w := r.earlyW
 	r.earlyW = nil
 	if w != nil {
-		r.chosen.Store(w)
+		run := r.newRace()
+		run.chosen.Store(w)
 	}
 	return w
 }

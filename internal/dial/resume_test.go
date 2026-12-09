@@ -951,8 +951,8 @@ func (g *gatedRelayTransport) Relay(context.Context, proto.RelayReq) (proto.Rela
 }
 
 // TestRacePerRaceCounterAndSeqIsolation proves that a delayed goroutine from an
-// earlier race finishing after resetRace() neither closes the new race's counter
-// prematurely ("no path") nor steals r.chosen with a stale winner.
+// earlier race finishing after a new race starts neither closes the new race's
+// counter prematurely ("no path") nor steals its chosen winner.
 func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 	t.Setenv("TUNN_PEER_RELAY", "0")
 
@@ -1015,9 +1015,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 				t.Fatal("race 1 did not exit on cancel")
 			}
 
-			// Reset for Race 2 while Race 1's DialRelay goroutine is still blocked.
-			r.resetRace()
-
+			// Start Race 2 while Race 1's DialRelay goroutine is still blocked.
 			type raceRes struct {
 				w   *winner
 				err error
@@ -1052,7 +1050,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			}
 
 			if lateWin {
-				// Late winner from race 1 must have been closed on seq mismatch.
+				// Late winner from race 1 must have been closed on its dead raceRun.
 				closedCh := make(chan error, 1)
 				go func() {
 					var b [1]byte
@@ -1144,8 +1142,6 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			t.Fatal("race 1 did not exit on cancel")
 		}
 
-		r.resetRace()
-
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel2()
 		err2Ch := make(chan error, 1)
@@ -1166,7 +1162,7 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 		}
 
 		// Race 2's DialRelay fails first with "target offline" while its probe is
-		// still in flight; wait for recordRelayErrIfSeq to store it.
+		// still in flight; wait for its raceRun to record relayErr.
 		close(call2.release)
 		select {
 		case <-call2.exited:
@@ -1174,7 +1170,8 @@ func TestRacePerRaceCounterAndSeqIsolation(t *testing.T) {
 			t.Fatal("race 2 DialRelay did not exit")
 		}
 		eventually(t, 2*time.Second, "race 2 relayErr recorded", func() bool {
-			return r.relayFailure() != nil
+			run := r.curRun.Load()
+			return run != nil && run.relayFailure() != nil
 		})
 
 		// Now Race 1's delayed DialRelay exits with context.Canceled: it must not
