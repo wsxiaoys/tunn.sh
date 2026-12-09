@@ -896,7 +896,8 @@ func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
 // updates from resize APCs, bare focus-out (\x1b[O) not stealing ownership,
 // real input taking ownership, Focus/Blur, and Close disowning before detach.
 func TestRexStreamDynamicOwnership(t *testing.T) {
-	t.Parallel()
+	// Serial: timing-sensitive — asserts ownership from recorded control-RPC
+	// ordering on a fake rex hub; flakes under -race load.
 	fs := newFakeRexServer(t)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
@@ -1034,7 +1035,8 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 // TestRexStreamResizePixels verifies ResizePixels sends cell_width_px and
 // cell_height_px when non-zero, and session forwards pixel cell sizes.
 func TestRexStreamResizePixels(t *testing.T) {
-	t.Parallel()
+	// Serial: timing-sensitive — asserts recorded control-RPC ordering
+	// (own_block before resize); see TestRexStreamDynamicOwnership.
 	fs := newFakeRexServer(t)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
@@ -1093,7 +1095,8 @@ func TestRexStreamResizePixels(t *testing.T) {
 // block upon taking ownership, and blurred viewport changes update the
 // remembered geometry for the next Focus.
 func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
-	t.Parallel()
+	// Serial: timing-sensitive — asserts recorded control-RPC ordering
+	// (own_block before resize before write) and the focus/blur ownership flip.
 	fs := newFakeRexServer(t)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
