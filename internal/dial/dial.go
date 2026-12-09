@@ -197,6 +197,21 @@ type Config struct {
 	// probe is due (0 = DefaultUpgradeCooldown).
 	UpgradeCooldown time.Duration
 
+	// PingInterval overrides the resume keepalive PING interval when > 0 and
+	// less than DeadTimeout (0 = resume.ClientDefaults().PingInterval).
+	PingInterval time.Duration
+	// DegradeCheckInterval is how often live direct QUIC stats are polled
+	// while riding a direct path (0 = DefaultDegradeCheckInterval).
+	DegradeCheckInterval time.Duration
+	// DegradeConfirmDelay is how long upgradeLoop waits after direct health
+	// turns suspect before running a confirming SampleRTT probe (0 =
+	// DefaultDegradeConfirmDelay).
+	DegradeConfirmDelay time.Duration
+	// DegradeBackoff is the retry schedule after a confirmed degradation could
+	// not swap to a better relay/peer-relay; the last entry repeats (nil =
+	// DefaultDegradeBackoff).
+	DegradeBackoff []time.Duration
+
 	// ActiveMigrateTimeout bounds the 1-RTT QUIC path probe during active
 	// connection migration on a network change (0 = DefaultActiveMigrateTimeout).
 	ActiveMigrateTimeout time.Duration
@@ -285,6 +300,7 @@ func Run(ctx context.Context, cfg Config) error {
 		transport:    tr,
 		port:         port,
 		upgradeKick:  make(chan struct{}, 1),
+		degradeWake:  make(chan struct{}, 1),
 		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6},
 	}
 	return r.run(ctx)
@@ -347,6 +363,14 @@ type runner struct {
 	// wait out the loop's current backoff or cooldown. Nil when no loop is
 	// running; kickUpgrade tolerates that.
 	upgradeKick chan struct{}
+	// degradeWake wakes upgradeLoop immediately (buffered 1) when
+	// observeDirectRTT sees a degraded RTT sample on pathDirect. Nil-safe.
+	degradeWake chan struct{}
+	// healthMu is strictly a leaf lock protecting health (direct link quality
+	// tracking and persistent post-downgrade state). Never acquire other runner
+	// locks or call into resume.Client while holding healthMu.
+	healthMu sync.Mutex
+	health   directHealth
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and

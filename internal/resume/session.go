@@ -114,6 +114,10 @@ const DefaultMaxInbuf = 4 << 20 // 4 MiB
 // DefaultGraceTTL is how long a detached session survives awaiting a reattach.
 const DefaultGraceTTL = 15 * time.Minute
 
+// maxPendingPings caps the FIFO of in-flight PING send timestamps so a
+// pathological peer that never replies cannot grow the slice without bound.
+const maxPendingPings = 16
+
 // ClientDefaults returns the config for the caller side (its outgoing buffer is
 // client→node).
 func ClientDefaults() Config {
@@ -254,19 +258,23 @@ type session struct {
 	lastData   time.Time
 	detachedAt time.Time
 
-	// lastPingSent is when the most recent PING frame was written; a PONG
-	// completing it yields an RTT sample (used by the caller's background path
-	// upgrade). rtt/haveRTT hold the latest sample and rttCh fans each new
-	// sample out to SampleRTT waiters.
-	lastPingSent time.Time
-	rtt          time.Duration
-	haveRTT      bool
-	rttCh        chan time.Duration
+	// pingSent records the send timestamps of in-flight PING frames in FIFO
+	// order (bounded to maxPendingPings); matching PONGs pop the oldest entry
+	// so overlapping PINGs yield accurate RTT samples. rtt/haveRTT hold the
+	// latest sample and rttCh fans each new sample out to SampleRTT waiters.
+	pingSent []time.Time
+	rtt      time.Duration
+	haveRTT  bool
+	rttCh    chan time.Duration
 
 	// frozen implements the live-swap freeze: while frozen the read loop parks
 	// at a frame boundary (holding the frame it read) so a handoff can read a
-	// stable receive offset.
-	frozen bool
+	// stable receive offset. detachPendingGen defers a detach(gen) observed
+	// while frozen (e.g. the server closing the old leg right as REATTACH auth
+	// succeeds) until either setReattach supersedes gen or unfreeze reveals
+	// the swap failed.
+	frozen           bool
+	detachPendingGen uint64
 
 	owner string
 
@@ -382,6 +390,7 @@ func (s *session) terminate(err error) {
 	s.closed = true
 	s.closeErr = err
 	s.connected = false
+	s.detachPendingGen = 0
 	tr := s.tr
 	s.tr = nil
 	s.resetWriteProbeLocked()
@@ -453,7 +462,23 @@ func (s *session) detach(gen uint64) {
 		s.mu.Unlock()
 		return
 	}
+	if s.frozen && !s.closeSent {
+		// A live transport swap is in flight; defer detaching until unfreeze
+		// unless setReattach supersedes gen first. Otherwise the server
+		// closing old on reattach before frameOK reaches us causes a spurious
+		// OnTransport(false) -> OnTransport(true) glitch.
+		s.detachPendingGen = gen
+		tr := s.tr
+		s.tr = nil
+		s.broadcastLocked()
+		s.mu.Unlock()
+		if tr != nil {
+			tr.Close()
+		}
+		return
+	}
 	tr, closing := s.detachLocked()
+	s.detachPendingGen = 0
 	s.mu.Unlock()
 	s.finishDetach(tr, closing)
 }
@@ -490,12 +515,13 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	gen := s.gen
 	s.tr = tr
 	s.connected = true
+	s.detachPendingGen = 0
 	s.sentOffset = replayStart
 	s.trimLocked()
 	now := time.Now()
 	s.lastRecv = now
 	s.lastData = now
-	s.lastPingSent = time.Time{}
+	s.pingSent = nil
 	s.detachedAt = time.Time{}
 	s.rotateWriteProbeLocked()
 	s.broadcastLocked()
@@ -519,7 +545,7 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	now := time.Now()
 	s.lastRecv = now
 	s.lastData = now
-	s.lastPingSent = time.Time{}
+	s.pingSent = nil
 	s.rotateWriteProbeLocked()
 	s.broadcastLocked()
 	s.mu.Unlock()

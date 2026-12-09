@@ -2016,12 +2016,12 @@ func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 // stream to count emitted frames by type without perturbing the transport.
 type frameCountConn struct {
 	net.Conn
-	mu        sync.Mutex
-	magicRem  int
-	hdrBuf    [5]byte
-	hdrHave   int
+	mu         sync.Mutex
+	magicRem   int
+	hdrBuf     [5]byte
+	hdrHave    int
 	payloadRem uint32
-	pings     *atomic.Int64
+	pings      *atomic.Int64
 }
 
 func newFrameCountConn(c net.Conn, pings *atomic.Int64) *frameCountConn {
@@ -2443,4 +2443,330 @@ func TestWriteTriggeredProbeBackpressureNoFalseSever(t *testing.T) {
 	if !bytes.Equal(gotClient, clientPayload) {
 		t.Fatalf("client->server payload = %q, want %q", gotClient, clientPayload)
 	}
+}
+
+type gatePongConn struct {
+	net.Conn
+	mu      sync.Mutex
+	gated   bool
+	seenCh  chan struct{}
+	release chan struct{}
+}
+
+func (c *gatePongConn) Write(b []byte) (int, error) {
+	if len(b) == 5 && b[0] == framePong {
+		c.mu.Lock()
+		first := !c.gated
+		if first {
+			c.gated = true
+		}
+		c.mu.Unlock()
+		if first {
+			close(c.seenCh)
+			<-c.release
+		}
+	}
+	return c.Conn.Write(b)
+}
+
+// TestOverlappingPingsFIFORTT proves overlapping PING frames match their PONGs
+// in FIFO order (via OnRTT and SampleRTT) and cap pending timestamps cleanly.
+func TestOverlappingPingsFIFORTT(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ServerDefaults())
+	defer m.Close()
+
+	c1, s1 := net.Pipe()
+	gp := &gatePongConn{
+		Conn:    s1,
+		seenCh:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	go func() { _ = m.Serve(gp) }()
+
+	rttCh := make(chan time.Duration, 16)
+	ccfg := ClientDefaults()
+	ccfg.PingInterval = time.Hour
+	ccfg.OnRTT = func(d time.Duration) { rttCh <- d }
+
+	var dialed atomic.Bool
+	cl, err := NewClient(func() (net.Conn, error) {
+		if dialed.Swap(true) {
+			return nil, errors.New("unexpected redial")
+		}
+		return c1, nil
+	}, ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = cl.Run(ctx) }()
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	sc, err := m.Accept()
+	if err != nil {
+		t.Fatalf("m.Accept: %v", err)
+	}
+	defer sc.Close()
+	// Drain initial OPEN OnRTT sample.
+	select {
+	case <-rttCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing initial OPEN OnRTT sample")
+	}
+
+	// Send PING #1 and wait until server starts writing PONG #1 (gated).
+	cl.s.queuePing()
+	select {
+	case <-gp.seenCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never sent PONG #1")
+	}
+
+	// Wait 90ms before sending overlapping PING #2 via SampleRTT.
+	time.Sleep(90 * time.Millisecond)
+	sampleCh := make(chan time.Duration, 1)
+	go func() {
+		sctx, scancel := context.WithTimeout(ctx, 3*time.Second)
+		defer scancel()
+		d, ok := cl.SampleRTT(sctx)
+		if !ok {
+			return
+		}
+		sampleCh <- d
+	}()
+
+	// Let PING #2 flush out of writeLoop while PONG #1 is still gated.
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		cl.s.mu.Lock()
+		n := len(cl.s.pingSent)
+		cl.s.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for 2 overlapping PINGs in pingSent")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(gp.release)
+
+	var d1, d2 time.Duration
+	select {
+	case d1 = <-rttCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRTT #1")
+	}
+	select {
+	case d2 = <-rttCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRTT #2 (second PONG was dropped)")
+	}
+	select {
+	case sd := <-sampleCh:
+		if sd != d1 {
+			t.Fatalf("SampleRTT = %s, want %s (first FIFO PONG)", sd, d1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SampleRTT did not receive PONG")
+	}
+	if d1 < 100*time.Millisecond {
+		t.Fatalf("first PING RTT = %s, want >= 100ms (FIFO must not be overwritten by second PING)", d1)
+	}
+	if d2 <= 0 || d2 >= d1-50*time.Millisecond {
+		t.Fatalf("second PING RTT = %s (first = %s), want positive and substantially shorter than first", d2, d1)
+	}
+
+	// Also verify bounded FIFO capacity (maxPendingPings = 16).
+	s := newSession(SID{}, make([]byte, 32), ClientDefaults(), roleClient)
+	s.mu.Lock()
+	for range maxPendingPings + 4 {
+		s.pushPingLocked(time.Now())
+	}
+	if len(s.pingSent) != maxPendingPings {
+		s.mu.Unlock()
+		t.Fatalf("len(pingSent) = %d, want %d", len(s.pingSent), maxPendingPings)
+	}
+	for i := range maxPendingPings {
+		if _, ok := s.notePongLocked(); !ok {
+			s.mu.Unlock()
+			t.Fatalf("notePongLocked %d returned false", i)
+		}
+	}
+	if _, ok := s.notePongLocked(); ok {
+		s.mu.Unlock()
+		t.Fatal("extra notePongLocked returned true after draining bounded FIFO")
+	}
+	if s.pingSent != nil {
+		s.mu.Unlock()
+		t.Fatalf("pingSent = %v, want nil after draining", s.pingSent)
+	}
+	s.mu.Unlock()
+}
+
+type delayOKConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (c *delayOKConn) Write(b []byte) (int, error) {
+	if len(b) >= 5 && b[0] == frameOK {
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Write(b)
+}
+
+// TestSwapTransportOldCloseDuringHandshakeNoDetach pins that when the server
+// closes the old transport upon authenticating REATTACH before the client reads
+// frameOK (as happens with synchronous net.Pipe relays), the client suppresses
+// the transient detach while frozen and emits zero OnTransport(false) events.
+// Conversely, if the swap is rejected after the old transport died, unfreeze
+// fires the deferred detach so the reconnect loop recovers.
+func TestSwapTransportOldCloseDuringHandshakeNoDetach(t *testing.T) {
+	t.Parallel()
+
+	t.Run("swap-succeeds-zero-down-events", func(t *testing.T) {
+		t.Parallel()
+		m := NewManager(ServerDefaults())
+		defer m.Close()
+
+		c1, s1 := net.Pipe()
+		go func() { _ = m.Serve(s1) }()
+
+		var dialed atomic.Bool
+		cl, err := NewClient(func() (net.Conn, error) {
+			if dialed.Swap(true) {
+				return nil, errors.New("unexpected redial")
+			}
+			return c1, nil
+		}, ClientDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { _ = cl.Run(ctx) }()
+		select {
+		case <-cl.Ready():
+		case <-time.After(5 * time.Second):
+			t.Fatal("client never became ready")
+		}
+		sc, err := m.Accept()
+		if err != nil {
+			t.Fatalf("m.Accept: %v", err)
+		}
+		defer sc.Close()
+
+		var downs atomic.Int32
+		cl.OnTransport(func(up bool) {
+			if !up {
+				downs.Add(1)
+			}
+		})
+		defer cl.OnTransport(nil)
+
+		// Delay server frameOK on s2 so server's setReattach closes s1 (causing
+		// client readLoop(gen1) to hit EOF) BEFORE client receives frameOK on c2.
+		c2, s2 := net.Pipe()
+		go func() { _ = m.Serve(&delayOKConn{Conn: s2, delay: 40 * time.Millisecond}) }()
+
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		defer scancel()
+		if _, err := cl.SwapTransportIf(sctx, c2, nil); err != nil {
+			t.Fatalf("SwapTransportIf: %v", err)
+		}
+		if d := downs.Load(); d != 0 {
+			t.Fatalf("observed %d OnTransport(false) events during swap, want 0", d)
+		}
+		if !cl.Connected() {
+			t.Fatal("client not connected after swap")
+		}
+		if _, err := cl.Conn().Write([]byte("post-swap")); err != nil {
+			t.Fatalf("write after swap: %v", err)
+		}
+		if got := string(readN(t, sc, len("post-swap"))); got != "post-swap" {
+			t.Fatalf("read after swap = %q, want post-swap", got)
+		}
+	})
+
+	t.Run("swap-rejected-after-old-died-detaches", func(t *testing.T) {
+		t.Parallel()
+		m := NewManager(ServerDefaults())
+		defer m.Close()
+
+		c1, s1 := net.Pipe()
+		redialed := make(chan struct{}, 1)
+		var dialN atomic.Int32
+		cl, err := NewClient(func() (net.Conn, error) {
+			if dialN.Add(1) == 1 {
+				go func() { _ = m.Serve(s1) }()
+				return c1, nil
+			}
+			select {
+			case redialed <- struct{}{}:
+			default:
+			}
+			c3, s3 := net.Pipe()
+			go func() { _ = m.Serve(s3) }()
+			return c3, nil
+		}, ClientDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { _ = cl.Run(ctx) }()
+		select {
+		case <-cl.Ready():
+		case <-time.After(5 * time.Second):
+			t.Fatal("client never became ready")
+		}
+		sc, err := m.Accept()
+		if err != nil {
+			t.Fatalf("m.Accept: %v", err)
+		}
+		defer sc.Close()
+
+		downCh := make(chan struct{}, 4)
+		cl.OnTransport(func(up bool) {
+			if !up {
+				select {
+				case downCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+		defer cl.OnTransport(nil)
+
+		c2, s2 := net.Pipe()
+		go func() { _ = m.Serve(s2) }()
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		defer scancel()
+		_, err = cl.SwapTransportIf(sctx, c2, func(time.Duration) bool {
+			// Kill the old transport while frozen, then reject the swap.
+			_ = c1.Close()
+			time.Sleep(20 * time.Millisecond)
+			return false
+		})
+		if !errors.Is(err, ErrSwapRejected) {
+			t.Fatalf("SwapTransportIf err = %v, want ErrSwapRejected", err)
+		}
+		select {
+		case <-downCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("expected deferred OnTransport(false) after swap rejection with dead old transport")
+		}
+		select {
+		case <-redialed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("client did not redial after deferred detach")
+		}
+	})
 }
