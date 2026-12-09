@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-08
+Last updated: 2026-12-09
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-<name>.md` with a real
@@ -9,16 +9,36 @@ scope and phases, and is removed once shipped (git history keeps the record).
 
 ---
 
-## Transport & NAT traversal candidates (2026-12-08)
+## Transport, NAT traversal & mobile resilience candidates (2026-12-09)
 
-High-ROI transport and NAT traversal improvements not yet in `tunn.sh`, kept
-with concrete triggers (skipping items already shipped: single-socket
-`quic.Transport` demux, relay-first + zero-drop `SwapTransport`, 0-RTT
-`earlyLink`, `natcache`/`peercache`, lateral peer-relay RTT dual-gate
-hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`,
-native OS path monitors, QUIC active connection migration, dual-stack IPv6
-direct classification + concurrent IPv4/IPv6 STUN):
+High-ROI transport, NAT traversal, and mobile resilience improvements not yet in
+`tunn.sh`, kept with concrete triggers (skipping items already shipped:
+single-socket `quic.Transport` demux, relay-first + zero-drop `SwapTransport`,
+0-RTT `earlyLink`, `natcache`/`peercache`, lateral peer-relay RTT dual-gate
+hysteresis, `QUICInitialPacketSize=1200` + PMTUD, `netmon`, `ssh443`, native OS
+path monitors, QUIC active connection migration, dual-stack IPv6 direct
+classification + concurrent IPv4/IPv6 STUN, write-triggered active liveness
+probe (#704)):
 
+- **Rule-based VPN / split-tunnel STUN resilience + `prflx` / `OBSERVED_ADDRESS` reflection**:
+  today `internal/stun/conn.go` classifies any `m1 != m2` dual-STUN response as
+  `NATSymmetric` and `internal/node/direct.go` discards `srflx` to `nil`. On dev
+  machines running rule-based split-tunnel VPNs (Clash/Mihomo/Surge), one STUN
+  server going `DIRECT` and the other going `PROXY` yields `m1.Addr() != m2.Addr()`
+  (not a true symmetric NAT), or both STUN servers exit via a proxy IP that does
+  not match the direct route to the target node. Distinguish different-IP split
+  exits from same-IP port-changing symmetric NATs (retaining candidate mappings),
+  let nodes dynamically learn and punch back to the observed `pkt.SrcAddr`
+  (`prflx`) on token-authenticated `PunchPing` packets, and optionally echo
+  `OBSERVED_ADDRESS` along live direct/peer-relay paths. *Trigger:* direct WAN
+  punch failures on machines behind rule-based VPNs.
+- **One-sided symmetric NAT port-stride prediction**: today a symmetric caller
+  against a port-restricted cone node fails `direct-wan` because the node's
+  spray misses the caller's newly allocated port. Dual-STUN already yields two
+  mapped ports `(p1, p2)`, so spraying a small window (~8–16 ports) around
+  `p2 + Δ` is nearly free for linear NAT444/CGNAT allocators (distinct from
+  256-port birthday probing). *Trigger:* telemetry showing frequent
+  symmetric-caller → cone-node fallback to relay.
 - **Captive portal + NAT hairpinning detection**: add a plaintext HTTP `:80`
   `GET /generate_204` handler to `internal/edgehttp` echoing a challenge header
   (`X-Tunn-Challenge` → `X-Tunn-Response`, exempt from `:80 → :443` force-HTTPS
@@ -30,21 +50,27 @@ direct classification + concurrent IPv4/IPv6 STUN):
   caching `hairpin` in `natcache` so same-public-IP dials skip futile WAN
   punches when AP isolation blocks LAN. *Trigger:* public-Wi-Fi UX complaints
   or same-NAT hairpin blackholes.
-- **One-sided symmetric NAT port-stride prediction**: today a symmetric caller
-  against a port-restricted cone node fails `direct-wan` because the node's
-  spray misses the caller's newly allocated port. Dual-STUN already yields two
-  mapped ports `(p1, p2)`, so spraying a small window around `p2 + Δ` is nearly
-  free for linear NAT444 allocators. *Trigger:* telemetry showing frequent
-  symmetric-caller → cone-node fallback to relay.
-- **Signed Room Manifest**: today the node's QUIC cert is pinned to the host
-  key learned over authenticated signaling, so a compromised control plane
-  could still MITM a first-time TOFU dial or inject a rogue member key. Signing
-  the room membership + node host-key manifest with an admin SSH key and
-  monotonic revision lets nodes and dialers verify offline without trusting the
-  central server. *Trigger:* security hardening milestone or
-  enterprise/self-host threat-model demand.
+- **Node uplink Make-Before-Break edge handoff**: when a central relay edge
+  signals drain (or the node's single SSH+yamux uplink degrades), dial a fresh
+  uplink to a healthy edge before tearing down the old one so edge deploys cause
+  zero signaling or relay interruption for online nodes. *Trigger:* user-visible
+  reconnect blips during edge deploys.
+- **iOS background grace & `NWPathMonitor` noise filtering**: request a short
+  `beginBackgroundTask` (~30 s) on app backgrounding so brief app switches keep
+  the live socket up with zero reconnect before handing off to `resume`'s
+  15-minute grace window; throttle background keepalives; and filter benign
+  interface refreshes (e.g. IPv6 temporary address churn) in `NWPathMonitor`
+  before firing `ProbeNow`/socket rebinds. *Trigger:* unnecessary reconnect
+  jitter on iOS app switches or background wakes.
+- **Speculative local echo in Flutter terminal (`conduit_vt`)**: Mosh-style
+  lightweight local echo prediction for printable keystrokes on high-RTT links
+  (200–400 ms), auto-disabling on no-echo (password) and alt-screen TUI modes
+  and reconciling against server output. *Trigger:* high-RTT mobile typing
+  latency complaints.
 
 **Consciously excluded from this layer** (so they are not re-derived):
+- **Corporate `HTTP_PROXY` / `HTTPS_PROXY` (`HTTP CONNECT` / `SOCKS5`) tunneling on `ssh443`** —
+  low ROI for target users relative to proxy-auth/NTLM edge-case surface.
 - **TUN / userspace netstack / L3 routing / eBPF interception** — violates the
   zero-root, no-`/dev/net/tun`, single-static-binary contract.
 - **UPnP IGD / NAT-PMP / PCP port mapping** — low ROI: residential networks
@@ -197,11 +223,11 @@ Related: `internal/server/drain.go`, `internal/interedge/interedge.go`,
 
 ---
 
-## Technical debt backlog (2026-12-08 status)
+## Technical debt backlog (2026-12-09 status)
 
 Deferred items from the December 2026 codebase-wide technical debt review — worth doing on demand, not urgent:
 
-- **Split remaining large Go packages & Flutter widgets on demand**: `internal/muxer` (~9.4k LOC; `rex_proto.go`, `rex_hub.go`, `hc_hub.go`, `hc_proto.go`), `internal/dial` (~8.9k LOC; `race.go` vs `relayfirst.go`, dual CLI/embedded relay & signal stacks), and remaining ~1k-LOC Flutter/native files (`browser_page.dart`, `theme_sheet.dart`, `app_shell.dart`, `inbox_page.dart`, `TunnBrowserWebView.swift`). (`internal/node/session.go` and the 7 large `features/terminal` files were split in PR #622 and `fd471ae`.)
+- **Split remaining large Go packages & Flutter files on demand**: `internal/muxer` (`rex_proto.go` split and `hc_`/`rex_` hub boilerplate collapsed in PR #684; remaining ~1k-LOC files are `rex_stream.go` and `rex_hub.go`), `internal/dial` (per-race `raceRun` extraction and shared `pinger`/`runner` UDP/STUN/QUIC/punch layer landed in PRs #682 and #690; remaining split candidate is `race.go` vs `relayfirst.go` and dual CLI/embedded relay & signal stacks), and remaining ~1k+ LOC Flutter files (`app_shell.dart` ~1.2k LOC after #686 lifecycle convergence; `app_palette.dart` ~1.5k LOC). (`internal/node/session.go` and the 7 large `features/terminal` files were split in PR #622 and `fd471ae`; native path monitor & push-queue dedup landed in #681.)
 - **Dart DL ABI verification / `ffigen` for `cmd/libtunn`**: FFI symbol exports are now derived from `cmd/libtunn/export.go` as the single source of truth (`make ffi-exports` + `TestFFIExportsSSOT` drift tests), and the dylib-loading boilerplate was extracted into `flutter/lib/core/native/tunn_dylib_loader.dart`; remaining deferred work is evaluating `ffigen` / Dart DL ABI verification for `cmd/libtunn/dart_dl.go`.
 - **Move `RoomAgentsBlob` unsealing into `cmd/libtunn`**: Shared Go/Dart golden JSON contract tests shipped in `a84a21f`; remaining optional cleanup is moving `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `room_agents_codec.dart` and evaluating alternatives for `pinenacl`'s remaining Ed25519 call sites).
 - **Remaining Go test parallelization & timing tail**: Isolated Go tests across `deps_test.go`, `cmd/tunn`, `cmd/tunn.sh`, `cmd/libtunn`, and `internal/*` now run with `t.Parallel()` (1,066 `t.Parallel()` calls across 1,455 top-level `Test*` functions), and synchronization `time.Sleep` waits have been replaced with deterministic channels or bounded `time.NewTicker` polling (51 `time.Sleep` calls remain, all semantic TTL/debounce/latency/negative-assertion waits, goroutine-leak settles, or opt-in live `rex`/`hc` tests); only process-global/env-mutating tests (`t.Setenv`, `cmd/tunn` `web*`/CLI seams, `cmd/libtunn` global registries/pools) remain sequential unless refactored to injected structs.
@@ -215,6 +241,21 @@ Deferred items from the December 2026 codebase-wide technical debt review — wo
 
 Considered and consciously not done. Kept so they are not re-derived — each
 carries why it was dropped and what would revive it.
+
+### Signed Room Manifest — dropped 2026-12-09
+
+Signing room membership and node `host_ed25519` manifests with an admin SSH key
+and monotonic revision (similar to Tailscale Lock) would prevent a compromised
+central relay from MITMing first-time TOFU dials or injecting a rogue member
+key. **Dropped:** disproportionate product and operational complexity for
+personal/small-team rooms — it introduces a root signing key / recovery-key
+lockout hazard, multi-admin signing chains with CAS revision conflict handling,
+local anti-rollback persistence on every node and client, and breaks
+zero-friction auto-enrollment of newly booted nodes (which would block until an
+online signing device counter-signs).
+
+Revival trigger: enterprise / adversarial-relay threat-model demand, implemented
+strictly as an opt-in room setting (default off).
 
 ### Cloud VM spawning & orchestration — dropped 2026-12-08
 
