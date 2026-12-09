@@ -92,7 +92,6 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 // relay and is then upgraded to a direct path reports the relay first, then the
 // upgraded kind, so the UI can move the badge when the swap lands.
 func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
-	t.Parallel()
 	key := testHostKey(t)
 	mgr := resume.NewManager(resume.ServerDefaults())
 	defer mgr.Close()
