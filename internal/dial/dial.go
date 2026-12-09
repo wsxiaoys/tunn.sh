@@ -51,7 +51,6 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
 )
 
 // DefaultHeadStart is how long the direct LAN candidates get before the race
@@ -281,7 +280,13 @@ func Run(ctx context.Context, cfg Config) error {
 	if tr == nil {
 		tr = newSSHCLI(cfg, port)
 	}
-	r := &runner{cfg: cfg, transport: tr, port: port, upgradeKick: make(chan struct{}, 1)}
+	r := &runner{
+		cfg:          cfg,
+		transport:    tr,
+		port:         port,
+		upgradeKick:  make(chan struct{}, 1),
+		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6},
+	}
 	return r.run(ctx)
 }
 
@@ -291,16 +296,7 @@ type runner struct {
 	port      string
 	token     string
 
-	udpMu       sync.RWMutex
-	udpShutdown bool
-	pc          net.PacketConn
-	stunPC      *stun.ChanConn
-	stunCh      chan stun.Datagram
-	tr          *quic.Transport
-	udpClosed   chan struct{}
-	udpCtx      context.Context
-	udpCancel   context.CancelFunc
-	retired     []*retiredUDP
+	udpTransport
 	// activeDirectMu guards activeDirect, the live pathDirect *quicPipe (nil
 	// when the session is on relay/peer-relay or detached).
 	activeDirectMu sync.Mutex

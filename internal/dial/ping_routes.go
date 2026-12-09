@@ -297,7 +297,7 @@ func drainWan(ch <-chan wanDial, n int) {
 func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAttempt {
 	r := RouteResult{Route: RoutePeer}
 	start := time.Now()
-	resp, err := p.transport.Relay(ctx, proto.RelayReq{Version: 1, Candidates: p.callerCandidates(srflx)})
+	resp, err := p.transport.Relay(ctx, proto.RelayReq{Version: 1, Candidates: p.callerCandidates(srflx, p.srflx6)})
 	if err != nil {
 		return failedAttempt(r, "relay: "+err.Error(), start)
 	}

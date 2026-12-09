@@ -143,7 +143,8 @@ func earlyRunner(t *testing.T, d time.Duration, cachePath string) *runner {
 	if d > 0 {
 		pc = newDelayPC(real, d)
 	}
-	r := &runner{cfg: Config{Log: io.Discard, TicketCachePath: cachePath}, pc: pc}
+	r := &runner{cfg: Config{Log: io.Discard, TicketCachePath: cachePath}}
+	r.pc = pc
 	r.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = r.tr.Close()
@@ -355,7 +356,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -408,7 +409,7 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := mustLoopback(t)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -454,7 +455,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -651,7 +652,7 @@ func TestTicketCacheDisabled(t *testing.T) {
 	pc := mustLoopback(t)
 	defer pc.Close()
 	dir := t.TempDir()
-	r := &runner{cfg: Config{CacheDir: dir}, pc: pc}
+	r := &runner{cfg: Config{CacheDir: dir}, udpTransport: udpTransport{pc: pc}}
 
 	got := r.ticketCacheFor(pub)
 	if got == nil {

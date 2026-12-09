@@ -80,7 +80,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	defer r.raceMu.Unlock()
 	r.clearActiveDirect()
 	r.rebindNeeded.Store(false)
-	r.rebindUDP(ctx)
+	r.rebind(ctx)
 	if pr, ok := r.transport.(stalePoolRetirer); ok {
 		pr.RetireStalePool(r.ensureDetachTime())
 	}

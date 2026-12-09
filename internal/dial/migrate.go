@@ -2,45 +2,15 @@ package dial
 
 import (
 	"context"
-	"net"
-	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
-
-	"tunn.sh/internal/stun"
 )
 
 // maxRetiredUDP caps how many retired transports may accumulate on one live
 // QUIC connection before tryActiveMigrate defers to normal redial fallback,
 // bounding open UDP FDs across pathological rapid-roam loops.
 const maxRetiredUDP = 16
-
-// retiredUDP holds a QUIC transport + UDP socket whose close is deferred until
-// the live QUIC connection that still references it closes (or the runner tears
-// down all UDP state). In quic-go, calling Transport.Close on any transport
-// that still has a connection registered in its handlers map destroys that
-// connection — including after AddPath/Probe/Switch.
-type retiredUDP struct {
-	tr     *quic.Transport
-	pc     net.PacketConn
-	cancel context.CancelFunc
-	once   sync.Once
-}
-
-func (u *retiredUDP) close() {
-	u.once.Do(func() {
-		if u.cancel != nil {
-			u.cancel()
-		}
-		if u.tr != nil {
-			_ = u.tr.Close()
-		}
-		if u.pc != nil {
-			_ = u.pc.Close()
-		}
-	})
-}
 
 func (r *runner) setActiveDirect(w *winner) {
 	var qp *quicPipe
@@ -70,91 +40,6 @@ func (r *runner) activeMigrateTimeout() time.Duration {
 		return r.cfg.ActiveMigrateTimeout
 	}
 	return DefaultActiveMigrateTimeout
-}
-
-// retireUDP defers closing (tr, pc) until qconn's context ends or teardownUDP
-// runs. If the runner's UDP state is already shut down, it closes immediately.
-func (r *runner) retireUDP(qconn *quic.Conn, tr *quic.Transport, pc net.PacketConn) {
-	if tr == nil && pc == nil {
-		return
-	}
-	watchCtx, watchCancel := context.WithCancel(context.Background())
-	u := &retiredUDP{tr: tr, pc: pc, cancel: watchCancel}
-
-	r.udpMu.Lock()
-	if r.udpShutdown {
-		r.udpMu.Unlock()
-		u.close()
-		return
-	}
-	r.retired = append(r.retired, u)
-	r.udpMu.Unlock()
-
-	go func() {
-		select {
-		case <-qconn.Context().Done():
-			r.removeRetired(u)
-			u.close()
-		case <-watchCtx.Done():
-		}
-	}()
-}
-
-func (r *runner) removeRetired(u *retiredUDP) {
-	r.udpMu.Lock()
-	for i, x := range r.retired {
-		if x == u {
-			r.retired[i] = r.retired[len(r.retired)-1]
-			r.retired[len(r.retired)-1] = nil
-			r.retired = r.retired[:len(r.retired)-1]
-			break
-		}
-	}
-	r.udpMu.Unlock()
-}
-
-// promoteUDP installs a freshly migrated (newPC, newTR) as the runner's active
-// UDP transport, stops the old non-QUIC reader immediately, and retires the old
-// (tr, pc) tied to qconn's lifetime so qconn is not destroyed.
-func (r *runner) promoteUDP(ctx context.Context, qconn *quic.Conn, newPC net.PacketConn, newTR *quic.Transport) bool {
-	closed := make(chan struct{})
-	stunCh := make(chan stun.Datagram, 32)
-	stunPC := stun.NewChanConn(newTR.WriteTo, newTR.Conn.LocalAddr, stunCh, closed)
-	udpCtx, udpCancel := context.WithCancel(ctx)
-
-	r.udpMu.Lock()
-	if r.udpShutdown {
-		r.udpMu.Unlock()
-		udpCancel()
-		close(closed)
-		_ = newTR.Close()
-		_ = newPC.Close()
-		return false
-	}
-	oldClosed := r.udpClosed
-	oldCancel := r.udpCancel
-	oldTR := r.tr
-	oldPC := r.pc
-
-	r.pc = newPC
-	r.tr = newTR
-	r.stunCh = stunCh
-	r.stunPC = stunPC
-	r.udpClosed = closed
-	r.udpCtx = udpCtx
-	r.udpCancel = udpCancel
-	r.udpMu.Unlock()
-
-	if oldCancel != nil {
-		oldCancel()
-	}
-	if oldClosed != nil {
-		close(oldClosed)
-	}
-	r.retireUDP(qconn, oldTR, oldPC)
-
-	go r.readNonQUIC(udpCtx, newTR, stunCh)
-	return true
 }
 
 // tryActiveMigrate attempts a make-before-break 1-RTT QUIC active connection
@@ -246,7 +131,7 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 		return false
 	}
 
-	if !r.promoteUDP(ctx, qconn, newPC, newTR) {
+	if !r.promoteUDP(ctx, qconn, newPC, newTR, &r.waiter) {
 		return false
 	}
 	r.dbg("resume: migrated direct QUIC path in 1-RTT (%s -> %s)", oldAddr, newPC.LocalAddr())

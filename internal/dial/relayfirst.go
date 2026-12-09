@@ -132,7 +132,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 	// IPv6 srflx immediately alongside LAN probes under directCtx, without
 	// waiting on lanLocal head start or IPv4 NAT gates.
 	if len(wanDirect) > 0 {
-		r.launchSpray(directCtx, wanDirect, token, r.wanWindow())
+		r.spray(directCtx, wanDirect, token, r.wanWindow())
 		directWG.Add(1)
 		go func() {
 			defer directWG.Done()
@@ -184,7 +184,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 			if !wanUsable {
 				return
 			}
-			r.launchSpray(directCtx, wanPunch, token, r.wanWindow())
+			r.spray(directCtx, wanPunch, token, r.wanWindow())
 			directWG.Add(1)
 			go func() {
 				defer directWG.Done()
