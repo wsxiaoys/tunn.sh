@@ -46,6 +46,9 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 			return
 		}
 		s.lastRecv = time.Now()
+		s.awaitingPeer = false
+		s.awaitingSince = time.Time{}
+		s.broadcastRecvLocked()
 		switch typ {
 		case frameData:
 			s.lastData = s.lastRecv
@@ -88,7 +91,7 @@ func (s *session) parkLocked(gen uint64, backpressure bool) bool {
 		if s.frozen {
 			return true
 		}
-		return backpressure && s.cfg.MaxInbuf > 0 && s.inc.len() >= s.cfg.MaxInbuf
+		return backpressure && s.backpressuredLocked()
 	}
 	for waiting() {
 		if backpressure {
@@ -113,10 +116,10 @@ func (s *session) parkLocked(gen uint64, backpressure bool) bool {
 func (s *session) backpressured() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cfg.MaxInbuf <= 0 || s.closed || !s.connected {
+	if s.closed || !s.connected {
 		return false
 	}
-	return s.inc.len() >= s.cfg.MaxInbuf
+	return s.backpressuredLocked()
 }
 
 // freeze stops the read loop from consuming further incoming frames, so the
@@ -208,6 +211,14 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		}
 		chunk := make([]byte, n)
 		copy(chunk, avail[:n])
+		if s.writeProbeCh != nil && !s.awaitingPeer && !s.frozen && !s.backpressuredLocked() {
+			s.awaitingPeer = true
+			s.awaitingSince = time.Now()
+			select {
+			case s.writeProbeCh <- struct{}{}:
+			default:
+			}
+		}
 		s.mu.Unlock()
 
 		if err := s.sendFrame(tr, gen, frameData, chunk); err != nil {
