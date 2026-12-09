@@ -62,7 +62,7 @@ func (r *runner) peerCache() *peerCache {
 		if r.cfg.newSocket != nil {
 			return nil
 		}
-		if _, ok := r.currentPC().(*net.UDPConn); !ok {
+		if _, ok := r.packetConn().(*net.UDPConn); !ok {
 			return nil
 		}
 		dir := r.cfg.CacheDir

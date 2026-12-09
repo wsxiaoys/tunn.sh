@@ -413,10 +413,11 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 		// Safe only while on the central relay (never on pathPeerRelay, which
 		// rides r.tr). Recovers direct upgrades after a transient UDP bind()
 		// failure during an earlier redial.
-		r.rebindUDP(ctx)
+		r.rebind(ctx)
 	}
 	r.token = newToken()
-	r.resetRace()
+	r.earlyW = nil
+	r.curRun.Store(nil)
 	lctx, lcancel := context.WithTimeout(ctx, r.upgradeWindow())
 	p, err := r.learnNoEarly(lctx)
 	lcancel()

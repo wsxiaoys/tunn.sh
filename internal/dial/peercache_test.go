@@ -228,5 +228,5 @@ func newDefaultPeerCacheRunner(t *testing.T, path string) *runner {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
-	return &runner{cfg: Config{PeerCachePath: path}, pc: pc}
+	return &runner{cfg: Config{PeerCachePath: path}, udpTransport: udpTransport{pc: pc}}
 }

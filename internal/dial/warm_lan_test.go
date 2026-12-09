@@ -406,8 +406,10 @@ func TestPingWarmLANBlackholeRespectsTimeout(t *testing.T) {
 			Count:           1,
 			TicketCachePath: ticketPath,
 		},
-		pc: pc,
-		tr: &quic.Transport{Conn: pc},
+		udpTransport: udpTransport{
+			pc: pc,
+			tr: &quic.Transport{Conn: pc},
+		},
 	}
 	defer p.tr.Close()
 

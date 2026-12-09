@@ -143,7 +143,8 @@ func earlyRunner(t *testing.T, d time.Duration, cachePath string) *runner {
 	if d > 0 {
 		pc = newDelayPC(real, d)
 	}
-	r := &runner{cfg: Config{Log: io.Discard, TicketCachePath: cachePath}, pc: pc}
+	r := &runner{cfg: Config{Log: io.Discard, TicketCachePath: cachePath}}
+	r.pc = pc
 	r.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = r.tr.Close()
@@ -355,7 +356,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -408,7 +409,7 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := mustLoopback(t)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -454,7 +455,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -651,7 +652,7 @@ func TestTicketCacheDisabled(t *testing.T) {
 	pc := mustLoopback(t)
 	defer pc.Close()
 	dir := t.TempDir()
-	r := &runner{cfg: Config{CacheDir: dir}, pc: pc}
+	r := &runner{cfg: Config{CacheDir: dir}, udpTransport: udpTransport{pc: pc}}
 
 	got := r.ticketCacheFor(pub)
 	if got == nil {
@@ -818,7 +819,8 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	if wBH == nil {
 		t.Fatal("expected unsettled 0-RTT winner against blackhole")
 	}
-	r.chosen.Store(wBH)
+	run := r.newRace()
+	run.chosen.Store(wBH)
 	start := time.Now()
 	if r.awaitEarly0RTT(ctx5(t), wBH) {
 		t.Fatal("awaitEarly0RTT accepted a blackholed 0-RTT winner")
@@ -826,8 +828,8 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	if elapsed := time.Since(start); elapsed >= time.Second {
 		t.Fatalf("awaitEarly0RTT waited %v; want ~WanWindow (%v)", elapsed, r.cfg.WanWindow)
 	}
-	if r.chosen.Load() != nil {
-		t.Fatal("awaitEarly0RTT must clear r.chosen on fallback so race() can claim a winner")
+	if run.chosen.Load() != nil {
+		t.Fatal("awaitEarly0RTT must clear chosen on fallback so race() can claim a winner")
 	}
 	if !r.no0RTT.Load() {
 		t.Fatal("awaitEarly0RTT must set no0RTT on timeout")
