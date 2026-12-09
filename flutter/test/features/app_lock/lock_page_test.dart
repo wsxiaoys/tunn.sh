@@ -83,14 +83,16 @@ void main() {
       expect(find.byTooltip('Appearance'), findsOneWidget);
     });
 
-    testWidgets('locked: shows the last result and retries on tap', (
+    testWidgets('locked: shows no subtitle copy and retries on tap', (
       tester,
     ) async {
       final auth = _CountingAuthenticator(AppAuthenticationResult.cancelled);
       final controller = await _pumpLockPage(tester, auth);
 
       expect(controller.status, AppLockStatus.locked);
-      expect(find.text('Authentication was cancelled.'), findsOneWidget);
+      expect(find.byType(TunnWordmark), findsOneWidget);
+      expect(find.text('Authentication was cancelled.'), findsNothing);
+      expect(find.text(_defaultCopy), findsNothing);
       expect(find.text('Continue without auth'), findsNothing);
       // The automatic attempt on entry.
       expect(auth.prompts, 1);
@@ -100,7 +102,7 @@ void main() {
       expect(auth.prompts, 2);
     });
 
-    testWidgets('checking: shows progress and the retry is inert', (
+    testWidgets('checking: shows progress, no subtitle copy, inert retry', (
       tester,
     ) async {
       final auth = _CountingAuthenticator(AppAuthenticationResult.success)
@@ -118,7 +120,8 @@ void main() {
       await tester.pump();
 
       expect(controller.status, AppLockStatus.checking);
-      expect(find.text(_defaultCopy), findsOneWidget);
+      expect(find.text(_defaultCopy), findsNothing);
+      expect(find.text('Authentication was cancelled.'), findsNothing);
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
       expect(auth.checks, 1);
 
@@ -131,12 +134,13 @@ void main() {
       expect(controller.status, AppLockStatus.unlocked);
     });
 
-    testWidgets('unlocked: renders the default copy', (tester) async {
+    testWidgets('unlocked: shows no subtitle copy', (tester) async {
       final auth = _CountingAuthenticator(AppAuthenticationResult.success);
       final controller = await _pumpLockPage(tester, auth);
 
       expect(controller.status, AppLockStatus.unlocked);
-      expect(find.text(_defaultCopy), findsOneWidget);
+      expect(find.text(_defaultCopy), findsNothing);
+      expect(find.text('Authentication was cancelled.'), findsNothing);
     });
 
     testWidgets('unavailable: error copy, Retry, and Continue without auth', (
@@ -169,49 +173,66 @@ void main() {
       expect(controller.isUnlocked, isTrue);
     });
 
-    testWidgets('keeps the block where the full-screen design puts it', (
-      tester,
-    ) async {
-      // iPhone 16 Pro Max: 440x956 pt, 62pt status bar, 34pt home indicator.
-      tester.view.physicalSize = const Size(1320, 2868);
-      tester.view.devicePixelRatio = 3.0;
-      tester.view.padding = const FakeViewPadding(top: 62 * 3, bottom: 34 * 3);
-      tester.view.viewPadding = const FakeViewPadding(top: 62 * 3, bottom: 34 * 3);
-      addTearDown(tester.view.reset);
-
-      Future<void> pump(AppAuthenticator authenticator) async {
-        final controller = AppLockController(authenticator);
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.build(
-              brightness: Brightness.dark,
-              palette: AppPalette.tunn,
-            ),
-            home: LockPage(
-              key: UniqueKey(),
-              controller: controller,
-              themeController: ThemeController(InMemoryThemePreferences()),
-            ),
-          ),
+    testWidgets(
+      'pins the wordmark to exact full-screen centre across all states',
+      (tester) async {
+        // iPhone 16 Pro Max: 440x956 pt, 62pt status bar, 34pt home indicator.
+        tester.view.physicalSize = const Size(1320, 2868);
+        tester.view.devicePixelRatio = 3.0;
+        tester.view.padding = const FakeViewPadding(
+          top: 62 * 3,
+          bottom: 34 * 3,
         );
+        tester.view.viewPadding = const FakeViewPadding(
+          top: 62 * 3,
+          bottom: 34 * 3,
+        );
+        addTearDown(tester.view.reset);
+
+        Future<void> pump(
+          AppAuthenticator authenticator, {
+          bool settle = true,
+        }) async {
+          final controller = AppLockController(authenticator);
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.build(
+                brightness: Brightness.dark,
+                palette: AppPalette.tunn,
+              ),
+              home: LockPage(
+                key: UniqueKey(),
+                controller: controller,
+                themeController: ThemeController(InMemoryThemePreferences()),
+              ),
+            ),
+          );
+          if (settle) {
+            await tester.pumpAndSettle();
+          } else {
+            await tester.pump();
+          }
+        }
+
+        const expectedCenter = Offset(220, 478);
+
+        // Locked (cancelled) state.
+        await pump(ScriptedAuthenticator(AppAuthenticationResult.cancelled));
+        expect(tester.getCenter(find.byType(TunnWordmark)), expectedCenter);
+
+        // Checking state.
+        final checkingAuth = _CountingAuthenticator(
+          AppAuthenticationResult.success,
+        )..gate = Completer<void>();
+        await pump(checkingAuth, settle: false);
+        expect(tester.getCenter(find.byType(TunnWordmark)), expectedCenter);
+        checkingAuth.gate!.complete();
         await tester.pumpAndSettle();
-      }
 
-      // The wordmark is the hero, but the block must not drift: these are the
-      // boxes it had while a 140pt hero was still drawn above it. Without the
-      // reserved hero slot a centred column lifts it to LTRB(101, 413, 339,
-      // 447) and the status line and button move up with it.
-      await pump(ScriptedAuthenticator(AppAuthenticationResult.cancelled));
-      expect(
-        tester.getRect(find.byType(TunnWordmark)),
-        const Rect.fromLTRB(101, 492, 339, 526),
-      );
-
-      await pump(UnavailableAuthenticator());
-      expect(
-        tester.getRect(find.byType(TunnWordmark)),
-        const Rect.fromLTRB(101, 442, 339, 476),
-      );
-    });
+        // Unavailable state (with error message + two buttons).
+        await pump(UnavailableAuthenticator());
+        expect(tester.getCenter(find.byType(TunnWordmark)), expectedCenter);
+      },
+    );
   });
 }
