@@ -715,10 +715,11 @@ func TestRelayFirstIPv6Carryover(t *testing.T) {
 	w := natlab.New(45)
 	key := testHostKey(t)
 
-	// 15ms one-way latency (30ms RTT): slow enough that the instant net.Pipe
-	// relay wins the initial race, yet under DirectRTTMargin (50ms) so
-	// acceptUpgrade admits the carryover swap onto direct-wan.
-	imp := natlab.Impairment{Latency: 15 * time.Millisecond}
+	// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
+	// relay wins the initial race, while leaving wide headroom under
+	// DirectRTTMargin (50ms) so acceptUpgrade admits the carryover swap even
+	// under -race.
+	imp := natlab.Impairment{Latency: 5 * time.Millisecond}
 	callerEP := w.Add("caller-5g", natlab.Symmetric)
 	callerEP.EnableIPv6(false)
 	callerEP.SetImpairment(imp)

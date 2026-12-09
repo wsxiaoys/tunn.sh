@@ -587,7 +587,6 @@ func connectPunchNode(t *testing.T, m *Mesh, key, edgeID string) *fakeNode {
 // strictly below 1.6×RTT, so writing the payload after ReadResult — the old,
 // two-RTT shape — fails this test deterministically.
 func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
-	t.Parallel()
 	const delay = 100 * time.Millisecond
 	const rtt = 2 * delay
 
