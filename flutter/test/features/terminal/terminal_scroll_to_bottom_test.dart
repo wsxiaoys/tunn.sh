@@ -950,4 +950,159 @@ void main() {
       );
     },
   );
+
+  group('lockMainBufferHeight', () {
+    testWidgets(
+      'main buffer keeps rows locked across keyboard and compose height shrinks without firing onResize',
+      (tester) async {
+        final resizes = <(int, int)>[];
+        final terminal = Terminal(maxLines: 10000)
+          ..onResize = (w, h, _, _) => resizes.add((w, h));
+        writeLines(terminal, 120);
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final heightNotifier = ValueNotifier<double>(600);
+        addTearDown(heightNotifier.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: heightNotifier,
+            builder: (_, height, _) => wrapIos(
+              TerminalView(
+                terminal,
+                scrollController: scrollController,
+                lockMainBufferHeight: true,
+                readOnly: true,
+              ),
+              height: height,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(resizes.length, 1);
+        final (initialCols, initialRows) = resizes.single;
+        expect(terminal.viewHeight, initialRows);
+        expect(
+          scrollController.offset,
+          closeTo(scrollController.position.maxScrollExtent, 0.5),
+        );
+
+        // Soft keyboard pops up, compose bar expands to 4 lines, clears on Send,
+        // then soft keyboard dismisses — zero additional onResize callbacks.
+        for (final h in [320.0, 260.0, 320.0, 600.0]) {
+          heightNotifier.value = h;
+          await tester.pump();
+          expect(resizes, [(initialCols, initialRows)]);
+          expect(terminal.viewHeight, initialRows);
+          expect(
+            scrollController.offset,
+            closeTo(scrollController.position.maxScrollExtent, 0.5),
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'sparse main buffer does not scroll past content into trailing blank rows when keyboard shrinks viewport',
+      (tester) async {
+        final terminal = Terminal(maxLines: 10000);
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final heightNotifier = ValueNotifier<double>(600);
+        addTearDown(heightNotifier.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: heightNotifier,
+            builder: (_, height, _) => wrapIos(
+              TerminalView(
+                terminal,
+                scrollController: scrollController,
+                lockMainBufferHeight: true,
+                readOnly: true,
+              ),
+              height: height,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Only 4 lines written at the top of a tall screen; rows below are blank.
+        writeLines(terminal, 4, prefix: 'prompt');
+        await tester.pump();
+        final fullRows = terminal.viewHeight;
+        expect(fullRows, greaterThan(15));
+
+        // Keyboard pops up (height shrinks to ~10 rows). Rows stay locked, and
+        // scrollOffset stays at 0.0 so the prompt at the top remains visible.
+        heightNotifier.value = 260;
+        await tester.pump();
+        expect(terminal.viewHeight, fullRows);
+        expect(scrollController.offset, 0.0);
+        expect(scrollController.position.maxScrollExtent, 0.0);
+      },
+    );
+
+    testWidgets(
+      'alt buffer and width changes still resize immediately while lockMainBufferHeight is enabled',
+      (tester) async {
+        final resizes = <(int, int)>[];
+        final terminal = Terminal(maxLines: 10000)
+          ..onResize = (w, h, _, _) => resizes.add((w, h));
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final sizeNotifier = ValueNotifier<Size>(const Size(390, 600));
+        addTearDown(sizeNotifier.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<Size>(
+            valueListenable: sizeNotifier,
+            builder: (_, size, _) => MaterialApp(
+              theme: ThemeData(platform: TargetPlatform.iOS),
+              home: Scaffold(
+                body: SizedBox(
+                  width: size.width,
+                  height: size.height,
+                  child: TerminalView(
+                    terminal,
+                    scrollController: scrollController,
+                    lockMainBufferHeight: true,
+                    readOnly: true,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final (initialCols, initialRows) = resizes.single;
+
+        // Shrink height in main buffer -> locked, no resize.
+        sizeNotifier.value = const Size(390, 300);
+        await tester.pump();
+        expect(resizes.length, 1);
+
+        // Entering alt buffer while keyboard is up -> immediately syncs to shrunk rows.
+        terminal.write('\x1b[?1049h');
+        await tester.pump();
+        expect(resizes.length, 2);
+        expect(resizes.last.$1, initialCols);
+        expect(resizes.last.$2, lessThan(initialRows));
+
+        // Exiting alt buffer and dismissing keyboard -> restores full rows.
+        terminal.write('\x1b[?1049l');
+        sizeNotifier.value = const Size(390, 600);
+        await tester.pump();
+        expect(terminal.viewHeight, initialRows);
+
+        // Width change (e.g. rotation) while shrunk -> syncs both width and height.
+        sizeNotifier.value = const Size(520, 300);
+        await tester.pump();
+        expect(terminal.viewWidth, greaterThan(initialCols));
+        expect(terminal.viewHeight, lessThan(initialRows));
+      },
+    );
+  });
 }
