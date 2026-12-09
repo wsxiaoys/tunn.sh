@@ -352,6 +352,9 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			case directHealthConfirmedNoSwap:
 				degradeBackoff++
 				delay = r.degradeBackoff(degradeBackoff - 1)
+			case directHealthHopped:
+				degradeBackoff = 0
+				delay = r.degradeCheckInterval()
 			default:
 				degradeBackoff = 0
 				delay = r.degradeCheckInterval()
