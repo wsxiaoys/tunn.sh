@@ -239,9 +239,10 @@ We prefer to be explicit about where trust still exists today:
 ## 5. Post-Quantum Readiness & Migration Path
 
 `tunn.sh` separates **session confidentiality** (which is exposed to
-harvest-now-decrypt-later attacks today) from **identity signatures** (which
-only face quantum risk if a cryptographically relevant quantum computer exists
-live during handshake):
+harvest-now-decrypt-later attacks today) from **identity signatures** (where
+forgery requires a live cryptographically relevant quantum computer, **but**
+long-lived trust anchors still require early migration planning because client
+rollouts and old-key retirement take time):
 
 - **Key exchange (already hybrid PQ on the wire):**
   - Outer **QUIC / `:443` TLS 1.3** links (Go `crypto/tls`) negotiate hybrid
@@ -260,12 +261,16 @@ live during handshake):
     (`pinTLS`), app device pairing, and push alert signatures reuse Ed25519 so
     a single host identity covers both inner SSH and outer QUIC.
   - `tunn.sh` intentionally does not roll proprietary post-quantum signature
-    schemes. As upstream OpenSSH and Go `crypto/ssh` / `crypto/tls` standardize
-    post-quantum and hybrid key algorithms (such as **ML-DSA** / hybrid
-    **Ed25519 + ML-DSA**, which work across both SSH and TLS 1.3 / QUIC X.509
-    certificates), `tunn.sh` will adopt a shared standard algorithm that
-    preserves unified SSH + QUIC node identity and roll it out via multi-key
-    room membership and host-key rotation.
+    schemes. Upstream support for **ML-DSA** and hybrid/composite signatures
+    (such as **Ed25519 + ML-DSA**) is actively landing across Go `crypto/tls`
+    and OpenSSH; once `golang.org/x/crypto/ssh` and TLS 1.3 / QUIC converge on
+    a shared standard algorithm that preserves unified SSH + QUIC node
+    identity, `tunn.sh` will adopt it.
+  - Because rotating long-lived trust anchors across deployed clients has a
+    long tail, migration readiness prioritizes **multi-key room membership**,
+    **host-key rotation**, and explicit **legacy-key retirement/lockout**—and
+    any future long-lived configuration or binary signing roots should adopt
+    hybrid PQ signatures from the start.
 
 ---
 
