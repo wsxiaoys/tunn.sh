@@ -136,4 +136,86 @@ void main() {
       expect(session.sent, isEmpty);
     });
   });
+
+  group('TerminalSessionIoBridge engine reply ownership gate', () {
+    test('an unfocused client stays quiet on a terminal query; the focused '
+        'one answers', () {
+      final session = TrackableTerminalSession();
+      final terminal = VtTerminal(cols: 20, rows: 4);
+      final vtKeyboard = VtKeyboard(terminal);
+      final keyboard = TerminalKeyboardController(vtKeyboard);
+      var focused = false;
+      addTearDown(() {
+        keyboard.dispose();
+        vtKeyboard.dispose();
+        terminal.dispose();
+      });
+
+      final bridge = TerminalSessionIoBridge(
+        hostName: 'workstation-a',
+        terminal: terminal,
+        keyboard: keyboard,
+        getSession: () => session,
+        isConnected: () => true,
+        hadMuxer: () => false,
+        isFocused: () => focused,
+        onNotifyStatus: () {},
+        onTerminalOutput: (_) {},
+        onStreamError: (_, [_]) {},
+      )..configureTerminal();
+      addTearDown(bridge.dispose);
+
+      // A DA1 query makes the engine answer through onWritePty. The muxer hands
+      // the shared terminal's size to whichever client writes, so an unfocused
+      // client's answer would resize the session out from under the client the
+      // user is on.
+      terminal.write(Uint8List.fromList(utf8.encode('\x1b[c')));
+      expect(
+        session.sent,
+        isEmpty,
+        reason: 'an unfocused client must not answer a query',
+      );
+
+      focused = true;
+      terminal.write(Uint8List.fromList(utf8.encode('\x1b[c')));
+      expect(
+        session.sent,
+        isNotEmpty,
+        reason: 'the focused client answers the query',
+      );
+    });
+
+    test('a paste is forwarded even while unfocused', () {
+      final session = TrackableTerminalSession();
+      final terminal = VtTerminal(cols: 20, rows: 4);
+      final vtKeyboard = VtKeyboard(terminal);
+      final keyboard = TerminalKeyboardController(vtKeyboard);
+      addTearDown(() {
+        keyboard.dispose();
+        vtKeyboard.dispose();
+        terminal.dispose();
+      });
+
+      final bridge = TerminalSessionIoBridge(
+        hostName: 'workstation-a',
+        terminal: terminal,
+        keyboard: keyboard,
+        getSession: () => session,
+        isConnected: () => true,
+        hadMuxer: () => false,
+        isFocused: () => false,
+        onNotifyStatus: () {},
+        onTerminalOutput: (_) {},
+        onStreamError: (_, [_]) {},
+      )..configureTerminal();
+      addTearDown(bridge.dispose);
+
+      bridge.paste('ls\n');
+      expect(
+        session.sent,
+        isNotEmpty,
+        reason: 'paste is user input, not a query answer',
+      );
+    });
+  });
 }

@@ -21,6 +21,7 @@ class TerminalSessionIoBridge {
     required this._getSession,
     required this._isConnected,
     required this._hadMuxer,
+    this._isFocused,
     required this._onNotifyStatus,
     required this._onTerminalOutput,
     required this._onStreamError,
@@ -37,6 +38,14 @@ class TerminalSessionIoBridge {
   final SshTerminalSession? Function() _getSession;
   final bool Function() _isConnected;
   final bool Function() _hadMuxer;
+
+  /// Whether this client currently holds the app-level terminal focus.
+  ///
+  /// The muxer hands the shared terminal's geometry to whichever client writes
+  /// while it does not own the block, so an engine protocol reply forwarded
+  /// from an unfocused client steals the size from the client the user is on.
+  /// Null keeps the legacy always-forward behaviour.
+  final bool Function()? _isFocused;
   final VoidCallback _onNotifyStatus;
   final void Function(String data) _onTerminalOutput;
   final void Function(Object error, [StackTrace? stackTrace]) _onStreamError;
@@ -56,6 +65,9 @@ class TerminalSessionIoBridge {
   bool _warnedNoLiveSession = false;
   int _pixelWidth = 0;
   int _pixelHeight = 0;
+  // True while [paste] is handing text to the engine: its bracketed-paste bytes
+  // arrive through [_handlePtyWrite] but are user input, not a protocol reply.
+  bool _pasteInFlight = false;
   Timer? _resizeTimer;
   int _pendingColumns = 0;
   int _pendingRows = 0;
@@ -186,7 +198,12 @@ class TerminalSessionIoBridge {
 
   void paste(String text) {
     resizeHold?.releaseResizeHold();
-    keyboard.paste(text);
+    _pasteInFlight = true;
+    try {
+      keyboard.paste(text);
+    } finally {
+      _pasteInFlight = false;
+    }
   }
 
   void releaseResizeHold() {
@@ -414,6 +431,17 @@ class TerminalSessionIoBridge {
   /// replies such as DA1 / DSR / OSC 10-11, and [VtKeyboard.paste]).
   void _handlePtyWrite(Uint8List bytes) {
     if (bytes.isEmpty) {
+      return;
+    }
+    // An engine protocol reply (DA1 / DSR / OSC / size / colour) is not user
+    // input, yet the muxer hands the shared terminal's geometry to whichever
+    // client writes while it does not own the block. Forwarding replies from an
+    // unfocused client therefore steals the size from the client the user is
+    // actually on, which is how two attached clients end up resizing the same
+    // session back and forth. The focused client answers; the rest stay quiet.
+    // Paste is user input and is always forwarded.
+    final isFocused = _isFocused;
+    if (!_pasteInFlight && isFocused != null && !isFocused()) {
       return;
     }
     final session = _getSession();
