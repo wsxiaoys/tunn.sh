@@ -70,6 +70,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     _lastScrollbackResetRevision = _terminal.buffer.scrollbackResetRevision;
     _stickToBottom = true;
     _viewportSize = null;
+    _lastEmittedResize = null;
     if (attached) _terminal.addListener(_onTerminalChange);
     markNeedsLayout();
   }
@@ -117,7 +118,6 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   set devicePixelRatio(double value) {
     if (value == _devicePixelRatio) return;
     _devicePixelRatio = value;
-    _viewportSize = null;
     markNeedsLayout();
   }
 
@@ -188,6 +188,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   static const _bottomEpsilon = 0.5;
 
   TerminalSize? _viewportSize;
+
+  (int, int, int, int)? _lastEmittedResize;
 
   final TerminalPainter _painter;
 
@@ -476,20 +478,28 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
     if (_viewportSize != viewportSize) {
       _viewportSize = viewportSize;
-      _resizeTerminalIfNeeded();
     }
+    _resizeTerminalIfNeeded();
   }
 
-  /// Notify the underlying terminal that the viewport size has changed.
+  /// Notify the underlying terminal that the viewport size or physical pixel
+  /// dimensions have changed.
   void _resizeTerminalIfNeeded() {
-    if (_autoResize && _viewportSize != null) {
-      _terminal.resize(
-        _viewportSize!.width,
-        _viewportSize!.height,
-        (size.width * _devicePixelRatio).round(),
-        (size.height * _devicePixelRatio).round(),
-      );
+    if (!_autoResize || _viewportSize == null) {
+      return;
     }
+    final cols = _viewportSize!.width;
+    final rows = _viewportSize!.height;
+    final pixelWidth =
+        (cols * _painter.cellSize.width * _devicePixelRatio).round();
+    final pixelHeight =
+        (rows * _painter.cellSize.height * _devicePixelRatio).round();
+    final next = (cols, rows, pixelWidth, pixelHeight);
+    if (_lastEmittedResize == next) {
+      return;
+    }
+    _lastEmittedResize = next;
+    _terminal.resize(cols, rows, pixelWidth, pixelHeight);
   }
 
   /// Update the scroll offset based on the current terminal state. This should
