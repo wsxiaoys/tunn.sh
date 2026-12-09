@@ -10,6 +10,30 @@ import (
 	"tunn.sh/internal/store"
 )
 
+const recvCtrlTimeout = 5 * time.Second
+
+func recvCtrl(t *testing.T, c *proto.Conn, what string) (proto.Msg, error) {
+	t.Helper()
+	type result struct {
+		msg proto.Msg
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		msg, err := c.Recv()
+		ch <- result{msg, err}
+	}()
+	timer := time.NewTimer(recvCtrlTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.msg, r.err
+	case <-timer.C:
+		t.Fatalf("timed out after %s waiting for %s on control stream", recvCtrlTimeout, what)
+		return proto.Msg{}, nil
+	}
+}
+
 func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 	t.Parallel()
 	f := newRedisFleet(t)
@@ -44,7 +68,7 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.SyncKeys(f.room)
-	msg, err := fn.ctrl.Recv()
+	msg, err := recvCtrl(t, fn.ctrl, "keys with LiveEnabled=false")
 	if err != nil || msg.Type != proto.TypeKeys || msg.LiveCounts {
 		t.Fatalf("keys with LiveEnabled=false = (%+v, %v), want TypeKeys LiveCounts=false", msg, err)
 	}
@@ -55,7 +79,7 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.SyncKeys(f.room)
-	msg, err = fn.ctrl.Recv()
+	msg, err = recvCtrl(t, fn.ctrl, "keys with LiveEnabled=true")
 	if err != nil || msg.Type != proto.TypeKeys || !msg.LiveCounts {
 		t.Fatalf("keys with LiveEnabled=true = (%+v, %v), want TypeKeys LiveCounts=true", msg, err)
 	}
@@ -71,7 +95,7 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 	}
 
 	// Drain the TypeKeys sent to fn when nodeKey2 was added.
-	msg, err = fn.ctrl.Recv()
+	msg, err = recvCtrl(t, fn.ctrl, "keys on AddMember")
 	if err != nil || msg.Type != proto.TypeKeys || !msg.LiveCounts {
 		t.Fatalf("keys on AddMember = (%+v, %v), want TypeKeys LiveCounts=true", msg, err)
 	}
@@ -83,7 +107,7 @@ func TestLiveCountsFlagOnWelcomeAndKeys(t *testing.T) {
 	}
 	m.SyncKeys(f.room)
 	for _, n := range []*fakeNode{fn, fn2} {
-		msg, err = n.ctrl.Recv()
+		msg, err = recvCtrl(t, n.ctrl, "keys after disable")
 		if err != nil || msg.Type != proto.TypeKeys || msg.LiveCounts {
 			t.Fatalf("keys after disable = (%+v, %v), want TypeKeys LiveCounts=false", msg, err)
 		}
