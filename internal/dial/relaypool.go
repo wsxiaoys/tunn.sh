@@ -749,10 +749,18 @@ func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string
 	}
 	rc, out, hostKey, err := run()
 	if err != nil && ctx.Err() == nil && relayConnDead(err) {
-		cfg.Pool.drop(rc)
+		if errors.Is(err, context.DeadlineExceeded) {
+			cfg.Pool.retire(rc)
+		} else {
+			cfg.Pool.drop(rc)
+		}
 		rc, out, hostKey, err = run()
 		if err != nil && ctx.Err() == nil && relayConnDead(err) {
-			cfg.Pool.drop(rc)
+			if errors.Is(err, context.DeadlineExceeded) {
+				cfg.Pool.retire(rc)
+			} else {
+				cfg.Pool.drop(rc)
+			}
 		}
 	}
 	return out, hostKey, err
@@ -762,10 +770,12 @@ func relayExecWithHostKey(ctx context.Context, cfg RelayClientConfig, cmd string
 const roomWatchMaxLine = 4 * 1024 * 1024
 
 // openPooledSession runs rc.client.NewSession under pool.effectiveWatchSetupTimeout()
-// without touching the shared pooled connection on a caller cancel. If ctx ends
-// while NewSession is in flight, it returns ctx.Err() immediately and closes
-// the session if it arrives later; only the setup timeout expiring with a
-// live ctx drops rc via pool.drop (matching RelayClient's setup invariant).
+// without touching the shared pooled connection on a caller cancel (matching
+// RelayClient's setup invariant). If ctx ends while NewSession is in flight, it
+// returns ctx.Err() immediately and closes the session if it arrives later;
+// only a connection-level failure or the setup timeout expiring with a live ctx
+// retires rc via pool.retire (idle connections close immediately; connections
+// with activeRefs > 0 drain until their last pin releases).
 func openPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ssh.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -798,7 +808,7 @@ func openPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ss
 		}
 		if o.err != nil {
 			if relayConnDead(o.err) {
-				pool.drop(rc)
+				pool.retire(rc)
 			}
 			return nil, o.err
 		}
@@ -808,15 +818,16 @@ func openPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn) (*ss
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		pool.drop(rc)
+		pool.retire(rc)
 		return nil, sctx.Err()
 	}
 }
 
 // startPooledSession runs sess.Start under pool.effectiveWatchSetupTimeout()
 // with the same shared-connection invariant as openPooledSession: a caller
-// cancel maps to ctx.Err() without touching rc, while the setup timeout
-// expiring with a live ctx drops rc via pool.drop.
+// cancel maps to ctx.Err() without touching rc, while a connection-level
+// failure or the setup timeout expiring with a live ctx retires rc via
+// pool.retire (idle connections close immediately; activeRefs > 0 drains).
 func startPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn, sess *ssh.Session, cmd string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -833,14 +844,14 @@ func startPooledSession(ctx context.Context, pool *RelayPool, rc *relayConn, ses
 			return ctxErr
 		}
 		if err != nil && relayConnDead(err) {
-			pool.drop(rc)
+			pool.retire(rc)
 		}
 		return err
 	case <-sctx.Done():
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		pool.drop(rc)
+		pool.retire(rc)
 		return sctx.Err()
 	}
 }
@@ -928,7 +939,11 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 	}
 	rc, gotLine, err := run()
 	if err != nil && !gotLine && ctx.Err() == nil && relayConnDead(err) {
-		cfg.Pool.drop(rc)
+		if errors.Is(err, context.DeadlineExceeded) {
+			cfg.Pool.retire(rc)
+		} else {
+			cfg.Pool.drop(rc)
+		}
 		_, _, err = run()
 	}
 	return err
