@@ -614,8 +614,21 @@ class BrowserPortSheet extends StatefulWidget {
 
 class _BrowserPortSheetState extends State<BrowserPortSheet> {
   final TextEditingController _portController = TextEditingController();
-  late List<BrowserDetectedPort> _detectedPorts = widget.initialDetectedPorts;
+  late List<BrowserDetectedPort> _detectedPorts = _normalizeDetectedPorts(
+    widget.initialDetectedPorts,
+  );
   bool _loadingDetectedPorts = false;
+
+  static List<BrowserDetectedPort> _normalizeDetectedPorts(
+    List<BrowserDetectedPort> ports,
+  ) {
+    final seen = <int>{};
+    return <BrowserDetectedPort>[
+      for (final service in ports)
+        if (service.port > 0 && service.port <= 65535 && seen.add(service.port))
+          service,
+    ];
+  }
 
   @override
   void initState() {
@@ -636,7 +649,7 @@ class _BrowserPortSheetState extends State<BrowserPortSheet> {
         return;
       }
       setState(() {
-        _detectedPorts = ports;
+        _detectedPorts = _normalizeDetectedPorts(ports);
         _loadingDetectedPorts = false;
       });
     } catch (_) {
@@ -803,10 +816,14 @@ class _DetectedPortChip extends StatelessWidget {
             const SizedBox(width: 6),
           ],
           if (hasName) ...[
-            Text(
-              service.name,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: scheme.onSurface,
+            Flexible(
+              child: Text(
+                service.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: scheme.onSurface,
+                ),
               ),
             ),
             const SizedBox(width: 3),

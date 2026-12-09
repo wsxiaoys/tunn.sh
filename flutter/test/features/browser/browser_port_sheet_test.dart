@@ -65,6 +65,17 @@ void main() {
       expect(vite.toString(), contains('5173'));
       expect(vite.toString(), contains('vite'));
     });
+
+    test('fromJson guards non-finite num values', () {
+      for (final bad in [double.nan, double.infinity, double.negativeInfinity]) {
+        final parsed = BrowserDetectedPort.fromJson({
+          'port': bad,
+          'name': 'broken',
+        });
+        expect(parsed.port, 0);
+        expect(parsed.name, 'broken');
+      }
+    });
   });
 
   group('BrowserPortSheet', () {
@@ -313,6 +324,102 @@ void main() {
       completer.completeError(StateError('disconnected'));
       await tester.pump();
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'filters out-of-range ports and deduplicates duplicate detected ports',
+      (tester) async {
+        await tester.pumpWidget(
+          wrapSheetHost(
+            onResult: (_) {},
+            openSheet: (context) => showBrowserPortSheet(
+              context,
+              node: testNode,
+              ports: defaultBrowserPorts,
+              loadDetectedPorts: (_) async => const [
+                BrowserDetectedPort(port: 0, name: 'zero'),
+                BrowserDetectedPort(port: -1, name: 'neg'),
+                BrowserDetectedPort(port: 70000, name: 'high'),
+                BrowserDetectedPort(port: 5173, name: 'vite', known: true),
+                BrowserDetectedPort(port: 5173, name: 'node'),
+              ],
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('detected-port-5173')), findsOneWidget);
+        expect(find.text('vite'), findsOneWidget);
+        expect(find.text('node'), findsNothing);
+        expect(find.text('zero'), findsNothing);
+        expect(find.text('neg'), findsNothing);
+        expect(find.text('high'), findsNothing);
+        expect(find.text(':0'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'truncates very long service names on narrow viewports without overflow',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(320, 640);
+        addTearDown(tester.view.reset);
+
+        const longName =
+            'extremely-long-custom-development-server-process-name-that-exceeds-phone-width';
+        await tester.pumpWidget(
+          wrapSheetHost(
+            onResult: (_) {},
+            openSheet: (context) => showBrowserPortSheet(
+              context,
+              node: testNode,
+              ports: defaultBrowserPorts,
+              initialDetectedPorts: const [
+                BrowserDetectedPort(port: 4321, name: longName, known: true),
+              ],
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('open'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const ValueKey('detected-port-4321')), findsOneWidget);
+        expect(find.text(':4321'), findsOneWidget);
+      },
+    );
+
+    testWidgets('renders empty-name detected port cleanly and pops port on tap', (
+      tester,
+    ) async {
+      int? picked;
+      await tester.pumpWidget(
+        wrapSheetHost(
+          onResult: (value) => picked = value,
+          openSheet: (context) => showBrowserPortSheet(
+            context,
+            node: testNode,
+            ports: defaultBrowserPorts,
+            initialDetectedPorts: const [
+              BrowserDetectedPort(port: 9000, name: ''),
+            ],
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('detected-port-9000')), findsOneWidget);
+      expect(find.text(':9000'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('detected-port-9000')));
+      await tester.pumpAndSettle();
+      expect(picked, 9000);
     });
   });
 }

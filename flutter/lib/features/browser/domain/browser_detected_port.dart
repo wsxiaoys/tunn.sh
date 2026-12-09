@@ -11,7 +11,7 @@ class BrowserDetectedPort {
     final rawPort = json['port'];
     final port = switch (rawPort) {
       final int value => value,
-      final num value => value.toInt(),
+      final num value when value.isFinite => value.toInt(),
       _ => 0,
     };
     final rawName = json['name'];
