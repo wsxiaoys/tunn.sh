@@ -46,6 +46,39 @@ import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
+/// Optional pre-constructed controllers that [AppShell] borrows from its parent
+/// (typically [TunnApp] in `main.dart`). Any omitted slot is created, owned,
+/// and disposed by [AppShell] itself.
+class AppShellControllers {
+  const AppShellControllers({
+    this.browserWorkspace,
+    this.socksSyncCoordinator,
+    this.alertController,
+    this.composeDraftStore,
+    this.resumeCoordinator,
+  });
+
+  /// Pre-constructed Browser workspace; created and owned by [AppShell] when
+  /// omitted (e.g. in standalone widget tests).
+  final BrowserWorkspaceController? browserWorkspace;
+
+  /// Pre-constructed SOCKS5 sync coordinator paired with [browserWorkspace];
+  /// created and owned by [AppShell] when omitted.
+  final SocksSyncCoordinator? socksSyncCoordinator;
+
+  /// Pre-constructed in-app alert controller; created and owned by [AppShell]
+  /// when omitted.
+  final InAppAlertController? alertController;
+
+  /// Persisted per-(node, tab) terminal compose drafts; keeps entries in memory
+  /// when omitted.
+  final ComposeDraftStore? composeDraftStore;
+
+  /// App-wide resume lifecycle coordinator owned by [TunnApp]; created and
+  /// owned by [AppShell] when mounted standalone.
+  final AppResumeCoordinator? resumeCoordinator;
+}
+
 /// The top-level app shell. It composes onboarding vs. the room tabs (Inbox,
 /// Room, Browser), pushes the Terminal, Browser, Room Info, and Demo routes,
 /// mounts the floating in-app alert overlay, and wires the single-responsibility
@@ -59,16 +92,12 @@ class AppShell extends StatefulWidget {
     required this.lockController,
     required this.sftpRepository,
     required this.browserStorage,
-    this.browserWorkspace,
-    this.socksSyncCoordinator,
-    this.alertController,
+    this.controllers = const AppShellControllers(),
     this.inboxRepository,
-    this.composeDraftStore,
     this.socksProxy,
     this.dialLibrary,
     this.resetRelay,
     this.roomWatch,
-    this.resumeCoordinator,
     this.pushController,
     this.liveActivityController,
     this.latencyTracker,
@@ -91,33 +120,19 @@ class AppShell extends StatefulWidget {
   /// survive an app restart.
   final BrowserStorage browserStorage;
 
-  /// Optional pre-constructed Browser workspace (created in `main.dart`).
-  /// When omitted (e.g. in standalone widget tests), [AppShell] creates and
-  /// owns its own instance.
-  final BrowserWorkspaceController? browserWorkspace;
-
-  /// Optional pre-constructed SOCKS5 sync coordinator paired with
-  /// [browserWorkspace]. Created and owned by [AppShell] when omitted.
-  final SocksSyncCoordinator? socksSyncCoordinator;
-
-  /// Optional pre-constructed in-app alert controller (created in `main.dart`).
-  /// When omitted (e.g. in standalone widget tests), [AppShell] creates and
-  /// owns its own instance.
-  final InAppAlertController? alertController;
+  /// Optional pre-constructed controllers borrowed from the parent; any omitted
+  /// controller is created, owned, and disposed by [AppShell].
+  final AppShellControllers controllers;
 
   /// Where per-room Inbox reminders are persisted across app restarts.
   /// Keeps entries in memory when omitted (e.g. in widget tests).
   final InboxRepository? inboxRepository;
 
-  /// Persisted per-(node, tab) terminal compose drafts. Keeps entries in
-  /// memory when omitted (e.g. in standalone widget tests).
-  final ComposeDraftStore? composeDraftStore;
-
   /// Injectable clock for Inbox relative timestamps (for tests).
   final DateTime Function() clock;
 
   /// Auto-dismiss duration for floating in-app agent alert banners when
-  /// [alertController] is owned by [AppShell].
+  /// [AppShellControllers.alertController] is owned by [AppShell].
   final Duration alertAutoDismissAfter;
 
   /// The room's in-process SOCKS5 proxy, or null when the embedded native
@@ -136,10 +151,6 @@ class AppShell extends StatefulWidget {
   /// Live `info --json --watch` source, or null to disable watching (tests and
   /// builds without the embedded engine).
   final RoomWatchSource? roomWatch;
-
-  /// App-wide resume lifecycle coordinator owned by [TunnApp], or null when
-  /// [AppShell] is mounted standalone (in which case it owns its own).
-  final AppResumeCoordinator? resumeCoordinator;
 
   /// Optional push coordinator handling APNs registration, shared Keychain
   /// sync, tap routing, and the passive denied-permission Inbox hint.
@@ -175,17 +186,83 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
 
-  AppResumeCoordinator? _ownedResumeCoordinator;
-  late AppResumeCoordinator _resumeCoordinator;
+  late final _OwnedSlot<InAppAlertController> _alertSlot =
+      _OwnedSlot<InAppAlertController>(
+        create: () => InAppAlertController(
+          autoDismissAfter: widget.alertAutoDismissAfter,
+        ),
+        disposeOwned: (controller) => controller.dispose(),
+      );
 
-  late BrowserWorkspaceController _browserWorkspace;
-  late bool _ownsBrowserWorkspace;
-  late SocksSyncCoordinator _socksSyncCoordinator;
-  late bool _ownsSocksSyncCoordinator;
-  late InAppAlertController _alertController;
-  late bool _ownsAlertController;
-  late ComposeDraftStore _composeDraftStore;
-  late bool _ownsComposeDraftStore;
+  late final _OwnedSlot<ComposeDraftStore> _composeDraftSlot =
+      _OwnedSlot<ComposeDraftStore>(
+        create: ComposeDraftStore.new,
+        disposeOwned: (store) => store.dispose(),
+      );
+
+  late final _OwnedSlot<BrowserWorkspaceController> _browserWorkspaceSlot =
+      _OwnedSlot<BrowserWorkspaceController>(
+        create: () => BrowserWorkspaceController(
+          startProxy: () => _socksSyncCoordinator.ensureProxy(),
+          storage: widget.browserStorage,
+        ),
+        disposeOwned: (workspace) => workspace.dispose(),
+      );
+
+  late final _OwnedSlot<SocksSyncCoordinator> _socksSyncSlot =
+      _OwnedSlot<SocksSyncCoordinator>(
+        create: () => SocksSyncCoordinator(
+          roomController: widget.roomController,
+          browserWorkspace: _browserWorkspace,
+          socksProxy: widget.socksProxy,
+          relayHostKey: widget.relayHostKey,
+        ),
+        onAttachBorrowed: (coordinator) => coordinator.update(
+          roomController: widget.roomController,
+          browserWorkspace: _browserWorkspace,
+          socksProxy: widget.socksProxy,
+          relayHostKey: widget.relayHostKey,
+        ),
+        disposeOwned: (coordinator) => coordinator.dispose(),
+        onReleaseBorrowed: (coordinator) => coordinator.stopProxy(),
+      );
+
+  late final _OwnedSlot<AppResumeCoordinator> _resumeSlot =
+      _OwnedSlot<AppResumeCoordinator>(
+        create: () => AppResumeCoordinator(
+          roomController: widget.roomController,
+          workspaceController: widget.workspaceController,
+          socksProxy: widget.socksProxy,
+          dialLibrary: widget.dialLibrary,
+          resetRelay: widget.resetRelay,
+          pushController: widget.pushController,
+          liveActivityController: widget.liveActivityController,
+          latencyTracker: widget.latencyTracker,
+        ),
+        onAcquireOwned: (_) => WidgetsBinding.instance.addObserver(this),
+        onAttach: (coordinator) => coordinator.attachShell(
+          onBackground: _handleAppBackground,
+          onResumedAfterReset: _handleAppResumedAfterReset,
+          onSocksEndpointChanged: _onSocksEndpointChanged,
+        ),
+        onDetach: (coordinator) => coordinator.detachShell(
+          onBackground: _handleAppBackground,
+          onResumedAfterReset: _handleAppResumedAfterReset,
+          onSocksEndpointChanged: _onSocksEndpointChanged,
+        ),
+        disposeOwned: (coordinator) {
+          WidgetsBinding.instance.removeObserver(this);
+          coordinator.dispose();
+        },
+      );
+
+  InAppAlertController get _alertController => _alertSlot.value;
+  ComposeDraftStore get _composeDraftStore => _composeDraftSlot.value;
+  BrowserWorkspaceController get _browserWorkspace =>
+      _browserWorkspaceSlot.value;
+  SocksSyncCoordinator get _socksSyncCoordinator => _socksSyncSlot.value;
+  AppResumeCoordinator get _resumeCoordinator => _resumeSlot.value;
+
   late RoomStatus _lastRoomStatus;
 
   late final RoomWatchCoordinator _watchCoordinator;
@@ -195,62 +272,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   OverlayEntry? _alertOverlayEntry;
   Route<void>? _terminalRoute;
 
-  void _initAlertController() {
-    final providedAlert = widget.alertController;
-    _ownsAlertController = providedAlert == null;
-    _alertController =
-        providedAlert ??
-        InAppAlertController(autoDismissAfter: widget.alertAutoDismissAfter);
-  }
-
-  void _initComposeDraftStore() {
-    final provided = widget.composeDraftStore;
-    _ownsComposeDraftStore = provided == null;
-    _composeDraftStore = provided ?? ComposeDraftStore();
-  }
-
-  void _initBrowserAndSocks() {
-    final providedBrowser = widget.browserWorkspace;
-    final providedSocks = widget.socksSyncCoordinator;
-    if (providedBrowser != null) {
-      _browserWorkspace = providedBrowser;
-      _ownsBrowserWorkspace = false;
-    } else {
-      _ownsBrowserWorkspace = true;
-      _browserWorkspace = BrowserWorkspaceController(
-        startProxy: () => _socksSyncCoordinator.ensureProxy(),
-        storage: widget.browserStorage,
-      );
-    }
-    if (providedSocks != null) {
-      _socksSyncCoordinator = providedSocks;
-      _ownsSocksSyncCoordinator = false;
-      _socksSyncCoordinator.update(
-        roomController: widget.roomController,
-        browserWorkspace: _browserWorkspace,
-        socksProxy: widget.socksProxy,
-        relayHostKey: widget.relayHostKey,
-      );
-    } else {
-      _ownsSocksSyncCoordinator = true;
-      _socksSyncCoordinator = SocksSyncCoordinator(
-        roomController: widget.roomController,
-        browserWorkspace: _browserWorkspace,
-        socksProxy: widget.socksProxy,
-        relayHostKey: widget.relayHostKey,
-      );
-    }
-  }
-
   @override
   void initState() {
     super.initState();
-    _initAlertController();
-    _initComposeDraftStore();
+    _alertSlot.init(widget.controllers.alertController);
+    _composeDraftSlot.init(widget.controllers.composeDraftStore);
     _lastRoomStatus = widget.roomController.status;
-    _initBrowserAndSocks();
-
-    _attachResumeCoordinator();
+    _browserWorkspaceSlot.init(widget.controllers.browserWorkspace);
+    _socksSyncSlot.init(widget.controllers.socksSyncCoordinator);
+    _resumeSlot.init(widget.controllers.resumeCoordinator);
 
     _watchCoordinator = RoomWatchCoordinator(
       roomController: widget.roomController,
@@ -335,31 +365,21 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     var deferAlertSync = false;
     var deferOverlayRebuild = false;
 
-    if (oldWidget.alertController != widget.alertController) {
-      if (_ownsAlertController) {
-        _alertController.dispose();
-      }
-      _initAlertController();
+    if (_alertSlot.sync(widget.controllers.alertController)) {
       deferAlertSync = true;
       deferOverlayRebuild = true;
     }
 
-    if (oldWidget.composeDraftStore != widget.composeDraftStore) {
-      if (_ownsComposeDraftStore) {
-        _composeDraftStore.dispose();
-      }
-      _initComposeDraftStore();
-    }
+    _composeDraftSlot.sync(widget.controllers.composeDraftStore);
 
-    if (oldWidget.browserWorkspace != widget.browserWorkspace ||
-        oldWidget.socksSyncCoordinator != widget.socksSyncCoordinator) {
-      if (_ownsSocksSyncCoordinator) {
-        _socksSyncCoordinator.dispose();
-      }
-      if (_ownsBrowserWorkspace) {
-        _browserWorkspace.dispose();
-      }
-      _initBrowserAndSocks();
+    if (oldWidget.controllers.browserWorkspace !=
+            widget.controllers.browserWorkspace ||
+        oldWidget.controllers.socksSyncCoordinator !=
+            widget.controllers.socksSyncCoordinator) {
+      _socksSyncSlot.releaseForRebind();
+      _browserWorkspaceSlot.releaseForRebind();
+      _browserWorkspaceSlot.init(widget.controllers.browserWorkspace);
+      _socksSyncSlot.init(widget.controllers.socksSyncCoordinator);
       unawaited(_browserWorkspace.loadPersisted());
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -443,12 +463,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         }
       });
     }
-    if (oldWidget.resumeCoordinator != widget.resumeCoordinator) {
-      _detachResumeCoordinator();
-      _attachResumeCoordinator();
+    if (_resumeSlot.sync(widget.controllers.resumeCoordinator)) {
       resyncWatch = true;
-    } else if (_ownedResumeCoordinator != null) {
-      _ownedResumeCoordinator!.update(
+    } else {
+      _resumeSlot.ownedValue?.update(
         roomController: widget.roomController,
         workspaceController: widget.workspaceController,
         socksProxy: widget.socksProxy,
@@ -487,7 +505,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _navigationCoordinator.dispose();
     _watchCoordinator.dispose();
     _inboxCoordinator.dispose();
-    _detachResumeCoordinator();
+    _resumeSlot.dispose();
     widget.pushController?.detachTapHandler(
       _navigationCoordinator.handlePushTap,
     );
@@ -495,64 +513,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _alertOverlayEntry?.remove();
     _alertOverlayEntry?.dispose();
     _alertOverlayEntry = null;
-    if (_ownsAlertController) {
-      _alertController.dispose();
-    }
-    if (_ownsComposeDraftStore) {
-      _composeDraftStore.dispose();
-    }
+    _alertSlot.dispose();
+    _composeDraftSlot.dispose();
     widget.roomController.removeListener(_onRoomControllerChanged);
     widget.workspaceController.removeListener(_onWorkspaceControllerChanged);
     widget.lockController.removeListener(_onLockControllerChanged);
-    if (_ownsSocksSyncCoordinator) {
-      _socksSyncCoordinator.dispose();
-    } else {
-      _socksSyncCoordinator.stopProxy();
-    }
-    if (_ownsBrowserWorkspace) {
-      _browserWorkspace.dispose();
-    }
+    _socksSyncSlot.dispose();
+    _browserWorkspaceSlot.dispose();
     super.dispose();
-  }
-
-  void _attachResumeCoordinator() {
-    final parentCoordinator = widget.resumeCoordinator;
-    if (parentCoordinator != null) {
-      _resumeCoordinator = parentCoordinator;
-    } else {
-      final owned = AppResumeCoordinator(
-        roomController: widget.roomController,
-        workspaceController: widget.workspaceController,
-        socksProxy: widget.socksProxy,
-        dialLibrary: widget.dialLibrary,
-        resetRelay: widget.resetRelay,
-        pushController: widget.pushController,
-        liveActivityController: widget.liveActivityController,
-        latencyTracker: widget.latencyTracker,
-      );
-      _ownedResumeCoordinator = owned;
-      _resumeCoordinator = owned;
-      WidgetsBinding.instance.addObserver(this);
-    }
-    _resumeCoordinator.attachShell(
-      onBackground: _handleAppBackground,
-      onResumedAfterReset: _handleAppResumedAfterReset,
-      onSocksEndpointChanged: _onSocksEndpointChanged,
-    );
-  }
-
-  void _detachResumeCoordinator() {
-    _resumeCoordinator.detachShell(
-      onBackground: _handleAppBackground,
-      onResumedAfterReset: _handleAppResumedAfterReset,
-      onSocksEndpointChanged: _onSocksEndpointChanged,
-    );
-    final owned = _ownedResumeCoordinator;
-    if (owned != null) {
-      WidgetsBinding.instance.removeObserver(this);
-      owned.dispose();
-      _ownedResumeCoordinator = null;
-    }
   }
 
   void _onSocksEndpointChanged(TunnSocksEndpoint endpoint) {
@@ -719,7 +687,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _ownedResumeCoordinator?.handleLifecycleState(state);
+    _resumeSlot.ownedValue?.handleLifecycleState(state);
   }
 
   String get _effectiveRelayHostKey => widget.relayHostKey.isNotEmpty
@@ -935,6 +903,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       clock: widget.clock,
       filter: _navigationCoordinator.inboxFilter,
       onFilterChanged: _navigationCoordinator.setInboxFilter,
+      projectRoom: _inboxCoordinator.project,
     );
     if (push == null) {
       return buildPage(showDeniedHint: false);
@@ -1104,6 +1073,81 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     unawaited(widget.workspaceController.closeAll());
     unawaited(_browserWorkspace.closeAllTabs());
     await widget.roomController.disconnect();
+  }
+}
+
+class _OwnedSlot<T extends Object> {
+  _OwnedSlot({
+    required this.create,
+    required this.disposeOwned,
+    this.onAcquireOwned,
+    this.onAttach,
+    this.onAttachBorrowed,
+    this.onDetach,
+    this.onReleaseBorrowed,
+  });
+
+  final T Function() create;
+  final void Function(T value) disposeOwned;
+  final void Function(T value)? onAcquireOwned;
+  final void Function(T value)? onAttach;
+  final void Function(T value)? onAttachBorrowed;
+  final void Function(T value)? onDetach;
+  final void Function(T value)? onReleaseBorrowed;
+
+  T? _provided;
+  T? _value;
+  bool _owned = false;
+
+  T get value => _value!;
+  T? get ownedValue => _owned ? _value : null;
+
+  void init(T? provided) {
+    _provided = provided;
+    if (provided != null) {
+      _value = provided;
+      _owned = false;
+      onAttachBorrowed?.call(provided);
+    } else {
+      final created = create();
+      _value = created;
+      _owned = true;
+      onAcquireOwned?.call(created);
+    }
+    onAttach?.call(_value!);
+  }
+
+  /// Rebinds the slot if [provided] changed, disposing any previously owned
+  /// instance. Returns true when rebound.
+  bool sync(T? provided) {
+    if (provided == _provided) {
+      return false;
+    }
+    releaseForRebind();
+    init(provided);
+    return true;
+  }
+
+  void releaseForRebind() {
+    _release(forDispose: false);
+  }
+
+  void dispose() {
+    _release(forDispose: true);
+  }
+
+  void _release({required bool forDispose}) {
+    final current = _value;
+    if (current == null) return;
+    onDetach?.call(current);
+    if (_owned) {
+      disposeOwned(current);
+    } else if (forDispose) {
+      onReleaseBorrowed?.call(current);
+    }
+    _value = null;
+    _provided = null;
+    _owned = false;
   }
 }
 
