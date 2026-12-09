@@ -52,8 +52,27 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 
+internal enum class BrowserSchemeDecision {
+    ALLOW_IN_WEBVIEW,
+    OPEN_EXTERNALLY,
+    BLOCK,
+}
+
 object TunnBrowserWebView {
     const val VIEW_TYPE = "sh.tunn/browser_webview"
+
+    private val ALLOWED_IN_WEBVIEW_SCHEMES =
+        setOf("http", "https", "about", "data", "blob", "javascript")
+    private val ALLOWED_EXTERNAL_SCHEMES = setOf("mailto", "tel", "sms")
+
+    internal fun schemeDecision(scheme: String?): BrowserSchemeDecision {
+        val normalized = scheme?.lowercase(java.util.Locale.ROOT) ?: return BrowserSchemeDecision.ALLOW_IN_WEBVIEW
+        return when (normalized) {
+            in ALLOWED_IN_WEBVIEW_SCHEMES -> BrowserSchemeDecision.ALLOW_IN_WEBVIEW
+            in ALLOWED_EXTERNAL_SCHEMES -> BrowserSchemeDecision.OPEN_EXTERNALLY
+            else -> BrowserSchemeDecision.BLOCK
+        }
+    }
 
     fun register(flutterEngine: FlutterEngine) {
         flutterEngine.platformViewsController.registry.registerViewFactory(
@@ -160,20 +179,20 @@ private class TunnBrowserPlatformView(
                     request: WebResourceRequest?
                 ): Boolean {
                     val uri = request?.url ?: return false
-                    val scheme = uri.scheme?.lowercase() ?: return false
-                    if (scheme in ALLOWED_IN_WEBVIEW_SCHEMES) {
-                        return false
-                    }
-                    if (scheme in ALLOWED_EXTERNAL_SCHEMES) {
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    return when (TunnBrowserWebView.schemeDecision(uri.scheme)) {
+                        BrowserSchemeDecision.ALLOW_IN_WEBVIEW -> false
+                        BrowserSchemeDecision.OPEN_EXTERNALLY -> {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
                             }
-                            context.startActivity(intent)
-                        } catch (_: Exception) {
+                            true
                         }
+                        BrowserSchemeDecision.BLOCK -> true
                     }
-                    return true
                 }
 
                 override fun onReceivedHttpAuthRequest(
@@ -300,32 +319,14 @@ private class TunnBrowserPlatformView(
                     result: JsResult?
                 ): Boolean {
                     if (result == null) return false
-                    if (disposed) {
-                        result.confirm()
-                        return true
+                    return showJsDialog(
+                        url = url,
+                        message = message,
+                        defaultValue = Unit,
+                        onResolve = { result.confirm() },
+                    ) { _, builder, resolveOnce ->
+                        builder.setPositiveButton("OK") { _, _ -> resolveOnce(Unit) }
                     }
-                    val activity = resolveActivity() ?: run {
-                        result.confirm()
-                        return true
-                    }
-                    val resolved = AtomicBoolean(false)
-                    fun resolveOnce() {
-                        if (resolved.compareAndSet(false, true)) {
-                            result.confirm()
-                        }
-                    }
-                    val dialog = AlertDialog.Builder(activity)
-                        .setTitle(dialogTitleForUrl(url))
-                        .setMessage(message.orEmpty())
-                        .setPositiveButton("OK") { _, _ -> resolveOnce() }
-                        .setOnCancelListener { resolveOnce() }
-                        .create()
-                    dialog.setOnDismissListener {
-                        if (activeDialog === dialog) activeDialog = null
-                        resolveOnce()
-                    }
-                    showDialog(dialog)
-                    return true
                 }
 
                 override fun onJsConfirm(
@@ -335,33 +336,18 @@ private class TunnBrowserPlatformView(
                     result: JsResult?
                 ): Boolean {
                     if (result == null) return false
-                    if (disposed) {
-                        result.cancel()
-                        return true
-                    }
-                    val activity = resolveActivity() ?: run {
-                        result.cancel()
-                        return true
-                    }
-                    val resolved = AtomicBoolean(false)
-                    fun resolveOnce(confirmed: Boolean) {
-                        if (resolved.compareAndSet(false, true)) {
+                    return showJsDialog(
+                        url = url,
+                        message = message,
+                        defaultValue = false,
+                        onResolve = { confirmed ->
                             if (confirmed) result.confirm() else result.cancel()
-                        }
+                        },
+                    ) { _, builder, resolveOnce ->
+                        builder
+                            .setNegativeButton("Cancel") { _, _ -> resolveOnce(false) }
+                            .setPositiveButton("OK") { _, _ -> resolveOnce(true) }
                     }
-                    val dialog = AlertDialog.Builder(activity)
-                        .setTitle(dialogTitleForUrl(url))
-                        .setMessage(message.orEmpty())
-                        .setNegativeButton("Cancel") { _, _ -> resolveOnce(false) }
-                        .setPositiveButton("OK") { _, _ -> resolveOnce(true) }
-                        .setOnCancelListener { resolveOnce(false) }
-                        .create()
-                    dialog.setOnDismissListener {
-                        if (activeDialog === dialog) activeDialog = null
-                        resolveOnce(false)
-                    }
-                    showDialog(dialog)
-                    return true
                 }
 
                 override fun onJsPrompt(
@@ -372,49 +358,34 @@ private class TunnBrowserPlatformView(
                     result: JsPromptResult?
                 ): Boolean {
                     if (result == null) return false
-                    if (disposed) {
-                        result.cancel()
-                        return true
-                    }
-                    val activity = resolveActivity() ?: run {
-                        result.cancel()
-                        return true
-                    }
-                    val input = EditText(activity).apply {
-                        setText(defaultValue.orEmpty())
-                        setSelection(text.length)
-                    }
-                    val horizontalPad = (20 * activity.resources.displayMetrics.density).toInt()
-                    val container = FrameLayout(activity).apply {
-                        setPadding(horizontalPad, 0, horizontalPad, 0)
-                        addView(
-                            input,
-                            FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT,
-                            )
-                        )
-                    }
-                    val resolved = AtomicBoolean(false)
-                    fun resolveOnce(value: String?) {
-                        if (resolved.compareAndSet(false, true)) {
+                    return showJsDialog<String?>(
+                        url = url,
+                        message = message,
+                        defaultValue = null,
+                        onResolve = { value ->
                             if (value != null) result.confirm(value) else result.cancel()
+                        },
+                    ) { activity, builder, resolveOnce ->
+                        val input = EditText(activity).apply {
+                            setText(defaultValue.orEmpty())
+                            setSelection(text.length)
                         }
+                        val horizontalPad = (20 * activity.resources.displayMetrics.density).toInt()
+                        val container = FrameLayout(activity).apply {
+                            setPadding(horizontalPad, 0, horizontalPad, 0)
+                            addView(
+                                input,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                )
+                            )
+                        }
+                        builder
+                            .setView(container)
+                            .setNegativeButton("Cancel") { _, _ -> resolveOnce(null) }
+                            .setPositiveButton("OK") { _, _ -> resolveOnce(input.text.toString()) }
                     }
-                    val dialog = AlertDialog.Builder(activity)
-                        .setTitle(dialogTitleForUrl(url))
-                        .setMessage(message.orEmpty())
-                        .setView(container)
-                        .setNegativeButton("Cancel") { _, _ -> resolveOnce(null) }
-                        .setPositiveButton("OK") { _, _ -> resolveOnce(input.text.toString()) }
-                        .setOnCancelListener { resolveOnce(null) }
-                        .create()
-                    dialog.setOnDismissListener {
-                        if (activeDialog === dialog) activeDialog = null
-                        resolveOnce(null)
-                    }
-                    showDialog(dialog)
-                    return true
                 }
             }
 
@@ -557,6 +528,45 @@ private class TunnBrowserPlatformView(
             .create()
         dialog.setOnDismissListener {
             if (activeDialog === dialog) activeDialog = null
+        }
+        showDialog(dialog)
+        return true
+    }
+
+    private fun <T> showJsDialog(
+        url: String?,
+        message: String?,
+        defaultValue: T,
+        onResolve: (T) -> Unit,
+        configure: (
+            activity: Activity,
+            builder: AlertDialog.Builder,
+            resolveOnce: (T) -> Unit,
+        ) -> Unit,
+    ): Boolean {
+        val resolved = AtomicBoolean(false)
+        val resolveOnce: (T) -> Unit = { value ->
+            if (resolved.compareAndSet(false, true)) {
+                onResolve(value)
+            }
+        }
+        if (disposed) {
+            resolveOnce(defaultValue)
+            return true
+        }
+        val activity = resolveActivity() ?: run {
+            resolveOnce(defaultValue)
+            return true
+        }
+        val builder = AlertDialog.Builder(activity)
+            .setTitle(dialogTitleForUrl(url))
+            .setMessage(message.orEmpty())
+            .setOnCancelListener { resolveOnce(defaultValue) }
+        configure(activity, builder, resolveOnce)
+        val dialog = builder.create()
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+            resolveOnce(defaultValue)
         }
         showDialog(dialog)
         return true
@@ -769,8 +779,5 @@ private class TunnBrowserPlatformView(
         private const val MAX_CONSECUTIVE_PROXY_AUTH_FAILURES = 2
         private const val MAX_CONSECUTIVE_RENDER_RELOADS = 2
         private const val RENDER_RELOAD_WINDOW_MS = 30_000L
-        private val ALLOWED_IN_WEBVIEW_SCHEMES =
-            setOf("http", "https", "about", "data", "blob", "javascript")
-        private val ALLOWED_EXTERNAL_SCHEMES = setOf("mailto", "tel", "sms")
     }
 }
