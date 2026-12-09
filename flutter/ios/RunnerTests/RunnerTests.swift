@@ -1,20 +1,16 @@
-import Flutter
-import UIKit
 import XCTest
-
-@testable import Runner
 
 class RunnerTests: XCTestCase {
   func testBrowserSchemeDecisionAllowsWebSchemes() {
     for scheme in ["http", "https", "HTTP", "HTTPS", "about", "data", "blob", "javascript"] {
       XCTAssertEqual(
-        TunnBrowserPlatformView.schemeDecision(forScheme: scheme),
+        BrowserNavigationPolicy.schemeDecision(forScheme: scheme),
         .allowInWebView,
         "Expected \(scheme) to load in WebView"
       )
     }
     XCTAssertEqual(
-      TunnBrowserPlatformView.schemeDecision(forScheme: nil),
+      BrowserNavigationPolicy.schemeDecision(forScheme: nil),
       .allowInWebView,
       "Expected nil scheme to let WebKit decide"
     )
@@ -23,7 +19,7 @@ class RunnerTests: XCTestCase {
   func testBrowserSchemeDecisionOpensAllowlistedExternalSchemes() {
     for scheme in ["mailto", "tel", "sms", "MAILTO", "Tel", "SMS"] {
       XCTAssertEqual(
-        TunnBrowserPlatformView.schemeDecision(forScheme: scheme),
+        BrowserNavigationPolicy.schemeDecision(forScheme: scheme),
         .openExternally,
         "Expected \(scheme) to open externally"
       )
@@ -33,7 +29,7 @@ class RunnerTests: XCTestCase {
   func testBrowserSchemeDecisionBlocksOtherSchemes() {
     for scheme in ["file", "facetime", "itms-apps", "intent", "custom", ""] {
       XCTAssertEqual(
-        TunnBrowserPlatformView.schemeDecision(forScheme: scheme),
+        BrowserNavigationPolicy.schemeDecision(forScheme: scheme),
         .block,
         "Expected \(scheme) to be blocked"
       )

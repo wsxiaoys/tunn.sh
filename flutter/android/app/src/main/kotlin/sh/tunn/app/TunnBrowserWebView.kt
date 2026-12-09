@@ -66,7 +66,7 @@ object TunnBrowserWebView {
     private val ALLOWED_EXTERNAL_SCHEMES = setOf("mailto", "tel", "sms")
 
     internal fun schemeDecision(scheme: String?): BrowserSchemeDecision {
-        val normalized = scheme?.lowercase() ?: return BrowserSchemeDecision.ALLOW_IN_WEBVIEW
+        val normalized = scheme?.lowercase(java.util.Locale.ROOT) ?: return BrowserSchemeDecision.ALLOW_IN_WEBVIEW
         return when (normalized) {
             in ALLOWED_IN_WEBVIEW_SCHEMES -> BrowserSchemeDecision.ALLOW_IN_WEBVIEW
             in ALLOWED_EXTERNAL_SCHEMES -> BrowserSchemeDecision.OPEN_EXTERNALLY

@@ -240,9 +240,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   /// view keeps the dead process's blank snapshot; reloading restores the page.
   /// [lastProcessTerminationReload] is the timestamp of the last automatic
   /// reload, and [consecutiveTerminationReloads] counts how many have fired
-  /// without an intervening successful load (reset in `didFinish`), so a page
-  /// that crash-loops is left for a manual reload instead of being retried
-  /// forever.
+  /// without an intervening successful load (reset in `didFinish` or after
+  /// `processTerminationReloadWindow`), so a page that crash-loops is left for
+  /// a manual reload instead of being retried forever.
   private var lastProcessTerminationReload: Date?
   private var consecutiveTerminationReloads = 0
 
@@ -800,40 +800,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     """#
 }
 
-/// Pure navigation policy decision for a URL scheme.
-enum BrowserSchemeDecision: Equatable {
-  case allowInWebView
-  case openExternally
-  case block
-}
-
 extension TunnBrowserPlatformView: WKNavigationDelegate {
-  /// Schemes rendered inside the WebView itself.
-  private static let webSchemes: Set<String> = [
-    "http", "https", "about", "data", "blob", "javascript",
-  ]
-
-  /// Schemes allowed to hand off to an external app via
-  /// `UIApplication.shared.open`. Mirrors Android's `ALLOWED_EXTERNAL_SCHEMES`.
-  private static let externalSchemes: Set<String> = [
-    "mailto", "tel", "sms",
-  ]
-
-  /// Classifies a URL scheme into in-WebView load, external handoff, or block.
-  /// A `nil` scheme lets WebKit decide.
-  static func schemeDecision(forScheme scheme: String?) -> BrowserSchemeDecision {
-    guard let normalized = scheme?.lowercased() else {
-      return .allowInWebView
-    }
-    if webSchemes.contains(normalized) {
-      return .allowInWebView
-    }
-    if externalSchemes.contains(normalized) {
-      return .openExternally
-    }
-    return .block
-  }
-
   /// Lets WebKit load web content, hands off allowlisted external schemes
   /// (`mailto:`, `tel:`, `sms:`) to the system so links open Mail/Phone rather
   /// than failing with `NSURLErrorUnsupportedURL` (-1002), and cancels every
@@ -848,7 +815,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
       decisionHandler(.allow)
       return
     }
-    switch Self.schemeDecision(forScheme: url.scheme) {
+    switch BrowserNavigationPolicy.schemeDecision(forScheme: url.scheme) {
     case .allowInWebView:
       decisionHandler(.allow)
     case .openExternally:
@@ -1100,33 +1067,5 @@ extension TunnBrowserPlatformView: WKUIDelegate {
       controller = presented
     }
     return controller
-  }
-}
-
-/// Wraps a WebKit JavaScript-dialog completion handler so it is invoked
-/// exactly once: WebKit throws an uncatchable `NSInternalInconsistencyException`
-/// when a handler is called twice, and equally when it is never called.
-///
-/// If the completion is released without an explicit `resolve(_:)` call (for
-/// example when `UIViewController.present(_:animated:)` silently fails to show
-/// the alert), `deinit` resolves it with `defaultValue`.
-final class JavaScriptDialogCompletion<Value> {
-  private var handler: ((Value) -> Void)?
-  private let defaultValue: Value
-
-  init(defaultValue: Value, _ handler: @escaping (Value) -> Void) {
-    self.defaultValue = defaultValue
-    self.handler = handler
-  }
-
-  deinit {
-    resolve(defaultValue)
-  }
-
-  /// Runs the wrapped handler, ignoring any later call.
-  func resolve(_ value: Value) {
-    guard let handler = handler else { return }
-    self.handler = nil
-    handler(value)
   }
 }
