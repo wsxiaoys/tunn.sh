@@ -50,6 +50,7 @@ type agentObserver struct {
 	sample         func(ctx context.Context) ([]Tab, error)
 	captureSnippet func(ctx context.Context, tabID string) string
 	now            func() time.Time
+	hostActive     func() bool
 
 	ctrlMu     sync.Mutex
 	ctrl       *proto.Conn
@@ -80,6 +81,7 @@ func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) 
 		debounce:       agentDebounce,
 		captureTimeout: alertCaptureTimeout,
 		now:            time.Now,
+		hostActive:     hostActive,
 		recipients:     map[string]ed25519.PublicKey{},
 		connectCh:      make(chan struct{}, 1),
 		since:          map[string]agentSince{},

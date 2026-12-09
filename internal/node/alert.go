@@ -41,6 +41,12 @@ const (
 	// alertCaptureTimeout bounds read-only screen capture per emitted alert so
 	// a slow or stuck muxer never delays or drops a push notification.
 	alertCaptureTimeout = 800 * time.Millisecond
+	// alertDwell is the minimum time a newly alertable state must persist before
+	// emitting a TypeAlert push, absorbing quick approvals at the keyboard.
+	alertDwell = 10 * time.Second
+	// alertDwellActive extends the dwell window while the host console shows
+	// recent human input.
+	alertDwellActive = 30 * time.Second
 )
 
 type emittedAlert struct {
@@ -212,6 +218,13 @@ func sealAlertDismiss(id string, hostPriv ed25519.PrivateKey, roomID string) (*p
 // snap and returns up to maxAlertsPerTick newly alertable agents, ordered
 // blocked (oldest first) before error.
 //
+// Each candidate must dwell for at least alertDwell (or alertDwellActive when
+// the host console recently saw input) before it is emitted. Held candidates
+// are omitted without updating seenAlerts or consuming the maxAlertsPerTick
+// budget so subsequent ticks re-evaluate them from scratch. The host-activity
+// probe is consulted at most once per call and only when a candidate's elapsed
+// time could be affected by the extended window.
+//
 // The first call after observer start seeds seenAlerts silently and returns
 // nil so restarts or self-updates never storm push alerts. Reconnects do not
 // reset seenAlerts or alertsSeeded.
@@ -279,7 +292,43 @@ func (o *agentObserver) collectAlerts(snap []proto.Agent) []proto.Agent {
 		return nil
 	}
 
-	ordered, ok := proto.SanitizeAgents(candidates)
+	nowFn := o.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	elapsed := make([]time.Duration, len(candidates))
+	hasTime := make([]bool, len(candidates))
+	needsProbe := false
+	for i, a := range candidates {
+		if since, ok := proto.AgentSinceTime(a.Since); ok {
+			d := now.Sub(since)
+			elapsed[i] = d
+			hasTime[i] = true
+			if d >= alertDwell && d < alertDwellActive {
+				needsProbe = true
+			}
+		}
+	}
+
+	dwell := alertDwell
+	if needsProbe && o.hostActive != nil && o.hostActive() {
+		dwell = alertDwellActive
+	}
+
+	ready := make([]proto.Agent, 0, len(candidates))
+	for i, a := range candidates {
+		if hasTime[i] && elapsed[i] < dwell {
+			continue
+		}
+		ready = append(ready, a)
+	}
+	if len(ready) == 0 {
+		return nil
+	}
+
+	ordered, ok := proto.SanitizeAgents(ready)
 	if !ok || len(ordered) == 0 {
 		return nil
 	}

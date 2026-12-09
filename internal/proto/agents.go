@@ -148,6 +148,16 @@ func ValidAgentSince(s string) bool {
 	return ok
 }
 
+// AgentSinceTime parses a non-empty RFC3339 Agent.Since timestamp (within 64
+// bytes). Returns (zero, false) when s is empty or invalid.
+func AgentSinceTime(s string) (time.Time, bool) {
+	t, hasSince, ok := parseAgentSince(s)
+	if !ok || !hasSince {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
 func parseAgentSince(s string) (time.Time, bool, bool) {
 	if s == "" {
 		return time.Time{}, false, true
