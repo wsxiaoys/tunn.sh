@@ -43,8 +43,11 @@ func RenderLaunchd(spec Spec) string {
 	b.WriteString("  </dict>\n" +
 		"  <key>RunAtLoad</key><true/>\n" +
 		"  " + keepAlive + "\n" +
-		"  <key>ThrottleInterval</key><integer>10</integer>\n" +
-		"  <key>StandardOutPath</key><string>" + x(spec.LogPath) + "</string>\n" +
+		"  <key>ThrottleInterval</key><integer>10</integer>\n")
+	if spec.KeepChildren {
+		b.WriteString("  <key>AbandonProcessGroup</key><true/>\n")
+	}
+	b.WriteString("  <key>StandardOutPath</key><string>" + x(spec.LogPath) + "</string>\n" +
 		"  <key>StandardErrorPath</key><string>" + x(spec.LogPath) + "</string>\n" +
 		"</dict></plist>\n")
 	return b.String()

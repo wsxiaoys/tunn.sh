@@ -161,12 +161,13 @@ func daemonSpec(cfg Config, bin string) usersvc.Spec {
 		env["SHELL"] = sh
 	}
 	return usersvc.Spec{
-		Description: "tunn (tunn.sh node)",
-		UnitName:    unitName,
-		LaunchLabel: launchLabel,
-		Argv:        daemonArgs(cfg, bin),
-		Env:         env,
-		LogPath:     daemonLogPath(cfg.StateDir),
+		Description:  "tunn (tunn.sh node)",
+		UnitName:     unitName,
+		LaunchLabel:  launchLabel,
+		Argv:         daemonArgs(cfg, bin),
+		Env:          env,
+		LogPath:      daemonLogPath(cfg.StateDir),
+		KeepChildren: true,
 	}
 }
 

@@ -177,7 +177,7 @@ func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 		t.Fatalf("read unit: %v", err)
 	}
 	unit := string(got)
-	for _, want := range []string{"Restart=on-failure", "ExecStart="} {
+	for _, want := range []string{"Restart=on-failure", "ExecStart=", "KillMode=process"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("unit missing %q:\n%s", want, unit)
 		}
@@ -369,6 +369,13 @@ func TestInstallDaemonFirstInstallLaunchd(t *testing.T) {
 	}
 	if strings.Contains(h.logString(), "about to restart") {
 		t.Fatalf("first install must not warn: %s", h.logString())
+	}
+	got, err := os.ReadFile(res.Path)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	if plist := string(got); !strings.Contains(plist, "<key>AbandonProcessGroup</key><true/>") {
+		t.Fatalf("plist missing AbandonProcessGroup:\n%s", plist)
 	}
 }
 

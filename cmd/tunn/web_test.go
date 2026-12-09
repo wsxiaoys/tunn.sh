@@ -143,7 +143,7 @@ func TestWebServiceEnvOmitsSSHAuthSock(t *testing.T) {
 // `tunn web on` applies the PAC and reports the applied services appended to
 // the proxy/pac/service header.
 func TestWebOnAppliesPAC(t *testing.T) {
-	_, _ = statusEnv(t)
+	home, _ := statusEnv(t)
 	calls := stubWebLinux(t)
 	webApplyPAC = func(pacURL, statePath string) (sysproxy.ApplyResult, error) {
 		if pacURL != "http://127.0.0.1:22879/proxy.pac" {
@@ -168,6 +168,14 @@ func TestWebOnAppliesPAC(t *testing.T) {
 	// The service was enabled and started.
 	if !hasCall(*calls, "systemctl", "--user", "enable", "--now", webUnitName) {
 		t.Errorf("web on did not enable the service: %v", *calls)
+	}
+	// tunn-web keeps default full group teardown (KeepChildren=false).
+	unitBytes, err := os.ReadFile(usersvc.UnitPath(home, webUnitName))
+	if err != nil {
+		t.Fatalf("read web unit: %v", err)
+	}
+	if strings.Contains(string(unitBytes), "KillMode=process") {
+		t.Errorf("web systemd unit must not set KillMode=process:\n%s", unitBytes)
 	}
 }
 
