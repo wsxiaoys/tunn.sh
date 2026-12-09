@@ -23,6 +23,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/muxer"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
@@ -54,6 +56,17 @@ type Config struct {
 	// it does not advertise the StreamRelay capability, so the server never
 	// picks it as R. Set by `tunn connect --peer-relay=false` / TUNN_PEER_RELAY=0.
 	NoRelay bool
+
+	// NoMDNS opts a node out of mDNS LAN peer advertising/discovery. Set by
+	// `tunn connect --mdns=false` / `tunn daemon --mdns=false` / TUNN_MDNS=0.
+	NoMDNS bool
+
+	// Room and NodeName optionally seed the node's room and name before the
+	// first relay welcome (overridden when welcome arrives; fallback: TUNN_ROOM
+	// and TUNN_NODE), so mDNS LAN discovery and off-relay direct links work
+	// even if the relay is unreachable at startup.
+	Room     string
+	NodeName string
 
 	// hooks injects test seams without mutating package-level state. Nil in
 	// production; every accessor on *nodeHooks is nil-safe.
@@ -90,6 +103,7 @@ type nodeHooks struct {
 	preflightCheck    func(context.Context, string) error
 	renameFile        func(string, string) error
 	reapChildren      func(time.Duration)
+	mdnsTransports    []mdns.Transport
 }
 
 func (h *nodeHooks) backoff() time.Duration {
@@ -269,6 +283,21 @@ func Run(ctx context.Context, cfg Config) error {
 	if direct != nil {
 		direct.status = status
 		direct.subscribeNetmon = cfg.hooks.netmon()
+		direct.mdnsEnabled = !cfg.NoMDNS && env.Bool("TUNN_MDNS", true)
+		if cfg.hooks != nil && len(cfg.hooks.mdnsTransports) > 0 {
+			direct.mdnsTransports = cfg.hooks.mdnsTransports
+		}
+		initRoom := strings.TrimSpace(cfg.Room)
+		if initRoom == "" {
+			initRoom = strings.TrimSpace(os.Getenv("TUNN_ROOM"))
+		}
+		initName := strings.TrimSpace(cfg.NodeName)
+		if initName == "" {
+			initName = strings.TrimSpace(os.Getenv("TUNN_NODE"))
+		}
+		if initRoom != "" || initName != "" {
+			direct.setRoom(initRoom, initName)
+		}
 		srv.direct = direct
 		defer direct.Close()
 		go direct.serve(ctx)
@@ -672,6 +701,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	// attaching the control stream so the initial sealed agent snapshot has
 	// them populated.
 	srv.agents.setRoom(w.Room, w.Name)
+	direct.setRoom(w.Room, w.Name)
 	srv.agents.setLiveCounts(w.LiveCounts)
 	srv.setKeys(w.AuthorizedKeys)
 	srv.agents.setControl(ctrl)

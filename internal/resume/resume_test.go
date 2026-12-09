@@ -1030,6 +1030,243 @@ func TestBackpressureKeepsSessionAlive(t *testing.T) {
 	}
 }
 
+// TestBidirectionalFullBacklogReplayNoDeadlock is a regression test for the
+// bidirectional full-backlog replay case (cf. EternalTerminal #861): during a
+// disconnect, BOTH client and server fill their outgoing replay buffers to
+// DisconnectBuf simultaneously; on reattach, both sides immediately replay
+// concurrently into peers whose MaxInbuf is smaller than DisconnectBuf.
+//
+// This is distinct from the existing single-direction backpressure tests:
+//   - TestIncomingBackpressureBounded: steady-state server→client only, no
+//     disconnect/reattach.
+//   - TestBackpressureKeepsSessionAlive: steady-state server→client silence
+//     past DeadTimeout, no disconnect/reattach.
+//   - TestWriteTriggeredProbeBackpressureNoFalseSever: incoming full on one
+//     side while writing a small outgoing probe payload, no disconnect/reattach
+//     and no full DisconnectBuf backlog on both sides.
+//
+// Neither side may deadlock on the peer's MaxInbuf backpressure, both payloads
+// must arrive byte-exact and in order, and no spurious sever may occur.
+func TestBidirectionalFullBacklogReplayNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	const (
+		maxBackup     = 8 << 10   // 8 KiB
+		disconnectBuf = 64 << 10  // 64 KiB
+		maxInbuf      = 16 << 10  // 16 KiB (< disconnectBuf so replay hits peer backpressure)
+		total         = 192 << 10 // 192 KiB (3x disconnectBuf) per direction
+	)
+
+	scfg := ServerDefaults()
+	scfg.MaxBackup = maxBackup
+	scfg.DisconnectBuf = disconnectBuf
+	scfg.MaxInbuf = maxInbuf
+
+	ccfg := ClientDefaults()
+	ccfg.MaxBackup = maxBackup
+	ccfg.DisconnectBuf = disconnectBuf
+	ccfg.MaxInbuf = maxInbuf
+	ccfg.Backoff = []time.Duration{20 * time.Millisecond}
+	ccfg.PingInterval = 50 * time.Millisecond
+	ccfg.DeadTimeout = 250 * time.Millisecond
+	ccfg.WriteProbeDelay = 40 * time.Millisecond
+	ccfg.ProbeTimeout = 60 * time.Millisecond
+
+	h, cl, sc, _ := connect(t, scfg, ccfg)
+	cc := cl.Conn()
+	clientGen0 := cl.s.genOf()
+	serverGen0 := sc.s.genOf()
+
+	// Force a disconnect window where reconnect dials fail and both sides are
+	// detached.
+	h.setOffline(true)
+	h.cut()
+	if !waitFor(3*time.Second, func() bool {
+		return cl.s.isDetached() && sc.s.isDetached()
+	}) {
+		t.Fatalf("sessions did not detach: clientDetached=%v serverDetached=%v",
+			cl.s.isDetached(), sc.s.isDetached())
+	}
+
+	// Fill both outgoing replay buffers simultaneously past DisconnectBuf so
+	// both writers block at their respective caps.
+	clientPayload := pattern(11, total)
+	serverPayload := pattern(29, total)
+
+	clientWriteDone := make(chan error, 1)
+	serverWriteDone := make(chan error, 1)
+	go func() {
+		_, err := cc.Write(clientPayload)
+		clientWriteDone <- err
+	}()
+	go func() {
+		_, err := sc.Write(serverPayload)
+		serverWriteDone <- err
+	}()
+
+	if !waitFor(3*time.Second, func() bool {
+		cl.s.mu.Lock()
+		cOut := cl.s.out.size()
+		cl.s.mu.Unlock()
+		sc.s.mu.Lock()
+		sOut := sc.s.out.size()
+		sc.s.mu.Unlock()
+		return cOut >= ccfg.DisconnectBuf && sOut >= scfg.DisconnectBuf
+	}) {
+		cl.s.mu.Lock()
+		cOut := cl.s.out.size()
+		cl.s.mu.Unlock()
+		sc.s.mu.Lock()
+		sOut := sc.s.out.size()
+		sc.s.mu.Unlock()
+		t.Fatalf("disconnect buffers did not reach cap: client=%d/%d server=%d/%d",
+			cOut, ccfg.DisconnectBuf, sOut, scfg.DisconnectBuf)
+	}
+	select {
+	case err := <-clientWriteDone:
+		t.Fatalf("client writer returned early while detached: %v", err)
+	case err := <-serverWriteDone:
+		t.Fatalf("server writer returned early while detached: %v", err)
+	default:
+	}
+
+	// Clear offline and wait for the single reattach to land on both sides.
+	h.setOffline(false)
+	if !waitFor(3*time.Second, func() bool {
+		return cl.Connected() && cl.s.genOf() > clientGen0 &&
+			sc.s.isConnected() && sc.s.genOf() > serverGen0
+	}) {
+		t.Fatalf("reattach did not complete: clientConnected=%v(gen=%d) serverConnected=%v(gen=%d)",
+			cl.Connected(), cl.s.genOf(), sc.s.isConnected(), sc.s.genOf())
+	}
+	reattachClientGen := cl.s.genOf()
+	reattachServerGen := sc.s.genOf()
+	dialsAtReattach := h.dials.Load()
+
+	// Verify both sides actually hit MaxInbuf backpressure simultaneously on
+	// reattach before we start draining.
+	if !waitFor(3*time.Second, func() bool {
+		cl.s.mu.Lock()
+		cInc := cl.s.inc.len()
+		cl.s.mu.Unlock()
+		sc.s.mu.Lock()
+		sInc := sc.s.inc.len()
+		sc.s.mu.Unlock()
+		return cInc >= ccfg.MaxInbuf && sInc >= scfg.MaxInbuf
+	}) {
+		cl.s.mu.Lock()
+		cInc := cl.s.inc.len()
+		cl.s.mu.Unlock()
+		sc.s.mu.Lock()
+		sInc := sc.s.inc.len()
+		sc.s.mu.Unlock()
+		t.Fatalf("mutual incoming backpressure not reached on reattach: clientInc=%d/%d serverInc=%d/%d",
+			cInc, ccfg.MaxInbuf, sInc, scfg.MaxInbuf)
+	}
+
+	// Drain both directions concurrently under a bounded deadline.
+	type readRes struct {
+		data []byte
+		err  error
+	}
+	clientReadDone := make(chan readRes, 1)
+	serverReadDone := make(chan readRes, 1)
+	go func() {
+		b, err := readNErr(cc, total)
+		clientReadDone <- readRes{b, err}
+	}()
+	go func() {
+		b, err := readNErr(sc, total)
+		serverReadDone <- readRes{b, err}
+	}()
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+
+	var gotServer, gotClient []byte
+	for gotServer == nil || gotClient == nil {
+		select {
+		case r := <-clientReadDone:
+			if r.err != nil {
+				t.Fatalf("client read after reattach: %v", r.err)
+			}
+			gotServer = r.data
+		case r := <-serverReadDone:
+			if r.err != nil {
+				t.Fatalf("server read after reattach: %v", r.err)
+			}
+			gotClient = r.data
+		case <-deadline.C:
+			t.Fatalf("deadlock draining bidirectional backlog after reattach (clientReadDone=%v serverReadDone=%v)",
+				gotServer != nil, gotClient != nil)
+		}
+	}
+
+	for cDone, sDone := false, false; !cDone || !sDone; {
+		select {
+		case err := <-clientWriteDone:
+			if err != nil {
+				t.Fatalf("client write after reattach: %v", err)
+			}
+			cDone = true
+		case err := <-serverWriteDone:
+			if err != nil {
+				t.Fatalf("server write after reattach: %v", err)
+			}
+			sDone = true
+		case <-deadline.C:
+			t.Fatalf("blocked writer never finished after reattach (clientDone=%v serverDone=%v)",
+				cDone, sDone)
+		}
+	}
+
+	if !bytes.Equal(gotClient, clientPayload) {
+		t.Fatal("client->server payload mismatch after bidirectional backlog replay")
+	}
+	if !bytes.Equal(gotServer, serverPayload) {
+		t.Fatal("server->client payload mismatch after bidirectional backlog replay")
+	}
+
+	// Verify no spurious sever occurred during replay/drain.
+	if cl.s.isClosed() || sc.s.isClosed() {
+		t.Fatalf("session closed unexpectedly: client=%v server=%v", cl.s.closeErrOf(), sc.s.closeErrOf())
+	}
+	if !cl.Connected() || !sc.s.isConnected() {
+		t.Fatalf("session detached unexpectedly: clientConnected=%v serverConnected=%v",
+			cl.Connected(), sc.s.isConnected())
+	}
+	if g := cl.s.genOf(); g != reattachClientGen {
+		t.Fatalf("client transport generation changed during replay/drain: %d -> %d", reattachClientGen, g)
+	}
+	if g := sc.s.genOf(); g != reattachServerGen {
+		t.Fatalf("server transport generation changed during replay/drain: %d -> %d", reattachServerGen, g)
+	}
+	if d := h.dials.Load(); d != dialsAtReattach {
+		t.Fatalf("dials changed during replay/drain: %d -> %d (spurious reconnect)", dialsAtReattach, d)
+	}
+
+	// Both outgoing replay buffers must trim back to <= MaxBackup and incoming
+	// queues must be empty.
+	if !waitFor(3*time.Second, func() bool {
+		cl.s.mu.Lock()
+		cOut, cInc := cl.s.out.size(), cl.s.inc.len()
+		cl.s.mu.Unlock()
+		sc.s.mu.Lock()
+		sOut, sInc := sc.s.out.size(), sc.s.inc.len()
+		sc.s.mu.Unlock()
+		return cOut <= ccfg.MaxBackup && sOut <= scfg.MaxBackup && cInc == 0 && sInc == 0
+	}) {
+		cl.s.mu.Lock()
+		cOut, cInc := cl.s.out.size(), cl.s.inc.len()
+		cl.s.mu.Unlock()
+		sc.s.mu.Lock()
+		sOut, sInc := sc.s.out.size(), sc.s.inc.len()
+		sc.s.mu.Unlock()
+		t.Fatalf("buffers did not settle after drain: client(out=%d,inc=%d) server(out=%d,inc=%d)",
+			cOut, cInc, sOut, sInc)
+	}
+}
+
 // TestInbufReleasesOversizedBackingArray proves a transient burst does not pin
 // its peak allocation: after the queue drains, an oversized backing array is
 // released, and the queue stays usable.
@@ -2016,12 +2253,12 @@ func TestReattachNotBlockedByStalledPrevGenWrite(t *testing.T) {
 // stream to count emitted frames by type without perturbing the transport.
 type frameCountConn struct {
 	net.Conn
-	mu        sync.Mutex
-	magicRem  int
-	hdrBuf    [5]byte
-	hdrHave   int
+	mu         sync.Mutex
+	magicRem   int
+	hdrBuf     [5]byte
+	hdrHave    int
 	payloadRem uint32
-	pings     *atomic.Int64
+	pings      *atomic.Int64
 }
 
 func newFrameCountConn(c net.Conn, pings *atomic.Int64) *frameCountConn {
@@ -2443,4 +2680,330 @@ func TestWriteTriggeredProbeBackpressureNoFalseSever(t *testing.T) {
 	if !bytes.Equal(gotClient, clientPayload) {
 		t.Fatalf("client->server payload = %q, want %q", gotClient, clientPayload)
 	}
+}
+
+type gatePongConn struct {
+	net.Conn
+	mu      sync.Mutex
+	gated   bool
+	seenCh  chan struct{}
+	release chan struct{}
+}
+
+func (c *gatePongConn) Write(b []byte) (int, error) {
+	if len(b) == 5 && b[0] == framePong {
+		c.mu.Lock()
+		first := !c.gated
+		if first {
+			c.gated = true
+		}
+		c.mu.Unlock()
+		if first {
+			close(c.seenCh)
+			<-c.release
+		}
+	}
+	return c.Conn.Write(b)
+}
+
+// TestOverlappingPingsFIFORTT proves overlapping PING frames match their PONGs
+// in FIFO order (via OnRTT and SampleRTT) and cap pending timestamps cleanly.
+func TestOverlappingPingsFIFORTT(t *testing.T) {
+	t.Parallel()
+	m := NewManager(ServerDefaults())
+	defer m.Close()
+
+	c1, s1 := net.Pipe()
+	gp := &gatePongConn{
+		Conn:    s1,
+		seenCh:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	go func() { _ = m.Serve(gp) }()
+
+	rttCh := make(chan time.Duration, 16)
+	ccfg := ClientDefaults()
+	ccfg.PingInterval = time.Hour
+	ccfg.OnRTT = func(d time.Duration) { rttCh <- d }
+
+	var dialed atomic.Bool
+	cl, err := NewClient(func() (net.Conn, error) {
+		if dialed.Swap(true) {
+			return nil, errors.New("unexpected redial")
+		}
+		return c1, nil
+	}, ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = cl.Run(ctx) }()
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	sc, err := m.Accept()
+	if err != nil {
+		t.Fatalf("m.Accept: %v", err)
+	}
+	defer sc.Close()
+	// Drain initial OPEN OnRTT sample.
+	select {
+	case <-rttCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing initial OPEN OnRTT sample")
+	}
+
+	// Send PING #1 and wait until server starts writing PONG #1 (gated).
+	cl.s.queuePing()
+	select {
+	case <-gp.seenCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never sent PONG #1")
+	}
+
+	// Wait 90ms before sending overlapping PING #2 via SampleRTT.
+	time.Sleep(90 * time.Millisecond)
+	sampleCh := make(chan time.Duration, 1)
+	go func() {
+		sctx, scancel := context.WithTimeout(ctx, 3*time.Second)
+		defer scancel()
+		d, ok := cl.SampleRTT(sctx)
+		if !ok {
+			return
+		}
+		sampleCh <- d
+	}()
+
+	// Let PING #2 flush out of writeLoop while PONG #1 is still gated.
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		cl.s.mu.Lock()
+		n := len(cl.s.pingSent)
+		cl.s.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for 2 overlapping PINGs in pingSent")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(gp.release)
+
+	var d1, d2 time.Duration
+	select {
+	case d1 = <-rttCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRTT #1")
+	}
+	select {
+	case d2 = <-rttCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRTT #2 (second PONG was dropped)")
+	}
+	select {
+	case sd := <-sampleCh:
+		if sd != d1 {
+			t.Fatalf("SampleRTT = %s, want %s (first FIFO PONG)", sd, d1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SampleRTT did not receive PONG")
+	}
+	if d1 < 100*time.Millisecond {
+		t.Fatalf("first PING RTT = %s, want >= 100ms (FIFO must not be overwritten by second PING)", d1)
+	}
+	if d2 <= 0 || d2 >= d1-50*time.Millisecond {
+		t.Fatalf("second PING RTT = %s (first = %s), want positive and substantially shorter than first", d2, d1)
+	}
+
+	// Also verify bounded FIFO capacity (maxPendingPings = 16).
+	s := newSession(SID{}, make([]byte, 32), ClientDefaults(), roleClient)
+	s.mu.Lock()
+	for range maxPendingPings + 4 {
+		s.pushPingLocked(time.Now())
+	}
+	if len(s.pingSent) != maxPendingPings {
+		s.mu.Unlock()
+		t.Fatalf("len(pingSent) = %d, want %d", len(s.pingSent), maxPendingPings)
+	}
+	for i := range maxPendingPings {
+		if _, ok := s.notePongLocked(); !ok {
+			s.mu.Unlock()
+			t.Fatalf("notePongLocked %d returned false", i)
+		}
+	}
+	if _, ok := s.notePongLocked(); ok {
+		s.mu.Unlock()
+		t.Fatal("extra notePongLocked returned true after draining bounded FIFO")
+	}
+	if s.pingSent != nil {
+		s.mu.Unlock()
+		t.Fatalf("pingSent = %v, want nil after draining", s.pingSent)
+	}
+	s.mu.Unlock()
+}
+
+type delayOKConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (c *delayOKConn) Write(b []byte) (int, error) {
+	if len(b) >= 5 && b[0] == frameOK {
+		time.Sleep(c.delay)
+	}
+	return c.Conn.Write(b)
+}
+
+// TestSwapTransportOldCloseDuringHandshakeNoDetach pins that when the server
+// closes the old transport upon authenticating REATTACH before the client reads
+// frameOK (as happens with synchronous net.Pipe relays), the client suppresses
+// the transient detach while frozen and emits zero OnTransport(false) events.
+// Conversely, if the swap is rejected after the old transport died, unfreeze
+// fires the deferred detach so the reconnect loop recovers.
+func TestSwapTransportOldCloseDuringHandshakeNoDetach(t *testing.T) {
+	t.Parallel()
+
+	t.Run("swap-succeeds-zero-down-events", func(t *testing.T) {
+		t.Parallel()
+		m := NewManager(ServerDefaults())
+		defer m.Close()
+
+		c1, s1 := net.Pipe()
+		go func() { _ = m.Serve(s1) }()
+
+		var dialed atomic.Bool
+		cl, err := NewClient(func() (net.Conn, error) {
+			if dialed.Swap(true) {
+				return nil, errors.New("unexpected redial")
+			}
+			return c1, nil
+		}, ClientDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { _ = cl.Run(ctx) }()
+		select {
+		case <-cl.Ready():
+		case <-time.After(5 * time.Second):
+			t.Fatal("client never became ready")
+		}
+		sc, err := m.Accept()
+		if err != nil {
+			t.Fatalf("m.Accept: %v", err)
+		}
+		defer sc.Close()
+
+		var downs atomic.Int32
+		cl.OnTransport(func(up bool) {
+			if !up {
+				downs.Add(1)
+			}
+		})
+		defer cl.OnTransport(nil)
+
+		// Delay server frameOK on s2 so server's setReattach closes s1 (causing
+		// client readLoop(gen1) to hit EOF) BEFORE client receives frameOK on c2.
+		c2, s2 := net.Pipe()
+		go func() { _ = m.Serve(&delayOKConn{Conn: s2, delay: 40 * time.Millisecond}) }()
+
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		defer scancel()
+		if _, err := cl.SwapTransportIf(sctx, c2, nil); err != nil {
+			t.Fatalf("SwapTransportIf: %v", err)
+		}
+		if d := downs.Load(); d != 0 {
+			t.Fatalf("observed %d OnTransport(false) events during swap, want 0", d)
+		}
+		if !cl.Connected() {
+			t.Fatal("client not connected after swap")
+		}
+		if _, err := cl.Conn().Write([]byte("post-swap")); err != nil {
+			t.Fatalf("write after swap: %v", err)
+		}
+		if got := string(readN(t, sc, len("post-swap"))); got != "post-swap" {
+			t.Fatalf("read after swap = %q, want post-swap", got)
+		}
+	})
+
+	t.Run("swap-rejected-after-old-died-detaches", func(t *testing.T) {
+		t.Parallel()
+		m := NewManager(ServerDefaults())
+		defer m.Close()
+
+		c1, s1 := net.Pipe()
+		redialed := make(chan struct{}, 1)
+		var dialN atomic.Int32
+		cl, err := NewClient(func() (net.Conn, error) {
+			if dialN.Add(1) == 1 {
+				go func() { _ = m.Serve(s1) }()
+				return c1, nil
+			}
+			select {
+			case redialed <- struct{}{}:
+			default:
+			}
+			c3, s3 := net.Pipe()
+			go func() { _ = m.Serve(s3) }()
+			return c3, nil
+		}, ClientDefaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() { _ = cl.Run(ctx) }()
+		select {
+		case <-cl.Ready():
+		case <-time.After(5 * time.Second):
+			t.Fatal("client never became ready")
+		}
+		sc, err := m.Accept()
+		if err != nil {
+			t.Fatalf("m.Accept: %v", err)
+		}
+		defer sc.Close()
+
+		downCh := make(chan struct{}, 4)
+		cl.OnTransport(func(up bool) {
+			if !up {
+				select {
+				case downCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+		defer cl.OnTransport(nil)
+
+		c2, s2 := net.Pipe()
+		go func() { _ = m.Serve(s2) }()
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		defer scancel()
+		_, err = cl.SwapTransportIf(sctx, c2, func(time.Duration) bool {
+			// Kill the old transport while frozen, then reject the swap.
+			_ = c1.Close()
+			time.Sleep(20 * time.Millisecond)
+			return false
+		})
+		if !errors.Is(err, ErrSwapRejected) {
+			t.Fatalf("SwapTransportIf err = %v, want ErrSwapRejected", err)
+		}
+		select {
+		case <-downCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("expected deferred OnTransport(false) after swap rejection with dead old transport")
+		}
+		select {
+		case <-redialed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("client did not redial after deferred detach")
+		}
+	})
 }

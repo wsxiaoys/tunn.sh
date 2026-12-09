@@ -19,6 +19,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
@@ -199,17 +200,25 @@ type directLink struct {
 	relayTicketMu sync.Mutex
 	relayTickets  map[string]*relaySessionCache
 
-	mu     sync.Mutex
-	srflx  *proto.Candidate // IPv4 srflx; nil when absent or symmetric NAT
-	srflx6 *proto.Candidate // IPv6 srflx; nil when absent
-	nat    string           // NAT classification (internal/stun taxonomy); "" until the first gather
+	mu       sync.Mutex
+	srflx    *proto.Candidate // IPv4 srflx; nil when absent or symmetric NAT
+	srflx6   *proto.Candidate // IPv6 srflx; nil when absent
+	nat      string           // NAT classification (internal/stun taxonomy); "" until the first gather
+	room     string           // current room ID for mDNS LAN discovery and off-relay admission
+	nodeName string           // current node name for mDNS peer tag
+	lanToken string           // mdns.LANAuthToken(room), empty when room is unknown
+	mdnsSvc  *mdns.Service    // mDNS LAN advertiser/listener (nil when disabled)
+
+	mdnsEnabled    bool
+	mdnsTransports []mdns.Transport
 
 	ctrlMu         sync.Mutex
 	ctrl           *proto.Conn // active control stream, for a live candidates refresh
 	pendingPublish bool        // srflx changed while ctrl was nil (e.g. during hello↔welcome)
 
-	punchMu   sync.Mutex
-	punchSeen map[string]chan struct{}
+	punchMu    sync.Mutex
+	punchSeen  map[string]chan struct{}
+	punchPrflx map[string]proto.Candidate // observed prflx source per punch token (bounded)
 
 	prefaceTimeout time.Duration
 	stun           StunConfig
@@ -248,6 +257,7 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		relays:         newRelayTable(relaySlotTTL, relayMaxPairs),
 		relayIdle:      relayIdleTimeout,
 		punchSeen:      map[string]chan struct{}{},
+		punchPrflx:     map[string]proto.Candidate{},
 		prefaceTimeout: directPrefaceTimeout,
 		stun:           sc,
 		closed:         make(chan struct{}),
@@ -453,6 +463,7 @@ func (d *directLink) serve(ctx context.Context) {
 	go d.readNonQUIC(ctx)
 	go d.acceptQUIC(ctx)
 	go d.keepaliveLoop(ctx)
+	go d.startMDNS(ctx)
 	<-ctx.Done()
 	_ = d.Close()
 }
@@ -516,6 +527,12 @@ func (d *directLink) Close() error {
 		return nil
 	}
 	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		svc := d.mdnsSvc
+		d.mu.Unlock()
+		if svc != nil {
+			_ = svc.Close()
+		}
 		close(d.closed)
 		if d.quicLn != nil {
 			_ = d.quicLn.Close()

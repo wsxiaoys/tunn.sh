@@ -42,6 +42,9 @@ func (r *runner) run(ctx context.Context) error {
 	// run (TUNN_RESUME=false forces the legacy raw pipe). A punch failure is not a
 	// resume-capable peer, so it keeps the exact previous behavior.
 	r.resumeMode = p.resume && env.Bool("TUNN_RESUME", true)
+	if p.token != "" {
+		r.token = p.token
+	}
 	if p.hostPub != nil {
 		// The direct dial carries the token and the hello flags in the QUIC
 		// handshake (rung 3) when the node supports it, so the TLS config must
@@ -243,10 +246,117 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		}
 	}
 
-	// Start ssh (ControlMaster + punch stream).
-	pch, err := r.transport.StartPunch(ctx)
-	if err != nil {
-		return peer{}, err
+	// Start passive mDNS LAN discovery independently of the relay so a dead or
+	// unreachable relay never blocks local direct discovery.
+	var mdnsCh <-chan mdnsResult
+	var mdnsCancel context.CancelFunc
+	if allowEarly {
+		var mdnsCtx context.Context
+		mdnsCtx, mdnsCancel = context.WithCancel(ctx)
+		defer mdnsCancel()
+		mdnsCh = r.startMDNSDiscovery(mdnsCtx)
+	}
+
+	// Start ssh (ControlMaster + punch stream). When mDNS discovery is active,
+	// run StartPunch concurrently so a hanging dead relay never stalls a LAN
+	// discovery win.
+	var pch RelayPunch
+	var pcancel context.CancelFunc
+	var err error
+	if mdnsCh != nil {
+		type startRes struct {
+			pch RelayPunch
+			err error
+		}
+		var pctx context.Context
+		pctx, pcancel = context.WithCancel(ctx)
+		sch := make(chan startRes, 1)
+		go func() {
+			p, e := r.transport.StartPunch(pctx)
+			sch <- startRes{pch: p, err: e}
+		}()
+		select {
+		case mr := <-mdnsCh:
+			mdnsCh = nil
+			if mr.win != nil {
+				pcancel()
+				go func() {
+					if sr := <-sch; sr.pch != nil {
+						_ = sr.pch.Close()
+					}
+				}()
+				go drainEarlyWinner(warmCh)
+				r.earlyW = mr.win
+				return mr.peer, nil
+			}
+			// mDNS finished without a winner; wait for StartPunch.
+			sr := <-sch
+			pch, err = sr.pch, sr.err
+		case sr := <-sch:
+			pch, err = sr.pch, sr.err
+		case <-ctx.Done():
+			pcancel()
+			go func() {
+				if sr := <-sch; sr.pch != nil {
+					_ = sr.pch.Close()
+				}
+			}()
+			mdnsCancel()
+			go drainEarlyWinner(warmCh)
+			go drainMDNSResult(mdnsCh)
+			return peer{}, ctx.Err()
+		}
+		if err != nil {
+			pcancel()
+			if definitiveRefusal(err) || mdnsCh == nil {
+				mdnsCancel()
+				go drainEarlyWinner(warmCh)
+				go drainMDNSResult(mdnsCh)
+				return peer{}, err
+			}
+			// Relay failed (possibly offline): give mDNS discovery its bounded
+			// window to find the peer on the LAN.
+			t := time.NewTimer(r.mdnsTimeout())
+			defer t.Stop()
+			select {
+			case mr := <-mdnsCh:
+				mdnsCh = nil
+				if mr.win != nil {
+					go drainEarlyWinner(warmCh)
+					r.earlyW = mr.win
+					return mr.peer, nil
+				}
+				if len(mr.peer.cands) > 0 {
+					go drainEarlyWinner(warmCh)
+					return mr.peer, nil
+				}
+			case <-t.C:
+				mdnsCancel()
+				go drainMDNSResult(mdnsCh)
+			case <-ctx.Done():
+				mdnsCancel()
+				go drainEarlyWinner(warmCh)
+				go drainMDNSResult(mdnsCh)
+				return peer{}, ctx.Err()
+			}
+			go drainEarlyWinner(warmCh)
+			return peer{}, err
+		}
+	} else {
+		pch, err = r.transport.StartPunch(ctx)
+		if err != nil {
+			return peer{}, err
+		}
+	}
+	// closePunch closes the relay punch and releases the context its Exchange
+	// runs on. Safe to call more than once / from the background refresh.
+	closePunch := func() {
+		if pch != nil {
+			_ = pch.Close()
+		}
+		if pcancel != nil {
+			pcancel() // idempotent; do NOT nil pcancel (races with closePunch callers)
+		}
 	}
 	nat := <-natCh
 	srflx, srflx6, symmetric := nat.srflx, nat.srflx6, nat.symmetric
@@ -270,7 +380,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 				var wanPunch []proto.Candidate
 				wanUsable := srflx != nil || symmetric
 				if wanUsable {
-					wanPunch = wanPunchCandidates(e.Candidates)
+					wanPunch = filterHairpinCandidates(wanPunchCandidates(e.Candidates), srflx, r.noHairpin.Load())
 				}
 				all := dedupeCandidates(append(append(append([]proto.Candidate{}, lan...), wanDirect...), wanPunch...))
 				if len(all) > 0 {
@@ -315,7 +425,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		if res.err == nil && res.resp.OK && cache != nil {
 			cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 		}
-		_ = pch.Close()
+		closePunch()
 	}
 
 	var res punchResult
@@ -326,11 +436,12 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 			cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 		}
 	}
-	if hit || warmCh != nil {
+	if hit || warmCh != nil || mdnsCh != nil {
 		// Race the relay's PunchResp against whichever early path is running:
-		// the cold early-punch (earlyCh, when a cached candidate is dialable)
-		// and/or the warm ticket-only dial (warmCh, when the head start above
-		// did not already settle it). A nil channel never fires in the select.
+		// the cold early-punch (earlyCh, when a cached candidate is dialable),
+		// the warm ticket-only dial (warmCh, when the head start above did not
+		// already settle it), and/or passive mDNS LAN discovery (mdnsCh). A nil
+		// channel never fires in the select.
 	race:
 		for {
 			select {
@@ -343,6 +454,10 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 				// the winner to run() and let the punch finish in the
 				// background to refresh the cache.
 				r.earlyW = w
+				if mdnsCancel != nil {
+					mdnsCancel()
+				}
+				go drainMDNSResult(mdnsCh)
 				go refresh()
 				return cached, nil
 			case w := <-warmCh:
@@ -352,8 +467,22 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 				}
 				// The warm ticket-only dial won before the relay answered.
 				r.earlyW = w
+				if mdnsCancel != nil {
+					mdnsCancel()
+				}
+				go drainMDNSResult(mdnsCh)
 				go refresh()
 				return warmPeer, nil
+			case mr := <-mdnsCh:
+				mdnsCh = nil
+				if mr.win == nil {
+					continue
+				}
+				r.earlyW = mr.win
+				go drainEarlyWinner(earlyCh)
+				go drainEarlyWinner(warmCh)
+				go refresh()
+				return mr.peer, nil
 			case res = <-ech:
 				// The relay answered. Prefer an early winner that landed at
 				// the same instant (it already consumed the node's token) over
@@ -365,7 +494,11 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 					if w != nil {
 						foldResp()
 						r.earlyW = w
-						_ = pch.Close()
+						if mdnsCancel != nil {
+							mdnsCancel()
+						}
+						go drainMDNSResult(mdnsCh)
+						closePunch()
 						return cached, nil
 					}
 				case w := <-warmCh:
@@ -373,20 +506,66 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 					if w != nil {
 						foldResp()
 						r.earlyW = w
-						_ = pch.Close()
+						if mdnsCancel != nil {
+							mdnsCancel()
+						}
+						go drainMDNSResult(mdnsCh)
+						closePunch()
 						return warmPeer, nil
+					}
+				case mr := <-mdnsCh:
+					mdnsCh = nil
+					if mr.win != nil {
+						foldResp()
+						r.earlyW = mr.win
+						go drainEarlyWinner(earlyCh)
+						go drainEarlyWinner(warmCh)
+						closePunch()
+						return mr.peer, nil
 					}
 				default:
 				}
+				// If the relay failed (not a definitive refusal) and mDNS is
+				// still listening, give mDNS its bounded window to discover
+				// the peer on the LAN before giving up.
+				if mdnsCh != nil && res.err != nil && !definitiveRefusal(res.err) {
+					t := time.NewTimer(r.mdnsTimeout())
+					select {
+					case mr := <-mdnsCh:
+						t.Stop()
+						mdnsCh = nil
+						if mr.win != nil {
+							r.earlyW = mr.win
+							go drainEarlyWinner(earlyCh)
+							go drainEarlyWinner(warmCh)
+							closePunch()
+							return mr.peer, nil
+						}
+						if len(mr.peer.cands) > 0 {
+							go drainEarlyWinner(earlyCh)
+							go drainEarlyWinner(warmCh)
+							closePunch()
+							return mr.peer, nil
+						}
+					case <-t.C:
+						t.Stop()
+					case <-ctx.Done():
+						t.Stop()
+					}
+				}
+				if mdnsCancel != nil {
+					mdnsCancel()
+				}
 				go drainEarlyWinner(earlyCh)
 				go drainEarlyWinner(warmCh)
+				go drainMDNSResult(mdnsCh)
 				break race
 			}
 		}
 	} else {
 		res = <-ech
 	}
-	_ = pch.Close()
+	closePunch()
 	if res.err != nil {
 		r.warnPunchDenied(res.err)
 		return peer{}, res.err
@@ -413,7 +592,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	// the caller's observed source. STUN's "cone" verdict proves EIM only (not
 	// filtering), so a port-restricted-cone node still drops the caller's first
 	// punch.
-	p.wan = wanDirectUsable(res.resp.Candidates, srflx, symmetric)
+	p.wan = wanDirectUsable(filterHairpinCandidates(res.resp.Candidates, srflx, r.noHairpin.Load()), srflx, symmetric)
 	if cache != nil {
 		cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 	}
@@ -472,6 +651,7 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	}
 
 	probeSecondary := secondary
+	r.noHairpin.Store(false)
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
@@ -484,6 +664,15 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 			// out — is skipped instead of stalling the gather. Resolve only the
 			// primary: the secondary's DNS is never consulted.
 			probeSecondary = ""
+		case natCacheSplit:
+			// Keep probing both servers so a split-tunnel routing-rule change is
+			// noticed, while retaining the primary mapping and never treating
+			// the NAT as symmetric.
+		case natCacheHairpin:
+			// Same primary-only fast path as "cone", plus remember that this
+			// NAT does not hairpin so same-public-IPv4 WAN punches are skipped.
+			probeSecondary = ""
+			r.noHairpin.Store(true)
 		default:
 			// An unknown class (never served by get) is treated as a miss.
 			hit = false
@@ -496,6 +685,16 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	}
 	if cache != nil && res.V4.Class != "" {
 		cacheClass(cache, key, res.V4.Class, hit, cached)
+		// On a fresh (non-hairpin) IPv4 srflx mapping, asynchronously test
+		// whether the NAT supports hairpinning. Best-effort and never blocks
+		// the dial; a non-reply caches natCacheHairpin for subsequent dials.
+		if srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || cached.Class != natCacheHairpin) {
+			probeCtx := r.udpContext()
+			if probeCtx == nil {
+				probeCtx = ctx
+			}
+			go r.probeAndCacheHairpin(probeCtx, cache, key, srflx)
+		}
 	}
 	return srflx, srflx6, res.V4.Class == stun.NATSymmetric
 }
@@ -509,13 +708,15 @@ func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEnt
 	switch class {
 	case stun.NATCone:
 		cache.put(key, natCacheCone)
+	case stun.NATSplitExit:
+		cache.put(key, natCacheSplit)
 	case stun.NATSymmetric:
 		cache.put(key, natCacheSymmetric)
 	case stun.NATUDPBlocked, stun.NATStunTimeout:
 		cache.put(key, natCacheBlocked)
 	case stun.NATUnknown:
-		if hit && cached.Class == natCacheCone {
-			cache.put(key, natCacheCone)
+		if hit && (cached.Class == natCacheCone || cached.Class == natCacheHairpin) {
+			cache.put(key, cached.Class)
 			return
 		}
 		cache.put(key, natCachePrimaryOnly)

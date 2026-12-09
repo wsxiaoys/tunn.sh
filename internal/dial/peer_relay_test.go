@@ -59,7 +59,13 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &runner{cfg: cfg, transport: tr, port: "22", upgradeKick: make(chan struct{}, 1)}
+	r := &runner{
+		cfg:         cfg,
+		transport:   tr,
+		port:        "22",
+		upgradeKick: make(chan struct{}, 1),
+		degradeWake: make(chan struct{}, 1),
+	}
 	r.pc = pc
 	// Hermetic session-ticket cache: a peer-relay probe may attach one (0-RTT),
 	// and without an override it would resolve to the user's real

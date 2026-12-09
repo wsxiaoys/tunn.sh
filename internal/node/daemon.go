@@ -525,6 +525,9 @@ func persistCommand(cfg Config, bin string) string {
 	if cfg.NoRelay {
 		c += " --peer-relay=false"
 	}
+	if cfg.NoMDNS {
+		c += " --mdns=false"
+	}
 	return c
 }
 
@@ -535,6 +538,9 @@ func daemonArgs(cfg Config, bin string) []string {
 	}
 	if cfg.NoRelay {
 		args = append(args, "--peer-relay=false")
+	}
+	if cfg.NoMDNS {
+		args = append(args, "--mdns=false")
 	}
 	return args
 }

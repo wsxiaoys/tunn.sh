@@ -73,7 +73,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// when the stage can run; a direct win never touches the relay for it.
 	var prCands []proto.Candidate
 	peerRelay := allowPeerRelay && r.peerRelayEnabled()
-	wan := wanPunchCandidates(p.cands)
+	wan := filterHairpinCandidates(wanPunchCandidates(p.cands), r.srflx, r.noHairpin.Load())
 	wanUsable := p.wan && len(wan) > 0
 	if peerRelay {
 		prCands = r.callerCandidates(r.srflx, r.srflx6)
@@ -202,9 +202,14 @@ func (r *runner) currentRouteKind() string {
 
 // reportLiveRTT forwards a fresh end-to-end RTT sample from the resume engine
 // (OPEN/OK, reconnect REATTACH/CHALLENGE, or keepalive PING/PONG) through
-// Config.OnRoute alongside the live session's current route kind.
+// Config.OnRoute alongside the live session's current route kind, and feeds
+// direct soft-degradation tracking even when OnRoute is nil (CLI tunn dial).
 func (r *runner) reportLiveRTT(d time.Duration) {
-	if r.cfg.OnRoute == nil || d <= 0 {
+	if d <= 0 {
+		return
+	}
+	r.observeDirectRTT(d)
+	if r.cfg.OnRoute == nil {
 		return
 	}
 	kind := r.currentRouteKind()

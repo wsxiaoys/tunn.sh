@@ -78,7 +78,7 @@ func (s *Server) log() *slog.Logger {
 	return slog.Default()
 }
 
-// Handler serves /healthz, the WebSocket endpoints and the root page.
+// Handler serves /healthz, /generate_204, the WebSocket endpoints and the root page.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -86,6 +86,15 @@ func (s *Server) Handler() http.Handler {
 			w.Header().Set(proto.RegionHeader, s.cfg.EdgeRegion)
 		}
 		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /generate_204", func(w http.ResponseWriter, r *http.Request) {
+		if ch := r.Header.Get(proto.PortalChallengeHeader); ch != "" {
+			w.Header().Set(proto.PortalResponseHeader, ch)
+		}
+		if s.cfg.EdgeRegion != "" {
+			w.Header().Set(proto.RegionHeader, s.cfg.EdgeRegion)
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET "+relayproto.PathPair, s.pair)
 	mux.HandleFunc("GET /{$}", s.root)

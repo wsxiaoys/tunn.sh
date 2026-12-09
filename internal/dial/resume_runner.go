@@ -102,6 +102,9 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	} else {
 		r.lastPeer = p
 	}
+	if p.token != "" {
+		r.token = p.token
+	}
 	if p.hostPub != nil {
 		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
 	}
@@ -112,6 +115,9 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		r.reportRoute(w)
 		r.setPathTier(tierForKind(w.kind))
 		r.setActiveDirect(w)
+		if tierForKind(w.kind) == pathDirect {
+			r.clearDirectDegraded()
+		}
 		r.kickUpgrade()
 		r.guardEarly0RTT(ctx, w)
 		return newTransportConn(w.rw), nil
@@ -127,6 +133,9 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	// waiting out the loop's current backoff, and landing on direct idles it.
 	r.setPathTier(tierForKind(w.kind))
 	r.setActiveDirect(w)
+	if tierForKind(w.kind) == pathDirect {
+		r.clearDirectDegraded()
+	}
 	r.kickUpgrade()
 	return newTransportConn(w.rw), nil
 }

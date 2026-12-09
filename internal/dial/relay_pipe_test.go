@@ -199,14 +199,15 @@ func TestBaseArgsForOS(t *testing.T) {
 }
 
 // stallFakeSSH writes a stand-in ssh that optionally writes a line to stderr
-// and then sleeps without writing anything to stdout.
+// and then sleeps without writing anything to stdout. ControlMaster probes
+// (`-O ...`) exit 0 at once so the test exercises a stalled `ssh -W` child.
 func stallFakeSSH(t *testing.T, stderrMsg string) []string {
 	t.Helper()
 	dir := t.TempDir()
 	ssh := filepath.Join(dir, "ssh.sh")
-	var body string
+	body := "case \" $* \" in *\" -O \"*) exit 0 ;; esac\n"
 	if stderrMsg != "" {
-		body = "printf '%s\\n' " + shQuote(stderrMsg) + " >&2\n"
+		body += "printf '%s\\n' " + shQuote(stderrMsg) + " >&2\n"
 	}
 	body += "exec sleep 30\n"
 	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
@@ -367,5 +368,137 @@ func TestSubprocessEnvStripsPosixFDState(t *testing.T) {
 	}
 	if !sawKeep {
 		t.Fatalf("syncCmd dropped %s", keepKey)
+	}
+}
+
+// recordControlMasterFakeSSH writes a stand-in ssh that records each invocation's
+// argv to a log file, exits with checkExit on `-O check`, exits 0 on `-O exit`,
+// and prints an SSH banner and exits 0 for `-W` relay dials.
+func recordControlMasterFakeSSH(t *testing.T, checkExit int) ([]string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "argv.log")
+	ssh := filepath.Join(dir, "ssh.sh")
+	exitCode := "0"
+	if checkExit != 0 {
+		exitCode = "1"
+	}
+	body := strings.Join([]string{
+		"printf '%s\\n' \"$*\" >> " + shQuote(logPath),
+		"case \" $* \" in",
+		"  *\" -O check \"*) exit " + exitCode + " ;;",
+		"  *\" -O exit \"*) exit 0 ;;",
+		"esac",
+		"printf 'SSH-2.0-test\\n'",
+		"exit 0",
+		"",
+	}, "\n")
+	if err := os.WriteFile(ssh, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"/bin/sh", ssh}, logPath
+}
+
+func readArgvLog(t *testing.T, logPath string) []string {
+	t.Helper()
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read argv log: %v", err)
+	}
+	raw := strings.TrimSpace(string(b))
+	if raw == "" {
+		return nil
+	}
+	return strings.Split(raw, "\n")
+}
+
+// TestDialRelayControlMasterDeadSocketCleaned pins that when `ssh -O check`
+// reports a dead ControlMaster socket, DialRelay tears it down with `ssh -O exit`
+// on the exact same ControlPath before starting `ssh -W`.
+func TestDialRelayControlMasterDeadSocketCleaned(t *testing.T) {
+	t.Parallel()
+	ssh, logPath := recordControlMasterFakeSSH(t, 1)
+	cli := &sshCLI{sshCmd: ssh, relay: "tunn.sh:2222", target: "gpu.tunn", port: "22"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rw, err := cli.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	_ = rw.Close()
+
+	lines := readArgvLog(t, logPath)
+	if len(lines) != 3 {
+		t.Fatalf("got %d ssh invocations (%q), want 3 (-O check, -O exit, -W)", len(lines), lines)
+	}
+	wantCtrl := "ControlPath=" + cli.controlPath()
+	for i, op := range []string{"-O check", "-O exit"} {
+		if !strings.Contains(lines[i], op) {
+			t.Errorf("invocation %d = %q, want %q", i, lines[i], op)
+		}
+		if !strings.Contains(lines[i], wantCtrl) {
+			t.Errorf("invocation %d = %q, want %q", i, lines[i], wantCtrl)
+		}
+		if !strings.Contains(lines[i], "-p 2222") {
+			t.Errorf("invocation %d = %q, want -p 2222", i, lines[i])
+		}
+	}
+	if !strings.Contains(lines[2], "-W") {
+		t.Errorf("invocation 2 = %q, want -W relay dial", lines[2])
+	}
+}
+
+// TestDialRelayControlMasterLiveSocketUntouched pins that when `ssh -O check`
+// succeeds, DialRelay does not invoke `ssh -O exit` and proceeds straight to
+// `ssh -W`.
+func TestDialRelayControlMasterLiveSocketUntouched(t *testing.T) {
+	t.Parallel()
+	ssh, logPath := recordControlMasterFakeSSH(t, 0)
+	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rw, err := cli.DialRelay(ctx)
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	_ = rw.Close()
+
+	lines := readArgvLog(t, logPath)
+	if len(lines) != 2 {
+		t.Fatalf("got %d ssh invocations (%q), want 2 (-O check, -W)", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "-O check") || !strings.Contains(lines[0], "ControlPath=") {
+		t.Errorf("invocation 0 = %q, want -O check with ControlPath=", lines[0])
+	}
+	for i, line := range lines {
+		if strings.Contains(line, "-O exit") {
+			t.Errorf("invocation %d unexpectedly ran -O exit on a live socket: %q", i, line)
+		}
+	}
+	if !strings.Contains(lines[1], "-W") {
+		t.Errorf("invocation 1 = %q, want -W relay dial", lines[1])
+	}
+}
+
+// TestEnsureControlMasterSkipsWindows pins that Windows (where Win32-OpenSSH
+// has no ControlMaster support) spawns no probe process at all.
+func TestEnsureControlMasterSkipsWindows(t *testing.T) {
+	t.Parallel()
+	ssh, logPath := recordControlMasterFakeSSH(t, 1)
+	cli := &sshCLI{sshCmd: ssh, relay: "relay", target: "gpu.tunn", port: "22"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cli.ensureControlMasterFor("windows", ctx)
+
+	if b, err := os.ReadFile(logPath); err == nil {
+		t.Fatalf("windows ensureControlMasterFor spawned ssh: %q", string(b))
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat argv log: %v", err)
 	}
 }

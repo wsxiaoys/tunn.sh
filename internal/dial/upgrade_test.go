@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 )
@@ -726,4 +729,526 @@ func TestProbeUpgradeBoundsLearn(t *testing.T) {
 		t.Fatal("raceMu still locked after probeUpgrade returned")
 	}
 	r.raceMu.Unlock()
+}
+
+// TestAcceptDowngradePolicy pins the RTT and loss hysteresis gates governing
+// active downgrades from a soft-degraded direct path.
+func TestAcceptDowngradePolicy(t *testing.T) {
+	t.Parallel()
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	cases := []struct {
+		name string
+		info directDegradeInfo
+		cand time.Duration
+		want bool
+	}{
+		{"zero cand rejected", directDegradeInfo{rtt: ms(500), lossDegraded: true}, 0, false},
+		{"negative cand rejected", directDegradeInfo{rtt: ms(500)}, -ms(5), false},
+		{"cand at threshold rejected", directDegradeInfo{rtt: ms(800), lossDegraded: true}, DirectDegradeRTTThreshold, false},
+		{"rtt-only 400 to 200 accepted", directDegradeInfo{rtt: ms(400)}, ms(200), true},
+		{"rtt-only 360 to 260 rejected by 2x ratio", directDegradeInfo{rtt: ms(360)}, ms(260), false},
+		{"rtt-only 250 to 160 rejected by min gain", directDegradeInfo{rtt: ms(250)}, ms(160), false},
+		{"rtt-only 320 to 150 accepted", directDegradeInfo{rtt: ms(320)}, ms(150), true},
+		{"loss-degraded 150 to 20 accepted", directDegradeInfo{rtt: ms(150), lossDegraded: true}, ms(20), true},
+		{"loss-degraded 120 to 140 within margin accepted", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(140), true},
+		{"loss-degraded 120 to 180 over 150ms rejected", directDegradeInfo{rtt: ms(120), lossDegraded: true}, ms(180), false},
+		{"loss-degraded 100 to 155 over 150ms rejected", directDegradeInfo{rtt: ms(100), lossDegraded: true}, ms(155), false},
+		{"loss-degraded 350 to 260 accepted", directDegradeInfo{rtt: ms(350), lossDegraded: true}, ms(260), true},
+	}
+	for _, tc := range cases {
+		if got := acceptDowngrade(tc.info, tc.cand); got != tc.want {
+			t.Errorf("%s: acceptDowngrade(%+v, %s) = %v, want %v", tc.name, tc.info, tc.cand, got, tc.want)
+		}
+	}
+}
+
+// TestAcceptDirectRecoveryPolicy pins the post-downgrade recovery hysteresis
+// gates preventing direct <-> relay oscillation.
+func TestAcceptDirectRecoveryPolicy(t *testing.T) {
+	t.Parallel()
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	cases := []struct {
+		name     string
+		reattach time.Duration
+		curRTT   time.Duration
+		haveCur  bool
+		degraded directDegradeInfo
+		hasLoss  bool
+		want     bool
+	}{
+		{"clean recovery from rtt degrade", ms(25), ms(20), true, directDegradeInfo{rtt: ms(400)}, false, true},
+		{"still at recover ceiling rejected", DirectRecoverRTTCeiling, ms(200), true, directDegradeInfo{rtt: ms(450)}, false, false},
+		{"above recover ceiling rejected", ms(260), ms(200), true, directDegradeInfo{rtt: ms(550)}, false, false},
+		{"post-handshake packet loss rejected", ms(20), ms(20), true, directDegradeInfo{rtt: ms(150), lossDegraded: true}, true, false},
+		{"insufficient gain over rtt degrade rejected", ms(230), ms(120), true, directDegradeInfo{rtt: ms(320)}, false, false},
+		{"clean recovery from low-rtt loss degrade accepted", ms(110), ms(60), true, directDegradeInfo{rtt: ms(120), lossDegraded: true}, false, true},
+		{"slower than live relay rejected", ms(100), ms(10), true, directDegradeInfo{rtt: ms(400)}, false, false},
+	}
+	for _, tc := range cases {
+		if got := acceptDirectRecoveryPolicy(pathRelay, "direct-wan", tc.reattach, tc.curRTT, tc.haveCur, tc.degraded, tc.hasLoss); got != tc.want {
+			t.Errorf("%s: acceptDirectRecoveryPolicy = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestDirectHealthTracker verifies directHealth baseline/threshold tracking,
+// single transient spike rejection, and QUIC ConnectionStats loss detection.
+func TestDirectHealthTracker(t *testing.T) {
+	t.Parallel()
+
+	t.Run("marginal-and-transpacific-baseline-vs-2x-spike", func(t *testing.T) {
+		t.Parallel()
+		r := &runner{
+			cfg:         Config{Log: io.Discard},
+			degradeWake: make(chan struct{}, 1),
+		}
+		r.setRouteKind("direct-wan")
+
+		// Marginal RTT (140ms) stays below 300ms threshold.
+		r.observeDirectRTT(20 * time.Millisecond)
+		r.observeDirectRTT(140 * time.Millisecond)
+		r.healthMu.Lock()
+		suspect := r.health.suspect
+		r.healthMu.Unlock()
+		if suspect {
+			t.Fatal("140ms RTT unexpectedly marked suspect")
+		}
+		select {
+		case <-r.degradeWake:
+			t.Fatal("degradeWake fired for marginal 140ms RTT")
+		default:
+		}
+
+		// High transpacific baseline (350ms) does not false-trigger, while >=500ms does.
+		r.resetDirectHealth(nil, 0, false)
+		r.observeDirectRTT(350 * time.Millisecond)
+		r.healthMu.Lock()
+		suspect = r.health.suspect
+		r.healthMu.Unlock()
+		if suspect {
+			t.Fatal("350ms baseline RTT falsely marked suspect")
+		}
+		r.observeDirectRTT(DirectDegradeHardRTT)
+		r.healthMu.Lock()
+		suspect = r.health.suspect
+		r.healthMu.Unlock()
+		if !suspect {
+			t.Fatal("500ms hard RTT not marked suspect")
+		}
+		select {
+		case <-r.degradeWake:
+		default:
+			t.Fatal("degradeWake did not fire on 500ms hard RTT")
+		}
+
+		// 180ms baseline doubling to 360ms (>= 300ms && >= 2x) turns suspect.
+		r.resetDirectHealth(nil, 180*time.Millisecond, false)
+		r.observeDirectRTT(360 * time.Millisecond)
+		r.healthMu.Lock()
+		suspect = r.health.suspect
+		r.healthMu.Unlock()
+		if !suspect {
+			t.Fatal("360ms (2x 180ms baseline) not marked suspect")
+		}
+	})
+
+	t.Run("single-transient-spike-ignored-on-confirm", func(t *testing.T) {
+		t.Parallel()
+		cl, _ := loopbackResumeClient(t)
+		r := &runner{
+			cfg: Config{
+				Log:                 io.Discard,
+				DegradeConfirmDelay: 20 * time.Millisecond,
+			},
+			upgradeKick: make(chan struct{}, 1),
+			degradeWake: make(chan struct{}, 1),
+		}
+		r.setPathTier(pathDirect)
+		r.setRouteKind("direct")
+		r.resetDirectHealth(nil, 5*time.Millisecond, false)
+		r.observeDirectRTT(450 * time.Millisecond)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if res := r.handleDirectHealth(ctx, cl); res != directHealthOK {
+			t.Fatalf("handleDirectHealth on clean transport after single spike = %v, want directHealthOK", res)
+		}
+		r.healthMu.Lock()
+		suspect := r.health.suspect
+		r.healthMu.Unlock()
+		if suspect {
+			t.Fatal("suspect remained true after clean confirmation SampleRTT")
+		}
+	})
+
+	t.Run("connection-stats-loss-threshold", func(t *testing.T) {
+		t.Parallel()
+		w := natlab.New(77)
+		key := testHostKey(t)
+		callerEP := w.Add("caller", natlab.Public)
+		nodeEP := w.Add("node", natlab.Public)
+		defer callerEP.Close()
+		defer nodeEP.Close()
+
+		_ = startSim(t, key, "", nodeEP, nil, echoBackend)
+		tr := &quic.Transport{Conn: callerEP}
+		defer tr.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		qconn, err := tr.Dial(ctx, natAddr(nodeEP.PublicAddr()), pinTLSDirect(key.Public().(ed25519.PublicKey), "", 0), quicConfig())
+		if err != nil {
+			t.Fatalf("quic dial: %v", err)
+		}
+		defer qconn.CloseWithError(0, "")
+
+		r := &runner{cfg: Config{Log: io.Discard}, degradeWake: make(chan struct{}, 1)}
+		r.setRouteKind("direct-wan")
+		r.resetDirectHealth(qconn, 5*time.Millisecond, false)
+
+		// Inject 50% outbound loss after clean handshake and send >25 distinct
+		// packets (paced slightly so QUIC does not coalesce them into a couple
+		// datagrams) to reliably exceed DirectDegradeSevereLossRate (30%).
+		callerEP.SetImpairment(natlab.Impairment{Latency: 10 * time.Millisecond, LossRate: 0.50})
+		st, err := qconn.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatalf("OpenStreamSync: %v", err)
+		}
+		defer st.Close()
+		payload := make([]byte, 1400)
+		for range 30 {
+			if _, err := st.Write(payload); err != nil {
+				t.Fatalf("stream write: %v", err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			r.healthMu.Lock()
+			r.pollStatsLocked()
+			suspect := r.health.suspect
+			lossSuspect := r.health.lossSuspect
+			r.healthMu.Unlock()
+			if suspect && lossSuspect {
+				break
+			}
+			if time.Now().After(deadline) {
+				stats := qconn.ConnectionStats()
+				t.Fatalf("ConnectionStats loss did not trigger suspect (sent=%d lost=%d suspect=%v lossSuspect=%v)",
+					stats.PacketsSent, stats.PacketsLost, suspect, lossSuspect)
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+	})
+}
+
+func TestUpgradeLoopDirectSoftDegradeDowngradesToRelay(t *testing.T) {
+	t.Parallel()
+	cl, mgr := loopbackResumeClientDelayed(t, 200*time.Millisecond)
+	routes := make(chan Route, 8)
+	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	r := newPeerRelayRunner(t, Config{
+		Target:               "x",
+		UpgradeDelay:         10 * time.Millisecond,
+		UpgradeWindow:        2 * time.Second,
+		UpgradeCooldown:      50 * time.Millisecond,
+		PeerRelayWindow:      50 * time.Millisecond,
+		DegradeCheckInterval: 20 * time.Millisecond,
+		DegradeConfirmDelay:  30 * time.Millisecond,
+		OnRoute:              func(rt Route) { routes <- rt },
+	}, tr)
+	r.resumeMode = true
+	r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+	r.cfg.startRelayFn = func(rctx context.Context, ch chan<- *winner) {
+		c, srv := net.Pipe()
+		go func() { _ = mgr.Serve(softClose{srv}) }()
+		select {
+		case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+		case <-rctx.Done():
+			_ = c.Close()
+		}
+	}
+	r.setPathTier(pathDirect)
+	r.setRouteKind("direct")
+	r.resetDirectHealth(nil, 10*time.Millisecond, false)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.upgradeLoop(ctx, cl)
+
+	r.observeDirectRTT(400 * time.Millisecond)
+
+	deadline := time.After(6 * time.Second)
+	for {
+		select {
+		case rt := <-routes:
+			if rt.Kind != "relay" {
+				continue
+			}
+			if got := r.currentTier(); got != pathRelay {
+				t.Fatalf("tier after downgrade = %v, want relay", got)
+			}
+			if n := mgr.SessionCount(); n != 1 {
+				t.Fatalf("node holds %d sessions, want 1", n)
+			}
+			return
+		case <-deadline:
+			t.Fatal("upgradeLoop did not downgrade degraded direct session to relay")
+		}
+	}
+}
+
+func TestUpgradeLoopDirectSoftDegradeTransientSpikeIgnored(t *testing.T) {
+	t.Parallel()
+	cl, _ := loopbackResumeClient(t)
+	var relayCalls atomic.Int32
+	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	r := newPeerRelayRunner(t, Config{
+		Target:               "x",
+		UpgradeDelay:         10 * time.Millisecond,
+		UpgradeWindow:        500 * time.Millisecond,
+		UpgradeCooldown:      50 * time.Millisecond,
+		DegradeCheckInterval: 20 * time.Millisecond,
+		DegradeConfirmDelay:  40 * time.Millisecond,
+	}, tr)
+	r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCalls.Add(1) }
+	r.setPathTier(pathDirect)
+	r.setRouteKind("direct")
+	r.resetDirectHealth(nil, 5*time.Millisecond, false)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.upgradeLoop(ctx, cl)
+
+	time.Sleep(25 * time.Millisecond)
+	r.observeDirectRTT(450 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
+
+	if n := relayCalls.Load(); n != 0 {
+		t.Fatalf("transient spike invoked startRelayFn %d time(s), want 0", n)
+	}
+	if got := r.currentTier(); got != pathDirect {
+		t.Fatalf("tier = %v, want direct", got)
+	}
+	if _, deg := r.directDegradedState(); deg {
+		t.Fatal("transient spike left directDegraded set")
+	}
+}
+
+func TestUpgradeLoopDirectSoftDegradePrefersPeerRelayAndFallsBackToRelayOnReject(t *testing.T) {
+	t.Parallel()
+
+	t.Run("prefers-peer-relay", func(t *testing.T) {
+		t.Parallel()
+		cl, mgr := loopbackResumeClientDelayed(t, 200*time.Millisecond)
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) { _ = mgr.Serve(c) })
+		tr := &prTransport{resp: proto.RelayResp{
+			OK: true,
+			Relays: []proto.RelayOffer{{
+				Name:       "r-fast",
+				HostKey:    prNode.hostKeyLine,
+				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+				Token:      "tok",
+			}},
+		}}
+
+		routes := make(chan Route, 8)
+		var relayCalls atomic.Int32
+		r := newPeerRelayRunner(t, Config{
+			Target:               "x",
+			UpgradeDelay:         10 * time.Millisecond,
+			UpgradeWindow:        2 * time.Second,
+			UpgradeCooldown:      50 * time.Millisecond,
+			PeerRelayWindow:      time.Second,
+			DegradeCheckInterval: 20 * time.Millisecond,
+			DegradeConfirmDelay:  30 * time.Millisecond,
+			OnRoute:              func(rt Route) { routes <- rt },
+		}, tr)
+		r.resumeMode = true
+		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+		r.cfg.startRelayFn = func(rctx context.Context, ch chan<- *winner) {
+			relayCalls.Add(1)
+			c, srv := net.Pipe()
+			go func() { _ = mgr.Serve(softClose{&slowConn{Conn: srv, d: 10 * time.Millisecond}}) }()
+			select {
+			case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+			case <-rctx.Done():
+				_ = c.Close()
+			}
+		}
+		r.setPathTier(pathDirect)
+		r.setRouteKind("direct")
+		r.resetDirectHealth(nil, 10*time.Millisecond, false)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go r.upgradeLoop(ctx, cl)
+		r.observeDirectRTT(400 * time.Millisecond)
+
+		select {
+		case rt := <-routes:
+			if rt.Kind != "peer-relay" {
+				t.Fatalf("downgraded to %q, want peer-relay", rt.Kind)
+			}
+			if got := r.currentTier(); got != pathPeerRelay {
+				t.Fatalf("tier = %v, want peer-relay", got)
+			}
+			if n := relayCalls.Load(); n != 0 {
+				t.Fatalf("central relay was called %d time(s) despite fast peer-relay", n)
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("upgradeLoop did not downgrade degraded direct to peer-relay")
+		}
+	})
+
+	t.Run("falls-back-to-relay-on-peer-relay-reject", func(t *testing.T) {
+		t.Parallel()
+		cl, mgr := loopbackResumeClientDelayed(t, 200*time.Millisecond)
+		// Slow peer relay (~320ms RTT >= DirectDegradeRTTThreshold) is rejected by acceptDowngrade.
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+			_ = mgr.Serve(&slowConn{Conn: c, d: 160 * time.Millisecond})
+		})
+		tr := &prTransport{resp: proto.RelayResp{
+			OK: true,
+			Relays: []proto.RelayOffer{{
+				Name:       "r-slow",
+				HostKey:    prNode.hostKeyLine,
+				Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+				Token:      "tok",
+			}},
+		}}
+
+		routes := make(chan Route, 8)
+		r := newPeerRelayRunner(t, Config{
+			Target:               "x",
+			UpgradeDelay:         10 * time.Millisecond,
+			UpgradeWindow:        2 * time.Second,
+			UpgradeCooldown:      50 * time.Millisecond,
+			PeerRelayWindow:      time.Second,
+			DegradeCheckInterval: 20 * time.Millisecond,
+			DegradeConfirmDelay:  30 * time.Millisecond,
+			OnRoute:              func(rt Route) { routes <- rt },
+		}, tr)
+		r.resumeMode = true
+		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+		r.cfg.startRelayFn = func(rctx context.Context, ch chan<- *winner) {
+			c, srv := net.Pipe()
+			go func() { _ = mgr.Serve(softClose{srv}) }()
+			select {
+			case ch <- &winner{kind: "relay", rw: pipeDuplex{c}}:
+			case <-rctx.Done():
+				_ = c.Close()
+			}
+		}
+		r.setPathTier(pathDirect)
+		r.setRouteKind("direct")
+		r.resetDirectHealth(nil, 10*time.Millisecond, false)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go r.upgradeLoop(ctx, cl)
+		r.observeDirectRTT(400 * time.Millisecond)
+
+		select {
+		case rt := <-routes:
+			if rt.Kind != "relay" {
+				t.Fatalf("downgraded to %q, want relay fallback", rt.Kind)
+			}
+			if got := r.currentTier(); got != pathRelay {
+				t.Fatalf("tier = %v, want relay", got)
+			}
+			if tr.calls.Load() == 0 {
+				t.Fatal("peer-relay was never probed before falling back to central relay")
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("upgradeLoop did not fall back to central relay after peer-relay rejection")
+		}
+	})
+}
+
+func TestUpgradeLoopDirectRecoverHoldDownAndAntiOscillation(t *testing.T) {
+	t.Parallel()
+	// Relay RTT ~120ms (60ms Read + 60ms Write).
+	cl, mgr := loopbackResumeClientDelayed(t, 60*time.Millisecond)
+
+	var impaired atomic.Bool
+	impaired.Store(true)
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", func(c net.Conn) {
+		if impaired.Load() {
+			// Direct REATTACH RTT ~250ms: passes acceptUpgrade (250 <= 120*2+50)
+			// but must be rejected by acceptDirectRecovery (>= 240ms ceiling).
+			_ = mgr.Serve(&slowConn{Conn: c, d: 125 * time.Millisecond})
+			return
+		}
+		_ = mgr.Serve(c)
+	})
+
+	routes := make(chan Route, 8)
+	var probes atomic.Int32
+	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	r := newPeerRelayRunner(t, Config{
+		Target:          "x",
+		HeadStart:       20 * time.Millisecond,
+		PeerRelayWindow: 50 * time.Millisecond,
+		UpgradeDelay:    10 * time.Millisecond,
+		UpgradeWindow:   2 * time.Second,
+		UpgradeCooldown: 200 * time.Millisecond,
+		UpgradeBackoff:  []time.Duration{50 * time.Millisecond},
+		OnRoute:         func(rt Route) { routes <- rt },
+	}, tr)
+	r.cfg.learnPeer = func(context.Context) (peer, error) {
+		probes.Add(1)
+		return peer{
+			hostPub: key.Public().(ed25519.PublicKey),
+			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: node.port}},
+		}, nil
+	}
+
+	r.markDirectDegraded(directDegradeInfo{rtt: 400 * time.Millisecond})
+	r.setPathTier(pathRelay)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.upgradeLoop(ctx, cl)
+
+	// Even if kicked during the hold-down window (< UpgradeCooldown = 200ms),
+	// no direct recovery probes may run yet.
+	r.kickUpgrade()
+	time.Sleep(120 * time.Millisecond)
+	if n := probes.Load(); n != 0 {
+		t.Fatalf("probed %d time(s) during degrade hold-down, want 0", n)
+	}
+
+	// After hold-down, probes run while direct is still ~250ms and must be rejected.
+	eventually(t, 2*time.Second, "post-hold-down direct probes to run", func() bool {
+		return probes.Load() >= 2
+	})
+	select {
+	case rt := <-routes:
+		t.Fatalf("prematurely recovered to %+v while direct RTT remained >= 240ms", rt)
+	default:
+	}
+	if got := r.currentTier(); got != pathRelay {
+		t.Fatalf("tier = %v, want relay while direct impaired", got)
+	}
+
+	// Clear impairment; recovery to direct must succeed and clear directDegraded.
+	impaired.Store(false)
+	select {
+	case rt := <-routes:
+		if rt.Kind != "direct" {
+			t.Fatalf("recovered route = %q, want direct", rt.Kind)
+		}
+		if got := r.currentTier(); got != pathDirect {
+			t.Fatalf("tier = %v, want direct", got)
+		}
+		if _, deg := r.directDegradedState(); deg {
+			t.Fatal("directDegraded remained set after clean recovery")
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("upgradeLoop did not recover to direct after impairment cleared")
+	}
 }

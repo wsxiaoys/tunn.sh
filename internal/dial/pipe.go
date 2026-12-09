@@ -79,6 +79,9 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 
 	r.setRouteKind(w.kind)
 	rcfg := resume.ClientDefaults()
+	if r.cfg.PingInterval > 0 && r.cfg.PingInterval < rcfg.DeadTimeout {
+		rcfg.PingInterval = r.cfg.PingInterval
+	}
 	rcfg.OnRTT = r.reportLiveRTT
 	if onReconnect := r.cfg.OnReconnect; onReconnect != nil {
 		rcfg.OnReconnect = func(st resume.ReconnectState) {
@@ -112,6 +115,11 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// watcher and upgrade loop so an immediate path change sees the live state.
 	r.setPathTier(tierForKind(w.kind))
 	r.setActiveDirect(w)
+	if w.rttPending && tierForKind(w.kind) == pathDirect {
+		if rtt, ok := cl.LastRTT(); ok && rtt > 0 {
+			r.observeDirectRTT(rtt)
+		}
+	}
 	defer r.clearActiveDirect()
 
 	// A userspace network change or a wake from sleep can strand the live

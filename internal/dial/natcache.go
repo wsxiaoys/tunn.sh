@@ -1,6 +1,9 @@
 package dial
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"os"
@@ -11,6 +14,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/proto"
 )
 
 // natCacheTTL is how long a cached NAT classification stays valid. It is short
@@ -29,14 +33,28 @@ const natCacheTTL = 60 * time.Second
 //     "cone" is a proven endpoint-independent mapping; "primary_only" is a
 //     primary that answered while the secondary stayed silent (the common
 //     China home-Wi-Fi case where stun.cloudflare.com drops UDP).
+//   - "split": a repeat dial still queries both STUN servers (a split-tunnel
+//     routing rule can change independently of interfaces) while retaining the
+//     primary mapping and never degrading to symmetric.
 //   - "symmetric" / "blocked": a repeat dial skips STUN completely — no packets
 //     and no wait — because neither a mapping nor a cone is obtainable.
+//   - "hairpin": the NAT does not hairpin UDP sent to our own srflx (e.g.
+//     public Wi-Fi with AP isolation). A repeat dial still queries the primary
+//     STUN server only (like "cone") to obtain a fresh srflx for off-LAN peers,
+//     while skipping futile WAN punches to peers sharing our own public IPv4.
 const (
 	natCacheCone        = "cone"
 	natCachePrimaryOnly = "primary_only"
+	natCacheSplit       = "split"
 	natCacheSymmetric   = "symmetric"
 	natCacheBlocked     = "blocked"
+	natCacheHairpin     = "hairpin"
 )
+
+// hairpinProbeTimeout bounds the non-blocking UDP hairpinning self-probe. A
+// hairpinning router reflects the packet in a few milliseconds; silence past
+// this window records natCacheHairpin for the network key.
+const hairpinProbeTimeout = 300 * time.Millisecond
 
 // natCacheEntry is one cached classification: the class and when it was written
 // (Unix nanoseconds), so a stale entry is ignored and overwritten on the next
@@ -158,7 +176,7 @@ func (c *natCache) load() natCacheFile {
 // validNatCacheClass reports whether s is a class the cache may serve.
 func validNatCacheClass(s string) bool {
 	switch s {
-	case natCacheCone, natCachePrimaryOnly, natCacheSymmetric, natCacheBlocked:
+	case natCacheCone, natCachePrimaryOnly, natCacheSplit, natCacheSymmetric, natCacheBlocked, natCacheHairpin:
 		return true
 	}
 	return false
@@ -185,4 +203,62 @@ func ifaceFingerprint() string {
 // another. A NUL separator keeps the fields unambiguous.
 func natCacheKey(fp, primary, secondary string) string {
 	return fp + "\x00" + primary + "\x00" + secondary
+}
+
+// probeAndCacheHairpin runs a bounded, best-effort hairpinning self-probe from
+// the main UDP transport against our own IPv4 srflx and records natCacheHairpin
+// under key when no reply arrives. A canceled context or socket error is simply
+// a miss and never blocks or breaks `tunn dial`.
+func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key string, srflx *proto.Candidate) {
+	if cache == nil || srflx == nil || srflx.Host == "" || srflx.Port <= 0 || isIPv6Candidate(*srflx) {
+		return
+	}
+	ip := net.ParseIP(srflx.Host)
+	if ip == nil || ip.To4() == nil {
+		return
+	}
+	tr := r.quicTransport()
+	if tr == nil {
+		return
+	}
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	tok := hex.EncodeToString(b[:])
+
+	ch := r.watchPunch(tok)
+	defer r.unwatchPunch(tok)
+
+	// Send the Ping from the MAIN socket to its own srflx. If the NAT hairpins,
+	// readNonQUIC sees our own watched Ping and signals ch.
+	if _, err := tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, tok), &net.UDPAddr{IP: ip, Port: srflx.Port}); err != nil {
+		return
+	}
+	timer := time.NewTimer(hairpinProbeTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		// Our own Ping looped back: the NAT hairpins. Do NOT cache.
+	case <-timer.C:
+		// Silence: the NAT does not hairpin; skip same-public-IP WAN punches.
+		cache.put(key, natCacheHairpin)
+	case <-ctx.Done():
+	}
+}
+
+// filterHairpinCandidates drops IPv4 srflx candidates that share the caller's
+// own public IPv4 address when the NAT is known not to hairpin. Same-public-IP
+// WAN punches cannot loop back through a non-hairpinning NAT, so skipping them
+// avoids burning wanWindow on futile probes when AP isolation blocks the LAN.
+func filterHairpinCandidates(cands []proto.Candidate, srflx *proto.Candidate, noHairpin bool) []proto.Candidate {
+	if !noHairpin || srflx == nil || srflx.Host == "" {
+		return cands
+	}
+	out := make([]proto.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if c.Type == "srflx" && !isIPv6Candidate(c) && c.Host == srflx.Host {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }

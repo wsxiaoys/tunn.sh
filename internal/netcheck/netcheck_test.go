@@ -3,10 +3,16 @@ package netcheck
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -132,6 +138,55 @@ func TestRunSymmetric(t *testing.T) {
 	})
 	if res.NAT != stun.NATSymmetric {
 		t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATSymmetric, res.Notes)
+	}
+	if res.ExternalAlt != "" {
+		t.Errorf("external_alt = %q, want empty for symmetric NAT", res.ExternalAlt)
+	}
+}
+
+// TestRunSplitExit: the two STUN servers see different external IPs (a
+// rule-based split-tunnel exit), so netcheck classifies split-exit and surfaces
+// both mapped addresses in External and ExternalAlt (JSON and human output).
+func TestRunSplitExit(t *testing.T) {
+	t.Parallel()
+	m1 := netip.MustParseAddrPort("203.0.113.7:40000")
+	m2 := netip.MustParseAddrPort("198.51.100.9:41000")
+	primary := stunResponder(t, m1)
+	secondary := stunResponder(t, m2)
+	res := Run(context.Background(), Config{
+		Relay:         "127.0.0.1:1",
+		StunPrimary:   primary.String(),
+		StunSecondary: secondary.String(),
+	})
+	if res.NAT != stun.NATSplitExit {
+		t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATSplitExit, res.Notes)
+	}
+	if res.External != m1.String() {
+		t.Errorf("external = %q, want %q", res.External, m1)
+	}
+	if res.ExternalAlt != m2.String() {
+		t.Errorf("external_alt = %q, want %q", res.ExternalAlt, m2)
+	}
+
+	var jb strings.Builder
+	if err := res.WriteJSON(&jb); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	var back Result
+	if err := json.Unmarshal([]byte(jb.String()), &back); err != nil {
+		t.Fatalf("unmarshal JSON: %v\n%s", err, jb.String())
+	}
+	if back.External != m1.String() || back.ExternalAlt != m2.String() {
+		t.Errorf("round-tripped external=%q external_alt=%q, want %q and %q", back.External, back.ExternalAlt, m1, m2)
+	}
+
+	var hb strings.Builder
+	res.WriteHuman(&hb)
+	if !strings.Contains(hb.String(), "external     "+m1.String()) {
+		t.Errorf("human output missing external line:\n%s", hb.String())
+	}
+	if !strings.Contains(hb.String(), "external alt "+m2.String()) {
+		t.Errorf("human output missing external alt line:\n%s", hb.String())
 	}
 }
 
@@ -472,5 +527,267 @@ func TestClassifyDualStackV6(t *testing.T) {
 	}
 	if !strings.HasPrefix(r.ExternalV6, "[::1]:") {
 		t.Fatalf("ExternalV6 = %q, want [::1]:<port>", r.ExternalV6)
+	}
+}
+
+// stubPortal points the :80 captive-portal probe at base for the test's
+// duration, mirroring stubHealthz so unit tests never hit the real relay.
+func stubPortal(t *testing.T, base string) {
+	t.Helper()
+	prev := portalBase
+	portalBase = func(string) string { return base }
+	t.Cleanup(func() { portalBase = prev })
+}
+
+// TestPortalClassification verifies the captive-portal probe classification:
+//   - a clean 204 echoing X-Tunn-Challenge in X-Tunn-Response is NOT a portal;
+//   - a 302 redirect IS a portal and carries the Location URL;
+//   - a 200 challenge-body IS a portal;
+//   - a spoofed 204 with missing or wrong X-Tunn-Response IS a portal.
+func TestPortalClassification(t *testing.T) {
+	cases := []struct {
+		name       string
+		handler    http.HandlerFunc
+		wantPortal bool
+		wantURL    string
+	}{
+		{
+			name: "clean 204 with echoed challenge",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/generate_204" {
+					http.NotFound(w, r)
+					return
+				}
+				ch := r.Header.Get(proto.PortalChallengeHeader)
+				if ch == "" {
+					t.Errorf("missing %s header", proto.PortalChallengeHeader)
+				}
+				w.Header().Set(proto.PortalResponseHeader, ch)
+				w.WriteHeader(http.StatusNoContent)
+			},
+			wantPortal: false,
+			wantURL:    "",
+		},
+		{
+			name: "302 redirect to sign-in portal",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", "https://wifi.hotel.example/login?next=1")
+				w.WriteHeader(http.StatusFound)
+			},
+			wantPortal: true,
+			wantURL:    "https://wifi.hotel.example/login?next=1",
+		},
+		{
+			name: "200 challenge body",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>Sign in to Wi-Fi</html>"))
+			},
+			wantPortal: true,
+			wantURL:    "",
+		},
+		{
+			name: "spoofed 204 missing response header",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			},
+			wantPortal: true,
+			wantURL:    "",
+		},
+		{
+			name: "spoofed 204 wrong response header",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(proto.PortalResponseHeader, "stale-or-wrong-nonce")
+				w.WriteHeader(http.StatusNoContent)
+			},
+			wantPortal: true,
+			wantURL:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+			stubPortal(t, srv.URL)
+
+			gotPortal, gotURL := probePortal(context.Background(), "tunn.sh")
+			if gotPortal != tc.wantPortal || gotURL != tc.wantURL {
+				t.Fatalf("probePortal() = (%v, %q), want (%v, %q)", gotPortal, gotURL, tc.wantPortal, tc.wantURL)
+			}
+		})
+	}
+
+	// End-to-end through Run(): a 302 stub surfaces CaptivePortal + PortalURL
+	// in both JSON and human output.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://portal.cafe.example/auth")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	stubPortal(t, srv.URL)
+	stubHealthz(t, "http://127.0.0.1:1")
+
+	res := Run(context.Background(), Config{Relay: "127.0.0.1:1", StunPrimary: "off"})
+	if !res.CaptivePortal || res.PortalURL != "https://portal.cafe.example/auth" {
+		t.Fatalf("Run() portal = (%v, %q), want (true, https://portal.cafe.example/auth)", res.CaptivePortal, res.PortalURL)
+	}
+	var jbuf strings.Builder
+	if err := res.WriteJSON(&jbuf); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	if !strings.Contains(jbuf.String(), `"captive_portal":true`) ||
+		!strings.Contains(jbuf.String(), `"portal_url":"https://portal.cafe.example/auth"`) {
+		t.Errorf("WriteJSON missing portal fields: %s", jbuf.String())
+	}
+	var hbuf strings.Builder
+	res.WriteHuman(&hbuf)
+	if !strings.Contains(hbuf.String(), "captive portal") ||
+		!strings.Contains(hbuf.String(), "https://portal.cafe.example/auth") {
+		t.Errorf("WriteHuman missing captive portal hint + URL:\n%s", hbuf.String())
+	}
+}
+
+// TestPortalBlackholeTimeout proves the :80 captive-portal probe carries its
+// own <=3s timeout independent of a longer outer context (defaultTimeout=10s)
+// and does not stall ~60s on a blackholed TCP :80 listener.
+func TestPortalBlackholeTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+	})
+	go func() {
+		var held []net.Conn
+		defer func() {
+			for _, c := range held {
+				_ = c.Close()
+			}
+		}()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				<-done
+				return
+			}
+			// Accept TCP and never write or close — a silent blackhole.
+			held = append(held, c)
+		}
+	}()
+
+	stubPortal(t, "http://"+ln.Addr().String())
+	outerCtx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	start := time.Now()
+	detected, portalURL := probePortal(outerCtx, "tunn.sh")
+	elapsed := time.Since(start)
+
+	if detected || portalURL != "" {
+		t.Fatalf("blackholed :80 reported (%v, %q), want (false, \"\")", detected, portalURL)
+	}
+	if elapsed < 2*time.Second {
+		t.Fatalf("probePortal returned too early (%v); expected it to wait for its 3s timeout", elapsed)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("probePortal took %v; expected <=3s independent of outer %v budget", elapsed, defaultTimeout)
+	}
+}
+
+// TestPortalNotOnDialPath pins the HARD constraint: neither internal/dial nor
+// cmd/tunn's connect/dial entrypoints may import internal/netcheck or reference
+// the :80 captive-portal probe.
+func TestPortalNotOnDialPath(t *testing.T) {
+	t.Parallel()
+	var files []string
+	dialEntries, err := os.ReadDir("../../internal/dial")
+	if err != nil {
+		t.Fatalf("readdir internal/dial: %v", err)
+	}
+	for _, e := range dialEntries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
+			files = append(files, filepath.Join("../../internal/dial", e.Name()))
+		}
+	}
+	files = append(files, "../../cmd/tunn/connect.go", "../../cmd/tunn/dial.go")
+
+	fset := token.NewFileSet()
+	forbiddenIdents := map[string]bool{
+		"probePortal":           true,
+		"PortalChallengeHeader": true,
+		"PortalResponseHeader":  true,
+	}
+	for _, path := range files {
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, imp := range f.Imports {
+			p, _ := strconv.Unquote(imp.Path.Value)
+			if p == "tunn.sh/internal/netcheck" {
+				t.Errorf("%s imports tunn.sh/internal/netcheck (dial/startup path must never run :80 portal probe)", path)
+			}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.Ident:
+				if forbiddenIdents[x.Name] {
+					t.Errorf("%s references forbidden portal-probe symbol %q", path, x.Name)
+				}
+			case *ast.BasicLit:
+				if x.Kind == token.STRING && strings.Contains(x.Value, "generate_204") {
+					t.Errorf("%s references generate_204 (%s)", path, x.Value)
+				}
+			}
+			return true
+		})
+	}
+}
+
+// TestProbeHairpin verifies the netcheck UDP hairpinning self-probe: a nonce
+// sent from pc to its own address that loops back reports true; silence reports
+// false.
+func TestProbeHairpin(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	mapped := netip.MustParseAddrPort(pc.LocalAddr().String())
+
+	// Hairpin supported: loopback delivers the packet from pc to itself.
+	got := probeHairpin(context.Background(), pc, mapped)
+	if got == nil || !*got {
+		t.Fatalf("probeHairpin(loopback) = %v, want *true", got)
+	}
+
+	// Hairpin unsupported: pc sends to a silent blackhole instead of itself.
+	blackhole := blackholeUDP(t)
+	gotNo := probeHairpin(context.Background(), pc, netip.MustParseAddrPort(blackhole.String()))
+	if gotNo == nil || *gotNo {
+		t.Fatalf("probeHairpin(blackhole) = %v, want *false", gotNo)
+	}
+
+	// JSON and human rendering for hairpin yes/no.
+	tr, fa := true, false
+	var jbuf, hbuf strings.Builder
+	rYes := Result{NAT: stun.NATCone, Hairpin: &tr, Relay: Relay{Host: "tunn.sh"}}
+	_ = rYes.WriteJSON(&jbuf)
+	rYes.WriteHuman(&hbuf)
+	if !strings.Contains(jbuf.String(), `"hairpin":true`) || !strings.Contains(hbuf.String(), "hairpin      yes\n") {
+		t.Errorf("hairpin=true output mismatch:\njson=%s\nhuman=%s", jbuf.String(), hbuf.String())
+	}
+	jbuf.Reset()
+	hbuf.Reset()
+	rNo := Result{NAT: stun.NATCone, Hairpin: &fa, Relay: Relay{Host: "tunn.sh"}}
+	_ = rNo.WriteJSON(&jbuf)
+	rNo.WriteHuman(&hbuf)
+	if !strings.Contains(jbuf.String(), `"hairpin":false`) || !strings.Contains(hbuf.String(), "hairpin      no\n") {
+		t.Errorf("hairpin=false output mismatch:\njson=%s\nhuman=%s", jbuf.String(), hbuf.String())
 	}
 }

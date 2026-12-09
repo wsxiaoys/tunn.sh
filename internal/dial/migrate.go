@@ -20,12 +20,19 @@ func (r *runner) setActiveDirect(w *winner) {
 	r.activeDirectMu.Lock()
 	r.activeDirect = qp
 	r.activeDirectMu.Unlock()
+	r.portHops.Store(0)
+	if qp != nil {
+		r.resetDirectHealth(qp.activeConn(), w.rtt, w.rttPending)
+	} else {
+		r.resetDirectHealth(nil, 0, false)
+	}
 }
 
 func (r *runner) clearActiveDirect() {
 	r.activeDirectMu.Lock()
 	r.activeDirect = nil
 	r.activeDirectMu.Unlock()
+	r.resetDirectHealth(nil, 0, false)
 }
 
 func (r *runner) currentDirectPipe() *quicPipe {
@@ -42,30 +49,33 @@ func (r *runner) activeMigrateTimeout() time.Duration {
 	return DefaultActiveMigrateTimeout
 }
 
-// tryActiveMigrate attempts a make-before-break 1-RTT QUIC active connection
-// migration onto a freshly bound UDP socket when the session is riding a live
-// direct QUIC path whose handshake has completed.
-//
-// On success it promotes the new socket onto the runner (retiring the old one
-// until qconn closes) and returns true. On any failure — or when not on a live
-// direct path — it leaves the existing connection untouched and returns false
-// so the caller can fall back to rebindNeeded + cl.ProbeNow().
+// tryActiveMigrate keeps its current signature/behaviour (gate == nil).
 func (r *runner) tryActiveMigrate(ctx context.Context) bool {
+	_, ok := r.tryActiveMigrateGate(ctx, nil)
+	return ok
+}
+
+// tryActiveMigrateGate is tryActiveMigrate with an RTT gate: after the new
+// path's 1-RTT probe succeeds and BEFORE switching to it, gate(probeRTT) is
+// consulted; a nil gate accepts any validated path. It returns the measured
+// probe RTT (0 when the probe failed or the gate rejected it) and whether the
+// migration landed.
+func (r *runner) tryActiveMigrateGate(ctx context.Context, gate func(time.Duration) bool) (time.Duration, bool) {
 	if r.currentTier() != pathDirect {
-		return false
+		return 0, false
 	}
 	qp := r.currentDirectPipe()
 	qconn := qp.activeConn()
 	if qconn == nil || qconn.Context().Err() != nil {
-		return false
+		return 0, false
 	}
 	select {
 	case <-qconn.HandshakeComplete():
 	default:
-		return false
+		return 0, false
 	}
 	if !r.raceMu.TryLock() {
-		return false
+		return 0, false
 	}
 	defer r.raceMu.Unlock()
 
@@ -74,29 +84,33 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 	r.udpMu.RUnlock()
 	if retiredCount >= maxRetiredUDP {
 		r.dbg("resume: active migrate skipped (retired=%d >= %d)", retiredCount, maxRetiredUDP)
-		return false
+		return 0, false
 	}
 
 	// Re-check under raceMu in case redial or an upgrade just changed the path.
 	if r.currentTier() != pathDirect {
-		return false
+		return 0, false
 	}
 	qp = r.currentDirectPipe()
 	qconn = qp.activeConn()
 	if qconn == nil || qconn.Context().Err() != nil {
-		return false
+		return 0, false
 	}
 	select {
 	case <-qconn.HandshakeComplete():
 	default:
-		return false
+		return 0, false
 	}
 
 	oldAddr := qconn.LocalAddr().String()
 	newPC, err := r.bind()
 	if err != nil {
 		r.dbg("resume: active migrate bind failed: %v", err)
-		return false
+		return 0, false
+	}
+	if newPC.LocalAddr() != nil && newPC.LocalAddr().String() == oldAddr {
+		r.dbg("resume: active migrate skipped (bind returned active socket %s)", oldAddr)
+		return 0, false
 	}
 	newTR := &quic.Transport{Conn: newPC}
 
@@ -105,14 +119,16 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 		r.dbg("resume: active migrate AddPath failed: %v", err)
 		_ = newTR.Close()
 		_ = newPC.Close()
-		return false
+		return 0, false
 	}
 
 	pctx, pcancel := context.WithTimeout(ctx, r.activeMigrateTimeout())
 	// Abort the probe immediately if qconn dies mid-probe so raceMu is not
 	// held for the remainder of ActiveMigrateTimeout while redial waits.
 	stopCancel := context.AfterFunc(qconn.Context(), pcancel)
+	start := time.Now()
 	err = path.Probe(pctx)
+	probeRTT := time.Since(start)
 	stopCancel()
 	pcancel()
 	if err != nil {
@@ -121,19 +137,27 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 		// Probe registered qconn in newTR.handlers; closing newTR immediately
 		// would destroy qconn. Retire it tied to qconn's lifetime instead.
 		r.retireUDP(qconn, newTR, newPC)
-		return false
+		return 0, false
+	}
+
+	if gate != nil && !gate(probeRTT) {
+		r.dbg("resume: active migrate rejected by rtt gate (probe=%s)", probeRTT)
+		_ = path.Close()
+		r.retireUDP(qconn, newTR, newPC)
+		return 0, false
 	}
 
 	if err := path.Switch(); err != nil {
 		r.dbg("resume: active migrate switch failed: %v", err)
 		_ = path.Close()
 		r.retireUDP(qconn, newTR, newPC)
-		return false
+		return 0, false
 	}
+	r.resetDirectHealth(qconn, 0, false)
 
 	if !r.promoteUDP(ctx, qconn, newPC, newTR, &r.waiter) {
-		return false
+		return 0, false
 	}
 	r.dbg("resume: migrated direct QUIC path in 1-RTT (%s -> %s)", oldAddr, newPC.LocalAddr())
-	return true
+	return probeRTT, true
 }

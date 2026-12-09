@@ -50,6 +50,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/mdns"
 	"tunn.sh/internal/proto"
 )
 
@@ -197,6 +198,21 @@ type Config struct {
 	// probe is due (0 = DefaultUpgradeCooldown).
 	UpgradeCooldown time.Duration
 
+	// PingInterval overrides the resume keepalive PING interval when > 0 and
+	// less than DeadTimeout (0 = resume.ClientDefaults().PingInterval).
+	PingInterval time.Duration
+	// DegradeCheckInterval is how often live direct QUIC stats are polled
+	// while riding a direct path (0 = DefaultDegradeCheckInterval).
+	DegradeCheckInterval time.Duration
+	// DegradeConfirmDelay is how long upgradeLoop waits after direct health
+	// turns suspect before running a confirming SampleRTT probe (0 =
+	// DefaultDegradeConfirmDelay).
+	DegradeConfirmDelay time.Duration
+	// DegradeBackoff is the retry schedule after a confirmed degradation could
+	// not swap to a better relay/peer-relay; the last entry repeats (nil =
+	// DefaultDegradeBackoff).
+	DegradeBackoff []time.Duration
+
 	// ActiveMigrateTimeout bounds the 1-RTT QUIC path probe during active
 	// connection migration on a network change (0 = DefaultActiveMigrateTimeout).
 	ActiveMigrateTimeout time.Duration
@@ -205,6 +221,14 @@ type Config struct {
 	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
 	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.
 	RelayTransport RelayTransport
+
+	// Room optionally names the room for passive mDNS LAN discovery when the
+	// relay is unreachable (fallback: TUNN_ROOM env, then $StateDir/daemon.json).
+	Room string
+
+	// MDNSTimeout bounds how long mDNS LAN discovery waits after a fast relay
+	// failure (0 = defaultMDNSTimeout).
+	MDNSTimeout time.Duration
 
 	// OnRoute is called whenever the session's live path is set or changes: the
 	// initial race winner, a resume reattach, and a background path upgrade. It
@@ -233,15 +257,17 @@ type Config struct {
 	Probe <-chan struct{}
 
 	// Test seams. Nil in production, where Run wires the real implementations.
-	newSocket    func() (net.PacketConn, error)
-	learnPeer    func(ctx context.Context) (peer, error)
-	startRelayFn func(ctx context.Context, ch chan<- *winner)
-	hasPublicV6  func() bool
-	signal       *signalClient
+	newSocket      func() (net.PacketConn, error)
+	learnPeer      func(ctx context.Context) (peer, error)
+	startRelayFn   func(ctx context.Context, ch chan<- *winner)
+	hasPublicV6    func() bool
+	signal         *signalClient
+	mdnsTransports []mdns.Transport
 }
 
-// peer is what the caller learned about the node over the relay: its direct
-// candidates, its pinned host key, and whether WAN punching is worth trying.
+// peer is what the caller learned about the node over the relay (or mDNS on the
+// LAN): its direct candidates, its pinned host key, whether WAN punching is
+// worth trying, and an optional off-relay LAN admission token.
 type peer struct {
 	cands   []proto.Candidate
 	hostPub ed25519.PublicKey
@@ -250,6 +276,9 @@ type peer struct {
 	// StreamSSH and direct-QUIC legs, so the caller may hold its session in a
 	// resume.Client and survive a transport drop.
 	resume bool
+	// token, when non-empty, overrides r.token for direct dials (used by
+	// off-relay mDNS LAN discovery to carry mdns.LANAuthToken(room)).
+	token string
 }
 
 // duplex is one live path: a byte stream to the node's inner sshd with a
@@ -285,6 +314,7 @@ func Run(ctx context.Context, cfg Config) error {
 		transport:    tr,
 		port:         port,
 		upgradeKick:  make(chan struct{}, 1),
+		degradeWake:  make(chan struct{}, 1),
 		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6},
 	}
 	return r.run(ctx)
@@ -301,6 +331,9 @@ type runner struct {
 	// when the session is on relay/peer-relay or detached).
 	activeDirectMu sync.Mutex
 	activeDirect   *quicPipe
+	// portHops counts source-port hops attempted on the current direct-path
+	// lifetime, bounding the degrade-time hop before the relay downgrade.
+	portHops atomic.Int32
 	// rebindNeeded requests a fresh UDP socket before the next resume redial
 	// (set on wake/network-change probes and on redial race failures).
 	rebindNeeded atomic.Bool
@@ -347,6 +380,14 @@ type runner struct {
 	// wait out the loop's current backoff or cooldown. Nil when no loop is
 	// running; kickUpgrade tolerates that.
 	upgradeKick chan struct{}
+	// degradeWake wakes upgradeLoop immediately (buffered 1) when
+	// observeDirectRTT sees a degraded RTT sample on pathDirect. Nil-safe.
+	degradeWake chan struct{}
+	// healthMu is strictly a leaf lock protecting health (direct link quality
+	// tracking and persistent post-downgrade state). Never acquire other runner
+	// locks or call into resume.Client while holding healthMu.
+	healthMu sync.Mutex
+	health   directHealth
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and
@@ -372,6 +413,10 @@ type runner struct {
 	// can offer them to the node / R for bidirectional punch spray.
 	srflx  *proto.Candidate
 	srflx6 *proto.Candidate
+	// noHairpin is true when natCache reported natCacheHairpin for this
+	// network, meaning same-public-IPv4 WAN punches cannot loop back through
+	// the NAT and should be skipped.
+	noHairpin atomic.Bool
 }
 
 // directFlags is the flags byte this caller writes in a direct-link hello:

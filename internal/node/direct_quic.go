@@ -67,6 +67,13 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 				if d.tokens.valid(tok) {
 					return v3, nil
 				}
+				var remote net.Addr
+				if hello.Conn != nil {
+					remote = hello.Conn.RemoteAddr()
+				}
+				if d.validLANToken(tok, remote) {
+					return v3, nil
+				}
 				// The server signals a relay R and its target B in parallel
 				// (P2), so B's ClientHello can reach R a few milliseconds
 				// before armRelaySlot installs the pairing tokens. Give a
@@ -160,6 +167,8 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	}
 	if !ticketOnly {
 		if d.tokens.use(tok) {
+			d.signalPunch(tok)
+		} else if d.validLANToken(tok, conn.RemoteAddr()) {
 			d.signalPunch(tok)
 		} else if slot, side, ok := d.relays.match(tok); ok {
 			// A peer-relay leg (the caller A, or the target B): the SNI
