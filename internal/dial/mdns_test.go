@@ -227,3 +227,88 @@ func TestDialMDNSDisabledFailsWithoutRelay(t *testing.T) {
 		t.Fatal("expected dial.Run to fail with dead relay and TUNN_MDNS=false")
 	}
 }
+
+type ctxRecordingRelayTransport struct {
+	deadRelayTransport
+
+	mu             sync.Mutex
+	punchCtx       context.Context
+	exchangeCalled bool
+	exchangeCtxErr error
+	closed         bool
+}
+
+func (c *ctxRecordingRelayTransport) StartPunch(ctx context.Context) (RelayPunch, error) {
+	c.mu.Lock()
+	c.punchCtx = ctx
+	c.mu.Unlock()
+	return &ctxRecordingPunch{parent: c, ctx: ctx}, nil
+}
+
+type ctxRecordingPunch struct {
+	parent *ctxRecordingRelayTransport
+	ctx    context.Context
+}
+
+func (p *ctxRecordingPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
+	err := p.ctx.Err()
+	p.parent.mu.Lock()
+	p.parent.exchangeCalled = true
+	p.parent.exchangeCtxErr = err
+	p.parent.mu.Unlock()
+	if err != nil {
+		return proto.PunchResp{}, err
+	}
+	return proto.PunchResp{}, errors.New("simulated relay punch exchange error")
+}
+
+func (p *ctxRecordingPunch) Close() error {
+	p.parent.mu.Lock()
+	p.parent.closed = true
+	p.parent.mu.Unlock()
+	return nil
+}
+
+// TestMDNSActiveRelayPunchCtxLiveDuringExchange is a regression test for the
+// mDNS-active StartPunch path: the context passed to StartPunch must stay live
+// until the returned RelayPunch is closed, not be cancelled immediately when
+// StartPunch returns (real RelayTransports bind Exchange to that context).
+func TestMDNSActiveRelayPunchCtxLiveDuringExchange(t *testing.T) {
+	t.Setenv("TUNN_STUN", "off")
+	t.Setenv("TUNN_PEER_CACHE", "false")
+	t.Setenv("TUNN_MDNS", "true")
+
+	hub := mdns.NewHub()
+	tr := &ctxRecordingRelayTransport{}
+
+	var stdout bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	_ = Run(ctx, Config{
+		Relay:          "127.0.0.1:1",
+		Target:         "workstation-a.tunn",
+		Room:           "relay-punch-room-1",
+		MDNSTimeout:    100 * time.Millisecond,
+		RelayTransport: tr,
+		Stdin:          bytes.NewBufferString("hello\n"),
+		Stdout:         &stdout,
+		Log:            io.Discard,
+		mdnsTransports: []mdns.Transport{hub.Join()},
+	})
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if !tr.exchangeCalled {
+		t.Fatal("expected RelayPunch.Exchange to be called")
+	}
+	if tr.exchangeCtxErr != nil {
+		t.Fatalf("RelayPunch.Exchange observed cancelled context: %v", tr.exchangeCtxErr)
+	}
+	if !tr.closed {
+		t.Fatal("expected RelayPunch.Close to be called")
+	}
+	if tr.punchCtx == nil || tr.punchCtx.Err() == nil {
+		t.Fatal("expected StartPunch context to be cancelled after RelayPunch.Close")
+	}
+}

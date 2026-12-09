@@ -261,13 +261,15 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	// run StartPunch concurrently so a hanging dead relay never stalls a LAN
 	// discovery win.
 	var pch RelayPunch
+	var pcancel context.CancelFunc
 	var err error
 	if mdnsCh != nil {
 		type startRes struct {
 			pch RelayPunch
 			err error
 		}
-		pctx, pcancel := context.WithCancel(ctx)
+		var pctx context.Context
+		pctx, pcancel = context.WithCancel(ctx)
 		sch := make(chan startRes, 1)
 		go func() {
 			p, e := r.transport.StartPunch(pctx)
@@ -289,10 +291,8 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 			}
 			// mDNS finished without a winner; wait for StartPunch.
 			sr := <-sch
-			pcancel()
 			pch, err = sr.pch, sr.err
 		case sr := <-sch:
-			pcancel()
 			pch, err = sr.pch, sr.err
 		case <-ctx.Done():
 			pcancel()
@@ -307,6 +307,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 			return peer{}, ctx.Err()
 		}
 		if err != nil {
+			pcancel()
 			if definitiveRefusal(err) || mdnsCh == nil {
 				mdnsCancel()
 				go drainEarlyWinner(warmCh)
@@ -345,6 +346,16 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		pch, err = r.transport.StartPunch(ctx)
 		if err != nil {
 			return peer{}, err
+		}
+	}
+	// closePunch closes the relay punch and releases the context its Exchange
+	// runs on. Safe to call more than once / from the background refresh.
+	closePunch := func() {
+		if pch != nil {
+			_ = pch.Close()
+		}
+		if pcancel != nil {
+			pcancel() // idempotent; do NOT nil pcancel (races with closePunch callers)
 		}
 	}
 	nat := <-natCh
@@ -414,7 +425,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		if res.err == nil && res.resp.OK && cache != nil {
 			cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 		}
-		_ = pch.Close()
+		closePunch()
 	}
 
 	var res punchResult
@@ -487,7 +498,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 							mdnsCancel()
 						}
 						go drainMDNSResult(mdnsCh)
-						_ = pch.Close()
+						closePunch()
 						return cached, nil
 					}
 				case w := <-warmCh:
@@ -499,7 +510,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 							mdnsCancel()
 						}
 						go drainMDNSResult(mdnsCh)
-						_ = pch.Close()
+						closePunch()
 						return warmPeer, nil
 					}
 				case mr := <-mdnsCh:
@@ -509,7 +520,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 						r.earlyW = mr.win
 						go drainEarlyWinner(earlyCh)
 						go drainEarlyWinner(warmCh)
-						_ = pch.Close()
+						closePunch()
 						return mr.peer, nil
 					}
 				default:
@@ -527,13 +538,13 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 							r.earlyW = mr.win
 							go drainEarlyWinner(earlyCh)
 							go drainEarlyWinner(warmCh)
-							_ = pch.Close()
+							closePunch()
 							return mr.peer, nil
 						}
 						if len(mr.peer.cands) > 0 {
 							go drainEarlyWinner(earlyCh)
 							go drainEarlyWinner(warmCh)
-							_ = pch.Close()
+							closePunch()
 							return mr.peer, nil
 						}
 					case <-t.C:
@@ -554,7 +565,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	} else {
 		res = <-ech
 	}
-	_ = pch.Close()
+	closePunch()
 	if res.err != nil {
 		r.warnPunchDenied(res.err)
 		return peer{}, res.err
