@@ -233,9 +233,12 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		dialDeadline = dl
 	}
 	// If another candidate wins or timeout elapses while this one is blocked
-	// opening the stream or awaiting the ack, close qconn immediately so
-	// drainRaces does not wait out prefaceTimeout.
-	stopCancel := context.AfterFunc(dctx, func() { _ = qconn.CloseWithError(0, "") })
+	// opening the stream or awaiting the ack, close the dialed conn immediately
+	// so drainRaces does not wait out prefaceTimeout. Bind qc into a local so
+	// the closure closes this conn deterministically instead of reading qconn,
+	// which openDirectRung3 below reassigns.
+	qc := qconn
+	stopCancel := context.AfterFunc(dctx, func() { _ = qc.CloseWithError(0, "") })
 	// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
 	// the node already routed the stream to its diagnostic handler; open it
 	// with no preface. A rejected 0-RTT attempt falls back to the 1-RTT
@@ -244,10 +247,16 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	qconn, pipe, err = openDirectRung3(dctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 	if err != nil {
 		stopCancel()
+		// openDirectRung3 may have swapped in a 1-RTT conn before failing;
+		// close both it and the original dial conn so neither leaks.
 		_ = qconn.CloseWithError(0, "")
+		if qc != qconn {
+			_ = qc.CloseWithError(0, "")
+		}
 		return nil, err
 	}
 	stopCancel()
+	// pipe is never reassigned after openDirectRung3, so capturing it here is race-free.
 	stopPipe := context.AfterFunc(dctx, func() { _ = pipe.Close() })
 	if relay {
 		// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
