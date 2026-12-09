@@ -71,14 +71,6 @@ func (d *directLink) learnPrflx(tok string, addr net.Addr) (proto.Candidate, boo
 	return cand, true
 }
 
-// prflxCandidate returns the peer-reflexive candidate learned for tok, if any.
-func (d *directLink) prflxCandidate(tok string) (proto.Candidate, bool) {
-	d.punchMu.Lock()
-	defer d.punchMu.Unlock()
-	c, ok := d.punchPrflx[tok]
-	return c, ok
-}
-
 // parseProbeAddr extracts a usable unicast IP:port from a received probe's
 // source address, unmapping IPv4-in-IPv6 addresses.
 func parseProbeAddr(addr net.Addr) (netip.AddrPort, bool) {

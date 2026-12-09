@@ -444,7 +444,7 @@ func (e *Endpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if peer.blackhole.Load() {
 		return len(p), nil
 	}
-	if !peer.admitInbound(src) {
+	if !peer.admitInbound(dst, src) {
 		return len(p), nil // NAT inbound filter drops it (unsolicited)
 	}
 	e.schedule(peer, dgram{data: body, from: src})
@@ -548,9 +548,19 @@ func (e *Endpoint) mapOut(dst netip.AddrPort) netip.AddrPort {
 	return src
 }
 
+// exitNatForDst returns the NAT router that owns inbound destination dst:
+// proxyNat when dst targets the split-tunnel proxy's external IP, else the
+// endpoint's direct nat.
+func (e *Endpoint) exitNatForDst(dst netip.AddrPort) *natRouter {
+	if e.proxyNat != nil && dst.Addr() == e.proxyNat.extIP {
+		return e.proxyNat
+	}
+	return e.nat
+}
+
 // admitInbound reports whether the endpoint's NAT filter accepts a datagram
-// arriving from src.
-func (e *Endpoint) admitInbound(src netip.AddrPort) bool {
+// addressed to dst arriving from src.
+func (e *Endpoint) admitInbound(dst, src netip.AddrPort) bool {
 	if src.Addr().Is6() {
 		e.v6Mu.Lock()
 		defer e.v6Mu.Unlock()
@@ -562,10 +572,7 @@ func (e *Endpoint) admitInbound(src netip.AddrPort) bool {
 		}
 		return e.v6Pinholes[src]
 	}
-	r := e.nat
-	if e.isProxied(src) {
-		r = e.proxyNat
-	}
+	r := e.exitNatForDst(dst)
 	if r == nil {
 		return true
 	}

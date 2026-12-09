@@ -872,3 +872,36 @@ func TestDetectNATDualSplitExitAndMapped2(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyPair(t *testing.T) {
+	t.Parallel()
+	v4 := netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, 5}), 50000)
+	v4Mapped := netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 5}), 50000)
+	v4DiffPort := netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, 5}), 50001)
+	v4MappedDiffPort := netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 5}), 50001)
+	otherIP := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, 9}), 50000)
+	otherIPDiffPort := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, 9}), 50001)
+
+	cases := []struct {
+		name   string
+		first  netip.AddrPort
+		second netip.AddrPort
+		want   string
+	}{
+		{"cone v4", v4, v4, NATCone},
+		{"cone mixed v4 and v4-in-v6", v4, v4Mapped, NATCone},
+		{"cone mixed v4-in-v6 and v4", v4Mapped, v4, NATCone},
+		{"symmetric same ip different port", v4, v4DiffPort, NATSymmetric},
+		{"symmetric mixed v4 and v4-in-v6 different port", v4, v4MappedDiffPort, NATSymmetric},
+		{"split-exit different ip same port", v4, otherIP, NATSplitExit},
+		{"split-exit different ip different port", v4, otherIPDiffPort, NATSplitExit},
+		{"split-exit mixed v4-in-v6 and different ip", v4Mapped, otherIP, NATSplitExit},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyPair(tc.first, tc.second); got != tc.want {
+				t.Errorf("classifyPair(%v, %v) = %q, want %q", tc.first, tc.second, got, tc.want)
+			}
+		})
+	}
+}

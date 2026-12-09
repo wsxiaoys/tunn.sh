@@ -319,6 +319,62 @@ func TestIPv6DirectAndStatefulFirewall(t *testing.T) {
 	}
 }
 
+// TestSplitExitInboundAdmissionRoutesByDestination pins that inbound admission
+// on a split-exit endpoint checks the pinhole table of the NAT router owning
+// the datagram's DESTINATION external IP (not the sender's source IP): opening
+// a direct pinhole for peer P must not admit packets from P addressed to the
+// proxy external IP.
+func TestSplitExitInboundAdmissionRoutesByDestination(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(1)
+	e := w.AddSplit("e", natlab.Cone)
+	p := w.Add("p", natlab.Public)
+	defer e.Close()
+	defer p.Close()
+
+	stunSrv := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
+	e.ProxyRoute(stunSrv)
+
+	// Query the proxied STUN server to allocate and learn E's proxy external
+	// mapping (opens proxyNat's pinhole for stunSrv only, NOT for P).
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proxyAddr, err := stun.Bind(ctx, e, udpAddr(stunSrv))
+	if err != nil {
+		t.Fatalf("stun.Bind via proxy: %v", err)
+	}
+	directAddr := e.PublicAddr()
+	if proxyAddr.Addr() == directAddr.Addr() {
+		t.Fatalf("proxy external IP %v equals direct IP %v", proxyAddr, directAddr)
+	}
+
+	// E sends directly to P, opening E's DIRECT pinhole for P's mapping.
+	if _, err := e.WriteTo([]byte("hi-direct"), udpAddr(p.PublicAddr())); err != nil {
+		t.Fatalf("e write to p: %v", err)
+	}
+	if got := readFrom(t, p); got != directAddr {
+		t.Fatalf("p saw source %v, want direct mapping %v", got, directAddr)
+	}
+
+	// A datagram from P addressed to E's PROXY external IP must be dropped:
+	// proxyNat has no pinhole for P even though direct nat does.
+	if _, err := p.WriteTo([]byte("to-proxy"), udpAddr(proxyAddr)); err != nil {
+		t.Fatalf("p write to proxy addr: %v", err)
+	}
+	e.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, _, err := e.ReadFrom(make([]byte, 32)); !timedOut(err) {
+		t.Fatalf("datagram from P to E's proxy external IP was admitted (err=%v); want drop", err)
+	}
+
+	// A datagram from P addressed to E's DIRECT external IP must be admitted.
+	if _, err := p.WriteTo([]byte("to-direct"), udpAddr(directAddr)); err != nil {
+		t.Fatalf("p write to direct addr: %v", err)
+	}
+	if got := readFrom(t, e); got != p.PublicAddr() {
+		t.Fatalf("e saw source %v, want %v", got, p.PublicAddr())
+	}
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 func readFrom(t *testing.T, ep *natlab.Endpoint) netip.AddrPort {

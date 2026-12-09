@@ -133,6 +133,55 @@ func TestRunSymmetric(t *testing.T) {
 	if res.NAT != stun.NATSymmetric {
 		t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATSymmetric, res.Notes)
 	}
+	if res.ExternalAlt != "" {
+		t.Errorf("external_alt = %q, want empty for symmetric NAT", res.ExternalAlt)
+	}
+}
+
+// TestRunSplitExit: the two STUN servers see different external IPs (a
+// rule-based split-tunnel exit), so netcheck classifies split-exit and surfaces
+// both mapped addresses in External and ExternalAlt (JSON and human output).
+func TestRunSplitExit(t *testing.T) {
+	t.Parallel()
+	m1 := netip.MustParseAddrPort("203.0.113.7:40000")
+	m2 := netip.MustParseAddrPort("198.51.100.9:41000")
+	primary := stunResponder(t, m1)
+	secondary := stunResponder(t, m2)
+	res := Run(context.Background(), Config{
+		Relay:         "127.0.0.1:1",
+		StunPrimary:   primary.String(),
+		StunSecondary: secondary.String(),
+	})
+	if res.NAT != stun.NATSplitExit {
+		t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATSplitExit, res.Notes)
+	}
+	if res.External != m1.String() {
+		t.Errorf("external = %q, want %q", res.External, m1)
+	}
+	if res.ExternalAlt != m2.String() {
+		t.Errorf("external_alt = %q, want %q", res.ExternalAlt, m2)
+	}
+
+	var jb strings.Builder
+	if err := res.WriteJSON(&jb); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	var back Result
+	if err := json.Unmarshal([]byte(jb.String()), &back); err != nil {
+		t.Fatalf("unmarshal JSON: %v\n%s", err, jb.String())
+	}
+	if back.External != m1.String() || back.ExternalAlt != m2.String() {
+		t.Errorf("round-tripped external=%q external_alt=%q, want %q and %q", back.External, back.ExternalAlt, m1, m2)
+	}
+
+	var hb strings.Builder
+	res.WriteHuman(&hb)
+	if !strings.Contains(hb.String(), "external     "+m1.String()) {
+		t.Errorf("human output missing external line:\n%s", hb.String())
+	}
+	if !strings.Contains(hb.String(), "external alt "+m2.String()) {
+		t.Errorf("human output missing external alt line:\n%s", hb.String())
+	}
 }
 
 // TestRunDisabled: TUNN_STUN off short-circuits to the disabled class, and the

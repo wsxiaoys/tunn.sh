@@ -479,14 +479,21 @@ type NATResult struct {
 	RTT     time.Duration
 }
 
+func unmapAP(ap netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+
 // classifyPair classifies a dual-STUN answer pair: identical mappings prove a
 // cone; distinct external IPs indicate a split-tunnel exit (not symmetric);
-// same IP with different ports is a true symmetric NAT.
+// same IP with different ports is a true symmetric NAT. Both operands are
+// unmapped before comparison so an IPv4-in-IPv6 mapping equals its plain IPv4
+// counterpart.
 func classifyPair(first, second netip.AddrPort) string {
+	a, b := unmapAP(first), unmapAP(second)
 	switch {
-	case first == second:
+	case a == b:
 		return NATCone
-	case first.Addr().Unmap() != second.Addr().Unmap():
+	case a.Addr() != b.Addr():
 		return NATSplitExit
 	default:
 		return NATSymmetric

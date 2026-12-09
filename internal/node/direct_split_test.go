@@ -130,7 +130,14 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 		}
 	}
 
-	got, ok := dl.prflxCandidate("prflx-1")
+	readPrflx := func(tok string) (proto.Candidate, bool) {
+		dl.punchMu.Lock()
+		defer dl.punchMu.Unlock()
+		c, ok := dl.punchPrflx[tok]
+		return c, ok
+	}
+
+	got, ok := readPrflx("prflx-1")
 	if !ok {
 		t.Fatal("prflx candidate was not learned from valid-token probe")
 	}
@@ -150,7 +157,7 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitSprayGone(t, dl, "prflx-1", time.Second)
-	got2, _ := dl.prflxCandidate("prflx-1")
+	got2, _ := readPrflx("prflx-1")
 	if got2 != got {
 		t.Fatalf("second probe overwrote prflx: got %+v, want %+v", got2, got)
 	}
@@ -172,7 +179,7 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 	if n, _, err := stranger.ReadFromUDP(buf); err == nil {
 		t.Fatalf("stranger received unexpected %d-byte reply", n)
 	}
-	if _, ok := dl.prflxCandidate("unknown-tok"); ok {
+	if _, ok := readPrflx("unknown-tok"); ok {
 		t.Fatal("invalid token learned a prflx candidate")
 	}
 }
