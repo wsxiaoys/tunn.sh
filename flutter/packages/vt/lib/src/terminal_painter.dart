@@ -101,10 +101,11 @@ class TerminalPainter {
       return false;
     }
 
+    final rowsByY = <int, VtFrameRow>{
+      for (final row in frame.viewportRows) row.viewportY: row,
+    };
+
     if (frame.dirty == RenderDirtyState.partial) {
-      final rowsByY = <int, VtFrameRow>{
-        for (final row in frame.viewportRows) row.viewportY: row,
-      };
       for (final viewportY in frame.dirtyRowIndices) {
         final row = rowsByY[viewportY];
         if (row == null) continue;
@@ -132,12 +133,18 @@ class TerminalPainter {
     if (cursor != null && cursor.isVisible && cursor.position != null) {
       final pos = cursor.position!;
       final col = cursor.isOnWideTail && pos.x > 0 ? pos.x - 1 : pos.x;
+      final cursorRow = rowsByY[pos.y];
+      final isWideHead =
+          cursorRow != null &&
+          col >= 0 &&
+          col < cursorRow.widths.length &&
+          cursorRow.widths[col] == CellWidth.wide;
       paintCursor(
         canvas,
         offset.translate(col * _cellSize.width, pos.y * _cellSize.height),
         cursorStyle: cursor.style,
         hasFocus: hasFocus,
-        isWide: cursor.isOnWideTail,
+        isWide: cursor.isOnWideTail || isWideHead,
       );
     }
 

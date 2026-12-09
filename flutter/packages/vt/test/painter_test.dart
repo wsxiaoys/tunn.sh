@@ -241,4 +241,112 @@ void main() {
       painter.dispose();
     }
   });
+
+  test('block cursor on wide cell head spans two cells', () {
+    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+    final recorder = PictureRecorder();
+    final canvas = _RecordingCanvas(Canvas(recorder));
+    try {
+      final cellW = painter.cellSize.width;
+      final cellH = painter.cellSize.height;
+
+      // 3 columns: 'A' (narrow), '中' (wide head at col 1), '' (spacerTail at col 2).
+      final row = _makeRow(
+        viewportY: 0,
+        cells: const ['A', '\u4e2d', ''],
+        widths: const [
+          CellWidth.narrow,
+          CellWidth.wide,
+          CellWidth.spacerTail,
+        ],
+      );
+
+      final frame = VtFrame(
+        cols: 3,
+        rows: 1,
+        widthPx: cellW * 3,
+        heightPx: cellH,
+        viewportRows: [row],
+        cursor: const RenderCursor(
+          style: VtCursorStyle.block,
+          isVisible: true,
+          isBlinking: false,
+          isPasswordInput: false,
+          position: GridPoint.viewport(1, 0),
+        ),
+        defaultForeground: _kTheme.foreground,
+        defaultBackground: _kTheme.background,
+        dirty: RenderDirtyState.full,
+        dirtyRowIndices: const [0],
+      );
+
+      final painted = painter.paint(canvas, frame);
+      expect(painted, isTrue);
+
+      final cursorRects = [
+        for (final (rect, color) in canvas.drawnRects)
+          if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
+      ];
+      expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
+
+      final picture = recorder.endRecording();
+      picture.dispose();
+    } finally {
+      painter.dispose();
+    }
+  });
+
+  test('block cursor on wide cell tail aligns to head and spans two cells', () {
+    final painter = TerminalPainter(theme: _kTheme, textStyle: _kStyle);
+    final recorder = PictureRecorder();
+    final canvas = _RecordingCanvas(Canvas(recorder));
+    try {
+      final cellW = painter.cellSize.width;
+      final cellH = painter.cellSize.height;
+
+      final row = _makeRow(
+        viewportY: 0,
+        cells: const ['A', '\u4e2d', ''],
+        widths: const [
+          CellWidth.narrow,
+          CellWidth.wide,
+          CellWidth.spacerTail,
+        ],
+      );
+
+      final frame = VtFrame(
+        cols: 3,
+        rows: 1,
+        widthPx: cellW * 3,
+        heightPx: cellH,
+        viewportRows: [row],
+        cursor: const RenderCursor(
+          style: VtCursorStyle.block,
+          isVisible: true,
+          isBlinking: false,
+          isPasswordInput: false,
+          position: GridPoint.viewport(2, 0),
+          isOnWideTail: true,
+        ),
+        defaultForeground: _kTheme.foreground,
+        defaultBackground: _kTheme.background,
+        dirty: RenderDirtyState.full,
+        dirtyRowIndices: const [0],
+      );
+
+      final painted = painter.paint(canvas, frame);
+      expect(painted, isTrue);
+
+      final cursorRects = [
+        for (final (rect, color) in canvas.drawnRects)
+          if (color.toARGB32() == _kTheme.cursor.toARGB32()) rect,
+      ];
+      expect(cursorRects, [Rect.fromLTWH(cellW, 0, cellW * 2, cellH)]);
+
+      final picture = recorder.endRecording();
+      picture.dispose();
+    } finally {
+      painter.dispose();
+    }
+  });
 }
