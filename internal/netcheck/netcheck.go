@@ -303,30 +303,20 @@ func probePortal(ctx context.Context, host string) (detected bool, portalURL str
 	return true, strings.TrimSpace(resp.Header.Get("Location"))
 }
 
-// newHairpinSocket opens a temporary UDP socket for the NAT hairpinning test.
-// Package var so unit tests can inject a hermetic PacketConn or simulate a
-// platform without a temp UDP socket.
-var newHairpinSocket = func() (net.PacketConn, error) {
-	return net.ListenPacket("udp4", ":0")
-}
-
 // probeHairpin tests whether the local NAT supports hairpinning by sending a
-// small random nonce from a temporary UDP socket to our own STUN-mapped IPv4
-// address and waiting briefly for it to arrive on pc. Returns nil when the test
-// cannot be performed (e.g. no temp UDP socket or canceled context), &true when
-// the nonce loops back, and &false on silence.
+// small random nonce from pc itself to our own STUN-mapped IPv4 address and
+// waiting briefly for it to loop back to pc. Sending from pc avoids false
+// negatives on restricted-cone NATs whose filter only accepts packets for
+// flows opened by pc. Returns nil when the test cannot be performed (e.g.
+// invalid mapping, write error, or canceled context), &true when the nonce
+// loops back, and &false on a clean timeout.
 func probeHairpin(ctx context.Context, pc net.PacketConn, mapped netip.AddrPort) *bool {
 	if !mapped.IsValid() || !mapped.Addr().Is4() {
 		return nil
 	}
-	tmp, err := newHairpinSocket()
-	if err != nil {
-		return nil
-	}
-	defer tmp.Close()
 
 	payload := proto.EncodePunchProbe(proto.PunchKindPing, randomNonce())
-	if _, err := tmp.WriteTo(payload, net.UDPAddrFromAddrPort(mapped)); err != nil {
+	if _, err := pc.WriteTo(payload, net.UDPAddrFromAddrPort(mapped)); err != nil {
 		return nil
 	}
 

@@ -506,7 +506,7 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 		// whether the NAT supports hairpinning. Best-effort and never blocks
 		// the dial; a non-reply caches natCacheHairpin for subsequent dials.
 		if srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || cached.Class != natCacheHairpin) {
-			probeCtx := r.udpCtx
+			probeCtx := r.udpContext()
 			if probeCtx == nil {
 				probeCtx = ctx
 			}

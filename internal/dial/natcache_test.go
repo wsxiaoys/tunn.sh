@@ -3,14 +3,12 @@ package dial
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -566,152 +564,70 @@ func TestNatCacheEnvBoolSpellings(t *testing.T) {
 
 // ── hairpin probe & cache tests ──────────────────────────────────────────────
 
-type timeoutErr struct{}
-
-func (timeoutErr) Error() string   { return "i/o timeout" }
-func (timeoutErr) Timeout() bool   { return true }
-func (timeoutErr) Temporary() bool { return true }
-
-// fakeHairpinConn is an in-memory net.PacketConn seam for testing probeHairpin
-// hermetically without touching the network. When reply is true, WriteTo of a
-// PunchKindPing enqueues the matching PunchKindPong for ReadFrom; when reply
-// is false, WriteTo drops the packet and ReadFrom times out at the read deadline.
-type fakeHairpinConn struct {
-	reply    bool
-	writes   atomic.Int64
-	mu       sync.Mutex
-	deadline time.Time
-	inbox    chan []byte
-	closed   chan struct{}
-	once     sync.Once
-}
-
-func newFakeHairpinConn(reply bool) *fakeHairpinConn {
-	return &fakeHairpinConn{
-		reply:  reply,
-		inbox:  make(chan []byte, 4),
-		closed: make(chan struct{}),
-	}
-}
-
-func (f *fakeHairpinConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	f.mu.Lock()
-	dl := f.deadline
-	f.mu.Unlock()
-
-	var timer *time.Timer
-	var timerCh <-chan time.Time
-	if !dl.IsZero() {
-		d := time.Until(dl)
-		if d <= 0 {
-			return 0, nil, timeoutErr{}
-		}
-		timer = time.NewTimer(d)
-		defer timer.Stop()
-		timerCh = timer.C
-	}
-	select {
-	case msg := <-f.inbox:
-		n := copy(p, msg)
-		return n, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 7), Port: 40000}, nil
-	case <-timerCh:
-		return 0, nil, timeoutErr{}
-	case <-f.closed:
-		return 0, nil, net.ErrClosed
-	}
-}
-
-func (f *fakeHairpinConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	f.writes.Add(1)
-	if f.reply && proto.IsPunchProbe(p) && proto.PunchKind(p) == proto.PunchKindPing {
-		pong := proto.EncodePunchProbe(proto.PunchKindPong, proto.PunchToken(p))
-		select {
-		case f.inbox <- pong:
-		default:
-		}
-	}
-	return len(p), nil
-}
-
-func (f *fakeHairpinConn) Close() error {
-	f.once.Do(func() { close(f.closed) })
-	return nil
-}
-
-func (f *fakeHairpinConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
-}
-func (f *fakeHairpinConn) SetDeadline(t time.Time) error      { return f.SetReadDeadline(t) }
-func (f *fakeHairpinConn) SetWriteDeadline(_ time.Time) error { return nil }
-func (f *fakeHairpinConn) SetReadDeadline(t time.Time) error {
-	f.mu.Lock()
-	f.deadline = t
-	f.mu.Unlock()
-	return nil
-}
-
-// TestNATCacheHairpinProbe pins the hairpinning detection contract with an
-// injected PacketConn seam:
-//   - no reply records natCacheHairpin under the network key;
-//   - a matching reply does NOT record natCacheHairpin;
-//   - a platform without a temp UDP socket is a silent miss.
+// TestNATCacheHairpinProbe pins the main-transport hairpinning detection
+// contract through a real quic.Transport and readNonQUIC loop:
+//   - when the probe sent from the main socket loops back, readNonQUIC signals
+//     the watcher and natCacheHairpin is NOT recorded;
+//   - when the probe goes to a silent blackhole and times out, natCacheHairpin
+//     IS recorded under the network key.
 func TestNATCacheHairpinProbe(t *testing.T) {
 	const key = "fp\x00primary\x00secondary"
-	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
 
-	t.Run("no reply records hairpin", func(t *testing.T) {
-		fc := newFakeHairpinConn(false)
-		prev := newHairpinSocket
-		newHairpinSocket = func() (net.PacketConn, error) { return fc, nil }
-		t.Cleanup(func() { newHairpinSocket = prev })
-
-		cache := &natCache{path: filepath.Join(t.TempDir(), "nat.json")}
+	t.Run("hairpins does not record hairpin", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nat.json")
+		cache := &natCache{path: path}
 		cache.put(key, natCacheCone)
-		r := &runner{}
+		r := newCacheRunner(t, path, "", "")
+
+		la := r.packetConn().LocalAddr().(*net.UDPAddr)
+		// Wait until readNonQUIC has entered ReadNonQUICPacket (in production,
+		// detectSTUNDual has already read STUN replies before the hairpin probe
+		// runs; here we start from a freshly constructed quic.Transport).
+		warmCh := r.watchPunch("warmup")
+		func() {
+			defer r.unwatchPunch("warmup")
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				_, _ = r.quicTransport().WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, "warmup"), la)
+				select {
+				case <-warmCh:
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			t.Fatal("readNonQUIC did not become ready")
+		}()
+
+		srflx := &proto.Candidate{Type: "srflx", Host: la.IP.String(), Port: la.Port}
 		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
 
-		if fc.writes.Load() == 0 {
-			t.Fatal("hairpin probe did not send any packet")
+		e, ok := cache.get(key, time.Now())
+		if !ok || e.Class != natCacheCone {
+			t.Fatalf("cache.get after hairpinned probe = (%+v, %v), want preserved class %q", e, ok, natCacheCone)
 		}
+	})
+
+	t.Run("no hairpin records hairpin", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nat.json")
+		cache := &natCache{path: path}
+		cache.put(key, natCacheCone)
+		r := newCacheRunner(t, path, "", "")
+
+		// A separate silent loopback UDP socket accepts the packet without
+		// delivering it back to r's main socket, simulating a non-hairpinning
+		// NAT hermetically without relying on external routing.
+		bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("listen blackhole: %v", err)
+		}
+		t.Cleanup(func() { _ = bh.Close() })
+		ba := bh.LocalAddr().(*net.UDPAddr)
+		srflx := &proto.Candidate{Type: "srflx", Host: ba.IP.String(), Port: ba.Port}
+		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
+
 		e, ok := cache.get(key, time.Now())
 		if !ok || e.Class != natCacheHairpin {
-			t.Fatalf("cache.get after no-reply hairpin probe = (%+v, %v), want class %q", e, ok, natCacheHairpin)
-		}
-	})
-
-	t.Run("reply does not record hairpin", func(t *testing.T) {
-		fc := newFakeHairpinConn(true)
-		prev := newHairpinSocket
-		newHairpinSocket = func() (net.PacketConn, error) { return fc, nil }
-		t.Cleanup(func() { newHairpinSocket = prev })
-
-		cache := &natCache{path: filepath.Join(t.TempDir(), "nat.json")}
-		cache.put(key, natCacheCone)
-		r := &runner{}
-		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
-
-		if fc.writes.Load() == 0 {
-			t.Fatal("hairpin probe did not send any packet")
-		}
-		e, ok := cache.get(key, time.Now())
-		if !ok || e.Class != natCacheCone {
-			t.Fatalf("cache.get after replied hairpin probe = (%+v, %v), want preserved class %q", e, ok, natCacheCone)
-		}
-	})
-
-	t.Run("unavailable temp socket is a miss", func(t *testing.T) {
-		prev := newHairpinSocket
-		newHairpinSocket = func() (net.PacketConn, error) { return nil, errors.New("socket unavailable") }
-		t.Cleanup(func() { newHairpinSocket = prev })
-
-		cache := &natCache{path: filepath.Join(t.TempDir(), "nat.json")}
-		cache.put(key, natCacheCone)
-		r := &runner{}
-		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
-
-		e, ok := cache.get(key, time.Now())
-		if !ok || e.Class != natCacheCone {
-			t.Fatalf("cache.get after socket error = (%+v, %v), want preserved class %q", e, ok, natCacheCone)
+			t.Fatalf("cache.get after no-hairpin probe = (%+v, %v), want class %q", e, ok, natCacheHairpin)
 		}
 	})
 }

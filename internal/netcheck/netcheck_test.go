@@ -3,7 +3,6 @@ package netcheck
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -702,8 +701,8 @@ func TestPortalNotOnDialPath(t *testing.T) {
 }
 
 // TestProbeHairpin verifies the netcheck UDP hairpinning self-probe: a nonce
-// that loops back to pc reports true; silence reports false; an unavailable
-// temp socket reports nil.
+// sent from pc to its own address that loops back reports true; silence reports
+// false.
 func TestProbeHairpin(t *testing.T) {
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -712,25 +711,17 @@ func TestProbeHairpin(t *testing.T) {
 	t.Cleanup(func() { _ = pc.Close() })
 	mapped := netip.MustParseAddrPort(pc.LocalAddr().String())
 
-	// Hairpin supported: loopback delivers the packet from tmp to pc.
+	// Hairpin supported: loopback delivers the packet from pc to itself.
 	got := probeHairpin(context.Background(), pc, mapped)
 	if got == nil || !*got {
 		t.Fatalf("probeHairpin(loopback) = %v, want *true", got)
 	}
 
-	// Hairpin unsupported: tmp sends to a silent blackhole instead of pc.
+	// Hairpin unsupported: pc sends to a silent blackhole instead of itself.
 	blackhole := blackholeUDP(t)
 	gotNo := probeHairpin(context.Background(), pc, netip.MustParseAddrPort(blackhole.String()))
 	if gotNo == nil || *gotNo {
 		t.Fatalf("probeHairpin(blackhole) = %v, want *false", gotNo)
-	}
-
-	// Platform without a temp UDP socket: returns nil (miss).
-	prev := newHairpinSocket
-	newHairpinSocket = func() (net.PacketConn, error) { return nil, errors.New("udp unavailable") }
-	t.Cleanup(func() { newHairpinSocket = prev })
-	if gotMiss := probeHairpin(context.Background(), pc, mapped); gotMiss != nil {
-		t.Fatalf("probeHairpin(no socket) = %v, want nil", *gotMiss)
 	}
 
 	// JSON and human rendering for hairpin yes/no.

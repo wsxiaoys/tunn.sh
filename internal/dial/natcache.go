@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -202,60 +201,10 @@ func natCacheKey(fp, primary, secondary string) string {
 	return fp + "\x00" + primary + "\x00" + secondary
 }
 
-// newHairpinSocket opens a temporary UDP socket for the NAT hairpinning probe.
-// Package var so unit tests can inject a hermetic PacketConn or simulate a
-// platform without a temp UDP socket.
-var newHairpinSocket = func() (net.PacketConn, error) {
-	return net.ListenPacket("udp4", ":0")
-}
-
-// probeHairpin sends a small punch-probe Ping carrying tok from tmp to our own
-// STUN-mapped srflx endpoint and waits up to timeout for the matching Pong
-// reply (echoed by readNonQUIC when the NAT hairpins the Ping back to our main
-// socket). Returns (true, true) when a reply arrives, (false, true) on a clean
-// timeout (NAT does not hairpin), and (false, false) on cancellation or socket
-// error so a transient failure never poisons the cache.
-func probeHairpin(ctx context.Context, tmp net.PacketConn, srflx *net.UDPAddr, tok string, timeout time.Duration) (hairpins, ok bool) {
-	if tmp == nil || srflx == nil || tok == "" {
-		return false, false
-	}
-	if _, err := tmp.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, tok), srflx); err != nil {
-		return false, false
-	}
-	deadline := time.Now().Add(timeout)
-	if d, has := ctx.Deadline(); has && d.Before(deadline) {
-		deadline = d
-	}
-	if err := tmp.SetReadDeadline(deadline); err != nil {
-		return false, false
-	}
-	stop := context.AfterFunc(ctx, func() { _ = tmp.SetReadDeadline(time.Now()) })
-	defer stop()
-
-	buf := make([]byte, 256)
-	for {
-		n, _, err := tmp.ReadFrom(buf)
-		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				if ctx.Err() != nil {
-					return false, false
-				}
-				return false, true
-			}
-			return false, false
-		}
-		b := buf[:n]
-		if proto.IsPunchProbe(b) && proto.PunchKind(b) == proto.PunchKindPong && proto.PunchToken(b) == tok {
-			return true, true
-		}
-	}
-}
-
-// probeAndCacheHairpin runs a bounded, best-effort hairpinning self-probe
-// against our own IPv4 srflx and records natCacheHairpin under key when no
-// reply arrives. A platform without a temp UDP socket, a canceled context, or
-// any socket error is simply a miss and never blocks or breaks `tunn dial`.
+// probeAndCacheHairpin runs a bounded, best-effort hairpinning self-probe from
+// the main UDP transport against our own IPv4 srflx and records natCacheHairpin
+// under key when no reply arrives. A canceled context or socket error is simply
+// a miss and never blocks or breaks `tunn dial`.
 func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key string, srflx *proto.Candidate) {
 	if cache == nil || srflx == nil || srflx.Host == "" || srflx.Port <= 0 || isIPv6Candidate(*srflx) {
 		return
@@ -264,21 +213,31 @@ func (r *runner) probeAndCacheHairpin(ctx context.Context, cache *natCache, key 
 	if ip == nil || ip.To4() == nil {
 		return
 	}
-	tmp, err := newHairpinSocket()
-	if err != nil {
+	tr := r.quicTransport()
+	if tr == nil {
 		return
 	}
-	defer tmp.Close()
-
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	tok := hex.EncodeToString(b[:])
 
-	r.watchPunch(tok)
+	ch := r.watchPunch(tok)
 	defer r.unwatchPunch(tok)
 
-	if hairpins, ok := probeHairpin(ctx, tmp, &net.UDPAddr{IP: ip, Port: srflx.Port}, tok, hairpinProbeTimeout); ok && !hairpins {
+	// Send the Ping from the MAIN socket to its own srflx. If the NAT hairpins,
+	// readNonQUIC sees our own watched Ping and signals ch.
+	if _, err := tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, tok), &net.UDPAddr{IP: ip, Port: srflx.Port}); err != nil {
+		return
+	}
+	timer := time.NewTimer(hairpinProbeTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		// Our own Ping looped back: the NAT hairpins. Do NOT cache.
+	case <-timer.C:
+		// Silence: the NAT does not hairpin; skip same-public-IP WAN punches.
 		cache.put(key, natCacheHairpin)
+	case <-ctx.Done():
 	}
 }
 
