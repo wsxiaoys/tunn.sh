@@ -23,6 +23,8 @@ import (
 //	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds,
 //	                      candidates, room, host_key, platform, shell,
 //	                      since}, EX 30
+//	tunn:node:<key>:seen  unix seconds of the node's last clean disconnect,
+//	                      EX 24h; cleared on reconnect
 //	tunn:edge:<id>:nodes  set of the node keys edge <id> holds, EX 30
 //	tunn:edge:<id>        edge <id>'s inter-edge dial address, EX 30; absent
 //	                      when the edge has none (no --edge-addr)
@@ -47,6 +49,9 @@ const (
 	// a machine stop is bounded by the node reconnecting, not by the TTL.
 	leaseTTL     = 30 * time.Second
 	leaseRefresh = 10 * time.Second
+	// lastSeenTTL is how long a node's last-seen timestamp outlives its
+	// disconnect in Redis so offline errors can report how long it has been away.
+	lastSeenTTL = 24 * time.Hour
 )
 
 // The background cadence's retry shape (redisretry.Policy) and the one
@@ -75,6 +80,7 @@ var presenceResyncInterval = 60 * time.Second
 
 func redisNodeKey(key string) string       { return redisNodePrefix + key }
 func redisNodeAgentsKey(key string) string { return redisNodePrefix + key + ":agents" }
+func redisNodeSeenKey(key string) string   { return redisNodePrefix + key + ":seen" }
 func redisEdgeKey(id string) string        { return redisEdgePrefix + id }
 func redisEdgeNodesKey(id string) string   { return redisEdgePrefix + id + ":nodes" }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -34,6 +35,19 @@ var deleteLeaseScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur and cjson.decode(cur).epoch == ARGV[1] then
   redis.call('DEL', KEYS[1])
+end
+return 0
+`)
+
+// deleteLeaseSeenScript deletes KEYS[1] (tunn:node:<key>) and records the
+// node's last-seen unix timestamp in KEYS[2] (tunn:node:<key>:seen) with TTL
+// ARGV[3] seconds only if KEYS[1] still has epoch ARGV[1], so a disconnect
+// never clobbers a newer registration's lease or last-seen timestamp.
+var deleteLeaseSeenScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if cur and cjson.decode(cur).epoch == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
 end
 return 0
 `)
@@ -132,6 +146,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 	defer cancel()
 	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		p.Set(ctx, redisNodeKey(n.Key), d.leaseJSON(n, e), leaseTTL)
+		p.Del(ctx, redisNodeSeenKey(n.Key))
 		deleteOlderAgentsScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(e))
 		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
@@ -164,12 +179,15 @@ func (d *redisDirectory) remove(n *Node) {
 	d.local.remove(n)
 	d.mu.Unlock()
 
-	// One MULTI/EXEC, as in put: the lease, the agents snapshot, and the
-	// node-set member go together.
+	// One MULTI/EXEC, as in put: the lease, the last-seen timestamp, the
+	// agents snapshot, and the node-set member go together.
 	ctx, cancel := redisCtx()
 	defer cancel()
+	seenTTL := int(lastSeenTTL / time.Second)
+	now := time.Now().Unix()
 	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
-		deleteLeaseScript.Eval(ctx, p, []string{redisNodeKey(n.Key)}, string(h.epoch))
+		deleteLeaseSeenScript.Eval(ctx, p, []string{redisNodeKey(n.Key), redisNodeSeenKey(n.Key)},
+			string(h.epoch), now, seenTTL)
 		deleteLeaseScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(h.epoch))
 		p.SRem(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		publishEvents(ctx, p, meshEvent{Type: eventNodeOffline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch})
@@ -178,6 +196,22 @@ func (d *redisDirectory) remove(n *Node) {
 	if err != nil {
 		slog.Warn("mesh redis delete node lease failed", "room", n.Room, "err", err)
 	}
+}
+
+// lastSeen reads tunn:node:<key>:seen and parses its unix-seconds value.
+// Any miss, read error, or parse error returns (zero, false).
+func (d *redisDirectory) lastSeen(key string) (time.Time, bool) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	s, err := d.c.Get(ctx, redisNodeSeenKey(key)).Result()
+	if err != nil {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(sec, 0), true
 }
 
 func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(roomID, key) }
