@@ -618,7 +618,9 @@ func TestDualStackIPv6DialRunWANKindAndRTT(t *testing.T) {
 // via gatherStunDual, includes it in callerCandidates, and both ends punch
 // through their IPv6 stateful firewalls to complete a direct-wan QUIC session.
 func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
-	t.Parallel()
+	// Serial: timing-sensitive — the IPv6 STUN gather races a ~150ms v6 grace and
+	// misses it under the parallel batch's CPU load; deterministic when the
+	// package's parallel tests are not running concurrently.
 	w := natlab.New(44)
 	v4Stun := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
 	v6Stun := w.STUN(netip.MustParseAddr("2001:db8:ffff::1"))
