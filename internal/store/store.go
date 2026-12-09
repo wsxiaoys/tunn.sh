@@ -24,8 +24,6 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/naming"
 )
 
 // Errors returned by Store.
@@ -366,6 +364,49 @@ func (s *Local) Room(id string) (Room, bool, error) {
 	return r.clone(), true, nil
 }
 
+// mutate applies fn to the room roomID and persists the result: it loads the
+// room, resolves lookupKey's owner in the key index, runs fn, applies the
+// delta to the index, and writes the room. A failed write restores the room
+// and the index. lookupKey is "" for operations that do not touch the key
+// index. It takes s.mu.
+func (s *Local) mutate(roomID, lookupKey string, fn func(r *Room, keyOwner string) (Member, roomDelta, error)) (Member, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.rooms[roomID]
+	if !ok {
+		return Member{}, ErrNoRoom
+	}
+	keyOwner := ""
+	if lookupKey != "" {
+		keyOwner = s.byKey[lookupKey]
+	}
+	before := r.clone()
+	m, delta, err := fn(r, keyOwner)
+	if err != nil {
+		return Member{}, err
+	}
+	if !delta.changed {
+		return m, nil
+	}
+	for _, k := range delta.claim {
+		s.byKey[k] = r.ID
+	}
+	for _, k := range delta.release {
+		delete(s.byKey, k)
+	}
+	if err := s.saveLocked(r); err != nil {
+		*r = before
+		for _, k := range delta.claim {
+			delete(s.byKey, k)
+		}
+		for _, k := range delta.release {
+			s.byKey[k] = r.ID
+		}
+		return Member{}, err
+	}
+	return m, nil
+}
+
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Local) CreateRoom(keyLine string) (Room, error) {
@@ -385,14 +426,10 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 			break
 		}
 	}
-	now := time.Now().UTC()
-	name := DeriveName(KeyComment(keyLine), key, false)
-	r := &Room{ID: id, Created: now, Members: []Member{{
-		Name: name, Key: key, Access: Access{Kind: KindSSH}, Added: now,
-	}}}
-	s.rooms[id] = r
+	r := newRoom(id, key, KeyComment(keyLine), time.Now().UTC())
+	s.rooms[id] = &r
 	s.byKey[key] = id
-	if err := s.saveLocked(r); err != nil {
+	if err := s.saveLocked(&r); err != nil {
 		delete(s.rooms, id)
 		delete(s.byKey, key)
 		return Room{}, err
@@ -403,188 +440,54 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 // AddMember authorizes a new key in room. An empty name is derived from the
 // key comment (§1.4) when the key is added and then stays fixed.
 func (s *Local) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
-	key, err := NormalizeKey(keyLine)
+	in, err := prepareAddMember(keyLine, name, a)
 	if err != nil {
 		return Member{}, err
 	}
-	auto := name == ""
-	if !auto && !naming.ValidName(name) {
-		return Member{}, ErrBadName
-	}
-	a, ok := a.valid()
-	if !ok {
-		return Member{}, ErrNoAccess
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.rooms[roomID]
-	if !ok {
-		return Member{}, ErrNoRoom
-	}
-	if _, taken := s.byKey[key]; taken {
-		return Member{}, ErrKeyTaken
-	}
-	if auto {
-		name = uniqueName(*r, DeriveName(KeyComment(keyLine), key, a.Node), "")
-	} else if _, taken := r.Member(name); taken {
-		return Member{}, ErrNameTaken
-	}
-	m := Member{Name: name, Key: key, Access: a, Added: time.Now().UTC()}
-	r.Members = append(r.Members, m)
-	s.byKey[key] = roomID
-	if err := s.saveLocked(r); err != nil {
-		r.Members = r.Members[:len(r.Members)-1]
-		delete(s.byKey, key)
-		return Member{}, err
-	}
-	return m, nil
+	return s.mutate(roomID, in.key, func(r *Room, keyOwner string) (Member, roomDelta, error) {
+		return r.addMember(in, keyOwner, time.Now().UTC())
+	})
 }
 
 // AddDevice authorizes a paired app's key as an app device, named after
 // label (e.g. "chrome-macos"), made unique in the room. A key that is already
 // an app of this room is returned as is.
 func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
-	key, err := NormalizeKey(keyLine)
+	in, err := prepareAddDevice(keyLine, label)
 	if err != nil {
 		return Member{}, err
 	}
-	base := naming.NormalizeName(label)
-	if base == "" {
-		base = "app"
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.rooms[roomID]
-	if !ok {
-		return Member{}, ErrNoRoom
-	}
-	if id, taken := s.byKey[key]; taken {
-		if m, ok := r.MemberByKey(key); ok && id == roomID && m.Kind == KindApp {
-			return m, nil
-		}
-		return Member{}, ErrKeyTaken
-	}
-	m := Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Kind: KindApp}, Added: time.Now().UTC()}
-	r.Members = append(r.Members, m)
-	s.byKey[key] = roomID
-	if err := s.saveLocked(r); err != nil {
-		r.Members = r.Members[:len(r.Members)-1]
-		delete(s.byKey, key)
-		return Member{}, err
-	}
-	return m, nil
+	return s.mutate(roomID, in.key, func(r *Room, keyOwner string) (Member, roomDelta, error) {
+		return r.addDevice(in, keyOwner, time.Now().UTC())
+	})
 }
 
 // UpdateMember renames a member and sets its access. A member that is neither
 // a node nor a device is refused (use RemoveMember); the room must keep at
 // least one device. A changed name is no longer automatic.
 func (s *Local) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
-	if !naming.ValidName(newName) {
-		return Member{}, ErrBadName
-	}
-	a, ok := a.valid()
-	if !ok {
-		return Member{}, ErrNoAccess
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.rooms[roomID]
-	if !ok {
-		return Member{}, ErrNoRoom
-	}
-	idx, devices := -1, 0
-	for i, m := range r.Members {
-		if m.Name == name {
-			idx = i
-		} else if m.Name == newName {
-			return Member{}, ErrNameTaken
-		}
-		if m.Kind != "" {
-			devices++
-		}
-	}
-	if idx < 0 {
-		return Member{}, ErrNoMember
-	}
-	old := r.Members[idx]
-	if old.Kind != "" && a.Kind == "" && devices == 1 {
-		return Member{}, ErrLastDevice
-	}
-	m := old
-	if newName != old.Name {
-		m.Name = newName
-	}
-	m.Access = a
-	r.Members[idx] = m
-	if err := s.saveLocked(r); err != nil {
-		r.Members[idx] = old
+	in, err := prepareUpdateMember(newName, a)
+	if err != nil {
 		return Member{}, err
 	}
-	return m, nil
+	return s.mutate(roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
+		return r.updateMember(name, in)
+	})
 }
 
 // SetNote sets the free-text note of the member called name ("" clears it).
 func (s *Local) SetNote(roomID, name, note string) (Member, error) {
-	note = NormalizeNote(note)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.rooms[roomID]
-	if !ok {
-		return Member{}, ErrNoRoom
-	}
-	idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Name == name })
-	if idx < 0 {
-		return Member{}, ErrNoMember
-	}
-	old := r.Members[idx]
-	m := old
-	m.Note = note
-	r.Members[idx] = m
-	if err := s.saveLocked(r); err != nil {
-		r.Members[idx] = old
-		return Member{}, err
-	}
-	return m, nil
+	return s.mutate(roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
+		return r.setNote(name, note)
+	})
 }
 
 // RemoveMember revokes the member called name. The last device cannot be
 // removed (close the room instead).
 func (s *Local) RemoveMember(roomID, name string) (Member, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.rooms[roomID]
-	if !ok {
-		return Member{}, ErrNoRoom
-	}
-	idx, devices := -1, 0
-	for i, m := range r.Members {
-		if m.Name == name {
-			idx = i
-		}
-		if m.Kind != "" {
-			devices++
-		}
-	}
-	if idx < 0 {
-		return Member{}, ErrNoMember
-	}
-	m := r.Members[idx]
-	if m.Kind != "" && devices == 1 {
-		return Member{}, ErrLastDevice
-	}
-	old := r.Members
-	r.Members = slices.Delete(slices.Clone(old), idx, idx+1)
-	delete(s.byKey, m.Key)
-	if err := s.saveLocked(r); err != nil {
-		r.Members = old
-		s.byKey[m.Key] = roomID
-		return Member{}, err
-	}
-	// The in-memory store has no push registry, so there is nothing to clean up.
-	return m, nil
+	return s.mutate(roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
+		return r.removeMember(name)
+	})
 }
 
 // CloseRoom deletes a room and frees all of its keys; the closed room is
@@ -596,19 +499,18 @@ func (s *Local) CloseRoom(roomID string) (Room, error) {
 	if !ok {
 		return Room{}, ErrNoRoom
 	}
+	closed, delta := r.close()
 	delete(s.rooms, roomID)
-	for _, m := range r.Members {
-		delete(s.byKey, m.Key)
+	for _, k := range delta.release {
+		delete(s.byKey, k)
 	}
 	if err := s.removeLocked(roomID); err != nil {
 		s.rooms[roomID] = r
-		for _, m := range r.Members {
-			s.byKey[m.Key] = roomID
+		for _, k := range delta.release {
+			s.byKey[k] = roomID
 		}
 		return Room{}, err
 	}
-	closed := r.clone()
-	closed.Rev++
 	return closed, nil
 }
 
