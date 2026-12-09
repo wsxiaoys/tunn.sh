@@ -105,8 +105,9 @@ func TestWANPunchThroughConeNATs(t *testing.T) {
 
 // TestGatherStunConeVsSymmetric drives runner.gatherStun — the decision that
 // gates the WAN punch — against a Cone and a Symmetric NAT on the virtual WAN.
-// A cone yields a usable srflx; a symmetric NAT yields no srflx and drops the
-// punch (the caller then escalates to the relay).
+// A cone yields a single usable srflx; a symmetric NAT classifies symmetric
+// and exposes both dual-STUN mappings ("srflx" + "srflx-alt") via
+// callerCandidates so a cone node can predict the port stride.
 func TestGatherStunConeVsSymmetric(t *testing.T) {
 	t.Parallel()
 	w := natlab.New(3)
@@ -127,16 +128,31 @@ func TestGatherStunConeVsSymmetric(t *testing.T) {
 	if srflx == nil || srflx.Type != "srflx" {
 		t.Fatalf("cone NAT srflx = %+v, want a candidate", srflx)
 	}
+	for _, c := range coneRunner.callerCandidates(srflx, nil) {
+		if c.Type == proto.CandidateSRFLXAlt {
+			t.Fatalf("cone NAT unexpectedly advertised %+v", c)
+		}
+	}
 
 	symRunner := stunRunnerOn(t, sym, primary, secondary)
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel2()
 	srflx2, isSym2 := symRunner.gatherStun(ctx2)
 	if !isSym2 {
-		t.Fatal("symmetric NAT not classified symmetric; the WAN punch would not be skipped")
+		t.Fatal("symmetric NAT not classified symmetric")
 	}
-	if srflx2 != nil {
-		t.Fatalf("symmetric NAT advertised a srflx %+v; the punch must be skipped", srflx2)
+	if srflx2 == nil || srflx2.Type != "srflx" {
+		t.Fatalf("symmetric NAT primary srflx = %+v, want a candidate for port-stride prediction", srflx2)
+	}
+	var sawAlt bool
+	for _, c := range symRunner.callerCandidates(srflx2, nil) {
+		if c.Type == proto.CandidateSRFLXAlt && c.Host == srflx2.Host && c.Port != srflx2.Port {
+			sawAlt = true
+		}
+	}
+	if !sawAlt {
+		t.Fatalf("symmetric NAT callerCandidates = %+v, want %q companion on host %s with port != %d",
+			symRunner.callerCandidates(srflx2, nil), proto.CandidateSRFLXAlt, srflx2.Host, srflx2.Port)
 	}
 }
 
@@ -2691,5 +2707,144 @@ func TestHealthyHopRTT(t *testing.T) {
 				t.Fatalf("healthyHopRTT(%s, %+v) = %v, want %v", tc.probeRTT, tc.info, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSymmetricCallerPortStrideDirectWAN drives a real symmetric caller
+// against a Port-Restricted Cone node over natlab. The caller's dual-STUN
+// probe yields (p1, p2) which it advertises in PunchReq.Candidates as "srflx"
+// and "srflx-alt"; the node sprays a bounded port window around p2 + (p2 - p1)
+// so its cone pinhole opens for the caller's actual p3 mapping toward the node
+// and direct-wan succeeds instead of falling back to the relay.
+func TestSymmetricCallerPortStrideDirectWAN(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(21)
+	primary, secondary := natStunServers(w)
+
+	key := testHostKey(t)
+	sshPub, err := ssh.NewPublicKey(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	callerEP := w.Add("caller", natlab.Symmetric)
+	nodeEP := w.Add("node", natlab.Cone)
+	defer callerEP.Close()
+	defer nodeEP.Close()
+
+	sim := startSim(t, key, "", nodeEP, nil, echoBackend)
+
+	var (
+		punchMu    sync.Mutex
+		punchCands []proto.Candidate
+		routeMu    sync.Mutex
+		gotRoute   string
+	)
+
+	tr := &natlabRelayTransport{
+		punchFn: func(req proto.PunchReq) (proto.PunchResp, error) {
+			punchMu.Lock()
+			punchCands = append([]proto.Candidate(nil), req.Candidates...)
+			punchMu.Unlock()
+
+			// Mirror the node's servePunch spray: spray any advertised srflx
+			// and, when a ("srflx", "srflx-alt") same-host pair is present,
+			// expand a bounded window around p2 + (p2 - p1).
+			var (
+				addrs   []*net.UDPAddr
+				primary *proto.Candidate
+				alt     *proto.Candidate
+			)
+			for i := range req.Candidates {
+				c := &req.Candidates[i]
+				if c.Type == "srflx" && primary == nil {
+					primary = c
+				}
+				if c.Type == "srflx-alt" && alt == nil {
+					alt = c
+				}
+				if c.Type == "srflx" || c.Type == "srflx-alt" {
+					if ip := net.ParseIP(c.Host); ip != nil && c.Port > 0 && c.Port <= 65535 {
+						addrs = append(addrs, &net.UDPAddr{IP: ip, Port: c.Port})
+					}
+				}
+			}
+			if primary != nil && alt != nil && primary.Host == alt.Host && primary.Port != alt.Port {
+				if ip := net.ParseIP(primary.Host); ip != nil {
+					pred := alt.Port + (alt.Port - primary.Port)
+					for off := -5; off <= 5; off++ {
+						if p := pred + off; p >= 1 && p <= 65535 {
+							addrs = append(addrs, &net.UDPAddr{IP: ip, Port: p})
+						}
+					}
+				}
+			}
+			if len(addrs) > 0 {
+				go sim.spray(addrs)
+			}
+
+			return proto.PunchResp{
+				OK:         true,
+				HostKey:    hostKeyLine,
+				Candidates: []proto.Candidate{candOf("srflx", nodeEP.PublicAddr())},
+			}, nil
+		},
+	}
+
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	err = Run(ctx, Config{
+		Relay: "relay", Target: "gpu.tunn", Port: "22", SSH: []string{"false"},
+		CacheDir:       t.TempDir(),
+		StunPrimary:    primary,
+		StunSecondary:  secondary,
+		HeadStart:      50 * time.Millisecond,
+		WanWindow:      1500 * time.Millisecond,
+		RelayTransport: tr,
+		Stdin:          strings.NewReader("sym-stride\n"),
+		Stdout:         &out,
+		Log:            io.Discard,
+		OnRoute: func(rt Route) {
+			routeMu.Lock()
+			gotRoute = rt.Kind
+			routeMu.Unlock()
+		},
+		newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+		startRelayFn: func(_ context.Context, ch chan<- *winner) {
+			c, srv := net.Pipe()
+			go echoBackend(srv)
+			ch <- &winner{kind: "relay", rw: relayDuplex{c}}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "sym-stride\n" {
+		t.Fatalf("echo = %q, want %q", out.String(), "sym-stride\n")
+	}
+
+	routeMu.Lock()
+	rk := gotRoute
+	routeMu.Unlock()
+	if rk != "direct-wan" {
+		t.Fatalf("route kind = %q, want %q (PunchReq.Candidates = %+v)", rk, "direct-wan", punchCands)
+	}
+
+	punchMu.Lock()
+	cands := punchCands
+	punchMu.Unlock()
+	var sawPrimary, sawAlt bool
+	for _, c := range cands {
+		if c.Type == "srflx" {
+			sawPrimary = true
+		}
+		if c.Type == "srflx-alt" {
+			sawAlt = true
+		}
+	}
+	if !sawPrimary || !sawAlt {
+		t.Fatalf("PunchReq.Candidates = %+v, want both srflx and srflx-alt", cands)
 	}
 }

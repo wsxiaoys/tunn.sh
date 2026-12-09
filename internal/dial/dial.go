@@ -217,6 +217,11 @@ type Config struct {
 	// connection migration on a network change (0 = DefaultActiveMigrateTimeout).
 	ActiveMigrateTimeout time.Duration
 
+	// ColdStartBackoff is the retry schedule for transient cold-start failures
+	// before a session is established (nil = defaultColdStartBackoff: 250ms, 1s;
+	// an empty non-nil slice disables cold-start retries).
+	ColdStartBackoff []time.Duration
+
 	// RelayTransport overrides the relay-side transport. Nil selects the
 	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
 	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.

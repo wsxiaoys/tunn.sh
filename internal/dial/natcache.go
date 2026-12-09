@@ -36,8 +36,11 @@ const natCacheTTL = 60 * time.Second
 //   - "split": a repeat dial still queries both STUN servers (a split-tunnel
 //     routing rule can change independently of interfaces) while retaining the
 //     primary mapping and never degrading to symmetric.
-//   - "symmetric" / "blocked": a repeat dial skips STUN completely — no packets
-//     and no wait — because neither a mapping nor a cone is obtainable.
+//   - "blocked": a repeat dial skips IPv4 STUN completely — no packets and no
+//     wait — because no mapping is obtainable.
+//   - "symmetric": a repeat dial still queries both STUN servers, because a
+//     symmetric caller's port-stride pair (p1, p2) is per-socket and must be
+//     re-learned for the node to predict the caller's next NAT port.
 //   - "hairpin": the NAT does not hairpin UDP sent to our own srflx (e.g.
 //     public Wi-Fi with AP isolation). A repeat dial still queries the primary
 //     STUN server only (like "cone") to obtain a fresh srflx for off-LAN peers,

@@ -3,7 +3,6 @@ package dial
 import (
 	"context"
 	"crypto/tls"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -270,7 +269,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		if rerr := run.relayFailure(); rerr != nil {
 			return nil, nil, rerr
 		}
-		return nil, nil, fmt.Errorf("tunn.sh: no path to %s (no candidate answered and the relay failed)", r.cfg.Target)
+		return nil, nil, &noPathError{target: r.cfg.Target}
 	case <-ctx.Done():
 		run.abortLosers(nil)
 		return nil, nil, ctx.Err()

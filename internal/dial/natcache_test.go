@@ -81,6 +81,44 @@ func newCountingStun(t *testing.T, port int, silent bool) *countingStun {
 	return cs
 }
 
+// lyingCountingStun is a STUN endpoint that reports every request's source as a
+// fixed forged mapping (127.0.0.1:<its own listen port>) and counts the requests
+// it received. Two of them report different ports on the same IP, which the
+// dual-STUN probe reads as a symmetric (per-destination) NAT, while the counter
+// proves whether a repeat dial actually re-contacted the server.
+type lyingCountingStun struct {
+	addr *net.UDPAddr
+	reqs atomic.Int64
+}
+
+func startLyingCountingStun(t *testing.T) *lyingCountingStun {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	ls := &lyingCountingStun{addr: pc.LocalAddr().(*net.UDPAddr)}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			ls.reqs.Add(1)
+			mapped := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port))
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return ls
+}
+
 // natKey computes the cache key gatherStun uses for a (primary, secondary) STUN
 // pair on the current host, so a test can seed the cache exactly where
 // gatherStun will look. It keys on the normalized *raw* server strings (no DNS
@@ -148,28 +186,43 @@ func gatherNow(t *testing.T, r *runner) (*proto.Candidate, bool) {
 	return r.gatherStun(ctx)
 }
 
-// A cached "symmetric" entry returns (nil, true) without a single STUN packet.
-// The request counters prove that exactly, so no wall-clock bound is asserted —
-// a timing budget here would only measure how loaded the host is.
-func TestNATCacheSymmetricBypassesStun(t *testing.T) {
+// A cached "symmetric" entry must NOT short-circuit STUN: a symmetric caller's
+// port-stride pair (p1, p2) is per-socket, so a repeat dial has to re-learn the
+// fresh pair or the node has nothing to predict the caller's next NAT port from
+// and the session falls back to the relay. The re-probe contacts BOTH servers and
+// the caller again advertises the (srflx, srflx-alt) pair. Request counters are
+// the contract — no wall-clock bound.
+func TestNATCacheSymmetricReprobesDualStun(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "nat.json")
-	primary := startCountingStun(t, 0)
-	secondary := startCountingStun(t, 0)
+	primary := startLyingCountingStun(t)
+	secondary := startLyingCountingStun(t)
 	seedNatCache(t, path, map[string]natCacheEntry{
 		natKey(t, primary.addr.String(), secondary.addr.String()): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
 	srflx, symmetric := gatherNow(t, r)
-	if !symmetric || srflx != nil {
-		t.Fatalf("gatherStun = (%+v, %v); want (nil, true) from the cache", srflx, symmetric)
+	if !symmetric {
+		t.Fatalf("gatherStun symmetric = false; want true (the cache must not mask the NAT class)")
 	}
-	if n := primary.reqs.Load(); n != 0 {
-		t.Fatalf("primary STUN requests = %d; want 0 (cached)", n)
+	if srflx == nil || srflx.Type != "srflx" {
+		t.Fatalf("gatherStun srflx = %+v; want a fresh srflx from the re-probe", srflx)
 	}
-	if n := secondary.reqs.Load(); n != 0 {
-		t.Fatalf("secondary STUN requests = %d; want 0 (cached)", n)
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary was not queried; a symmetric hit must re-probe it")
+	}
+	if secondary.reqs.Load() == 0 {
+		t.Fatal("secondary was not queried; a symmetric hit must re-probe it for the stride pair")
+	}
+	var sawAlt bool
+	for _, c := range r.callerCandidates(srflx, nil) {
+		if c.Type == proto.CandidateSRFLXAlt && c.Host == srflx.Host && c.Port != srflx.Port {
+			sawAlt = true
+		}
+	}
+	if !sawAlt {
+		t.Fatalf("callerCandidates(%+v) lacks a %q companion", srflx, proto.CandidateSRFLXAlt)
 	}
 }
 

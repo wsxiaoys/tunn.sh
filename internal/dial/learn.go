@@ -21,7 +21,40 @@ func (r *runner) run(ctx context.Context) error {
 	}
 	defer r.shutdownUDP()
 
+	var (
+		w     *winner
+		carry <-chan *winner
+	)
+	for attempt := 0; ; attempt++ {
+		var err error
+		w, carry, err = r.acquire(ctx)
+		if err == nil {
+			break
+		}
+		delay, ok := r.coldStartRetry(err, attempt)
+		if !ok {
+			return err
+		}
+		r.dbg("cold start: %v (retrying in %s)", err, delay)
+		if !sleepCtx(ctx, delay) {
+			return ctx.Err()
+		}
+	}
+	if r.resumeMode {
+		return r.pipeResume(ctx, w, carry)
+	}
+	return r.pipe(ctx, w)
+}
+
+// acquire runs one cold-start transport acquisition (peer discovery + early
+// winner check + race/relay-first). It resets per-attempt runner state on entry
+// so a cold-start retry never reuses a stale early winner, punch token, or TLS
+// config.
+func (r *runner) acquire(ctx context.Context) (*winner, <-chan *winner, error) {
+	r.earlyW = nil
 	r.token = newToken()
+	r.tlsx = nil
+	r.resumeMode = false
 
 	p, perr := r.learn(ctx)
 	if perr == nil {
@@ -34,7 +67,7 @@ func (r *runner) run(ctx context.Context) error {
 		// relay fallback (`ssh -W` to the same relay) would reject it
 		// identically, so surface the server's own message at once instead of
 		// spending a second relay round trip on a path that cannot work.
-		return perr
+		return nil, nil, perr
 	} else {
 		r.dbg("punch: %v (using the relay)", perr)
 	}
@@ -62,38 +95,29 @@ func (r *runner) run(ctx context.Context) error {
 			r.dbg("%s link (early punch)", w.kind)
 			r.reportRoute(w)
 			r.guardEarly0RTT(ctx, w)
-			return r.pipeResume(ctx, w, nil)
+			return w, nil, nil
 		}
 		if r.awaitEarly0RTT(ctx, w) {
 			r.dbg("%s link (early punch)", w.kind)
 			r.reportRoute(w)
-			return r.pipe(ctx, w)
+			return w, nil, nil
 		}
 	}
 
-	var (
-		w     *winner
-		carry <-chan *winner
-	)
 	if r.relayFirstEnabled() {
-		var err error
-		w, carry, err = r.relayFirstRace(ctx, p)
+		w, carry, err := r.relayFirstRace(ctx, p)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		r.dbg("%s link (relay-first)", w.kind)
-	} else {
-		var err error
-		w, err = r.race(ctx, p)
-		if err != nil {
-			return err
-		}
-		r.dbg("%s link", w.kind)
+		return w, carry, nil
 	}
-	if r.resumeMode {
-		return r.pipeResume(ctx, w, carry)
+	w, err := r.race(ctx, p)
+	if err != nil {
+		return nil, nil, err
 	}
-	return r.pipe(ctx, w)
+	r.dbg("%s link", w.kind)
+	return w, nil, nil
 }
 
 // learn resolves the peer for one transport acquisition, honoring the test
@@ -655,7 +679,11 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
-			return nil, r.detectSTUNV6(ctx, primary, secondary, v6CacheStunTimeout), true
+			// Keep probing both STUN servers: a symmetric caller's port-stride
+			// pair (p1, p2) is a property of the current socket's mapping, so a
+			// repeat dial must re-learn the fresh pair the node predicts the
+			// caller's next NAT port from. Skipping STUN would leave the caller
+			// with no srflx and force the relay fallback.
 		case natCacheBlocked:
 			return nil, r.detectSTUNV6(ctx, primary, secondary, v6CacheStunTimeout), false
 		case natCacheCone, natCachePrimaryOnly:
