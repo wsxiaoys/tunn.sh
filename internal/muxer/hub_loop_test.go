@@ -51,17 +51,11 @@ func TestCloseStopsActiveHubs(t *testing.T) {
 		t.Fatal("rex hub event loop goroutine did not exit after Close()")
 	}
 
-	hcHubsMu.Lock()
-	hcCount := len(hcHubs)
-	hcHubsMu.Unlock()
-	if hcCount != 0 {
+	if hcCount := hcHubs.len(); hcCount != 0 {
 		t.Errorf("hcHubs still has %d entries after Close()", hcCount)
 	}
 
-	rexHubsMu.Lock()
-	rexCount := len(rexHubs)
-	rexHubsMu.Unlock()
-	if rexCount != 0 {
+	if rexCount := rexHubs.len(); rexCount != 0 {
 		t.Errorf("rexHubs still has %d entries after Close()", rexCount)
 	}
 }
