@@ -237,6 +237,7 @@ func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp
 // resume marker on the target opens the resume stream kind so the node routes
 // it explicitly.
 func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
+	t.ensureControlMaster(ctx)
 	args := t.relayArgs()
 	// CommandContext so a loser's dial is reaped when its attempt is canceled;
 	// the winner's context is never canceled, so the process outlives the race.
@@ -376,6 +377,45 @@ func (t *sshCLI) relayArgs() []string {
 // controlPath is the ControlMaster socket ssh invocations share.
 func (t *sshCLI) controlPath() string { return ControlSocketPath() }
 
+// controlMasterProbeTimeout bounds each best-effort ControlMaster probe
+// (`ssh -O check` / `ssh -O exit`) so a hung socket can never stall a dial.
+const controlMasterProbeTimeout = 5 * time.Second
+
+// ensureControlMaster probes the shared ControlMaster socket and tears it down
+// if it is dead so the following ssh invocation builds a fresh master instead
+// of hanging on a stale socket after a lid-close or network switch. Best-effort
+// only: probe errors never abort the dial.
+func (t *sshCLI) ensureControlMaster(ctx context.Context) {
+	t.ensureControlMasterFor(runtime.GOOS, ctx)
+}
+
+func (t *sshCLI) ensureControlMasterFor(goos string, ctx context.Context) {
+	if goos != "windows" {
+		if len(t.sshCmd) == 0 {
+			return
+		}
+		ctrlPath := t.controlPath()
+		host, port := splitRelay(t.relay)
+		run := func(op string) error {
+			pctx, cancel := context.WithTimeout(ctx, controlMasterProbeTimeout)
+			defer cancel()
+			args := make([]string, 0, len(t.sshCmd)-1+7)
+			args = append(args, t.sshCmd[1:]...)
+			args = append(args, "-O", op, "-o", "ControlPath="+ctrlPath)
+			if port != "" && port != "22" {
+				args = append(args, "-p", port)
+			}
+			args = append(args, host)
+			cmd := exec.CommandContext(pctx, t.sshCmd[0], args...)
+			cmd.Env = env.SubprocessEnv()
+			return cmd.Run()
+		}
+		if err := run("check"); err != nil {
+			_ = run("exit")
+		}
+	}
+}
+
 // resolveTimeout bounds the resolve metadata lookup.
 const resolveTimeout = 8 * time.Second
 
@@ -407,6 +447,7 @@ func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 // returns its stdin/stdout as a duplex. The child is reaped in the background; a
 // killed loser does not linger as a zombie.
 func (t *sshCLI) DialDiag(ctx context.Context) (DiagStream, error) {
+	t.ensureControlMaster(ctx)
 	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs()...)...)
 	cmd.Env = env.SubprocessEnv()
 	stdin, err := cmd.StdinPipe()
