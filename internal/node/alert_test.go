@@ -1651,3 +1651,259 @@ func TestSendDismissesDropsRoomMismatchAndClearsWhenNoRecipients(t *testing.T) {
 	case <-time.After(30 * time.Millisecond):
 	}
 }
+
+func TestCollectAlertsDwellBaseWindow(t *testing.T) {
+	t.Parallel()
+	_, hostPriv, _, _ := testEd25519Pair(t)
+
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	now := base
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.now = func() time.Time { return now }
+	obs.hostActive = func() bool { return false }
+
+	// Seed empty baseline.
+	if got := obs.collectAlerts(nil); got != nil {
+		t.Fatalf("baseline = %+v, want nil", got)
+	}
+
+	since := base.Format(time.RFC3339)
+	snap := []proto.Agent{
+		{Tab: "p1", State: "blocked", Kind: "permission", Since: since},
+	}
+
+	// Inside dwell window (elapsed = 3s) -> held, not written to seenAlerts.
+	now = base.Add(3 * time.Second)
+	if got := obs.collectAlerts(snap); got != nil {
+		t.Fatalf("collectAlerts at 3s = %+v, want nil", got)
+	}
+	if _, seen := obs.seenAlerts["p1"]; seen {
+		t.Fatalf("held candidate leaked into seenAlerts: %+v", obs.seenAlerts)
+	}
+
+	// Still inside dwell window (elapsed = 9s) -> still held.
+	now = base.Add(9 * time.Second)
+	if got := obs.collectAlerts(snap); got != nil {
+		t.Fatalf("collectAlerts at 9s = %+v, want nil", got)
+	}
+
+	// Advance to alertDwell (10s) -> emitted once.
+	now = base.Add(alertDwell)
+	got := obs.collectAlerts(snap)
+	if len(got) != 1 || got[0].Tab != "p1" || got[0].Since != since {
+		t.Fatalf("collectAlerts at %v = %+v, want [p1]", alertDwell, got)
+	}
+
+	// Repeating after emission is deduplicated.
+	now = base.Add(alertDwell + 3*time.Second)
+	if dup := obs.collectAlerts(snap); dup != nil {
+		t.Fatalf("duplicate collectAlerts = %+v, want nil", dup)
+	}
+}
+
+func TestCollectAlertsDwellExtendedWindow(t *testing.T) {
+	t.Parallel()
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	t.Run("host_active_extends_window", func(t *testing.T) {
+		t.Parallel()
+		now := base.Add(15 * time.Second)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		obs.hostActive = func() bool { return true }
+		obs.collectAlerts(nil)
+
+		snap := []proto.Agent{
+			{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+			{Tab: "p-30s", State: "blocked", Kind: "question", Since: base.Add(-15 * time.Second).Format(time.RFC3339)},
+		}
+		got := obs.collectAlerts(snap)
+		if len(got) != 1 || got[0].Tab != "p-30s" {
+			t.Fatalf("collectAlerts(hostActive=true) = %+v, want [p-30s]", got)
+		}
+		if _, seen := obs.seenAlerts["p-15s"]; seen {
+			t.Fatalf("held p-15s leaked into seenAlerts: %+v", obs.seenAlerts)
+		}
+
+		// Once p-15s reaches alertDwellActive (30s), it is emitted.
+		now = base.Add(alertDwellActive)
+		got = obs.collectAlerts(snap)
+		if len(got) != 1 || got[0].Tab != "p-15s" {
+			t.Fatalf("collectAlerts at %v = %+v, want [p-15s]", alertDwellActive, got)
+		}
+	})
+
+	t.Run("host_inactive_uses_base_floor", func(t *testing.T) {
+		t.Parallel()
+		now := base.Add(15 * time.Second)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		obs.hostActive = func() bool { return false }
+		obs.collectAlerts(nil)
+
+		got := obs.collectAlerts([]proto.Agent{
+			{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+		})
+		if len(got) != 1 || got[0].Tab != "p-15s" {
+			t.Fatalf("collectAlerts(hostActive=false) at 15s = %+v, want [p-15s]", got)
+		}
+	})
+
+	t.Run("nil_probe_uses_base_floor", func(t *testing.T) {
+		t.Parallel()
+		now := base.Add(15 * time.Second)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		obs.hostActive = nil
+		obs.collectAlerts(nil)
+
+		got := obs.collectAlerts([]proto.Agent{
+			{Tab: "p-15s", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+		})
+		if len(got) != 1 || got[0].Tab != "p-15s" {
+			t.Fatalf("collectAlerts(hostActive=nil) at 15s = %+v, want [p-15s]", got)
+		}
+	})
+}
+
+func TestCollectAlertsDwellApprovalNoAlertNoDismiss(t *testing.T) {
+	t.Parallel()
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	t.Run("leaves_blocked_inside_window", func(t *testing.T) {
+		t.Parallel()
+		now := base.Add(15 * time.Second)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		obs.hostActive = func() bool { return true }
+		obs.collectAlerts(nil)
+
+		// Held under active window.
+		if got := obs.collectAlerts([]proto.Agent{
+			{Tab: "p1", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+		}); got != nil {
+			t.Fatalf("held collectAlerts = %+v, want nil", got)
+		}
+		if _, seen := obs.seenAlerts["p1"]; seen {
+			t.Fatalf("held p1 in seenAlerts: %+v", obs.seenAlerts)
+		}
+
+		// User approves prompt -> agent leaves blocked.
+		now = base.Add(18 * time.Second)
+		if got := obs.collectAlerts([]proto.Agent{
+			{Tab: "p1", State: "working", Since: now.Format(time.RFC3339)},
+		}); got != nil {
+			t.Fatalf("resolved collectAlerts = %+v, want nil", got)
+		}
+		if len(obs.pendingDismisses) != 0 {
+			t.Fatalf("pendingDismisses = %+v, want empty", obs.pendingDismisses)
+		}
+		if len(obs.emittedAlerts) != 0 {
+			t.Fatalf("emittedAlerts = %+v, want empty", obs.emittedAlerts)
+		}
+	})
+
+	t.Run("moves_to_new_tuple_inside_window", func(t *testing.T) {
+		t.Parallel()
+		now := base.Add(15 * time.Second)
+		obs := newAgentObserver("herdr", hostPriv, io.Discard)
+		obs.now = func() time.Time { return now }
+		obs.hostActive = func() bool { return true }
+		obs.collectAlerts(nil)
+
+		// Held under active window.
+		if got := obs.collectAlerts([]proto.Agent{
+			{Tab: "p1", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+		}); got != nil {
+			t.Fatalf("held collectAlerts = %+v, want nil", got)
+		}
+		if _, seen := obs.seenAlerts["p1"]; seen {
+			t.Fatalf("held p1 in seenAlerts: %+v", obs.seenAlerts)
+		}
+
+		// Tab transitions to a new (state, since) tuple that is also inside the window.
+		now = base.Add(18 * time.Second)
+		if got := obs.collectAlerts([]proto.Agent{
+			{Tab: "p1", State: "error", Since: base.Add(16 * time.Second).Format(time.RFC3339)},
+		}); got != nil {
+			t.Fatalf("replacement collectAlerts = %+v, want nil", got)
+		}
+		if len(obs.pendingDismisses) != 0 {
+			t.Fatalf("pendingDismisses = %+v, want empty", obs.pendingDismisses)
+		}
+		if len(obs.emittedAlerts) != 0 {
+			t.Fatalf("emittedAlerts = %+v, want empty", obs.emittedAlerts)
+		}
+	})
+}
+
+func TestCollectAlertsHostActiveProbeCallCount(t *testing.T) {
+	t.Parallel()
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	now := base.Add(40 * time.Second)
+	calls := 0
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.now = func() time.Time { return now }
+	obs.hostActive = func() bool {
+		calls++
+		return true
+	}
+	obs.collectAlerts(nil)
+
+	// Candidate has elapsed >= alertDwellActive: probe must NOT be called.
+	got := obs.collectAlerts([]proto.Agent{
+		{Tab: "p-old", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+	})
+	if len(got) != 1 || got[0].Tab != "p-old" {
+		t.Fatalf("old candidate collectAlerts = %+v, want [p-old]", got)
+	}
+	if calls != 0 {
+		t.Fatalf("hostActive calls for old candidate = %d, want 0", calls)
+	}
+
+	// Multiple sub-window candidates on one tick: probe is called at most once.
+	got = obs.collectAlerts([]proto.Agent{
+		{Tab: "p-old", State: "blocked", Kind: "permission", Since: base.Format(time.RFC3339)},
+		{Tab: "p-sub1", State: "blocked", Kind: "permission", Since: now.Add(-15 * time.Second).Format(time.RFC3339)},
+		{Tab: "p-sub2", State: "error", Since: now.Add(-20 * time.Second).Format(time.RFC3339)},
+	})
+	if got != nil {
+		t.Fatalf("sub-window collectAlerts = %+v, want nil", got)
+	}
+	if calls > 1 {
+		t.Fatalf("hostActive calls for 2 sub-window candidates = %d, want <= 1", calls)
+	}
+	if calls != 1 {
+		t.Fatalf("hostActive calls for [10s,30s) candidates = %d, want 1", calls)
+	}
+}
+
+func TestCollectAlertsDwellHeldDoesNotConsumeBurstBudget(t *testing.T) {
+	t.Parallel()
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	now := base.Add(40 * time.Second)
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.now = func() time.Time { return now }
+	obs.hostActive = func() bool { return false }
+	obs.collectAlerts(nil)
+
+	// 3 young blocked candidates (would otherwise fill maxAlertsPerTick=3 ahead
+	// of error) + 1 ready error candidate: young ones are filtered out first so
+	// the ready error is emitted immediately.
+	snap := []proto.Agent{
+		{Tab: "blk-1", State: "blocked", Kind: "permission", Since: now.Add(-2 * time.Second).Format(time.RFC3339)},
+		{Tab: "blk-2", State: "blocked", Kind: "permission", Since: now.Add(-3 * time.Second).Format(time.RFC3339)},
+		{Tab: "blk-3", State: "blocked", Kind: "permission", Since: now.Add(-4 * time.Second).Format(time.RFC3339)},
+		{Tab: "err-ready", State: "error", Since: base.Format(time.RFC3339)},
+	}
+	got := obs.collectAlerts(snap)
+	if len(got) != 1 || got[0].Tab != "err-ready" {
+		t.Fatalf("collectAlerts = %+v, want [err-ready]", got)
+	}
+}

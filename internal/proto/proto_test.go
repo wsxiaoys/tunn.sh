@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/stun"
 )
@@ -1163,5 +1164,28 @@ func TestAgentCountsAndLiveFieldsJSON(t *testing.T) {
 	}
 	if strings.Contains(string(agentsNoCounts), "counts") {
 		t.Fatalf("nil Counts must be omitted: %s", agentsNoCounts)
+	}
+}
+
+func TestAgentSinceTime(t *testing.T) {
+	t.Parallel()
+
+	wantUTC := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	if got, ok := AgentSinceTime("2026-12-04T12:00:00Z"); !ok || !got.Equal(wantUTC) {
+		t.Fatalf("AgentSinceTime(UTC) = (%v, %v), want (%v, true)", got, ok, wantUTC)
+	}
+	if got, ok := AgentSinceTime("2026-12-04T14:00:00+02:00"); !ok || !got.Equal(wantUTC) {
+		t.Fatalf("AgentSinceTime(offset) = (%v, %v), want (%v, true)", got, ok, wantUTC)
+	}
+
+	for _, bad := range []string{
+		"",
+		"not-a-timestamp",
+		"2026-12-04 12:00:00",
+		"2026-12-04T12:00:00." + strings.Repeat("0", 50) + "Z",
+	} {
+		if got, ok := AgentSinceTime(bad); ok || !got.IsZero() {
+			t.Fatalf("AgentSinceTime(%q) = (%v, %v), want (zero, false)", bad, got, ok)
+		}
 	}
 }
