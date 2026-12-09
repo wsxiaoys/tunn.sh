@@ -99,6 +99,11 @@ class TerminalTabListView extends StatelessWidget {
               color: palette.dangerFor(brightness),
               textColor: foreground,
               message: actionError,
+              actionLabel: degraded && onReconnect != null ? 'Reconnect' : null,
+              onAction: degraded ? onReconnect : null,
+              actionKey: degraded && onReconnect != null
+                  ? terminalTabDegradedReconnectKey
+                  : null,
             ),
           )
         else if (degraded)

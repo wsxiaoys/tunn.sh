@@ -210,8 +210,8 @@ void main() {
 
         // Control channel returned null, so controller falls back to
         // deduplicated snapshot agents (2 unique tabs, active: false) and
-        // surfaces the degraded state via overlay notice — NEVER writing into
-        // the live terminal VT buffer.
+        // surfaces the degraded state via the [N] badge and tab sheet — NEVER
+        // writing into the live terminal VT buffer.
         expect(controller.isCtrlDegraded, isTrue);
         expect(controller.isUsingSnapshotTabs, isTrue);
         expect(controller.hasMuxer, isTrue);
@@ -1290,6 +1290,162 @@ void main() {
         expect(first.alive, isFalse);
         expect(session.isConnected, isTrue);
         expect(session.isCtrlDegraded, isFalse);
+      },
+    );
+
+    testWidgets(
+      'tab sheet actionError banner keeps Reconnect button accessible while ctrl is degraded',
+      (tester) async {
+        final previousWakelock = WakelockPlusPlatformInterface.instance;
+        WakelockPlusPlatformInterface.instance = _NoopWakelock();
+        addTearDown(
+          () => WakelockPlusPlatformInterface.instance = previousWakelock,
+        );
+
+        const liveState = TermState(
+          cwd: '/repo/app',
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(id: 'pane-1', title: 'claude', active: true),
+            TerminalTab(id: 'pane-2', title: 'shell'),
+          ],
+        );
+        final first = _ControllableAuxSession(state: liveState);
+        final second = _ControllableAuxSession(state: liveState);
+        var connectCount = 0;
+        final repo = CountingTerminalRepository((_) {
+          connectCount += 1;
+          return connectCount == 1 ? first : second;
+        });
+        final workspace = TerminalWorkspaceController(repo);
+        addTearDown(workspace.dispose);
+        final session = workspace.open(buildHost('workstation-a'));
+
+        final theme = ThemeController(InMemoryThemePreferences());
+        await theme.load();
+        addTearDown(theme.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: theme,
+              sftpRepository: NoNetworkSftpRepository(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        // Degrade ctrl and open the tab sheet.
+        first.state = null;
+        session.refreshState();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+        expect(session.isCtrlDegraded, isTrue);
+
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+
+        // Closing a tab while ctrl is degraded fails and replaces the degraded
+        // banner with the red actionError banner, which must still expose
+        // Reconnect so the user does not lose the recovery action.
+        await tester.tap(find.byKey(terminalTabCloseKey('pane-2')));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+
+        expect(find.byKey(terminalTabActionErrorKey), findsOneWidget);
+        expect(find.byKey(terminalTabDegradedNoticeKey), findsNothing);
+        final reconnectButton = find.byKey(terminalTabDegradedReconnectKey);
+        expect(reconnectButton, findsOneWidget);
+
+        await tester.tap(reconnectButton);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 40)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(terminalTabSelectorKey), findsNothing);
+        expect(connectCount, 2);
+        expect(session.isCtrlDegraded, isFalse);
+      },
+    );
+
+    testWidgets(
+      'degraded tab button tints empty Tabs label and light-mode badge with warning color',
+      (tester) async {
+        const emptyMuxerState = TermState(
+          cwd: '/repo/app',
+          muxer: 'herdr',
+        );
+        final aux = _ControllableAuxSession(state: emptyMuxerState);
+        final controller = TerminalSessionController(
+          host: buildHost('workstation-a'),
+          repository: ImmediateTerminalRepository(aux),
+          statePollInterval: const Duration(minutes: 5),
+        );
+        addTearDown(controller.dispose);
+
+        await controller.connect();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        aux.state = null;
+        controller.refreshState();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        expect(controller.isCtrlDegraded, isTrue);
+        expect(controller.hasMuxer, isTrue);
+        expect(controller.tabs, isEmpty);
+
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Column(
+                children: [
+                  const Spacer(),
+                  TerminalKeyboardBar(
+                    controller: controller,
+                    focusNode: focusNode,
+                    palette: AppPalette.tunn,
+                    brightness: Brightness.light,
+                    rows: defaultTerminalKeyboardRows,
+                    onOpenTabs: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final expectedWarning = AppPalette.tunn.warningFor(Brightness.light);
+        final tabsText = tester.widget<Text>(
+          find.descendant(
+            of: find.byKey(terminalTabCountButtonKey),
+            matching: find.text('Tabs'),
+          ),
+        );
+        expect(tabsText.style?.color, expectedWarning);
+
+        final tooltip = tester.widget<Tooltip>(
+          find.ancestor(
+            of: find.byKey(terminalTabCountButtonKey),
+            matching: find.byType(Tooltip),
+          ),
+        );
+        expect(tooltip.message, 'Tabs · control channel unavailable');
       },
     );
   });

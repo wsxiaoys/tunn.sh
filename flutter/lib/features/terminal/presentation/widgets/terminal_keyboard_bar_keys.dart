@@ -483,14 +483,20 @@ class TerminalKeyboardTabButton extends StatelessWidget {
             controller.isUsingSnapshotTabs || controller.isCtrlDegraded;
         final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
         final tooltipMessage = empty
-            ? 'Tabs'
+            ? degraded
+                  ? 'Tabs · control channel unavailable'
+                  : 'Tabs'
             : alert
             ? '$tabsLabel · a tab needs input'
             : degraded
-            ? '$tabsLabel · snapshot (control channel unavailable)'
+            ? controller.isUsingSnapshotTabs
+                  ? '$tabsLabel · snapshot (control channel unavailable)'
+                  : '$tabsLabel · control channel unavailable'
             : tabsLabel;
         final semanticsLabel = empty
-            ? 'Tabs'
+            ? degraded
+                  ? 'Tabs, control channel unavailable'
+                  : 'Tabs'
             : alert
             ? 'Tabs, $count open, a tab needs input'
             : degraded
