@@ -78,6 +78,7 @@ type rexHub struct {
 	sessions   []string
 	sessionMap map[string]*rexHubSession
 	blocks     map[string]*rexHubBlock
+	lastUnit   string
 }
 
 type rexHubConn struct {
@@ -659,6 +660,7 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 
 	var tabs []Tab
 	cwd := ""
+	activeUnit := firstNonEmpty(q.Unit, h.lastUnit)
 	for _, sid := range h.sessions {
 		hs, ok := h.sessionMap[sid]
 		if !ok {
@@ -720,7 +722,7 @@ func (h *rexHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 				Foreground:  b.foreground,
 				Child:       b.child,
 			}
-			active := q.Unit != "" && b.blockID == q.Unit
+			active := activeUnit != "" && b.blockID == activeUnit
 			paneCwd := rexBlockCwd(row)
 			if paneCwd == "" && b.pwd != "" {
 				paneCwd = dir(b.pwd)
@@ -870,6 +872,38 @@ func (h *rexHub) listBlockIDs(scopeSession string) []string {
 	return allIDs
 }
 
+// NoteActive remembers id as the most recently active block ID for cold-start
+// default attaches when no explicit block is requested.
+func (h *rexHub) NoteActive(id string) {
+	if id == "" {
+		return
+	}
+	h.mu.Lock()
+	h.lastUnit = id
+	h.mu.Unlock()
+}
+
+// DefaultAttachID returns the last active block ID if it is still live in the
+// target session (or any session when wantSession is empty), or "" otherwise.
+func (h *rexHub) DefaultAttachID(ctx context.Context, wantSession string) string {
+	h.mu.Lock()
+	last := h.lastUnit
+	h.mu.Unlock()
+	if last == "" {
+		return ""
+	}
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return ""
+	}
+	hc.syncEvents(ctx)
+	scopeSession := h.resolveSessionID(ctx, hc, wantSession)
+	if slices.Contains(h.listBlockIDs(scopeSession), last) {
+		return last
+	}
+	return ""
+}
+
 // NewTab creates a new unfocused terminal window via session.new_window (or a
 // new session via session.create when no session exists yet) and returns the
 // created block ID.
@@ -917,6 +951,7 @@ func (h *rexHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, 
 		_ = h.refreshSession(ctx, hc.ctrl, refreshSID, "")
 	}
 	if id := rexCreatedBlockID(raw); id != "" {
+		h.NoteActive(id)
 		return id, nil
 	}
 	return q.Unit, nil
@@ -953,6 +988,13 @@ func (h *rexHub) CloseTab(ctx context.Context, q Query, id string) (string, erro
 		return q.Unit, err
 	}
 	h.removeBlock(id)
+	h.mu.Lock()
+	if closingActive {
+		h.lastUnit = nextUnit
+	} else if h.lastUnit == id {
+		h.lastUnit = q.Unit
+	}
+	h.mu.Unlock()
 
 	if !closingActive {
 		return q.Unit, nil

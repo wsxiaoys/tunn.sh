@@ -47,6 +47,10 @@ const qaAllScenarios = <String>[
   'dual-client-same-muxer',
   'relay-server-restart',
   'tcp-rst-vs-fin-recovery',
+  'l2-rehydrate-active-tab',
+  'l2-rehydrate-missed-output',
+  'l2-rehydrate-cold-start',
+  'l2-rehydrate-grace-expired',
   'chaos',
 ];
 

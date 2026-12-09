@@ -2,9 +2,25 @@ package node
 
 import (
 	"net"
+	"os"
+	"strings"
+	"time"
 
 	"tunn.sh/internal/resume"
 )
+
+func resumeServerConfig() resume.Config {
+	cfg := resume.ServerDefaults()
+	if raw := strings.TrimSpace(os.Getenv("TUNN_RESUME_GRACE_TTL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			cfg.GraceTTL = d
+			if cfg.ReapInterval > d/4 {
+				cfg.ReapInterval = max(50*time.Millisecond, d/4)
+			}
+		}
+	}
+	return cfg
+}
 
 // enableResume wires the ET-style session-resume manager and starts its accept
 // loop. It carries inner SSH sessions — shared by the relayed StreamSSHResume
@@ -16,7 +32,7 @@ func (s *innerServer) enableResume() {
 	if s.resume != nil {
 		return
 	}
-	s.resume = resume.NewManager(resume.ServerDefaults())
+	s.resume = resume.NewManager(resumeServerConfig())
 	go s.acceptResumed(s.resume, s.serveConn)
 }
 

@@ -101,7 +101,9 @@ class TerminalSessionTransport {
 
     final generation = ++_connectionGeneration;
     final silentReconnect = reconnect.isSilentReconnect;
-    final requestedInitialTab = _ctrl.switchingTabId;
+    final explicitSwitchingTab = _ctrl.switchingTabId;
+    final requestedInitialTab =
+        explicitSwitchingTab ?? _ctrl.lastKnownActiveTabId;
     final connectStopwatch = Stopwatch()..start();
     _io.resetForConnect();
     _setStatus(
@@ -170,10 +172,12 @@ class TerminalSessionTransport {
           requestedInitialTab != null &&
           session is InitialTabAwareSession &&
           (session as InitialTabAwareSession).initialTabAccepted;
-      if (initialTabAccepted) {
-        _ctrl.armInitialTabRedraw(requestedInitialTab);
-      } else if (requestedInitialTab != null) {
-        _ctrl.onReconnectWithoutInitialTab(requestedInitialTab);
+      if (explicitSwitchingTab != null) {
+        if (initialTabAccepted) {
+          _ctrl.armInitialTabRedraw(explicitSwitchingTab);
+        } else {
+          _ctrl.onReconnectWithoutInitialTab(explicitSwitchingTab);
+        }
       }
       latencyTracker?.markSshConnectDone(
         host: host.name,

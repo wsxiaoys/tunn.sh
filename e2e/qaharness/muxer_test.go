@@ -77,9 +77,12 @@ func TestStripEnvPrefixes(t *testing.T) {
 		"HC_SCOPE=abc",
 		"HC_TERMINAL_ID=t3",
 		"HC_TERMINAL_SOCKET=/tmp/host.sock",
+		"REX_SERVER=unix:///tmp/host.sock",
+		"REX_BLOCK=block:host",
+		"REX_BIN_DIR=/usr/local/bin",
 		"HOME=/Users/dev",
 	}
-	got := stripEnvPrefixes(base, "HC_")
+	got := stripEnvPrefixes(base, "HC_", "REX_")
 	if len(got) != 2 || got[0] != "PATH=/usr/bin" || got[1] != "HOME=/Users/dev" {
 		t.Fatalf("stripEnvPrefixes = %v, want [PATH=/usr/bin HOME=/Users/dev]", got)
 	}

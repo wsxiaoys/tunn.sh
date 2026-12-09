@@ -240,9 +240,25 @@ func (rexMuxer) Source(ctx context.Context, q Query, id string) (ProtoStream, er
 	if err != nil {
 		return nil, err
 	}
+	hub := rexHubFor(sock)
 	wantBlock := firstNonEmpty(id, q.Unit, envLookup("REX_BLOCK"))
 	wantSession := rexSessionFlag(q.Shell)
-	return openRexTarget(ctx, sock, wantSession, wantBlock)
+	usedDefault := false
+	if wantBlock == "" {
+		if def := hub.DefaultAttachID(ctx, wantSession); def != "" {
+			wantBlock = def
+			usedDefault = true
+		}
+	}
+	stream, err := openRexTarget(ctx, sock, wantSession, wantBlock)
+	if err != nil && usedDefault {
+		stream, err = openRexTarget(ctx, sock, wantSession, "")
+	}
+	if err != nil {
+		return nil, err
+	}
+	hub.NoteActive(stream.blockID)
+	return stream, nil
 }
 
 // rexSessionFlag extracts a target session from a --shell command line
@@ -273,6 +289,11 @@ func rexSessionFlag(shell string) string {
 // session simply remembers the client's picked block ID (and session.tabAction
 // retargets any active protoSource stream to it).
 func (rexMuxer) SelectTab(_ context.Context, _ Query, id string) (string, error) {
+	if id != "" {
+		if sock, err := rexSocketPath(); err == nil {
+			rexHubFor(sock).NoteActive(id)
+		}
+	}
 	return id, nil
 }
 

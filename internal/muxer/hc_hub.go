@@ -278,9 +278,10 @@ type hcHub struct {
 	sockPath string
 	hubConnSlot[hcHubConn]
 
-	seq   uint64
-	order []string
-	terms map[string]*hcTerminal
+	seq      uint64
+	order    []string
+	terms    map[string]*hcTerminal
+	lastUnit string
 }
 
 type hcHubConn struct {
@@ -717,12 +718,13 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 
 	var tabs []Tab
 	cwd := ""
+	activeUnit := firstNonEmpty(q.Unit, h.lastUnit)
 	for _, addr := range h.order {
 		t := h.terms[addr]
 		if !hcTerminalLive(t) {
 			continue
 		}
-		active := q.Unit != "" && t.Address == q.Unit
+		active := activeUnit != "" && t.Address == activeUnit
 		paneCwd := hcTerminalCwd(t)
 		status, statusTitle, statusApp := hcTerminalStatusDetails(t)
 		labelIn := hcTerminalLabelInput(t, statusTitle, statusApp)
@@ -742,6 +744,39 @@ func (h *hcHub) Tabs(ctx context.Context, q Query) ([]Tab, string, error) {
 		return nil, "", nil
 	}
 	return tabs, cwd, nil
+}
+
+// NoteActive remembers id as the most recently active terminal address for
+// cold-start default attaches when no explicit unit is requested.
+func (h *hcHub) NoteActive(id string) {
+	if id == "" {
+		return
+	}
+	h.mu.Lock()
+	h.lastUnit = id
+	h.mu.Unlock()
+}
+
+// DefaultAttachID returns the last active terminal address if it is still live
+// in the hub cache, falling back to the first live terminal address (or "").
+func (h *hcHub) DefaultAttachID(ctx context.Context) (string, error) {
+	hc, err := h.ensureConnected(ctx)
+	if err != nil {
+		return "", err
+	}
+	hc.syncEvents(ctx)
+
+	h.mu.Lock()
+	ids := h.liveIDsLocked()
+	last := h.lastUnit
+	h.mu.Unlock()
+	if last != "" && slices.Contains(ids, last) {
+		return last, nil
+	}
+	if len(ids) > 0 {
+		return ids[0], nil
+	}
+	return "", nil
 }
 
 // FirstLiveID returns the first live terminal address from the hub cache.
@@ -793,6 +828,7 @@ func (h *hcHub) NewTab(ctx context.Context, q Query, opts NewTabOpts) (string, e
 		}
 		h.mu.Lock()
 		h.upsertTerminalLocked(&created)
+		h.lastUnit = created.Address
 		h.mu.Unlock()
 		return created.Address, nil
 	}
@@ -830,6 +866,11 @@ func (h *hcHub) CloseTab(ctx context.Context, q Query, id string) (string, error
 		t.Foreground = nil
 		t.Status = nil
 		t.Records = nil
+	}
+	if closingActive {
+		h.lastUnit = nextUnit
+	} else if h.lastUnit == id {
+		h.lastUnit = q.Unit
 	}
 	h.mu.Unlock()
 
@@ -870,6 +911,7 @@ func (h *hcHub) EnsureAttachUnit(ctx context.Context, _ Query) error {
 		}
 		h.mu.Lock()
 		h.upsertTerminalLocked(&created)
+		h.lastUnit = created.Address
 		h.mu.Unlock()
 	}
 	return nil

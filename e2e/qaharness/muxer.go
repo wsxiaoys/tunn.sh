@@ -329,7 +329,10 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 	homeDir := filepath.Join(sockDir, "home")
 	_ = os.MkdirAll(homeDir, 0o700)
 
-	rexEnv := mergeEnv(os.Environ(), []string{
+	// Strip host REX_* variables (e.g. REX_SERVER, REX_BLOCK, REX_BIN_DIR) so
+	// running `make qa` from inside a host rex terminal never leaks the host
+	// session/block into the isolated server or node daemon.
+	rexEnv := mergeEnv(stripEnvPrefixes(os.Environ(), "REX_"), []string{
 		"HOME=" + homeDir,
 		"REX_SERVER=unix://" + sockPath,
 		"PATH=" + filepath.Dir(rexBin) + ":" + os.Getenv("PATH"),
@@ -360,6 +363,7 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 			"REX_SERVER=unix://" + sockPath,
 			"HOME=" + homeDir,
 		},
+		StripEnvPrefixes: []string{"REX_"},
 		postRun: func() []string {
 			var lines []string
 			lsCmd := exec.Command(rexBin, "ls", "--json")
