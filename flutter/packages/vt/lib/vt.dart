@@ -20,7 +20,10 @@ export 'package:ghostty_dart/ghostty_dart.dart'
         PointSpace,
         RenderCursor,
         RenderDirtyState,
+        RgbColor,
         SelectionOrder,
+        TerminalMode,
+        TerminalScreen,
         UnderlineStyle,
         ViewportScroll,
         ViewportScrollbar,
@@ -29,11 +32,14 @@ export 'package:ghostty_dart/ghostty_dart.dart'
         VtKeyEvent,
         VtSelection,
         VtTerminal,
+        VtTerminalEffects,
+        VtTerminalGrid,
         VtTerminalSelection;
 
 export 'src/image_layer.dart' show TerminalImageLayer, VtImagePixelResolver;
 export 'src/input.dart' show VtKeyEventMapper, VtKeyboard;
 export 'src/paragraph_cache.dart' show ParagraphCache;
+export 'src/resize_hold_controller.dart' show TerminalResizeHoldController;
 export 'src/terminal_painter.dart' show TerminalPainter;
 export 'src/terminal_text_style.dart' show TerminalStyle;
 export 'src/terminal_theme.dart' show TerminalTheme;

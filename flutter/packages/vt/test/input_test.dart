@@ -4,7 +4,6 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:ghostty_dart/ghostty_dart.dart';
 import 'package:vt/vt.dart';
 
 Uint8List _bytes(String s) => Uint8List.fromList(utf8.encode(s));

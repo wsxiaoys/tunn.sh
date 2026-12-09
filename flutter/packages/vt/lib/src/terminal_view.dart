@@ -1,4 +1,6 @@
+import 'dart:async' show Timer;
 import 'dart:math' as math;
+import 'dart:ui' show Picture, PictureRecorder;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
@@ -7,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'package:ghostty_dart/ghostty_dart.dart';
 import 'package:vt/src/image_layer.dart';
 import 'package:vt/src/input.dart';
+import 'package:vt/src/resize_hold_controller.dart';
 import 'package:vt/src/terminal_painter.dart';
 import 'package:vt/src/terminal_text_style.dart';
 import 'package:vt/src/terminal_theme.dart';
@@ -137,14 +140,17 @@ class VtTerminalView extends StatefulWidget {
     this.autofocus = false,
     this.readOnly = false,
     this.autoResize = true,
+    this.lockMainBufferHeight = false,
     this.alwaysShowCursor = false,
     this.mouseCursor = SystemMouseCursors.text,
     this.scrollController,
     this.scrollPhysics,
     this.scrollToBottomSignal,
     this.repaint,
+    this.resizeHoldController,
     this.optionAsAlt = OptionAsAlt.none,
     this.selectionMode = VtSelectionMode.line,
+    this.onResize,
     this.onInput,
     this.onKeyEvent,
     this.onTapTerminal,
@@ -193,6 +199,13 @@ class VtTerminalView extends StatefulWidget {
   /// cell grid.
   final bool autoResize;
 
+  /// When true, height-only viewport shrinks while on the main buffer (such as
+  /// mobile soft keyboard pop-ups or expanding compose bars) clip/scroll the
+  /// viewport locally without shrinking [VtTerminal.rows] or emitting a
+  /// transient [onResize]. Width changes, height growth, and alternate-screen
+  /// buffers still resize immediately. `false` by default.
+  final bool lockMainBufferHeight;
+
   /// When true, the cursor is painted as focused even while unfocused.
   final bool alwaysShowCursor;
 
@@ -213,6 +226,10 @@ class VtTerminalView extends StatefulWidget {
   /// the widget pulls a fresh [VtFrame] and repaints.
   final Listenable? repaint;
 
+  /// Optional transport-agnostic handle that coordinates remote PTY resize
+  /// dispatch and immediate hold release with the terminal viewport.
+  final TerminalResizeHoldController? resizeHoldController;
+
   /// macOS/iOS Option-as-Alt policy forwarded to [VtKeyboard] and
   /// [VtKeyEventMapper].
   final OptionAsAlt optionAsAlt;
@@ -220,6 +237,12 @@ class VtTerminalView extends StatefulWidget {
   /// Initial selection mode ([VtSelectionMode.line] or
   /// [VtSelectionMode.block]).
   final VtSelectionMode selectionMode;
+
+  /// Invoked whenever the widget resizes the terminal or the effective
+  /// physical pixel dimensions change (e.g. a `devicePixelRatio` change),
+  /// carrying the grid dimensions and whole-window physical pixel dimensions.
+  final void Function(int columns, int rows, int pixelWidth, int pixelHeight)?
+  onResize;
 
   /// Called with encoded terminal bytes whenever a key event produces output.
   final ValueChanged<Uint8List>? onInput;
@@ -272,6 +295,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
   bool _syncingScrollOffset = false;
   bool _selectionClearedByTapDown = false;
   bool _longPressActive = false;
+  bool _renderHoldActive = false;
+  void Function(bool held)? _previousOnRenderHold;
+  void Function(bool held)? _installedOnRenderHold;
 
   _VtViewportRenderBox? get _renderBox =>
       _viewportKey.currentContext?.findRenderObject() as _VtViewportRenderBox?;
@@ -282,6 +308,10 @@ class VtTerminalViewState extends State<VtTerminalView> {
   /// Whether the viewport is currently pinned to follow new output at the
   /// bottom.
   bool get isStickingToBottom => _stickToBottom;
+
+  /// Whether the viewport is currently presenting a retained pre-resize frame
+  /// while waiting for the remote application's redraw to settle.
+  bool get isHoldingResizeFrame => _renderBox?.isHoldingResizeFrame ?? false;
 
   /// Current active selection in the terminal engine, or `null` if none.
   VtSelection? get selection => widget.terminal.selection;
@@ -319,6 +349,35 @@ class VtTerminalViewState extends State<VtTerminalView> {
 
     widget.scrollToBottomSignal?.addListener(_handleScrollToBottomSignal);
     widget.repaint?.addListener(refresh);
+    _attachRenderHoldCallback(widget.terminal);
+  }
+
+  void _attachRenderHoldCallback(VtTerminal terminal) {
+    if (terminal.isDisposed) return;
+    _renderHoldActive = terminal.isModeEnabled(TerminalMode.synchronizedOutput);
+    final previous = terminal.onRenderHold;
+    _previousOnRenderHold = previous;
+    void handler(bool held) {
+      _renderHoldActive = held;
+      _renderBox?.setSynchronizedOutputActive(held);
+      previous?.call(held);
+    }
+
+    _installedOnRenderHold = handler;
+    terminal.onRenderHold = handler;
+  }
+
+  void _detachRenderHoldCallback(VtTerminal terminal) {
+    final installed = _installedOnRenderHold;
+    final previous = _previousOnRenderHold;
+    _installedOnRenderHold = null;
+    _previousOnRenderHold = null;
+    _renderHoldActive = false;
+    if (installed != null && !terminal.isDisposed) {
+      if (identical(terminal.onRenderHold, installed)) {
+        terminal.onRenderHold = previous;
+      }
+    }
   }
 
   @override
@@ -367,6 +426,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
 
     if (terminalChanged) {
+      _detachRenderHoldCallback(oldWidget.terminal);
+      _attachRenderHoldCallback(widget.terminal);
+      _stickToBottom = true;
       _selectionGesture.dispose();
       _selectionGesture = SelectionGesture(
         widget.terminal,
@@ -385,7 +447,16 @@ class VtTerminalViewState extends State<VtTerminalView> {
       );
     } else {
       _painter.theme = widget.theme;
-      _painter.textStyle = widget.textStyle;
+      if (oldWidget.textStyle != widget.textStyle) {
+        final box = _renderBox;
+        if (box != null) {
+          box.handleTextMetricsChange(() {
+            _painter.textStyle = widget.textStyle;
+          });
+        } else {
+          _painter.textStyle = widget.textStyle;
+        }
+      }
     }
 
     if (oldWidget.selectionMode != widget.selectionMode) {
@@ -398,6 +469,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
   @override
   void dispose() {
     _hideSelectionToolbar();
+    _detachRenderHoldCallback(widget.terminal);
     widget.scrollToBottomSignal?.removeListener(_handleScrollToBottomSignal);
     widget.repaint?.removeListener(refresh);
     _focusNode.removeListener(_handleFocusChanged);
@@ -430,15 +502,27 @@ class VtTerminalViewState extends State<VtTerminalView> {
         _frame,
         stickToBottom: _stickToBottom,
         markLayout: true,
+        fromTerminalOutput: true,
       );
     } else {
       setState(() {});
     }
   }
 
+  /// Signals that the remote PTY resize has been dispatched over the transport.
+  void notifyRemoteResizeSent() {
+    _renderBox?.notifyRemoteResizeSent();
+  }
+
+  /// Immediately releases any active resize presentation hold.
+  void releaseResizeHold() {
+    _renderBox?.releaseResizeHold();
+  }
+
   /// Jumps to the bottom of the scrollback buffer and re-arms follow-bottom so
   /// subsequent output tracks the bottom even when already at the bottom.
   void scrollToBottom() {
+    _renderBox?.releaseResizeHold();
     _stickToBottom = true;
     _viewport.scrollToBottom();
     _frame = _viewport.update();
@@ -456,6 +540,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
       }
     }
     _stickToBottom = true;
+    box?.stickToBottom = true;
   }
 
   /// Updates the active selection mode ([VtSelectionMode.line] or
@@ -751,6 +836,7 @@ class VtTerminalViewState extends State<VtTerminalView> {
       return KeyEventResult.ignored;
     }
 
+    releaseResizeHold();
     scrollToBottom();
     widget.onInput?.call(bytes);
     return KeyEventResult.handled;
@@ -761,28 +847,41 @@ class VtTerminalViewState extends State<VtTerminalView> {
     final atBottom = metrics.pixels >= metrics.maxScrollExtent - _bottomEpsilon;
 
     if (notification is UserScrollNotification) {
+      if (notification.direction != ScrollDirection.idle) {
+        _renderBox?.releaseResizeHold();
+      }
       if (notification.direction == ScrollDirection.forward) {
         _stickToBottom = false;
       } else if (notification.direction == ScrollDirection.reverse &&
           atBottom) {
         _stickToBottom = true;
       }
+      _renderBox?.stickToBottom = _stickToBottom;
       return false;
     }
 
     if (notification is ScrollUpdateNotification) {
       final delta = notification.scrollDelta ?? 0.0;
+      final isBallistic =
+          notification.dragDetails == null &&
+          (_scrollableKey.currentState?.position.isScrollingNotifier.value ??
+              false);
+      if (!isBallistic && delta != 0) {
+        _renderBox?.releaseResizeHold();
+      }
       if (atBottom && delta >= 0) {
         _stickToBottom = true;
-      } else if (delta < 0) {
+      } else if (delta < 0 && !isBallistic) {
         _stickToBottom = false;
       }
+      _renderBox?.stickToBottom = _stickToBottom;
       return false;
     }
 
     if (notification is ScrollEndNotification) {
       if (atBottom) {
         _stickToBottom = true;
+        _renderBox?.stickToBottom = true;
       }
       return false;
     }
@@ -820,6 +919,8 @@ class VtTerminalViewState extends State<VtTerminalView> {
     int rows,
     int cellWidthPx,
     int cellHeightPx,
+    int pixelWidth,
+    int pixelHeight,
   ) {
     widget.terminal.resize(
       cols,
@@ -829,6 +930,21 @@ class VtTerminalViewState extends State<VtTerminalView> {
     );
     _frame = _viewport.update();
     _renderBox?.frame = _frame;
+    widget.onResize?.call(cols, rows, pixelWidth, pixelHeight);
+  }
+
+  void _handleHoldReleased(bool stickToBottom) {
+    _stickToBottom = stickToBottom;
+    if (!mounted) return;
+    if (stickToBottom) {
+      if (!_viewport.scrollbar.isAtBottom) {
+        _viewport.scrollToBottom();
+      }
+      _frame = _viewport.update();
+      _renderBox?.frame = _frame;
+    } else if (_scrollController.hasClients) {
+      _handleViewportScrollPixels(_scrollController.offset);
+    }
   }
 
   Rect? _globalSelectionRect() {
@@ -903,7 +1019,20 @@ class VtTerminalViewState extends State<VtTerminalView> {
         widget.textScaler ??
         MediaQuery.maybeTextScalerOf(context) ??
         TextScaler.noScaling;
-    _painter.textScaler = textScaler;
+    if (_painter.textScaler != textScaler) {
+      final box = _renderBox;
+      if (box != null) {
+        box.handleTextMetricsChange(() {
+          _painter.textScaler = textScaler;
+        });
+      } else {
+        _painter.textScaler = textScaler;
+      }
+    }
+
+    final devicePixelRatio =
+        MediaQuery.maybeDevicePixelRatioOf(context) ??
+        View.of(context).devicePixelRatio;
 
     Widget child = NotificationListener<ScrollNotification>(
       onNotification: _handleScrollNotification,
@@ -914,15 +1043,22 @@ class VtTerminalViewState extends State<VtTerminalView> {
         viewportBuilder: (context, offset) {
           return _VtViewportRenderWidget(
             key: _viewportKey,
+            terminal: widget.terminal,
             painter: _painter,
             frame: _frame,
             offset: offset,
             hasFocus: _effectiveHasFocus,
             autoResize: widget.autoResize,
+            lockMainBufferHeight: widget.lockMainBufferHeight,
+            devicePixelRatio: devicePixelRatio,
             stickToBottom: _stickToBottom,
+            hasOnResize: widget.onResize != null,
+            synchronizedOutputActive: _renderHoldActive,
+            resizeHoldController: widget.resizeHoldController,
             scrollbarProvider: _readScrollbar,
             onScrollPixelsChanged: _handleViewportScrollPixels,
-            onResize: _handleViewportResize,
+            onViewportResize: _handleViewportResize,
+            onHoldReleased: _handleHoldReleased,
           );
         },
       ),
@@ -1001,43 +1137,73 @@ String _decodePercentEncodedPath(String path) {
       .join('/');
 }
 
+enum _ResizeHoldPhase { idle, awaitingSend, awaitingRemoteRedraw }
+
 class _VtViewportRenderWidget extends LeafRenderObjectWidget {
   const _VtViewportRenderWidget({
     super.key,
+    required this.terminal,
     required this.painter,
     required this.frame,
     required this.offset,
     required this.hasFocus,
     required this.autoResize,
+    required this.lockMainBufferHeight,
+    required this.devicePixelRatio,
     required this.stickToBottom,
+    required this.hasOnResize,
+    required this.synchronizedOutputActive,
+    required this.resizeHoldController,
     required this.scrollbarProvider,
     required this.onScrollPixelsChanged,
-    required this.onResize,
+    required this.onViewportResize,
+    required this.onHoldReleased,
   });
 
+  final VtTerminal terminal;
   final TerminalPainter painter;
   final VtFrame frame;
   final ViewportOffset offset;
   final bool hasFocus;
   final bool autoResize;
+  final bool lockMainBufferHeight;
+  final double devicePixelRatio;
   final bool stickToBottom;
+  final bool hasOnResize;
+  final bool synchronizedOutputActive;
+  final TerminalResizeHoldController? resizeHoldController;
   final ViewportScrollbar Function() scrollbarProvider;
   final ValueChanged<double> onScrollPixelsChanged;
-  final void Function(int cols, int rows, int cellWidthPx, int cellHeightPx)
-  onResize;
+  final void Function(
+    int cols,
+    int rows,
+    int cellWidthPx,
+    int cellHeightPx,
+    int pixelWidth,
+    int pixelHeight,
+  )
+  onViewportResize;
+  final ValueChanged<bool> onHoldReleased;
 
   @override
   _VtViewportRenderBox createRenderObject(BuildContext context) {
     return _VtViewportRenderBox(
+      terminal: terminal,
       painter: painter,
       frame: frame,
       offset: offset,
       hasFocus: hasFocus,
       autoResize: autoResize,
+      lockMainBufferHeight: lockMainBufferHeight,
+      devicePixelRatio: devicePixelRatio,
       stickToBottom: stickToBottom,
+      hasOnResize: hasOnResize,
+      synchronizedOutputActive: synchronizedOutputActive,
+      resizeHoldController: resizeHoldController,
       scrollbarProvider: scrollbarProvider,
       onScrollPixelsChanged: onScrollPixelsChanged,
-      onResize: onResize,
+      onViewportResize: onViewportResize,
+      onHoldReleased: onHoldReleased,
     );
   }
 
@@ -1047,30 +1213,62 @@ class _VtViewportRenderWidget extends LeafRenderObjectWidget {
     _VtViewportRenderBox renderObject,
   ) {
     renderObject
+      ..terminal = terminal
       ..painter = painter
       ..frame = frame
       ..offset = offset
       ..hasFocus = hasFocus
       ..autoResize = autoResize
+      ..lockMainBufferHeight = lockMainBufferHeight
+      ..devicePixelRatio = devicePixelRatio
       ..stickToBottom = stickToBottom
+      ..hasOnResize = hasOnResize
+      ..setSynchronizedOutputActive(synchronizedOutputActive)
+      ..resizeHoldController = resizeHoldController
       ..scrollbarProvider = scrollbarProvider
       ..onScrollPixelsChanged = onScrollPixelsChanged
-      ..onResize = onResize;
+      ..onViewportResize = onViewportResize
+      ..onHoldReleased = onHoldReleased;
   }
 }
 
 class _VtViewportRenderBox extends RenderBox {
   _VtViewportRenderBox({
+    required this._terminal,
     required this._painter,
     required this._frame,
     required this._offset,
     required this._hasFocus,
     required this._autoResize,
+    required this._lockMainBufferHeight,
+    required this._devicePixelRatio,
     required this._stickToBottom,
+    required this._hasOnResize,
+    required this._synchronizedOutputActive,
+    required this._resizeHoldController,
     required this.scrollbarProvider,
     required this.onScrollPixelsChanged,
-    required this.onResize,
+    required this.onViewportResize,
+    required this.onHoldReleased,
   }) : _lastCellSize = _painter.cellSize;
+
+  static const _bottomEpsilon = 0.5;
+  static const _awaitingSendCap = Duration(milliseconds: 500);
+  static const _initialQuietTimeout = Duration(milliseconds: 280);
+  static const _healthySettleGap = Duration(milliseconds: 60);
+  static const _degradedSettleGap = Duration(milliseconds: 240);
+  static const _hardCapTimeout = Duration(milliseconds: 1000);
+
+  VtTerminal _terminal;
+  set terminal(VtTerminal value) {
+    if (identical(_terminal, value)) return;
+    _clearResizeHoldState();
+    _terminal = value;
+    _stickToBottom = true;
+    _viewportSize = null;
+    _lastEmittedResize = null;
+    markNeedsLayout();
+  }
 
   TerminalPainter _painter;
   Size _lastCellSize;
@@ -1125,24 +1323,331 @@ class _VtViewportRenderBox extends RenderBox {
     markNeedsLayout();
   }
 
+  bool _lockMainBufferHeight;
+  set lockMainBufferHeight(bool value) {
+    if (_lockMainBufferHeight == value) return;
+    _lockMainBufferHeight = value;
+    markNeedsLayout();
+  }
+
+  double _devicePixelRatio;
+  set devicePixelRatio(double value) {
+    if (_devicePixelRatio == value) return;
+    _devicePixelRatio = value;
+    markNeedsLayout();
+  }
+
   bool _stickToBottom;
   set stickToBottom(bool value) {
     if (_stickToBottom == value) return;
     _stickToBottom = value;
-    markNeedsLayout();
+    if (_stickToBottom) {
+      markNeedsLayout();
+    }
+  }
+
+  bool _hasOnResize;
+  set hasOnResize(bool value) {
+    _hasOnResize = value;
+  }
+
+  bool _synchronizedOutputActive;
+  void setSynchronizedOutputActive(bool held) {
+    if (_synchronizedOutputActive == held) return;
+    _synchronizedOutputActive = held;
+    if (_resizeHoldPhase == _ResizeHoldPhase.awaitingRemoteRedraw) {
+      if (held) {
+        _armHoldQuietTimer(_degradedSettleGap);
+      } else if (_holdQuietTimer == null) {
+        _armHoldQuietTimer(
+          _isViewportDegraded() ? _degradedSettleGap : _healthySettleGap,
+        );
+      }
+    }
+  }
+
+  TerminalResizeHoldController? _resizeHoldController;
+  set resizeHoldController(TerminalResizeHoldController? value) {
+    if (identical(value, _resizeHoldController)) return;
+    _resizeHoldController?.detach(this);
+    _resizeHoldController = value;
+    if (attached) {
+      _attachResizeHoldController();
+    }
   }
 
   ViewportScrollbar Function() scrollbarProvider;
   ValueChanged<double> onScrollPixelsChanged;
-  void Function(int cols, int rows, int cellWidthPx, int cellHeightPx) onResize;
+  void Function(
+    int cols,
+    int rows,
+    int cellWidthPx,
+    int cellHeightPx,
+    int pixelWidth,
+    int pixelHeight,
+  )
+  onViewportResize;
+  ValueChanged<bool> onHoldReleased;
+
+  ({int cols, int rows})? _viewportSize;
+  (int, int, int, int)? _lastEmittedResize;
+
+  _ResizeHoldPhase _resizeHoldPhase = _ResizeHoldPhase.idle;
+  Picture? _heldPicture;
+  int _preResizeNonBlankRows = 0;
+  bool _stickToBottomBeforeHold = true;
+  bool _inPerformLayout = false;
+  Timer? _holdFallbackTimer;
+  Timer? _holdHardCapTimer;
+  Timer? _holdQuietTimer;
+
+  bool get _hasResizeObserver => _hasOnResize || _resizeHoldController != null;
+
+  bool get _isHoldingResize => _resizeHoldPhase != _ResizeHoldPhase.idle;
+
+  bool get isHoldingResizeFrame => _heldPicture != null;
+
+  bool get _isUsingAltBuffer =>
+      !_terminal.isDisposed &&
+      _terminal.activeScreen == TerminalScreen.alternate;
+
+  bool get _isSynchronizedOutputActive =>
+      _synchronizedOutputActive ||
+      (!_terminal.isDisposed &&
+          _terminal.isModeEnabled(TerminalMode.synchronizedOutput));
+
+  void _attachResizeHoldController() {
+    _resizeHoldController?.attach(
+      this,
+      onRemoteResizeSent: notifyRemoteResizeSent,
+      onRelease: releaseResizeHold,
+    );
+  }
+
+  void notifyRemoteResizeSent() {
+    if (!_isHoldingResize) {
+      return;
+    }
+    _holdFallbackTimer?.cancel();
+    _holdFallbackTimer = null;
+    _resizeHoldPhase = _ResizeHoldPhase.awaitingRemoteRedraw;
+    _armHoldHardCapTimer();
+    _armHoldQuietTimer(_initialQuietTimeout);
+  }
+
+  void releaseResizeHold() {
+    if (_resizeHoldPhase == _ResizeHoldPhase.idle && _heldPicture == null) {
+      return;
+    }
+    final restoreBottom = _stickToBottomBeforeHold;
+    _clearResizeHoldState();
+    final bar = scrollbarProvider();
+    final rawMaxExtent = _computeMaxScrollExtent(bar, _painter.cellSize.height);
+    final nextStickToBottom =
+        restoreBottom || (hasSize && rawMaxExtent <= _bottomEpsilon);
+    _stickToBottom = nextStickToBottom;
+    onHoldReleased(nextStickToBottom);
+    if (attached && !_inPerformLayout) {
+      markNeedsLayout();
+      markNeedsPaint();
+    }
+  }
+
+  void _enterAwaitingSendHold({
+    required Picture picture,
+    required int preResizeNonBlankRows,
+  }) {
+    _heldPicture?.dispose();
+    _heldPicture = picture;
+    _preResizeNonBlankRows = preResizeNonBlankRows;
+    _stickToBottomBeforeHold = _stickToBottom;
+    _resizeHoldPhase = _ResizeHoldPhase.awaitingSend;
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = null;
+    _armHoldFallbackTimer();
+  }
+
+  void _extendAwaitingSendHold() {
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = null;
+    _resizeHoldPhase = _ResizeHoldPhase.awaitingSend;
+    _armHoldFallbackTimer();
+  }
+
+  void _armHoldFallbackTimer() {
+    _holdFallbackTimer?.cancel();
+    _holdFallbackTimer = Timer(_awaitingSendCap, releaseResizeHold);
+  }
+
+  void _armHoldHardCapTimer() {
+    _holdHardCapTimer?.cancel();
+    _holdHardCapTimer = Timer(_hardCapTimeout, releaseResizeHold);
+  }
+
+  void _armHoldQuietTimer(Duration delay) {
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = Timer(delay, _onHoldQuietTimerFired);
+  }
+
+  void _onHoldQuietTimerFired() {
+    _holdQuietTimer = null;
+    if (_resizeHoldPhase != _ResizeHoldPhase.awaitingRemoteRedraw) {
+      return;
+    }
+    if (_isSynchronizedOutputActive) {
+      _armHoldQuietTimer(_degradedSettleGap);
+      return;
+    }
+    releaseResizeHold();
+  }
+
+  void _cancelResizeHoldTimers() {
+    _holdFallbackTimer?.cancel();
+    _holdFallbackTimer = null;
+    _holdHardCapTimer?.cancel();
+    _holdHardCapTimer = null;
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = null;
+  }
+
+  void _clearResizeHoldState() {
+    _cancelResizeHoldTimers();
+    _heldPicture?.dispose();
+    _heldPicture = null;
+    _resizeHoldPhase = _ResizeHoldPhase.idle;
+    _preResizeNonBlankRows = 0;
+  }
+
+  bool _wouldGridChangeForSize(
+    Size targetSize, {
+    bool ignoreLockHeight = false,
+  }) {
+    final cell = _painter.cellSize;
+    if (cell.width <= 0 ||
+        cell.height <= 0 ||
+        targetSize.width <= 0 ||
+        targetSize.height <= 0) {
+      return false;
+    }
+    final rawCols = math.max(1, (targetSize.width / cell.width).floor());
+    final rawRows = math.max(1, (targetSize.height / cell.height).floor());
+    final current = ignoreLockHeight ? null : _viewportSize;
+    final effectiveRows =
+        (_lockMainBufferHeight &&
+            !_isUsingAltBuffer &&
+            current != null &&
+            rawCols == current.cols)
+        ? math.max(rawRows, current.rows)
+        : rawRows;
+    return rawCols != _terminal.cols || effectiveRows != _terminal.rows;
+  }
+
+  void handleTextMetricsChange(VoidCallback mutate) {
+    final oldCellSize = _painter.cellSize;
+    Picture? candidatePicture;
+    var candidateNonBlank = 0;
+    final canBeginHold =
+        _resizeHoldPhase == _ResizeHoldPhase.idle &&
+        _autoResize &&
+        hasSize &&
+        _viewportSize != null &&
+        _hasResizeObserver;
+    if (canBeginHold) {
+      candidateNonBlank = _countVisibleNonBlankRows();
+      if (candidateNonBlank > 0) {
+        candidatePicture = _captureHeldPicture();
+      }
+    }
+
+    mutate();
+    final newCellSize = _painter.cellSize;
+    _lastCellSize = newCellSize;
+    if (newCellSize == oldCellSize) {
+      candidatePicture?.dispose();
+      return;
+    }
+
+    if (candidatePicture != null) {
+      if (_wouldGridChangeForSize(size, ignoreLockHeight: true)) {
+        _enterAwaitingSendHold(
+          picture: candidatePicture,
+          preResizeNonBlankRows: candidateNonBlank,
+        );
+      } else {
+        candidatePicture.dispose();
+      }
+    } else if (_isHoldingResize &&
+        _wouldGridChangeForSize(size, ignoreLockHeight: true)) {
+      _extendAwaitingSendHold();
+    }
+
+    _viewportSize = null;
+    markNeedsLayout();
+  }
+
+  Picture? _captureHeldPicture() {
+    if (!hasSize || size.isEmpty) {
+      return null;
+    }
+    final recorder = PictureRecorder();
+    final canvas = Canvas(recorder, Offset.zero & size);
+    _painter.paint(
+      canvas,
+      _frame,
+      hasFocus: _hasFocus,
+      paintAll: true,
+    );
+    return recorder.endRecording();
+  }
+
+  bool _isViewportDegraded() {
+    if (_isSynchronizedOutputActive) {
+      return true;
+    }
+    if (!_terminal.isDisposed &&
+        !_terminal.isModeEnabled(TerminalMode.cursorVisible)) {
+      return true;
+    }
+    final minHealthyRows = math.min(
+      _preResizeNonBlankRows,
+      math.max(2, _preResizeNonBlankRows ~/ 2),
+    );
+    return _countVisibleNonBlankRows() < minHealthyRows;
+  }
+
+  int _countVisibleNonBlankRows() {
+    var count = 0;
+    for (final row in _frame.viewportRows) {
+      if (_rowHasVisibleContent(row)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  bool _rowHasVisibleContent(VtFrameRow row) {
+    for (final cell in row.cells) {
+      if (cell.isNotEmpty && cell != ' ' && cell != '\x00') {
+        return true;
+      }
+    }
+    return false;
+  }
 
   void updateFrame(
     VtFrame newFrame, {
     required bool stickToBottom,
     required bool markLayout,
+    bool fromTerminalOutput = false,
   }) {
     _frame = newFrame;
     _stickToBottom = stickToBottom;
+    if (fromTerminalOutput &&
+        _resizeHoldPhase == _ResizeHoldPhase.awaitingRemoteRedraw) {
+      _armHoldQuietTimer(
+        _isViewportDegraded() ? _degradedSettleGap : _healthySettleGap,
+      );
+    }
     if (markLayout) {
       markNeedsLayout();
     }
@@ -1152,13 +1657,23 @@ class _VtViewportRenderBox extends RenderBox {
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
+    _attachResizeHoldController();
     _offset.addListener(_handleOffsetChanged);
   }
 
   @override
   void detach() {
+    _clearResizeHoldState();
+    _resizeHoldController?.detach(this);
     _offset.removeListener(_handleOffsetChanged);
     super.detach();
+  }
+
+  @override
+  void dispose() {
+    _clearResizeHoldState();
+    _resizeHoldController?.detach(this);
+    super.dispose();
   }
 
   void _handleOffsetChanged() {
@@ -1166,41 +1681,161 @@ class _VtViewportRenderBox extends RenderBox {
   }
 
   @override
-  bool get sizedByParent => true;
-
-  @override
-  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
-
-  @override
   void performLayout() {
+    _inPerformLayout = true;
+    try {
+      _performLayoutBody();
+    } finally {
+      _inPerformLayout = false;
+    }
+  }
+
+  void _performLayoutBody() {
+    final nextSize = constraints.biggest;
     final cell = _painter.cellSize;
     _lastCellSize = cell;
+
     if (_autoResize &&
-        cell.width > 0 &&
-        cell.height > 0 &&
-        size.width > 0 &&
-        size.height > 0) {
-      final newCols = math.max(1, (size.width / cell.width).floor());
-      final newRows = math.max(1, (size.height / cell.height).floor());
-      if (newCols != _frame.cols || newRows != _frame.rows) {
-        onResize(
-          newCols,
-          newRows,
-          math.max(1, cell.width.round()),
-          math.max(1, cell.height.round()),
-        );
+        hasSize &&
+        _viewportSize != null &&
+        _hasResizeObserver &&
+        _wouldGridChangeForSize(nextSize)) {
+      if (_resizeHoldPhase == _ResizeHoldPhase.idle) {
+        final nonBlank = _countVisibleNonBlankRows();
+        if (nonBlank > 0) {
+          final picture = _captureHeldPicture();
+          if (picture != null) {
+            _enterAwaitingSendHold(
+              picture: picture,
+              preResizeNonBlankRows: nonBlank,
+            );
+          }
+        }
+      } else {
+        _extendAwaitingSendHold();
       }
     }
 
+    size = nextSize;
+
+    _updateViewportSize();
+
     final bar = scrollbarProvider();
     final lineHeight = cell.height;
-    final maxScrollExtent = math.max(0, bar.total - bar.length) * lineHeight;
+    final rawMaxScrollExtent = _computeMaxScrollExtent(bar, lineHeight);
+    final effectiveMaxScrollExtent =
+        _isHoldingResize && !_stickToBottomBeforeHold && _offset.hasPixels
+        ? math.max(rawMaxScrollExtent, _offset.pixels)
+        : rawMaxScrollExtent;
+
+    if (_stickToBottom && _offset.hasPixels) {
+      final delta = effectiveMaxScrollExtent - _offset.pixels;
+      if (delta.abs() > _bottomEpsilon) {
+        _offset.correctBy(delta);
+      }
+    }
 
     _offset.applyViewportDimension(size.height);
-    _offset.applyContentDimensions(0.0, maxScrollExtent);
-    if (_stickToBottom && (_offset.pixels - maxScrollExtent).abs() > 0.5) {
-      _offset.correctBy(maxScrollExtent - _offset.pixels);
+    if (!_offset.applyContentDimensions(0.0, effectiveMaxScrollExtent)) {
+      _offset.applyContentDimensions(0.0, effectiveMaxScrollExtent);
     }
+
+    if (_stickToBottom && _offset.hasPixels) {
+      final delta = effectiveMaxScrollExtent - _offset.pixels;
+      if (delta.abs() > _bottomEpsilon) {
+        _offset.correctBy(delta);
+        _offset.applyContentDimensions(0.0, effectiveMaxScrollExtent);
+      }
+    }
+  }
+
+  void _updateViewportSize() {
+    final cell = _painter.cellSize;
+    if (cell.width <= 0 ||
+        cell.height <= 0 ||
+        size.width <= 0 ||
+        size.height <= 0) {
+      return;
+    }
+
+    final rawCols = math.max(1, (size.width / cell.width).floor());
+    final rawRows = math.max(1, (size.height / cell.height).floor());
+    final current = _viewportSize;
+    final effectiveRows =
+        (_lockMainBufferHeight &&
+            !_isUsingAltBuffer &&
+            current != null &&
+            rawCols == current.cols)
+        ? math.max(rawRows, current.rows)
+        : rawRows;
+
+    final viewportSize = (cols: rawCols, rows: effectiveRows);
+    if (_viewportSize != viewportSize) {
+      _viewportSize = viewportSize;
+    }
+    _resizeTerminalIfNeeded();
+  }
+
+  void _resizeTerminalIfNeeded() {
+    if (!_autoResize || _viewportSize == null) {
+      return;
+    }
+    final cell = _painter.cellSize;
+    final cols = _viewportSize!.cols;
+    final rows = _viewportSize!.rows;
+    final pixelWidth = (cols * cell.width * _devicePixelRatio).round();
+    final pixelHeight = (rows * cell.height * _devicePixelRatio).round();
+    final next = (cols, rows, pixelWidth, pixelHeight);
+    if (_lastEmittedResize == next) {
+      return;
+    }
+    _lastEmittedResize = next;
+    final cellWidthPx = math.max(1, (cell.width * _devicePixelRatio).round());
+    final cellHeightPx = math.max(1, (cell.height * _devicePixelRatio).round());
+    onViewportResize(
+      cols,
+      rows,
+      cellWidthPx,
+      cellHeightPx,
+      pixelWidth,
+      pixelHeight,
+    );
+  }
+
+  double _effectiveTerminalHeight({
+    required int scrollbackRows,
+    required double lineHeight,
+  }) {
+    final rows = _terminal.rows;
+    if (rows <= 0) {
+      return scrollbackRows * lineHeight;
+    }
+    var lastContentRow = _terminal.cursorY.clamp(0, rows - 1);
+    for (var i = _frame.viewportRows.length - 1; i >= 0; i--) {
+      final row = _frame.viewportRows[i];
+      if (row.viewportY <= lastContentRow) break;
+      if (_rowHasVisibleContent(row)) {
+        lastContentRow = row.viewportY;
+        break;
+      }
+    }
+    return (scrollbackRows + lastContentRow + 1) * lineHeight;
+  }
+
+  double _computeMaxScrollExtent(ViewportScrollbar bar, double lineHeight) {
+    if (!_lockMainBufferHeight ||
+        _isUsingAltBuffer ||
+        lineHeight <= 0 ||
+        !hasSize ||
+        size.height >= _terminal.rows * lineHeight) {
+      return math.max(0, bar.total - bar.length) * lineHeight;
+    }
+    final scrollbackRows = math.max(0, bar.total - bar.length);
+    final effectiveHeight = _effectiveTerminalHeight(
+      scrollbackRows: scrollbackRows,
+      lineHeight: lineHeight,
+    );
+    return math.max(effectiveHeight - size.height, 0.0);
   }
 
   @override
@@ -1208,6 +1843,18 @@ class _VtViewportRenderBox extends RenderBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    final held = _heldPicture;
+    if (held != null) {
+      final canvas = context.canvas;
+      canvas.save();
+      canvas.clipRect(offset & size);
+      if (offset != Offset.zero) {
+        canvas.translate(offset.dx, offset.dy);
+      }
+      canvas.drawPicture(held);
+      canvas.restore();
+      return;
+    }
     _painter.paint(
       context.canvas,
       _frame,

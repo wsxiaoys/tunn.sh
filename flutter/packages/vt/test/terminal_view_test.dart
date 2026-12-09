@@ -8,7 +8,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:ghostty_dart/ghostty_dart.dart';
 import 'package:vt/vt.dart';
 
 String _hex(Uint8List bytes) =>
