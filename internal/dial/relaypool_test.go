@@ -700,11 +700,11 @@ func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
 	}
 }
 
-// TestRoomWatchSetupTimeoutDropsStalledConn verifies that when NewSession
-// stalls past watchSetupTimeout with a live ctx, RoomWatch drops the
-// stalled connection via pool.drop (never leaving a closed entry poisoned in
+// TestRoomWatchSetupTimeoutRetiresStalledConn verifies that when NewSession
+// stalls past watchSetupTimeout with a live ctx, RoomWatch retires the
+// stalled connection via pool.retire (never leaving a closed entry poisoned in
 // pool.entries) and retries once on a fresh connection.
-func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
+func TestRoomWatchSetupTimeoutRetiresStalledConn(t *testing.T) {
 	t.Parallel()
 	testDone := t.Context().Done()
 	srv := startTestSSHRelay(t, testSSHRelayOpts{
@@ -724,7 +724,7 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 	cfg := srv.cfg(t, pool)
 	key := relayPoolKey(cfg)
 
-	// Sub-case 1: connection 1 stalls, drops via pool.drop, retry dials
+	// Sub-case 1: connection 1 stalls, retires via pool.retire, retry dials
 	// connection 2 and succeeds.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -748,11 +748,11 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 		t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
 	}
 	if srv.connNum.Load() != 2 {
-		t.Fatalf("connections = %d, want 2 (stalled conn dropped and retried)", srv.connNum.Load())
+		t.Fatalf("connections = %d, want 2 (stalled conn retired and retried)", srv.connNum.Load())
 	}
 
-	// Sub-case 2: drop the good connection and stall both attempts (conns 3 & 4):
-	// pool.cached(key) must be nil afterwards (no closed connection poisoned in
+	// Sub-case 2: retire the good connection and stall both attempts (conns 3 & 4):
+	// pool.cached(key) must be nil afterwards (no stalled connection left in
 	// the pool).
 	pool.Reset()
 	err := RoomWatch(t.Context(), cfg, nil)
@@ -761,6 +761,119 @@ func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
 	}
 	if rc := pool.cached(key); rc != nil {
 		t.Fatalf("pool.cached(key) = %p after setup timeouts, want nil", rc)
+	}
+}
+
+// TestRoomWatchSetupTimeoutRetiresAndKeepsActiveStream verifies that when
+// RoomWatch's NewSession stalls past watchSetupTimeout with a live ctx on a
+// pooled connection that also carries an active DialRelay stream
+// (activeRefs > 0), the connection is retired from the pool rather than
+// hard-dropped: the live DialRelay stream keeps echoing data on the retired
+// connection until its pin releases, while the retry dials a fresh connection.
+func TestRoomWatchSetupTimeoutRetiresAndKeepsActiveStream(t *testing.T) {
+	t.Parallel()
+	testDone := t.Context().Done()
+	srv := startTestSSHRelay(t, testSSHRelayOpts{
+		echoDirectTCPIP: true,
+		onSession: func(n int32, _ ssh.NewChannel) bool {
+			// Connection 1 stalls NewSession forever; connection 2 accepts normally.
+			return n == 1
+		},
+		onExec: func(_ int32, cmd string, ch ssh.Channel, r *ssh.Request) {
+			if cmd != "info --json --watch" {
+				_ = r.Reply(false, nil)
+				return
+			}
+			_ = r.Reply(true, nil)
+			_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+			<-testDone
+		},
+	})
+
+	pool := &RelayPool{watchSetupTimeout: 80 * time.Millisecond}
+	t.Cleanup(func() { _ = pool.Close() })
+	cfg := srv.cfg(t, pool)
+	key := relayPoolKey(cfg)
+
+	// Open a live DialRelay stream on connection 1 (pins activeRefs == 1).
+	client := NewRelayClient(cfg)
+	stream, err := client.DialRelay(t.Context())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer stream.Close()
+	assertStreamEcho(t, stream, "before\n")
+
+	initialRC := pool.cached(key)
+	if initialRC == nil {
+		t.Fatal("expected pooled connection to be cached")
+	}
+	if srv.connNum.Load() != 1 {
+		t.Fatalf("initial connections = %d, want 1", srv.connNum.Load())
+	}
+
+	// Start RoomWatch with a live ctx: attempt 1 hits watchSetupTimeout on
+	// initialRC, retires it without closing it, and retries on connection 2.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	got := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, cfg, func(line []byte) {
+			got <- string(line)
+		})
+	}()
+	select {
+	case l := <-got:
+		if l != `{"room":"r1","self":"a","nodes":[]}` {
+			t.Fatalf("watch line = %q, want snapshot", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RoomWatch retry to succeed on fresh connection")
+	}
+
+	// The pooled entry must have been replaced with a freshly dialed connection.
+	afterRC := pool.cached(key)
+	if afterRC == nil || afterRC == initialRC {
+		t.Fatalf("pool.cached(key) = %p, want fresh connection != %p", afterRC, initialRC)
+	}
+	if srv.connNum.Load() != 2 {
+		t.Fatalf("connections = %d, want 2 (fresh connection dialed after retire)", srv.connNum.Load())
+	}
+
+	// The retired connection must stay open while the DialRelay pin holds.
+	initialRC.mu.Lock()
+	retired, refs, closed := initialRC.retired, initialRC.activeRefs, initialRC.closed
+	initialRC.mu.Unlock()
+	if !retired || refs != 1 || closed {
+		t.Fatalf("initialRC state = (retired=%v, activeRefs=%d, closed=%v), want (true, 1, false)", retired, refs, closed)
+	}
+	if _, _, err := initialRC.client.SendRequest("keepalive@test", true, nil); err != nil {
+		t.Fatalf("retired connection with activeRefs>0 was closed prematurely: %v", err)
+	}
+
+	// The live DialRelay stream sharing initialRC must still echo data.
+	assertStreamEcho(t, stream, "after\n")
+
+	// Closing the last pinned stream must drain and close the retired connection.
+	if err := stream.Close(); err != nil {
+		t.Fatalf("stream.Close: %v", err)
+	}
+	initialRC.mu.Lock()
+	refs, closed = initialRC.activeRefs, initialRC.closed
+	initialRC.mu.Unlock()
+	if refs != 0 || !closed {
+		t.Fatalf("after stream.Close, initialRC state = (activeRefs=%d, closed=%v), want (0, true)", refs, closed)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoomWatch did not stop on cancel")
 	}
 }
 
