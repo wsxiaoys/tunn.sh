@@ -896,8 +896,7 @@ func TestRexControlLargeResponseConcurrentAndPing(t *testing.T) {
 // updates from resize APCs, bare focus-out (\x1b[O) not stealing ownership,
 // real input taking ownership, Focus/Blur, and Close disowning before detach.
 func TestRexStreamDynamicOwnership(t *testing.T) {
-	// Serial: timing-sensitive — asserts ownership from recorded control-RPC
-	// ordering on a fake rex hub; flakes under -race load.
+	t.Parallel()
 	fs := newFakeRexServer(t)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
@@ -939,6 +938,12 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 	stream, err := openRexStream(ctx, fs.SockPath, "session:1", "block:1")
 	if err != nil {
 		t.Fatalf("openRexStream: %v", err)
+	}
+
+	select {
+	case <-stream.initDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initDone did not close after GHOSTSNP FINISH + resize APC")
 	}
 
 	// Attached with mode="request" while desktop owns block:1 -> owning must be false.
@@ -1035,8 +1040,7 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 // TestRexStreamResizePixels verifies ResizePixels sends cell_width_px and
 // cell_height_px when non-zero, and session forwards pixel cell sizes.
 func TestRexStreamResizePixels(t *testing.T) {
-	// Serial: timing-sensitive — asserts recorded control-RPC ordering
-	// (own_block before resize); see TestRexStreamDynamicOwnership.
+	t.Parallel()
 	fs := newFakeRexServer(t)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
@@ -1095,8 +1099,7 @@ func TestRexStreamResizePixels(t *testing.T) {
 // block upon taking ownership, and blurred viewport changes update the
 // remembered geometry for the next Focus.
 func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
-	// Serial: timing-sensitive — asserts recorded control-RPC ordering
-	// (own_block before resize before write) and the focus/blur ownership flip.
+	t.Parallel()
 	fs := newFakeRexServer(t)
 	fs.AddSession(&muxertest.FakeRexSession{
 		SessionID: "session:1",
@@ -1139,6 +1142,12 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 		t.Fatalf("openRexStream: %v", err)
 	}
 	defer stream.Close()
+
+	select {
+	case <-stream.initDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initDone did not close after GHOSTSNP FINISH + resize APC")
+	}
 
 	if stream.isOwning() {
 		t.Fatal("owning = true while client:desktop owns block:1, want false")
