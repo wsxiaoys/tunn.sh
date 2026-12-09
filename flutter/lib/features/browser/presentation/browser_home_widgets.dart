@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
+import 'package:tunn_app/features/browser/domain/browser_detected_port.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_workspace_controller.dart';
@@ -588,17 +590,23 @@ class BrowserRecentTile extends StatelessWidget {
   }
 }
 
-/// The port picker for one node: quick chips plus a custom port field. Pops the
-/// chosen port, or null when dismissed.
+/// The port picker for one node: detected running services (when available),
+/// quick chips, and a custom port field. Pops the chosen port, or null when
+/// dismissed.
 class BrowserPortSheet extends StatefulWidget {
   const BrowserPortSheet({
     required this.node,
     required this.ports,
+    this.loadDetectedPorts,
+    this.initialDetectedPorts = const <BrowserDetectedPort>[],
     super.key,
   });
 
   final RoomNode node;
   final List<int> ports;
+  final Future<List<BrowserDetectedPort>> Function(RoomNode node)?
+  loadDetectedPorts;
+  final List<BrowserDetectedPort> initialDetectedPorts;
 
   @override
   State<BrowserPortSheet> createState() => _BrowserPortSheetState();
@@ -606,6 +614,38 @@ class BrowserPortSheet extends StatefulWidget {
 
 class _BrowserPortSheetState extends State<BrowserPortSheet> {
   final TextEditingController _portController = TextEditingController();
+  late List<BrowserDetectedPort> _detectedPorts = widget.initialDetectedPorts;
+  bool _loadingDetectedPorts = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final loader = widget.loadDetectedPorts;
+    if (loader != null) {
+      _loadingDetectedPorts = true;
+      unawaited(_fetchDetectedPorts(loader));
+    }
+  }
+
+  Future<void> _fetchDetectedPorts(
+    Future<List<BrowserDetectedPort>> Function(RoomNode node) loader,
+  ) async {
+    try {
+      final ports = await loader(widget.node);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _detectedPorts = ports;
+        _loadingDetectedPorts = false;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _loadingDetectedPorts = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -624,8 +664,21 @@ class _BrowserPortSheetState extends State<BrowserPortSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurfaceVariant;
+    final scheme = theme.colorScheme;
+    final muted = scheme.onSurfaceVariant;
+    final sectionStyle = theme.textTheme.labelMedium?.copyWith(color: muted);
+
+    final detectedPortSet = <int>{
+      for (final service in _detectedPorts) service.port,
+    };
+    final remainingPorts = <int>[
+      for (final port in widget.ports)
+        if (!detectedPortSet.contains(port)) port,
+    ];
+    final showRunning = _loadingDetectedPorts || _detectedPorts.isNotEmpty;
+
     return BrowserSheetBody(
+      scrollable: true,
       children: [
         BrowserSheetHeader(
           leading: TunnIconWell.icon(Icons.computer_rounded),
@@ -637,24 +690,57 @@ class _BrowserPortSheetState extends State<BrowserPortSheet> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text('Common ports', style: theme.textTheme.labelMedium),
-              const SizedBox(height: TunnSpace.sm),
-              Wrap(
-                spacing: TunnSpace.sm,
-                runSpacing: TunnSpace.sm,
-                children: [
-                  for (final port in widget.ports)
-                    ActionChip(
-                      label: Text('$port'),
-                      onPressed: () => Navigator.of(context).pop(port),
-                    ),
+              if (showRunning) ...[
+                Row(
+                  children: [
+                    Text('Running', style: sectionStyle),
+                    if (_loadingDetectedPorts) ...[
+                      const SizedBox(width: TunnSpace.sm),
+                      SizedBox.square(
+                        key: const ValueKey('browser-ports-loading'),
+                        dimension: 12,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.5,
+                          color: muted,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (_detectedPorts.isNotEmpty) ...[
+                  const SizedBox(height: TunnSpace.sm),
+                  Wrap(
+                    spacing: TunnSpace.sm,
+                    runSpacing: TunnSpace.sm,
+                    children: [
+                      for (final service in _detectedPorts)
+                        _DetectedPortChip(
+                          service: service,
+                          onPressed: () =>
+                              Navigator.of(context).pop(service.port),
+                        ),
+                    ],
+                  ),
                 ],
-              ),
-              const SizedBox(height: TunnSpace.lg),
-              Text(
-                'Custom port',
-                style: theme.textTheme.labelMedium?.copyWith(color: muted),
-              ),
+                const SizedBox(height: TunnSpace.lg),
+              ],
+              if (remainingPorts.isNotEmpty) ...[
+                Text('Common ports', style: sectionStyle),
+                const SizedBox(height: TunnSpace.sm),
+                Wrap(
+                  spacing: TunnSpace.sm,
+                  runSpacing: TunnSpace.sm,
+                  children: [
+                    for (final port in remainingPorts)
+                      ActionChip(
+                        label: Text('$port'),
+                        onPressed: () => Navigator.of(context).pop(port),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: TunnSpace.lg),
+              ],
+              Text('Custom port', style: sectionStyle),
               const SizedBox(height: TunnSpace.sm),
               Row(
                 children: [
@@ -686,11 +772,66 @@ class _BrowserPortSheetState extends State<BrowserPortSheet> {
   }
 }
 
+class _DetectedPortChip extends StatelessWidget {
+  const _DetectedPortChip({required this.service, required this.onPressed});
+
+  final BrowserDetectedPort service;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final muted = scheme.onSurfaceVariant;
+    final hasName = service.name.isNotEmpty;
+    return ActionChip(
+      key: ValueKey('detected-port-${service.port}'),
+      onPressed: onPressed,
+      label: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (service.known) ...[
+            Container(
+              key: ValueKey('detected-port-dot-${service.port}'),
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: scheme.primary,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
+          if (hasName) ...[
+            Text(
+              service.name,
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(width: 3),
+          ],
+          Text(
+            ':${service.port}',
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: muted,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Shows the port picker for [node] and resolves with the chosen port, or null.
 Future<int?> showBrowserPortSheet(
   BuildContext context, {
   required RoomNode node,
   required List<int> ports,
+  Future<List<BrowserDetectedPort>> Function(RoomNode node)? loadDetectedPorts,
+  List<BrowserDetectedPort> initialDetectedPorts =
+      const <BrowserDetectedPort>[],
 }) {
   return showModalBottomSheet<int>(
     context: context,
@@ -702,7 +843,12 @@ Future<int?> showBrowserPortSheet(
       padding: EdgeInsets.only(
         bottom: MediaQuery.viewInsetsOf(context).bottom,
       ),
-      child: BrowserPortSheet(node: node, ports: ports),
+      child: BrowserPortSheet(
+        node: node,
+        ports: ports,
+        loadDetectedPorts: loadDetectedPorts,
+        initialDetectedPorts: initialDetectedPorts,
+      ),
     ),
   );
 }

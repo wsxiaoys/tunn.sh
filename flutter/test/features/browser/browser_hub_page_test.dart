@@ -278,8 +278,8 @@ void main() {
     await tester.tap(find.text('gpu'));
     await tester.pumpAndSettle();
 
-    // Port picker sheet is open; tap 5173.
-    await tester.tap(find.text('5173'));
+    // Port picker sheet is open; tap detected vite (:5173).
+    await tester.tap(find.byKey(const ValueKey('detected-port-5173')));
     await tester.pumpAndSettle();
 
     expect(opened, 1);

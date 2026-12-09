@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:tunn_app/core/presentation/tunn_brand.dart';
 import 'package:tunn_app/core/theme/app_palette.dart';
+import 'package:tunn_app/features/browser/domain/browser_detected_port.dart';
 import 'package:tunn_app/features/browser/domain/browser_storage.dart';
 import 'package:tunn_app/features/browser/presentation/browser_controller.dart';
 import 'package:tunn_app/features/browser/presentation/browser_home_widgets.dart';
@@ -120,6 +121,8 @@ class _BrowserHubPageState extends State<BrowserHubPage> {
       context,
       node: node,
       ports: widget.quickPorts,
+      // TODO: wire to ctrl op: "ports"
+      loadDetectedPorts: (_) async => mockBrowserDetectedPorts,
     );
     if (!mounted || port == null) {
       return;
