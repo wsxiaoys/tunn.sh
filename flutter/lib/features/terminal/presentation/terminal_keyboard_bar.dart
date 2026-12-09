@@ -82,6 +82,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool _dismissedBlockedKeypad = false;
   bool _wasBlocked = false;
   String? _lastTabId;
+  int _lastSnapToBottomRevision = 0;
   String? _lastReportedBlockedKey;
   late Listenable _listenable;
 
@@ -90,6 +91,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     super.initState();
     _wasBlocked = widget.controller.isActiveTabBlocked;
     _lastTabId = widget.controller.effectiveActiveTabId;
+    _lastSnapToBottomRevision = widget.controller.snapToBottomRevision;
     widget.controller.addListener(_handleControllerChanged);
     _listenable = Listenable.merge([
       widget.controller,
@@ -106,6 +108,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       _dismissedBlockedKeypad = false;
       _wasBlocked = widget.controller.isActiveTabBlocked;
       _lastTabId = widget.controller.effectiveActiveTabId;
+      _lastSnapToBottomRevision = widget.controller.snapToBottomRevision;
       _lastReportedBlockedKey = null;
       _listenable = Listenable.merge([
         widget.controller,
@@ -123,11 +126,15 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   void _handleControllerChanged() {
     final isBlocked = controller.isActiveTabBlocked;
     final tabId = controller.effectiveActiveTabId;
-    if ((_wasBlocked && !isBlocked) || tabId != _lastTabId) {
+    final snapRevision = controller.snapToBottomRevision;
+    if ((_wasBlocked && !isBlocked) ||
+        tabId != _lastTabId ||
+        (isBlocked && snapRevision != _lastSnapToBottomRevision)) {
       _dismissedBlockedKeypad = false;
     }
     _wasBlocked = isBlocked;
     _lastTabId = tabId;
+    _lastSnapToBottomRevision = snapRevision;
   }
 
   TerminalSessionController get controller => widget.controller;

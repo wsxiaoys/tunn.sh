@@ -191,6 +191,7 @@ type managedNode struct {
 	nodeSSHConf  string
 	nodeState    string
 	mux          *isolatedMuxer
+	extraEnv     []string
 
 	cmd      *exec.Cmd
 	done     chan error
@@ -212,6 +213,7 @@ type managedNodeConfig struct {
 	ScratchDir   string
 	LogPath      string
 	Mux          *isolatedMuxer
+	ExtraEnv     []string
 }
 
 func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
@@ -272,6 +274,7 @@ func newManagedNode(cfg managedNodeConfig) (*managedNode, error) {
 		nodeSSHConf:  nodeSSHConf,
 		nodeState:    stateDir,
 		mux:          cfg.Mux,
+		extraEnv:     append([]string(nil), cfg.ExtraEnv...),
 	}, nil
 }
 
@@ -333,6 +336,7 @@ func (m *managedNode) startLocked() error {
 		overrides = append(overrides, "TUNN_DIRECT_ADVERTISE="+m.directPrefix+m.udpProxy.ListenAddr())
 	}
 	overrides = append(overrides, extraEnv...)
+	overrides = append(overrides, m.extraEnv...)
 	cmd.Env = mergeEnv(stripEnvPrefixes(os.Environ(), stripPrefixes...), overrides)
 	cmd.Stdout = m.logFile
 	cmd.Stderr = m.logFile
@@ -466,10 +470,12 @@ type auxController struct {
 	mux        *isolatedMuxer
 	logFn      func(netfaultEvent)
 
-	wanNode      *managedNode
-	wanUDPProxy  *UDPFaultProxy
-	peerNode     *managedNode
-	peerUDPProxy *UDPFaultProxy
+	wanNode            *managedNode
+	wanUDPProxy        *UDPFaultProxy
+	peerNode           *managedNode
+	peerUDPProxy       *UDPFaultProxy
+	shortGraceNode     *managedNode
+	shortGraceUDPProxy *UDPFaultProxy
 }
 
 func (a *auxController) Close() {
@@ -478,6 +484,8 @@ func (a *auxController) Close() {
 	wanUDP := a.wanUDPProxy
 	peer := a.peerNode
 	peerUDP := a.peerUDPProxy
+	shortGrace := a.shortGraceNode
+	shortGraceUDP := a.shortGraceUDPProxy
 	a.mu.Unlock()
 
 	if wan != nil {
@@ -493,6 +501,13 @@ func (a *auxController) Close() {
 	}
 	if peerUDP != nil {
 		_ = peerUDP.Close()
+	}
+	if shortGrace != nil {
+		shortGrace.Stop()
+		shortGrace.CloseLog()
+	}
+	if shortGraceUDP != nil {
+		_ = shortGraceUDP.Close()
 	}
 }
 
@@ -510,6 +525,12 @@ func (a *auxController) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/wan_udp/rebind_upstream", udpControl(a.wanUDP, "wan node not started", (*UDPFaultProxy).handleRebindUpstream))
 	mux.HandleFunc("/peer_relay/start", a.handlePeerRelayStart)
 	mux.HandleFunc("/peer_relay/stop", a.handlePeerRelayStop)
+	mux.HandleFunc("/short_grace_node/start", a.handleShortGraceNodeStart)
+	mux.HandleFunc("/short_grace_node/status", a.handleShortGraceNodeStatus)
+	mux.HandleFunc("/short_grace_udp/status", udpControl(a.shortGraceUDP, "short grace node not started", (*UDPFaultProxy).handleStatus))
+	mux.HandleFunc("/short_grace_udp/blackhole", udpControl(a.shortGraceUDP, "short grace node not started", (*UDPFaultProxy).handleBlackhole))
+	mux.HandleFunc("/short_grace_udp/clean", udpControl(a.shortGraceUDP, "short grace node not started", (*UDPFaultProxy).handleClean))
+	mux.HandleFunc("/short_grace_udp/impair", udpControl(a.shortGraceUDP, "short grace node not started", (*UDPFaultProxy).handleImpair))
 }
 
 func (a *auxController) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
@@ -709,4 +730,101 @@ func (a *auxController) handlePeerRelayStop(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"stopped": peer != nil})
+}
+
+func (a *auxController) handleShortGraceNodeStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	graceTTL := 2000 * time.Millisecond
+	if r.Body != nil {
+		var req struct {
+			GraceTTLMs int `json:"grace_ttl_ms"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.GraceTTLMs > 0 {
+			graceTTL = time.Duration(req.GraceTTLMs) * time.Millisecond
+		}
+	}
+
+	a.mu.Lock()
+	if a.shortGraceNode == nil {
+		udpProxy, err := StartUDPFaultProxy("", a.logFn)
+		if err != nil {
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mn, err := newManagedNode(managedNodeConfig{
+			Name:       "qa-node-short-grace",
+			TunnBin:    a.tunnBin,
+			RelayAddr:  a.relayAddr,
+			ShellCmd:   a.mux.ShellCmd,
+			PeerRelay:  false,
+			UDPProxy:   udpProxy,
+			Relay:      a.relay,
+			RoomID:     a.roomID,
+			ScratchDir: a.scratchDir,
+			LogPath:    filepath.Join(a.outDir, "node-short-grace.log"),
+			Mux:        a.mux,
+			ExtraEnv:   []string{"TUNN_RESUME_GRACE_TTL=" + graceTTL.String()},
+		})
+		if err != nil {
+			_ = udpProxy.Close()
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := mn.Start(); err != nil {
+			mn.Stop()
+			mn.CloseLog()
+			_ = udpProxy.Close()
+			a.mu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		a.shortGraceNode = mn
+		a.shortGraceUDPProxy = udpProxy
+	}
+	node := a.shortGraceNode
+	nodeName := node.name
+	udpAddr := a.shortGraceUDPProxy.ListenAddr()
+	a.mu.Unlock()
+
+	pid, _, _ := node.SnapshotBeforeTeardown()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"node_name":      nodeName,
+		"udp_proxy_addr": udpAddr,
+		"pid":            pid,
+	})
+}
+
+func (a *auxController) handleShortGraceNodeStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET required", http.StatusMethodNotAllowed)
+		return
+	}
+	a.mu.Lock()
+	node := a.shortGraceNode
+	a.mu.Unlock()
+
+	started := node != nil
+	alive := false
+	pid := 0
+	if node != nil {
+		pid, alive, _ = node.SnapshotBeforeTeardown()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"started": started,
+		"alive":   alive,
+		"pid":     pid,
+	})
+}
+
+func (a *auxController) shortGraceUDP() *UDPFaultProxy {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.shortGraceUDPProxy
 }

@@ -93,6 +93,10 @@ class TerminalCtrlCoordinator {
   // disconnect/reconnect cycles (not cleared by `clearStatus()`), so silent
   // reconnect knows whether the remote node will replay muxer scrollback.
   bool? _lastKnownHasMuxer;
+  // Remembers the last confirmed active tab ID across disconnect/reconnect
+  // cycles (not cleared by `clearStatus()`), so L2 auto-reconnect reattaches
+  // to the same tab instead of snapping back to the muxer's default tab.
+  String? _lastKnownActiveTabId;
   List<TerminalTab> _tabs = const [];
   List<TerminalTab> _snapshotTabs = const [];
   List<TermHarness> _harnesses = const [];
@@ -152,6 +156,10 @@ class TerminalCtrlCoordinator {
   /// when available, falling back to room snapshot agents before any live
   /// state has been observed.
   bool get hadMuxer => _lastKnownHasMuxer ?? _snapshotTabs.isNotEmpty;
+
+  /// The last confirmed active tab ID from live `tunn.ctrl:0` state, preserved
+  /// across disconnect/reconnect cycles so L2 auto-reconnect can reattach to it.
+  String? get lastKnownActiveTabId => _lastKnownActiveTabId;
 
   bool get hasTabs => hasMuxer && tabs.isNotEmpty;
 
@@ -398,9 +406,10 @@ class TerminalCtrlCoordinator {
     _cwdTracker.clear();
     _nodeStats = null;
     _muxer = '';
-    // Intentionally preserve `_lastKnownHasMuxer` across disconnects so a
-    // subsequent silent reconnect still knows whether the session is
-    // muxer-backed before the first live `TermState` poll lands.
+    // Intentionally preserve `_lastKnownHasMuxer` and `_lastKnownActiveTabId`
+    // across disconnects so a subsequent reconnect still knows whether the
+    // session is muxer-backed and which tab was focused before the first live
+    // `TermState` poll lands.
     _tabs = const [];
     _harnesses = const [];
     _hasLiveState = false;
@@ -551,6 +560,13 @@ class TerminalCtrlCoordinator {
       changed = true;
     }
     _lastKnownHasMuxer = state.muxer.isNotEmpty;
+    if (applyTabs) {
+      if (stateActiveTab != null && !isPendingTabId(stateActiveTab.id)) {
+        _lastKnownActiveTabId = stateActiveTab.id;
+      } else if (state.muxer.isEmpty) {
+        _lastKnownActiveTabId = null;
+      }
+    }
     if (state.muxer != _muxer) {
       _muxer = state.muxer;
       changed = true;
