@@ -302,6 +302,10 @@ class TerminalViewState extends State<TerminalView> {
 
   @override
   Widget build(BuildContext context) {
+    final devicePixelRatio =
+        MediaQuery.maybeDevicePixelRatioOf(context) ??
+        View.of(context).devicePixelRatio;
+
     Widget child = NotificationListener<ScrollNotification>(
       onNotification: _handleScrollNotification,
       child: Scrollable(
@@ -316,6 +320,7 @@ class TerminalViewState extends State<TerminalView> {
             padding: MediaQuery.of(context).padding,
             autoResize: widget.autoResize,
             lockMainBufferHeight: widget.lockMainBufferHeight,
+            devicePixelRatio: devicePixelRatio,
             textStyle: widget.textStyle,
             textScaler: widget.textScaler ?? MediaQuery.textScalerOf(context),
             theme: widget.theme,
@@ -1070,6 +1075,7 @@ class _TerminalView extends LeafRenderObjectWidget {
     required this.padding,
     required this.autoResize,
     required this.lockMainBufferHeight,
+    required this.devicePixelRatio,
     required this.textStyle,
     required this.textScaler,
     required this.theme,
@@ -1092,6 +1098,8 @@ class _TerminalView extends LeafRenderObjectWidget {
   final bool autoResize;
 
   final bool lockMainBufferHeight;
+
+  final double devicePixelRatio;
 
   final TerminalStyle textStyle;
 
@@ -1120,6 +1128,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       padding: padding,
       autoResize: autoResize,
       lockMainBufferHeight: lockMainBufferHeight,
+      devicePixelRatio: devicePixelRatio,
       textStyle: textStyle,
       textScaler: textScaler,
       theme: theme,
@@ -1141,6 +1150,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..padding = padding
       ..autoResize = autoResize
       ..lockMainBufferHeight = lockMainBufferHeight
+      ..devicePixelRatio = devicePixelRatio
       ..textStyle = textStyle
       ..textScaler = textScaler
       ..theme = theme

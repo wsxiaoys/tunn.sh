@@ -1062,6 +1062,30 @@ func TestRexStreamResizePixels(t *testing.T) {
 		gotArgs["cell_width_px"] != float64(9) || gotArgs["cell_height_px"] != float64(18) {
 		t.Fatalf("resize args = %+v, want 100x30 cell 9x18", gotArgs)
 	}
+
+	// Whole-window physical pixels derived to per-cell dims (as the node does
+	// from Flutter's RFC 4254 window-change): wire args must carry per-cell
+	// dimensions, never the whole-window pixel size.
+	const cols, rows uint16 = 80, 24
+	const wholeW, wholeH uint16 = 960, 624
+	cellW, cellH := wholeW/cols, wholeH/rows
+	fs.ClearCalls()
+	if err := stream.ResizePixels(cols, rows, cellW, cellH); err != nil {
+		t.Fatalf("ResizePixels(derived): %v", err)
+	}
+	gotArgs = nil
+	for _, c := range fs.RecordedCalls() {
+		if c.Method == "com.superlogical.terminal.resize" {
+			gotArgs, _ = c.Payload["args"].(map[string]any)
+		}
+	}
+	if gotArgs["columns"] != float64(cols) || gotArgs["rows"] != float64(rows) ||
+		gotArgs["cell_width_px"] != float64(12) || gotArgs["cell_height_px"] != float64(26) {
+		t.Fatalf("derived resize args = %+v, want %dx%d cell 12x26", gotArgs, cols, rows)
+	}
+	if gotArgs["cell_width_px"] == float64(wholeW) || gotArgs["cell_height_px"] == float64(wholeH) {
+		t.Fatalf("derived resize args leaked whole-window pixels: %+v", gotArgs)
+	}
 }
 
 // TestRexStreamResizeOnFocusAndOwnership verifies that passive ResizePixels
