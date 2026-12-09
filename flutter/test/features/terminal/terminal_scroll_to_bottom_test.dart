@@ -1204,5 +1204,69 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'fresh non-const TerminalStyle on every keyboard rebuild does not reset locked rows, while real fontSize change still resizes',
+      (tester) async {
+        final resizes = <(int, int)>[];
+        final terminal = Terminal(maxLines: 10000)
+          ..onResize = (w, h, _, _) => resizes.add((w, h));
+        addTearDown(terminal.resetParser);
+        writeLines(terminal, 120);
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final heightNotifier = ValueNotifier<double>(600);
+        addTearDown(heightNotifier.dispose);
+        final fontSizeNotifier = ValueNotifier<double>(13.0);
+        addTearDown(fontSizeNotifier.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: heightNotifier,
+            builder: (_, height, _) => ValueListenableBuilder<double>(
+              valueListenable: fontSizeNotifier,
+              builder: (_, fontSize, _) => wrapIos(
+                TerminalView(
+                  terminal,
+                  scrollController: scrollController,
+                  lockMainBufferHeight: true,
+                  // Intentionally non-const, matching TerminalSurface.build():
+                  // each keyboard animation frame allocates a fresh instance.
+                  textStyle: TerminalStyle(
+                    fontFamily: 'monospace',
+                    fontSize: fontSize,
+                  ),
+                  readOnly: true,
+                ),
+                height: height,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(resizes.length, 1);
+        final (initialCols, initialRows) = resizes.single;
+
+        // Simulate multi-frame iOS keyboard animation up and down.
+        for (final h in [520.0, 420.0, 320.0, 420.0, 520.0, 600.0]) {
+          heightNotifier.value = h;
+          await tester.pump();
+          expect(resizes, [(initialCols, initialRows)]);
+          expect(terminal.viewHeight, initialRows);
+          expect(
+            scrollController.offset,
+            closeTo(scrollController.position.maxScrollExtent, 0.5),
+          );
+        }
+
+        // A real fontSize change must still invalidate the lock and resize.
+        fontSizeNotifier.value = 16.0;
+        await tester.pump();
+        expect(resizes.length, 2);
+        expect(terminal.viewWidth, lessThan(initialCols));
+        expect(terminal.viewHeight, lessThan(initialRows));
+      },
+    );
   });
 }

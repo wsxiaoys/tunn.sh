@@ -663,4 +663,134 @@ void main() {
       }
     });
   });
+
+  group('bare screen-clear coalescing', () {
+    test(
+      'bare CSI 2J 3J H followed by chunked ?2026h ... ?2026l applies atomically without blank frame',
+      () {
+        final t = createTerminal(cols: 20, rows: 4);
+        addTearDown(t.resetParser);
+        t.write('old scrollback\r\nold row 1\r\nold row 2\r\nold row 3\r\nold row 4');
+        expect(t.buffer.scrollBack, greaterThan(0));
+
+        var notifications = 0;
+        t.addListener(() => notifications++);
+
+        // Packet 1 (e.g. agy #03): bare clear + home 1ms before sync block.
+        t.write('\x1b[2J\x1b[3J\x1b[H');
+        expect(notifications, 0);
+        expect(t.synchronizedOutputMode, isFalse);
+        expect(t.buffer.scrollBack, greaterThan(0));
+        expect(lineText(t, 0), 'old row 1');
+
+        // Packet 2 (e.g. agy #04 first chunk): unclosed ?2026h redraw.
+        // The pending clear must be folded into the sync buffer, not parsed
+        // before entering sync mode.
+        t.write('\x1b[?2026hnew row 0\r\n');
+        expect(t.synchronizedOutputMode, isTrue);
+        expect(notifications, 0);
+        expect(t.buffer.scrollBack, greaterThan(0));
+        expect(lineText(t, 0), 'old row 1');
+
+        // Packet 3: closing chunk with ?2026l commits clear + redraw in 1 frame.
+        t.write('new row 1\x1b[?2026l');
+        expect(t.synchronizedOutputMode, isFalse);
+        expect(notifications, 1);
+        expect(t.buffer.scrollBack, 0);
+        expect(lineText(t, 0), 'new row 0');
+        expect(lineText(t, 1), 'new row 1');
+        expect(lineText(t, 2), '');
+      },
+    );
+
+    test(
+      'single-chunk bare CSI 2J 3J H + unclosed ?2026h buffers both until ?2026l',
+      () {
+        final t = createTerminal(cols: 20, rows: 4);
+        addTearDown(t.resetParser);
+        t.write('previous frame');
+        var notifications = 0;
+        t.addListener(() => notifications++);
+
+        t.write('\x1b[2J\x1b[3J\x1b[H\x1b[?2026hpart1 ');
+        expect(t.synchronizedOutputMode, isTrue);
+        expect(notifications, 0);
+        expect(lineText(t, 0), 'previous frame');
+
+        t.write('part2\x1b[?2026l');
+        expect(t.synchronizedOutputMode, isFalse);
+        expect(notifications, 1);
+        expect(lineText(t, 0), 'part1 part2');
+      },
+    );
+
+    test('bare clear followed by plain redraw notifies once with new content', () {
+      final t = createTerminal(cols: 20, rows: 4);
+      addTearDown(t.resetParser);
+      t.write('stale');
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[2J\x1b[3J\x1b[H');
+      expect(notifications, 0);
+      expect(lineText(t, 0), 'stale');
+
+      t.write('fresh');
+      expect(notifications, 1);
+      expect(lineText(t, 0), 'fresh');
+    });
+
+    test('standalone bare clear flushes after clearCoalesceTimeout', () async {
+      final t = Terminal(
+        maxLines: 100,
+        clearCoalesceTimeout: const Duration(milliseconds: 25),
+      )..resize(20, 4);
+      addTearDown(t.resetParser);
+      t.write('before clear');
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[2J\x1b[3J\x1b[H');
+      expect(notifications, 0);
+      expect(lineText(t, 0), 'before clear');
+
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(notifications, 1);
+      expect(lineText(t, 0), '');
+      expect(t.cursorRow, 0);
+      expect(t.cursorColumn, 0);
+    });
+
+    test('resetParser cancels pending clear timer cleanly', () async {
+      final t = Terminal(
+        maxLines: 100,
+        clearCoalesceTimeout: const Duration(milliseconds: 25),
+      )..resize(20, 4);
+      t.write('keep me');
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[2J\x1b[3J\x1b[H');
+      expect(notifications, 0);
+
+      t.resetParser();
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(notifications, 0);
+      expect(lineText(t, 0), 'keep me');
+    });
+
+    test('clearCoalesceTimeout Duration.zero disables coalescing', () {
+      final t = Terminal(
+        maxLines: 100,
+        clearCoalesceTimeout: Duration.zero,
+      )..resize(20, 4);
+      t.write('immediate');
+      var notifications = 0;
+      t.addListener(() => notifications++);
+
+      t.write('\x1b[2J\x1b[3J\x1b[H');
+      expect(notifications, 1);
+      expect(lineText(t, 0), '');
+    });
+  });
 }

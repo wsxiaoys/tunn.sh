@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
 const _kDefaultFontSize = 13.0;
@@ -85,4 +86,22 @@ class TerminalStyle {
       fontFamilyFallback: fontFamilyFallback ?? this.fontFamilyFallback,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TerminalStyle &&
+        other.fontSize == fontSize &&
+        other.height == height &&
+        other.fontFamily == fontFamily &&
+        listEquals(other.fontFamilyFallback, fontFamilyFallback);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    fontSize,
+    height,
+    fontFamily,
+    Object.hashAll(fontFamilyFallback),
+  );
 }
