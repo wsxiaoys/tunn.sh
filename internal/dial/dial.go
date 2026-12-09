@@ -322,25 +322,14 @@ type runner struct {
 	// to the preface exchange that follows it.
 	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
 
-	mu       sync.Mutex
-	attempts []*attempt
-	aborted  bool
-	chosen   atomic.Pointer[winner]
-	// relayErr is the relay fallback's own failure for the current race, so a
-	// race that ends with no winner can surface the server's real message
-	// (unknown/offline/denied target) instead of a generic "no path" line.
-	// Guarded by mu (set from the relay goroutine, read on the race goroutine).
-	relayErr error
+	// curRun is the active raceRun, replaced whenever a race (or early-winner
+	// adoption) starts. Late goroutines from an earlier race keep their own
+	// *raceRun pointer and never touch curRun.
+	curRun atomic.Pointer[raceRun]
 
 	// raceMu serializes transport races (the resume reconnect and the
-	// background path upgrade) so they never share the one-shot race state.
+	// background path upgrade) so they never overlap on runner state.
 	raceMu sync.Mutex
-	// raceSeq is bumped every time the per-race state is reset (resetRace, on a
-	// reconnect). Any goroutine from an earlier race (including the Relay-First
-	// direct track or a late-exiting probe/relay attempt) captures its seq and
-	// refuses to claim r.chosen or publish a carryover winner once a later race
-	// has reset the state.
-	raceSeq atomic.Uint64
 	// logMu serializes writes to cfg.Log: several probe/relay goroutines call
 	// dbg concurrently, and cfg.Log may be a non-thread-safe writer (a test's
 	// *bytes.Buffer).
@@ -513,24 +502,27 @@ func (r *runner) warnPunchDenied(err error) {
 	r.warn("punch denied by the relay (%v); using the relay", err)
 }
 
-// recordRelayErr stores the relay fallback's failure for the current race. The
-// race reads it back through relayFailure once every attempt (the relay
-// included) has finished.
-func (r *runner) recordRelayErr(err error) {
-	r.mu.Lock()
-	r.relayErr = err
-	r.mu.Unlock()
+// raceRun holds the per-race mutable state for a single transport race. Each
+// race creates a fresh raceRun so late goroutines from an earlier race (probes,
+// relay fallback, or Relay-First direct tracks) only ever touch their own dead
+// run and can never disturb a later race.
+type raceRun struct {
+	mu       sync.Mutex
+	attempts []*attempt
+	aborted  bool
+	chosen   atomic.Pointer[winner]
+	// relayErr is the relay fallback's own failure for this race, so a race
+	// that ends with no winner can surface the server's real message
+	// (unknown/offline/denied target) instead of a generic "no path" line.
+	// Guarded by mu (set from the relay goroutine, read on the race goroutine).
+	relayErr error
 }
 
-// recordRelayErrIfSeq records the relay fallback's failure only if the runner
-// is still on seq, preventing a late-exiting relay goroutine from an earlier
-// race from clobbering the new race's relayErr.
-func (r *runner) recordRelayErrIfSeq(seq uint64, err error) {
-	r.mu.Lock()
-	if r.raceSeq.Load() == seq {
-		r.relayErr = err
-	}
-	r.mu.Unlock()
+// newRace installs a fresh raceRun as the runner's active run and returns it.
+func (r *runner) newRace() *raceRun {
+	run := &raceRun{}
+	r.curRun.Store(run)
+	return run
 }
 
 // relayFailure returns the relay fallback's own error when it carries a message
@@ -538,10 +530,10 @@ func (r *runner) recordRelayErrIfSeq(seq uint64, err error) {
 // answer" (bare io.EOF, a canceled/expired context, or an empty message). The
 // race uses a non-nil result in place of its generic "no path" error, so the
 // server's real refusal (unknown/offline/denied target) reaches the user.
-func (r *runner) relayFailure() error {
-	r.mu.Lock()
-	err := r.relayErr
-	r.mu.Unlock()
+func (run *raceRun) relayFailure() error {
+	run.mu.Lock()
+	err := run.relayErr
+	run.mu.Unlock()
 	if err == nil || strings.TrimSpace(err.Error()) == "" {
 		return nil
 	}

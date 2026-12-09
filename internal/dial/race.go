@@ -37,10 +37,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	defer cancelAll()
 	ch := make(chan *winner, 8)
 	cnt := newCounter()
-	seq := r.raceSeq.Load()
-	// Clear the relay fallback's error from any previous race, so this race's
-	// "no path" report only ever reflects its own relay attempt.
-	r.recordRelayErr(nil)
+	run := r.newRace()
 
 	// Snapshot the per-race material once, so a reconnect's later mutation of
 	// r.token / r.tlsx cannot race a probe goroutine still winding down from
@@ -55,7 +52,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// always non-empty; only a local match justifies the head start below.
 	lanLocal := hasLocalLan(netiface.List(), lan)
 	for _, c := range orderCandidates(lan) {
-		r.launchProbeOpts(ctx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, seq)
+		r.launchProbeOpts(ctx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)
 	}
 
 	// Public-unicast host candidates (global IPv6 / public IPv4) and IPv6 srflx
@@ -66,7 +63,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	if len(wanDirect) > 0 {
 		r.launchSpray(ctx, wanDirect, token, r.wanWindow())
 		for _, c := range orderCandidates(wanDirect) {
-			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, seq)
+			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
 		}
 	}
 
@@ -103,21 +100,21 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 			if !sleepCtx(ctx, r.headStart()) {
 				return
 			}
-			if r.chosen.Load() != nil {
+			if run.chosen.Load() != nil {
 				return
 			}
 		}
 		if wanUsable {
 			r.launchSpray(ctx, wan, token, r.wanWindow())
 			for _, c := range orderCandidates(wan) {
-				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, seq)
+				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
 			}
 		}
 		if wanUsable || len(wanDirect) > 0 {
 			if !sleepCtx(ctx, r.wanWindow()) {
 				return
 			}
-			if r.chosen.Load() != nil {
+			if run.chosen.Load() != nil {
 				return
 			}
 		}
@@ -125,46 +122,46 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 			// The signaling was fired above; hold the stage open for the rest
 			// of the window so a peer relay gets its chance before the central
 			// relay starts.
-			r.peerRelayStage(ctx, prCh, ch, cnt, seq)
-			if r.chosen.Load() != nil {
+			r.peerRelayStage(ctx, prCh, ch, cnt, run)
+			if run.chosen.Load() != nil {
 				return
 			}
 		}
 		if allowRelay {
-			r.startRelay(ctx, ch, cnt, seq)
+			r.startRelay(ctx, ch, cnt, run)
 		}
 	}()
 
 	select {
 	case w := <-ch:
-		r.chosen.Store(w)
+		run.chosen.Store(w)
 		if allowRelay {
 			r.reportRoute(w)
 		}
-		r.abortLosers(w)
+		run.abortLosers(w)
 		return w, nil
 	case <-cnt.done:
 		// A winner may have claimed at the same instant every attempt
 		// finished; prefer it over reporting no path.
 		select {
 		case w := <-ch:
-			r.chosen.Store(w)
+			run.chosen.Store(w)
 			if allowRelay {
 				r.reportRoute(w)
 			}
-			r.abortLosers(w)
+			run.abortLosers(w)
 			return w, nil
 		default:
 		}
-		r.abortLosers(nil)
+		run.abortLosers(nil)
 		// Surface the relay's own message (an unknown/offline/denied target)
 		// when it has one, instead of hiding it behind the generic line.
-		if rerr := r.relayFailure(); rerr != nil {
+		if rerr := run.relayFailure(); rerr != nil {
 			return nil, rerr
 		}
 		return nil, fmt.Errorf("tunn.sh: no path to %s (no candidate answered and the relay failed)", r.cfg.Target)
 	case <-ctx.Done():
-		r.abortLosers(nil)
+		run.abortLosers(nil)
 		return nil, ctx.Err()
 	}
 }
@@ -260,12 +257,12 @@ func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, 
 // gets its chance before the central relay starts. A room with no eligible
 // relay — an error, !OK, or no offers — returns at once, so the caller falls
 // straight back to the central relay with no extra wait.
-func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, ch chan<- *winner, cnt *counter, seq uint64) {
+func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, ch chan<- *winner, cnt *counter, run *raceRun) {
 	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh)
 	if !ok {
 		return
 	}
-	r.dialPeerRelays(ctx, offers, ch, cnt, seq)
+	r.dialPeerRelays(ctx, offers, ch, cnt, run)
 	r.holdPeerRelay(ctx, deadline)
 }
 
@@ -305,9 +302,9 @@ func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp
 
 // dialPeerRelays dials every offered in-room relay in parallel (each on its own
 // leg), so the first one to answer wins the race.
-func (r *runner) dialPeerRelays(ctx context.Context, offers []proto.RelayOffer, ch chan<- *winner, cnt *counter, seq uint64) {
+func (r *runner) dialPeerRelays(ctx context.Context, offers []proto.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) {
 	for _, off := range offers {
-		r.launchPeerRelay(ctx, off, ch, cnt, seq)
+		r.launchPeerRelay(ctx, off, ch, cnt, run)
 	}
 }
 
@@ -335,7 +332,7 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
 // the DirectAck) wins. A host candidate is bounded by lanDialTimeout, and a
 // blind srflx dial that cannot plausibly land is skipped (see
 // peerRelayTargetTimeout) so an unreachable relay fails fast.
-func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch chan<- *winner, cnt *counter, seq uint64) {
+func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch chan<- *winner, cnt *counter, run *raceRun) {
 	pub, err := parseHostKey(off.HostKey)
 	if err != nil || off.Token == "" {
 		r.dbg("peer-relay %s: bad offer: %v", off.Name, err)
@@ -356,7 +353,7 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
 			continue
 		}
-		r.launchProbeOpts(ctx, c, "peer-relay", ch, off.Token, tlsx, timeout, allow0RTT, cnt, seq)
+		r.launchProbeOpts(ctx, c, "peer-relay", ch, off.Token, tlsx, timeout, allow0RTT, cnt, run)
 	}
 }
 
@@ -405,21 +402,21 @@ func relayHasPublicIP(cands []proto.Candidate) bool {
 	return false
 }
 
-func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, seq uint64) {
-	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, seq)
+func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, cnt *counter, run *raceRun) {
+	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false, cnt, run)
 }
 
 // launchProbeOpts is launchProbe with an explicit per-candidate dial timeout and
 // 0-RTT policy. A peer-relay host candidate uses lanDialTimeout (a same-LAN R
 // answers in milliseconds); a peer-relay leg may use allow0RTT so a cached
 // session ticket resumes.
-func (r *runner) launchProbeOpts(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, cnt *counter, seq uint64) {
+func (r *runner) launchProbeOpts(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool, cnt *counter, run *raceRun) {
 	actx, acancel := context.WithTimeout(ctx, timeout)
-	a := r.register(acancel)
+	a := run.register(acancel)
 	if cnt != nil {
 		cnt.launch()
 	}
-	go r.probeQUIC(actx, a, c, kind, ch, token, tlsx, allow0RTT, cnt, seq)
+	go r.probeQUIC(actx, a, c, kind, ch, token, tlsx, allow0RTT, cnt, run)
 }
 
 // dialQUIC opens a QUIC connection to one candidate, using the runner's
@@ -447,7 +444,7 @@ func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, 
 // probeQUIC opens a QUIC connection to one candidate, pins the node's host key,
 // exchanges the rung-2 preface (which carries the punch token), and offers the
 // stream as a winner.
-func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, allow0RTT bool, cnt *counter, seq uint64) {
+func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, allow0RTT bool, cnt *counter, run *raceRun) {
 	if cnt != nil {
 		defer cnt.finish()
 	}
@@ -456,18 +453,18 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		r.dbg("probe %s: %v", c.Host, err)
 		return
 	}
-	if r.raceSeq.Load() != seq || r.chosen.Load() != nil {
+	if run.chosen.Load() != nil {
 		_ = w.rw.Close()
 		return
 	}
-	r.mu.Lock()
-	if r.aborted || r.raceSeq.Load() != seq || !r.chosen.CompareAndSwap(nil, w) {
-		r.mu.Unlock()
+	run.mu.Lock()
+	if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
+		run.mu.Unlock()
 		_ = w.rw.Close()
 		return
 	}
 	a.w.Store(w)
-	r.mu.Unlock()
+	run.mu.Unlock()
 	ch <- w
 }
 
@@ -880,13 +877,17 @@ func (r *runner) awaitEarly0RTT(ctx context.Context, w *winner) bool {
 		return true
 	case <-ctx.Done():
 		_ = w.rw.Close()
-		r.chosen.Store(nil)
+		if run := r.curRun.Load(); run != nil {
+			run.chosen.Store(nil)
+		}
 		return false
 	case <-t.C:
 		r.no0RTT.Store(true)
 		r.dbg("%s 0-RTT handshake did not settle within %s; falling back", w.kind, win)
 		_ = w.rw.Close()
-		r.chosen.Store(nil)
+		if run := r.curRun.Load(); run != nil {
+			run.chosen.Store(nil)
+		}
 		return false
 	}
 }
@@ -933,29 +934,29 @@ func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate, token
 	}()
 }
 
-func (r *runner) startRelay(ctx context.Context, ch chan<- *winner, cnt *counter, seq uint64) {
-	if ctx.Err() != nil || r.raceSeq.Load() != seq || r.chosen.Load() != nil {
+func (r *runner) startRelay(ctx context.Context, ch chan<- *winner, cnt *counter, run *raceRun) {
+	if ctx.Err() != nil || run.chosen.Load() != nil {
 		return
 	}
 	if start := r.cfg.startRelayFn; start != nil {
 		start(ctx, ch)
 		return
 	}
-	r.startRelayTransport(ch, cnt, seq)
+	r.startRelayTransport(ch, cnt, run)
 }
 
 // startRelayTransport opens the relay fallback through the RelayTransport and
 // offers it as a winner once the stream is ready. The dial runs on a detached
 // context: the winner must outlive the race (which is canceled the moment a
 // path is chosen), so a loser is torn down explicitly by abortLosers.
-func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, seq uint64) {
+func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, run *raceRun) {
 	dctx, dcancel := context.WithCancel(context.Background())
-	a := r.register(dcancel)
+	a := run.register(dcancel)
 	if cnt != nil {
 		cnt.launch()
 		cnt.relayStarted()
 	}
-	if dctx.Err() != nil || r.raceSeq.Load() != seq || r.chosen.Load() != nil {
+	if dctx.Err() != nil || run.chosen.Load() != nil {
 		dcancel()
 		if cnt != nil {
 			cnt.finish()
@@ -974,31 +975,33 @@ func (r *runner) startRelayTransport(ch chan<- *winner, cnt *counter, seq uint64
 		}
 		rw, err := r.transport.DialRelay(dctx)
 		if err != nil {
-			r.recordRelayErrIfSeq(seq, err)
+			run.mu.Lock()
+			run.relayErr = err
+			run.mu.Unlock()
 			r.dbg("relay: %v", err)
 			return
 		}
 		w := &winner{kind: "relay", rw: rw}
-		r.mu.Lock()
-		if r.aborted || r.raceSeq.Load() != seq || !r.chosen.CompareAndSwap(nil, w) {
-			r.mu.Unlock()
+		run.mu.Lock()
+		if run.aborted || !run.chosen.CompareAndSwap(nil, w) {
+			run.mu.Unlock()
 			_ = rw.Close()
 			return
 		}
 		a.w.Store(w)
-		r.mu.Unlock()
+		run.mu.Unlock()
 		ch <- w
 	}()
 }
 
-func (r *runner) register(cancel context.CancelFunc) *attempt {
+func (run *raceRun) register(cancel context.CancelFunc) *attempt {
 	a := &attempt{cancel: cancel}
-	r.mu.Lock()
-	aborted := r.aborted
+	run.mu.Lock()
+	aborted := run.aborted
 	if !aborted {
-		r.attempts = append(r.attempts, a)
+		run.attempts = append(run.attempts, a)
 	}
-	r.mu.Unlock()
+	run.mu.Unlock()
 	if aborted {
 		cancel()
 	}
@@ -1006,11 +1009,11 @@ func (r *runner) register(cancel context.CancelFunc) *attempt {
 }
 
 // abortLosers closes every attempt except the chosen winner.
-func (r *runner) abortLosers(chosen *winner) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.aborted = true
-	for _, a := range r.attempts {
+func (run *raceRun) abortLosers(chosen *winner) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	run.aborted = true
+	for _, a := range run.attempts {
 		if w := a.w.Load(); w != nil && w == chosen {
 			continue
 		}

@@ -96,10 +96,6 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		}
 	}()
 
-	// Clear the relay fallback's error so this race's "no path" report only ever
-	// reflects its own relay attempt.
-	r.recordRelayErr(nil)
-
 	// Snapshot the per-race material once, so a later reconnect mutation of
 	// r.token / r.tlsx cannot race a probe goroutine still winding down.
 	token := r.token
@@ -126,10 +122,10 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		close(directDone)
 	}
 	cnt := newCounter()
-	seq := r.raceSeq.Load()
+	run := r.newRace()
 
 	for _, c := range orderCandidates(lan) {
-		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, seq)
+		r.launchProbeOpts(raceCtx, c, "direct", ch, token, tlsx, lanDialTimeout, false, cnt, run)
 	}
 
 	// Launch public-unicast host candidates (global IPv6 / public IPv4) and
@@ -140,7 +136,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		directWG.Add(1)
 		go func() {
 			defer directWG.Done()
-			r.directTrack(directCtx, wanDirect, token, tlsx, seq, ch, carry, &carrySent)
+			r.directTrack(directCtx, wanDirect, token, tlsx, run, ch, carry, &carrySent)
 		}()
 	}
 
@@ -179,7 +175,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 			if !sleepCtx(raceCtx, r.headStart()) {
 				return
 			}
-			if r.chosen.Load() != nil {
+			if run.chosen.Load() != nil {
 				return
 			}
 		}
@@ -192,26 +188,26 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 			directWG.Add(1)
 			go func() {
 				defer directWG.Done()
-				r.directTrack(directCtx, wanPunch, token, tlsx, seq, ch, carry, &carrySent)
+				r.directTrack(directCtx, wanPunch, token, tlsx, run, ch, carry, &carrySent)
 			}()
 		}
 		if !peerRelay {
 			// Peer relay disabled: the central relay starts at once, exactly as
 			// before Relay-First had a peer-relay track.
-			r.startRelay(raceCtx, ch, cnt, seq)
+			r.startRelay(raceCtx, ch, cnt, run)
 			trackB()
 			return
 		}
 		// Track C: resolve the in-room peer-relay signaling first.
 		offers, deadline, ok := r.resolvePeerRelay(raceCtx, prCh)
 		if !ok {
-			if raceCtx.Err() != nil || r.chosen.Load() != nil {
+			if raceCtx.Err() != nil || run.chosen.Load() != nil {
 				return
 			}
 			// No relay offered: start the central relay at once, exactly as
 			// before (this keeps TestRelayFirstInstantRelay's <100 ms property),
 			// then run the WAN direct track.
-			r.startRelay(raceCtx, ch, cnt, seq)
+			r.startRelay(raceCtx, ch, cnt, run)
 			trackB()
 			return
 		}
@@ -220,21 +216,21 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		// central relay so a working peer relay wins the initial race
 		// deterministically instead of racing an already-connected relay.
 		trackB()
-		r.dialPeerRelays(raceCtx, offers, ch, cnt, seq)
+		r.dialPeerRelays(raceCtx, offers, ch, cnt, run)
 		r.holdPeerRelay(raceCtx, deadline)
-		if raceCtx.Err() != nil || r.chosen.Load() != nil {
+		if raceCtx.Err() != nil || run.chosen.Load() != nil {
 			// A peer relay (or the direct track) already won; Track A never
 			// starts, so the central relay's data plane stays untouched.
 			return
 		}
-		r.startRelay(raceCtx, ch, cnt, seq)
+		r.startRelay(raceCtx, ch, cnt, run)
 	}()
 
 	select {
 	case w := <-ch:
-		r.chosen.Store(w)
+		run.chosen.Store(w)
 		r.reportRoute(w)
-		r.abortLosers(w)
+		run.abortLosers(w)
 		if (w.kind == "relay" || w.kind == "peer-relay") && wantWan {
 			// Keep the in-flight direct track alive for the carryover swap: a
 			// peer relay can be upgraded straight to a settled direct-wan path
@@ -249,9 +245,9 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		// finish on directDone before declaring no path.
 		select {
 		case w := <-ch:
-			r.chosen.Store(w)
+			run.chosen.Store(w)
 			r.reportRoute(w)
-			r.abortLosers(w)
+			run.abortLosers(w)
 			if (w.kind == "relay" || w.kind == "peer-relay") && wantWan {
 				handoff = true
 				return w, carry, nil
@@ -260,23 +256,23 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		case <-directDone:
 			select {
 			case w := <-ch:
-				r.chosen.Store(w)
+				run.chosen.Store(w)
 				r.reportRoute(w)
-				r.abortLosers(w)
+				run.abortLosers(w)
 				return w, nil, nil
 			default:
 			}
 		case <-ctx.Done():
-			r.abortLosers(nil)
+			run.abortLosers(nil)
 			return nil, nil, ctx.Err()
 		}
-		r.abortLosers(nil)
-		if rerr := r.relayFailure(); rerr != nil {
+		run.abortLosers(nil)
+		if rerr := run.relayFailure(); rerr != nil {
 			return nil, nil, rerr
 		}
 		return nil, nil, fmt.Errorf("tunn.sh: no path to %s (no candidate answered and the relay failed)", r.cfg.Target)
 	case <-ctx.Done():
-		r.abortLosers(nil)
+		run.abortLosers(nil)
 		return nil, nil, ctx.Err()
 	}
 }
@@ -292,7 +288,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 // completed QUIC handshake and a real 1-RTT sample for acceptUpgrade, avoiding
 // 0-RTT false-win swaps and rejected-0-RTT stalls. It also never touches
 // the race counter because it may outlive relayFirstRace after a relay win.
-func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, seq uint64, ch, carry chan<- *winner, carrySent *atomic.Bool) {
+func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, run *raceRun, ch, carry chan<- *winner, carrySent *atomic.Bool) {
 	cands = orderCandidates(cands)
 	if len(cands) == 0 {
 		return
@@ -331,21 +327,21 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 	if first == nil {
 		return
 	}
-	// A later race may have reset the shared state (the session reconnected
-	// while this track was still dialing), or this race was already aborted
-	// without a winner: refuse to claim r.chosen or publish a carryover winner.
-	r.mu.Lock()
-	cur := r.chosen.Load()
-	if r.raceSeq.Load() != seq || (r.aborted && cur == nil) {
-		r.mu.Unlock()
+	// If this race was already aborted without a winner, or superseded by a
+	// later race (e.g. after a session reconnect), refuse to claim run.chosen
+	// or publish a carryover winner onto the session-long carry channel.
+	run.mu.Lock()
+	cur := run.chosen.Load()
+	if r.curRun.Load() != run || (run.aborted && cur == nil) {
+		run.mu.Unlock()
 		_ = first.rw.Close()
 		return
 	}
-	won := r.chosen.CompareAndSwap(nil, first)
+	won := run.chosen.CompareAndSwap(nil, first)
 	if !won {
-		cur = r.chosen.Load()
+		cur = run.chosen.Load()
 	}
-	r.mu.Unlock()
+	run.mu.Unlock()
 	if won {
 		if ctx.Err() != nil {
 			_ = first.rw.Close()
