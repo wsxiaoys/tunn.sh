@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"tunn.sh/e2e/internal/port"
 	"tunn.sh/internal/server"
 )
 
@@ -127,11 +128,12 @@ func runMain(args []string) int {
 
 	// 1. Start isolated local tunn.sh relay with on-disk RoomsDir so
 	// POST /relay/restart preserves room & member state across restarts.
-	relayPort, err := freePort()
+	relayPort, err := port.Get()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "qaharness: freePort:", err)
+		fmt.Fprintln(os.Stderr, "qaharness: port.Get:", err)
 		return 1
 	}
+	defer port.Release(relayPort)
 	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
 	roomsDir := filepath.Join(scratchDir, "rooms")
 	if err := os.MkdirAll(roomsDir, 0o700); err != nil {
@@ -474,15 +476,6 @@ func formatProcessExit(ps *os.ProcessState, waitErr error) string {
 		return fmt.Sprintf("code=%d signal=%s", code, ws.Signal())
 	}
 	return fmt.Sprintf("code=%d signal=none", code)
-}
-
-func freePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
 func waitTCP(addr string, timeout time.Duration) error {

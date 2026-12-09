@@ -30,19 +30,36 @@ func isSupportedMuxer(name string) bool {
 
 // resolveMuxerBinary locates the binary for a supported muxer, returning an
 // error wrapping errMuxerNotFound when absent.
+//
+// Resolution is portable: PATH first, then the user's own ~/.local/bin. rex
+// additionally honors a TUNN_QA_REX_BIN override so a host that keeps it
+// elsewhere can point the harness at it without a hardcoded path.
 func resolveMuxerBinary(name string) (string, error) {
 	switch name {
-	case "rex":
-		return findBinary("rex", "/opt/data/cache/scratch/rexbin/rex")
-	case "hc":
-		return findBinary("hc", "/opt/data/.local/bin/hc")
-	case "herdr":
-		return findBinary("herdr", "/opt/data/.local/bin/herdr")
-	case "tuios":
-		return findBinary("tuios", "/opt/data/.local/bin/tuios")
+	case "rex", "hc", "herdr", "tuios":
+		var fallbacks []string
+		if name == "rex" {
+			if p := os.Getenv("TUNN_QA_REX_BIN"); p != "" {
+				fallbacks = append(fallbacks, p)
+			}
+		}
+		if p := userLocalBin(name); p != "" {
+			fallbacks = append(fallbacks, p)
+		}
+		return findBinary(name, fallbacks...)
 	default:
 		return "", fmt.Errorf("%w: unsupported muxer %q (want hc|rex|herdr|tuios)", errMuxerNotFound, name)
 	}
+}
+
+// userLocalBin returns the conventional per-user ~/.local/bin/<name> path, or
+// "" when the home directory cannot be resolved.
+func userLocalBin(name string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "bin", name)
 }
 
 // isolatedMuxer holds a running isolated muxer instance and the env vars
@@ -97,10 +114,205 @@ func findBinary(name string, fallbacks ...string) (string, error) {
 	return "", fmt.Errorf("%w: %s not found in PATH or fallbacks %v", errMuxerNotFound, name, fallbacks)
 }
 
+// xdgSandbox is an isolated /tmp directory tree with standard XDG_* and HOME
+// subdirectories so an isolated muxer never touches host user state.
+type xdgSandbox struct {
+	baseDir  string
+	rtDir    string
+	stateDir string
+	cfgDir   string
+	dataDir  string
+	homeDir  string
+}
+
+func newXDGSandbox(label, prefix string) (*xdgSandbox, error) {
+	baseDir, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		return nil, fmt.Errorf("mkdirtemp %s: %w", label, err)
+	}
+	sb := &xdgSandbox{
+		baseDir:  baseDir,
+		rtDir:    filepath.Join(baseDir, "rt"),
+		stateDir: filepath.Join(baseDir, "state"),
+		cfgDir:   filepath.Join(baseDir, "cfg"),
+		dataDir:  filepath.Join(baseDir, "data"),
+		homeDir:  filepath.Join(baseDir, "home"),
+	}
+	for _, d := range []string{sb.rtDir, sb.stateDir, sb.cfgDir, sb.dataDir, sb.homeDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			sb.remove()
+			return nil, fmt.Errorf("mkdir %s: %w", d, err)
+		}
+	}
+	return sb, nil
+}
+
+func (s *xdgSandbox) env(extra ...string) []string {
+	out := make([]string, 0, 5+len(extra))
+	out = append(out,
+		"HOME="+s.homeDir,
+		"XDG_RUNTIME_DIR="+s.rtDir,
+		"XDG_STATE_HOME="+s.stateDir,
+		"XDG_CONFIG_HOME="+s.cfgDir,
+		"XDG_DATA_HOME="+s.dataDir,
+	)
+	return append(out, extra...)
+}
+
+func (s *xdgSandbox) remove() {
+	_ = os.RemoveAll(s.baseDir)
+}
+
+var errDaemonTimeout = errors.New("daemon readiness timeout")
+
+type daemonExitError struct {
+	err error
+}
+
+func (e daemonExitError) Error() string {
+	return fmt.Sprintf("daemon exited: %v", e.err)
+}
+
+func (e daemonExitError) Unwrap() error {
+	return e.err
+}
+
+// daemonProc owns an isolated muxer daemon subprocess, its log file, its single
+// cmd.Wait goroutine, and its temporary working directory.
+type daemonProc struct {
+	cmd     *exec.Cmd
+	logPath string
+	logFile *os.File
+	dir     string
+	done    chan struct{}
+	waitErr error
+}
+
+func startDaemon(name, label, dir, logPath string, env []string, bin string, args ...string) (*daemonProc, error) {
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("open %s log: %w", name, err)
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Env = env
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("start %s: %w", label, err)
+	}
+	d := &daemonProc{
+		cmd:     cmd,
+		logPath: logPath,
+		logFile: logFile,
+		dir:     dir,
+		done:    make(chan struct{}),
+	}
+	go func() {
+		d.waitErr = cmd.Wait()
+		close(d.done)
+	}()
+	return d, nil
+}
+
+// waitReady polls ready every 50ms until it returns true, the daemon exits
+// prematurely (daemonExitError), or timeout elapses (errDaemonTimeout).
+func (d *daemonProc) waitReady(timeout time.Duration, ready func() bool) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-d.done:
+			return daemonExitError{err: d.waitErr}
+		default:
+		}
+		if ready() {
+			return nil
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-d.done:
+			timer.Stop()
+			return daemonExitError{err: d.waitErr}
+		case <-timer.C:
+		}
+	}
+	select {
+	case <-d.done:
+		return daemonExitError{err: d.waitErr}
+	default:
+	}
+	return errDaemonTimeout
+}
+
+func (d *daemonProc) logLines() []string {
+	if d.logFile != nil {
+		_ = d.logFile.Sync()
+	}
+	raw, err := os.ReadFile(d.logPath)
+	if err != nil {
+		return nil
+	}
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, "[muxer-log] "+l)
+		}
+	}
+	return lines
+}
+
+// abort kills the daemon if still running, waits for its Wait goroutine,
+// closes the log file, and removes its working directory.
+func (d *daemonProc) abort() {
+	if d.cmd != nil && d.cmd.Process != nil {
+		select {
+		case <-d.done:
+		default:
+			_ = d.cmd.Process.Kill()
+			<-d.done
+		}
+	}
+	d.closeAndRemove()
+}
+
+// stop runs an optional graceful shutdown hook, then SIGTERMs the daemon,
+// waits up to 2s before SIGKILL, closes the log file, and removes its dir.
+func (d *daemonProc) stop(graceful func()) {
+	if graceful != nil {
+		graceful()
+	}
+	if d.cmd != nil && d.cmd.Process != nil {
+		select {
+		case <-d.done:
+		default:
+			_ = d.cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-d.done:
+			case <-time.After(2 * time.Second):
+				_ = d.cmd.Process.Kill()
+				<-d.done
+			}
+		}
+	}
+	d.closeAndRemove()
+}
+
+func (d *daemonProc) closeAndRemove() {
+	if d.logFile != nil {
+		_ = d.logFile.Close()
+		d.logFile = nil
+	}
+	if d.dir != "" {
+		_ = os.RemoveAll(d.dir)
+	}
+}
+
 // startIsolatedRex starts `rex server run --listen unix:///tmp/<short>/s.sock --exit-empty`
 // keeping the socket path well under the 104-byte Unix domain socket limit.
 func startIsolatedRex() (*isolatedMuxer, error) {
-	rexBin, err := findBinary("rex", "/opt/data/cache/scratch/rexbin/rex")
+	rexBin, err := resolveMuxerBinary("rex")
 	if err != nil {
 		return nil, err
 	}
@@ -117,41 +329,26 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 	homeDir := filepath.Join(sockDir, "home")
 	_ = os.MkdirAll(homeDir, 0o700)
 
-	rexLogPath := filepath.Join(sockDir, "rex-server.log")
-	rexLogFile, err := os.OpenFile(rexLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		_ = os.RemoveAll(sockDir)
-		return nil, fmt.Errorf("open rex log: %w", err)
-	}
-
 	rexEnv := mergeEnv(os.Environ(), []string{
 		"HOME=" + homeDir,
 		"REX_SERVER=unix://" + sockPath,
 		"PATH=" + filepath.Dir(rexBin) + ":" + os.Getenv("PATH"),
 	})
-	cmd := exec.Command(rexBin, "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
-	cmd.Env = rexEnv
-	cmd.Stdout = rexLogFile
-	cmd.Stderr = rexLogFile
-	if err := cmd.Start(); err != nil {
-		_ = rexLogFile.Close()
-		_ = os.RemoveAll(sockDir)
-		return nil, fmt.Errorf("start rex server: %w", err)
+	proc, err := startDaemon("rex", "rex server", sockDir, filepath.Join(sockDir, "rex-server.log"), rexEnv,
+		rexBin, "server", "run", "--listen", "unix://"+sockPath, "--exit-empty")
+	if err != nil {
+		return nil, err
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	ready := false
-	for time.Now().Before(deadline) {
-		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			ready = true
-			break
+	if err := proc.waitReady(5*time.Second, func() bool {
+		info, err := os.Stat(sockPath)
+		return err == nil && info.Mode()&os.ModeSocket != 0
+	}); err != nil {
+		proc.abort()
+		var exitErr daemonExitError
+		if errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("rex server exited prematurely: %v", exitErr.err)
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !ready {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = os.RemoveAll(sockDir)
 		return nil, fmt.Errorf("rex server socket %s did not appear within 5s", sockPath)
 	}
 
@@ -176,33 +373,10 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 					lines = append(lines, "[muxer-state] rex ls: "+s)
 				}
 			}
-			_ = rexLogFile.Sync()
-			if raw, err := os.ReadFile(rexLogPath); err == nil {
-				for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-					if l = strings.TrimSpace(l); l != "" {
-						lines = append(lines, "[muxer-log] "+l)
-					}
-				}
-			}
-			return lines
+			return append(lines, proc.logLines()...)
 		},
 		cleanup: func() {
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-				done := make(chan struct{})
-				go func() {
-					_ = cmd.Wait()
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-time.After(2 * time.Second):
-					_ = cmd.Process.Kill()
-					<-done
-				}
-			}
-			_ = rexLogFile.Close()
-			_ = os.RemoveAll(sockDir)
+			proc.stop(nil)
 		},
 	}, nil
 }
@@ -211,33 +385,16 @@ func startIsolatedRex() (*isolatedMuxer, error) {
 // directory via XDG_RUNTIME_DIR / XDG_STATE_HOME / XDG_CONFIG_HOME / HOME so it
 // never touches the host's default hc instance.
 func startIsolatedHC() (*isolatedMuxer, error) {
-	hcBin, err := findBinary("hc", "/opt/data/.local/bin/hc")
+	hcBin, err := resolveMuxerBinary("hc")
 	if err != nil {
 		return nil, err
 	}
-	baseDir, err := os.MkdirTemp("/tmp", "tqa-hc-*")
+	sb, err := newXDGSandbox("hc", "tqa-hc-*")
 	if err != nil {
-		return nil, fmt.Errorf("mkdirtemp hc: %w", err)
-	}
-	rtDir := filepath.Join(baseDir, "rt")
-	stateDir := filepath.Join(baseDir, "state")
-	cfgDir := filepath.Join(baseDir, "cfg")
-	dataDir := filepath.Join(baseDir, "data")
-	homeDir := filepath.Join(baseDir, "home")
-	for _, d := range []string{rtDir, stateDir, cfgDir, dataDir, homeDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			_ = os.RemoveAll(baseDir)
-			return nil, fmt.Errorf("mkdir %s: %w", d, err)
-		}
+		return nil, err
 	}
 
-	hcOverrides := []string{
-		"HOME=" + homeDir,
-		"XDG_RUNTIME_DIR=" + rtDir,
-		"XDG_STATE_HOME=" + stateDir,
-		"XDG_CONFIG_HOME=" + cfgDir,
-		"XDG_DATA_HOME=" + dataDir,
-	}
+	hcOverrides := sb.env()
 	// Strip host HC_* variables (e.g. HC_SCOPE, HC_TERMINAL_ID,
 	// HC_TERMINAL_SOCKET, HC_SOCKET, HC_SESSION) so running `make qa` from
 	// inside a host hc terminal never leaks the host session into the isolated
@@ -252,21 +409,21 @@ func startIsolatedHC() (*isolatedMuxer, error) {
 	statusCmd.Env = hcEnv
 	out, err := statusCmd.CombinedOutput()
 	if err != nil {
-		_ = os.RemoveAll(baseDir)
+		sb.remove()
 		return nil, fmt.Errorf("hc server status failed: %w\n%s", err, string(out))
 	}
 	var st struct {
 		PID int `json:"pid"`
 	}
 	if err := json.Unmarshal(out, &st); err != nil || st.PID <= 0 {
-		_ = os.RemoveAll(baseDir)
+		sb.remove()
 		return nil, fmt.Errorf("parse hc server status: %v\n%s", err, string(out))
 	}
 
-	sockPath := filepath.Join(rtDir, "herdr-core", "default.sock")
+	sockPath := filepath.Join(sb.rtDir, "herdr-core", "default.sock")
 	if info, err := os.Stat(sockPath); err != nil || info.Mode()&os.ModeSocket == 0 {
 		_ = syscall.Kill(st.PID, syscall.SIGTERM)
-		_ = os.RemoveAll(baseDir)
+		sb.remove()
 		return nil, fmt.Errorf("isolated hc socket %s not created", sockPath)
 	}
 
@@ -295,7 +452,7 @@ func startIsolatedHC() (*isolatedMuxer, error) {
 					lines = append(lines, "[muxer-state] hc terminals: "+strings.Join(parts, ", "))
 				}
 			}
-			coreLog := filepath.Join(stateDir, "herdr-core", "default", "core.log")
+			coreLog := filepath.Join(sb.stateDir, "herdr-core", "default", "core.log")
 			if raw, err := os.ReadFile(coreLog); err == nil {
 				for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 					if l = strings.TrimSpace(l); l != "" {
@@ -314,7 +471,7 @@ func startIsolatedHC() (*isolatedMuxer, error) {
 				time.Sleep(150 * time.Millisecond)
 				_ = syscall.Kill(st.PID, syscall.SIGKILL)
 			}
-			_ = os.RemoveAll(baseDir)
+			sb.remove()
 		},
 	}, nil
 }
@@ -323,94 +480,49 @@ func startIsolatedHC() (*isolatedMuxer, error) {
 // at HERDR_SOCKET_PATH under a short /tmp directory so it never touches the
 // host's default herdr session.
 func startIsolatedHerdr() (*isolatedMuxer, error) {
-	herdrBin, err := findBinary("herdr", "/opt/data/.local/bin/herdr")
+	herdrBin, err := resolveMuxerBinary("herdr")
 	if err != nil {
 		return nil, err
 	}
-	baseDir, err := os.MkdirTemp("/tmp", "tqa-hd-*")
+	sb, err := newXDGSandbox("herdr", "tqa-hd-*")
 	if err != nil {
-		return nil, fmt.Errorf("mkdirtemp herdr: %w", err)
+		return nil, err
 	}
-	sockPath := filepath.Join(baseDir, "h.sock")
+	sockPath := filepath.Join(sb.baseDir, "h.sock")
 	if len(sockPath) >= 104 {
-		_ = os.RemoveAll(baseDir)
+		sb.remove()
 		return nil, fmt.Errorf("herdr socket path too long (%d bytes): %s", len(sockPath), sockPath)
 	}
-
-	rtDir := filepath.Join(baseDir, "rt")
-	stateDir := filepath.Join(baseDir, "state")
-	cfgDir := filepath.Join(baseDir, "cfg")
-	dataDir := filepath.Join(baseDir, "data")
-	homeDir := filepath.Join(baseDir, "home")
-	for _, d := range []string{rtDir, stateDir, cfgDir, dataDir, homeDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			_ = os.RemoveAll(baseDir)
-			return nil, fmt.Errorf("mkdir %s: %w", d, err)
-		}
-	}
-	if err := writeHerdrNoOnboardingConfig(cfgDir); err != nil {
-		_ = os.RemoveAll(baseDir)
+	if err := writeHerdrNoOnboardingConfig(sb.cfgDir); err != nil {
+		sb.remove()
 		return nil, err
 	}
 
-	herdrLogPath := filepath.Join(baseDir, "herdr-server.log")
-	herdrLogFile, err := os.OpenFile(herdrLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		_ = os.RemoveAll(baseDir)
-		return nil, fmt.Errorf("open herdr log: %w", err)
-	}
-
-	herdrOverrides := []string{
-		"HOME=" + homeDir,
-		"HERDR_SOCKET_PATH=" + sockPath,
-		"XDG_RUNTIME_DIR=" + rtDir,
-		"XDG_STATE_HOME=" + stateDir,
-		"XDG_CONFIG_HOME=" + cfgDir,
-		"XDG_DATA_HOME=" + dataDir,
-	}
+	herdrOverrides := sb.env("HERDR_SOCKET_PATH=" + sockPath)
 	herdrEnv := mergeEnv(os.Environ(), append(append([]string{}, herdrOverrides...),
 		"PATH="+filepath.Dir(herdrBin)+":"+os.Getenv("PATH"),
 	))
 
-	cmd := exec.Command(herdrBin, "server")
-	cmd.Env = herdrEnv
-	cmd.Stdout = herdrLogFile
-	cmd.Stderr = herdrLogFile
-	if err := cmd.Start(); err != nil {
-		_ = herdrLogFile.Close()
-		_ = os.RemoveAll(baseDir)
-		return nil, fmt.Errorf("start herdr server: %w", err)
+	proc, err := startDaemon("herdr", "herdr server", sb.baseDir, filepath.Join(sb.baseDir, "herdr-server.log"), herdrEnv,
+		herdrBin, "server")
+	if err != nil {
+		return nil, err
 	}
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	ready := false
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-waitDone:
-			_ = herdrLogFile.Close()
-			_ = os.RemoveAll(baseDir)
-			return nil, fmt.Errorf("herdr server exited prematurely: %v", err)
-		default:
+	if err := proc.waitReady(5*time.Second, func() bool {
+		info, err := os.Stat(sockPath)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			return false
 		}
-		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			stCmd := exec.Command(herdrBin, "status", "server", "--json")
-			stCmd.Env = herdrEnv
-			if stCmd.Run() == nil {
-				ready = true
-				break
-			}
+		stCmd := exec.Command(herdrBin, "status", "server", "--json")
+		stCmd.Env = herdrEnv
+		return stCmd.Run() == nil
+	}); err != nil {
+		proc.abort()
+		var exitErr daemonExitError
+		if errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("herdr server exited prematurely: %v", exitErr.err)
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !ready {
-		_ = cmd.Process.Kill()
-		<-waitDone
-		_ = herdrLogFile.Close()
-		_ = os.RemoveAll(baseDir)
 		return nil, fmt.Errorf("herdr server socket %s did not become healthy within 5s", sockPath)
 	}
 
@@ -429,35 +541,14 @@ func startIsolatedHerdr() (*isolatedMuxer, error) {
 			} else {
 				lines = append(lines, fmt.Sprintf("[muxer-state] herdr tab list err: %v", err))
 			}
-			_ = herdrLogFile.Sync()
-			if raw, err := os.ReadFile(herdrLogPath); err == nil {
-				for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-					if l = strings.TrimSpace(l); l != "" {
-						lines = append(lines, "[muxer-log] "+l)
-					}
-				}
-			}
-			return lines
+			return append(lines, proc.logLines()...)
 		},
 		cleanup: func() {
-			stopCmd := exec.Command(herdrBin, "server", "stop")
-			stopCmd.Env = herdrEnv
-			_ = stopCmd.Run()
-			if cmd.Process != nil {
-				select {
-				case <-waitDone:
-				default:
-					_ = cmd.Process.Signal(syscall.SIGTERM)
-					select {
-					case <-waitDone:
-					case <-time.After(2 * time.Second):
-						_ = cmd.Process.Kill()
-						<-waitDone
-					}
-				}
-			}
-			_ = herdrLogFile.Close()
-			_ = os.RemoveAll(baseDir)
+			proc.stop(func() {
+				stopCmd := exec.Command(herdrBin, "server", "stop")
+				stopCmd.Env = herdrEnv
+				_ = stopCmd.Run()
+			})
 		},
 	}, nil
 }
@@ -466,53 +557,29 @@ func startIsolatedHerdr() (*isolatedMuxer, error) {
 // under an isolated XDG_RUNTIME_DIR/HOME so it never touches the host's default
 // tuios daemon or saved sessions.
 func startIsolatedTuios() (*isolatedMuxer, error) {
-	tuiosBin, err := findBinary("tuios", "/opt/data/.local/bin/tuios")
+	tuiosBin, err := resolveMuxerBinary("tuios")
 	if err != nil {
 		return nil, err
 	}
-	baseDir, err := os.MkdirTemp("/tmp", "tqa-tu-*")
+	sb, err := newXDGSandbox("tuios", "tqa-tu-*")
 	if err != nil {
-		return nil, fmt.Errorf("mkdirtemp tuios: %w", err)
+		return nil, err
 	}
-
-	rtDir := filepath.Join(baseDir, "rt")
-	stateDir := filepath.Join(baseDir, "state")
-	cfgDir := filepath.Join(baseDir, "cfg")
-	dataDir := filepath.Join(baseDir, "data")
-	homeDir := filepath.Join(baseDir, "home")
-	for _, d := range []string{rtDir, stateDir, cfgDir, dataDir, homeDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			_ = os.RemoveAll(baseDir)
-			return nil, fmt.Errorf("mkdir %s: %w", d, err)
-		}
-	}
-	if err := writeTuiosTerminalModeConfig(cfgDir); err != nil {
-		_ = os.RemoveAll(baseDir)
+	if err := writeTuiosTerminalModeConfig(sb.cfgDir); err != nil {
+		sb.remove()
 		return nil, err
 	}
 
-	suffix := strings.TrimPrefix(filepath.Base(baseDir), "tqa-tu-")
+	suffix := strings.TrimPrefix(filepath.Base(sb.baseDir), "tqa-tu-")
 	serverName := "qa-" + suffix
-	sockPath := filepath.Join(rtDir, "tuios", "servers", serverName, "tuios.sock")
+	sockPath := filepath.Join(sb.rtDir, "tuios", "servers", serverName, "tuios.sock")
 	if len(sockPath) >= 104 {
-		_ = os.RemoveAll(baseDir)
+		sb.remove()
 		return nil, fmt.Errorf("tuios socket path too long (%d bytes): %s", len(sockPath), sockPath)
 	}
 
-	tuiosLogPath := filepath.Join(baseDir, "tuios-daemon.log")
-	tuiosLogFile, err := os.OpenFile(tuiosLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		_ = os.RemoveAll(baseDir)
-		return nil, fmt.Errorf("open tuios log: %w", err)
-	}
-
-	tuiosOverrides := []string{
-		"HOME=" + homeDir,
-		"XDG_RUNTIME_DIR=" + rtDir,
-		"XDG_STATE_HOME=" + stateDir,
-		"XDG_CONFIG_HOME=" + cfgDir,
-		"XDG_DATA_HOME=" + dataDir,
-		"TUIOS_SERVER=" + serverName,
+	tuiosOverrides := sb.env(
+		"TUIOS_SERVER="+serverName,
 		// Neutralize the host's tuios socket. internal/node/muxer_tuios.go's
 		// ChildEnv re-exports os.Getenv("TUIOS_SOCKET") verbatim to the
 		// `tuios attach` child it spawns, so when `make qa` runs from inside a
@@ -521,73 +588,41 @@ func startIsolatedTuios() (*isolatedMuxer, error) {
 		// isolated socket instead (mergeEnv makes the override win over the
 		// inherited environment). Observed without this: a host TUIOS_SOCKET
 		// in the environment leaks through and the isolated daemon exits 1.
-		"TUIOS_SOCKET=" + sockPath,
-	}
+		"TUIOS_SOCKET="+sockPath,
+	)
 	tuiosEnv := mergeEnv(os.Environ(), append(append([]string{}, tuiosOverrides...),
 		"PATH="+filepath.Dir(tuiosBin)+":"+os.Getenv("PATH"),
 	))
 
-	cmd := exec.Command(tuiosBin, "daemon", "--server", serverName, "--no-restore")
-	cmd.Env = tuiosEnv
-	cmd.Stdout = tuiosLogFile
-	cmd.Stderr = tuiosLogFile
-	if err := cmd.Start(); err != nil {
-		_ = tuiosLogFile.Close()
-		_ = os.RemoveAll(baseDir)
-		return nil, fmt.Errorf("start tuios daemon: %w", err)
+	proc, err := startDaemon("tuios", "tuios daemon", sb.baseDir, filepath.Join(sb.baseDir, "tuios-daemon.log"), tuiosEnv,
+		tuiosBin, "daemon", "--server", serverName, "--no-restore")
+	if err != nil {
+		return nil, err
 	}
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	ready := false
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-waitDone:
-			_ = tuiosLogFile.Close()
-			_ = os.RemoveAll(baseDir)
-			return nil, fmt.Errorf("tuios daemon exited prematurely: %v", err)
-		default:
+	if err := proc.waitReady(5*time.Second, func() bool {
+		info, err := os.Stat(sockPath)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			return false
 		}
-		if info, err := os.Stat(sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-			lsCmd := exec.Command(tuiosBin, "--server", serverName, "ls", "--json")
-			lsCmd.Env = tuiosEnv
-			if lsCmd.Run() == nil {
-				ready = true
-				break
-			}
+		lsCmd := exec.Command(tuiosBin, "--server", serverName, "ls", "--json")
+		lsCmd.Env = tuiosEnv
+		return lsCmd.Run() == nil
+	}); err != nil {
+		proc.abort()
+		var exitErr daemonExitError
+		if errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("tuios daemon exited prematurely: %v", exitErr.err)
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !ready {
-		_ = cmd.Process.Kill()
-		<-waitDone
-		_ = tuiosLogFile.Close()
-		_ = os.RemoveAll(baseDir)
 		return nil, fmt.Errorf("tuios daemon socket %s did not become healthy within 5s", sockPath)
 	}
 
 	cleanupDaemon := func() {
-		killCmd := exec.Command(tuiosBin, "--server", serverName, "kill-server")
-		killCmd.Env = tuiosEnv
-		_ = killCmd.Run()
-		if cmd.Process != nil {
-			select {
-			case <-waitDone:
-			default:
-				_ = cmd.Process.Signal(syscall.SIGTERM)
-				select {
-				case <-waitDone:
-				case <-time.After(2 * time.Second):
-					_ = cmd.Process.Kill()
-					<-waitDone
-				}
-			}
-		}
-		_ = tuiosLogFile.Close()
-		_ = os.RemoveAll(baseDir)
+		proc.stop(func() {
+			killCmd := exec.Command(tuiosBin, "--server", serverName, "kill-server")
+			killCmd.Env = tuiosEnv
+			_ = killCmd.Run()
+		})
 	}
 
 	newCmd := exec.Command(tuiosBin, "--server", serverName, "new", "--detach")
@@ -597,32 +632,25 @@ func startIsolatedTuios() (*isolatedMuxer, error) {
 		return nil, fmt.Errorf("tuios new --detach failed: %w\n%s", err, strings.TrimSpace(string(out)))
 	}
 
-	winDeadline := time.Now().Add(5 * time.Second)
-	winReady := false
 	var lastWinOut string
 	var lastWinErr error
-	for time.Now().Before(winDeadline) {
-		select {
-		case err := <-waitDone:
-			_ = tuiosLogFile.Close()
-			_ = os.RemoveAll(baseDir)
-			return nil, fmt.Errorf("tuios daemon exited while creating session: %v", err)
-		default:
-		}
+	if err := proc.waitReady(5*time.Second, func() bool {
 		lwCmd := exec.Command(tuiosBin, "--server", serverName, "list-windows", "--all", "--json")
 		lwCmd.Env = tuiosEnv
 		out, err := lwCmd.CombinedOutput()
 		lastWinOut = strings.TrimSpace(string(out))
 		lastWinErr = err
-		if err == nil {
-			if total, perr := parseTuiosWindowTotal(out); perr == nil && total >= 1 {
-				winReady = true
-				break
-			}
+		if err != nil {
+			return false
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !winReady {
+		total, perr := parseTuiosWindowTotal(out)
+		return perr == nil && total >= 1
+	}); err != nil {
+		var exitErr daemonExitError
+		if errors.As(err, &exitErr) {
+			proc.abort()
+			return nil, fmt.Errorf("tuios daemon exited while creating session: %v", exitErr.err)
+		}
 		cleanupDaemon()
 		return nil, fmt.Errorf("tuios session window did not become ready within 5s (last err=%v, out=%q)", lastWinErr, compactSingleLine(lastWinOut, 240))
 	}
@@ -642,15 +670,7 @@ func startIsolatedTuios() (*isolatedMuxer, error) {
 			} else {
 				lines = append(lines, fmt.Sprintf("[muxer-state] tuios list-windows err: %v", err))
 			}
-			_ = tuiosLogFile.Sync()
-			if raw, err := os.ReadFile(tuiosLogPath); err == nil {
-				for _, l := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-					if l = strings.TrimSpace(l); l != "" {
-						lines = append(lines, "[muxer-log] "+l)
-					}
-				}
-			}
-			return lines
+			return append(lines, proc.logLines()...)
 		},
 		cleanup: cleanupDaemon,
 	}, nil
