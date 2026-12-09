@@ -639,6 +639,16 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 	defer probeEP.Close()
 	r := stunRunnerOn(t, probeEP, v4Stun.String(), v6Stun.String())
 	r.hasPublicV6 = func() bool { return true }
+	// Warm the gather before the asserted one. The assertion below is bounded by
+	// the product's v6StunGrace (150ms, dial.go:115), measured from the moment
+	// IPv4 STUN settles; on a cold runner the *first* in-process gather can
+	// exceed that window under -race (measured: 1-3 nil srflx6 per 200
+	// fresh-world runs), while every later gather on the same runner never did
+	// (0/400, v6 RTT ~0.15ms). The throwaway call keeps the assertion on the
+	// product's dual-STUN path instead of the process's cold-start scheduling.
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, _, _ = r.gatherStunDual(warmCtx)
+	warmCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, srflx6, _ := r.gatherStunDual(ctx)
@@ -2567,9 +2577,17 @@ func TestNatlabDegradePortHopStaysDirectOnFreshPort(t *testing.T) {
 	h.ready.Store(true)
 
 	// Throttle only the first caller source port (per-5-tuple QoS), leaving
-	// nodeEP and all future caller ports clean.
+	// nodeEP and all future caller ports clean. The one-way latency is set
+	// above the product's DirectDegradeRTTThreshold (300ms, degrade.go) so the
+	// throttled path is suspect on its measured RTT alone. At 200ms the sampled
+	// RTT was ~210-250ms — UNDER the threshold — so the suspect verdict (and
+	// the hop with it) depended on a jitter/loss retransmit occasionally
+	// sampling >300ms; on a loaded -race runner that sometimes never happened
+	// inside the observation window (measured: 1/20 red under concurrent
+	// race-suite load, missing the window at 18.05s). At 350ms the sampled RTT
+	// stays above the threshold deterministically.
 	h.impairCallerEndpoint(0, natlab.Impairment{
-		Latency:  200 * time.Millisecond,
+		Latency:  350 * time.Millisecond,
 		Jitter:   50 * time.Millisecond,
 		LossRate: 0.20,
 	})
