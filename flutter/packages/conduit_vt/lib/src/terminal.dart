@@ -279,6 +279,11 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   @override
   bool get synchronizedOutputMode => _synchronizedOutputMode;
 
+  /// True while the terminal is buffering output inside a DEC Mode 2026
+  /// synchronized-output block or a coalesced bare screen-clear chunk.
+  bool get hasPendingVisualBatch =>
+      _synchronizedOutputMode || _pendingClear.isNotEmpty;
+
   /// Current active buffer of the terminal. This is initially [mainBuffer] and
   /// can be switched back and forth from [altBuffer] to [mainBuffer] when
   /// the underlying program requests it.

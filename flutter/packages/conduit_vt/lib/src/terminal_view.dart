@@ -17,6 +17,7 @@ import 'package:conduit_vt/src/ui/input_map.dart';
 import 'package:conduit_vt/src/ui/keyboard_listener.dart';
 import 'package:conduit_vt/src/ui/keyboard_visibility.dart';
 import 'package:conduit_vt/src/ui/render.dart';
+import 'package:conduit_vt/src/ui/resize_hold_controller.dart';
 import 'package:conduit_vt/src/ui/scroll_handler.dart';
 import 'package:conduit_vt/src/ui/shortcut/actions.dart';
 import 'package:conduit_vt/src/ui/shortcut/shortcuts.dart';
@@ -55,6 +56,7 @@ class TerminalView extends StatefulWidget {
     this.hardwareKeyboardOnly = false,
     this.simulateScroll = true,
     this.reservesTap,
+    this.resizeHoldController,
   });
 
   /// The underlying terminal that this widget renders.
@@ -164,6 +166,10 @@ class TerminalView extends StatefulWidget {
   /// neither its press nor its release — even while the program has mouse
   /// reporting on; [onTapUp] still runs. Null forwards every tap as before.
   final bool Function(CellOffset cell)? reservesTap;
+
+  /// Optional transport-agnostic handle that coordinates remote PTY resize
+  /// dispatch and immediate hold release with [RenderTerminal].
+  final TerminalResizeHoldController? resizeHoldController;
 
   @override
   State<TerminalView> createState() => TerminalViewState();
@@ -330,6 +336,7 @@ class TerminalViewState extends State<TerminalView> {
             alwaysShowCursor: widget.alwaysShowCursor,
             onEditableRect: _onEditableRect,
             composingText: _composingText,
+            resizeHoldController: widget.resizeHoldController,
           );
         },
       ),
@@ -353,11 +360,13 @@ class TerminalViewState extends State<TerminalView> {
         deleteDetection: widget.deleteDetection,
         onInsert: _onInsert,
         onDelete: () {
+          releaseResizeHold();
           scrollToBottom();
           widget.terminal.keyInput(TerminalKey.backspace);
         },
         onComposing: _onComposing,
         onAction: (action) {
+          releaseResizeHold();
           scrollToBottom();
           // Android sends TextInputAction.newline when the user presses the virtual keyboard's enter key.
           if (action == TextInputAction.done ||
@@ -384,6 +393,7 @@ class TerminalViewState extends State<TerminalView> {
     child = TerminalActions(
       terminal: widget.terminal,
       controller: _controller,
+      onPaste: releaseResizeHold,
       child: child,
     );
 
@@ -937,6 +947,7 @@ class TerminalViewState extends State<TerminalView> {
   }
 
   void _onInsert(String text) {
+    releaseResizeHold();
     final key = charToTerminalKey(text.trim());
 
     // On mobile platforms there is no guarantee that virtual keyboard will
@@ -989,6 +1000,7 @@ class TerminalViewState extends State<TerminalView> {
     );
 
     if (handled) {
+      releaseResizeHold();
       scrollToBottom();
     }
 
@@ -1016,6 +1028,9 @@ class TerminalViewState extends State<TerminalView> {
     final atBottom = metrics.pixels >= metrics.maxScrollExtent - _bottomEpsilon;
 
     if (notification is UserScrollNotification) {
+      if (notification.direction != ScrollDirection.idle) {
+        render.releaseResizeHold();
+      }
       if (notification.direction == ScrollDirection.forward) {
         render.stickToBottom = false;
       } else if (notification.direction == ScrollDirection.reverse && atBottom) {
@@ -1026,12 +1041,15 @@ class TerminalViewState extends State<TerminalView> {
 
     if (notification is ScrollUpdateNotification) {
       final delta = notification.scrollDelta ?? 0.0;
+      final isBallistic = notification.dragDetails == null &&
+          (_scrollableKey.currentState?.position.isScrollingNotifier.value ??
+              false);
+      if (!isBallistic && delta != 0) {
+        render.releaseResizeHold();
+      }
       if (atBottom && delta >= 0) {
         render.stickToBottom = true;
       } else if (delta < 0) {
-        final isBallistic = notification.dragDetails == null &&
-            (_scrollableKey.currentState?.position.isScrollingNotifier.value ??
-                false);
         if (!isBallistic) {
           render.stickToBottom = false;
         }
@@ -1049,11 +1067,26 @@ class TerminalViewState extends State<TerminalView> {
     return false;
   }
 
+  /// Signals that the remote PTY resize has been dispatched over the transport.
+  void notifyRemoteResizeSent() {
+    if (_viewportKey.currentContext != null) {
+      renderTerminal.notifyRemoteResizeSent();
+    }
+  }
+
+  /// Immediately releases any active resize presentation hold.
+  void releaseResizeHold() {
+    if (_viewportKey.currentContext != null) {
+      renderTerminal.releaseResizeHold();
+    }
+  }
+
   /// Jumps to the bottom of the scrollback buffer and arms follow-bottom so
   /// subsequent output continues tracking the bottom even when already at
   /// `maxScrollExtent` (e.g. `0 == 0` after a buffer reset).
   void scrollToBottom() {
     if (_viewportKey.currentContext != null) {
+      renderTerminal.releaseResizeHold();
       renderTerminal.stickToBottom = true;
     }
     final position = _scrollableKey.currentState?.position;
@@ -1085,6 +1118,7 @@ class _TerminalView extends LeafRenderObjectWidget {
     required this.alwaysShowCursor,
     this.onEditableRect,
     this.composingText,
+    this.resizeHoldController,
   });
 
   final Terminal terminal;
@@ -1119,6 +1153,8 @@ class _TerminalView extends LeafRenderObjectWidget {
 
   final String? composingText;
 
+  final TerminalResizeHoldController? resizeHoldController;
+
   @override
   RenderTerminal createRenderObject(BuildContext context) {
     return RenderTerminal(
@@ -1138,6 +1174,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       alwaysShowCursor: alwaysShowCursor,
       onEditableRect: onEditableRect,
       composingText: composingText,
+      resizeHoldController: resizeHoldController,
     );
   }
 
@@ -1159,6 +1196,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..cursorType = cursorType
       ..alwaysShowCursor = alwaysShowCursor
       ..onEditableRect = onEditableRect
-      ..composingText = composingText;
+      ..composingText = composingText
+      ..resizeHoldController = resizeHoldController;
   }
 }

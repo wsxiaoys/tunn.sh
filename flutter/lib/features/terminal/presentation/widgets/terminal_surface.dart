@@ -215,6 +215,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               widget.session.terminal,
               key: _terminalViewKey,
               controller: _terminalController,
+              resizeHoldController: widget.session.resizeHold,
               scrollController: widget.scrollController,
               lockMainBufferHeight:
                   defaultTargetPlatform == TargetPlatform.iOS ||

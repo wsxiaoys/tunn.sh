@@ -9,12 +9,15 @@ class TerminalActions extends StatelessWidget {
     super.key,
     required this.terminal,
     required this.controller,
+    this.onPaste,
     required this.child,
   });
 
   final Terminal terminal;
 
   final TerminalController controller;
+
+  final VoidCallback? onPaste;
 
   final Widget child;
 
@@ -27,6 +30,7 @@ class TerminalActions extends StatelessWidget {
             final data = await Clipboard.getData(Clipboard.kTextPlain);
             final text = data?.text;
             if (text != null) {
+              onPaste?.call();
               terminal.paste(text);
               controller.clearSelection();
             }
