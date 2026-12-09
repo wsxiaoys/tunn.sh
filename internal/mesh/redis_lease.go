@@ -146,6 +146,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 	defer cancel()
 	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		p.Set(ctx, redisNodeKey(n.Key), d.leaseJSON(n, e), leaseTTL)
+		p.Del(ctx, redisNodeSeenKey(n.Key))
 		deleteOlderAgentsScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(e))
 		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)

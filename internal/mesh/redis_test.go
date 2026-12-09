@@ -1022,4 +1022,11 @@ func TestRedisLastSeenOnDisconnect(t *testing.T) {
 	if !strings.Contains(err.Error(), "node is offline for 10m") {
 		t.Fatalf("b.Resolve(gpu.tunn) err = %q; want substring %q", err.Error(), "node is offline for 10m")
 	}
+
+	// Reconnecting must clear :seen so a later unclean disconnect does not
+	// report the stale timestamp from an earlier disconnect.
+	connectLeased(t, a, gpu)
+	if f.mr.Exists(seenKey) {
+		t.Fatalf("%s still exists after reconnect", seenKey)
+	}
 }

@@ -23,6 +23,8 @@ import (
 //	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds,
 //	                      candidates, room, host_key, platform, shell,
 //	                      since}, EX 30
+//	tunn:node:<key>:seen  unix seconds of the node's last clean disconnect,
+//	                      EX 24h; cleared on reconnect
 //	tunn:edge:<id>:nodes  set of the node keys edge <id> holds, EX 30
 //	tunn:edge:<id>        edge <id>'s inter-edge dial address, EX 30; absent
 //	                      when the edge has none (no --edge-addr)
