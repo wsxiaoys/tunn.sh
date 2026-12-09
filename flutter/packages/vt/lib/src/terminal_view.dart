@@ -522,6 +522,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
       formatter.dispose();
     }
     await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) {
+      return text;
+    }
     _hideSelectionToolbar();
     clearSelection();
     return text;
@@ -550,6 +553,9 @@ class VtTerminalViewState extends State<VtTerminalView> {
       return PasteResult.rejected;
     }
     final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) {
+      return null;
+    }
     final text = data?.text;
     if (text == null || text.isEmpty) {
       return null;
@@ -1064,15 +1070,24 @@ class _VtViewportRenderBox extends RenderBox {
     required this.scrollbarProvider,
     required this.onScrollPixelsChanged,
     required this.onResize,
-  });
+  }) : _lastCellSize = _painter.cellSize;
 
   TerminalPainter _painter;
+  Size _lastCellSize;
+
   set painter(TerminalPainter value) {
+    final nextCellSize = value.cellSize;
+    final cellSizeChanged = nextCellSize != _lastCellSize;
     if (identical(_painter, value)) {
+      if (cellSizeChanged) {
+        _lastCellSize = nextCellSize;
+        markNeedsLayout();
+      }
       markNeedsPaint();
       return;
     }
     _painter = value;
+    _lastCellSize = nextCellSize;
     markNeedsLayout();
   }
 
@@ -1159,6 +1174,7 @@ class _VtViewportRenderBox extends RenderBox {
   @override
   void performLayout() {
     final cell = _painter.cellSize;
+    _lastCellSize = cell;
     if (_autoResize &&
         cell.width > 0 &&
         cell.height > 0 &&

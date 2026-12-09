@@ -31,6 +31,28 @@ Widget _wrap(Widget child, {Size size = const Size(640, 320)}) {
   );
 }
 
+const _candidateMonospaceFonts = <String>[
+  '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+  '/usr/share/fonts/TTF/DejaVuSansMono.ttf',
+  '/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf',
+  '/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf',
+  '/System/Library/Fonts/SFNSMono.ttf',
+  '/System/Library/Fonts/Monaco.ttf',
+  '/System/Library/Fonts/Supplemental/Courier New.ttf',
+  '/Library/Fonts/DejaVuSansMono.ttf',
+  r'C:\Windows\Fonts\consola.ttf',
+];
+
+File? _findMonospaceFont() {
+  for (final path in _candidateMonospaceFonts) {
+    final file = File(path);
+    if (file.existsSync()) {
+      return file;
+    }
+  }
+  return null;
+}
+
 void main() {
   testWidgets(
     'encodes key events through VtKeyboard/VtKeyEventMapper and routes paste',
@@ -402,11 +424,93 @@ void main() {
   );
 
   testWidgets(
-    'renders scripted VtTerminal frame with DejaVuSansMono and captures PNG',
+    'autoResize reflows terminal grid when textStyle.fontSize or textScaler changes',
     (tester) async {
-      const fontPath = '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf';
-      final fontFile = File(fontPath);
-      expect(fontFile.existsSync(), isTrue);
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      const viewportSize = Size(400, 200);
+
+      addTearDown(terminal.dispose);
+
+      Widget buildView({
+        required double fontSize,
+        required TextScaler textScaler,
+      }) {
+        return _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            textStyle: TerminalStyle(fontSize: fontSize),
+            textScaler: textScaler,
+          ),
+          size: viewportSize,
+        );
+      }
+
+      await tester.pumpWidget(
+        buildView(fontSize: 14, textScaler: TextScaler.noScaling),
+      );
+      await tester.pump();
+
+      final initialCols = terminal.cols;
+      final initialRows = terminal.rows;
+      final initialCell = viewKey.currentState!.cellSize;
+      expect(initialCols, (viewportSize.width / initialCell.width).floor());
+      expect(initialRows, (viewportSize.height / initialCell.height).floor());
+
+      // Doubling fontSize must trigger relayout and shrink cols x rows.
+      await tester.pumpWidget(
+        buildView(fontSize: 28, textScaler: TextScaler.noScaling),
+      );
+      await tester.pump();
+
+      final largerFontCell = viewKey.currentState!.cellSize;
+      expect(largerFontCell.width, greaterThan(initialCell.width));
+      expect(largerFontCell.height, greaterThan(initialCell.height));
+      expect(terminal.cols, lessThan(initialCols));
+      expect(terminal.rows, lessThan(initialRows));
+      expect(
+        terminal.cols,
+        (viewportSize.width / largerFontCell.width).floor(),
+      );
+      expect(
+        terminal.rows,
+        (viewportSize.height / largerFontCell.height).floor(),
+      );
+
+      // Restoring fontSize restores the original grid.
+      await tester.pumpWidget(
+        buildView(fontSize: 14, textScaler: TextScaler.noScaling),
+      );
+      await tester.pump();
+
+      expect(terminal.cols, initialCols);
+      expect(terminal.rows, initialRows);
+
+      // Changing TextScaler alone must also trigger relayout and shrink cols x rows.
+      await tester.pumpWidget(
+        buildView(fontSize: 14, textScaler: const TextScaler.linear(2.0)),
+      );
+      await tester.pump();
+
+      final scaledCell = viewKey.currentState!.cellSize;
+      expect(scaledCell.width, greaterThan(initialCell.width));
+      expect(scaledCell.height, greaterThan(initialCell.height));
+      expect(terminal.cols, lessThan(initialCols));
+      expect(terminal.rows, lessThan(initialRows));
+      expect(terminal.cols, (viewportSize.width / scaledCell.width).floor());
+      expect(terminal.rows, (viewportSize.height / scaledCell.height).floor());
+    },
+  );
+
+  testWidgets(
+    'renders scripted VtTerminal frame with a system monospace font and captures PNG',
+    (tester) async {
+      final fontFile = _findMonospaceFont();
+      if (fontFile == null) {
+        markTestSkipped('No system monospace font available on this host');
+        return;
+      }
 
       await tester.runAsync(() async {
         final bytes = await fontFile.readAsBytes();
@@ -491,10 +595,12 @@ void main() {
       // Valid PNG magic header.
       expect(pngBytes.sublist(0, 8), [137, 80, 78, 71, 13, 10, 26, 10]);
 
-      final outFile = File('doc/vt_terminal_view_frame.png');
-      outFile.parent.createSync(recursive: true);
-      outFile.writeAsBytesSync(pngBytes);
-      print('captured PNG: ${outFile.path} (${pngBytes.length} bytes)');
+      if (Platform.environment['VT_WRITE_BASELINE'] == '1') {
+        final outFile = File('doc/vt_terminal_view_frame.png');
+        outFile.parent.createSync(recursive: true);
+        outFile.writeAsBytesSync(pngBytes);
+        print('captured PNG: ${outFile.path} (${pngBytes.length} bytes)');
+      }
     },
   );
 }
