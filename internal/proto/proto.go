@@ -70,15 +70,23 @@ const (
 // Candidate is one way to reach a node directly, as the node reports it in
 // its hello (and refreshes on a "candidates" control message) so that a
 // `tunn`-installed caller can dial it without the relay. Type uses ICE naming:
-// "host" (a local interface address) and "srflx" (a server-reflexive, i.e.
-// STUN-discovered, public mapping); "relay" is a later rung. Host is a literal
-// IP address (never a name) and Port the listening socket's port, so a
-// candidate always names the ip:port a peer must reach.
+// "host" (a local interface address), "srflx" (a server-reflexive, i.e.
+// STUN-discovered, public mapping), and CandidateSRFLXAlt ("srflx-alt", a
+// symmetric caller's secondary dual-STUN mapping so the node can estimate the
+// caller's port stride); "relay" is a later rung. Host is a literal IP address
+// (never a name) and Port the listening socket's port, so a candidate always
+// names the ip:port a peer must reach.
 type Candidate struct {
 	Type string `json:"type"`
 	Host string `json:"host"`
 	Port int    `json:"port"`
 }
+
+// CandidateSRFLXAlt is the Candidate.Type for a symmetric caller's secondary
+// dual-STUN mapping. Paired with the caller's primary "srflx" candidate on the
+// same host, it lets a cone node estimate the caller's NAT port stride and
+// spray a small bounded window around the predicted next port.
+const CandidateSRFLXAlt = "srflx-alt"
 
 // AgentsBlob is an end-to-end encrypted and host-signed agent snapshot carried
 // in TypeAgents and `info --json`. The edge relays and stores it without

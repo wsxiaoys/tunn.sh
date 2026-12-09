@@ -112,6 +112,10 @@ type udpTransport struct {
 	udpCtx      context.Context
 	udpCancel   context.CancelFunc
 	retired     []*retiredUDP
+	// srflxAlt holds a symmetric caller's secondary dual-STUN mapping
+	// (proto.CandidateSRFLXAlt) for the current UDP socket so callerCandidates
+	// can advertise the (srflx, srflx-alt) stride pair to the node.
+	srflxAlt *proto.Candidate
 
 	// Test seams copied from the owner's config at construction.
 	newSocket   func() (net.PacketConn, error)
@@ -202,6 +206,7 @@ func (u *udpTransport) teardownUDP(markShutdown bool) {
 	u.stunPC = nil
 	u.stunCh = nil
 	u.retired = nil
+	u.srflxAlt = nil
 	u.udpMu.Unlock()
 
 	if cancel != nil {
@@ -328,6 +333,19 @@ func (u *udpTransport) udpContext() context.Context {
 	return ctx
 }
 
+func (u *udpTransport) setSrflxAlt(c *proto.Candidate) {
+	u.udpMu.Lock()
+	u.srflxAlt = c
+	u.udpMu.Unlock()
+}
+
+func (u *udpTransport) getSrflxAlt() *proto.Candidate {
+	u.udpMu.RLock()
+	c := u.srflxAlt
+	u.udpMu.RUnlock()
+	return c
+}
+
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
 // leading bits of the first byte clear), forwarding STUN replies to the STUN
 // client view. A punch probe is the node's direct-path proof: it wakes the
@@ -389,8 +407,10 @@ func disabledStun(s string) bool { return s == "" || s == "off" }
 // detectSTUNDual resolves primary/secondary (plus optional IPv6 when the host
 // has a global IPv6 address) and runs a bounded dual-stack STUN probe on the
 // transport's STUN ChanConn. It returns the raw DualNATResult along with the
-// derived IPv4 and IPv6 srflx candidates.
+// derived IPv4 and IPv6 srflx candidates, and retains any symmetric secondary
+// mapping on u so callerCandidates can advertise the stride pair.
 func (u *udpTransport) detectSTUNDual(ctx context.Context, primary, secondary string, timeout, v6Grace time.Duration) (stun.DualNATResult, *proto.Candidate, *proto.Candidate, error) {
+	u.setSrflxAlt(nil)
 	v4p, v4s, v6s, err := stun.ResolveDual(primary, secondary, u.hasPublicIPv6())
 	if err != nil {
 		return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
@@ -405,6 +425,7 @@ func (u *udpTransport) detectSTUNDual(ctx context.Context, primary, secondary st
 	if err != nil {
 		return stun.DualNATResult{}, nil, nil, err
 	}
+	u.setSrflxAlt(natAltCandidate(dual.V4))
 	return dual, natCandidate(dual.V4), v6Candidate(dual.V6), nil
 }
 
@@ -443,19 +464,48 @@ func v6Candidate(mapped netip.AddrPort) *proto.Candidate {
 }
 
 // natCandidate turns a NAT verdict into the srflx candidate the caller offers
-// the node, or nil when no usable mapping was learned (a symmetric NAT, or a
-// blocked/silent primary).
+// the node, or nil when no usable mapping was learned (a blocked/silent
+// primary, or a symmetric NAT without a second same-host mapping to form a
+// port-stride pair).
 func natCandidate(res stun.NATResult) *proto.Candidate {
-	if !res.Mapped.IsValid() || res.Class == stun.NATSymmetric {
+	if !res.Mapped.IsValid() {
 		return nil
 	}
-	return &proto.Candidate{Type: "srflx", Host: res.Mapped.Addr().String(), Port: int(res.Mapped.Port())}
+	if res.Class == stun.NATSymmetric && !symmetricStridePair(res) {
+		return nil
+	}
+	return &proto.Candidate{Type: "srflx", Host: res.Mapped.Addr().Unmap().String(), Port: int(res.Mapped.Port())}
+}
+
+// natAltCandidate returns the secondary dual-STUN mapping for a symmetric NAT
+// when both mappings share the same IP and differ in port, so the node can
+// predict the caller's next NAT port allocation. Returns nil for cone,
+// split-exit, or single-mapping results.
+func natAltCandidate(res stun.NATResult) *proto.Candidate {
+	if res.Class != stun.NATSymmetric || !symmetricStridePair(res) {
+		return nil
+	}
+	return &proto.Candidate{
+		Type: proto.CandidateSRFLXAlt,
+		Host: res.Mapped2.Addr().Unmap().String(),
+		Port: int(res.Mapped2.Port()),
+	}
+}
+
+// symmetricStridePair reports whether res carries two valid mappings on the
+// same IP with distinct ports, which is required to estimate a port stride.
+func symmetricStridePair(res stun.NATResult) bool {
+	if !res.Mapped.IsValid() || !res.Mapped2.IsValid() {
+		return false
+	}
+	return res.Mapped.Addr().Unmap() == res.Mapped2.Addr().Unmap() && res.Mapped.Port() != res.Mapped2.Port()
 }
 
 // callerCandidates is the set of candidates the caller offers the node and
-// relay so they can spray probes back: the caller's srflx mappings (IPv4 and
-// IPv6, when known) and its host addresses, all on the shared socket's port,
-// deduplicated by (Host, Port) with srflx preferred over host.
+// relay so they can spray probes back: the caller's srflx mappings (IPv4, any
+// symmetric srflx-alt companion, and IPv6, when known) and its host addresses,
+// all on the shared socket's port, deduplicated by (Host, Port) with srflx
+// preferred over host.
 func (u *udpTransport) callerCandidates(srflx, srflx6 *proto.Candidate) []proto.Candidate {
 	port := 0
 	if pc := u.packetConn(); pc != nil {
@@ -466,6 +516,9 @@ func (u *udpTransport) callerCandidates(srflx, srflx6 *proto.Candidate) []proto.
 	var out []proto.Candidate
 	if srflx != nil {
 		out = append(out, *srflx)
+		if alt := u.getSrflxAlt(); alt != nil && alt.Host == srflx.Host && alt.Port != srflx.Port {
+			out = append(out, *alt)
+		}
 	}
 	if srflx6 != nil {
 		out = append(out, *srflx6)
