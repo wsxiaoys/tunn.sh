@@ -5,6 +5,7 @@ export 'src/ui/cursor_type.dart';
 export 'src/ui/cell_overlay.dart';
 export 'src/ui/keyboard_visibility.dart';
 export 'src/ui/pointer_input.dart';
+export 'src/ui/resize_hold_controller.dart';
 export 'src/ui/selection_mode.dart';
 export 'src/ui/shortcut/shortcuts.dart';
 export 'src/ui/terminal_text_style.dart';

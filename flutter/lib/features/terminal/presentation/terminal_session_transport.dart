@@ -143,6 +143,7 @@ class TerminalSessionTransport {
         if (_getStatus() == TerminalConnectionStatus.connected &&
             !reconnect.userDisconnected &&
             !_disconnecting) {
+          _io.releaseResizeHold();
           _io.disarmSilentReconnectReset();
           _setStatus(
             TerminalConnectionStatus.disconnected,
@@ -250,6 +251,7 @@ class TerminalSessionTransport {
     final reconnect = _getReconnect();
     _connectionGeneration += 1;
     _focus.onDisconnected();
+    _io.releaseResizeHold();
     _io.disarmSilentReconnectReset();
 
     // Stop reporting a live session before the awaited work, so no listener can
@@ -328,6 +330,7 @@ class TerminalSessionTransport {
       return;
     }
     final reconnect = _getReconnect();
+    _io.releaseResizeHold();
     _io.disarmSilentReconnectReset();
     _ctrl.stopPolling();
     _ctrl.clearStatus();

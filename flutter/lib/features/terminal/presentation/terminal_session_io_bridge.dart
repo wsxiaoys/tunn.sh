@@ -26,11 +26,13 @@ class TerminalSessionIoBridge {
     required this._onStreamError,
     this._onFilteredStdout,
     this._enterSequence = TerminalEnterSequence.cr,
+    this.resizeHold,
   });
 
   final String hostName;
   final Terminal terminal;
   final TerminalKeyboardController keyboard;
+  final TerminalResizeHoldController? resizeHold;
   final SshTerminalSession? Function() _getSession;
   final bool Function() _isConnected;
   final bool Function() _hadMuxer;
@@ -81,12 +83,17 @@ class TerminalSessionIoBridge {
       _pendingColumns = columns;
       _pendingRows = rows;
       _resizeTimer?.cancel();
+      if (_getSession() == null) {
+        resizeHold?.releaseResizeHold();
+        return;
+      }
       _resizeTimer = Timer(const Duration(milliseconds: 250), flushResize);
     };
     terminal.onOutput = _sendTerminalOutput;
   }
 
   void sendKey(TerminalKey key, {bool shift = false}) {
+    resizeHold?.releaseResizeHold();
     terminal.keyInput(
       key,
       shift: shift,
@@ -97,11 +104,13 @@ class TerminalSessionIoBridge {
   }
 
   void sendText(String text) {
+    resizeHold?.releaseResizeHold();
     terminal.textInput(text);
     keyboard.clearModifiers();
   }
 
   void sendControl(TerminalKey key) {
+    resizeHold?.releaseResizeHold();
     terminal.keyInput(key, ctrl: true);
     keyboard.clearModifiers();
   }
@@ -115,6 +124,7 @@ class TerminalSessionIoBridge {
     if (char.isEmpty) {
       return;
     }
+    resizeHold?.releaseResizeHold();
     final handled = terminal.charInput(
       char.codeUnitAt(0),
       ctrl: keyboard.ctrl,
@@ -127,11 +137,17 @@ class TerminalSessionIoBridge {
   }
 
   void paste(String text) {
+    resizeHold?.releaseResizeHold();
     terminal.paste(text);
     keyboard.clearModifiers();
   }
 
+  void releaseResizeHold() {
+    resizeHold?.releaseResizeHold();
+  }
+
   void resetForConnect() {
+    resizeHold?.releaseResizeHold();
     _outputFilter.reset();
     terminal.resetParser();
     disarmSilentReconnectReset();
@@ -142,6 +158,7 @@ class TerminalSessionIoBridge {
     SshTerminalSession session, {
     required bool silentReconnect,
   }) {
+    resizeHold?.releaseResizeHold();
     _warnedNoLiveSession = false;
     if (!silentReconnect) {
       disarmSilentReconnectReset();
@@ -192,11 +209,15 @@ class TerminalSessionIoBridge {
 
   void flushResize() {
     final session = _getSession();
-    if (session == null) return;
+    if (session == null) {
+      resizeHold?.releaseResizeHold();
+      return;
+    }
     if (_pendingColumns == _lastSentColumns &&
         _pendingRows == _lastSentRows &&
         _pixelWidth == _lastSentPixelWidth &&
         _pixelHeight == _lastSentPixelHeight) {
+      resizeHold?.releaseResizeHold();
       return;
     }
     if (kDebugMode) {
@@ -225,6 +246,7 @@ class TerminalSessionIoBridge {
     _lastSentPixelWidth = pixelWidth;
     _lastSentPixelHeight = pixelHeight;
     session.resize(columns, rows, pixelWidth, pixelHeight);
+    resizeHold?.notifyRemoteResizeSent();
   }
 
   void _clearLastSentResize() {
@@ -360,6 +382,7 @@ class TerminalSessionIoBridge {
   }
 
   void dispose() {
+    resizeHold?.releaseResizeHold();
     disarmSilentReconnectReset();
     cancelPendingResize();
     terminal.resetParser();

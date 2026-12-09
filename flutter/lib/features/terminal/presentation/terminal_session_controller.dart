@@ -95,6 +95,7 @@ class TerminalSessionController extends ChangeNotifier {
           _transport.handleStreamError(error, stackTrace),
       onFilteredStdout: () => _transport.recordFirstStdoutIfNeeded(),
       enterSequence: enterSequence,
+      resizeHold: resizeHold,
     );
     _transport = TerminalSessionTransport(
       host: host,
@@ -182,6 +183,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   final TerminalKeyboardController keyboard;
   final Terminal terminal;
+  final TerminalResizeHoldController resizeHold =
+      TerminalResizeHoldController();
 
   late final RemoteGitBranchResolver _branchResolver;
   late final TerminalCtrlCoordinator _ctrl;
@@ -359,13 +362,16 @@ class TerminalSessionController extends ChangeNotifier {
     String? previewSnippet,
     String? previewTimestamp,
     AgentState? previewAlertState,
-  }) => _ctrl.beginTabSwitch(
-    tabId,
-    title: title,
-    previewSnippet: previewSnippet,
-    previewTimestamp: previewTimestamp,
-    previewAlertState: previewAlertState,
-  );
+  }) {
+    resizeHold.releaseResizeHold();
+    _ctrl.beginTabSwitch(
+      tabId,
+      title: title,
+      previewSnippet: previewSnippet,
+      previewTimestamp: previewTimestamp,
+      previewAlertState: previewAlertState,
+    );
+  }
 
   /// Clears any in-progress tab switch indicator (for example when a pending
   /// Room jump times out, the terminal closes, or the node is already on the
@@ -522,21 +528,31 @@ class TerminalSessionController extends ChangeNotifier {
       TerminalCtrlCoordinator.isPendingTabId(id);
 
   /// Focuses tab [id] on the attached muxer.
-  Future<bool> selectTab(String id, {bool silentFailure = false}) =>
-      _ctrl.selectTab(id, silentFailure: silentFailure);
+  Future<bool> selectTab(String id, {bool silentFailure = false}) {
+    resizeHold.releaseResizeHold();
+    return _ctrl.selectTab(id, silentFailure: silentFailure);
+  }
 
   /// Opens a new tab; [cwd] sets the starting directory, and [harness] starts a
   /// coding agent in it (`claude` / `codex` / `opencode` / `pi` /
   /// `antigravity`), empty for a plain shell.
-  Future<bool> newTab({String? cwd, String? harness, String? prompt}) =>
-      _ctrl.newTab(cwd: cwd, harness: harness, prompt: prompt);
+  Future<bool> newTab({String? cwd, String? harness, String? prompt}) {
+    resizeHold.releaseResizeHold();
+    return _ctrl.newTab(cwd: cwd, harness: harness, prompt: prompt);
+  }
 
   /// Closes tab [id] on the attached muxer.
-  Future<bool> closeTab(String id) => _ctrl.closeTab(id);
+  Future<bool> closeTab(String id) {
+    resizeHold.releaseResizeHold();
+    return _ctrl.closeTab(id);
+  }
 
   /// Focuses the tab [offset] places from the active one (−1 previous, +1
   /// next), clamped to the ends: a header swipe past the last tab is a no-op.
-  Future<bool> selectAdjacentTab(int offset) => _ctrl.selectAdjacentTab(offset);
+  Future<bool> selectAdjacentTab(int offset) {
+    resizeHold.releaseResizeHold();
+    return _ctrl.selectAdjacentTab(offset);
+  }
 
   void _handleTabSwitchReady(String tabId, String reason, int elapsedMs) {
     latencyTracker?.markTabSwitchReady(
@@ -586,6 +602,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return;
     }
+    resizeHold.releaseResizeHold();
     _ctrl.onConnectionFailed();
     _setStatus(TerminalConnectionStatus.failed, reason: 'failure');
     if (!_reconnect.isSilentReconnect) {
@@ -597,6 +614,7 @@ class TerminalSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    resizeHold.releaseResizeHold();
     _io.dispose();
     _reconnect.dispose();
     _ctrl.dispose();

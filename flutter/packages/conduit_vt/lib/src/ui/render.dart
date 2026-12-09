@@ -1,3 +1,4 @@
+import 'dart:async' show Timer;
 import 'dart:math' show max, min;
 import 'dart:ui';
 
@@ -5,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:conduit_vt/src/core/buffer/buffer.dart';
 import 'package:conduit_vt/src/core/buffer/cell_offset.dart';
+import 'package:conduit_vt/src/core/buffer/line.dart';
 import 'package:conduit_vt/src/core/buffer/range.dart';
 import 'package:conduit_vt/src/core/buffer/range_line.dart';
 import 'package:conduit_vt/src/core/buffer/segment.dart';
@@ -15,12 +17,19 @@ import 'package:conduit_vt/src/ui/cell_overlay.dart';
 import 'package:conduit_vt/src/ui/controller.dart';
 import 'package:conduit_vt/src/ui/cursor_type.dart';
 import 'package:conduit_vt/src/ui/painter.dart';
+import 'package:conduit_vt/src/ui/resize_hold_controller.dart';
 import 'package:conduit_vt/src/ui/selection_mode.dart';
 import 'package:conduit_vt/src/ui/terminal_size.dart';
 import 'package:conduit_vt/src/ui/terminal_text_style.dart';
 import 'package:conduit_vt/src/ui/terminal_theme.dart';
 
 typedef EditableRectCallback = void Function(Rect rect, Rect caretRect);
+
+enum _ResizeHoldPhase {
+  idle,
+  awaitingSend,
+  awaitingRemoteRedraw,
+}
 
 class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   RenderTerminal({
@@ -40,6 +49,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     required bool alwaysShowCursor,
     EditableRectCallback? onEditableRect,
     String? composingText,
+    TerminalResizeHoldController? resizeHoldController,
   })  : _terminal = terminal,
         _controller = controller,
         _offset = offset,
@@ -53,6 +63,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         _alwaysShowCursor = alwaysShowCursor,
         _onEditableRect = onEditableRect,
         _composingText = composingText,
+        _resizeHoldController = resizeHoldController,
         _lastBuffer = terminal.buffer,
         _lastScrollbackResetRevision = terminal.buffer.scrollbackResetRevision,
         _painter = TerminalPainter(
@@ -64,6 +75,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   Terminal _terminal;
   set terminal(Terminal terminal) {
     if (_terminal == terminal) return;
+    _clearResizeHoldState();
     if (attached) _terminal.removeListener(_onTerminalChange);
     _terminal = terminal;
     _lastBuffer = _terminal.buffer;
@@ -123,16 +135,16 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   set textStyle(TerminalStyle value) {
     if (value == _painter.textStyle) return;
-    _painter.textStyle = value;
-    _viewportSize = null;
-    markNeedsLayout();
+    _handleTextMetricsChange(() {
+      _painter.textStyle = value;
+    });
   }
 
   set textScaler(TextScaler value) {
     if (value == _painter.textScaler) return;
-    _painter.textScaler = value;
-    _viewportSize = null;
-    markNeedsLayout();
+    _handleTextMetricsChange(() {
+      _painter.textScaler = value;
+    });
   }
 
   set theme(TerminalTheme value) {
@@ -185,7 +197,276 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     markNeedsPaint();
   }
 
+  TerminalResizeHoldController? _resizeHoldController;
+  set resizeHoldController(TerminalResizeHoldController? value) {
+    if (identical(value, _resizeHoldController)) return;
+    _resizeHoldController?.detach(this);
+    _resizeHoldController = value;
+    if (attached) {
+      _attachResizeHoldController();
+    }
+  }
+
   static const _bottomEpsilon = 0.5;
+
+  static const _awaitingSendCap = Duration(milliseconds: 500);
+  static const _initialQuietTimeout = Duration(milliseconds: 280);
+  static const _healthySettleGap = Duration(milliseconds: 60);
+  static const _degradedSettleGap = Duration(milliseconds: 240);
+  static const _hardCapTimeout = Duration(milliseconds: 1000);
+
+  _ResizeHoldPhase _resizeHoldPhase = _ResizeHoldPhase.idle;
+  Picture? _heldPicture;
+  int _preResizeNonBlankRows = 0;
+  bool _stickToBottomBeforeHold = true;
+  bool _inPerformLayout = false;
+  Timer? _holdFallbackTimer;
+  Timer? _holdHardCapTimer;
+  Timer? _holdQuietTimer;
+
+  bool get _isHoldingResize => _resizeHoldPhase != _ResizeHoldPhase.idle;
+
+  /// Whether this render object is currently presenting a retained pre-resize
+  /// frame while waiting for the remote application's redraw to settle.
+  bool get isHoldingResizeFrame => _heldPicture != null;
+
+  void _attachResizeHoldController() {
+    _resizeHoldController?.attach(
+      this,
+      onRemoteResizeSent: notifyRemoteResizeSent,
+      onRelease: releaseResizeHold,
+    );
+  }
+
+  /// Transitions an active hold from `awaitingSend` to `awaitingRemoteRedraw`,
+  /// starting the initial quiet timeout and hard cap from the instant the
+  /// remote PTY resize is actually dispatched.
+  void notifyRemoteResizeSent() {
+    if (!_isHoldingResize) {
+      return;
+    }
+    _holdFallbackTimer?.cancel();
+    _holdFallbackTimer = null;
+    _resizeHoldPhase = _ResizeHoldPhase.awaitingRemoteRedraw;
+    _armHoldHardCapTimer();
+    _armHoldQuietTimer(_initialQuietTimeout);
+  }
+
+  /// Immediately releases any active resize presentation hold and repaints the
+  /// live terminal buffer.
+  void releaseResizeHold() {
+    if (_resizeHoldPhase == _ResizeHoldPhase.idle && _heldPicture == null) {
+      return;
+    }
+    final restoreBottom = _stickToBottomBeforeHold;
+    _clearResizeHoldState();
+    _lastBuffer = _terminal.buffer;
+    _lastScrollbackResetRevision = _terminal.buffer.scrollbackResetRevision;
+    if (restoreBottom || (hasSize && _maxScrollExtent <= _bottomEpsilon)) {
+      _stickToBottom = true;
+    } else {
+      _stickToBottom = false;
+    }
+    if (attached && !_inPerformLayout) {
+      markNeedsLayout();
+      markNeedsPaint();
+    }
+  }
+
+  void _enterAwaitingSendHold({
+    required Picture picture,
+    required int preResizeNonBlankRows,
+  }) {
+    _heldPicture?.dispose();
+    _heldPicture = picture;
+    _preResizeNonBlankRows = preResizeNonBlankRows;
+    _stickToBottomBeforeHold = _stickToBottom;
+    _resizeHoldPhase = _ResizeHoldPhase.awaitingSend;
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = null;
+    _armHoldFallbackTimer();
+  }
+
+  void _extendAwaitingSendHold() {
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = null;
+    _resizeHoldPhase = _ResizeHoldPhase.awaitingSend;
+    _armHoldFallbackTimer();
+  }
+
+  void _armHoldFallbackTimer() {
+    _holdFallbackTimer?.cancel();
+    _holdFallbackTimer = Timer(_awaitingSendCap, releaseResizeHold);
+  }
+
+  void _armHoldHardCapTimer() {
+    _holdHardCapTimer?.cancel();
+    _holdHardCapTimer = Timer(_hardCapTimeout, releaseResizeHold);
+  }
+
+  void _armHoldQuietTimer(Duration delay) {
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = Timer(delay, _onHoldQuietTimerFired);
+  }
+
+  void _onHoldQuietTimerFired() {
+    _holdQuietTimer = null;
+    if (_resizeHoldPhase != _ResizeHoldPhase.awaitingRemoteRedraw) {
+      return;
+    }
+    if (_terminal.hasPendingVisualBatch) {
+      _armHoldQuietTimer(_degradedSettleGap);
+      return;
+    }
+    releaseResizeHold();
+  }
+
+  void _cancelResizeHoldTimers() {
+    _holdFallbackTimer?.cancel();
+    _holdFallbackTimer = null;
+    _holdHardCapTimer?.cancel();
+    _holdHardCapTimer = null;
+    _holdQuietTimer?.cancel();
+    _holdQuietTimer = null;
+  }
+
+  void _clearResizeHoldState() {
+    _cancelResizeHoldTimers();
+    _heldPicture?.dispose();
+    _heldPicture = null;
+    _resizeHoldPhase = _ResizeHoldPhase.idle;
+    _preResizeNonBlankRows = 0;
+  }
+
+  bool _wouldGridChangeForSize(
+    Size targetSize, {
+    bool ignoreLockHeight = false,
+  }) {
+    if (targetSize <= _painter.cellSize) {
+      return false;
+    }
+    final rawWidth = targetSize.width ~/ _painter.cellSize.width;
+    final viewportHeight = targetSize.height - _padding.vertical;
+    final rawHeight = viewportHeight ~/ _painter.cellSize.height;
+    final current = ignoreLockHeight ? null : _viewportSize;
+    final effectiveHeight =
+        (_lockMainBufferHeight &&
+                !_terminal.isUsingAltBuffer &&
+                current != null &&
+                rawWidth == current.width)
+            ? max(rawHeight, current.height)
+            : rawHeight;
+    final nextCols = max(rawWidth, 1);
+    final nextRows = max(effectiveHeight, 1);
+    return nextCols != _terminal.viewWidth || nextRows != _terminal.viewHeight;
+  }
+
+  void _handleTextMetricsChange(VoidCallback mutate) {
+    Picture? candidatePicture;
+    var candidateNonBlank = 0;
+    final canBeginHold = _resizeHoldPhase == _ResizeHoldPhase.idle &&
+        _autoResize &&
+        hasSize &&
+        _viewportSize != null &&
+        (_terminal.onResize != null || _resizeHoldController != null);
+    if (canBeginHold) {
+      candidateNonBlank =
+          _countVisibleNonBlankRows(useCurrentScrollOffset: true);
+      if (candidateNonBlank > 0) {
+        candidatePicture = _captureHeldPicture();
+      }
+    }
+
+    mutate();
+
+    if (candidatePicture != null) {
+      if (_wouldGridChangeForSize(size, ignoreLockHeight: true)) {
+        _enterAwaitingSendHold(
+          picture: candidatePicture,
+          preResizeNonBlankRows: candidateNonBlank,
+        );
+      } else {
+        candidatePicture.dispose();
+      }
+    } else if (_isHoldingResize &&
+        _wouldGridChangeForSize(size, ignoreLockHeight: true)) {
+      _extendAwaitingSendHold();
+    }
+
+    _viewportSize = null;
+    markNeedsLayout();
+  }
+
+  Picture? _captureHeldPicture() {
+    if (!hasSize || size.isEmpty || !_offset.hasPixels) {
+      return null;
+    }
+    final recorder = PictureRecorder();
+    final canvas = Canvas(recorder, Offset.zero & size);
+    _paintCanvas(canvas, Offset.zero);
+    return recorder.endRecording();
+  }
+
+  bool _isViewportDegraded() {
+    if (_terminal.hasPendingVisualBatch) {
+      return true;
+    }
+    if (!_terminal.cursorVisibleMode) {
+      return true;
+    }
+    final minHealthyRows =
+        min(_preResizeNonBlankRows, max(2, _preResizeNonBlankRows ~/ 2));
+    return _countVisibleNonBlankRows() < minHealthyRows;
+  }
+
+  int _countVisibleNonBlankRows({bool useCurrentScrollOffset = false}) {
+    final lines = _terminal.buffer.lines;
+    if (lines.length == 0) {
+      return 0;
+    }
+    final charHeight = _painter.cellSize.height;
+    if (charHeight <= 0 || !hasSize) {
+      return 0;
+    }
+    final int firstLine;
+    final int lastLine;
+    if (!useCurrentScrollOffset &&
+        (_stickToBottomBeforeHold || lines.length <= _terminal.viewHeight)) {
+      firstLine = max(0, lines.length - _terminal.viewHeight);
+      lastLine = lines.length - 1;
+    } else if (_offset.hasPixels) {
+      final maxOffset = max(0.0, lines.length * charHeight - _viewportHeight);
+      final scroll = useCurrentScrollOffset
+          ? _scrollOffset
+          : _scrollOffset.clamp(0.0, maxOffset);
+      final firstLineOffset = scroll - _padding.top;
+      final lastLineOffset = scroll + size.height + _padding.bottom;
+      firstLine = (firstLineOffset ~/ charHeight).clamp(0, lines.length - 1);
+      lastLine = (lastLineOffset ~/ charHeight).clamp(0, lines.length - 1);
+    } else {
+      firstLine = max(0, lines.length - _terminal.viewHeight);
+      lastLine = lines.length - 1;
+    }
+    final cols = _terminal.viewWidth;
+    var count = 0;
+    for (var i = firstLine; i <= lastLine; i++) {
+      if (_lineHasVisibleContent(lines[i], cols)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  bool _lineHasVisibleContent(BufferLine line, int cols) {
+    final limit = min(cols, line.length);
+    for (var i = 0; i < limit; i++) {
+      final cp = line.getCodePoint(i);
+      if (cp != 0 && cp != 0x20) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   TerminalSize? _viewportSize;
 
@@ -222,6 +503,11 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   }
 
   void _onTerminalChange() {
+    if (_resizeHoldPhase == _ResizeHoldPhase.awaitingRemoteRedraw) {
+      _armHoldQuietTimer(
+        _isViewportDegraded() ? _degradedSettleGap : _healthySettleGap,
+      );
+    }
     markNeedsLayout();
     // This render object is a repaint boundary, so a layout that resolves to
     // the same size (e.g. switching between two same-size alt-screen buffers)
@@ -243,6 +529,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
+    _attachResizeHoldController();
     _offset.addListener(_onScroll);
     _terminal.addListener(_onTerminalChange);
     _controller.addListener(_onControllerUpdate);
@@ -251,11 +538,20 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   @override
   void detach() {
+    _clearResizeHoldState();
+    _resizeHoldController?.detach(this);
     super.detach();
     _offset.removeListener(_onScroll);
     _terminal.removeListener(_onTerminalChange);
     _controller.removeListener(_onControllerUpdate);
     _focusNode.removeListener(_onFocusChange);
+  }
+
+  @override
+  void dispose() {
+    _clearResizeHoldState();
+    _resizeHoldController?.detach(this);
+    super.dispose();
   }
 
   @override
@@ -272,21 +568,57 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   @override
   void performLayout() {
-    size = constraints.biggest;
+    _inPerformLayout = true;
+    try {
+      _performLayoutBody();
+    } finally {
+      _inPerformLayout = false;
+    }
+  }
+
+  void _performLayoutBody() {
+    final nextSize = constraints.biggest;
+    if (_autoResize &&
+        hasSize &&
+        _viewportSize != null &&
+        (_terminal.onResize != null || _resizeHoldController != null) &&
+        _wouldGridChangeForSize(nextSize)) {
+      if (_resizeHoldPhase == _ResizeHoldPhase.idle) {
+        final nonBlank = _countVisibleNonBlankRows(
+          useCurrentScrollOffset: true,
+        );
+        if (nonBlank > 0) {
+          final picture = _captureHeldPicture();
+          if (picture != null) {
+            _enterAwaitingSendHold(
+              picture: picture,
+              preResizeNonBlankRows: nonBlank,
+            );
+          }
+        }
+      } else {
+        _extendAwaitingSendHold();
+      }
+    }
+
+    size = nextSize;
 
     _updateViewportSize();
 
     // Switching active buffers (main <-> alt) or resetting/clearing scrollback
     // invalidates any prior scrollback reading position. Re-arm follow-bottom
     // so subsequent redraw output stays anchored to the live bottom instead of
-    // leaving `_offset.pixels` stranded at 0.0.
+    // leaving `_offset.pixels` stranded at 0.0. Suppress while holding a
+    // pre-resize frame so a transient clear cannot yank a scrolled-up user.
     final currentBuffer = _terminal.buffer;
     final resetRevision = currentBuffer.scrollbackResetRevision;
     if (!identical(currentBuffer, _lastBuffer) ||
         resetRevision != _lastScrollbackResetRevision) {
       _lastBuffer = currentBuffer;
       _lastScrollbackResetRevision = resetRevision;
-      _stickToBottom = true;
+      if (!_isHoldingResize) {
+        _stickToBottom = true;
+      }
     }
 
     // Apply stick-to-bottom BEFORE `applyContentDimensions`, matching Flutter's
@@ -309,7 +641,10 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     // to 0 or clamps the scroll position onto the bottom edge (silently via
     // `correctPixels` with no ScrollNotification), re-arm follow-bottom so the
     // viewport doesn't stay unpinned at the bottom (or stranded at 0.0).
-    if (!_stickToBottom &&
+    // Suppressed while holding so a transient erase/clear cannot yank a
+    // scrolled-up user to the bottom.
+    if (!_isHoldingResize &&
+        !_stickToBottom &&
         _offset.hasPixels &&
         _scrollOffset >= _maxScrollExtent - _bottomEpsilon &&
         (_maxScrollExtent <= _bottomEpsilon || clampedByDimensions)) {
@@ -431,7 +766,11 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     Offset offset,
   ) {
     final position = getCellOffset(offset);
-    return _terminal.mouseInput(button, buttonState, position);
+    final handled = _terminal.mouseInput(button, buttonState, position);
+    if (handled) {
+      releaseResizeHold();
+    }
+    return handled;
   }
 
   void _notifyEditableRect() {
@@ -699,13 +1038,28 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    final held = _heldPicture;
+    if (held != null) {
+      final canvas = context.canvas;
+      canvas.save();
+      canvas.clipRect(offset & size);
+      if (offset != Offset.zero) {
+        canvas.translate(offset.dx, offset.dy);
+      }
+      canvas.drawPicture(held);
+      canvas.restore();
+      context.setWillChangeHint();
+      return;
+    }
     _paint(context, offset);
     context.setWillChangeHint();
   }
 
   void _paint(PaintingContext context, Offset offset) {
-    final canvas = context.canvas;
+    _paintCanvas(context.canvas, offset);
+  }
 
+  void _paintCanvas(Canvas canvas, Offset offset) {
     final lines = _terminal.buffer.lines;
     final charHeight = _painter.cellSize.height;
 
