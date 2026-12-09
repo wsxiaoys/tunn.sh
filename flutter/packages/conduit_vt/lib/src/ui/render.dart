@@ -29,6 +29,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     required ViewportOffset offset,
     required EdgeInsets padding,
     required bool autoResize,
+    bool lockMainBufferHeight = false,
     required TerminalStyle textStyle,
     required TextScaler textScaler,
     required TerminalTheme theme,
@@ -43,6 +44,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         _offset = offset,
         _padding = padding,
         _autoResize = autoResize,
+        _lockMainBufferHeight = lockMainBufferHeight,
         _overlays = overlays,
         _focusNode = focusNode,
         _cursorType = cursorType,
@@ -65,8 +67,8 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     _lastBuffer = _terminal.buffer;
     _lastScrollbackResetRevision = _terminal.buffer.scrollbackResetRevision;
     _stickToBottom = true;
+    _viewportSize = null;
     if (attached) _terminal.addListener(_onTerminalChange);
-    _resizeTerminalIfNeeded();
     markNeedsLayout();
   }
 
@@ -99,6 +101,13 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   set autoResize(bool value) {
     if (value == _autoResize) return;
     _autoResize = value;
+    markNeedsLayout();
+  }
+
+  bool _lockMainBufferHeight;
+  set lockMainBufferHeight(bool value) {
+    if (value == _lockMainBufferHeight) return;
+    _lockMainBufferHeight = value;
     markNeedsLayout();
   }
 
@@ -427,15 +436,30 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   /// Update the viewport size in cells based on the current widget size in
   /// pixels.
+  ///
+  /// When [_lockMainBufferHeight] is enabled and the terminal is on the main
+  /// buffer, height-only viewport shrinks (e.g. mobile soft keyboard pop-up or
+  /// multi-line compose bar expansion) keep the terminal's row count anchored
+  /// to the taller full-screen height instead of emitting transient `SIGWINCH`
+  /// resizes. Width changes, height growth, and alternate-screen TUIs always
+  /// sync immediately to the actual visible grid.
   void _updateViewportSize() {
     if (size <= _painter.cellSize) {
       return;
     }
 
-    final viewportSize = TerminalSize(
-      size.width ~/ _painter.cellSize.width,
-      _viewportHeight ~/ _painter.cellSize.height,
-    );
+    final rawWidth = size.width ~/ _painter.cellSize.width;
+    final rawHeight = _viewportHeight ~/ _painter.cellSize.height;
+    final current = _viewportSize;
+    final effectiveHeight =
+        (_lockMainBufferHeight &&
+                !_terminal.isUsingAltBuffer &&
+                current != null &&
+                rawWidth == current.width)
+            ? max(rawHeight, current.height)
+            : rawHeight;
+
+    final viewportSize = TerminalSize(rawWidth, effectiveHeight);
 
     if (_viewportSize != viewportSize) {
       _viewportSize = viewportSize;
@@ -484,8 +508,34 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     return size.height - _padding.vertical;
   }
 
+  double get _effectiveTerminalHeight {
+    final fullHeight = _terminalHeight;
+    if (!_lockMainBufferHeight ||
+        _terminal.isUsingAltBuffer ||
+        _viewportHeight >= _terminal.viewHeight * _painter.cellSize.height) {
+      return fullHeight;
+    }
+    final lines = _terminal.buffer.lines;
+    if (lines.length == 0) {
+      return fullHeight;
+    }
+    final cols = _terminal.viewWidth;
+    final minScan = max(0, lines.length - _terminal.viewHeight);
+    var lastContentRow = _terminal.buffer.absoluteCursorY.clamp(
+      0,
+      lines.length - 1,
+    );
+    for (var i = lines.length - 1; i > lastContentRow && i >= minScan; i--) {
+      if (lines[i].getTrimmedLength(cols) > 0) {
+        lastContentRow = i;
+        break;
+      }
+    }
+    return (lastContentRow + 1) * _painter.cellSize.height;
+  }
+
   double get _maxScrollExtent {
-    return max(_terminalHeight - _viewportHeight, 0.0);
+    return max(_effectiveTerminalHeight - _viewportHeight, 0.0);
   }
 
   double get _lineOffset {

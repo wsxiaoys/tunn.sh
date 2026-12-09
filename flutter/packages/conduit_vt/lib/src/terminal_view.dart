@@ -35,6 +35,7 @@ class TerminalView extends StatefulWidget {
     this.padding,
     this.scrollController,
     this.autoResize = true,
+    this.lockMainBufferHeight = false,
     this.backgroundOpacity = 1,
     this.overlays = const <TerminalCellOverlay>[],
     this.focusNode,
@@ -78,6 +79,13 @@ class TerminalView extends StatefulWidget {
   /// Should this widget automatically notify the underlying terminal when its
   /// size changes. [true] by default.
   final bool autoResize;
+
+  /// When true, height-only viewport shrinks while on the main buffer (such as
+  /// mobile soft keyboard pop-ups or expanding compose bars) clip/scroll the
+  /// viewport locally without shrinking [Terminal.viewHeight] or triggering a
+  /// remote PTY `SIGWINCH`. Width changes and alt-screen buffers still resize
+  /// immediately. [false] by default.
+  final bool lockMainBufferHeight;
 
   /// Opacity of the terminal background. Set to 0 to make the terminal
   /// background transparent.
@@ -307,6 +315,7 @@ class TerminalViewState extends State<TerminalView> {
             offset: offset,
             padding: MediaQuery.of(context).padding,
             autoResize: widget.autoResize,
+            lockMainBufferHeight: widget.lockMainBufferHeight,
             textStyle: widget.textStyle,
             textScaler: widget.textScaler ?? MediaQuery.textScalerOf(context),
             theme: widget.theme,
@@ -1060,6 +1069,7 @@ class _TerminalView extends LeafRenderObjectWidget {
     required this.offset,
     required this.padding,
     required this.autoResize,
+    required this.lockMainBufferHeight,
     required this.textStyle,
     required this.textScaler,
     required this.theme,
@@ -1080,6 +1090,8 @@ class _TerminalView extends LeafRenderObjectWidget {
   final EdgeInsets padding;
 
   final bool autoResize;
+
+  final bool lockMainBufferHeight;
 
   final TerminalStyle textStyle;
 
@@ -1107,6 +1119,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       offset: offset,
       padding: padding,
       autoResize: autoResize,
+      lockMainBufferHeight: lockMainBufferHeight,
       textStyle: textStyle,
       textScaler: textScaler,
       theme: theme,
@@ -1127,6 +1140,7 @@ class _TerminalView extends LeafRenderObjectWidget {
       ..offset = offset
       ..padding = padding
       ..autoResize = autoResize
+      ..lockMainBufferHeight = lockMainBufferHeight
       ..textStyle = textStyle
       ..textScaler = textScaler
       ..theme = theme

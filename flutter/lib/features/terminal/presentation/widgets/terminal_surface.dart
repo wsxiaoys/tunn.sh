@@ -216,6 +216,9 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               key: _terminalViewKey,
               controller: _terminalController,
               scrollController: widget.scrollController,
+              lockMainBufferHeight:
+                  defaultTargetPlatform == TargetPlatform.iOS ||
+                  defaultTargetPlatform == TargetPlatform.android,
               focusNode: widget.focusNode,
               autofocus:
                   !widget.readOnly &&
