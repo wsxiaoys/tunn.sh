@@ -30,33 +30,22 @@ import UserNotifications
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
-  override func applicationDidEnterBackground(_ application: UIApplication) {
-    beginBackgroundGraceTask(on: application)
-    // Must call super: FlutterAppDelegate forwards lifecycle transitions to
-    // Flutter's engine (didChangeAppLifecycleState); skipping it silently
-    // breaks the Dart resume path.
-    super.applicationDidEnterBackground(application)
+  // MARK: - Scene life-cycle grace hooks
+  //
+  // The app adopts the UIKit scene life cycle (Info.plist `UIApplicationSceneManifest` ->
+  // `SceneDelegate`), so UIKit does NOT call the UIApplicationDelegate
+  // background/foreground/active overrides on iOS 13+. SceneDelegate forwards the scene
+  // transitions here instead.
+  func handleSceneDidEnterBackground() {
+    beginBackgroundGraceTask(on: .shared)
   }
 
-  override func applicationWillEnterForeground(_ application: UIApplication) {
-    endBackgroundGraceTask(on: application)
-    // Must call super so FlutterAppDelegate delivers foreground notifications
-    // to the Flutter engine and plugins.
-    super.applicationWillEnterForeground(application)
+  func handleSceneWillEnterForeground() {
+    endBackgroundGraceTask(on: .shared)
   }
 
-  override func applicationDidBecomeActive(_ application: UIApplication) {
-    endBackgroundGraceTask(on: application)
-    // Must call super so FlutterAppDelegate delivers active-state
-    // notifications to the Flutter engine and plugins.
-    super.applicationDidBecomeActive(application)
-  }
-
-  override func applicationWillTerminate(_ application: UIApplication) {
-    endBackgroundGraceTask(on: application)
-    // Must call super so FlutterAppDelegate delivers termination notifications
-    // to the Flutter engine and plugins.
-    super.applicationWillTerminate(application)
+  func handleSceneDidBecomeActive() {
+    endBackgroundGraceTask(on: .shared)
   }
 
   private func beginBackgroundGraceTask(on application: UIApplication) {
@@ -68,7 +57,7 @@ import UserNotifications
       if Thread.isMainThread {
         self?.endBackgroundGraceTask(on: application, matching: expiredID)
       } else {
-        DispatchQueue.main.async {
+        DispatchQueue.main.sync {
           self?.endBackgroundGraceTask(on: application, matching: expiredID)
         }
       }

@@ -218,16 +218,18 @@ bool _containsWhitespace(String value) {
 
 /// Stateful de-noise filter for native network path fingerprints.
 ///
-/// Suppresses benign OS refreshes that canonicalize to the same path within a
-/// short [churnWindow] while letting genuine path changes and post-window
-/// refreshes through.
+/// Suppresses benign OS refreshes that canonicalize to the same path and
+/// A -> B -> A oscillations within a short [churnWindow], treats `unsatisfied`
+/// / `lost` markers as baseline resets rather than actionable events, and lets
+/// genuine path changes and post-window refreshes through.
 class NetworkPathChangeFilter {
   NetworkPathChangeFilter({
     this.churnWindow = defaultChurnWindow,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
-  /// Short suppression window for identical canonical path fingerprints.
+  /// Short suppression window for identical canonical path fingerprints and
+  /// rapid A -> B -> A oscillation.
   ///
   /// Both iOS suspension-based reappearance and Android's 75 ms callback
   /// debounce operate outside a benign refresh burst; keeping this window
@@ -239,21 +241,40 @@ class NetworkPathChangeFilter {
   final DateTime Function() _clock;
 
   String? _lastCanonical;
+  String? _previousCanonical;
   DateTime? _lastActionableAt;
 
   /// True when [raw] is a rebind-worthy path change rather than a benign OS
-  /// refresh.
+  /// refresh, drop marker, or rapid oscillation.
   bool isActionable(String raw) {
     final canonical = canonicalNetworkPathFingerprint(raw);
     final now = _clock();
-    final lastCanonical = _lastCanonical;
-    final lastActionableAt = _lastActionableAt;
-    if (lastCanonical != null &&
-        lastActionableAt != null &&
-        canonical == lastCanonical &&
-        now.difference(lastActionableAt) < churnWindow) {
+
+    if (canonical == 'unsatisfied' || canonical == 'lost') {
+      // A dropped path is not itself a rebind target; record it as the
+      // baseline so a subsequent real change (even back to the same network)
+      // is actionable.
+      _lastCanonical = canonical;
+      _previousCanonical = null;
+      _lastActionableAt = now;
       return false;
     }
+
+    final lastCanonical = _lastCanonical;
+    final lastActionableAt = _lastActionableAt;
+    if (lastCanonical != null && lastActionableAt != null) {
+      final diff = now.difference(lastActionableAt);
+      if (diff >= Duration.zero && diff < churnWindow) {
+        if (canonical == lastCanonical) {
+          return false; // benign refresh: same canonical within the window
+        }
+        if (_previousCanonical != null && canonical == _previousCanonical) {
+          return false; // A -> B -> A oscillation within the window
+        }
+      }
+    }
+
+    _previousCanonical = _lastCanonical;
     _lastCanonical = canonical;
     _lastActionableAt = now;
     return true;
@@ -263,6 +284,7 @@ class NetworkPathChangeFilter {
   /// re-subscribes).
   void reset() {
     _lastCanonical = null;
+    _previousCanonical = null;
     _lastActionableAt = null;
   }
 }

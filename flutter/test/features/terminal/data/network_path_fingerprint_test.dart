@@ -177,21 +177,43 @@ void main() {
       );
     });
 
-    test('unsatisfied and lost markers act as baseline so following real path is actionable', () {
-      expect(filter.isActionable('unsatisfied'), isTrue);
+    test('unsatisfied and lost markers reset baseline without emitting so following satisfied path is actionable', () {
+      const wifi = 'satisfied|if=en0:wifi|gw=192.168.1.1|exp=0,con=0';
+
+      expect(filter.isActionable('unsatisfied'), isFalse);
       now = now.add(const Duration(milliseconds: 100));
-      expect(
-        filter.isActionable('satisfied|if=en0:wifi|gw=192.168.1.1|exp=0,con=0'),
-        isTrue,
-      );
+      expect(filter.isActionable(wifi), isTrue);
 
       now = now.add(const Duration(milliseconds: 100));
-      expect(filter.isActionable('lost'), isTrue);
+      expect(filter.isActionable('unsatisfied'), isFalse);
       now = now.add(const Duration(milliseconds: 100));
-      expect(
-        filter.isActionable('satisfied|if=en0:wifi|gw=192.168.1.1|exp=0,con=0'),
-        isTrue,
-      );
+      expect(filter.isActionable(wifi), isTrue);
+
+      now = now.add(const Duration(milliseconds: 100));
+      expect(filter.isActionable('lost'), isFalse);
+      now = now.add(const Duration(milliseconds: 100));
+      expect(filter.isActionable(wifi), isTrue);
+    });
+
+    test('backward wall-clock step does not suppress subsequent fingerprint', () {
+      const fp = 'satisfied|if=en0:wifi|gw=192.168.1.1|exp=0,con=0';
+      expect(filter.isActionable(fp), isTrue);
+
+      now = now.subtract(const Duration(seconds: 5));
+      expect(filter.isActionable(fp), isTrue);
+    });
+
+    test('damps rapid A -> B -> A oscillation within churnWindow', () {
+      const a = 'satisfied|if=en0:wifi|gw=192.168.1.1|exp=0,con=0';
+      const b = 'satisfied|if=pdp_ip0:cellular|gw=10.0.0.1|exp=1,con=0';
+
+      expect(filter.isActionable(a), isTrue);
+      now = now.add(const Duration(milliseconds: 200));
+      expect(filter.isActionable(b), isTrue);
+      now = now.add(const Duration(milliseconds: 200));
+      expect(filter.isActionable(a), isFalse);
+      now = now.add(const Duration(milliseconds: 200));
+      expect(filter.isActionable(b), isFalse);
     });
 
     test('identical canonical becomes actionable again once churnWindow elapses', () {

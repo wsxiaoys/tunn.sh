@@ -105,4 +105,30 @@ void main() {
     expect(count, 1);
     await sub.cancel();
   });
+
+  test('unsatisfied resets baseline without emitting so reconnect to same network emits', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(channelName),
+          (MethodCall call) async => null,
+        );
+
+    final connectivity = NativeNetworkConnectivity();
+    var count = 0;
+    final sub = connectivity.onNetworkChanged.listen((_) => count++);
+    await Future<void>.delayed(Duration.zero);
+
+    const wifi = 'satisfied|if=en0:wifi|gw=192.168.1.1|exp=0,con=0';
+    for (final fp in [wifi, 'unsatisfied', wifi]) {
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+            channelName,
+            codec.encodeSuccessEnvelope(fp),
+            (_) {},
+          );
+    }
+
+    expect(count, 2);
+    await sub.cancel();
+  });
 }

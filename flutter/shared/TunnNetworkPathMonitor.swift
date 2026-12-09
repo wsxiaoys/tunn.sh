@@ -74,13 +74,8 @@ final class TunnNetworkPathMonitor: NSObject, FlutterStreamHandler {
   private func handlePathUpdate(_ path: NWPath) {
     let fp = Self.fingerprint(for: path)
     if lastFingerprint == nil {
-      // Skip initial snapshot; record baseline without emitting.
+      // Skip the initial snapshot; record the baseline without emitting.
       lastFingerprint = fp
-      return
-    }
-    if path.status != .satisfied {
-      // Record unsatisfied so reconnecting to even the same network emits.
-      lastFingerprint = "unsatisfied"
       return
     }
     if fp != lastFingerprint {

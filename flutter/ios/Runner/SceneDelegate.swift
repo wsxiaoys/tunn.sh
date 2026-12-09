@@ -67,5 +67,16 @@ class SceneDelegate: FlutterSceneDelegate {
         super.sceneDidBecomeActive(scene)
         privacyOverlay?.removeFromSuperview()
         privacyOverlay = nil
+        (UIApplication.shared.delegate as? AppDelegate)?.handleSceneDidBecomeActive()
+    }
+
+    override func sceneDidEnterBackground(_ scene: UIScene) {
+        super.sceneDidEnterBackground(scene)
+        (UIApplication.shared.delegate as? AppDelegate)?.handleSceneDidEnterBackground()
+    }
+
+    override func sceneWillEnterForeground(_ scene: UIScene) {
+        super.sceneWillEnterForeground(scene)
+        (UIApplication.shared.delegate as? AppDelegate)?.handleSceneWillEnterForeground()
     }
 }
