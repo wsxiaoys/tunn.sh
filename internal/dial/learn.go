@@ -270,7 +270,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 				var wanPunch []proto.Candidate
 				wanUsable := srflx != nil || symmetric
 				if wanUsable {
-					wanPunch = wanPunchCandidates(e.Candidates)
+					wanPunch = filterHairpinCandidates(wanPunchCandidates(e.Candidates), srflx, r.noHairpin.Load())
 				}
 				all := dedupeCandidates(append(append(append([]proto.Candidate{}, lan...), wanDirect...), wanPunch...))
 				if len(all) > 0 {
@@ -413,7 +413,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 	// the caller's observed source. STUN's "cone" verdict proves EIM only (not
 	// filtering), so a port-restricted-cone node still drops the caller's first
 	// punch.
-	p.wan = wanDirectUsable(res.resp.Candidates, srflx, symmetric)
+	p.wan = wanDirectUsable(filterHairpinCandidates(res.resp.Candidates, srflx, r.noHairpin.Load()), srflx, symmetric)
 	if cache != nil {
 		cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
 	}
@@ -472,6 +472,7 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	}
 
 	probeSecondary := secondary
+	r.noHairpin.Store(false)
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
@@ -484,6 +485,11 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 			// out — is skipped instead of stalling the gather. Resolve only the
 			// primary: the secondary's DNS is never consulted.
 			probeSecondary = ""
+		case natCacheHairpin:
+			// Same primary-only fast path as "cone", plus remember that this
+			// NAT does not hairpin so same-public-IPv4 WAN punches are skipped.
+			probeSecondary = ""
+			r.noHairpin.Store(true)
 		default:
 			// An unknown class (never served by get) is treated as a miss.
 			hit = false
@@ -496,6 +502,16 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 	}
 	if cache != nil && res.V4.Class != "" {
 		cacheClass(cache, key, res.V4.Class, hit, cached)
+		// On a fresh (non-hairpin) IPv4 srflx mapping, asynchronously test
+		// whether the NAT supports hairpinning. Best-effort and never blocks
+		// the dial; a non-reply caches natCacheHairpin for subsequent dials.
+		if srflx != nil && res.V4.Class != stun.NATSymmetric && (!hit || cached.Class != natCacheHairpin) {
+			probeCtx := r.udpCtx
+			if probeCtx == nil {
+				probeCtx = ctx
+			}
+			go r.probeAndCacheHairpin(probeCtx, cache, key, srflx)
+		}
 	}
 	return srflx, srflx6, res.V4.Class == stun.NATSymmetric
 }
@@ -514,8 +530,8 @@ func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEnt
 	case stun.NATUDPBlocked, stun.NATStunTimeout:
 		cache.put(key, natCacheBlocked)
 	case stun.NATUnknown:
-		if hit && cached.Class == natCacheCone {
-			cache.put(key, natCacheCone)
+		if hit && (cached.Class == natCacheCone || cached.Class == natCacheHairpin) {
+			cache.put(key, cached.Class)
 			return
 		}
 		cache.put(key, natCachePrimaryOnly)

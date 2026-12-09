@@ -73,7 +73,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// when the stage can run; a direct win never touches the relay for it.
 	var prCands []proto.Candidate
 	peerRelay := allowPeerRelay && r.peerRelayEnabled()
-	wan := wanPunchCandidates(p.cands)
+	wan := filterHairpinCandidates(wanPunchCandidates(p.cands), r.srflx, r.noHairpin.Load())
 	wanUsable := p.wan && len(wan) > 0
 	if peerRelay {
 		prCands = r.callerCandidates(r.srflx, r.srflx6)
