@@ -1,10 +1,15 @@
+#if os(macOS)
 import FlutterMacOS
+#else
+import Flutter
+#endif
 import Foundation
 import Network
 
 /// Streams OS network path changes to Dart over `sh.tunn/network_path` using
-/// `NWPathMonitor`. Detects interface switches, Wi-Fi/gateway roams, and VPN
-/// tunnel transitions by fingerprinting the satisfied path's ordered interfaces,
+/// `NWPathMonitor`. Unlike coarse interface-type reachability plugins, this
+/// detects same-type roams (Wi-Fi AP/gateway changes, cellular tower/IP handoff,
+/// VPN tunnel up/down) by fingerprinting the satisfied path's ordered interfaces,
 /// gateways, and path flags.
 final class TunnNetworkPathMonitor: NSObject, FlutterStreamHandler {
   static let channelName = "sh.tunn/network_path"
@@ -15,6 +20,7 @@ final class TunnNetworkPathMonitor: NSObject, FlutterStreamHandler {
   private var eventSink: FlutterEventSink?
   private var lastFingerprint: String?
 
+  #if os(macOS)
   func register(binaryMessenger: FlutterBinaryMessenger) {
     let eventChannel = FlutterEventChannel(
       name: Self.channelName,
@@ -23,6 +29,19 @@ final class TunnNetworkPathMonitor: NSObject, FlutterStreamHandler {
     eventChannel.setStreamHandler(self)
     channel = eventChannel
   }
+  #else
+  func register(with registry: FlutterPluginRegistry) {
+    guard let registrar = registry.registrar(forPlugin: "TunnNetworkPathMonitor") else {
+      return
+    }
+    let eventChannel = FlutterEventChannel(
+      name: Self.channelName,
+      binaryMessenger: registrar.messenger()
+    )
+    eventChannel.setStreamHandler(self)
+    channel = eventChannel
+  }
+  #endif
 
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     stopMonitor()

@@ -200,236 +200,48 @@ enum PushKeychainStore {
   }
 }
 
-/// Shared-keychain queue storing decrypted push alerts written by the
-/// NotificationService extension so the main app can ingest them into the
-/// persistent Inbox on next launch or foreground resume.
-///
-/// Reuses `PushKeychainStore.sharedAccessGroup()` so it shares the exact same
-/// keychain access group and fail-closed entitlement behavior.
-enum PushInboxQueueStore {
-  static let service = "sh.tunn.push.inbox"
-  static let defaultMaxItems = 100
-
-  @discardableResult
-  static func enqueue(
-    _ alert: DeliveredPushAlert,
-    maxItems: Int = defaultMaxItems
-  ) -> OSStatus {
-    guard let group = PushKeychainStore.sharedAccessGroup() else {
-      return errSecMissingEntitlement
-    }
-    guard !alert.id.isEmpty, let data = try? JSONEncoder().encode(alert) else {
-      return errSecParam
-    }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: alert.id,
-      kSecAttrAccessGroup as String: group,
-    ]
-    let updateAttributes: [String: Any] = [
-      kSecValueData as String: data,
-      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-    ]
-    var status = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
-    if status == errSecItemNotFound {
-      var addQuery = query
-      addQuery[kSecValueData as String] = data
-      addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-      status = SecItemAdd(addQuery as CFDictionary, nil)
-    }
-    if status == errSecSuccess && maxItems > 0 {
-      pruneExcess(group: group, maxItems: maxItems)
-    }
-    return status
-  }
-
-  /// Reads all queued alerts and deletes ONLY the exact accounts that were
-  /// read, so concurrent writes from the NotificationService extension are
-  /// never lost.
-  static func drainAll() -> [DeliveredPushAlert] {
-    guard let group = PushKeychainStore.sharedAccessGroup() else {
-      return []
-    }
-    let items = readAllRaw(group: group)
-    if items.isEmpty {
-      return []
-    }
-    var alerts: [DeliveredPushAlert] = []
-    var accountsToDelete: [String] = []
-    let decoder = JSONDecoder()
-    for item in items {
-      accountsToDelete.append(item.account)
-      if let decoded = try? decoder.decode(DeliveredPushAlert.self, from: item.data) {
-        alerts.append(decoded)
-      }
-    }
-    for account in accountsToDelete {
-      deleteAccount(account, group: group)
-    }
-    alerts.sort { lhs, rhs in
-      let lDate = DeliveredPushAlert.parseTimestamp(lhs.receivedAt) ?? .distantPast
-      let rDate = DeliveredPushAlert.parseTimestamp(rhs.receivedAt) ?? .distantPast
-      if lDate != rDate {
-        return lDate < rDate
-      }
-      return lhs.id < rhs.id
-    }
-    return alerts
-  }
-
-  @discardableResult
-  static func remove(
-    id: String,
-    node: String? = nil,
-    room: String? = nil
-  ) -> OSStatus {
-    guard let group = PushKeychainStore.sharedAccessGroup() else {
-      return errSecMissingEntitlement
-    }
-    guard !id.isEmpty else {
-      return errSecParam
-    }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: id,
-      kSecAttrAccessGroup as String: group,
-    ]
-    if node != nil || room != nil {
-      var readQuery = query
-      readQuery[kSecReturnData as String] = true
-      readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
-      var result: AnyObject?
-      let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &result)
-      if readStatus == errSecItemNotFound {
-        return errSecSuccess
-      }
-      guard readStatus == errSecSuccess else {
-        return readStatus
-      }
-      guard let data = result as? Data,
-            let decoded = try? JSONDecoder().decode(DeliveredPushAlert.self, from: data)
-      else {
-        return errSecSuccess
-      }
-      if let node = node, decoded.node != node {
-        return errSecSuccess
-      }
-      if let room = room, decoded.room != room {
-        return errSecSuccess
-      }
-    }
-    let status = SecItemDelete(query as CFDictionary)
-    return status == errSecItemNotFound ? errSecSuccess : status
-  }
-
-  @discardableResult
-  static func clear() -> OSStatus {
-    guard let group = PushKeychainStore.sharedAccessGroup() else {
-      return errSecMissingEntitlement
-    }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccessGroup as String: group,
-    ]
-    let status = SecItemDelete(query as CFDictionary)
-    return status == errSecItemNotFound ? errSecSuccess : status
-  }
-
-  private struct RawQueueItem {
-    let account: String
-    let data: Data
-  }
-
-  private static func readAllRaw(group: String) -> [RawQueueItem] {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccessGroup as String: group,
-      kSecReturnAttributes as String: true,
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitAll,
-    ]
-    var result: AnyObject?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    guard status == errSecSuccess else {
-      return []
-    }
-    let rows: [[String: Any]]
-    if let array = result as? [[String: Any]] {
-      rows = array
-    } else if let single = result as? [String: Any] {
-      rows = [single]
-    } else {
-      return []
-    }
-    var out: [RawQueueItem] = []
-    for row in rows {
-      guard let account = row[kSecAttrAccount as String] as? String,
-            let data = row[kSecValueData as String] as? Data
-      else {
-        continue
-      }
-      out.append(RawQueueItem(account: account, data: data))
-    }
-    return out
-  }
-
-  private static func pruneExcess(group: String, maxItems: Int) {
-    let items = readAllRaw(group: group)
-    guard items.count > maxItems else { return }
-    let decoder = JSONDecoder()
-    let sorted = items.sorted { lhs, rhs in
-      let lDate = (try? decoder.decode(DeliveredPushAlert.self, from: lhs.data))
-        .flatMap { DeliveredPushAlert.parseTimestamp($0.receivedAt) } ?? .distantPast
-      let rDate = (try? decoder.decode(DeliveredPushAlert.self, from: rhs.data))
-        .flatMap { DeliveredPushAlert.parseTimestamp($0.receivedAt) } ?? .distantPast
-      if lDate != rDate {
-        return lDate < rDate
-      }
-      return lhs.account < rhs.account
-    }
-    let dropCount = items.count - maxItems
-    for item in sorted.prefix(dropCount) {
-      deleteAccount(item.account, group: group)
-    }
-  }
-
-  private static func deleteAccount(_ account: String, group: String) {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
-      kSecAttrAccessGroup as String: group,
-    ]
-    SecItemDelete(query as CFDictionary)
-  }
+/// Item stored in a shared-keychain push queue (`PushQueueStore`).
+protocol PushQueueItem: Codable {
+  var id: String { get }
+  var node: String { get }
+  var room: String { get }
+  var queueTimestamp: String { get }
 }
 
-/// Shared-keychain queue storing verified silent alert dismissals so the main
-/// app can reconcile its persistent Inbox and the NotificationService
-/// extension can suppress out-of-order alerts for already-dismissed IDs.
-enum PushDismissedQueueStore {
-  static let service = "sh.tunn.push.dismissed"
-  static let defaultMaxItems = 100
+extension DeliveredPushAlert: PushQueueItem {
+  var queueTimestamp: String { receivedAt }
+}
 
+extension DismissedPushAlert: PushQueueItem {
+  var queueTimestamp: String { dismissedAt }
+}
+
+private struct PushQueueRawItem {
+  let account: String
+  let data: Data
+}
+
+/// Shared-keychain queue implementation parameterized by item type and keychain
+/// service string. Reuses `PushKeychainStore.sharedAccessGroup()` so every
+/// queue shares the exact same keychain access group and fail-closed
+/// entitlement behavior.
+enum PushQueueStore<Item: PushQueueItem> {
   @discardableResult
   static func enqueue(
-    _ dismiss: DismissedPushAlert,
-    maxItems: Int = defaultMaxItems
+    _ item: Item,
+    service: String,
+    maxItems: Int
   ) -> OSStatus {
     guard let group = PushKeychainStore.sharedAccessGroup() else {
       return errSecMissingEntitlement
     }
-    guard !dismiss.id.isEmpty, let data = try? JSONEncoder().encode(dismiss) else {
+    guard !item.id.isEmpty, let data = try? JSONEncoder().encode(item) else {
       return errSecParam
     }
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
-      kSecAttrAccount as String: dismiss.id,
+      kSecAttrAccount as String: item.id,
       kSecAttrAccessGroup as String: group,
     ]
     let updateAttributes: [String: Any] = [
@@ -444,7 +256,7 @@ enum PushDismissedQueueStore {
       status = SecItemAdd(addQuery as CFDictionary, nil)
     }
     if status == errSecSuccess && maxItems > 0 {
-      pruneExcess(group: group, maxItems: maxItems)
+      pruneExcess(service: service, group: group, maxItems: maxItems)
     }
     return status
   }
@@ -452,7 +264,8 @@ enum PushDismissedQueueStore {
   static func contains(
     id: String,
     node: String? = nil,
-    room: String? = nil
+    room: String? = nil,
+    service: String
   ) -> Bool {
     guard !id.isEmpty, let group = PushKeychainStore.sharedAccessGroup() else {
       return false
@@ -472,7 +285,7 @@ enum PushDismissedQueueStore {
     let status = SecItemCopyMatching(query as CFDictionary, &result)
     guard status == errSecSuccess,
           let data = result as? Data,
-          let decoded = try? JSONDecoder().decode(DismissedPushAlert.self, from: data)
+          let decoded = try? JSONDecoder().decode(Item.self, from: data)
     else {
       return false
     }
@@ -489,7 +302,8 @@ enum PushDismissedQueueStore {
   static func remove(
     id: String,
     node: String? = nil,
-    room: String? = nil
+    room: String? = nil,
+    service: String
   ) -> OSStatus {
     guard let group = PushKeychainStore.sharedAccessGroup() else {
       return errSecMissingEntitlement
@@ -516,7 +330,7 @@ enum PushDismissedQueueStore {
         return readStatus
       }
       guard let data = result as? Data,
-            let decoded = try? JSONDecoder().decode(DismissedPushAlert.self, from: data)
+            let decoded = try? JSONDecoder().decode(Item.self, from: data)
       else {
         return errSecSuccess
       }
@@ -531,41 +345,42 @@ enum PushDismissedQueueStore {
     return status == errSecItemNotFound ? errSecSuccess : status
   }
 
-  /// Reads all queued dismissals and deletes ONLY the exact accounts read, so
-  /// concurrent writes are never lost.
-  static func drainAll() -> [DismissedPushAlert] {
+  /// Reads all queued items and deletes ONLY the exact accounts that were
+  /// read, so concurrent writes from the NotificationService extension are
+  /// never lost.
+  static func drainAll(service: String) -> [Item] {
     guard let group = PushKeychainStore.sharedAccessGroup() else {
       return []
     }
-    let items = readAllRaw(group: group)
+    let items = readAllRaw(service: service, group: group)
     if items.isEmpty {
       return []
     }
-    var records: [DismissedPushAlert] = []
+    var decodedItems: [Item] = []
     var accountsToDelete: [String] = []
     let decoder = JSONDecoder()
     for item in items {
       accountsToDelete.append(item.account)
-      if let decoded = try? decoder.decode(DismissedPushAlert.self, from: item.data) {
-        records.append(decoded)
+      if let decoded = try? decoder.decode(Item.self, from: item.data) {
+        decodedItems.append(decoded)
       }
     }
     for account in accountsToDelete {
-      deleteAccount(account, group: group)
+      deleteAccount(account, service: service, group: group)
     }
-    records.sort { lhs, rhs in
-      let lDate = DeliveredPushAlert.parseTimestamp(lhs.dismissedAt) ?? .distantPast
-      let rDate = DeliveredPushAlert.parseTimestamp(rhs.dismissedAt) ?? .distantPast
+    decodedItems.sort { lhs, rhs in
+      let lDate = DeliveredPushAlert.parseTimestamp(lhs.queueTimestamp) ?? .distantPast
+      let rDate = DeliveredPushAlert.parseTimestamp(rhs.queueTimestamp) ?? .distantPast
       if lDate != rDate {
         return lDate < rDate
       }
       return lhs.id < rhs.id
     }
-    return records
+    return decodedItems
   }
 
   @discardableResult
-  static func clear() -> OSStatus {
+  static func clear(service: String) -> OSStatus {
     guard let group = PushKeychainStore.sharedAccessGroup() else {
       return errSecMissingEntitlement
     }
@@ -578,12 +393,7 @@ enum PushDismissedQueueStore {
     return status == errSecItemNotFound ? errSecSuccess : status
   }
 
-  private struct RawQueueItem {
-    let account: String
-    let data: Data
-  }
-
-  private static func readAllRaw(group: String) -> [RawQueueItem] {
+  private static func readAllRaw(service: String, group: String) -> [PushQueueRawItem] {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
@@ -605,27 +415,27 @@ enum PushDismissedQueueStore {
     } else {
       return []
     }
-    var out: [RawQueueItem] = []
+    var out: [PushQueueRawItem] = []
     for row in rows {
       guard let account = row[kSecAttrAccount as String] as? String,
             let data = row[kSecValueData as String] as? Data
       else {
         continue
       }
-      out.append(RawQueueItem(account: account, data: data))
+      out.append(PushQueueRawItem(account: account, data: data))
     }
     return out
   }
 
-  private static func pruneExcess(group: String, maxItems: Int) {
-    let items = readAllRaw(group: group)
+  private static func pruneExcess(service: String, group: String, maxItems: Int) {
+    let items = readAllRaw(service: service, group: group)
     guard items.count > maxItems else { return }
     let decoder = JSONDecoder()
     let sorted = items.sorted { lhs, rhs in
-      let lDate = (try? decoder.decode(DismissedPushAlert.self, from: lhs.data))
-        .flatMap { DeliveredPushAlert.parseTimestamp($0.dismissedAt) } ?? .distantPast
-      let rDate = (try? decoder.decode(DismissedPushAlert.self, from: rhs.data))
-        .flatMap { DeliveredPushAlert.parseTimestamp($0.dismissedAt) } ?? .distantPast
+      let lDate = (try? decoder.decode(Item.self, from: lhs.data))
+        .flatMap { DeliveredPushAlert.parseTimestamp($0.queueTimestamp) } ?? .distantPast
+      let rDate = (try? decoder.decode(Item.self, from: rhs.data))
+        .flatMap { DeliveredPushAlert.parseTimestamp($0.queueTimestamp) } ?? .distantPast
       if lDate != rDate {
         return lDate < rDate
       }
@@ -633,11 +443,11 @@ enum PushDismissedQueueStore {
     }
     let dropCount = items.count - maxItems
     for item in sorted.prefix(dropCount) {
-      deleteAccount(item.account, group: group)
+      deleteAccount(item.account, service: service, group: group)
     }
   }
 
-  private static func deleteAccount(_ account: String, group: String) {
+  private static func deleteAccount(_ account: String, service: String, group: String) {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
@@ -645,5 +455,89 @@ enum PushDismissedQueueStore {
       kSecAttrAccessGroup as String: group,
     ]
     SecItemDelete(query as CFDictionary)
+  }
+}
+
+/// Shared-keychain queue storing decrypted push alerts written by the
+/// NotificationService extension so the main app can ingest them into the
+/// persistent Inbox on next launch or foreground resume.
+///
+/// Reuses `PushKeychainStore.sharedAccessGroup()` so it shares the exact same
+/// keychain access group and fail-closed entitlement behavior.
+enum PushInboxQueueStore {
+  static let service = "sh.tunn.push.inbox"
+  static let defaultMaxItems = 100
+
+  @discardableResult
+  static func enqueue(
+    _ alert: DeliveredPushAlert,
+    maxItems: Int = defaultMaxItems
+  ) -> OSStatus {
+    PushQueueStore<DeliveredPushAlert>.enqueue(alert, service: service, maxItems: maxItems)
+  }
+
+  /// Reads all queued alerts and deletes ONLY the exact accounts that were
+  /// read, so concurrent writes from the NotificationService extension are
+  /// never lost.
+  static func drainAll() -> [DeliveredPushAlert] {
+    PushQueueStore<DeliveredPushAlert>.drainAll(service: service)
+  }
+
+  @discardableResult
+  static func remove(
+    id: String,
+    node: String? = nil,
+    room: String? = nil
+  ) -> OSStatus {
+    PushQueueStore<DeliveredPushAlert>.remove(id: id, node: node, room: room, service: service)
+  }
+
+  @discardableResult
+  static func clear() -> OSStatus {
+    PushQueueStore<DeliveredPushAlert>.clear(service: service)
+  }
+}
+
+/// Shared-keychain queue storing verified silent alert dismissals so the main
+/// app can reconcile its persistent Inbox and the NotificationService
+/// extension can suppress out-of-order alerts for already-dismissed IDs.
+enum PushDismissedQueueStore {
+  static let service = "sh.tunn.push.dismissed"
+  static let defaultMaxItems = 100
+
+  @discardableResult
+  static func enqueue(
+    _ dismiss: DismissedPushAlert,
+    maxItems: Int = defaultMaxItems
+  ) -> OSStatus {
+    PushQueueStore<DismissedPushAlert>.enqueue(dismiss, service: service, maxItems: maxItems)
+  }
+
+  static func contains(
+    id: String,
+    node: String? = nil,
+    room: String? = nil
+  ) -> Bool {
+    PushQueueStore<DismissedPushAlert>.contains(id: id, node: node, room: room, service: service)
+  }
+
+  @discardableResult
+  static func remove(
+    id: String,
+    node: String? = nil,
+    room: String? = nil
+  ) -> OSStatus {
+    PushQueueStore<DismissedPushAlert>.remove(id: id, node: node, room: room, service: service)
+  }
+
+  /// Reads all queued dismissals and deletes ONLY the exact accounts read, so
+  /// concurrent writes are never lost.
+  static func drainAll() -> [DismissedPushAlert] {
+    PushQueueStore<DismissedPushAlert>.drainAll(service: service)
+  }
+
+  @discardableResult
+  static func clear() -> OSStatus {
+    PushQueueStore<DismissedPushAlert>.clear(service: service)
   }
 }
