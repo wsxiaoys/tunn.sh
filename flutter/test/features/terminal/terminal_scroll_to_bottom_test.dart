@@ -1091,8 +1091,13 @@ void main() {
         expect(resizes.last.$1, initialCols);
         expect(resizes.last.$2, lessThan(initialRows));
 
-        // Exiting alt buffer and dismissing keyboard -> restores full rows.
+        // Exiting alt buffer while keyboard is still up stays at shrunk rows;
+        // dismissing keyboard afterwards restores full rows.
         terminal.write('\x1b[?1049l');
+        await tester.pump();
+        final altRows = terminal.viewHeight;
+        expect(altRows, lessThan(initialRows));
+
         sizeNotifier.value = const Size(390, 600);
         await tester.pump();
         expect(terminal.viewHeight, initialRows);
@@ -1102,6 +1107,101 @@ void main() {
         await tester.pump();
         expect(terminal.viewWidth, greaterThan(initialCols));
         expect(terminal.viewHeight, lessThan(initialRows));
+      },
+    );
+
+    testWidgets(
+      'increasing textStyle line height with unchanged cols still shrinks rows',
+      (tester) async {
+        final terminal = Terminal(maxLines: 10000);
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final lineHeightNotifier = ValueNotifier<double>(1.0);
+        addTearDown(lineHeightNotifier.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: lineHeightNotifier,
+            builder: (_, lineHeight, _) => wrapIos(
+              TerminalView(
+                terminal,
+                scrollController: scrollController,
+                lockMainBufferHeight: true,
+                textStyle: TerminalStyle(fontSize: 13, height: lineHeight),
+                readOnly: true,
+              ),
+              height: 600,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final initialCols = terminal.viewWidth;
+        final initialRows = terminal.viewHeight;
+
+        // Doubling line height leaves cols identical but halves visible rows.
+        lineHeightNotifier.value = 2.0;
+        await tester.pump();
+        expect(terminal.viewWidth, initialCols);
+        expect(terminal.viewHeight, lessThan(initialRows));
+      },
+    );
+
+    testWidgets(
+      'scrollback with cleared viewport stays reachable without scrolling into blank trailing rows',
+      (tester) async {
+        final terminal = Terminal(maxLines: 10000);
+        final scrollController = ScrollController();
+        addTearDown(scrollController.dispose);
+        final heightNotifier = ValueNotifier<double>(600);
+        addTearDown(heightNotifier.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: heightNotifier,
+            builder: (_, height, _) => wrapIos(
+              TerminalView(
+                terminal,
+                scrollController: scrollController,
+                lockMainBufferHeight: true,
+                readOnly: true,
+              ),
+              height: height,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        writeLines(terminal, 100, prefix: 'hist');
+        // Clear visible viewport and home cursor while keeping scrollback intact.
+        terminal.write('\x1b[2J\x1b[Hprompt> ');
+        await tester.pump();
+
+        final fullRows = terminal.viewHeight;
+        final scrollBackLines = terminal.buffer.scrollBack;
+        expect(scrollBackLines, greaterThan(0));
+
+        // Keyboard shrinks viewport: rows stay locked, scrollback stays
+        // reachable, and maxScrollExtent stops at the prompt line instead of
+        // including trailing blank viewport rows.
+        heightNotifier.value = 300;
+        await tester.pump();
+        expect(terminal.viewHeight, fullRows);
+        expect(scrollController.position.maxScrollExtent, greaterThan(0));
+        expect(
+          scrollController.offset,
+          closeTo(scrollController.position.maxScrollExtent, 0.5),
+        );
+        final viewState = tester.state<TerminalViewState>(
+          find.byType(TerminalView),
+        );
+        final fullTerminalExtent =
+            terminal.buffer.lines.length * viewState.renderTerminal.lineHeight -
+            300;
+        expect(
+          scrollController.position.maxScrollExtent,
+          lessThan(fullTerminalExtent - viewState.renderTerminal.lineHeight),
+        );
       },
     );
   });
