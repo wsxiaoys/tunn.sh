@@ -294,9 +294,9 @@ func TestHCHubEventsAndMissed(t *testing.T) {
 		batch.WriteByte('\n')
 	}
 	writeEV(1, "status", "t1", map[string]any{
-		"status":   map[string]any{"state": "working", "msg": "compiling"},
-		"records":  map[string]any{"sub": map[string]any{"state": "blocked", "kind": "permission", "msg": "Allow deploy?"}},
-		"reported": true,
+		"status":    map[string]any{"state": "working", "msg": "compiling"},
+		"records":   map[string]any{"sub": map[string]any{"state": "blocked", "kind": "permission", "msg": "Allow deploy?"}},
+		"reported":  true,
 		"status_ms": 12345,
 	})
 	writeEV(2, "title", "t1", map[string]any{"title": "deploy-shell"})

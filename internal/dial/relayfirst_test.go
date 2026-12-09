@@ -161,7 +161,7 @@ func TestRelayFirstCarryover(t *testing.T) {
 			UpgradeDelay:       60 * time.Second,
 			CarryoverTimeout:   5 * time.Second,
 			CarryoverSwapDelay: -1,
-			OnRoute:          func(rt Route) { routes <- rt },
+			OnRoute:            func(rt Route) { routes <- rt },
 			learnPeer: func(context.Context) (peer, error) {
 				learns.Add(1)
 				return peer{
@@ -487,9 +487,9 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 			UpgradeDelay:       60 * time.Second,
 			CarryoverTimeout:   5 * time.Second,
 			CarryoverSwapDelay: -1,
-			OnRoute:          func(rt Route) { routes <- rt },
-			RelayTransport:   tr,
-			newSocket:        func() (net.PacketConn, error) { return callerEP, nil },
+			OnRoute:            func(rt Route) { routes <- rt },
+			RelayTransport:     tr,
+			newSocket:          func() (net.PacketConn, error) { return callerEP, nil },
 		})
 	}()
 

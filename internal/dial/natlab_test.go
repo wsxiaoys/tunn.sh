@@ -951,7 +951,7 @@ func TestNatlabActiveMigrateMultiRoam(t *testing.T) {
 					linkMu.Unlock()
 				}
 			},
-			Stdin:     pr, Stdout: out, Log: io.Discard,
+			Stdin: pr, Stdout: out, Log: io.Discard,
 			newSocket: newEP,
 			learnPeer: func(context.Context) (peer, error) {
 				return peer{
@@ -1412,13 +1412,13 @@ func TestNatlabAsymmetricOnewayBlackhole(t *testing.T) {
 			})
 
 			var (
-				epMu         sync.Mutex
-				eps          []*natlab.Endpoint
-				c2sDropAll   atomic.Bool
-				relayReady   atomic.Bool
-				rtMu         sync.Mutex
-				routes       []string
-				relayWonCh   = make(chan struct{}, 1)
+				epMu       sync.Mutex
+				eps        []*natlab.Endpoint
+				c2sDropAll atomic.Bool
+				relayReady atomic.Bool
+				rtMu       sync.Mutex
+				routes     []string
+				relayWonCh = make(chan struct{}, 1)
 			)
 			newEP := func() (net.PacketConn, error) {
 				epMu.Lock()
