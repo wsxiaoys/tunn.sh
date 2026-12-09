@@ -25,6 +25,7 @@ Widget _buildApp({
   Size size = const Size(400, 300),
   bool lockMainBufferHeight = false,
   GlobalKey<VtTerminalViewState>? viewKey,
+  ScrollController? scrollController,
   Listenable? repaint,
 }) {
   return WidgetsApp(
@@ -39,6 +40,7 @@ Widget _buildApp({
           child: VtTerminalView(
             terminal,
             key: viewKey,
+            scrollController: scrollController,
             readOnly: true,
             lockMainBufferHeight: lockMainBufferHeight,
             repaint: repaint,
@@ -48,6 +50,17 @@ Widget _buildApp({
       ),
     ),
   );
+}
+
+String _viewportRowText(VtTerminal terminal, int row) {
+  final buffer = StringBuffer();
+  for (var col = 0; col < terminal.cols; col++) {
+    final ref = terminal.gridRef(GridPoint.viewport(col, row));
+    if (ref == null) break;
+    final text = ref.text;
+    buffer.write(text.isEmpty ? ' ' : text);
+  }
+  return buffer.toString().trimRight();
 }
 
 void main() {
@@ -249,6 +262,142 @@ void main() {
       expect(resizes.length, 4);
       expect(resizes.last.rows, lessThan(altBeforeRows));
       expect(terminal.rows, resizes.last.rows);
+    },
+  );
+
+  testWidgets(
+    'lockMainBufferHeight intra-viewport scroll brings bottom prompt row into shrunk viewport',
+    (tester) async {
+      const initialSize = Size(400, 300);
+      const shrunkSize = Size(400, 120);
+      const bottomPrompt = 'PROMPT> ready-at-bottom';
+
+      final resizes = <_ResizeEvent>[];
+      final terminal = VtTerminal(cols: 80, rows: 24);
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      final scrollController = ScrollController();
+      final sizeNotifier = ValueNotifier<Size>(initialSize);
+      final repaint = ValueNotifier<int>(0);
+      addTearDown(() {
+        scrollController.dispose();
+        sizeNotifier.dispose();
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<Size>(
+          valueListenable: sizeNotifier,
+          builder: (_, size, _) => _buildApp(
+            terminal: terminal,
+            devicePixelRatio: 2.0,
+            size: size,
+            lockMainBufferHeight: true,
+            viewKey: viewKey,
+            scrollController: scrollController,
+            repaint: repaint,
+            onResize: (c, r, pw, ph) => resizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(resizes.length, 1);
+      final lockedRows = terminal.rows;
+      expect(lockedRows, greaterThan(10));
+
+      // Write enough lines to create scrollback and fill the locked viewport
+      // down to a distinct bottom prompt line.
+      for (var i = 0; i < lockedRows + 12; i++) {
+        _write(terminal, 'line-${i.toString().padLeft(2, '0')}\r\n');
+      }
+      _write(terminal, bottomPrompt);
+      repaint.value++;
+      await tester.pump();
+
+      final promptRow = terminal.cursorY;
+      expect(_viewportRowText(terminal, promptRow), bottomPrompt);
+
+      // Height-only shrink on main buffer: rows stay locked, scroll extent grows.
+      sizeNotifier.value = shrunkSize;
+      await tester.pump();
+      expect(resizes.length, 1);
+      expect(terminal.rows, lockedRows);
+
+      final maxExtent = scrollController.position.maxScrollExtent;
+      expect(maxExtent, greaterThan(0));
+
+      // Scroll to the top of the scrollback / viewport first (offset 0) so we
+      // verify that pre-scroll tapping the bottom strip maps to an upper row.
+      scrollController.jumpTo(0);
+      await tester.pump();
+      final preScrollCell = viewKey.currentState!.localPositionToCell(
+        Offset(1, shrunkSize.height - 1),
+      );
+      final preScrollText = _viewportRowText(terminal, preScrollCell.y);
+      print(
+        'pre-scroll (pixels=${scrollController.position.pixels}): '
+        'bottom-strip tap -> cell=(${preScrollCell.x}, ${preScrollCell.y}) '
+        'rowText="$preScrollText"',
+      );
+      expect(preScrollCell.y, lessThan(promptRow));
+      expect(preScrollText, isNot(bottomPrompt));
+
+      // Now jump to maxScrollExtent: the intra-viewport scroll must shift the
+      // locked frame so the bottom prompt row is reachable in the bottom strip.
+      scrollController.jumpTo(maxExtent);
+      await tester.pump();
+      final postScrollCell = viewKey.currentState!.localPositionToCell(
+        Offset(1, shrunkSize.height - 1),
+      );
+      final postScrollText = _viewportRowText(terminal, postScrollCell.y);
+      print(
+        'post-scroll (pixels=${scrollController.position.pixels}, '
+        'maxScrollExtent=$maxExtent, promptRow=$promptRow): '
+        'bottom-strip tap -> cell=(${postScrollCell.x}, ${postScrollCell.y}) '
+        'rowText="$postScrollText"',
+      );
+      expect(postScrollCell.y, promptRow);
+      expect(postScrollText, bottomPrompt);
+
+      // Control case: with lockMainBufferHeight: false, height-only shrink
+      // still resizes terminal.rows as before.
+      final unlockedResizes = <_ResizeEvent>[];
+      final unlockedTerm = VtTerminal(cols: 80, rows: 24);
+      final unlockedSize = ValueNotifier<Size>(initialSize);
+      addTearDown(() {
+        unlockedSize.dispose();
+        unlockedTerm.dispose();
+      });
+
+      await tester.pumpWidget(
+        ValueListenableBuilder<Size>(
+          valueListenable: unlockedSize,
+          builder: (_, size, _) => _buildApp(
+            terminal: unlockedTerm,
+            devicePixelRatio: 2.0,
+            size: size,
+            onResize: (c, r, pw, ph) => unlockedResizes.add((
+              columns: c,
+              rows: r,
+              pixelWidth: pw,
+              pixelHeight: ph,
+            )),
+          ),
+        ),
+      );
+      await tester.pump();
+      final unlockedInitialRows = unlockedTerm.rows;
+
+      unlockedSize.value = shrunkSize;
+      await tester.pump();
+      expect(unlockedResizes.length, 2);
+      expect(unlockedTerm.rows, lessThan(unlockedInitialRows));
     },
   );
 

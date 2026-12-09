@@ -653,11 +653,14 @@ class VtTerminalViewState extends State<VtTerminalView> {
     final size = _painter.cellSize;
     final cols = math.max(1, _frame.cols);
     final rows = math.max(1, _frame.rows);
+    final intraScrollY = _renderBox?.intraScrollY ?? 0.0;
     final x = size.width > 0
         ? (localPosition.dx / size.width).floor().clamp(0, cols - 1)
         : 0;
     final y = size.height > 0
-        ? (localPosition.dy / size.height).floor().clamp(0, rows - 1)
+        ? ((localPosition.dy + intraScrollY) / size.height)
+              .floor()
+              .clamp(0, rows - 1)
         : 0;
     return VtCellOffset(x, y);
   }
@@ -1400,6 +1403,7 @@ class _VtViewportRenderBox extends RenderBox {
   Timer? _holdFallbackTimer;
   Timer? _holdHardCapTimer;
   Timer? _holdQuietTimer;
+  double _lastIntraScrollY = 0.0;
 
   bool get _hasResizeObserver => _hasOnResize || _resizeHoldController != null;
 
@@ -1589,8 +1593,13 @@ class _VtViewportRenderBox extends RenderBox {
     if (!hasSize || size.isEmpty) {
       return null;
     }
+    final intraScrollY = _intraScrollY(_painter.cellSize.height);
     final recorder = PictureRecorder();
     final canvas = Canvas(recorder, Offset.zero & size);
+    if (intraScrollY > 0) {
+      canvas.clipRect(Offset.zero & size);
+      canvas.translate(0.0, -intraScrollY);
+    }
     _painter.paint(
       canvas,
       _frame,
@@ -1678,6 +1687,11 @@ class _VtViewportRenderBox extends RenderBox {
 
   void _handleOffsetChanged() {
     onScrollPixelsChanged(_offset.pixels);
+    final nextIntra = _intraScrollY(_painter.cellSize.height);
+    if (nextIntra != _lastIntraScrollY) {
+      _lastIntraScrollY = nextIntra;
+      markNeedsPaint();
+    }
   }
 
   @override
@@ -1838,11 +1852,27 @@ class _VtViewportRenderBox extends RenderBox {
     return math.max(effectiveHeight - size.height, 0.0);
   }
 
+  double get intraScrollY => _intraScrollY(_painter.cellSize.height);
+
+  double _intraScrollY(double lineHeight) {
+    if (!_lockMainBufferHeight ||
+        _isUsingAltBuffer ||
+        lineHeight <= 0 ||
+        !_offset.hasPixels) {
+      return 0.0;
+    }
+    final bar = scrollbarProvider();
+    final maxScrollbackPx = math.max(0, bar.total - bar.length) * lineHeight;
+    return math.max(0.0, _offset.pixels - maxScrollbackPx);
+  }
+
   @override
   bool hitTestSelf(Offset position) => true;
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    final intraScrollY = _intraScrollY(_painter.cellSize.height);
+    _lastIntraScrollY = intraScrollY;
     final held = _heldPicture;
     if (held != null) {
       final canvas = context.canvas;
@@ -1852,6 +1882,20 @@ class _VtViewportRenderBox extends RenderBox {
         canvas.translate(offset.dx, offset.dy);
       }
       canvas.drawPicture(held);
+      canvas.restore();
+      return;
+    }
+    if (intraScrollY > 0) {
+      final canvas = context.canvas;
+      canvas.save();
+      canvas.clipRect(offset & size);
+      canvas.translate(offset.dx, offset.dy - intraScrollY);
+      _painter.paint(
+        canvas,
+        _frame,
+        hasFocus: _hasFocus,
+        paintAll: true,
+      );
       canvas.restore();
       return;
     }
