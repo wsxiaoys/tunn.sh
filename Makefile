@@ -154,7 +154,7 @@ qa: build dial-lib-linux
 				if [ -n "$(PUB_CACHE)" ]; then export PUB_CACHE="$(PUB_CACHE)"; fi; \
 				exec ./bin/qaharness --muxer "$$m" --net "$$n" --tunn-bin "$(QA_TUNN_BIN)" --out "$$out" \
 					--workdir "$(CURDIR)/flutter" -- \
-					"$(FLUTTER)" test --reporter=expanded test_live/terminal_qa_test.dart \
+					"$(FLUTTER)" test --reporter=expanded test_live/ \
 			) || rc=1; \
 			IFS=','; \
 		done; \

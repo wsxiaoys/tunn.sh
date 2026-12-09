@@ -154,11 +154,11 @@ func StartNetFaultProxy(upstream string, initial NetProfile, logPath string) (*N
 	mux.HandleFunc("/impair", p.handleImpair)
 	mux.HandleFunc("/drop", p.handleDrop)
 	mux.HandleFunc("/tcp/blackhole", p.handleTCPBlackhole)
-	mux.HandleFunc("/udp/status", p.handleUDPStatus)
-	mux.HandleFunc("/udp/blackhole", p.handleUDPBlackhole)
-	mux.HandleFunc("/udp/clean", p.handleUDPClean)
-	mux.HandleFunc("/udp/impair", p.handleUDPImpair)
-	mux.HandleFunc("/udp/rebind_upstream", p.handleUDPRebindUpstream)
+	mux.HandleFunc("/udp/status", udpControl(p.udpProxy, "udp fault proxy not attached", (*UDPFaultProxy).handleStatus))
+	mux.HandleFunc("/udp/blackhole", udpControl(p.udpProxy, "udp fault proxy not attached", (*UDPFaultProxy).handleBlackhole))
+	mux.HandleFunc("/udp/clean", udpControl(p.udpProxy, "udp fault proxy not attached", (*UDPFaultProxy).handleClean))
+	mux.HandleFunc("/udp/impair", udpControl(p.udpProxy, "udp fault proxy not attached", (*UDPFaultProxy).handleImpair))
+	mux.HandleFunc("/udp/rebind_upstream", udpControl(p.udpProxy, "udp fault proxy not attached", (*UDPFaultProxy).handleRebindUpstream))
 	p.ctrlMux = mux
 	p.ctrlSrv = &http.Server{Handler: mux}
 
@@ -498,49 +498,15 @@ func (p *NetFaultProxy) handleTCPBlackhole(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (p *NetFaultProxy) handleUDPStatus(w http.ResponseWriter, r *http.Request) {
-	u := p.udpProxy()
-	if u == nil {
-		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
-		return
+func udpControl(fetch func() *UDPFaultProxy, nilMsg string, h func(*UDPFaultProxy, http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u := fetch()
+		if u == nil {
+			http.Error(w, nilMsg, http.StatusServiceUnavailable)
+			return
+		}
+		h(u, w, r)
 	}
-	u.handleStatus(w, r)
-}
-
-func (p *NetFaultProxy) handleUDPBlackhole(w http.ResponseWriter, r *http.Request) {
-	u := p.udpProxy()
-	if u == nil {
-		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleBlackhole(w, r)
-}
-
-func (p *NetFaultProxy) handleUDPClean(w http.ResponseWriter, r *http.Request) {
-	u := p.udpProxy()
-	if u == nil {
-		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleClean(w, r)
-}
-
-func (p *NetFaultProxy) handleUDPImpair(w http.ResponseWriter, r *http.Request) {
-	u := p.udpProxy()
-	if u == nil {
-		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleImpair(w, r)
-}
-
-func (p *NetFaultProxy) handleUDPRebindUpstream(w http.ResponseWriter, r *http.Request) {
-	u := p.udpProxy()
-	if u == nil {
-		http.Error(w, "udp fault proxy not attached", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleRebindUpstream(w, r)
 }
 
 func (p *NetFaultProxy) acceptLoop() {

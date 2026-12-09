@@ -503,11 +503,11 @@ func (a *auxController) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/node/restart", a.handleNodeRestart)
 	mux.HandleFunc("/relay/restart", a.handleRelayRestart)
 	mux.HandleFunc("/wan_node/start", a.handleWANNodeStart)
-	mux.HandleFunc("/wan_udp/status", a.handleWANUDPStatus)
-	mux.HandleFunc("/wan_udp/blackhole", a.handleWANUDPBlackhole)
-	mux.HandleFunc("/wan_udp/clean", a.handleWANUDPClean)
-	mux.HandleFunc("/wan_udp/impair", a.handleWANUDPImpair)
-	mux.HandleFunc("/wan_udp/rebind_upstream", a.handleWANUDPRebind)
+	mux.HandleFunc("/wan_udp/status", udpControl(a.wanUDP, "wan node not started", (*UDPFaultProxy).handleStatus))
+	mux.HandleFunc("/wan_udp/blackhole", udpControl(a.wanUDP, "wan node not started", (*UDPFaultProxy).handleBlackhole))
+	mux.HandleFunc("/wan_udp/clean", udpControl(a.wanUDP, "wan node not started", (*UDPFaultProxy).handleClean))
+	mux.HandleFunc("/wan_udp/impair", udpControl(a.wanUDP, "wan node not started", (*UDPFaultProxy).handleImpair))
+	mux.HandleFunc("/wan_udp/rebind_upstream", udpControl(a.wanUDP, "wan node not started", (*UDPFaultProxy).handleRebindUpstream))
 	mux.HandleFunc("/peer_relay/start", a.handlePeerRelayStart)
 	mux.HandleFunc("/peer_relay/stop", a.handlePeerRelayStop)
 }
@@ -622,51 +622,6 @@ func (a *auxController) wanUDP() *UDPFaultProxy {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.wanUDPProxy
-}
-
-func (a *auxController) handleWANUDPStatus(w http.ResponseWriter, r *http.Request) {
-	u := a.wanUDP()
-	if u == nil {
-		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleStatus(w, r)
-}
-
-func (a *auxController) handleWANUDPBlackhole(w http.ResponseWriter, r *http.Request) {
-	u := a.wanUDP()
-	if u == nil {
-		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleBlackhole(w, r)
-}
-
-func (a *auxController) handleWANUDPClean(w http.ResponseWriter, r *http.Request) {
-	u := a.wanUDP()
-	if u == nil {
-		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleClean(w, r)
-}
-
-func (a *auxController) handleWANUDPImpair(w http.ResponseWriter, r *http.Request) {
-	u := a.wanUDP()
-	if u == nil {
-		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleImpair(w, r)
-}
-
-func (a *auxController) handleWANUDPRebind(w http.ResponseWriter, r *http.Request) {
-	u := a.wanUDP()
-	if u == nil {
-		http.Error(w, "wan node not started", http.StatusServiceUnavailable)
-		return
-	}
-	u.handleRebindUpstream(w, r)
 }
 
 func (a *auxController) handlePeerRelayStart(w http.ResponseWriter, r *http.Request) {
