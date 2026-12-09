@@ -208,3 +208,27 @@ func TestRaceGenericNoPathOnBareRelayEOF(t *testing.T) {
 		t.Fatalf("Run error = %q, want the generic no-path line", err.Error())
 	}
 }
+
+// TestRunSurfacesOfflineDuration proves an offline refusal carrying a last-seen
+// duration from the punch reaches the caller's error line verbatim without
+// falling back to the relay.
+func TestRunSurfacesOfflineDuration(t *testing.T) {
+	t.Parallel()
+	msg := `tunn.sh: gpu.tunn: node is offline for 10m`
+	tr := &errSurfaceTransport{punchErr: proto.NewSignalError(proto.ErrCodeOffline, msg)}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := Run(ctx, errSurfaceConfig(t, tr))
+	if err == nil {
+		t.Fatalf("Run returned nil; want %q", msg)
+	}
+	if !strings.Contains(err.Error(), "offline for 10m") {
+		t.Fatalf("Run error = %q, want substring %q", err.Error(), "offline for 10m")
+	}
+	if err.Error() != msg {
+		t.Fatalf("Run error = %q, want %q", err.Error(), msg)
+	}
+	if n := tr.dials.Load(); n != 0 {
+		t.Fatalf("DialRelay called %d time(s); a definitive offline refusal must not dial the relay", n)
+	}
+}

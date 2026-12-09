@@ -691,3 +691,70 @@ func TestCandidatesRefreshUpdatesNode(t *testing.T) {
 		return len(got) == len(want) && got[0] == want[0] && got[1] == want[1]
 	})
 }
+
+func TestShortAgo(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{time.Second, "1s"},
+		{30 * time.Second, "30s"},
+		{59 * time.Second, "59s"},
+		{time.Minute, "1m"},
+		{10 * time.Minute, "10m"},
+		{10*time.Minute + 45*time.Second, "10m"},
+		{59*time.Minute + 59*time.Second, "59m"},
+		{time.Hour, "1h"},
+		{2*time.Hour + 5*time.Minute, "2h5m"},
+		{2*time.Hour + 5*time.Minute + 30*time.Second, "2h5m"},
+		{24 * time.Hour, "1d"},
+		{26 * time.Hour, "1d2h"},
+		{26*time.Hour + 45*time.Minute, "1d2h"},
+		{48 * time.Hour, "2d"},
+	}
+	for _, tc := range cases {
+		if got := shortAgo(tc.d); got != tc.want {
+			t.Errorf("shortAgo(%v) = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+func TestResolveOfflineDuration(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+
+	// Known last-seen renders the offline duration and still wraps ErrOffline.
+	f.m.nodes.(*localDirectory).seenAt[f.gpu] = time.Now().Add(-10 * time.Minute)
+	_, err := f.m.Resolve(f.admin, "gpu.tunn")
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("Resolve(gpu.tunn) err = %v; want ErrOffline", err)
+	}
+	if !strings.Contains(err.Error(), "node is offline for 10m") {
+		t.Fatalf("Resolve(gpu.tunn) err = %q; want substring %q", err.Error(), "node is offline for 10m")
+	}
+	if err.Error() == "gpu.tunn: node is offline" {
+		t.Fatalf("Resolve(gpu.tunn) err = %q; must include offline duration", err.Error())
+	}
+
+	// Unknown last-seen falls back to the bare offline message (no " for " suffix).
+	_, err = f.m.Resolve(f.admin, "cpu.tunn")
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("Resolve(cpu.tunn) err = %v; want ErrOffline", err)
+	}
+	if err.Error() != "cpu.tunn: node is offline" {
+		t.Fatalf("Resolve(cpu.tunn) err = %q; want %q", err.Error(), "cpu.tunn: node is offline")
+	}
+	if strings.Contains(err.Error(), " for ") {
+		t.Fatalf("Resolve(cpu.tunn) err = %q; unexpected ' for ' suffix", err.Error())
+	}
+
+	// Clean disconnect records last-seen.
+	n := connectNode(t, f.m, f.mac)
+	waitOnline(t, f.m, f.room, 1)
+	_ = n.sess.Close()
+	waitOnline(t, f.m, f.room, 0)
+	if since, ok := f.m.nodes.lastSeen(f.mac); !ok || time.Since(since) > 10*time.Second {
+		t.Fatalf("lastSeen(mac) = (%v, %v); want recent timestamp", since, ok)
+	}
+}

@@ -976,3 +976,50 @@ func TestRedisStoreReadMissNotRetried(t *testing.T) {
 		t.Fatalf("Lookup of an unknown key ran %d commands; want 1 (GET tunn:key:…)", n)
 	}
 }
+
+func TestRedisLastSeenOnDisconnect(t *testing.T) {
+	t.Parallel()
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	b := f.edge(t, "b")
+	gpu := newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Connect on edge a, then cleanly disconnect.
+	n := connectNode(t, a, gpu)
+	waitOnline(t, a, f.room, 1)
+	_ = n.sess.Close()
+	waitOnline(t, a, f.room, 0)
+
+	seenKey := redisNodeSeenKey(gpu)
+	waitFor(t, "redis seen key written", func() bool {
+		return f.mr.Exists(seenKey)
+	})
+	if ttl := f.mr.TTL(seenKey); ttl <= 0 || ttl > lastSeenTTL {
+		t.Fatalf("TTL(%s) = %v; want in (0, %v]", seenKey, ttl, lastSeenTTL)
+	}
+
+	// Presence SCAN must skip :seen keys cleanly.
+	view, err := b.nodes.(*redisDirectory).readPresence()
+	if err != nil {
+		t.Fatalf("readPresence: %v", err)
+	}
+	if len(view) != 0 {
+		t.Fatalf("readPresence returned %v; want empty view", view)
+	}
+
+	// Backdate :seen by 10m and verify edge b's Resolve reports the duration.
+	tenMinAgo := strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10)
+	if err := f.mr.Set(seenKey, tenMinAgo); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.Resolve(f.admin, "gpu.tunn")
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("b.Resolve(gpu.tunn) err = %v; want ErrOffline", err)
+	}
+	if !strings.Contains(err.Error(), "node is offline for 10m") {
+		t.Fatalf("b.Resolve(gpu.tunn) err = %q; want substring %q", err.Error(), "node is offline for 10m")
+	}
+}

@@ -47,6 +47,9 @@ const (
 	// a machine stop is bounded by the node reconnecting, not by the TTL.
 	leaseTTL     = 30 * time.Second
 	leaseRefresh = 10 * time.Second
+	// lastSeenTTL is how long a node's last-seen timestamp outlives its
+	// disconnect in Redis so offline errors can report how long it has been away.
+	lastSeenTTL = 24 * time.Hour
 )
 
 // The background cadence's retry shape (redisretry.Policy) and the one
@@ -75,6 +78,7 @@ var presenceResyncInterval = 60 * time.Second
 
 func redisNodeKey(key string) string       { return redisNodePrefix + key }
 func redisNodeAgentsKey(key string) string { return redisNodePrefix + key + ":agents" }
+func redisNodeSeenKey(key string) string   { return redisNodePrefix + key + ":seen" }
 func redisEdgeKey(id string) string        { return redisEdgePrefix + id }
 func redisEdgeNodesKey(id string) string   { return redisEdgePrefix + id + ":nodes" }
 

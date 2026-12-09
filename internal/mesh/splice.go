@@ -77,7 +77,39 @@ func (t *Target) HostKey() string {
 	return ""
 }
 
-func (t *Target) offline() error { return fmt.Errorf("%s: %w", t.host, ErrOffline) }
+func (m *Mesh) offline(t *Target) error {
+	if since, ok := m.nodes.lastSeen(t.key); ok {
+		if age := time.Since(since); age >= time.Second {
+			return fmt.Errorf("%s: %w for %s", t.host, ErrOffline, shortAgo(age))
+		}
+	}
+	return fmt.Errorf("%s: %w", t.host, ErrOffline)
+}
+
+// shortAgo formats d as a compact one- or two-unit duration: seconds below a
+// minute ("30s"), minutes below an hour ("10m"), hours and minutes below a day
+// ("2h5m"), and days and hours at a day or more ("1d2h").
+func shortAgo(d time.Duration) string {
+	sec := int64(d / time.Second)
+	switch {
+	case sec < 60:
+		return fmt.Sprintf("%ds", sec)
+	case sec < 3600:
+		return fmt.Sprintf("%dm", sec/60)
+	case sec < 86400:
+		h, m := sec/3600, (sec%3600)/60
+		if m == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh%dm", h, m)
+	default:
+		days, h := sec/86400, (sec%86400)/3600
+		if h == 0 {
+			return fmt.Sprintf("%dd", days)
+		}
+		return fmt.Sprintf("%dd%dh", days, h)
+	}
+}
 
 func errUnsupported(kind string) error {
 	return fmt.Errorf("%w: the node's tunn client is too old for %s streams; update it", ErrUnsupported, kind)
@@ -133,7 +165,7 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 		st, result, err := m.splice(l, t, kind, payload)
 		if err != nil {
 			slog.Warn("inter-edge splice dial failed", "edge", l.EdgeID, "addr", l.EdgeAddr, "err", err)
-			return nil, t.offline()
+			return nil, m.offline(t)
 		}
 		switch result {
 		case interedge.ResultOK:
@@ -152,14 +184,14 @@ func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream,
 			m.bump()
 		}
 		if retried {
-			return nil, t.offline()
+			return nil, m.offline(t)
 		}
 		if n := m.node(t.room, t.key); n != nil {
 			return m.openLocal(t, n, kind, payload)
 		}
 		next, ok := m.nodes.holder(t.key)
 		if !ok || (next.EdgeID == l.EdgeID && next.Epoch <= l.Epoch) {
-			return nil, t.offline()
+			return nil, m.offline(t)
 		}
 		l = next
 	}
@@ -170,7 +202,7 @@ func (m *Mesh) openLocal(t *Target, n *Node, kind string, payload []byte) (*Stre
 	st, err := m.openNode(n, kind, payload)
 	if err != nil {
 		if errors.Is(err, errNodeGone) {
-			return nil, t.offline()
+			return nil, m.offline(t)
 		}
 		return nil, err
 	}
