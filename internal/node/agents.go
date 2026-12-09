@@ -41,9 +41,9 @@ type agentSince struct {
 // TypeAgents messages over the active control stream on initial connect and
 // whenever the snapshot changes (debounced).
 type agentObserver struct {
-	shell    string
-	hostPriv ed25519.PrivateKey
-	log      io.Writer
+	shell          string
+	hostPriv       ed25519.PrivateKey
+	log            io.Writer
 	interval       time.Duration
 	debounce       time.Duration
 	captureTimeout time.Duration

@@ -218,4 +218,3 @@ func TestPeerRelayFailoverToRelay(t *testing.T) {
 		t.Fatalf("the session did not reattach over the central relay; dial stderr:\n%s", res.stderr)
 	}
 }
-

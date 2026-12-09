@@ -46,7 +46,7 @@ func (b *localBus) watch() <-chan struct{} {
 	return b.ch
 }
 
-func (b *localBus) roomChanged(string)        { b.publish() }
+func (b *localBus) roomChanged(string)         { b.publish() }
 func (b *localBus) liveChanged(string, string) {}
 
 func (b *localBus) publish() {

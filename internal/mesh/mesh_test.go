@@ -295,8 +295,8 @@ func TestResolveUnknownNode(t *testing.T) {
 		want   string // substring the error must contain
 		absent string // substring the error must NOT contain
 	}{
-		{"gpux", `did you mean "gpu"?`, ""},         // one edit away
-		{"ma", `did you mean "mac"?`, ""},           // unambiguous prefix
+		{"gpux", `did you mean "gpu"?`, ""},      // one edit away
+		{"ma", `did you mean "mac"?`, ""},        // unambiguous prefix
 		{"macc.tunn", `did you mean "mac"?`, ""}, // through the .tunn form
 		{"zzzzzz", "run 'ssh tunn.sh info' to list nodes", "did you mean"},
 	} {

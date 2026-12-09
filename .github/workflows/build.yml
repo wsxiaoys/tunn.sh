@@ -112,6 +112,14 @@ jobs:
           cache: true
       - name: go vet
         run: go vet ./...
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt found unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
       - name: windows client vet & build
         run: |
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./cmd/tunn
@@ -198,6 +206,12 @@ jobs:
         run: flutter analyze --no-fatal-infos
       - name: flutter test
         run: flutter test
+      - name: pigeon generated-code drift check
+        run: |
+          dart run pigeon --input pigeons/browser_bridge.dart
+          dart run pigeon --input pigeons/push_bridge.dart
+          cd ..
+          git diff --exit-code -- flutter/lib/core/platform/browser_bridge.g.dart flutter/lib/core/platform/push_bridge.g.dart flutter/ios/Runner/BrowserBridge.g.swift flutter/ios/Runner/PushBridge.g.swift flutter/android/app/src/main/kotlin/sh/tunn/app/BrowserBridge.g.kt flutter/android/app/src/main/kotlin/sh/tunn/app/PushBridge.g.kt
       - name: android kotlin unit test
         run: |
           flutter build apk --debug --config-only
@@ -229,10 +243,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: web/app/package-lock.json
       - name: syntax check public/app/app.js
         run: node --check public/app/app.js
       - name: install web app dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: dry-run wrangler deploy
         run: WRANGLER_SEND_METRICS=false npx wrangler deploy --dry-run --outdir /tmp/web-app-dist
 
@@ -257,10 +273,6 @@ jobs:
       - name: flutter pub get
         working-directory: flutter
         run: flutter pub get
-      - name: build tunn binaries
-        run: make build
-      - name: build libtunn.so
-        run: make dial-lib-linux
       - name: run QA matrix
         run: make qa QA_MUXERS=auto QA_NETS=clean,slow
       - name: upload QA evidence

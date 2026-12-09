@@ -55,10 +55,10 @@ type netfaultEvent struct {
 // injects latency/jitter, blackholes, or TCP drops without tc netem.
 type NetFaultProxy struct {
 	upstream string
-	ln      net.Listener
-	ctrlLn  net.Listener
-	ctrlMux *http.ServeMux
-	ctrlSrv *http.Server
+	ln       net.Listener
+	ctrlLn   net.Listener
+	ctrlMux  *http.ServeMux
+	ctrlSrv  *http.Server
 
 	logMu   sync.Mutex
 	logFile *os.File
@@ -179,8 +179,8 @@ func StartNetFaultProxy(upstream string, initial NetProfile, logPath string) (*N
 	return p, nil
 }
 
-func (p *NetFaultProxy) ListenAddr() string      { return p.ln.Addr().String() }
-func (p *NetFaultProxy) ControlURL() string      { return "http://" + p.ctrlLn.Addr().String() }
+func (p *NetFaultProxy) ListenAddr() string         { return p.ln.Addr().String() }
+func (p *NetFaultProxy) ControlURL() string         { return "http://" + p.ctrlLn.Addr().String() }
 func (p *NetFaultProxy) ControlMux() *http.ServeMux { return p.ctrlMux }
 
 // AttachUDP exposes a UDPFaultProxy's control endpoints (/udp/*) on this

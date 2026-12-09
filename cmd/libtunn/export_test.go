@@ -400,11 +400,11 @@ func TestDialStatusOrderingAndNoPostAfterClose(t *testing.T) {
 	}
 
 	var (
-		mu              sync.Mutex
-		events          []string
-		pauseNextPost   bool
-		inRoutePost     = make(chan struct{}, 1)
-		releaseRoute    = make(chan struct{})
+		mu            sync.Mutex
+		events        []string
+		pauseNextPost bool
+		inRoutePost   = make(chan struct{}, 1)
+		releaseRoute  = make(chan struct{})
 	)
 	reply := decodeReply(t, dialStart(
 		"127.0.0.1:2222", "gpu.tunn", "22", "tunn", key, "",

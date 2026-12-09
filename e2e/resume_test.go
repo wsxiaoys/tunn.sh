@@ -210,4 +210,3 @@ func TestResumeCrossTransport(t *testing.T) {
 		t.Fatalf("the relay carried no data; the first leg should have been relayed")
 	}
 }
-

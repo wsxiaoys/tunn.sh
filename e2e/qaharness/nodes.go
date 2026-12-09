@@ -454,17 +454,17 @@ func (m *managedNode) ExitDesc() string {
 // helper node) and primary-node restart/fault control endpoints mounted onto
 // the primary NetFaultProxy's HTTP control server.
 type auxController struct {
-	mu          sync.Mutex
-	primary     *managedNode
-	nodeProxy   *NetFaultProxy
-	tunnBin     string
-	relayAddr   string
-	relay       *relayServer
-	roomID      string
-	scratchDir  string
-	outDir      string
-	mux         *isolatedMuxer
-	logFn       func(netfaultEvent)
+	mu         sync.Mutex
+	primary    *managedNode
+	nodeProxy  *NetFaultProxy
+	tunnBin    string
+	relayAddr  string
+	relay      *relayServer
+	roomID     string
+	scratchDir string
+	outDir     string
+	mux        *isolatedMuxer
+	logFn      func(netfaultEvent)
 
 	wanNode      *managedNode
 	wanUDPProxy  *UDPFaultProxy

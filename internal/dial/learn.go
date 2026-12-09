@@ -474,7 +474,9 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		ectx, ecancel := context.WithCancel(ctx)
 		defer ecancel()
 		earlyFlags := r.directFlags()
-		go func() { earlyCh <- r.earlyDirectRaceFlags(ectx, cached.cands, cached.hostPub, r.token, earlyFlags, seen) }()
+		go func() {
+			earlyCh <- r.earlyDirectRaceFlags(ectx, cached.cands, cached.hostPub, r.token, earlyFlags, seen)
+		}()
 	}
 
 	// The punch exchange runs in its own goroutine so a cached-candidate win can
