@@ -800,40 +800,67 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     """#
 }
 
+/// Pure navigation policy decision for a URL scheme.
+enum BrowserSchemeDecision: Equatable {
+  case allowInWebView
+  case openExternally
+  case block
+}
+
 extension TunnBrowserPlatformView: WKNavigationDelegate {
-  /// Schemes this view renders itself; anything else is an external app or
-  /// handler (`mailto:`, `tel:`, `sms:`, a custom scheme) that WebKit cannot
-  /// load and that should be handed to the system instead.
+  /// Schemes rendered inside the WebView itself.
   private static let webSchemes: Set<String> = [
     "http", "https", "about", "data", "blob", "javascript",
   ]
 
-  /// Lets WebKit load web content, and hands off any other scheme to the
-  /// system so `mailto:`/`tel:`/`sms:` links open Mail/Phone rather than
-  /// failing the navigation with `NSURLErrorUnsupportedURL` (-1002) and
-  /// flashing the red error banner.
+  /// Schemes allowed to hand off to an external app via
+  /// `UIApplication.shared.open`. Mirrors Android's `ALLOWED_EXTERNAL_SCHEMES`.
+  private static let externalSchemes: Set<String> = [
+    "mailto", "tel", "sms",
+  ]
+
+  /// Classifies a URL scheme into in-WebView load, external handoff, or block.
+  /// A `nil` scheme lets WebKit decide.
+  static func schemeDecision(forScheme scheme: String?) -> BrowserSchemeDecision {
+    guard let normalized = scheme?.lowercased() else {
+      return .allowInWebView
+    }
+    if webSchemes.contains(normalized) {
+      return .allowInWebView
+    }
+    if externalSchemes.contains(normalized) {
+      return .openExternally
+    }
+    return .block
+  }
+
+  /// Lets WebKit load web content, hands off allowlisted external schemes
+  /// (`mailto:`, `tel:`, `sms:`) to the system so links open Mail/Phone rather
+  /// than failing with `NSURLErrorUnsupportedURL` (-1002), and cancels every
+  /// other non-web scheme without handing it off.
   func webView(
     _ webView: WKWebView,
     decidePolicyFor navigationAction: WKNavigationAction,
     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
   ) {
-    guard let url = navigationAction.request.url,
-      let scheme = url.scheme?.lowercased()
-    else {
-      // No URL or no scheme: nothing to hand off, let WebKit decide.
+    guard let url = navigationAction.request.url else {
+      // No URL: nothing to hand off, let WebKit decide.
       decisionHandler(.allow)
       return
     }
-    guard !Self.webSchemes.contains(scheme) else {
+    switch Self.schemeDecision(forScheme: url.scheme) {
+    case .allowInWebView:
       decisionHandler(.allow)
-      return
-    }
-    // Cancel first, then open externally on the main thread. `open` needs no
-    // `LSApplicationQueriesSchemes` entries (unlike `canOpenURL`), so this
-    // works for `mailto:`/`tel:`/`sms:` without an Info.plist allowlist.
-    decisionHandler(.cancel)
-    DispatchQueue.main.async {
-      UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    case .openExternally:
+      // Cancel first, then open externally on the main thread. `open` needs no
+      // `LSApplicationQueriesSchemes` entries (unlike `canOpenURL`), so this
+      // works for `mailto:`/`tel:`/`sms:` without an Info.plist allowlist.
+      decisionHandler(.cancel)
+      DispatchQueue.main.async {
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+      }
+    case .block:
+      decisionHandler(.cancel)
     }
   }
 
@@ -890,7 +917,10 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     let cooledDown =
       lastProcessTerminationReload == nil
       || now.timeIntervalSince(lastProcessTerminationReload!) > Self.processTerminationReloadWindow
-    guard cooledDown || consecutiveTerminationReloads < Self.maxConsecutiveTerminationReloads else {
+    if cooledDown {
+      consecutiveTerminationReloads = 0
+    }
+    guard consecutiveTerminationReloads < Self.maxConsecutiveTerminationReloads else {
       return
     }
 
@@ -963,16 +993,16 @@ extension TunnBrowserPlatformView: WKUIDelegate {
     initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping () -> Void
   ) {
-    let completion = JavaScriptDialogCompletion<Void> { _ in completionHandler() }
-    let alert = UIAlertController(
-      title: Self.dialogTitle(for: frame),
+    presentJavaScriptDialog(
       message: message,
-      preferredStyle: .alert
-    )
-    alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-      completion.resolve(())
-    })
-    present(alert, orResolve: { completion.resolve(()) })
+      frame: frame,
+      defaultValue: (),
+      completionHandler: { _ in completionHandler() }
+    ) { alert, completion in
+      alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+        completion.resolve(())
+      })
+    }
   }
 
   /// Shows `window.confirm(message)` as a native alert with Cancel/OK, so a
@@ -983,19 +1013,19 @@ extension TunnBrowserPlatformView: WKUIDelegate {
     initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping (Bool) -> Void
   ) {
-    let completion = JavaScriptDialogCompletion(completionHandler)
-    let alert = UIAlertController(
-      title: Self.dialogTitle(for: frame),
+    presentJavaScriptDialog(
       message: message,
-      preferredStyle: .alert
-    )
-    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-      completion.resolve(false)
-    })
-    alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-      completion.resolve(true)
-    })
-    present(alert, orResolve: { completion.resolve(false) })
+      frame: frame,
+      defaultValue: false,
+      completionHandler: completionHandler
+    ) { alert, completion in
+      alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+        completion.resolve(false)
+      })
+      alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+        completion.resolve(true)
+      })
+    }
   }
 
   /// Shows `window.prompt(prompt, defaultText)` as a native alert with a text
@@ -1007,22 +1037,22 @@ extension TunnBrowserPlatformView: WKUIDelegate {
     initiatedByFrame frame: WKFrameInfo,
     completionHandler: @escaping (String?) -> Void
   ) {
-    let completion = JavaScriptDialogCompletion(completionHandler)
-    let alert = UIAlertController(
-      title: Self.dialogTitle(for: frame),
+    presentJavaScriptDialog(
       message: prompt,
-      preferredStyle: .alert
-    )
-    alert.addTextField { textField in
-      textField.text = defaultText
+      frame: frame,
+      defaultValue: nil as String?,
+      completionHandler: completionHandler
+    ) { alert, completion in
+      alert.addTextField { textField in
+        textField.text = defaultText
+      }
+      alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+        completion.resolve(nil)
+      })
+      alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in
+        completion.resolve(alert?.textFields?.first?.text)
+      })
     }
-    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-      completion.resolve(nil)
-    })
-    alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in
-      completion.resolve(alert?.textFields?.first?.text)
-    })
-    present(alert, orResolve: { completion.resolve(nil) })
   }
 
   /// The origin to show as the dialog title: the frame's host, or a generic
@@ -1031,15 +1061,32 @@ extension TunnBrowserPlatformView: WKUIDelegate {
     frame.request.url?.host ?? "Page"
   }
 
-  /// Presents `alert`, resolving the JS dialog completion with its safe default
-  /// when no controller can present it.
+  /// Shared presentation flow for `alert`, `confirm`, and `prompt`: wraps the
+  /// WebKit completion in a resolve-once guard with a safe `defaultValue`,
+  /// builds the `UIAlertController` with the frame's host title, lets the
+  /// caller attach actions/fields, and presents it — or resolves with
+  /// `defaultValue` immediately if no controller can present.
   ///
   /// WebKit raises an uncatchable `NSInternalInconsistencyException` if a JS
   /// dialog's completion handler is never called, so every path — including
-  /// "the web view is not in a window" — must resolve it exactly once.
-  private func present(_ alert: UIAlertController, orResolve fallback: () -> Void) {
+  /// "the web view is not in a window" or a silently dropped `present` — must
+  /// resolve it exactly once.
+  private func presentJavaScriptDialog<Value>(
+    message: String,
+    frame: WKFrameInfo,
+    defaultValue: Value,
+    completionHandler: @escaping (Value) -> Void,
+    configure: (UIAlertController, JavaScriptDialogCompletion<Value>) -> Void
+  ) {
+    let completion = JavaScriptDialogCompletion(defaultValue: defaultValue, completionHandler)
+    let alert = UIAlertController(
+      title: Self.dialogTitle(for: frame),
+      message: message,
+      preferredStyle: .alert
+    )
+    configure(alert, completion)
     guard let presenter = topmostViewController() else {
-      fallback()
+      completion.resolve(defaultValue)
       return
     }
     presenter.present(alert, animated: true)
@@ -1056,14 +1103,24 @@ extension TunnBrowserPlatformView: WKUIDelegate {
   }
 }
 
-/// Wraps a WebKit JavaScript-dialog completion handler so it can be invoked at
-/// most once: WebKit throws an uncatchable `NSInternalInconsistencyException`
+/// Wraps a WebKit JavaScript-dialog completion handler so it is invoked
+/// exactly once: WebKit throws an uncatchable `NSInternalInconsistencyException`
 /// when a handler is called twice, and equally when it is never called.
-private final class JavaScriptDialogCompletion<Value> {
+///
+/// If the completion is released without an explicit `resolve(_:)` call (for
+/// example when `UIViewController.present(_:animated:)` silently fails to show
+/// the alert), `deinit` resolves it with `defaultValue`.
+final class JavaScriptDialogCompletion<Value> {
   private var handler: ((Value) -> Void)?
+  private let defaultValue: Value
 
-  init(_ handler: @escaping (Value) -> Void) {
+  init(defaultValue: Value, _ handler: @escaping (Value) -> Void) {
+    self.defaultValue = defaultValue
     self.handler = handler
+  }
+
+  deinit {
+    resolve(defaultValue)
   }
 
   /// Runs the wrapped handler, ignoring any later call.
