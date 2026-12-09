@@ -367,7 +367,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'MID_HANDSHAKE_OK'),
           isTrue,
-          reason: 'MID_HANDSHAKE_OK must appear in conduit_vt after recovery',
+          reason: 'MID_HANDSHAKE_OK must appear in vt after recovery',
         );
       } on Object catch (err) {
         if (harness != null) {

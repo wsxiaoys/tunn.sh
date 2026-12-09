@@ -57,7 +57,7 @@ probe (#704)):
   interface refreshes (e.g. IPv6 temporary address churn) in `NWPathMonitor`
   before firing `ProbeNow`/socket rebinds. *Trigger:* unnecessary reconnect
   jitter on iOS app switches or background wakes.
-- **Speculative local echo in Flutter terminal (`conduit_vt`)**: Mosh-style
+- **Speculative local echo in Flutter terminal**: Mosh-style
   lightweight local echo prediction for printable keystrokes on high-RTT links
   (200–400 ms), auto-disabling on no-echo (password) and alt-screen TUI modes
   and reconciling against server output. *Trigger:* high-RTT mobile typing
@@ -232,7 +232,7 @@ Deferred items from the December 2026 codebase-wide technical debt review — wo
 - **Move `RoomAgentsBlob` unsealing into `cmd/libtunn`**: Shared Go/Dart golden JSON contract tests shipped in `a84a21f`; remaining optional cleanup is moving `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `room_agents_codec.dart` and evaluating alternatives for `pinenacl`'s remaining Ed25519 call sites).
 - **Remaining Go test parallelization & timing tail**: Isolated Go tests across `deps_test.go`, `cmd/tunn`, `cmd/tunn.sh`, `cmd/libtunn`, and `internal/*` now run with `t.Parallel()` (1,066 `t.Parallel()` calls across 1,455 top-level `Test*` functions), and synchronization `time.Sleep` waits have been replaced with deterministic channels or bounded `time.NewTicker` polling (51 `time.Sleep` calls remain, all semantic TTL/debounce/latency/negative-assertion waits, goroutine-leak settles, or opt-in live `rex`/`hc` tests); only process-global/env-mutating tests (`t.Setenv`, `cmd/tunn` `web*`/CLI seams, `cmd/libtunn` global registries/pools) remain sequential unless refactored to injected structs.
 - **Basic server metrics**: Server logging moved to `log/slog` in `aaea7c9`; remaining deferred work is exposing basic runtime/splice/cache metrics via `expvar` or `/metrics`.
-- **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` and `conduit_vt` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
+- **Third-party fork hygiene & build scripts**: Document/upstream `dartssh2_conduit` fork deltas, and remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream.
 - **Theme palette file & Flutter `material_ui` migration**: Split `flutter/lib/core/theme/app_palette.dart` (1.5k LOC) if palette churn grows, and migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 
 ---

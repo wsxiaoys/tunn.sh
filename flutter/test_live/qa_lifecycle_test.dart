@@ -33,7 +33,7 @@ void main() {
               !session.isConnected ||
               qaVtHasMarker(activeScreenText(session.terminal), 'ATTACH_OK'),
           deadline: deadline,
-          description: 'ATTACH_OK in conduit_vt within $budget',
+          description: 'ATTACH_OK in vt within $budget',
         );
         log.dumpVt('1_attach_ok', session.terminal);
 
@@ -62,7 +62,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'ATTACH_OK'),
           isTrue,
-          reason: 'ATTACH_OK must appear in active conduit_vt screen',
+          reason: 'ATTACH_OK must appear in active vt screen',
         );
       } on Object catch (err) {
         log.dumpVt('FAIL_attach', session.terminal);
@@ -105,7 +105,7 @@ void main() {
             'NEW_TAB_B_MARK',
           ),
           timeout: const Duration(seconds: 15),
-          description: 'NEW_TAB_B_MARK in conduit_vt screen',
+          description: 'NEW_TAB_B_MARK in vt screen',
         );
         log.dumpVt('2_new_tab_b', session.terminal);
 
@@ -158,7 +158,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'NEW_TAB_B_MARK'),
           isTrue,
-          reason: 'NEW_TAB_B_MARK must appear in active conduit_vt screen',
+          reason: 'NEW_TAB_B_MARK must appear in active vt screen',
         );
       } on Object catch (err) {
         log.dumpVt('FAIL_new-tab', session.terminal);
@@ -307,7 +307,7 @@ void main() {
         await qaWaitUntil(
           () => qaVtHasMarker(activeScreenText(session.terminal), 'TAB_A_MARK'),
           timeout: const Duration(seconds: 15),
-          description: 'TAB_A_MARK in conduit_vt screen',
+          description: 'TAB_A_MARK in vt screen',
         );
         log.dumpVt('4_01_tab_a', session.terminal);
         log.log(
@@ -350,7 +350,7 @@ void main() {
         await qaWaitUntil(
           () => qaVtHasMarker(activeScreenText(session.terminal), 'TAB_B_MARK'),
           timeout: const Duration(seconds: 15),
-          description: 'TAB_B_MARK in conduit_vt screen',
+          description: 'TAB_B_MARK in vt screen',
         );
         log.dumpVt('4_02_tab_b', session.terminal);
         log.log(
@@ -421,7 +421,7 @@ void main() {
                 'AFTER_CLOSE_OK',
               ),
           deadline: afterCloseDeadline,
-          description: 'AFTER_CLOSE_OK in conduit_vt within $afterCloseBudget',
+          description: 'AFTER_CLOSE_OK in vt within $afterCloseBudget',
         );
         log.dumpVt('4_04_after_close_ok', session.terminal);
 
@@ -471,7 +471,7 @@ void main() {
         expect(
           qaVtHasMarker(finalScreen, 'AFTER_CLOSE_OK'),
           isTrue,
-          reason: 'AFTER_CLOSE_OK must appear in active conduit_vt screen',
+          reason: 'AFTER_CLOSE_OK must appear in active vt screen',
         );
         expect(
           finalScreen.contains('TAB_B_MARK'),
@@ -617,7 +617,7 @@ void main() {
           () =>
               qaVtHasMarker(activeScreenText(session.terminal), 'RECOVERED_OK'),
           timeout: const Duration(seconds: 15),
-          description: 'RECOVERED_OK in conduit_vt after ctrl recovery',
+          description: 'RECOVERED_OK in vt after ctrl recovery',
         );
         log.dumpVt('5_02_ctrl_recovered', session.terminal);
 
@@ -640,7 +640,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'RECOVERED_OK'),
           isTrue,
-          reason: 'RECOVERED_OK must appear in active conduit_vt screen',
+          reason: 'RECOVERED_OK must appear in active vt screen',
         );
       } on Object catch (err) {
         log.dumpVt('FAIL_ctrl-recover', session.terminal);
@@ -800,7 +800,7 @@ void main() {
         expect(
           qaVtHasMarker(screen, 'INFLIGHT_TAB_OK'),
           isTrue,
-          reason: 'INFLIGHT_TAB_OK must appear in active conduit_vt screen',
+          reason: 'INFLIGHT_TAB_OK must appear in active vt screen',
         );
       } on Object catch (err) {
         if (harness != null) {

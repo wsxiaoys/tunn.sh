@@ -199,5 +199,5 @@ Apache-2.0 — see [LICENSE](LICENSE).
 
 The `./flutter` directory originated as a stripped Apache-2.0 fork of
 [`gwitko/Conduit`](https://github.com/gwitko/Conduit). Third-party packages and
-bundled assets (including `conduit_vt` and `dartssh2_conduit`) are listed in
+bundled assets (including `dartssh2_conduit`) are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
