@@ -1340,4 +1340,219 @@ void main() {
       expect(fromExplicit.fontFamily, 'ExplicitMono');
     },
   );
+
+  test(
+    'paints selection highlight after glyphs and aboveText images, and before cursor',
+    () async {
+      const selectionColor = Color(0x883366FF);
+      const cursorColor = Color(0xFFFFAA00);
+      const theme = TerminalTheme(
+        cursor: cursorColor,
+        foreground: Color(0xFFE0E0E0),
+        background: Color(0xFF101010),
+        selection: selectionColor,
+      );
+
+      final imageLayer = TerminalImageLayer(
+        pixelResolver: (imageId) => VtImagePixels(
+          bytes: Uint8List.fromList([0xFF, 0x00, 0x00, 0xFF]),
+          width: 1,
+          height: 1,
+          format: KittyImageFormat.rgba,
+          generation: 1,
+        ),
+      );
+      final painter = TerminalPainter(
+        theme: theme,
+        textStyle: _kStyle,
+        imageLayer: imageLayer,
+      );
+
+      try {
+        final row = VtFrameRow(
+          viewportY: 0,
+          cells: const ['H', 'e', 'l', 'l', 'o'],
+          widths: List<CellWidth>.filled(5, CellWidth.narrow),
+          foregrounds: List<Color?>.filled(5, null),
+          backgrounds: List<Color?>.filled(5, null),
+          attributes: List<VtCellAttributes>.filled(5, VtCellAttributes.none),
+          isDirty: true,
+          selectionStart: 1,
+          selectionEnd: 3,
+        );
+        expect(row.isSelectedAt(0), isFalse);
+        expect(row.isSelectedAt(1), isTrue);
+        expect(row.isSelectedAt(2), isTrue);
+        expect(row.isSelectedAt(3), isTrue);
+        expect(row.isSelectedAt(4), isFalse);
+
+        const placements = [
+          VtImagePlacement(
+            protocol: ImageProtocol.kitty,
+            imageId: 1,
+            imageGeneration: 1,
+            layer: ImageLayer.belowBackground,
+            z: -2,
+            viewportCol: 0,
+            viewportRow: 0,
+            gridCols: 1,
+            gridRows: 1,
+            cellOffsetX: 0,
+            cellOffsetY: 0,
+            pixelWidth: 4,
+            pixelHeight: 4,
+            sourceX: 0,
+            sourceY: 0,
+            sourceWidth: 1,
+            sourceHeight: 1,
+          ),
+          VtImagePlacement(
+            protocol: ImageProtocol.kitty,
+            imageId: 2,
+            imageGeneration: 1,
+            layer: ImageLayer.belowText,
+            z: -1,
+            viewportCol: 0,
+            viewportRow: 0,
+            gridCols: 1,
+            gridRows: 1,
+            cellOffsetX: 2,
+            cellOffsetY: 0,
+            pixelWidth: 4,
+            pixelHeight: 4,
+            sourceX: 0,
+            sourceY: 0,
+            sourceWidth: 1,
+            sourceHeight: 1,
+          ),
+          VtImagePlacement(
+            protocol: ImageProtocol.kitty,
+            imageId: 3,
+            imageGeneration: 1,
+            layer: ImageLayer.aboveText,
+            z: 1,
+            viewportCol: 0,
+            viewportRow: 0,
+            gridCols: 1,
+            gridRows: 1,
+            cellOffsetX: 4,
+            cellOffsetY: 0,
+            pixelWidth: 4,
+            pixelHeight: 4,
+            sourceX: 0,
+            sourceY: 0,
+            sourceWidth: 1,
+            sourceHeight: 1,
+          ),
+        ];
+
+        final frame = VtFrame(
+          cols: 5,
+          rows: 1,
+          widthPx: 40,
+          heightPx: 20,
+          viewportRows: [row],
+          cursor: const RenderCursor(
+            style: VtCursorStyle.block,
+            isVisible: true,
+            isBlinking: false,
+            isPasswordInput: false,
+            position: GridPoint.viewport(4, 0),
+          ),
+          defaultForeground: theme.foreground,
+          defaultBackground: theme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+          imagePlacements: placements,
+          imagePlacementsGeneration: 1,
+        );
+
+        // Prime async image decoding so all 3 placements paint synchronously.
+        imageLayer.sync(frame);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        final painted = painter.paint(canvas, frame);
+        expect(painted, isTrue);
+
+        final selHex = 'rect:${selectionColor.toARGB32().toRadixString(16)}';
+        final cursorHex = 'rect:${cursorColor.toARGB32().toRadixString(16)}';
+
+        final lastParagraphIdx = canvas.drawOrder.lastIndexOf('paragraph');
+        final aboveTextImageIdx = canvas.drawOrder.indexOf('image:4,0');
+        final selectionIdx = canvas.drawOrder.indexOf(selHex);
+        final cursorIdx = canvas.drawOrder.indexOf(cursorHex);
+
+        expect(lastParagraphIdx, greaterThanOrEqualTo(0));
+        expect(aboveTextImageIdx, greaterThan(lastParagraphIdx));
+        expect(selectionIdx, greaterThan(aboveTextImageIdx));
+        expect(cursorIdx, greaterThan(selectionIdx));
+
+        final selRect = canvas.drawnRects
+            .firstWhere(
+              (entry) => entry.$2.toARGB32() == selectionColor.toARGB32(),
+            )
+            .$1;
+        expect(selRect.left, closeTo(1 * painter.cellSize.width, 0.01));
+        expect(selRect.width, closeTo(3 * painter.cellSize.width, 0.01));
+        expect(selRect.top, closeTo(0, 0.01));
+        expect(selRect.height, closeTo(painter.cellSize.height, 0.01));
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      } finally {
+        imageLayer.dispose();
+        painter.dispose();
+      }
+    },
+  );
+
+  test(
+    'VtViewport copies engine selection into VtFrameRow and paints highlight',
+    () {
+      const selectionColor = Color(0x883399FF);
+      const theme = TerminalTheme(
+        cursor: Color(0xFFFFFFFF),
+        foreground: Color(0xFFE0E0E0),
+        background: Color(0xFF101010),
+        selection: selectionColor,
+      );
+      final terminal = VtTerminal(cols: 20, rows: 4);
+      final viewport = VtViewport(terminal: terminal);
+      final painter = TerminalPainter(theme: theme, textStyle: _kStyle);
+
+      try {
+        terminal.write(Uint8List.fromList('hello world\r\nsecond line'.codeUnits));
+        terminal.selection = terminal.selectRange(
+          const GridPoint.viewport(6, 0),
+          const GridPoint.viewport(10, 0),
+        );
+
+        final frame = viewport.update();
+        expect(frame.viewportRows[0].selectionStart, 6);
+        expect(frame.viewportRows[0].selectionEnd, 10);
+        expect(frame.viewportRows[1].selectionStart, isNull);
+        expect(frame.viewportRows[1].selectionEnd, isNull);
+
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        painter.paint(canvas, frame, paintAll: true);
+
+        final selRects = canvas.drawnRects
+            .where((entry) => entry.$2.toARGB32() == selectionColor.toARGB32())
+            .toList();
+        expect(selRects.length, 1);
+        expect(selRects.single.$1.left, closeTo(6 * painter.cellSize.width, 0.01));
+        expect(selRects.single.$1.width, closeTo(5 * painter.cellSize.width, 0.01));
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      } finally {
+        painter.dispose();
+        viewport.dispose();
+        terminal.dispose();
+      }
+    },
+  );
 }

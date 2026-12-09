@@ -114,6 +114,8 @@ class VtFrameRow {
     required this.backgrounds,
     required this.attributes,
     required this.isDirty,
+    this.selectionStart,
+    this.selectionEnd,
   });
 
   /// 0-based row index in the visible viewport.
@@ -138,6 +140,21 @@ class VtFrameRow {
 
   /// Whether this row changed since the last [VtViewport.clearDirty].
   final bool isDirty;
+
+  /// First selected column (inclusive) in this row, or `null` when no cell in
+  /// this row is selected.
+  final int? selectionStart;
+
+  /// Last selected column (inclusive) in this row, or `null` when no cell in
+  /// this row is selected.
+  final int? selectionEnd;
+
+  /// Whether column [x] is inside this row's selection span.
+  bool isSelectedAt(int x) {
+    final start = selectionStart;
+    final end = selectionEnd;
+    return start != null && end != null && x >= start && x <= end;
+  }
 }
 
 /// Plain-Dart immutable copy of one image placement read from
@@ -525,6 +542,8 @@ class VtViewport {
           backgrounds: List<Color?>.unmodifiable(backgrounds),
           attributes: List<VtCellAttributes>.unmodifiable(attributes),
           isDirty: row.isDirty,
+          selectionStart: row.selectionStart,
+          selectionEnd: row.selectionEnd,
         ),
       );
     }

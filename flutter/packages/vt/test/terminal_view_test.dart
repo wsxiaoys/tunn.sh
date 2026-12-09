@@ -1,0 +1,500 @@
+// ignore_for_file: avoid_print
+
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:ghostty_dart/ghostty_dart.dart';
+import 'package:vt/vt.dart';
+
+String _hex(Uint8List bytes) =>
+    bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+
+void _write(VtTerminal terminal, String text) {
+  terminal.write(Uint8List.fromList(utf8.encode(text)));
+}
+
+Widget _wrap(Widget child, {Size size = const Size(640, 320)}) {
+  return Directionality(
+    textDirection: TextDirection.ltr,
+    child: Center(
+      child: SizedBox(
+        width: size.width,
+        height: size.height,
+        child: child,
+      ),
+    ),
+  );
+}
+
+void main() {
+  testWidgets(
+    'encodes key events through VtKeyboard/VtKeyEventMapper and routes paste',
+    (tester) async {
+      final ptyWrites = <Uint8List>[];
+      final terminal = VtTerminal(cols: 40, rows: 10)
+        ..onWritePty = (bytes) => ptyWrites.add(Uint8List.fromList(bytes));
+      final focusNode = FocusNode();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      final emitted = <Uint8List>[];
+
+      addTearDown(() {
+        focusNode.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            focusNode: focusNode,
+            autofocus: true,
+            autoResize: false,
+            onInput: emitted.add,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(focusNode.hasFocus, isTrue);
+
+      // Plain character 'a'.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      // Enter key.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+      // Ctrl+C.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+
+      expect(emitted.length, 3);
+      expect(emitted[0], Uint8List.fromList([0x61])); // 'a'
+      expect(emitted[1], Uint8List.fromList([0x0d])); // '\r'
+      expect(emitted[2], Uint8List.fromList([0x03])); // Ctrl+C
+      print(
+        'encoded key bytes: '
+        'a=[${_hex(emitted[0])}] '
+        'Enter=[${_hex(emitted[1])}] '
+        'Ctrl+C=[${_hex(emitted[2])}]',
+      );
+
+      // Enable bracketed paste (DEC mode 2004) and verify paste framing.
+      _write(terminal, '\x1b[?2004h');
+      final result = viewKey.currentState!.paste('hello paste');
+      expect(result, PasteResult.pasted);
+      expect(ptyWrites, isNotEmpty);
+      final pastedText = utf8.decode(ptyWrites.last);
+      expect(pastedText, '\x1b[200~hello paste\x1b[201~');
+    },
+  );
+
+  testWidgets(
+    'long-press + drag and double-tap word select drive engine selection and clipboard copy',
+    (tester) async {
+      final clipboardCalls = <MethodCall>[];
+      String? clipboardText;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          clipboardCalls.add(call);
+          if (call.method == 'Clipboard.setData') {
+            final args = call.arguments as Map<Object?, Object?>;
+            clipboardText = args['text'] as String?;
+            return null;
+          }
+          if (call.method == 'Clipboard.getData') {
+            return <String, Object?>{'text': clipboardText};
+          }
+          return null;
+        },
+      );
+      addTearDown(() {
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        );
+      });
+
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      _write(terminal, 'alpha bravo charlie\r\ndelta echo foxtrot');
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      final repaint = ValueNotifier<int>(0);
+
+      addTearDown(() {
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            autoResize: false,
+            repaint: repaint,
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final state = viewKey.currentState!;
+      final cell = state.cellSize;
+      final topLeft = tester.getTopLeft(find.byType(VtTerminalView));
+
+      Offset centerOf(int col, int row) => topLeft.translate(
+        (col + 0.5) * cell.width,
+        (row + 0.5) * cell.height,
+      );
+
+      // 1. Long-press at (0, 0) and drag past the midpoint of (10, 0) -> "alpha bravo".
+      final gesture = await tester.startGesture(centerOf(0, 0));
+      await tester.pump(const Duration(milliseconds: 600));
+      await gesture.moveTo(
+        topLeft.translate(10.8 * cell.width, 0.5 * cell.height),
+      );
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+
+      final dragSel = state.selection;
+      expect(dragSel, isNotNull);
+      final dragOrdered = dragSel!.ordered();
+      final dragStart = dragOrdered.start.pointIn(PointSpace.viewport);
+      final dragEnd = dragOrdered.end.pointIn(PointSpace.viewport);
+      expect(dragStart, const GridPoint.viewport(0, 0));
+      expect(dragEnd, const GridPoint.viewport(10, 0));
+      print('long-press+drag selection: start=$dragStart end=$dragEnd');
+
+      final copiedDrag = await state.copySelection();
+      expect(copiedDrag, 'alpha bravo');
+      expect(clipboardText, 'alpha bravo');
+      expect(state.hasSelection, isFalse);
+
+      // 2. Double-tap on "bravo" at col 7, row 0 -> selects "bravo" (6..10).
+      final wordCenter = centerOf(7, 0);
+      await tester.tapAt(wordCenter);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tapAt(wordCenter);
+      await tester.pumpAndSettle();
+
+      final wordSel = state.selection;
+      expect(wordSel, isNotNull);
+      final wordOrdered = wordSel!.ordered();
+      final wordStart = wordOrdered.start.pointIn(PointSpace.viewport);
+      final wordEnd = wordOrdered.end.pointIn(PointSpace.viewport);
+      expect(wordStart, const GridPoint.viewport(6, 0));
+      expect(wordEnd, const GridPoint.viewport(10, 0));
+      print('double-tap word selection: start=$wordStart end=$wordEnd');
+
+      final copiedWord = await state.copySelection();
+      expect(copiedWord, 'bravo');
+      expect(state.hasSelection, isFalse);
+
+      // 3. Block selection mode via setSelection + selectAll + clearSelection.
+      state.setSelection(
+        const GridPoint.viewport(0, 0),
+        const GridPoint.viewport(4, 1),
+        mode: VtSelectionMode.block,
+      );
+      expect(state.selection?.isRectangle, isTrue);
+      final blockText = await state.copySelection();
+      expect(blockText, 'alpha\ndelta');
+
+      state.selectAll();
+      expect(state.hasSelection, isTrue);
+      state.clearSelection();
+      expect(state.hasSelection, isFalse);
+    },
+  );
+
+  testWidgets(
+    'vertical fling scrolls viewport without focusing keyboard, and scrollToBottom/signal snaps back',
+    (tester) async {
+      final terminal = VtTerminal(cols: 40, rows: 10);
+      for (var i = 0; i < 40; i++) {
+        _write(terminal, 'history line ${i.toString().padLeft(2, '0')}\r\n');
+      }
+
+      final focusNode = FocusNode();
+      final scrollController = ScrollController();
+      final scrollToBottomSignal = ValueNotifier<int>(0);
+      final repaint = ValueNotifier<int>(0);
+      final viewKey = GlobalKey<VtTerminalViewState>();
+
+      addTearDown(() {
+        focusNode.dispose();
+        scrollController.dispose();
+        scrollToBottomSignal.dispose();
+        repaint.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            focusNode: focusNode,
+            autoResize: false,
+            scrollController: scrollController,
+            scrollToBottomSignal: scrollToBottomSignal,
+            repaint: repaint,
+          ),
+          size: const Size(400, 200),
+        ),
+      );
+      await tester.pump();
+
+      final state = viewKey.currentState!;
+      final beforeFling = state.scrollbar;
+      expect(beforeFling.isAtBottom, isTrue);
+      expect(beforeFling.total, greaterThan(beforeFling.length));
+      expect(focusNode.hasFocus, isFalse);
+
+      // Fling downward (pulls older scrollback lines down into view).
+      await tester.fling(
+        find.byType(VtTerminalView),
+        const Offset(0, 300),
+        1200,
+      );
+      await tester.pumpAndSettle();
+
+      final afterFling = state.scrollbar;
+      expect(afterFling.isAtBottom, isFalse);
+      expect(afterFling.offset, lessThan(beforeFling.offset));
+      expect(state.isStickingToBottom, isFalse);
+      // A scroll must never pop the keyboard / claim focus.
+      expect(focusNode.hasFocus, isFalse);
+
+      // Call scrollToBottom() directly.
+      state.scrollToBottom();
+      await tester.pump();
+
+      final afterScrollToBottom = state.scrollbar;
+      expect(afterScrollToBottom.isAtBottom, isTrue);
+      expect(
+        afterScrollToBottom.offset,
+        afterScrollToBottom.total - afterScrollToBottom.length,
+      );
+      expect(state.isStickingToBottom, isTrue);
+
+      print(
+        'scrollbar triples: '
+        'before=(${beforeFling.total}, ${beforeFling.offset}, ${beforeFling.length}) '
+        'afterFling=(${afterFling.total}, ${afterFling.offset}, ${afterFling.length}) '
+        'afterScrollToBottom=(${afterScrollToBottom.total}, ${afterScrollToBottom.offset}, ${afterScrollToBottom.length})',
+      );
+
+      // Scroll up again and test scrollToBottomSignal re-pinning.
+      await tester.drag(find.byType(VtTerminalView), const Offset(0, 120));
+      await tester.pumpAndSettle();
+      expect(state.scrollbar.isAtBottom, isFalse);
+
+      scrollToBottomSignal.value++;
+      await tester.pump();
+      expect(state.scrollbar.isAtBottom, isTrue);
+      expect(state.isStickingToBottom, isTrue);
+
+      // New output while pinned keeps the viewport at the bottom.
+      _write(terminal, 'new trailing line\r\n');
+      repaint.value++;
+      await tester.pump();
+      expect(state.scrollbar.isAtBottom, isTrue);
+    },
+  );
+
+  testWidgets(
+    'app-facing surface exposes tap callbacks (onTapTerminal, onTapUrl, onTapFilePath, onTapUp) and readOnly',
+    (tester) async {
+      final terminal = VtTerminal(cols: 60, rows: 8);
+      // Row 0: OSC 8 https link at cols 0..3 ("docs")
+      // Row 1: OSC 8 file link at cols 0..3 ("main")
+      _write(
+        terminal,
+        '\x1b]8;;https://tunn.sh/docs\x1b\\docs\x1b]8;;\x1b\\\r\n'
+        '\x1b]8;;file:///opt/work/main.dart\x1b\\main\x1b]8;;\x1b\\',
+      );
+
+      final focusNode = FocusNode();
+      final scrollController = ScrollController();
+      final scrollToBottomSignal = ValueNotifier<int>(0);
+      final viewKey = GlobalKey<VtTerminalViewState>();
+
+      var terminalTaps = 0;
+      final tappedUrls = <String>[];
+      final tappedFiles = <VtFilePathTapTarget>[];
+      final tappedCells = <VtCellOffset>[];
+
+      addTearDown(() {
+        focusNode.dispose();
+        scrollController.dispose();
+        scrollToBottomSignal.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        _wrap(
+          VtTerminalView(
+            terminal,
+            key: viewKey,
+            focusNode: focusNode,
+            scrollController: scrollController,
+            scrollToBottomSignal: scrollToBottomSignal,
+            readOnly: true,
+            autoResize: false,
+            alwaysShowCursor: true,
+            padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
+            theme: const TerminalTheme(
+              cursor: Color(0xFF00FF88),
+              foreground: Color(0xFFE6EDF3),
+              background: Color(0xFF0D1117),
+              selection: Color(0x66388BFD),
+            ),
+            textStyle: const TerminalStyle(fontSize: 14),
+            onTapTerminal: () => terminalTaps++,
+            onTapUrl: tappedUrls.add,
+            onTapFilePath: tappedFiles.add,
+            onTapUp: (_, cell) => tappedCells.add(cell),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final state = viewKey.currentState!;
+      final cell = state.cellSize;
+      // Account for top padding of 6px when tapping viewport cells.
+      final topLeft = tester
+          .getTopLeft(find.byType(VtTerminalView))
+          .translate(0, 6);
+
+      // Tap row 0, col 1 -> OSC 8 URL.
+      await tester.tapAt(
+        topLeft.translate(1.5 * cell.width, 0.5 * cell.height),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+
+      // Tap row 1, col 1 -> OSC 8 file:// path.
+      await tester.tapAt(
+        topLeft.translate(1.5 * cell.width, 1.5 * cell.height),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+
+      expect(terminalTaps, 2);
+      expect(tappedUrls, ['https://tunn.sh/docs']);
+      expect(tappedFiles, const [
+        VtFilePathTapTarget(rawPath: '/opt/work/main.dart', fromOsc8: true),
+      ]);
+      expect(tappedCells, const [VtCellOffset(1, 0), VtCellOffset(1, 1)]);
+      // readOnly suppresses focus on tap.
+      expect(focusNode.hasFocus, isFalse);
+      // State surface methods exist and are callable.
+      state.scrollToBottom();
+      expect(state.paste('blocked'), PasteResult.rejected);
+    },
+  );
+
+  testWidgets(
+    'renders scripted VtTerminal frame with DejaVuSansMono and captures PNG',
+    (tester) async {
+      const fontPath = '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf';
+      final fontFile = File(fontPath);
+      expect(fontFile.existsSync(), isTrue);
+
+      await tester.runAsync(() async {
+        final bytes = await fontFile.readAsBytes();
+        final loader = FontLoader('DejaVuSansMono')
+          ..addFont(Future.value(ByteData.sublistView(bytes)));
+        await loader.load();
+      });
+
+      final terminal = VtTerminal(cols: 64, rows: 14);
+      _write(
+        terminal,
+        '\x1b[1;32muser@tunn-box\x1b[0m:\x1b[1;34m~/tunn.sh\x1b[0m\$ git status -sb\r\n'
+        '## vt...origin/vt\r\n'
+        ' \x1b[32mM\x1b[0m flutter/packages/vt/lib/src/terminal_painter.dart\r\n'
+        ' \x1b[32mM\x1b[0m flutter/packages/vt/lib/src/viewport_model.dart\r\n'
+        ' \x1b[33mA\x1b[0m flutter/packages/vt/lib/src/terminal_view.dart\r\n'
+        '\r\n'
+        '\x1b[1;36mSelection:\x1b[0m drag or double-tap to select \x1b[4mhighlighted\x1b[0m text\r\n'
+        '\x1b[3mAttributes:\x1b[0m \x1b[1mbold\x1b[0m \x1b[2mfaint\x1b[0m '
+        '\x1b[7minverse\x1b[0m \x1b[9mstrikethrough\x1b[0m\r\n'
+        'Link: \x1b]8;;https://tunn.sh\x1b\\\x1b[4;34mhttps://tunn.sh\x1b[0m\x1b]8;;\x1b\\\r\n'
+        '\r\n'
+        '\x1b[1;32muser@tunn-box\x1b[0m:\x1b[1;34m~/tunn.sh\x1b[0m\$ flutter test ',
+      );
+
+      final boundaryKey = GlobalKey();
+      final viewKey = GlobalKey<VtTerminalViewState>();
+      addTearDown(terminal.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          RepaintBoundary(
+            key: boundaryKey,
+            child: VtTerminalView(
+              terminal,
+              key: viewKey,
+              autoResize: false,
+              alwaysShowCursor: true,
+              padding: const EdgeInsets.all(12),
+              theme: const TerminalTheme(
+                cursor: Color(0xFF58A6FF),
+                foreground: Color(0xFFE6EDF3),
+                background: Color(0xFF0D1117),
+                selection: Color(0x66388BFD),
+              ),
+              textStyle: const TerminalStyle(
+                fontFamily: 'DejaVuSansMono',
+                fontFamilyFallback: ['DejaVuSansMono'],
+                fontSize: 14,
+              ),
+            ),
+          ),
+          size: const Size(560, 270),
+        ),
+      );
+      await tester.pump();
+
+      // Highlight the word "highlighted" on row 6 (cols 40..50).
+      viewKey.currentState!.setSelection(
+        const GridPoint.viewport(40, 6),
+        const GridPoint.viewport(50, 6),
+      );
+      await tester.pump();
+
+      final pngBytes = await tester.runAsync(() async {
+        final boundary =
+            boundaryKey.currentContext!.findRenderObject()!
+                as RenderRepaintBoundary;
+        final image = await boundary.toImage(pixelRatio: 2.0);
+        try {
+          final byteData = await image.toByteData(
+            format: ui.ImageByteFormat.png,
+          );
+          return byteData!.buffer.asUint8List();
+        } finally {
+          image.dispose();
+        }
+      });
+
+      expect(pngBytes, isNotNull);
+      expect(pngBytes!.length, greaterThan(1000));
+      // Valid PNG magic header.
+      expect(pngBytes.sublist(0, 8), [137, 80, 78, 71, 13, 10, 26, 10]);
+
+      final outFile = File('doc/vt_terminal_view_frame.png');
+      outFile.parent.createSync(recursive: true);
+      outFile.writeAsBytesSync(pngBytes);
+      print('captured PNG: ${outFile.path} (${pngBytes.length} bytes)');
+    },
+  );
+}

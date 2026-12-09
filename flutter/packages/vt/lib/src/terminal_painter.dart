@@ -94,18 +94,28 @@ class TerminalPainter {
 
   /// Paints [frame] onto [canvas] at [offset].
   ///
-  /// Returns `false` without drawing when [VtFrame.dirty] is
-  /// [RenderDirtyState.clean]. When [VtFrame.dirty] is
-  /// [RenderDirtyState.partial], only the rows listed in
+  /// Returns `false` without drawing when [paintAll] is `false` and
+  /// [VtFrame.dirty] is [RenderDirtyState.clean]. When [paintAll] is `false`
+  /// and [VtFrame.dirty] is [RenderDirtyState.partial], only the rows listed in
   /// [VtFrame.dirtyRowIndices] are painted; otherwise all [VtFrame.viewportRows]
   /// are painted.
+  ///
+  /// Z-order:
+  /// 1. `ImageLayer.belowBackground` Kitty placements
+  /// 2. Cell backgrounds
+  /// 3. `ImageLayer.belowText` Kitty placements
+  /// 4. Cell glyphs
+  /// 5. `ImageLayer.aboveText` (and `ImageLayer.unknown`) Kitty placements
+  /// 6. Selection highlight
+  /// 7. Cursor
   bool paint(
     Canvas canvas,
     VtFrame frame, {
     Offset offset = Offset.zero,
     bool hasFocus = true,
+    bool paintAll = false,
   }) {
-    if (frame.dirty == RenderDirtyState.clean) {
+    if (!paintAll && frame.dirty == RenderDirtyState.clean) {
       return false;
     }
 
@@ -114,7 +124,7 @@ class TerminalPainter {
     };
 
     final List<VtFrameRow> rowsToPaint;
-    if (frame.dirty == RenderDirtyState.partial) {
+    if (!paintAll && frame.dirty == RenderDirtyState.partial) {
       rowsToPaint = [
         for (final viewportY in frame.dirtyRowIndices) ?rowsByY[viewportY],
       ];
@@ -183,7 +193,16 @@ class TerminalPainter {
       );
     }
 
-    // (6) cursor
+    // (6) selection highlight
+    for (final row in rowsToPaint) {
+      paintLineSelection(
+        canvas,
+        offset.translate(0, row.viewportY * _cellSize.height),
+        row,
+      );
+    }
+
+    // (7) cursor
 
     final cursor = frame.cursor;
     if (cursor != null && cursor.isVisible && cursor.position != null) {
@@ -248,6 +267,30 @@ class TerminalPainter {
         paint.style = PaintingStyle.stroke;
         canvas.drawRect(offset & size, paint);
     }
+  }
+
+  /// Paints the selection highlight span of [row] at [offset], if any cells in
+  /// [row] are selected.
+  void paintLineSelection(Canvas canvas, Offset offset, VtFrameRow row) {
+    final rawStart = row.selectionStart;
+    final rawEnd = row.selectionEnd;
+    if (rawStart == null || rawEnd == null || row.cells.isEmpty) {
+      return;
+    }
+    final maxCol = row.cells.length - 1;
+    final start = rawStart.clamp(0, maxCol);
+    final end = rawEnd.clamp(0, maxCol);
+    if (start > end) {
+      return;
+    }
+    final rect = Rect.fromLTWH(
+      offset.dx + start * _cellSize.width,
+      offset.dy,
+      (end - start + 1) * _cellSize.width,
+      _cellSize.height,
+    );
+    final paint = Paint()..color = _theme.selection;
+    canvas.drawRect(rect, paint);
   }
 
   /// Paints only the cell background rectangles of [row] at [offset].
