@@ -85,6 +85,13 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   /// that opens `?2026h` without closing `?2026l` cannot freeze the viewport.
   final Duration syncOutputTimeout;
 
+  /// Coalescing window for bare screen-clear control chunks (such as
+  /// `\x1b[2J\x1b[3J\x1b[H`) that immediately precede a redraw or synchronized
+  /// output block. Holding a bare clear briefly prevents rendering a blank
+  /// frame while the redraw payload is still arriving over the network; if no
+  /// further data arrives within this window, the clear flushes normally.
+  final Duration clearCoalesceTimeout;
+
   Terminal({
     this.maxLines = 1000,
     this.onBell,
@@ -99,6 +106,7 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     this.reflowEnabled = true,
     this.wordSeparators,
     this.syncOutputTimeout = const Duration(milliseconds: 200),
+    this.clearCoalesceTimeout = const Duration(milliseconds: 80),
   });
 
   late final _parser = EscapeParser(this);
@@ -166,12 +174,22 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
 
   static const _maxSynchronizedOutputBytes = 256 * 1024;
 
+  static const _maxPendingClearBytes = 256;
+
   static final _syncStartPattern = RegExp(
     r'\x1b\[\?(?:\d+;)*2026(?:;\d+)*h',
   );
 
   static final _syncEndPattern = RegExp(
     r'\x1b\[\?(?:\d+;)*2026(?:;\d+)*l|\x1bc',
+  );
+
+  static final _bareClearOnlyPattern = RegExp(
+    r'^(?:\x1b\[(?:2J|3J|(?:1?;1?|1)?[Hf]|\?25l|0?m))+$',
+  );
+
+  static final _clearHomeOrScrollbackPattern = RegExp(
+    r'\x1b\[(?:3J|(?:1?;1?|1)?[Hf])',
   );
 
   bool _bracketedPasteMode = false;
@@ -187,6 +205,10 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   String _syncScanTail = '';
 
   Timer? _syncTimeoutTimer;
+
+  String _pendingClear = '';
+
+  Timer? _clearCoalesceTimer;
 
   bool _inWrite = false;
 
@@ -285,6 +307,8 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   /// replacement session or leak timers.
   void resetParser() {
     _cancelSyncTimeout();
+    _cancelClearCoalesceTimer();
+    _pendingClear = '';
     _syncBuffer.clear();
     _syncScanTail = '';
     _synchronizedOutputMode = false;
@@ -330,20 +354,37 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
       return;
     }
 
+    if (_pendingClear.isNotEmpty) {
+      _cancelClearCoalesceTimer();
+      data = '$_pendingClear$data';
+      _pendingClear = '';
+    }
+
+    if (clearCoalesceTimeout > Duration.zero && _isBareScreenClear(data)) {
+      _pendingClear = data;
+      _armClearCoalesceTimer();
+      return;
+    }
+
     _writeUnlocked(data);
   }
 
   void _writeUnlocked(String data) {
     final openSyncStart = _findUnclosedSyncStart(data);
     if (openSyncStart != null) {
-      if (openSyncStart > 0) {
-        _parseDirect(data.substring(0, openSyncStart));
+      final prefixIsBareClear =
+          openSyncStart > 0 &&
+          clearCoalesceTimeout > Duration.zero &&
+          _isBareScreenClear(data.substring(0, openSyncStart));
+      final syncStart = prefixIsBareClear ? 0 : openSyncStart;
+      if (syncStart > 0) {
+        _parseDirect(data.substring(0, syncStart));
         if (!_synchronizedOutputMode) {
           _syncDirty = false;
           notifyListeners();
         }
       }
-      final tail = data.substring(openSyncStart);
+      final tail = data.substring(syncStart);
       if (tail.length > _maxSynchronizedOutputBytes) {
         _parseDirect(tail);
         _synchronizedOutputMode = false;
@@ -419,6 +460,44 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
       pos = end.end;
     }
     return null;
+  }
+
+  /// Returns `true` when [data] is a short control-only screen-clear chunk
+  /// (contains `CSI 2 J` paired with `CSI 3 J` or cursor-home, and no visible
+  /// text or other escape sequences).
+  bool _isBareScreenClear(String data) {
+    if (data.isEmpty || data.length > _maxPendingClearBytes) {
+      return false;
+    }
+    if (!data.contains('\x1b[2J') ||
+        !_clearHomeOrScrollbackPattern.hasMatch(data)) {
+      return false;
+    }
+    return _bareClearOnlyPattern.hasMatch(data);
+  }
+
+  void _armClearCoalesceTimer() {
+    _clearCoalesceTimer?.cancel();
+    if (clearCoalesceTimeout <= Duration.zero) {
+      return;
+    }
+    _clearCoalesceTimer = Timer(clearCoalesceTimeout, _flushPendingClear);
+  }
+
+  void _cancelClearCoalesceTimer() {
+    _clearCoalesceTimer?.cancel();
+    _clearCoalesceTimer = null;
+  }
+
+  void _flushPendingClear() {
+    _clearCoalesceTimer = null;
+    if (_pendingClear.isEmpty) {
+      return;
+    }
+    final pending = _pendingClear;
+    _pendingClear = '';
+    _parseDirect(pending);
+    notifyListeners();
   }
 
   void _armSyncTimeout() {
@@ -712,6 +791,8 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     _altBufferMouseScrollMode = false;
     _bracketedPasteMode = false;
     _cancelSyncTimeout();
+    _cancelClearCoalesceTimer();
+    _pendingClear = '';
     _syncBuffer.clear();
     _syncScanTail = '';
     _synchronizedOutputMode = false;
