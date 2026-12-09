@@ -1,0 +1,9 @@
+name: ghostty_vt_probe
+description: Throwaway spike probes for ghostty_dart / libghostty-vt viability (001 graphics, 002 keyboard).
+publish_to: none
+version: 0.0.1
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  ghostty_dart: 0.1.1

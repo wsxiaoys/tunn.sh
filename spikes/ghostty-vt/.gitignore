@@ -1,0 +1,3 @@
+# Dart build outputs / caches for this throwaway probe project.
+.dart_tool/
+build/
