@@ -784,6 +784,8 @@ class BrowserWorkspaceController extends ChangeNotifier {
     // must not make the loop throw `ConcurrentModificationError`.
     final tabs = List<BrowserTab>.of(_tabs);
     for (final tab in tabs) {
+      if (_disposed) break;
+      if (!_tabs.contains(tab)) continue;
       try {
         await tab.updateProxy(endpoint);
       } catch (_) {

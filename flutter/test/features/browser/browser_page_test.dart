@@ -1783,6 +1783,54 @@ void main() {
       0.7,
     );
   });
+
+  testWidgets(
+      'exiting fullscreen restores the header after Find in page and a workspace event',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    // 1. Enter fullscreen from the More sheet.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Fullscreen'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.activeStandalone, isTrue);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+
+    // 2. Open Find in page (temporarily overrides standalone to show the bar).
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Find in page'));
+    await tester.pumpAndSettle();
+    expect(findBar, findsOneWidget);
+
+    // 3. Emit a discrete workspace change while Find is open so
+    //    `_onWorkspaceChanged` runs with `_standaloneActive == false`.
+    factory.last.navigation.value = navigationState(
+      url: 'http://gpu.tunn:3000/next',
+      title: 'Next',
+    );
+    await tester.pump();
+
+    // 4. Close Find in page (returns the Scaffold to standalone == true).
+    await tester.tap(find.byTooltip('Close find'));
+    await tester.pumpAndSettle();
+    expect(findBar, findsNothing);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+
+    // 5. Exit fullscreen from the More sheet; the header must come back.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Exit fullscreen'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.activeStandalone, isFalse);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
+  });
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.

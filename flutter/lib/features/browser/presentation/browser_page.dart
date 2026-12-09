@@ -682,7 +682,9 @@ class _BrowserPageState extends State<BrowserPage>
         final size = _chromeController.value;
         // A fullscreen (standalone) tab drops only the browser header; the
         // bottom toolbar stays fully shown so the tab is never a dead end.
-        final standalone = _standaloneActive;
+        // Mirror the last rendered value so `_onWorkspaceChanged` never sees
+        // a stale `_standalone` after local UI toggles (address bar / find).
+        final standalone = _standalone = _standaloneActive;
         return Scaffold(
           appBar: standalone
               ? null
