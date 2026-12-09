@@ -29,11 +29,15 @@ const natCacheTTL = 60 * time.Second
 //     "cone" is a proven endpoint-independent mapping; "primary_only" is a
 //     primary that answered while the secondary stayed silent (the common
 //     China home-Wi-Fi case where stun.cloudflare.com drops UDP).
+//   - "split": a repeat dial still queries both STUN servers (a split-tunnel
+//     routing rule can change independently of interfaces) while retaining the
+//     primary mapping and never degrading to symmetric.
 //   - "symmetric" / "blocked": a repeat dial skips STUN completely — no packets
 //     and no wait — because neither a mapping nor a cone is obtainable.
 const (
 	natCacheCone        = "cone"
 	natCachePrimaryOnly = "primary_only"
+	natCacheSplit       = "split"
 	natCacheSymmetric   = "symmetric"
 	natCacheBlocked     = "blocked"
 )
@@ -158,7 +162,7 @@ func (c *natCache) load() natCacheFile {
 // validNatCacheClass reports whether s is a class the cache may serve.
 func validNatCacheClass(s string) bool {
 	switch s {
-	case natCacheCone, natCachePrimaryOnly, natCacheSymmetric, natCacheBlocked:
+	case natCacheCone, natCachePrimaryOnly, natCacheSplit, natCacheSymmetric, natCacheBlocked:
 		return true
 	}
 	return false

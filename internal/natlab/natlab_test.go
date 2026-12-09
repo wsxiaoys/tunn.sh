@@ -64,6 +64,53 @@ func TestDetectNATSymmetric(t *testing.T) {
 	if res.Class != stun.NATSymmetric {
 		t.Fatalf("class = %q, want %q", res.Class, stun.NATSymmetric)
 	}
+	if !res.Mapped.IsValid() || !res.Mapped2.IsValid() {
+		t.Fatalf("mapped=%v mapped2=%v, want both valid", res.Mapped, res.Mapped2)
+	}
+	if res.Mapped.Addr() != res.Mapped2.Addr() || res.Mapped.Port() == res.Mapped2.Port() {
+		t.Fatalf("symmetric NAT should have same IP and different ports: %v vs %v", res.Mapped, res.Mapped2)
+	}
+}
+
+// TestDetectNATSplitExit models a dev machine behind a rule-based split-tunnel
+// VPN where one STUN server exits DIRECT and the other exits via a PROXY with a
+// different public IP. The classifier must report split-exit (not symmetric)
+// and DetectSymmetric must report symmetric == false so the srflx candidate is
+// retained.
+func TestDetectNATSplitExit(t *testing.T) {
+	t.Parallel()
+	w := natlab.New(1)
+	primaryAP := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 10}))
+	secondaryAP := w.STUN(netip.AddrFrom4([4]byte{192, 0, 2, 11}))
+	ep := w.AddSplit("split", natlab.Cone)
+	defer ep.Close()
+	ep.ProxyRoute(secondaryAP)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := stun.DetectNAT(ctx, ep, udpAddr(primaryAP), udpAddr(secondaryAP))
+	if err != nil {
+		t.Fatalf("DetectNAT: %v", err)
+	}
+	if res.Class != stun.NATSplitExit {
+		t.Fatalf("class = %q, want %q (mapped=%v mapped2=%v)", res.Class, stun.NATSplitExit, res.Mapped, res.Mapped2)
+	}
+	if !res.Mapped.IsValid() || res.Mapped != ep.PublicAddr() {
+		t.Fatalf("mapped = %v, want direct public addr %v", res.Mapped, ep.PublicAddr())
+	}
+	if !res.Mapped2.IsValid() || res.Mapped2.Addr() == res.Mapped.Addr() {
+		t.Fatalf("mapped2 = %v, want a distinct proxy external IP from %v", res.Mapped2, res.Mapped)
+	}
+	mapped, symmetric, err := stun.DetectSymmetric(ctx, ep, udpAddr(primaryAP), udpAddr(secondaryAP))
+	if err != nil {
+		t.Fatalf("DetectSymmetric: %v", err)
+	}
+	if symmetric {
+		t.Fatalf("DetectSymmetric reported symmetric=true for split-exit (mapped=%v)", mapped)
+	}
+	if mapped != ep.PublicAddr() {
+		t.Fatalf("DetectSymmetric mapped = %v, want %v", mapped, ep.PublicAddr())
+	}
 }
 
 // TestDetectNATStunTimeout drives the classifier against a STUN address with no

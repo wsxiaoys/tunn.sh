@@ -1,10 +1,13 @@
 // Package natlab is an in-process userspace NAT and link-impairment simulator,
 // in the spirit of Tailscale's tstest/natlab. It models a tiny virtual IPv4 WAN
-// with endpoints that sit behind a Direct/Public link or a NAT (Cone or
-// Symmetric), plus per-link latency, jitter and loss. Each endpoint exposes a
-// net.PacketConn, so production code (internal/dial, internal/node) can be
-// driven over a virtual network with real STUN, punch spray, QUIC and resume
-// code paths — no root, no CAP_NET_ADMIN, no loopback-only shortcut.
+// with endpoints that sit behind a Direct/Public link, a NAT (Cone or
+// Symmetric), or a rule-based split-tunnel exit (AddSplit + ProxyRoute, where
+// marked destinations exit through a distinct proxy NAT IP while everything
+// else uses the direct NAT), plus per-link latency, jitter and loss. Each
+// endpoint exposes a net.PacketConn, so production code (internal/dial,
+// internal/node) can be driven over a virtual network with real STUN, punch
+// spray, QUIC and resume code paths — no root, no CAP_NET_ADMIN, no
+// loopback-only shortcut.
 //
 // Everything is stdlib-only and deterministic: the loss PRNG is seeded, so a
 // given seed replays the same drops and the tests never flake.
@@ -121,6 +124,30 @@ func (w *WAN) Add(name string, kind NATKind) *Endpoint {
 	return ep
 }
 
+// AddSplit creates an endpoint like Add (using direct as its default exit NAT)
+// and also allocates a second proxy NAT router with a distinct external IP and
+// port block. Destinations marked with ProxyRoute exit through the proxy NAT
+// instead of the direct NAT, modelling a rule-based split-tunnel VPN where one
+// STUN server exits via a proxy while direct traffic uses the real WAN IP.
+func (w *WAN) AddSplit(name string, direct NATKind) *Endpoint {
+	ep := w.Add(name, direct)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.nextNatIP++
+	proxyIP := netip.AddrFrom4([4]byte{203, 0, 113, byte(w.nextNatIP)})
+	ep.proxyNat = &natRouter{
+		kind:       Cone,
+		extIP:      proxyIP,
+		pinholes:   map[netip.AddrPort]bool{},
+		sym:        map[netip.AddrPort]uint16{},
+		conePort:   w.nextMapped,
+		nextMapped: w.nextMapped,
+	}
+	w.nextMapped += 512
+	ep.proxyRoutes = map[netip.AddrPort]bool{}
+	return ep
+}
+
 // STUN registers a STUN Binding responder at ip:3478 on the WAN and returns its
 // address, for a Production DetectNAT/DetectSymmetric to query.
 func (w *WAN) STUN(ip netip.Addr) netip.AddrPort {
@@ -175,6 +202,13 @@ type Endpoint struct {
 
 	nat *natRouter
 
+	// proxyNat and proxyRoutes model a rule-based split-tunnel exit (AddSplit +
+	// ProxyRoute): datagrams to a destination in proxyRoutes translate through
+	// proxyNat instead of nat. Both are nil for endpoints created with Add.
+	proxyNat    *natRouter
+	proxyMu     sync.Mutex
+	proxyRoutes map[netip.AddrPort]bool
+
 	v6Mu       sync.Mutex
 	v6IP       netip.Addr
 	v6Firewall bool
@@ -220,6 +254,32 @@ func (e *Endpoint) PublicAddr() netip.AddrPort {
 	e.nat.mu.Lock()
 	defer e.nat.mu.Unlock()
 	return netip.AddrPortFrom(e.nat.extIP, e.nat.conePort)
+}
+
+// ProxyRoute marks destination ap (for example a STUN server address) to exit
+// through the endpoint's proxy NAT instead of its direct NAT. Only meaningful
+// on endpoints created with WAN.AddSplit; on plain Add endpoints it is a no-op.
+func (e *Endpoint) ProxyRoute(ap netip.AddrPort) {
+	if e.proxyNat == nil {
+		return
+	}
+	e.proxyMu.Lock()
+	if e.proxyRoutes == nil {
+		e.proxyRoutes = map[netip.AddrPort]bool{}
+	}
+	e.proxyRoutes[ap] = true
+	e.proxyMu.Unlock()
+}
+
+// isProxied reports whether outbound datagrams to dst should exit via proxyNat.
+func (e *Endpoint) isProxied(dst netip.AddrPort) bool {
+	if e.proxyNat == nil {
+		return false
+	}
+	e.proxyMu.Lock()
+	ok := e.proxyRoutes[dst]
+	e.proxyMu.Unlock()
+	return ok
 }
 
 // PrivateAddr returns the endpoint's private IPv4 address:port (unreachable
@@ -456,28 +516,32 @@ func (e *Endpoint) mapOut(dst netip.AddrPort) netip.AddrPort {
 		}
 		return netip.AddrPortFrom(e.v6IP, e.privatePort)
 	}
-	if e.nat == nil {
+	r := e.nat
+	if e.isProxied(dst) {
+		r = e.proxyNat
+	}
+	if r == nil {
 		return netip.AddrPortFrom(e.publicIP, e.privatePort)
 	}
-	e.nat.mu.Lock()
-	defer e.nat.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var port uint16
-	switch e.nat.kind {
+	switch r.kind {
 	case Cone:
-		if e.nat.conePort == 0 {
-			e.nat.conePort = e.nat.nextMapped
+		if r.conePort == 0 {
+			r.conePort = r.nextMapped
 		}
-		port = e.nat.conePort
-		e.nat.pinholes[dst] = true // restricted cone: sending opens the pinhole
+		port = r.conePort
+		r.pinholes[dst] = true // restricted cone: sending opens the pinhole
 	default: // Symmetric
-		port = e.nat.sym[dst]
+		port = r.sym[dst]
 		if port == 0 {
-			e.nat.nextMapped++
-			port = e.nat.nextMapped
-			e.nat.sym[dst] = port
+			r.nextMapped++
+			port = r.nextMapped
+			r.sym[dst] = port
 		}
 	}
-	src := netip.AddrPortFrom(e.nat.extIP, port)
+	src := netip.AddrPortFrom(r.extIP, port)
 	e.wan.mu.Lock()
 	e.wan.registerLocked(src, e)
 	e.wan.mu.Unlock()
@@ -498,16 +562,20 @@ func (e *Endpoint) admitInbound(src netip.AddrPort) bool {
 		}
 		return e.v6Pinholes[src]
 	}
-	if e.nat == nil {
+	r := e.nat
+	if e.isProxied(src) {
+		r = e.proxyNat
+	}
+	if r == nil {
 		return true
 	}
-	e.nat.mu.Lock()
-	defer e.nat.mu.Unlock()
-	switch e.nat.kind {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch r.kind {
 	case Cone:
-		return e.nat.pinholes[src]
+		return r.pinholes[src]
 	default: // Symmetric: only an exact destination we sent to, on its mapping.
-		_, ok := e.nat.sym[src]
+		_, ok := r.sym[src]
 		return ok
 	}
 }

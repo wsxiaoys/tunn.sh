@@ -273,16 +273,19 @@ func TestDetectSymmetric(t *testing.T) {
 		}
 	})
 
-	t.Run("different ip", func(t *testing.T) {
+	t.Run("different ip is split-exit not symmetric", func(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
 		secondary := startResponder(t, fixedReply(farIP, false))
 		pc := clientSocket(t)
-		_, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
+		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
 		if err != nil {
 			t.Fatalf("detectSymmetric: %v", err)
 		}
-		if !sym {
-			t.Error("symmetric = false, want true (mapping differs by IP)")
+		if sym {
+			t.Error("symmetric = true, want false (different IP is split-exit, not symmetric)")
+		}
+		if mapped != a {
+			t.Errorf("mapped = %s, want primary's %s", mapped, a)
 		}
 	})
 
@@ -410,7 +413,8 @@ func (errWriteConn) SetReadDeadline(time.Time) error { return nil }
 func TestDetectNAT(t *testing.T) {
 	t.Parallel()
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
-	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
+	b := netip.MustParseAddrPort("203.0.113.5:50001")    // same IP, different port
+	far := netip.MustParseAddrPort("198.51.100.9:50000") // different IP (split-tunnel exit)
 
 	t.Run("cone", func(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
@@ -425,6 +429,9 @@ func TestDetectNAT(t *testing.T) {
 		}
 		if res.Mapped != a {
 			t.Errorf("mapped = %s, want %s", res.Mapped, a)
+		}
+		if res.Mapped2 != a {
+			t.Errorf("mapped2 = %s, want %s", res.Mapped2, a)
 		}
 		if res.RTT <= 0 {
 			t.Errorf("rtt = %v, want > 0", res.RTT)
@@ -444,6 +451,28 @@ func TestDetectNAT(t *testing.T) {
 		}
 		if res.Mapped != a {
 			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
+		}
+		if res.Mapped2 != b {
+			t.Errorf("mapped2 = %s, want secondary's %s", res.Mapped2, b)
+		}
+	})
+
+	t.Run("split-exit", func(t *testing.T) {
+		primary := startResponder(t, fixedReply(a, false))
+		secondary := startResponder(t, fixedReply(far, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATSplitExit {
+			t.Errorf("class = %q, want %q", res.Class, NATSplitExit)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
+		}
+		if res.Mapped2 != far {
+			t.Errorf("mapped2 = %s, want secondary's %s", res.Mapped2, far)
 		}
 	})
 
@@ -600,7 +629,7 @@ func TestDetectNATPrimaryDownFallback(t *testing.T) {
 // known classes is rejected.
 func TestValidNAT(t *testing.T) {
 	t.Parallel()
-	for _, s := range []string{NATCone, NATSymmetric, NATUDPBlocked, NATStunTimeout, NATDisabled, NATUnknown} {
+	for _, s := range []string{NATCone, NATSymmetric, NATSplitExit, NATUDPBlocked, NATStunTimeout, NATDisabled, NATUnknown} {
 		if !ValidNAT(s) {
 			t.Errorf("ValidNAT(%q) = false, want true", s)
 		}
@@ -793,5 +822,53 @@ func TestDetectNATDualV6OnlyRespectsContextDeadline(t *testing.T) {
 	_, _ = c.detectNATDual(ctx, pc, nil, nil, v6Blackhole, 0)
 	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
 		t.Fatalf("detectNATDual(v6-only) took %v, want ~100ms (ctx deadline, not 500ms c.timeout)", elapsed)
+	}
+}
+
+// TestDetectNATDualSplitExitAndMapped2 pins the dual-stack path (v6Server !=
+// nil) for split-exit vs true symmetric classification and Mapped2 retention.
+func TestDetectNATDualSplitExitAndMapped2(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	v6Server := startServeV6(t, ctx)
+
+	a := netip.MustParseAddrPort("203.0.113.5:50000")
+	b := netip.MustParseAddrPort("203.0.113.5:50001")    // same IP, different port -> symmetric
+	far := netip.MustParseAddrPort("198.51.100.9:50000") // different IP -> split-exit
+
+	cases := []struct {
+		name      string
+		secondary netip.AddrPort
+		wantClass string
+	}{
+		{"cone", a, NATCone},
+		{"symmetric", b, NATSymmetric},
+		{"split-exit", far, NATSplitExit},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := startResponder(t, fixedReply(a, false))
+			secondary := startResponder(t, fixedReply(tc.secondary, false))
+			pc, err := net.ListenPacket("udp", ":0")
+			if err != nil {
+				t.Fatalf("listen dual-stack: %v", err)
+			}
+			t.Cleanup(func() { _ = pc.Close() })
+
+			res, err := testClient().detectNATDual(ctx, pc, primary, secondary, v6Server, 0)
+			if err != nil {
+				t.Fatalf("detectNATDual: %v", err)
+			}
+			if res.V4.Class != tc.wantClass {
+				t.Errorf("V4.Class = %q, want %q", res.V4.Class, tc.wantClass)
+			}
+			if res.V4.Mapped != a {
+				t.Errorf("V4.Mapped = %s, want %s", res.V4.Mapped, a)
+			}
+			if res.V4.Mapped2 != tc.secondary {
+				t.Errorf("V4.Mapped2 = %s, want %s", res.V4.Mapped2, tc.secondary)
+			}
+		})
 	}
 }

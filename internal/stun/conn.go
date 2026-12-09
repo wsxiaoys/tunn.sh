@@ -390,12 +390,14 @@ func (c client) bindPair(ctx context.Context, pc PacketConn, primary, secondary 
 
 // DetectSymmetric queries primary and secondary STUN servers over the same
 // socket pc and reports the socket's server-reflexive mapping. symmetric is
-// true when the two servers observe different mappings (a different IP or
-// port), meaning the NAT assigns a mapping per destination — punching cannot
-// work and the caller falls back to the relay (PRD §6e). The two servers are
-// queried concurrently (see DetectNAT). When only one server answers, the check
-// degrades to non-symmetric with that server's mapping rather than failing
-// hard: a missing second server must not block the common case.
+// true only when the two servers observe different ports on the same external
+// IP (NATSymmetric), meaning the NAT assigns a mapping per destination —
+// punching cannot work and the caller falls back to the relay (PRD §6e). Two
+// different external IPs (NATSplitExit, e.g. a rule-based split-tunnel VPN)
+// report symmetric == false so the primary mapping is retained. The two servers
+// are queried concurrently (see DetectNAT). When only one server answers, the
+// check degrades to non-symmetric with that server's mapping rather than
+// failing hard: a missing second server must not block the common case.
 //
 // A nil secondary (or one equal to primary) skips the comparison and reports
 // non-symmetric. An error is returned only when no server reports a mapping —
@@ -428,9 +430,13 @@ func (c client) detectSymmetric(ctx context.Context, pc PacketConn, primary, sec
 //   - NATCone: primary and a distinct secondary both answered with the SAME
 //     mapping — the NAT is endpoint-independent (a "cone"), so WAN punching can
 //     work. This is the only positive, proven-cone result.
-//   - NATSymmetric: both answered with DIFFERENT mappings — the NAT assigns a
-//     mapping per destination, so WAN punching cannot work; the caller skips
-//     the punch window and falls back to the relay.
+//   - NATSymmetric: both answered with DIFFERENT ports on the SAME external IP
+//     — the NAT assigns a mapping per destination, so WAN punching cannot work;
+//     the caller skips the punch window and falls back to the relay.
+//   - NATSplitExit: both answered with DIFFERENT external IPs (for example, a
+//     rule-based split-tunnel VPN routing one STUN server direct and the other
+//     through a proxy). Not symmetric: the primary mapping is retained and
+//     punching stays usable.
 //   - NATUDPBlocked: the Binding Request could not even be sent (no route, a
 //     socket error) — UDP egress is blocked outright.
 //   - NATStunTimeout: the request was sent but no reply came within the timeout
@@ -443,6 +449,7 @@ func (c client) detectSymmetric(ctx context.Context, pc PacketConn, primary, sec
 const (
 	NATCone        = "cone"
 	NATSymmetric   = "symmetric"
+	NATSplitExit   = "split-exit"
 	NATUDPBlocked  = "udp-blocked"
 	NATStunTimeout = "stun-timeout"
 	NATDisabled    = "disabled"
@@ -454,19 +461,36 @@ const (
 // host-supplied string it does not recognize.
 func ValidNAT(s string) bool {
 	switch s {
-	case NATCone, NATSymmetric, NATUDPBlocked, NATStunTimeout, NATDisabled, NATUnknown:
+	case NATCone, NATSymmetric, NATSplitExit, NATUDPBlocked, NATStunTimeout, NATDisabled, NATUnknown:
 		return true
 	}
 	return false
 }
 
 // NATResult is the outcome of DetectNAT: the socket's NAT classification, the
-// server-reflexive mapping when one was learned, and the primary round-trip.
-// Mapped is the zero AddrPort (invalid) when no mapping was learned.
+// primary server-reflexive mapping (Mapped), the secondary server's mapping
+// (Mapped2, populated whenever both primary and secondary answered — cone,
+// symmetric, or split-exit), and the primary round-trip. Mapped is the zero
+// AddrPort (invalid) when no mapping was learned.
 type NATResult struct {
-	Class  string
-	Mapped netip.AddrPort
-	RTT    time.Duration
+	Class   string
+	Mapped  netip.AddrPort
+	Mapped2 netip.AddrPort
+	RTT     time.Duration
+}
+
+// classifyPair classifies a dual-STUN answer pair: identical mappings prove a
+// cone; distinct external IPs indicate a split-tunnel exit (not symmetric);
+// same IP with different ports is a true symmetric NAT.
+func classifyPair(first, second netip.AddrPort) string {
+	switch {
+	case first == second:
+		return NATCone
+	case first.Addr().Unmap() != second.Addr().Unmap():
+		return NATSplitExit
+	default:
+		return NATSymmetric
+	}
 }
 
 // DetectNAT classifies the socket's NAT with the dual-STUN test and reports the
@@ -497,11 +521,8 @@ func (c client) detectNAT(ctx context.Context, pc PacketConn, primary, secondary
 	first, second := c.bindPair(ctx, pc, primary, secondary)
 	switch {
 	case first.err == nil && second.err == nil:
-		class := NATSymmetric
-		if first.mapped == second.mapped {
-			class = NATCone
-		}
-		return NATResult{Class: class, Mapped: first.mapped, RTT: first.rtt}, nil
+		class := classifyPair(first.mapped, second.mapped)
+		return NATResult{Class: class, Mapped: first.mapped, Mapped2: second.mapped, RTT: first.rtt}, nil
 	case first.err == nil:
 		// The primary answered but the second vantage did not: the mapping is
 		// real, but without a second answer the comparison is inconclusive.
@@ -737,11 +758,8 @@ func (c client) detectNATDual(ctx context.Context, pc PacketConn, v4Primary, v4S
 
 	switch {
 	case first.err == nil && second.err == nil:
-		class := NATSymmetric
-		if first.mapped == second.mapped {
-			class = NATCone
-		}
-		out.V4 = NATResult{Class: class, Mapped: first.mapped, RTT: first.rtt}
+		class := classifyPair(first.mapped, second.mapped)
+		out.V4 = NATResult{Class: class, Mapped: first.mapped, Mapped2: second.mapped, RTT: first.rtt}
 	case first.err == nil:
 		out.V4 = NATResult{Class: NATUnknown, Mapped: first.mapped, RTT: first.rtt}
 	case second.err == nil:
