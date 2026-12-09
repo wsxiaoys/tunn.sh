@@ -93,19 +93,30 @@ func TestHandleProbeLearnsPrflxAndReachesBack(t *testing.T) {
 	defer caller.Close()
 	cport := caller.LocalAddr().(*net.UDPAddr).Port
 
-	if _, err := caller.WriteToUDP(proto.EncodePunchProbe(proto.PunchKindPing, "prflx-1"), nodeAddr); err != nil {
-		t.Fatal(err)
-	}
+	pingPkt := proto.EncodePunchProbe(proto.PunchKindPing, "prflx-1")
 
 	// Caller must receive both the immediate pong and at least one spray ping
-	// reaching back to its observed socket address.
+	// reaching back to its observed socket address. The probe is re-sent on a
+	// short cadence inside a wall-clock budget: the node's UDP read loop can
+	// start (or be scheduled) slightly after the first datagram, so a single
+	// probe is not reliable. Each valid ping re-answers the pong; the prflx is
+	// learned once per token, which is what the assertions below pin.
 	var sawPong, sawPing bool
 	buf := make([]byte, 1024)
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for !(sawPong && sawPing) {
-		_ = caller.SetReadDeadline(deadline)
+		if !time.Now().Before(deadline) {
+			t.Fatalf("waiting for pong+ping on observed addr (sawPong=%v sawPing=%v)", sawPong, sawPing)
+		}
+		if _, err := caller.WriteToUDP(pingPkt, nodeAddr); err != nil {
+			t.Fatal(err)
+		}
+		_ = caller.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 		n, _, err := caller.ReadFromUDP(buf)
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
 			t.Fatalf("waiting for pong+ping on observed addr (sawPong=%v sawPing=%v): %v", sawPong, sawPing, err)
 		}
 		if !proto.IsPunchProbe(buf[:n]) || proto.PunchToken(buf[:n]) != "prflx-1" {
