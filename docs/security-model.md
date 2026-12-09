@@ -260,12 +260,11 @@ rollouts and old-key retirement take time):
   - Today, node host keys (`host_ed25519`), QUIC leaf-certificate pinning
     (`pinTLS`), app device pairing, and push alert signatures reuse Ed25519 so
     a single host identity covers both inner SSH and outer QUIC.
-  - `tunn.sh` intentionally does not roll proprietary post-quantum signature
-    schemes. Upstream support for **ML-DSA** and hybrid/composite signatures
-    (such as **Ed25519 + ML-DSA**) is actively landing across Go `crypto/tls`
-    and OpenSSH; once `golang.org/x/crypto/ssh` and TLS 1.3 / QUIC converge on
-    a shared standard algorithm that preserves unified SSH + QUIC node
-    identity, `tunn.sh` will adopt it.
+  - Upstream support for **ML-DSA** and hybrid/composite signatures (such as
+    **Ed25519 + ML-DSA**) is actively landing across Go `crypto/tls` and
+    OpenSSH; once `golang.org/x/crypto/ssh` and TLS 1.3 / QUIC converge on a
+    shared standard algorithm that preserves unified SSH + QUIC node identity,
+    `tunn.sh` will adopt it.
   - Because rotating long-lived trust anchors across deployed clients has a
     long tail, migration readiness prioritizes **multi-key room membership**,
     **host-key rotation**, and explicit **legacy-key retirement/lockout**—and
