@@ -20,12 +20,18 @@ func (r *runner) setActiveDirect(w *winner) {
 	r.activeDirectMu.Lock()
 	r.activeDirect = qp
 	r.activeDirectMu.Unlock()
+	if qp != nil {
+		r.resetDirectHealth(qp.activeConn(), w.rtt, w.rttPending)
+	} else {
+		r.resetDirectHealth(nil, 0, false)
+	}
 }
 
 func (r *runner) clearActiveDirect() {
 	r.activeDirectMu.Lock()
 	r.activeDirect = nil
 	r.activeDirectMu.Unlock()
+	r.resetDirectHealth(nil, 0, false)
 }
 
 func (r *runner) currentDirectPipe() *quicPipe {
@@ -130,6 +136,7 @@ func (r *runner) tryActiveMigrate(ctx context.Context) bool {
 		r.retireUDP(qconn, newTR, newPC)
 		return false
 	}
+	r.resetDirectHealth(qconn, 0, false)
 
 	if !r.promoteUDP(ctx, qconn, newPC, newTR, &r.waiter) {
 		return false

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/quic-go/quic-go"
+
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/resume"
 )
@@ -303,30 +305,69 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 // waiting out a stale backoff.
 func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 	delay := r.upgradeDelay()
+	if r.currentTier() == pathDirect && delay > DefaultUpgradeDelay {
+		delay = DefaultUpgradeDelay
+	}
 	backoff := 0
+	degradeBackoff := 0
+	pastInitialDelay := false
 	for {
+		timer := time.NewTimer(delay)
+		var wake <-chan struct{}
+		if r.currentTier() == pathDirect && degradeBackoff == 0 && pastInitialDelay {
+			wake = r.degradeWake
+		}
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
 		case <-r.upgradeKick:
+			timer.Stop()
 			// A fall back just re-armed us: re-probe now, not after a stale
 			// backoff or cooldown.
 			delay = 0
-		case <-time.After(delay):
+			degradeBackoff = 0
+			pastInitialDelay = true
+		case <-wake:
+			timer.Stop()
+			delay = 0
+		case <-timer.C:
+			pastInitialDelay = true
 		}
 		tier := r.currentTier()
 		if tier == pathDirect {
-			// Already on the best path: idle until a drop falls back to a
-			// slower tier and kicks us. No probes are sent.
 			backoff = 0
-			delay = r.upgradeCooldown()
+			if !cl.Connected() {
+				degradeBackoff = 0
+				delay = r.degradeCheckInterval()
+				continue
+			}
+			switch r.handleDirectHealth(ctx, cl) {
+			case directHealthKicked:
+				degradeBackoff = 0
+				delay = 0
+			case directHealthDowngraded:
+				degradeBackoff = 0
+				delay = r.upgradeCooldown()
+			case directHealthConfirmedNoSwap:
+				degradeBackoff++
+				delay = r.degradeBackoff(degradeBackoff - 1)
+			default:
+				degradeBackoff = 0
+				delay = r.degradeCheckInterval()
+			}
 			continue
 		}
+		degradeBackoff = 0
 		if !cl.Connected() {
 			// Detached: the resume reconnect owns recovery. Re-arm after a
 			// cooldown so a fall back to the relay is picked up later.
 			backoff = 0
 			delay = r.upgradeCooldown()
+			continue
+		}
+		if rem := r.directDegradeHoldRemaining(r.upgradeCooldown()); rem > 0 {
+			delay = rem
 			continue
 		}
 		// On the relay, race direct + peer-relay; on a peer relay, race direct
@@ -367,6 +408,36 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 				delay = r.upgradeBackoff(backoff - 1)
 				continue
 			}
+		} else if degraded, isDeg := r.directDegradedState(); isDeg && tierForKind(w.kind) == pathDirect {
+			if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, ok) || w.rtt >= DirectDegradeHardRTT {
+				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
+				_ = w.rw.Close()
+				backoff++
+				delay = r.upgradeBackoff(backoff - 1)
+				continue
+			}
+			var (
+				qconn      *quic.Conn
+				lostBefore uint64
+			)
+			if qp, isQP := w.rw.(*quicPipe); isQP {
+				qconn = qp.activeConn()
+				if qconn != nil {
+					lostBefore = qconn.ConnectionStats().PacketsLost
+				}
+			}
+			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(reattachRTT time.Duration) bool {
+				return r.acceptDirectRecovery(tier, w.kind, reattachRTT, curRTT, ok, degraded, qconn, lostBefore)
+			})
+			if errors.Is(swapErr, resume.ErrSwapRejected) {
+				r.dbg("upgrade: rejected %s recovery (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
+				backoff++
+				delay = r.upgradeBackoff(backoff - 1)
+				continue
+			}
+			if candRTT <= 0 {
+				candRTT = w.rtt
+			}
 		} else {
 			if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, ok) {
 				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
@@ -392,6 +463,9 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		// upward (peer-relay). The cooldown below also holds a lateral
 		// peer-relay → peer-relay swap still: no probe fires for
 		// upgradeCooldown (30s default), so two relays cannot oscillate.
+		if tierForKind(w.kind) == pathDirect {
+			r.clearDirectDegraded()
+		}
 		r.setPathTier(tierForKind(w.kind))
 		r.setActiveDirect(w)
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)

@@ -135,18 +135,37 @@ func (s *session) freeze(gen uint64) bool {
 		return false
 	}
 	s.frozen = true
+	s.detachPendingGen = 0
 	s.lastRecv = time.Now() // keep the watchdog from severing the frozen transport
 	s.broadcastLocked()
 	return true
 }
 
 // unfreeze resumes a frozen read loop (a no-op when it is not frozen). It is
-// called on both the success and failure exits of a live swap.
+// called on both the success and failure exits of a live swap. If the old
+// generation detached while frozen and was not superseded by setReattach, the
+// deferred detach fires now.
 func (s *session) unfreeze() {
 	s.mu.Lock()
 	s.frozen = false
+	pending := s.detachPendingGen
+	s.detachPendingGen = 0
 	s.broadcastLocked()
 	s.mu.Unlock()
+	if pending != 0 {
+		s.detach(pending)
+	}
+}
+
+// pushPingLocked appends a PING send timestamp to the bounded FIFO (mu must
+// be held). When already at maxPendingPings, the oldest entry is dropped.
+func (s *session) pushPingLocked(now time.Time) {
+	if len(s.pingSent) >= maxPendingPings {
+		copy(s.pingSent, s.pingSent[1:])
+		s.pingSent[len(s.pingSent)-1] = now
+		return
+	}
+	s.pingSent = append(s.pingSent, now)
 }
 
 // notePongLocked records the round-trip of the outstanding PING (mu must be
@@ -154,11 +173,17 @@ func (s *session) unfreeze() {
 // and true when an outstanding PING was matched, so the caller can invoke
 // Config.OnRTT after releasing mu.
 func (s *session) notePongLocked() (time.Duration, bool) {
-	if s.lastPingSent.IsZero() {
+	if len(s.pingSent) == 0 {
 		return 0, false
 	}
-	d := time.Since(s.lastPingSent)
-	s.lastPingSent = time.Time{}
+	sent := s.pingSent[0]
+	copy(s.pingSent, s.pingSent[1:])
+	s.pingSent[len(s.pingSent)-1] = time.Time{}
+	s.pingSent = s.pingSent[:len(s.pingSent)-1]
+	if len(s.pingSent) == 0 {
+		s.pingSent = nil
+	}
+	d := time.Since(sent)
 	s.rtt = d
 	s.haveRTT = true
 	select {
@@ -188,7 +213,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 			f := s.pending[0]
 			s.pending = s.pending[1:]
 			if f.typ == framePing {
-				s.lastPingSent = time.Now()
+				s.pushPingLocked(time.Now())
 			}
 			s.mu.Unlock()
 			err := s.sendFrame(tr, gen, f.typ, f.payload)

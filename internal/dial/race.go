@@ -202,9 +202,14 @@ func (r *runner) currentRouteKind() string {
 
 // reportLiveRTT forwards a fresh end-to-end RTT sample from the resume engine
 // (OPEN/OK, reconnect REATTACH/CHALLENGE, or keepalive PING/PONG) through
-// Config.OnRoute alongside the live session's current route kind.
+// Config.OnRoute alongside the live session's current route kind, and feeds
+// direct soft-degradation tracking even when OnRoute is nil (CLI tunn dial).
 func (r *runner) reportLiveRTT(d time.Duration) {
-	if r.cfg.OnRoute == nil || d <= 0 {
+	if d <= 0 {
+		return
+	}
+	r.observeDirectRTT(d)
+	if r.cfg.OnRoute == nil {
 		return
 	}
 	kind := r.currentRouteKind()
