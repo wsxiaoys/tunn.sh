@@ -116,7 +116,7 @@
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		7884E8802EC3CC0700C636F4 /* TunnBrowserWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnBrowserWebView.swift; sourceTree = "<group>"; };
 		7884E8822EC3CC0700C636F6 /* TunnPushBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnPushBridge.swift; sourceTree = "<group>"; };
-		7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnNetworkPathMonitor.swift; sourceTree = "<group>"; };
+		7884E8842EC3CC0700C636F8 /* TunnNetworkPathMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = TunnNetworkPathMonitor.swift; path = "../shared/TunnNetworkPathMonitor.swift"; sourceTree = SOURCE_ROOT; };
 		78F300012EC4000100C636F1 /* PushBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushBridge.g.swift; sourceTree = "<group>"; };
 		78F300022EC4000100C636F1 /* BrowserBridge.g.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserBridge.g.swift; sourceTree = "<group>"; };
 		7884E8702EC3CC0700C636F3 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };

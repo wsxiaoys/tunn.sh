@@ -1712,5 +1712,66 @@ void main() {
         isTrue,
       );
     });
+
+    test('memoizes project() across repeated reads and invalidates when entries or room change', () async {
+      const roomA = RoomInfo(
+        room: 'room-memo',
+        self: 'dev',
+        nodes: [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-done',
+                title: 'Build finished',
+                status: AgentStatus(state: AgentState.done),
+                since: '2026-12-06T11:55:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final h = await createInboxHarness(room: roomA);
+      final coordinator = h.coordinator;
+      coordinator.sync();
+
+      final activeRoom = h.roomController.room!;
+      final first = coordinator.project(activeRoom);
+      expect(coordinator.badgeCount, 1);
+      final second = coordinator.project(activeRoom);
+      expect(identical(first, second), isTrue);
+
+      // Mutating entries invalidates the cached projection.
+      coordinator.markRead(first.unreadItems.single);
+      final afterMarkRead = coordinator.project(activeRoom);
+      expect(identical(first, afterMarkRead), isFalse);
+      expect(afterMarkRead.badgeCount, 0);
+
+      // A new room snapshot instance also invalidates the cache.
+      final roomB = RoomInfo(
+        room: roomA.room,
+        self: roomA.self,
+        nodes: const [
+          RoomNode(
+            name: 'workstation-a',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-done',
+                title: 'Build finished',
+                status: AgentStatus(state: AgentState.working),
+                since: '2026-12-06T11:56:00Z',
+              ),
+            ],
+          ),
+        ],
+      );
+      final forRoomB = coordinator.project(roomB);
+      expect(identical(afterMarkRead, forRoomB), isFalse);
+      expect(forRoomB.workingCount, 1);
+      expect(identical(forRoomB, coordinator.project(roomB)), isTrue);
+    });
   });
 }

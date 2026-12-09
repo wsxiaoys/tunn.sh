@@ -1272,7 +1272,7 @@ void main() {
             lockController: lockController,
             sftpRepository: NoNetworkSftpRepository(),
             browserStorage: BrowserStorageRepository(MemoryKvStore()),
-            composeDraftStore: draftStore,
+            controllers: AppShellControllers(composeDraftStore: draftStore),
           ),
         ),
       );

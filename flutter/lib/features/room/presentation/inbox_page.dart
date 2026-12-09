@@ -37,6 +37,7 @@ class InboxPage extends StatefulWidget {
     this.initialFilter = InboxFilter.unread,
     this.filter,
     this.onFilterChanged,
+    this.projectRoom,
     super.key,
   }) : assert(
          (filter == null) == (onFilterChanged == null),
@@ -78,6 +79,11 @@ class InboxPage extends StatefulWidget {
   /// Called when the user switches the filter tab in controlled mode.
   final ValueChanged<InboxFilter>? onFilterChanged;
 
+  /// Optional memoized projector (e.g. `InboxCoordinator.project`) so building
+  /// this page reuses the coordinator's cached [InboxProjection] instead of
+  /// recomputing [projectInbox] on every frame.
+  final InboxProjection Function(RoomInfo room)? projectRoom;
+
   @override
   State<InboxPage> createState() => _InboxPageState();
 }
@@ -109,7 +115,8 @@ class _InboxPageState extends State<InboxPage> {
         final room = widget.controller.room;
         final projection = room == null
             ? null
-            : projectInbox(room, widget.entries);
+            : (widget.projectRoom?.call(room) ??
+                  projectInbox(room, widget.entries));
         final showMarkAllRead =
             projection != null && projection.hasMarkableUnreadItems;
 

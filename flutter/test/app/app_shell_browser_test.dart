@@ -125,8 +125,10 @@ void main() {
         sftpRepository: NoNetworkSftpRepository(),
         browserStorage:
             browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
-        browserWorkspace: browserWorkspace,
-        socksSyncCoordinator: socksSyncCoordinator,
+        controllers: AppShellControllers(
+          browserWorkspace: browserWorkspace,
+          socksSyncCoordinator: socksSyncCoordinator,
+        ),
         socksProxy: proxy,
       ),
     );
