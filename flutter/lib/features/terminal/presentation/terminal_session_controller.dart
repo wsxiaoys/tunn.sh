@@ -97,7 +97,6 @@ class TerminalSessionController extends ChangeNotifier {
       getSession: () => _transport.session,
       isConnected: () => isConnected,
       hadMuxer: () => _ctrl.hadMuxer,
-      isFocused: () => _focus.isFocused,
       onNotifyStatus: _notifyStatus,
       onTerminalOutput: _ctrl.onTerminalOutput,
       onStreamError: (error, [stackTrace]) =>
