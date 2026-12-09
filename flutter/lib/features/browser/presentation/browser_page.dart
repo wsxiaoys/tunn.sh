@@ -105,6 +105,11 @@ class _BrowserPageState extends State<BrowserPage>
   /// web view — triggers a setState here.
   late BrowserProxyStatus _status = widget.workspace.status;
 
+  /// The standalone (fullscreen) state the Scaffold was last built for: the
+  /// Scaffold no longer sits inside a workspace listener, so a tab entering or
+  /// leaving fullscreen has to rebuild it explicitly.
+  late bool _standalone = _standaloneActive;
+
   bool _initialHandled = false;
 
   /// Whether the inline find-in-page bar is showing, and which tab it belongs
@@ -308,6 +313,13 @@ class _BrowserPageState extends State<BrowserPage>
     }
     if (widget.workspace.status != _status) {
       _status = widget.workspace.status;
+      if (mounted) {
+        setState(() {});
+      }
+    }
+    final standalone = _standaloneActive;
+    if (standalone != _standalone) {
+      _standalone = standalone;
       if (mounted) {
         setState(() {});
       }
@@ -668,54 +680,49 @@ class _BrowserPageState extends State<BrowserPage>
       listenable: _chromeController,
       builder: (context, _) {
         final size = _chromeController.value;
-        return ListenableBuilder(
-          listenable: workspace,
-          builder: (context, _) {
-            // A fullscreen (standalone) tab drops only the browser header; the
-            // bottom toolbar stays fully shown so the tab is never a dead end.
-            final standalone = _standaloneActive;
-            return Scaffold(
-              appBar: standalone
-                  ? null
-                  : _chromeTopBar(context, workspace, size),
-              body: TunnBackdrop(
-                palette: widget.palette,
-                child: SafeArea(
-                  child: Stack(
-                    children: [
-                      Positioned.fill(
-                        child: ListenableBuilder(
-                          listenable: workspace,
-                          builder: (context, _) => _buildBody(context),
+        // A fullscreen (standalone) tab drops only the browser header; the
+        // bottom toolbar stays fully shown so the tab is never a dead end.
+        final standalone = _standaloneActive;
+        return Scaffold(
+          appBar: standalone
+              ? null
+              : _chromeTopBar(context, workspace, size),
+          body: TunnBackdrop(
+            palette: widget.palette,
+            child: SafeArea(
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: ListenableBuilder(
+                      listenable: workspace,
+                      builder: (context, _) => _buildBody(context),
+                    ),
+                  ),
+                  // A collapsed page can be non-scrollable (or the scroll
+                  // position can be restored), so the bars are also
+                  // restorable with a tap on this strip.
+                  if (_chromeCollapsed && !standalone)
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: Center(
+                        child: BrowserChromeRevealStrip(
+                          onTap: _expandChrome,
                         ),
                       ),
-                      // A collapsed page can be non-scrollable (or the scroll
-                      // position can be restored), so the bars are also
-                      // restorable with a tap on this strip.
-                      if (_chromeCollapsed && !standalone)
-                        Positioned(
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          child: Center(
-                            child: BrowserChromeRevealStrip(
-                              onTap: _expandChrome,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+                    ),
+                ],
               ),
-              bottomNavigationBar: _chromeBottomBar(
-                ListenableBuilder(
-                  listenable: workspace,
-                  builder: (context, _) => _toolbar(context),
-                ),
-                standalone ? 1.0 : size,
-              ),
-            );
-          },
+            ),
+          ),
+          bottomNavigationBar: _chromeBottomBar(
+            ListenableBuilder(
+              listenable: workspace,
+              builder: (context, _) => _toolbar(context),
+            ),
+            standalone ? 1.0 : size,
+          ),
         );
       },
     );
@@ -864,11 +871,15 @@ class _BrowserPageState extends State<BrowserPage>
             return SizedBox(
               height: 2,
               child: surface.showTopProgressBar
-                  ? LinearProgressIndicator(
-                      minHeight: 2,
-                      value: workspace.progress > 0 && workspace.progress < 1
-                          ? workspace.progress
-                          : null,
+                  ? ValueListenableBuilder<double>(
+                      valueListenable: workspace.progressListenable,
+                      builder: (context, progress, _) =>
+                          LinearProgressIndicator(
+                            minHeight: 2,
+                            value: progress > 0 && progress < 1
+                                ? progress
+                                : null,
+                          ),
                     )
                   // At rest (or when a full-surface overlay or address-bar
                   // dropdown is shown) the strip stays a calm hairline edge,

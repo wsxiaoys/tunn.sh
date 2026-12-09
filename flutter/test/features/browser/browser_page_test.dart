@@ -1736,6 +1736,53 @@ void main() {
     expect(browserWorkspace.tabs, isEmpty);
     expect(exits, [false]);
   });
+
+  testWidgets(
+      'a workspace progress tick rebuilds neither the AppBar nor the body',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pump();
+
+    factory.last.navigation.value = navigationState(
+      url: 'http://gpu.tunn:3000',
+      isLoading: true,
+      progress: 0.4,
+    );
+    await tester.pump();
+
+    final appBar = tester.widget<AppBar>(find.byType(AppBar));
+    final body = tester.widget<IndexedStack>(find.byType(IndexedStack));
+
+    // A progress-only tick: the same navigation, a different `progress`.
+    factory.last.navigation.value = navigationState(
+      url: 'http://gpu.tunn:3000',
+      isLoading: true,
+      progress: 0.7,
+    );
+    await tester.pump();
+
+    // The page's own widgets were not rebuilt ...
+    expect(
+      identical(tester.widget<AppBar>(find.byType(AppBar)), appBar),
+      isTrue,
+    );
+    expect(
+      identical(tester.widget<IndexedStack>(find.byType(IndexedStack)), body),
+      isTrue,
+    );
+    // ... but the progress strip did advance.
+    expect(
+      tester
+          .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+          .value,
+      0.7,
+    );
+  });
 }
 
 /// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.

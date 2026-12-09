@@ -95,6 +95,10 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   final List<(String, int, String, String)> proxyUpdates =
       <(String, int, String, String)>[];
 
+  /// When set, `updateProxy` waits on it before recording the update, so a test
+  /// can close a tab while the workspace's re-point loop is suspended.
+  Future<void>? proxyGate;
+
   @override
   Future<void> updateProxy({
     required String host,
@@ -102,6 +106,10 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
     required String user,
     required String password,
   }) async {
+    final gate = proxyGate;
+    if (gate != null) {
+      await gate;
+    }
     proxyUpdates.add((host, port, user, password));
   }
 

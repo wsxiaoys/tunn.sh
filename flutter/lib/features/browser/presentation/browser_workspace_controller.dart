@@ -98,6 +98,16 @@ class BrowserTab extends ChangeNotifier {
   /// The load progress, 0..1.
   double get progress => _navigation?.progress ?? 0;
 
+  final ValueNotifier<double> _progress = ValueNotifier<double>(0);
+
+  /// The load progress, 0..1, on its own notifier so a navigation-progress tick
+  /// updates just the AppBar's progress strip instead of every listener of the
+  /// workspace. `notifyListeners()` only fires on a discrete change now.
+  ValueListenable<double> get progressListenable => _progress;
+
+  Object? _lastDiscrete;
+  BrowserLoadError? _lastError;
+
   /// The last load failure, or null when the last navigation did not fail.
   BrowserLoadError? get lastError => driver.error.value;
 
@@ -291,6 +301,29 @@ class BrowserTab extends ChangeNotifier {
       // The document finished: keep the connecting state off from now on.
       _hasRenderedContent = true;
     }
+    // A navigation tick carries `estimatedProgress`, which changes far more
+    // often than anything the page draws: publish it on its own notifier and
+    // notify the listeners only when a discrete value moved, or every tick
+    // rebuilds the whole page.
+    _progress.value = progress;
+    final error = driver.error.value;
+    final discrete = navigation == null
+        ? null
+        : (
+            navigation.url,
+            navigation.title,
+            navigation.canGoBack,
+            navigation.canGoForward,
+            navigation.isLoading,
+            // Included so crossing `connectingProgress` still notifies: the body
+            // swaps its connecting overlay at that threshold.
+            isConnecting,
+          );
+    if (discrete == _lastDiscrete && error == _lastError) {
+      return;
+    }
+    _lastDiscrete = discrete;
+    _lastError = error;
     notifyListeners();
   }
 
@@ -310,6 +343,7 @@ class BrowserTab extends ChangeNotifier {
     _chromeSubscription?.cancel();
     driver.navigation.removeListener(_onDriverChanged);
     driver.error.removeListener(_onDriverChanged);
+    _progress.dispose();
     nativeController?.dispose();
     super.dispose();
   }
@@ -621,8 +655,16 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   bool get isLoading => activeTab?.isLoading ?? false;
 
+  final ValueNotifier<double> _idleProgress = ValueNotifier<double>(0);
+
   /// The active tab's load progress, 0..1.
   double get progress => activeTab?.progress ?? 0;
+
+  /// The active tab's load progress on its own notifier, so a progress tick
+  /// updates only the AppBar's progress strip. Falls back to a constant zero
+  /// while no tab is open.
+  ValueListenable<double> get progressListenable =>
+      activeTab?.progressListenable ?? _idleProgress;
 
   /// The active tab's last load failure, or null.
   BrowserLoadError? get lastError => activeTab?.lastError;
@@ -738,7 +780,10 @@ class BrowserWorkspaceController extends ChangeNotifier {
     }
     _endpoint = endpoint;
     notifyListeners();
-    for (final tab in _tabs) {
+    // Snapshot the tabs: a tab closed while an `updateProxy` await is suspended
+    // must not make the loop throw `ConcurrentModificationError`.
+    final tabs = List<BrowserTab>.of(_tabs);
+    for (final tab in tabs) {
       try {
         await tab.updateProxy(endpoint);
       } catch (_) {
@@ -977,6 +1022,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
       tab.dispose();
     }
     _tabs.clear();
+    _idleProgress.dispose();
     super.dispose();
   }
 }
