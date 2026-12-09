@@ -30,19 +30,36 @@ func isSupportedMuxer(name string) bool {
 
 // resolveMuxerBinary locates the binary for a supported muxer, returning an
 // error wrapping errMuxerNotFound when absent.
+//
+// Resolution is portable: PATH first, then the user's own ~/.local/bin. rex
+// additionally honors a TUNN_QA_REX_BIN override so a host that keeps it
+// elsewhere can point the harness at it without a hardcoded path.
 func resolveMuxerBinary(name string) (string, error) {
 	switch name {
-	case "rex":
-		return findBinary("rex", "/opt/data/cache/scratch/rexbin/rex")
-	case "hc":
-		return findBinary("hc", "/opt/data/.local/bin/hc")
-	case "herdr":
-		return findBinary("herdr", "/opt/data/.local/bin/herdr")
-	case "tuios":
-		return findBinary("tuios", "/opt/data/.local/bin/tuios")
+	case "rex", "hc", "herdr", "tuios":
+		var fallbacks []string
+		if name == "rex" {
+			if p := os.Getenv("TUNN_QA_REX_BIN"); p != "" {
+				fallbacks = append(fallbacks, p)
+			}
+		}
+		if p := userLocalBin(name); p != "" {
+			fallbacks = append(fallbacks, p)
+		}
+		return findBinary(name, fallbacks...)
 	default:
 		return "", fmt.Errorf("%w: unsupported muxer %q (want hc|rex|herdr|tuios)", errMuxerNotFound, name)
 	}
+}
+
+// userLocalBin returns the conventional per-user ~/.local/bin/<name> path, or
+// "" when the home directory cannot be resolved.
+func userLocalBin(name string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "bin", name)
 }
 
 // isolatedMuxer holds a running isolated muxer instance and the env vars
