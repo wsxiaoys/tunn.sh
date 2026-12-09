@@ -321,6 +321,13 @@ func (u *udpTransport) stunChanConn() *stun.ChanConn {
 	return sp
 }
 
+func (u *udpTransport) udpContext() context.Context {
+	u.udpMu.RLock()
+	ctx := u.udpCtx
+	u.udpMu.RUnlock()
+	return ctx
+}
+
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
 // leading bits of the first byte clear), forwarding STUN replies to the STUN
 // client view. A punch probe is the node's direct-path proof: it wakes the

@@ -561,3 +561,127 @@ func TestNatCacheEnvBoolSpellings(t *testing.T) {
 		}
 	}
 }
+
+// ── hairpin probe & cache tests ──────────────────────────────────────────────
+
+// TestNATCacheHairpinProbe pins the main-transport hairpinning detection
+// contract through a real quic.Transport and readNonQUIC loop:
+//   - when the probe sent from the main socket loops back, readNonQUIC signals
+//     the watcher and natCacheHairpin is NOT recorded;
+//   - when the probe goes to a silent blackhole and times out, natCacheHairpin
+//     IS recorded under the network key.
+func TestNATCacheHairpinProbe(t *testing.T) {
+	const key = "fp\x00primary\x00secondary"
+
+	t.Run("hairpins does not record hairpin", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nat.json")
+		cache := &natCache{path: path}
+		cache.put(key, natCacheCone)
+		r := newCacheRunner(t, path, "", "")
+
+		la := r.packetConn().LocalAddr().(*net.UDPAddr)
+		// Wait until readNonQUIC has entered ReadNonQUICPacket (in production,
+		// detectSTUNDual has already read STUN replies before the hairpin probe
+		// runs; here we start from a freshly constructed quic.Transport).
+		warmCh := r.watchPunch("warmup")
+		func() {
+			defer r.unwatchPunch("warmup")
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				_, _ = r.quicTransport().WriteTo(proto.EncodePunchProbe(proto.PunchKindPing, "warmup"), la)
+				select {
+				case <-warmCh:
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			t.Fatal("readNonQUIC did not become ready")
+		}()
+
+		srflx := &proto.Candidate{Type: "srflx", Host: la.IP.String(), Port: la.Port}
+		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
+
+		e, ok := cache.get(key, time.Now())
+		if !ok || e.Class != natCacheCone {
+			t.Fatalf("cache.get after hairpinned probe = (%+v, %v), want preserved class %q", e, ok, natCacheCone)
+		}
+	})
+
+	t.Run("no hairpin records hairpin", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nat.json")
+		cache := &natCache{path: path}
+		cache.put(key, natCacheCone)
+		r := newCacheRunner(t, path, "", "")
+
+		// A separate silent loopback UDP socket accepts the packet without
+		// delivering it back to r's main socket, simulating a non-hairpinning
+		// NAT hermetically without relying on external routing.
+		bh, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("listen blackhole: %v", err)
+		}
+		t.Cleanup(func() { _ = bh.Close() })
+		ba := bh.LocalAddr().(*net.UDPAddr)
+		srflx := &proto.Candidate{Type: "srflx", Host: ba.IP.String(), Port: ba.Port}
+		r.probeAndCacheHairpin(context.Background(), cache, key, srflx)
+
+		e, ok := cache.get(key, time.Now())
+		if !ok || e.Class != natCacheHairpin {
+			t.Fatalf("cache.get after no-hairpin probe = (%+v, %v), want class %q", e, ok, natCacheHairpin)
+		}
+	})
+}
+
+// TestNATCacheHairpinHitAndFilter verifies that a cached natCacheHairpin entry
+// queries primary STUN only, sets r.noHairpin, preserves the hairpin class on
+// re-probe, and filterHairpinCandidates drops same-public-IPv4 srflx candidates
+// while keeping different-public-IPv4 srflx, IPv6 srflx, and LAN host candidates.
+func TestNATCacheHairpinHitAndFilter(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	key := natKey(t, primary.addr.String(), secondary.addr.String())
+	seedNatCache(t, path, map[string]natCacheEntry{
+		key: {Class: natCacheHairpin, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want fresh srflx on hairpin cache hit", srflx, symmetric)
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary was not queried on hairpin cache hit")
+	}
+	if n := secondary.reqs.Load(); n != 0 {
+		t.Fatalf("secondary STUN requests = %d; want 0 (hairpin hit skips secondary)", n)
+	}
+	if !r.noHairpin.Load() {
+		t.Fatal("r.noHairpin = false; want true after hairpin cache hit")
+	}
+	if e, ok := (&natCache{path: path}).get(key, time.Now()); !ok || e.Class != natCacheHairpin {
+		t.Fatalf("re-probe overwrote hairpin class: got (%+v, %v)", e, ok)
+	}
+
+	mySrflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
+	cands := []proto.Candidate{
+		{Type: "host", Host: "192.168.1.50", Port: 50000},
+		{Type: "srflx", Host: "203.0.113.7", Port: 50001},  // same public IPv4 -> drop
+		{Type: "srflx", Host: "198.51.100.9", Port: 50002}, // different public IPv4 -> keep
+		{Type: "srflx", Host: "2001:db8::9", Port: 50003},  // IPv6 -> keep
+	}
+	filtered := filterHairpinCandidates(cands, mySrflx, true)
+	if len(filtered) != 3 {
+		t.Fatalf("filterHairpinCandidates(noHairpin=true) = %+v, want 3 candidates", filtered)
+	}
+	for _, c := range filtered {
+		if c.Type == "srflx" && c.Host == "203.0.113.7" {
+			t.Fatalf("same-public-IP srflx was not dropped: %+v", filtered)
+		}
+	}
+	// When noHairpin is false, nothing is dropped.
+	if all := filterHairpinCandidates(cands, mySrflx, false); len(all) != len(cands) {
+		t.Fatalf("filterHairpinCandidates(noHairpin=false) = %d, want %d", len(all), len(cands))
+	}
+}

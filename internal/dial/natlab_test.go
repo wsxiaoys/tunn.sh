@@ -1964,22 +1964,28 @@ func TestNatlabWriteTriggeredProbeSilentBlackhole(t *testing.T) {
 // ── Soft direct degradation downgrade tests ────────────────────────────────
 
 type degradeOpts struct {
-	seed            int64
-	upgradeDelay    time.Duration
-	upgradeWindow   time.Duration
-	upgradeCooldown time.Duration
-	upgradeBackoff  []time.Duration
-	relayDelay      time.Duration
-	withPeerRelay   bool
+	seed               int64
+	freshCallerSockets bool
+	upgradeDelay       time.Duration
+	upgradeWindow      time.Duration
+	upgradeCooldown    time.Duration
+	upgradeBackoff     []time.Duration
+	relayDelay         time.Duration
+	withPeerRelay      bool
 }
 
 type degradeHarness struct {
 	t        *testing.T
+	w        *natlab.WAN
 	callerEP *natlab.Endpoint
 	nodeEP   *natlab.Endpoint
 	prEP     *natlab.Endpoint
 	mgr      *resume.Manager
 	ready    atomic.Bool
+
+	epMu               sync.Mutex
+	callerEPs          []*natlab.Endpoint
+	callerSocketImpair *natlab.Impairment
 
 	pr   *io.PipeReader
 	pw   *io.PipeWriter
@@ -2006,12 +2012,14 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 	key := testHostKey(t)
 	hostKeyLine := authKeyLine(t, key)
 
-	callerEP := w.Add("caller", natlab.Cone)
-	nodeEP := w.Add("node", natlab.Cone)
-	t.Cleanup(func() {
-		_ = callerEP.Close()
-		_ = nodeEP.Close()
-	})
+	callerName := "caller"
+	nodeKind := natlab.Cone
+	if opts.freshCallerSockets {
+		callerName = "caller-0"
+		nodeKind = natlab.Public
+	}
+	callerEP := w.Add(callerName, natlab.Cone)
+	nodeEP := w.Add("node", nodeKind)
 
 	mgr := resume.NewManager(resume.ServerDefaults())
 	t.Cleanup(func() { _ = mgr.Close() })
@@ -2024,15 +2032,26 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 
 	pr, pw := io.Pipe()
 	h := &degradeHarness{
-		t:        t,
-		callerEP: callerEP,
-		nodeEP:   nodeEP,
-		mgr:      mgr,
-		pr:       pr,
-		pw:       pw,
-		out:      &bufWriter{},
-		done:     make(chan error, 1),
+		t:         t,
+		w:         w,
+		callerEP:  callerEP,
+		callerEPs: []*natlab.Endpoint{callerEP},
+		nodeEP:    nodeEP,
+		mgr:       mgr,
+		pr:        pr,
+		pw:        pw,
+		out:       &bufWriter{},
+		done:      make(chan error, 1),
 	}
+	t.Cleanup(func() {
+		h.epMu.Lock()
+		eps := append([]*natlab.Endpoint(nil), h.callerEPs...)
+		h.epMu.Unlock()
+		for _, ep := range eps {
+			_ = ep.Close()
+		}
+		_ = nodeEP.Close()
+	})
 
 	var relayFn func(context.Context, proto.RelayReq) (proto.RelayResp, error)
 	if opts.withPeerRelay {
@@ -2070,6 +2089,25 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			}, nil
 		},
 		relayFn: relayFn,
+	}
+
+	var firstSocketBound bool
+	newSocketFn := func() (net.PacketConn, error) {
+		if !opts.freshCallerSockets {
+			return callerEP, nil
+		}
+		h.epMu.Lock()
+		defer h.epMu.Unlock()
+		if !firstSocketBound {
+			firstSocketBound = true
+			return callerEP, nil
+		}
+		ep := h.w.Add(fmt.Sprintf("caller-%d", len(h.callerEPs)), natlab.Cone)
+		if h.callerSocketImpair != nil {
+			ep.SetImpairment(*h.callerSocketImpair)
+		}
+		h.callerEPs = append(h.callerEPs, ep)
+		return ep, nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2110,7 +2148,7 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 			OnReconnect: func(st ReconnectStatus) {
 				h.recordEvent(fmt.Sprintf("reconnect phase=%q attempt=%d err=%q", st.Phase, st.Attempt, st.LastErr))
 			},
-			newSocket: func() (net.PacketConn, error) { return callerEP, nil },
+			newSocket: newSocketFn,
 			startRelayFn: func(rctx context.Context, ch chan<- *winner) {
 				if !h.ready.Load() {
 					return
@@ -2133,6 +2171,40 @@ func newDegradeHarness(t *testing.T, opts degradeOpts) *degradeHarness {
 	}()
 	t.Cleanup(h.stop)
 	return h
+}
+
+func (h *degradeHarness) callerEndpointCount() int {
+	h.epMu.Lock()
+	defer h.epMu.Unlock()
+	return len(h.callerEPs)
+}
+
+func (h *degradeHarness) impairCallerEndpoint(i int, imp natlab.Impairment) {
+	h.epMu.Lock()
+	var ep *natlab.Endpoint
+	if i >= 0 && i < len(h.callerEPs) {
+		ep = h.callerEPs[i]
+	}
+	h.epMu.Unlock()
+	if ep != nil {
+		ep.SetImpairment(imp)
+	}
+}
+
+func (h *degradeHarness) impairAllCallerEndpoints(imp natlab.Impairment) {
+	h.epMu.Lock()
+	eps := append([]*natlab.Endpoint(nil), h.callerEPs...)
+	h.epMu.Unlock()
+	for _, ep := range eps {
+		ep.SetImpairment(imp)
+	}
+}
+
+func (h *degradeHarness) setCallerSocketImpairment(imp natlab.Impairment) {
+	h.epMu.Lock()
+	cp := imp
+	h.callerSocketImpair = &cp
+	h.epMu.Unlock()
 }
 
 func (h *degradeHarness) stop() {
@@ -2458,4 +2530,166 @@ func TestNatlabDirectMarginalDegradationAndAntiOscillation(t *testing.T) {
 		}
 		h.assertLosslessSingleSession()
 	})
+}
+
+func TestNatlabDegradePortHopStaysDirectOnFreshPort(t *testing.T) {
+	t.Parallel()
+	h := newDegradeHarness(t, degradeOpts{
+		seed:               62,
+		freshCallerSockets: true,
+		upgradeDelay:       100 * time.Millisecond,
+		upgradeWindow:      2 * time.Second,
+		upgradeCooldown:    500 * time.Millisecond,
+		upgradeBackoff:     []time.Duration{400 * time.Millisecond},
+	})
+
+	h.writeAndEcho("before-hop\n", 10*time.Second)
+	if r := h.routes(); !slices.Equal(r, []string{"direct-wan"}) {
+		t.Fatalf("initial routes = %v, want [direct-wan]", r)
+	}
+	h.ready.Store(true)
+
+	// Throttle only the first caller source port (per-5-tuple QoS), leaving
+	// nodeEP and all future caller ports clean.
+	h.impairCallerEndpoint(0, natlab.Impairment{
+		Latency:  200 * time.Millisecond,
+		Jitter:   50 * time.Millisecond,
+		LossRate: 0.20,
+	})
+
+	deadline := time.Now().Add(18 * time.Second)
+	hopped := false
+	for i := 0; time.Now().Before(deadline); i++ {
+		h.write(fmt.Sprintf("during-hop-%02d\n", i))
+		stepEnd := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(stepEnd) && time.Now().Before(deadline) {
+			if h.callerEndpointCount() >= 2 {
+				hopped = true
+				break
+			}
+			h.checkNotExited()
+			time.Sleep(25 * time.Millisecond)
+		}
+		if hopped {
+			break
+		}
+	}
+	if !hopped {
+		t.Fatalf("expected source-port hop to bind a fresh caller endpoint; count=%d, routes=%v\n%s",
+			h.callerEndpointCount(), h.routes(), h.dumpDebug())
+	}
+
+	if r := h.routes(); !slices.Equal(r, []string{"direct-wan"}) {
+		t.Fatalf("expected session to stay direct-wan after port hop; routes=%v\n%s", r, h.dumpDebug())
+	}
+
+	for i := range 4 {
+		h.writeAndEcho(fmt.Sprintf("after-hop-%02d\n", i), 10*time.Second)
+	}
+	if r := h.routes(); !slices.Equal(r, []string{"direct-wan"}) {
+		t.Fatalf("routes changed after port hop; routes=%v\n%s", r, h.dumpDebug())
+	}
+	h.assertLosslessSingleSession()
+}
+
+func TestNatlabDegradePortHopFallsBackToRelayWhenFreshPortThrottled(t *testing.T) {
+	t.Parallel()
+	h := newDegradeHarness(t, degradeOpts{
+		seed:               63,
+		freshCallerSockets: true,
+		upgradeDelay:       100 * time.Millisecond,
+		upgradeWindow:      2 * time.Second,
+		upgradeCooldown:    500 * time.Millisecond,
+		upgradeBackoff:     []time.Duration{400 * time.Millisecond},
+	})
+
+	h.writeAndEcho("before-hop-relay\n", 10*time.Second)
+	if r := h.routes(); !slices.Equal(r, []string{"direct-wan"}) {
+		t.Fatalf("initial routes = %v, want [direct-wan]", r)
+	}
+	h.ready.Store(true)
+
+	imp := natlab.Impairment{
+		Latency:  400 * time.Millisecond,
+		LossRate: 0.15,
+	}
+	h.setCallerSocketImpairment(imp)
+	h.impairAllCallerEndpoints(imp)
+
+	if !h.streamUntilRoute("during-hop-relay", "relay", 18*time.Second, 250*time.Millisecond) {
+		t.Fatalf("direct-wan did not fall back to relay when fresh port was throttled; routes=%v, callerEPs=%d\n%s",
+			h.routes(), h.callerEndpointCount(), h.dumpDebug())
+	}
+	if n := h.callerEndpointCount(); n < 2 {
+		t.Fatalf("expected port hop to be attempted before relay fallback; callerEndpointCount=%d, want >= 2\n%s",
+			n, h.dumpDebug())
+	}
+	h.waitEcho(10 * time.Second)
+	h.assertLosslessSingleSession()
+}
+
+func TestHealthyHopRTT(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		probeRTT time.Duration
+		info     directDegradeInfo
+		want     bool
+	}{
+		{
+			name:     "zero probe RTT rejected",
+			probeRTT: 0,
+			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "negative probe RTT rejected",
+			probeRTT: -10 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "at threshold rejected",
+			probeRTT: DirectDegradeRTTThreshold,
+			info:     directDegradeInfo{rtt: 500 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "above threshold rejected",
+			probeRTT: DirectDegradeRTTThreshold + 50*time.Millisecond,
+			info:     directDegradeInfo{rtt: 500 * time.Millisecond},
+			want:     false,
+		},
+		{
+			name:     "below threshold with unknown direct RTT accepted",
+			probeRTT: 50 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 0, lossDegraded: true},
+			want:     true,
+		},
+		{
+			name:     "below threshold and faster than degraded direct accepted",
+			probeRTT: 60 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 400 * time.Millisecond},
+			want:     true,
+		},
+		{
+			name:     "below threshold and equal to degraded direct accepted",
+			probeRTT: 150 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 150 * time.Millisecond, lossDegraded: true},
+			want:     true,
+		},
+		{
+			name:     "below threshold but slower than degraded direct rejected",
+			probeRTT: 200 * time.Millisecond,
+			info:     directDegradeInfo{rtt: 150 * time.Millisecond, lossDegraded: true},
+			want:     false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := healthyHopRTT(tc.probeRTT, tc.info); got != tc.want {
+				t.Fatalf("healthyHopRTT(%s, %+v) = %v, want %v", tc.probeRTT, tc.info, got, tc.want)
+			}
+		})
+	}
 }

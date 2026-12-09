@@ -11,12 +11,17 @@
 package netcheck
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -31,6 +36,17 @@ const DefaultRelay = "tunn.sh"
 // defaultTimeout bounds the whole check, so `tunn netcheck` never hangs on a
 // silent network.
 const defaultTimeout = 10 * time.Second
+
+// portalTimeout is the independent hard timeout for the plaintext HTTP :80
+// captive-portal probe. Mobile carriers sometimes blackhole TCP :80 silently
+// while :443 connects immediately; bounding the :80 probe to <=3s ensures it
+// never stalls waiting for TCP SYN retransmits or the 10s outer budget.
+const portalTimeout = 3 * time.Second
+
+// hairpinTimeout bounds the UDP NAT hairpinning self-probe. A hairpinning
+// router reflects the datagram in a few milliseconds; silence past this window
+// means hairpinning is unsupported.
+const hairpinTimeout = 300 * time.Millisecond
 
 // Config configures a check. Relay defaults to DefaultRelay; the STUN servers
 // default to the same derivation the node and `tunn dial` use (the relay at
@@ -75,8 +91,11 @@ type Result struct {
 	External      string      `json:"external,omitempty"`     // mapped IPv4 ip:port
 	ExternalAlt   string      `json:"external_alt,omitempty"` // alternate mapped IPv4 ip:port (split-exit)
 	ExternalV6    string      `json:"external_v6,omitempty"`  // mapped IPv6 [ip]:port
+	Hairpin       *bool       `json:"hairpin,omitempty"`      // whether NAT hairpins UDP to own srflx
 	Local         []Candidate `json:"local,omitempty"`
 	Relay         Relay       `json:"relay"`
+	CaptivePortal bool        `json:"captive_portal,omitempty"` // HTTP :80 /generate_204 intercepted
+	PortalURL     string      `json:"portal_url,omitempty"`     // redirect Location when CaptivePortal is true
 	Notes         []string    `json:"notes,omitempty"`
 }
 
@@ -96,12 +115,22 @@ func Run(ctx context.Context, cfg Config) Result {
 	}
 	relayHost, _ := splitRelay(relay)
 
-	// The relay probe and the STUN classification are independent, so run
-	// the relay probe concurrently with the (slower) dual-STUN check. The
-	// result arrives over a channel, which also gives the goroutine's writes
-	// a happens-before edge on the main goroutine — no shared Result fields.
+	// The relay probe, captive-portal probe and STUN classification are
+	// independent, so run the HTTP probes concurrently with the (slower)
+	// dual-STUN check. Each result arrives over a channel, giving a
+	// happens-before edge on the main goroutine — no shared Result fields.
 	relayCh := make(chan Relay, 1)
 	go func() { relayCh <- probeRelay(ctx, relay, relayHost) }()
+
+	type portalRes struct {
+		detected bool
+		url      string
+	}
+	portalCh := make(chan portalRes, 1)
+	go func() {
+		det, u := probePortal(ctx, relayHost)
+		portalCh <- portalRes{detected: det, url: u}
+	}()
 
 	var r Result
 	primary := resolveSTUN(cfg.StunPrimary, stun.EnvPrimary, relayHost)
@@ -125,6 +154,9 @@ func Run(ctx context.Context, cfg Config) Result {
 	}
 
 	r.Relay = <-relayCh
+	pr := <-portalCh
+	r.CaptivePortal = pr.detected
+	r.PortalURL = pr.url
 	return r
 }
 
@@ -158,6 +190,7 @@ func classify(ctx context.Context, pc net.PacketConn, primary, secondary string,
 		if ip := res.V4.Mapped.Addr(); ip.IsPrivate() || ip.IsLoopback() {
 			r.Notes = append(r.Notes, "mapped address is not globally routable: "+r.External)
 		}
+		r.Hairpin = probeHairpin(ctx, pc, res.V4.Mapped)
 	}
 	if res.V4.Class == stun.NATSplitExit && res.V4.Mapped2.IsValid() && res.V4.Mapped2 != res.V4.Mapped {
 		r.ExternalAlt = res.V4.Mapped2.String()
@@ -236,6 +269,97 @@ func healthz(ctx context.Context, host string) (region string, reachable bool) {
 	return regionFromHeader(resp.Header), true
 }
 
+// portalBase builds the captive-portal probe's base URL from the relay host.
+// It is a package var so unit tests can point the :80 probe at a local server
+// instead of the real relay. Production always uses plaintext http://<host>:80.
+var portalBase = func(host string) string { return "http://" + net.JoinHostPort(host, "80") }
+
+// probePortal checks for a captive portal by issuing a plaintext HTTP :80
+// GET /generate_204 with redirects disabled and a random per-request nonce in
+// proto.PortalChallengeHeader. A clean 204 echoing the exact nonce in
+// proto.PortalResponseHeader means no portal; any redirect (3xx), non-204
+// status, or 204 with a missing/mismatched response header reads as a captive
+// portal. Transport errors (e.g. a carrier blackholing TCP :80) time out within
+// portalTimeout (3s) and do not falsely report a portal.
+func probePortal(ctx context.Context, host string) (detected bool, portalURL string) {
+	reqCtx, cancel := context.WithTimeout(ctx, portalTimeout)
+	defer cancel()
+	nonce := randomNonce()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, portalBase(host)+"/generate_204", nil)
+	if err != nil {
+		return false, ""
+	}
+	req.Header.Set(proto.PortalChallengeHeader, nonce)
+	client := &http.Client{
+		Timeout: portalTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent && resp.Header.Get(proto.PortalResponseHeader) == nonce {
+		return false, ""
+	}
+	return true, strings.TrimSpace(resp.Header.Get("Location"))
+}
+
+// probeHairpin tests whether the local NAT supports hairpinning by sending a
+// small random nonce from pc itself to our own STUN-mapped IPv4 address and
+// waiting briefly for it to loop back to pc. Sending from pc avoids false
+// negatives on restricted-cone NATs whose filter only accepts packets for
+// flows opened by pc. Returns nil when the test cannot be performed (e.g.
+// invalid mapping, write error, or canceled context), &true when the nonce
+// loops back, and &false on a clean timeout.
+func probeHairpin(ctx context.Context, pc net.PacketConn, mapped netip.AddrPort) *bool {
+	if !mapped.IsValid() || !mapped.Addr().Is4() {
+		return nil
+	}
+
+	payload := proto.EncodePunchProbe(proto.PunchKindPing, randomNonce())
+	if _, err := pc.WriteTo(payload, net.UDPAddrFromAddrPort(mapped)); err != nil {
+		return nil
+	}
+
+	deadline := time.Now().Add(hairpinTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	defer func() { _ = pc.SetReadDeadline(time.Time{}) }()
+	if err := pc.SetReadDeadline(deadline); err != nil {
+		return nil
+	}
+
+	buf := make([]byte, 256)
+	for {
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				if ctx.Err() != nil {
+					return nil
+				}
+				v := false
+				return &v
+			}
+			return nil
+		}
+		if bytes.Equal(buf[:n], payload) {
+			v := true
+			return &v
+		}
+	}
+}
+
+func randomNonce() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // regionFromHeader extracts the landing region from a relay /healthz
 // response: the edge's own header, the only source. Pure, so its parsing is
 // unit-testable without a live edge.
@@ -297,6 +421,13 @@ func (r Result) WriteHuman(w io.Writer) {
 	if r.ExternalV6 != "" {
 		fmt.Fprintf(w, "external v6  %s\n", r.ExternalV6)
 	}
+	if r.Hairpin != nil {
+		if *r.Hairpin {
+			fmt.Fprintf(w, "hairpin      yes\n")
+		} else {
+			fmt.Fprintf(w, "hairpin      no\n")
+		}
+	}
 	if len(r.Local) == 0 {
 		fmt.Fprintf(w, "local        %s\n", "none")
 	} else {
@@ -326,6 +457,13 @@ func (r Result) WriteHuman(w io.Writer) {
 		}
 	}
 	fmt.Fprintf(w, "relay        %s\n", relay)
+	if r.CaptivePortal {
+		if r.PortalURL != "" {
+			fmt.Fprintf(w, "portal       captive portal detected — sign in at %s\n", r.PortalURL)
+		} else {
+			fmt.Fprintf(w, "portal       captive portal detected — open a browser to sign in\n")
+		}
+	}
 	for _, n := range r.Notes {
 		fmt.Fprintf(w, "note         %s\n", n)
 	}
