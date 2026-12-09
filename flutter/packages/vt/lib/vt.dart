@@ -5,19 +5,29 @@ library;
 export 'package:ghostty_dart/ghostty_dart.dart'
     show
         CellWidth,
+        ClipboardLocation,
         GridPoint,
         ImageLayer,
         ImageProtocol,
+        KeyAction,
+        KeyModifiers,
         KittyImageFormat,
+        KittyKeyboardFlags,
         KittyPlacementKind,
+        OptionAsAlt,
+        PasteResult,
+        PasteSource,
         RenderCursor,
         RenderDirtyState,
         UnderlineStyle,
         ViewportScroll,
         ViewportScrollbar,
-        VtCursorStyle;
+        VtCursorStyle,
+        VtKey,
+        VtKeyEvent;
 
 export 'src/image_layer.dart' show TerminalImageLayer, VtImagePixelResolver;
+export 'src/input.dart' show VtKeyEventMapper, VtKeyboard;
 export 'src/paragraph_cache.dart' show ParagraphCache;
 export 'src/terminal_painter.dart' show TerminalPainter;
 export 'src/terminal_text_style.dart' show TerminalStyle;
