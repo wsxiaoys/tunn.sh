@@ -940,6 +940,12 @@ func TestRexStreamDynamicOwnership(t *testing.T) {
 		t.Fatalf("openRexStream: %v", err)
 	}
 
+	select {
+	case <-stream.initDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initDone did not close after GHOSTSNP FINISH + resize APC")
+	}
+
 	// Attached with mode="request" while desktop owns block:1 -> owning must be false.
 	if stream.isOwning() {
 		t.Fatal("owning = true while client:desktop owns block:1, want false")
@@ -1136,6 +1142,12 @@ func TestRexStreamResizeOnFocusAndOwnership(t *testing.T) {
 		t.Fatalf("openRexStream: %v", err)
 	}
 	defer stream.Close()
+
+	select {
+	case <-stream.initDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initDone did not close after GHOSTSNP FINISH + resize APC")
+	}
 
 	if stream.isOwning() {
 		t.Fatal("owning = true while client:desktop owns block:1, want false")

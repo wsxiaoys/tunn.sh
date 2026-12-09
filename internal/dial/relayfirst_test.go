@@ -451,8 +451,13 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 	nodeEP := w.Add("node", natlab.Public)
 	defer callerEP.Close()
 	defer nodeEP.Close()
-	callerEP.SetImpairment(natlab.Impairment{Latency: 8 * time.Millisecond})
-	nodeEP.SetImpairment(natlab.Impairment{Latency: 8 * time.Millisecond})
+	// 5ms one-way latency (10ms RTT): slow enough that the synchronous 0ms
+	// in-process relay wins the initial race, while leaving wide headroom under
+	// DirectRTTMargin (50ms) so the carryover swap onto direct-wan is admitted
+	// even under -race and cross-package load. Matches the sibling
+	// TestRelayFirstIPv6Carryover / TestNatlabRelayFirstCarryoverOverConeNAT.
+	callerEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
+	nodeEP.SetImpairment(natlab.Impairment{Latency: 5 * time.Millisecond})
 	primary, secondary := natStunServers(w)
 
 	mgr := resume.NewManager(resume.ServerDefaults())

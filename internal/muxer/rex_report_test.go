@@ -112,6 +112,12 @@ func TestRexStreamReportWriteDoesNotClaimOwnership(t *testing.T) {
 	}
 	defer stream.Close()
 
+	select {
+	case <-stream.initDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initDone did not close after GHOSTSNP FINISH + resize APC")
+	}
+
 	if stream.isOwning() {
 		t.Fatal("owning = true while client:desktop owns block:1, want false")
 	}
