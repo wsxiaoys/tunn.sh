@@ -32,15 +32,15 @@ class TerminalStyle {
   });
 
   factory TerminalStyle.fromTextStyle(TextStyle textStyle) {
+    final fallback = textStyle.fontFamilyFallback;
     return TerminalStyle(
       fontSize: textStyle.fontSize ?? _kDefaultFontSize,
       height: textStyle.height ?? _kDefaultHeight,
       fontFamily:
           textStyle.fontFamily ??
-          textStyle.fontFamilyFallback?.first ??
+          (fallback != null && fallback.isNotEmpty ? fallback.first : null) ??
           _kDefaultFontFamily,
-      fontFamilyFallback:
-          textStyle.fontFamilyFallback ?? _kDefaultFontFamilyFallback,
+      fontFamilyFallback: fallback ?? _kDefaultFontFamilyFallback,
     );
   }
 
@@ -56,20 +56,18 @@ class TerminalStyle {
     bool italic = false,
     bool underline = false,
     bool strikethrough = false,
+    bool overline = false,
     Color? decorationColor,
   }) {
     final TextDecoration decoration;
-    if (underline && strikethrough) {
-      decoration = TextDecoration.combine(const [
-        TextDecoration.underline,
-        TextDecoration.lineThrough,
-      ]);
-    } else if (underline) {
-      decoration = TextDecoration.underline;
-    } else if (strikethrough) {
-      decoration = TextDecoration.lineThrough;
-    } else {
+    if (!underline && !strikethrough && !overline) {
       decoration = TextDecoration.none;
+    } else {
+      decoration = TextDecoration.combine([
+        if (underline) TextDecoration.underline,
+        if (strikethrough) TextDecoration.lineThrough,
+        if (overline) TextDecoration.overline,
+      ]);
     }
 
     return TextStyle(

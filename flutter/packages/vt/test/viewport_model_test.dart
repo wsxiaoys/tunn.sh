@@ -313,8 +313,9 @@ void main() {
     final viewport = VtViewport(terminal: terminal, state: state);
     try {
       // Plain + SGR 1 (bold), 3 (italic), 4 (underline), 7 (inverse),
-      // 2 (faint), 9 (strikethrough), 8 (invisible), and combined bold+underline
-      // with TrueColor underline colour (SGR 58:2::255:80:40).
+      // 2 (faint), 9 (strikethrough), 8 (invisible), 53 (overline), and
+      // combined bold+underline with TrueColor underline colour
+      // (SGR 58:2::255:80:40).
       terminal.write(
         _bytes(
           'P'
@@ -325,6 +326,7 @@ void main() {
           '\x1b[2mF\x1b[0m'
           '\x1b[9mS\x1b[0m'
           '\x1b[8mH\x1b[0m'
+          '\x1b[53mO\x1b[0m'
           '\x1b[1;4;58:2::255:80:40mC\x1b[0m',
         ),
       );
@@ -336,7 +338,7 @@ void main() {
       final colors = state.colors;
       for (final r in state.allRows) {
         if (r.viewportY == 0) {
-          for (var x = 0; x < 9; x++) {
+          for (var x = 0; x < 10; x++) {
             engineStyles.add(r.styleAt(x));
           }
           break;
@@ -352,6 +354,7 @@ void main() {
         'SGR 2 (faint)',
         'SGR 9 (strikethrough)',
         'SGR 8 (invisible)',
+        'SGR 53 (overline)',
         'SGR 1;4;58:2::255:80:40 (combined)',
       ];
       for (var x = 0; x < labels.length; x++) {
@@ -366,6 +369,7 @@ void main() {
         expect(attr.inverse, eng.inverse);
         expect(attr.invisible, eng.invisible);
         expect(attr.strikethrough, eng.strikethrough);
+        expect(attr.overline, eng.overline);
         expect(attr.underline, eng.underline);
         final expectedUl = colors.resolve(eng.underlineColor);
         expect(
@@ -387,8 +391,10 @@ void main() {
       expect(row0.attributes[5], const VtCellAttributes(faint: true));
       expect(row0.attributes[6], const VtCellAttributes(strikethrough: true));
       expect(row0.attributes[7], const VtCellAttributes(invisible: true));
+      expect(engineStyles[8].overline, isTrue);
+      expect(row0.attributes[8].overline, engineStyles[8].overline);
       expect(
-        row0.attributes[8],
+        row0.attributes[9],
         const VtCellAttributes(
           bold: true,
           underline: UnderlineStyle.single,

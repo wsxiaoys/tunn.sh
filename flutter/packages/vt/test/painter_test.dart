@@ -650,6 +650,11 @@ void main() {
           _rawTextStyle(color: fg, decoration: TextDecoration.lineThrough),
         ),
         (
+          'overline-only',
+          () => style.toTextStyle(color: fg, overline: true),
+          _rawTextStyle(color: fg, decoration: TextDecoration.overline),
+        ),
+        (
           'underline+strikethrough',
           () => style.toTextStyle(
             color: fg,
@@ -661,6 +666,53 @@ void main() {
             decoration: TextDecoration.combine(const [
               TextDecoration.underline,
               TextDecoration.lineThrough,
+            ]),
+          ),
+        ),
+        (
+          'underline+overline',
+          () => style.toTextStyle(
+            color: fg,
+            underline: true,
+            overline: true,
+          ),
+          _rawTextStyle(
+            color: fg,
+            decoration: TextDecoration.combine(const [
+              TextDecoration.underline,
+              TextDecoration.overline,
+            ]),
+          ),
+        ),
+        (
+          'strikethrough+overline',
+          () => style.toTextStyle(
+            color: fg,
+            strikethrough: true,
+            overline: true,
+          ),
+          _rawTextStyle(
+            color: fg,
+            decoration: TextDecoration.combine(const [
+              TextDecoration.lineThrough,
+              TextDecoration.overline,
+            ]),
+          ),
+        ),
+        (
+          'underline+strikethrough+overline',
+          () => style.toTextStyle(
+            color: fg,
+            underline: true,
+            strikethrough: true,
+            overline: true,
+          ),
+          _rawTextStyle(
+            color: fg,
+            decoration: TextDecoration.combine(const [
+              TextDecoration.underline,
+              TextDecoration.lineThrough,
+              TextDecoration.overline,
             ]),
           ),
         ),
@@ -1144,6 +1196,148 @@ void main() {
         imageLayer.dispose();
         painter.dispose();
       }
+    },
+  );
+
+  test(
+    'paints multiple Kitty placements in the same ImageLayer in ascending z order',
+    () async {
+      final rgba1x1 = Uint8List.fromList([0xFF, 0x80, 0x40, 0xFF]);
+      final imageLayer = TerminalImageLayer(
+        pixelResolver: (_) => VtImagePixels(
+          bytes: rgba1x1,
+          width: 1,
+          height: 1,
+          format: KittyImageFormat.rgba,
+        ),
+      );
+      final painter = TerminalPainter(
+        theme: _kTheme,
+        textStyle: _kStyle,
+        imageLayer: imageLayer,
+      );
+      try {
+        final cellW = painter.cellSize.width;
+        final cellH = painter.cellSize.height;
+        final row = _makeRow(
+          viewportY: 0,
+          cells: const ['X'],
+          widths: const [CellWidth.narrow],
+        );
+
+        // Two placements in the SAME ImageLayer (aboveText), deliberately
+        // supplied with higher z first so paint order must sort by z ascending.
+        const highZ = VtImagePlacement(
+          protocol: ImageProtocol.kitty,
+          imageId: 20,
+          imageGeneration: 1,
+          layer: ImageLayer.aboveText,
+          z: 10,
+          viewportCol: 0,
+          viewportRow: 0,
+          gridCols: 1,
+          gridRows: 1,
+          cellOffsetX: 10,
+          cellOffsetY: 0,
+          pixelWidth: 4,
+          pixelHeight: 4,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 1,
+          sourceHeight: 1,
+        );
+        const lowZ = VtImagePlacement(
+          protocol: ImageProtocol.kitty,
+          imageId: 21,
+          imageGeneration: 1,
+          layer: ImageLayer.aboveText,
+          z: 2,
+          viewportCol: 0,
+          viewportRow: 0,
+          gridCols: 1,
+          gridRows: 1,
+          cellOffsetX: 2,
+          cellOffsetY: 0,
+          pixelWidth: 4,
+          pixelHeight: 4,
+          sourceX: 0,
+          sourceY: 0,
+          sourceWidth: 1,
+          sourceHeight: 1,
+        );
+
+        final frame = VtFrame(
+          cols: 1,
+          rows: 1,
+          widthPx: cellW,
+          heightPx: cellH,
+          viewportRows: [row],
+          cursor: null,
+          defaultForeground: _kTheme.foreground,
+          defaultBackground: _kTheme.background,
+          dirty: RenderDirtyState.full,
+          dirtyRowIndices: const [0],
+          imagePlacements: const [highZ, lowZ],
+          imagePlacementsGeneration: 1,
+        );
+
+        await imageLayer.prime(frame);
+        expect(imageLayer.cachedImageCount, 2);
+
+        final recorder = PictureRecorder();
+        final canvas = _RecordingCanvas(Canvas(recorder));
+        expect(painter.paint(canvas, frame), isTrue);
+
+        expect(canvas.drawnImageRects.length, 2);
+        // lowZ (z=2, offset x=2) must be painted before highZ (z=10, offset x=10).
+        expect(
+          canvas.drawnImageRects.map((entry) => entry.$3.left).toList(),
+          [2.0, 10.0],
+        );
+        final imageDraws = canvas.drawOrder
+            .where((entry) => entry.startsWith('image:'))
+            .toList();
+        expect(imageDraws, ['image:2,0', 'image:10,0']);
+
+        final picture = recorder.endRecording();
+        picture.dispose();
+      } finally {
+        imageLayer.dispose();
+        painter.dispose();
+      }
+    },
+  );
+
+  test(
+    'TerminalStyle.fromTextStyle handles empty fontFamilyFallback without throwing and prefers non-empty fallback over default',
+    () {
+      final defaultFamily = const TerminalStyle().fontFamily;
+
+      // Empty fallback list with null fontFamily must not throw StateError.
+      final fromEmpty = TerminalStyle.fromTextStyle(
+        const TextStyle(fontFamilyFallback: <String>[]),
+      );
+      expect(fromEmpty.fontFamily, defaultFamily);
+      expect(fromEmpty.fontFamilyFallback, isEmpty);
+
+      // Non-empty fallback list with null fontFamily still wins over default.
+      final fromFallback = TerminalStyle.fromTextStyle(
+        const TextStyle(fontFamilyFallback: <String>['CustomMono', 'Menlo']),
+      );
+      expect(fromFallback.fontFamily, 'CustomMono');
+      expect(fromFallback.fontFamilyFallback, const <String>[
+        'CustomMono',
+        'Menlo',
+      ]);
+
+      // Explicit fontFamily wins over fallback.
+      final fromExplicit = TerminalStyle.fromTextStyle(
+        const TextStyle(
+          fontFamily: 'ExplicitMono',
+          fontFamilyFallback: <String>['CustomMono'],
+        ),
+      );
+      expect(fromExplicit.fontFamily, 'ExplicitMono');
     },
   );
 }

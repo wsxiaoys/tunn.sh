@@ -432,6 +432,7 @@ class TerminalPainter {
         italic: attributes.italic,
         underline: hasUnderline,
         strikethrough: attributes.strikethrough,
+        overline: attributes.overline,
         decorationColor: hasUnderline ? attributes.underlineColor : null,
       );
       paragraph = _paragraphCache.performAndCacheLayout(

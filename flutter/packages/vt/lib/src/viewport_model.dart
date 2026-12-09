@@ -20,6 +20,7 @@ class VtCellAttributes {
     this.inverse = false,
     this.invisible = false,
     this.strikethrough = false,
+    this.overline = false,
     this.underline = UnderlineStyle.none,
     this.underlineColor,
   });
@@ -45,6 +46,9 @@ class VtCellAttributes {
   /// Struck-through text (SGR 9).
   final bool strikethrough;
 
+  /// Overlined text (SGR 53).
+  final bool overline;
+
   /// Underline style (SGR 4 / 4:n); [UnderlineStyle.none] when not underlined.
   final UnderlineStyle underline;
 
@@ -64,6 +68,7 @@ class VtCellAttributes {
         other.inverse == inverse &&
         other.invisible == invisible &&
         other.strikethrough == strikethrough &&
+        other.overline == overline &&
         other.underline == underline &&
         other.underlineColor == underlineColor;
   }
@@ -76,6 +81,7 @@ class VtCellAttributes {
     inverse,
     invisible,
     strikethrough,
+    overline,
     underline,
     underlineColor,
   );
@@ -90,6 +96,7 @@ class VtCellAttributes {
       if (inverse) 'inverse',
       if (invisible) 'invisible',
       if (strikethrough) 'strikethrough',
+      if (overline) 'overline',
       if (underline != UnderlineStyle.none) 'underline: ${underline.name}',
       if (underlineColor != null) 'underlineColor: $underlineColor',
     ];
@@ -492,6 +499,7 @@ class VtViewport {
             style.inverse ||
             style.invisible ||
             style.strikethrough ||
+            style.overline ||
             style.underline != UnderlineStyle.none ||
             ulRgb != null) {
           attributes[x] = VtCellAttributes(
@@ -501,6 +509,7 @@ class VtViewport {
             inverse: style.inverse,
             invisible: style.invisible,
             strikethrough: style.strikethrough,
+            overline: style.overline,
             underline: style.underline,
             underlineColor: ulRgb != null ? _rgbToColor(ulRgb) : null,
           );
