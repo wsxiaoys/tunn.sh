@@ -33,16 +33,6 @@ final class TerminalOverlayReconnectingBanner extends TerminalOverlayState {
   const TerminalOverlayReconnectingBanner();
 }
 
-/// Live terminal with a non-destructive top banner while `tunn.ctrl:0` is
-/// degraded and retrying (shell/TUI remains intact underneath).
-final class TerminalOverlayCtrlDegradedBanner extends TerminalOverlayState {
-  const TerminalOverlayCtrlDegradedBanner({
-    required this.usingSnapshotTabs,
-  });
-
-  final bool usingSnapshotTabs;
-}
-
 /// Full-bleed scrim covering the terminal while switching/opening a target tab.
 final class TerminalOverlaySwitching extends TerminalOverlayState {
   const TerminalOverlaySwitching({
@@ -82,9 +72,7 @@ final class TerminalOverlayDisconnected extends TerminalOverlayState {
 ///    `connecting` into one causal overlay instead of stacking a second
 ///    banner).
 /// 3. Non-destructive `linkReconnecting` banner when the live shell is visible.
-/// 4. Non-destructive `showCtrlDegradedNotice` banner when `tunn.ctrl:0` is
-///    degraded and retrying while the live shell stays visible underneath.
-/// 5. Live terminal.
+/// 4. Live terminal.
 TerminalOverlayState resolveTerminalOverlayState(
   TerminalSessionController session,
 ) {
@@ -116,12 +104,6 @@ TerminalOverlayState resolveTerminalOverlayState(
 
   if (session.linkReconnecting) {
     return const TerminalOverlayReconnectingBanner();
-  }
-
-  if (session.showCtrlDegradedNotice) {
-    return TerminalOverlayCtrlDegradedBanner(
-      usingSnapshotTabs: session.isUsingSnapshotTabs,
-    );
   }
 
   return const TerminalOverlayLive();
