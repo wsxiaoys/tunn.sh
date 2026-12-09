@@ -327,12 +327,12 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 	if first == nil {
 		return
 	}
-	// If this race was already aborted without a winner, refuse to claim
-	// run.chosen or publish a carryover winner. A later race uses its own
-	// raceRun, so this track can never disturb it.
+	// If this race was already aborted without a winner, or superseded by a
+	// later race (e.g. after a session reconnect), refuse to claim run.chosen
+	// or publish a carryover winner onto the session-long carry channel.
 	run.mu.Lock()
 	cur := run.chosen.Load()
-	if run.aborted && cur == nil {
+	if r.curRun.Load() != run || (run.aborted && cur == nil) {
 		run.mu.Unlock()
 		_ = first.rw.Close()
 		return

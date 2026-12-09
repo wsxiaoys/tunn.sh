@@ -670,18 +670,19 @@ func TestRelayFirstPerRaceCounterAndSeqIsolation(t *testing.T) {
 
 // TestDirectTrackAbortedOrLANWinnerClosesCarryover verifies that directTrack
 // closes its settled direct-wan winner rather than claiming run.chosen or
-// queuing onto carry when the race was aborted without a winner or already won
-// by a direct LAN path (or when ctx ended).
+// queuing onto carry when the race was aborted without a winner, already won
+// by a direct LAN path, superseded by a later race after a relay win, or when
+// ctx ended.
 func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		prep func(run *raceRun, cancel context.CancelFunc)
+		prep func(r *runner, run *raceRun, cancel context.CancelFunc)
 	}{
 		{
 			name: "aborted_without_winner",
-			prep: func(run *raceRun, _ context.CancelFunc) {
+			prep: func(_ *runner, run *raceRun, _ context.CancelFunc) {
 				run.mu.Lock()
 				run.aborted = true
 				run.mu.Unlock()
@@ -689,15 +690,25 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 		},
 		{
 			name: "lan_winner_does_not_drain_carry",
-			prep: func(run *raceRun, _ context.CancelFunc) {
+			prep: func(_ *runner, run *raceRun, _ context.CancelFunc) {
 				run.chosen.Store(&winner{kind: "direct"})
 			},
 		},
 		{
 			name: "ended_ctx_after_relay_win",
-			prep: func(run *raceRun, cancel context.CancelFunc) {
+			prep: func(_ *runner, run *raceRun, cancel context.CancelFunc) {
 				run.chosen.Store(&winner{kind: "relay"})
 				cancel()
+			},
+		},
+		{
+			name: "relay_won_then_later_race",
+			prep: func(r *runner, run *raceRun, _ context.CancelFunc) {
+				run.mu.Lock()
+				run.chosen.Store(&winner{kind: "relay"})
+				run.aborted = true
+				run.mu.Unlock()
+				_ = r.newRace()
 			},
 		},
 	} {
@@ -748,7 +759,7 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 				t.Fatal("directTrack never dialed candidate")
 			}
 
-			tc.prep(run, cancel)
+			tc.prep(r, run, cancel)
 			close(releaseDial)
 
 			select {

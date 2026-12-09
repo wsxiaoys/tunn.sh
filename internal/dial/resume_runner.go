@@ -86,6 +86,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	}
 	r.token = newToken()
 	r.earlyW = nil
+	r.curRun.Store(nil)
 	p, err := r.learn(ctx)
 	if err != nil {
 		// A failed re-punch (a transient relay outage, or the caller having been
