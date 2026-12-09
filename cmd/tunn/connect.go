@@ -35,6 +35,7 @@ func runConnect(args []string, stderr io.Writer) int {
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
+	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -45,7 +46,7 @@ func runConnect(args []string, stderr io.Writer) int {
 		}
 	})
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
 
 	// Step 1: ask which command a plain `ssh <node>.tunn` login should run.
 	if !shellSet && cfg.Shell == "" {
@@ -171,11 +172,12 @@ func runDaemon(args []string, stderr io.Writer) int {
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
 	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
+	mdnsFlag := fs.Bool("mdns", env.Bool("TUNN_MDNS", true), "advertise and discover LAN peers over mDNS")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
 
-	cfg := nodeConfig(*relay, *shell, !*peerRelay)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay, !*mdnsFlag)
 
 	// Refresh the managed ssh block on every service start when enabled in prefs.
 	if p, _ := prefs.Load(cfg.DataDir); p.SSHConfig {
@@ -210,7 +212,7 @@ func runDaemon(args []string, stderr io.Writer) int {
 // nodeConfig builds the node.Config shared by `connect` (install) and `daemon`
 // (foreground loop): the server, the ssh command and the cache/state/data dirs
 // from the environment, and the login-shell command.
-func nodeConfig(relay, shell string, noRelay bool) node.Config {
+func nodeConfig(relay, shell string, noRelay, noMDNS bool) node.Config {
 	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
@@ -223,6 +225,7 @@ func nodeConfig(relay, shell string, noRelay bool) node.Config {
 		DataDir:  env.DataDir(),
 		Shell:    strings.TrimSpace(shell),
 		NoRelay:  noRelay,
+		NoMDNS:   noMDNS,
 		Log:      os.Stderr,
 	}
 }

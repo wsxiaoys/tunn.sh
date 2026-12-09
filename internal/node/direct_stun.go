@@ -20,7 +20,7 @@ import (
 // ignored, so the node never answers a scanner or a stale peer.
 func (d *directLink) handleProbe(b []byte, addr net.Addr) {
 	tok := proto.PunchToken(b)
-	if len(tok) == 0 || len(b) > punchProbeMax || (!d.tokens.valid(tok) && !d.relays.valid(tok)) {
+	if len(tok) == 0 || len(b) > punchProbeMax || (!d.tokens.valid(tok) && !d.relays.valid(tok) && !d.validLANToken(tok, addr)) {
 		return
 	}
 	d.signalPunch(tok)
@@ -172,6 +172,7 @@ func (d *directLink) networkChanged(ctx context.Context) {
 		d.refreshStun(ctx, false)
 	}
 	d.publish()
+	d.refreshMDNS()
 	d.refreshStatus()
 }
 

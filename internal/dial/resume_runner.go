@@ -102,6 +102,9 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	} else {
 		r.lastPeer = p
 	}
+	if p.token != "" {
+		r.token = p.token
+	}
 	if p.hostPub != nil {
 		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
 	}
