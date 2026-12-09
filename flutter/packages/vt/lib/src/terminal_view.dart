@@ -476,12 +476,16 @@ class VtTerminalViewState extends State<VtTerminalView> {
       _stickToBottom = true;
       _longPressActive = false;
       _longPressLocalPosition = null;
-      _resetHandleDrag();
+      _resetHandleDrag(notify: false);
       _selectionToolbarTimer?.cancel();
-      _hideSelectionToolbar();
-      if (_selectionHandlesController.isShowing) {
-        _selectionHandlesController.hide();
-      }
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _hideSelectionToolbar();
+        if (_selectionHandlesController.isShowing) {
+          _selectionHandlesController.hide();
+        }
+        _bumpSelectionRevision();
+      });
       _selectionGesture.dispose();
       _selectionGesture = SelectionGesture(
         widget.terminal,
@@ -1217,13 +1221,15 @@ class VtTerminalViewState extends State<VtTerminalView> {
     }
   }
 
-  void _resetHandleDrag() {
+  void _resetHandleDrag({bool notify = true}) {
     _draggingHandle = false;
     _magnifierFocalPoint = null;
     _handleDragPosition = null;
     _handleDragOffset = Offset.zero;
     _stopAutoScroll();
-    _bumpSelectionRevision();
+    if (notify) {
+      _bumpSelectionRevision();
+    }
   }
 
   /// Clamps a global point vertically into the terminal viewport, so the drag

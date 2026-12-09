@@ -706,5 +706,48 @@ void main() {
         expect(raw.end.y, targetRow);
       },
     );
+
+    testWidgets(
+      'swapping terminals while selection handles are showing does not throw',
+      (tester) async {
+        final env = await pumpTerminal(tester);
+        final viewFinder = find.byType(VtTerminalView);
+        final state = tester.state<VtTerminalViewState>(viewFinder);
+        final cell = state.cellSize;
+        final targetViewportRow = state.scrollbar.length - 4;
+
+        state.selectWord(
+          Offset(cell.width * 2.0, (targetViewportRow + 0.5) * cell.height),
+        );
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(startHandle, findsOneWidget);
+        expect(toolbar, findsOneWidget);
+
+        final replacement = VtTerminal(cols: 80, rows: 24)
+          ..scrollbackMaxBytes = null
+          ..scrollbackMaxLines = 10000;
+        addTearDown(replacement.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Align(
+                child: SizedBox(
+                  width: 360,
+                  height: 480,
+                  child: VtTerminalView(replacement, repaint: env.repaint),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(tester.takeException(), isNull);
+        expect(startHandle, findsNothing);
+        expect(endHandle, findsNothing);
+        expect(toolbar, findsNothing);
+      },
+    );
   });
 }
