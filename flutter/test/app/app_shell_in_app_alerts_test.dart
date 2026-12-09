@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tunn_app/app/app_shell.dart';
@@ -18,6 +19,7 @@ import 'package:tunn_app/features/room/presentation/room_controller.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:tunn_app/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:tunn_app/features/terminal/domain/term_state.dart';
+import 'package:tunn_app/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_page.dart';
 import 'package:tunn_app/features/terminal/presentation/terminal_workspace_controller.dart';
 
@@ -1479,6 +1481,109 @@ void main() {
       expect(persisted, hasLength(1));
       expect(persisted.single.tab, 'pane-banner');
       expect(persisted.single.status, InboxItemStatus.read);
+    },
+  );
+
+  testWidgets(
+    'tapping a blocked in-app alert banner while TerminalPage is focused in Direct mode unfocuses the terminal and shows the blocked keypad',
+    (tester) async {
+      final client = FakeRoomClient(info: _buildRoom());
+      final controller = RoomController(
+        InMemoryRoomRepository(paired: true),
+        client,
+      );
+      final wsSession = ControllableAuxSession(
+        state: const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'main',
+              active: true,
+              status: AgentStatus(state: AgentState.working),
+            ),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'refactor',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Allow edit?',
+              ),
+            ),
+          ],
+        ),
+      );
+      final repo = _PerNodeTerminalRepo({'workstation-a': wsSession});
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+      final lock = await unlockedLock();
+
+      await mountShell(
+        tester,
+        roomController: controller,
+        workspaceController: workspace,
+        terminalRepository: repo,
+        lockController: lock,
+      );
+
+      // Open workstation-a from Room tab -> TerminalPage opens on pane-1.
+      await tester.tap(find.byKey(const ValueKey('nav-tab-room')));
+      await settle(tester);
+      await tester.tap(find.text('workstation-a'));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+
+      // Switch to Direct keyboard mode and focus the terminal (keyboard up).
+      await tester.tap(find.byTooltip('Hide input line'));
+      await settle(tester);
+      final terminalFocusNode = tester
+          .widget<TerminalView>(find.byType(TerminalView))
+          .focusNode!;
+      void syncKeyboardInsets() {
+        tester.view.viewInsets = terminalFocusNode.hasFocus
+            ? const FakeViewPadding(bottom: 300)
+            : FakeViewPadding.zero;
+      }
+
+      terminalFocusNode.addListener(syncKeyboardInsets);
+      addTearDown(() {
+        terminalFocusNode.removeListener(syncKeyboardInsets);
+        tester.view.resetViewInsets();
+      });
+
+      terminalFocusNode.requestFocus();
+      await settle(tester);
+      expect(terminalFocusNode.hasFocus, isTrue);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+
+      // Deliver a blocked/permission alert for pane-2 and tap the banner.
+      controller.applyWatchedRoom(
+        _buildRoom(
+          workstationAgents: const [
+            RoomAgent(
+              tab: 'pane-2',
+              title: 'refactor',
+              app: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+                msg: 'Allow edit?',
+              ),
+              since: '2026-12-06T09:02:00Z',
+            ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(find.byKey(const ValueKey('in-app-alert-card')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('in-app-alert-card')));
+      await settle(tester);
+
+      expect(workspace.activeSession?.activeTab?.id, 'pane-2');
+      expect(terminalFocusNode.hasFocus, isFalse);
+      expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
     },
   );
 }

@@ -110,6 +110,7 @@ class _TerminalPageState extends State<TerminalPage>
   // bar to the 2-row quick-reply keypad.
   bool _allowInputLineWhileBlocked = false;
   String? _blockedScopeKey;
+  bool _wasActiveTabBlocked = false;
   // Last (nodeId, cwd) recorded into recent folders, so 3s state polls don't
   // redundantly re-run persistence.
   String? _lastRecordedFolderKey;
@@ -129,6 +130,8 @@ class _TerminalPageState extends State<TerminalPage>
     unawaited(WakelockPlus.enable());
     _focusNode.addListener(_handleFocusNodeChanged);
     widget.workspace.addListener(_handleWorkspaceChanged);
+    _wasActiveTabBlocked =
+        widget.workspace.activeSession?.isActiveTabBlocked ?? false;
     _draftBinder.initialize(widget.workspace.activeSession);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -142,7 +145,13 @@ class _TerminalPageState extends State<TerminalPage>
       if (active != null && _takePendingSnapToBottom(active)) {
         _snapTerminalToBottom();
       }
-      _focusTerminalIfDirect();
+      final blocked = active?.isActiveTabBlocked ?? false;
+      _wasActiveTabBlocked = blocked;
+      if (blocked) {
+        _dismissKeyboard();
+      } else {
+        _focusTerminalIfDirect();
+      }
     });
   }
 
@@ -220,6 +229,7 @@ class _TerminalPageState extends State<TerminalPage>
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
     if (active == null) {
+      _wasActiveTabBlocked = false;
       _draftBinder.clearActiveScope();
       return;
     }
@@ -252,6 +262,22 @@ class _TerminalPageState extends State<TerminalPage>
       _tapResolutionGeneration += 1;
     }
     final snapRequested = _takePendingSnapToBottom(active);
+    final shouldDismissForBlocked =
+        blocked &&
+        (!_wasActiveTabBlocked ||
+            scopeChanged ||
+            active != _focusedSession ||
+            snapRequested);
+    _wasActiveTabBlocked = blocked;
+    if (shouldDismissForBlocked) {
+      _dismissKeyboard();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            (widget.workspace.activeSession?.isActiveTabBlocked ?? false)) {
+          _dismissKeyboard();
+        }
+      });
+    }
     if (scopeChanged || snapRequested) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _snapTerminalToBottom();
