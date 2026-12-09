@@ -399,6 +399,10 @@ type runner struct {
 	// can offer them to the node / R for bidirectional punch spray.
 	srflx  *proto.Candidate
 	srflx6 *proto.Candidate
+	// noHairpin is true when natCache reported natCacheHairpin for this
+	// network, meaning same-public-IPv4 WAN punches cannot loop back through
+	// the NAT and should be skipped.
+	noHairpin atomic.Bool
 }
 
 // directFlags is the flags byte this caller writes in a direct-link hello:

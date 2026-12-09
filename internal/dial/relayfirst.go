@@ -104,7 +104,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 	lan := lanHostCandidates(p.cands)
 	lanLocal := hasLocalLan(netiface.List(), lan)
 	wanDirect := wanDirectCandidates(p.cands)
-	wanPunch := wanPunchCandidates(p.cands)
+	wanPunch := filterHairpinCandidates(wanPunchCandidates(p.cands), r.srflx, r.noHairpin.Load())
 	wanUsable := p.wan && len(wanPunch) > 0
 	wantWan := wanUsable || len(wanDirect) > 0
 

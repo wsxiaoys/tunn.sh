@@ -33,6 +33,14 @@ const Version = 1
 // `tunn` client can share it.
 const RegionHeader = "X-Edge-Region"
 
+// Captive-portal probe headers exchanged on GET /generate_204: the client sends
+// a random nonce in PortalChallengeHeader and the edge echoes it back in
+// PortalResponseHeader so a spoofing middlebox returning a bare 204 is caught.
+const (
+	PortalChallengeHeader = "X-Tunn-Challenge"
+	PortalResponseHeader  = "X-Tunn-Response"
+)
+
 // Message types.
 const (
 	TypeHello   = "hello"   // node → server, first message
