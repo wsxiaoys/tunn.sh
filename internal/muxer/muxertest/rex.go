@@ -107,10 +107,10 @@ type FakeRexServer struct {
 	clients      map[string]*fakeRexClient
 	ticketBlocks map[[16]byte]string
 	calls        []FakeRexCall
-	rpcHook     func(clientID, method string, payload map[string]any) (handled bool, res any, rpcErr any)
-	dataHandler func(conn *websocket.Conn)
-	newBlockIDs []string
-	newBlockIdx int
+	rpcHook      func(clientID, method string, payload map[string]any) (handled bool, res any, rpcErr any)
+	dataHandler  func(conn *websocket.Conn)
+	newBlockIDs  []string
+	newBlockIdx  int
 }
 
 // NewFakeRexServer starts a FakeRexServer on a short temp Unix socket and

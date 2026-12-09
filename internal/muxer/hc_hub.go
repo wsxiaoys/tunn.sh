@@ -7,54 +7,26 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
 
-var (
-	hcHubsMu sync.Mutex
-	hcHubs   = map[string]*hcHub{}
-)
+var hcHubs = newHubRegistry(func(h *hcHub) { h.close() })
 
 // hcHubFor returns the shared persistent framed hub for sockPath, creating it
 // lazily on first use.
 func hcHubFor(sockPath string) *hcHub {
-	hcHubsMu.Lock()
-	defer hcHubsMu.Unlock()
-	if h, ok := hcHubs[sockPath]; ok {
-		return h
-	}
-	h := newHCHub(sockPath)
-	hcHubs[sockPath] = h
-	return h
+	return hcHubs.forKey(sockPath, newHCHub)
 }
 
 // closeHCHub closes and removes the cached hub for sockPath (used in tests).
 func closeHCHub(sockPath string) {
-	hcHubsMu.Lock()
-	h, ok := hcHubs[sockPath]
-	if ok {
-		delete(hcHubs, sockPath)
-	}
-	hcHubsMu.Unlock()
-	if ok {
-		h.close()
-	}
+	hcHubs.closeKey(sockPath)
 }
 
 // resetHCHubs closes and clears every cached hcHub (used in tests).
 func resetHCHubs() {
-	hcHubsMu.Lock()
-	hubs := make([]*hcHub, 0, len(hcHubs))
-	for k, h := range hcHubs {
-		hubs = append(hubs, h)
-		delete(hcHubs, k)
-	}
-	hcHubsMu.Unlock()
-	for _, h := range hubs {
-		h.close()
-	}
+	hcHubs.reset()
 }
 
 // hcStatus is one OSC 7501 status record from herdr-core's Terminal API.
@@ -304,15 +276,11 @@ type hcNotification struct {
 // `events.subscribe` notifications and recovering cleanly on `missed` or drop.
 type hcHub struct {
 	sockPath string
+	hubConnSlot[hcHubConn]
 
-	connectMu sync.Mutex
-
-	mu     sync.Mutex
-	conn   *hcHubConn
-	synced bool
-	seq    uint64
-	order  []string
-	terms  map[string]*hcTerminal
+	seq   uint64
+	order []string
+	terms map[string]*hcTerminal
 }
 
 type hcHubConn struct {
@@ -337,17 +305,10 @@ func newHCHub(sockPath string) *hcHub {
 }
 
 func (h *hcHub) close() {
-	h.connectMu.Lock()
-	defer h.connectMu.Unlock()
-	h.mu.Lock()
-	hc := h.conn
-	h.conn = nil
-	h.synced = false
-	h.mu.Unlock()
-	if hc != nil {
+	h.closeConn(func(hc *hcHubConn) {
 		_ = hc.client.Close()
 		<-hc.done
-	}
+	})
 }
 
 func (hc *hcHubConn) enqueueNotification(method string, params json.RawMessage) {
@@ -412,86 +373,53 @@ func (hc *hcHubConn) run() {
 			cancel()
 		},
 		func() {
-			hc.hub.mu.Lock()
-			if hc.hub.conn == hc {
-				hc.hub.conn = nil
-				hc.hub.synced = false
-			}
-			hc.hub.mu.Unlock()
+			hc.hub.clear(hc)
 		},
 	)
 }
 
 func (h *hcHub) ensureConnected(ctx context.Context) (*hcHubConn, error) {
-	h.mu.Lock()
-	hc := h.conn
-	synced := h.synced
-	h.mu.Unlock()
-	if hc != nil && synced {
-		select {
-		case <-hc.client.Done():
-		default:
+	return h.ensure(
+		func(hc *hcHubConn) <-chan struct{} { return hc.client.Done() },
+		func() (*hcHubConn, error) {
+			hc := &hcHubConn{
+				hub:          h,
+				creditCh:     make(chan struct{}, 1),
+				hubEventLoop: newHubEventLoop[hcNotification](),
+			}
+			client, err := hcConnect(ctx, h.sockPath, hc.enqueueNotification)
+			if err != nil {
+				return nil, err
+			}
+			hc.client = client
+
+			raw, err := client.Call(ctx, "events.subscribe", map[string]any{})
+			if err != nil {
+				_ = client.Close()
+				return nil, err
+			}
+			var sub struct {
+				Channel   *uint32      `json:"channel"`
+				Seq       uint64       `json:"seq"`
+				Terminals []hcTerminal `json:"terminals"`
+			}
+			if err := json.Unmarshal(raw, &sub); err != nil {
+				_ = client.Close()
+				return nil, fmt.Errorf("hc: decode events.subscribe: %w", err)
+			}
+
+			h.replaceSnapshot(sub.Seq, sub.Terminals)
+
+			if sub.Channel != nil && *sub.Channel > 0 {
+				hc.eventChan = *sub.Channel
+				client.RegisterChannel(*sub.Channel, hcChannelHandler{
+					onFrame: hc.handleEventChannelFrame,
+				})
+			}
 			return hc, nil
-		}
-	}
-
-	h.connectMu.Lock()
-	defer h.connectMu.Unlock()
-
-	h.mu.Lock()
-	hc = h.conn
-	synced = h.synced
-	h.mu.Unlock()
-	if hc != nil && synced {
-		select {
-		case <-hc.client.Done():
-		default:
-			return hc, nil
-		}
-	}
-
-	hc = &hcHubConn{
-		hub:          h,
-		creditCh:     make(chan struct{}, 1),
-		hubEventLoop: newHubEventLoop[hcNotification](),
-	}
-	client, err := hcConnect(ctx, h.sockPath, hc.enqueueNotification)
-	if err != nil {
-		return nil, err
-	}
-	hc.client = client
-
-	raw, err := client.Call(ctx, "events.subscribe", map[string]any{})
-	if err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-	var sub struct {
-		Channel   *uint32      `json:"channel"`
-		Seq       uint64       `json:"seq"`
-		Terminals []hcTerminal `json:"terminals"`
-	}
-	if err := json.Unmarshal(raw, &sub); err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("hc: decode events.subscribe: %w", err)
-	}
-
-	h.replaceSnapshot(sub.Seq, sub.Terminals)
-
-	if sub.Channel != nil && *sub.Channel > 0 {
-		hc.eventChan = *sub.Channel
-		client.RegisterChannel(*sub.Channel, hcChannelHandler{
-			onFrame: hc.handleEventChannelFrame,
-		})
-	}
-
-	h.mu.Lock()
-	h.conn = hc
-	h.synced = true
-	h.mu.Unlock()
-
-	go hc.run()
-	return hc, nil
+		},
+		func(hc *hcHubConn) { go hc.run() },
+	)
 }
 
 func (h *hcHub) fullRefresh(ctx context.Context, client *hcConn) error {

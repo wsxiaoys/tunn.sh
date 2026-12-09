@@ -158,11 +158,11 @@ func TestCleanScreenSnippetEmptyAndPureBorders(t *testing.T) {
 
 func TestHerdrCaptureScreen(t *testing.T) {
 	cases := []struct {
-		name      string
-		readOut   string
-		wantText  string
-		unitID    string
-		wantPane  string
+		name     string
+		readOut  string
+		wantText string
+		unitID   string
+		wantPane string
 	}{
 		{
 			name:     "json_result_read_text",

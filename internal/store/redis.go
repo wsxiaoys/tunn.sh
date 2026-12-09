@@ -8,13 +8,11 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
-	"slices"
 	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
-	"tunn.sh/internal/naming"
 	"tunn.sh/internal/redisretry"
 )
 
@@ -392,6 +390,39 @@ func (s *Redis) Room(id string) (Room, bool, error) {
 // errRoomIDTaken asks CreateRoom to pick another random id.
 var errRoomIDTaken = errors.New("room id taken")
 
+// writeRoom runs a room mutation in the Redis store: under WATCH on watch, it
+// loads roomID, resolves lookupKey's owner in the key index, lets fn change the
+// room, and commits the room and fn's delta in one MULTI/EXEC (which advances
+// the revision and publishes room.changed). lookupKey is "" for operations that
+// do not touch the key index. A changed:false delta commits nothing.
+func (s *Redis) writeRoom(ctx context.Context, roomID, lookupKey string, fn func(r *Room, keyOwner string) (Member, roomDelta, error), watch ...string) (Member, error) {
+	var m Member
+	err := s.txn(ctx, func(tx *redis.Tx) error {
+		r, err := getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		keyOwner := ""
+		if lookupKey != "" {
+			if keyOwner, err = keyRoom(ctx, tx, lookupKey); err != nil {
+				return err
+			}
+		}
+		var delta roomDelta
+		if m, delta, err = fn(r, keyOwner); err != nil {
+			return err
+		}
+		if !delta.changed {
+			return nil
+		}
+		return s.commitRoom(ctx, tx, r, delta.claim, delta.release, delta.dropPush)
+	}, watch...)
+	if err != nil {
+		return Member{}, err
+	}
+	return m, nil
+}
+
 // CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Redis) CreateRoom(keyLine string) (Room, error) {
@@ -399,12 +430,12 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 	if err != nil {
 		return Room{}, err
 	}
-	name := DeriveName(KeyComment(keyLine), key, false)
+	comment := KeyComment(keyLine)
 	ctx, cancel := redisCtx()
 	defer cancel()
 	for {
 		id := randomRoomID()
-		var r *Room
+		var r Room
 		err := s.txn(ctx, func(tx *redis.Tx) error {
 			if owner, err := keyRoom(ctx, tx, key); err != nil {
 				return err
@@ -416,11 +447,8 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 			} else if n > 0 {
 				return errRoomIDTaken
 			}
-			now := time.Now().UTC()
-			r = &Room{ID: id, Created: now, Members: []Member{{
-				Name: name, Key: key, Access: Access{Kind: KindSSH}, Added: now,
-			}}}
-			return s.commitRoom(ctx, tx, r, []string{key}, nil, nil)
+			r = newRoom(id, key, comment, time.Now().UTC())
+			return s.commitRoom(ctx, tx, &r, []string{key}, nil, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
 		if errors.Is(err, errRoomIDTaken) {
 			continue
@@ -428,168 +456,61 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 		if err != nil {
 			return Room{}, err
 		}
-		return *r, nil
+		return r, nil
 	}
 }
 
 // AddMember authorizes a new key in room. An empty name is derived from the
 // key comment (§1.4) when the key is added and then stays fixed.
 func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
-	key, err := NormalizeKey(keyLine)
+	in, err := prepareAddMember(keyLine, name, a)
 	if err != nil {
 		return Member{}, err
-	}
-	auto := name == ""
-	if !auto && !naming.ValidName(name) {
-		return Member{}, ErrBadName
-	}
-	a, ok := a.valid()
-	if !ok {
-		return Member{}, ErrNoAccess
 	}
 	ctx, cancel := redisCtx()
 	defer cancel()
-	var m Member
-	err = s.txn(ctx, func(tx *redis.Tx) error {
-		r, err := getRoom(ctx, tx, roomID)
-		if err != nil {
-			return err
-		}
-		if owner, err := keyRoom(ctx, tx, key); err != nil {
-			return err
-		} else if owner != "" {
-			return ErrKeyTaken
-		}
-		n := name
-		if auto {
-			n = uniqueName(*r, DeriveName(KeyComment(keyLine), key, a.Node), "")
-		} else if _, taken := r.Member(n); taken {
-			return ErrNameTaken
-		}
-		m = Member{Name: n, Key: key, Access: a, Added: time.Now().UTC()}
-		r.Members = append(r.Members, m)
-		return s.commitRoom(ctx, tx, r, []string{key}, nil, nil)
-	}, redisRoomKey(roomID), redisKeyKey(key))
-	if err != nil {
-		return Member{}, err
-	}
-	return m, nil
+	return s.writeRoom(ctx, roomID, in.key, func(r *Room, keyOwner string) (Member, roomDelta, error) {
+		return r.addMember(in, keyOwner, time.Now().UTC())
+	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
 // AddDevice authorizes a paired app's key as an app device, named after
 // label (e.g. "chrome-macos"), made unique in the room. A key that is already
 // an app of this room is returned as is.
 func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
-	key, err := NormalizeKey(keyLine)
+	in, err := prepareAddDevice(keyLine, label)
 	if err != nil {
 		return Member{}, err
-	}
-	base := naming.NormalizeName(label)
-	if base == "" {
-		base = "app"
 	}
 	ctx, cancel := redisCtx()
 	defer cancel()
-	var m Member
-	err = s.txn(ctx, func(tx *redis.Tx) error {
-		r, err := getRoom(ctx, tx, roomID)
-		if err != nil {
-			return err
-		}
-		if owner, err := keyRoom(ctx, tx, key); err != nil {
-			return err
-		} else if owner != "" {
-			if old, ok := r.MemberByKey(key); ok && owner == roomID && old.Kind == KindApp {
-				m = old
-				return nil
-			}
-			return ErrKeyTaken
-		}
-		m = Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Kind: KindApp}, Added: time.Now().UTC()}
-		r.Members = append(r.Members, m)
-		return s.commitRoom(ctx, tx, r, []string{key}, nil, nil)
-	}, redisRoomKey(roomID), redisKeyKey(key))
-	if err != nil {
-		return Member{}, err
-	}
-	return m, nil
+	return s.writeRoom(ctx, roomID, in.key, func(r *Room, keyOwner string) (Member, roomDelta, error) {
+		return r.addDevice(in, keyOwner, time.Now().UTC())
+	}, redisRoomKey(roomID), redisKeyKey(in.key))
 }
 
 // UpdateMember renames a member and sets its access. A member that is neither
 // a node nor a device is refused (use RemoveMember); the room must keep at
 // least one device. A changed name is no longer automatic.
 func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
-	if !naming.ValidName(newName) {
-		return Member{}, ErrBadName
-	}
-	a, ok := a.valid()
-	if !ok {
-		return Member{}, ErrNoAccess
-	}
-	ctx, cancel := redisCtx()
-	defer cancel()
-	var m Member
-	err := s.txn(ctx, func(tx *redis.Tx) error {
-		r, err := getRoom(ctx, tx, roomID)
-		if err != nil {
-			return err
-		}
-		idx, devices := -1, 0
-		for i, m := range r.Members {
-			if m.Name == name {
-				idx = i
-			} else if m.Name == newName {
-				return ErrNameTaken
-			}
-			if m.Kind != "" {
-				devices++
-			}
-		}
-		if idx < 0 {
-			return ErrNoMember
-		}
-		old := r.Members[idx]
-		if old.Kind != "" && a.Kind == "" && devices == 1 {
-			return ErrLastDevice
-		}
-		m = old
-		if newName != old.Name {
-			m.Name = newName
-		}
-		m.Access = a
-		r.Members[idx] = m
-		return s.commitRoom(ctx, tx, r, nil, nil, appPushFP(old, m.Kind == KindApp))
-	}, redisRoomKey(roomID))
+	in, err := prepareUpdateMember(newName, a)
 	if err != nil {
 		return Member{}, err
 	}
-	return m, nil
+	ctx, cancel := redisCtx()
+	defer cancel()
+	return s.writeRoom(ctx, roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
+		return r.updateMember(name, in)
+	}, redisRoomKey(roomID))
 }
 
 // SetNote sets the free-text note of the member called name ("" clears it).
 func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
-	note = NormalizeNote(note)
 	ctx, cancel := redisCtx()
 	defer cancel()
-	var m Member
-	err := s.txn(ctx, func(tx *redis.Tx) error {
-		r, err := getRoom(ctx, tx, roomID)
-		if err != nil {
-			return err
-		}
-		idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Name == name })
-		if idx < 0 {
-			return ErrNoMember
-		}
-		m = r.Members[idx]
-		m.Note = note
-		r.Members[idx] = m
-		return s.commitRoom(ctx, tx, r, nil, nil, nil)
+	return s.writeRoom(ctx, roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
+		return r.setNote(name, note)
 	}, redisRoomKey(roomID))
-	if err != nil {
-		return Member{}, err
-	}
-	return m, nil
 }
 
 // RemoveMember revokes the member called name. The last device cannot be
@@ -597,35 +518,9 @@ func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
 func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	var m Member
-	err := s.txn(ctx, func(tx *redis.Tx) error {
-		r, err := getRoom(ctx, tx, roomID)
-		if err != nil {
-			return err
-		}
-		idx, devices := -1, 0
-		for i, m := range r.Members {
-			if m.Name == name {
-				idx = i
-			}
-			if m.Kind != "" {
-				devices++
-			}
-		}
-		if idx < 0 {
-			return ErrNoMember
-		}
-		m = r.Members[idx]
-		if m.Kind != "" && devices == 1 {
-			return ErrLastDevice
-		}
-		r.Members = slices.Delete(r.Members, idx, idx+1)
-		return s.commitRoom(ctx, tx, r, nil, []string{m.Key}, appPushFP(m, false))
+	return s.writeRoom(ctx, roomID, "", func(r *Room, _ string) (Member, roomDelta, error) {
+		return r.removeMember(name)
 	}, redisRoomKey(roomID))
-	if err != nil {
-		return Member{}, err
-	}
-	return m, nil
 }
 
 // CloseRoom deletes a room and frees all of its keys; the closed room is
@@ -633,33 +528,33 @@ func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 func (s *Redis) CloseRoom(roomID string) (Room, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	var r *Room
+	var closed Room
 	err := s.txn(ctx, func(tx *redis.Tx) error {
-		var err error
-		r, err = getRoom(ctx, tx, roomID)
+		r, err := getRoom(ctx, tx, roomID)
 		if err != nil {
 			return err
 		}
-		r.Rev++
+		var delta roomDelta
+		closed, delta = r.close()
 		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			p.Del(ctx, redisRoomKey(roomID))
-			for _, m := range r.Members {
-				p.Del(ctx, redisKeyKey(m.Key))
-				delPushKeys(ctx, p, appPushFP(m, false))
+			for _, k := range delta.release {
+				p.Del(ctx, redisKeyKey(k))
 			}
+			delPushKeys(ctx, p, delta.dropPush)
 			p.HDel(ctx, redisRoomsKey, roomID)
-			s.publishRoomChanged(ctx, p, roomID, r.Rev, true)
+			s.publishRoomChanged(ctx, p, roomID, closed.Rev, true)
 			return nil
 		})
 		if err == nil && s.committed != nil {
-			s.committed(*r, true)
+			s.committed(closed, true)
 		}
 		return err
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Room{}, err
 	}
-	return *r, nil
+	return closed, nil
 }
 
 // PutPushEndpoint stores a paired app's push endpoint under tunn:push:<fp>

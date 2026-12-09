@@ -36,6 +36,9 @@ class InboxCoordinator extends ChangeNotifier {
 
   StreamSubscription<PushAlertDismissEvent>? _dismissSub;
   List<InboxEntry> _entries = const <InboxEntry>[];
+  RoomInfo? _cachedProjectionRoom;
+  List<InboxEntry>? _cachedProjectionEntries;
+  InboxProjection? _cachedProjection;
   String? _loadedForRoom;
   String? _loadingForRoom;
   String? _pendingTabReadsRoom;
@@ -74,14 +77,28 @@ class InboxCoordinator extends ChangeNotifier {
   /// Current per-room Inbox entries.
   List<InboxEntry> get entries => _entries;
 
-  /// Projects [entries] against [room].
-  InboxProjection project(RoomInfo room) => projectInbox(room, _entries);
+  /// Projects [entries] against [room], memoized by the `(room, entries)`
+  /// snapshot pair so nav badge reads and [InboxPage] builds share a single
+  /// computation until either changes.
+  InboxProjection project(RoomInfo room) {
+    final cached = _cachedProjection;
+    if (cached != null &&
+        identical(_cachedProjectionRoom, room) &&
+        identical(_cachedProjectionEntries, _entries)) {
+      return cached;
+    }
+    final projection = projectInbox(room, _entries);
+    _cachedProjectionRoom = room;
+    _cachedProjectionEntries = _entries;
+    _cachedProjection = projection;
+    return projection;
+  }
 
   /// Current Inbox nav badge count for the active room.
   int get badgeCount {
     final room = _roomController.room;
     if (room == null) return 0;
-    return projectInbox(room, _entries).badgeCount;
+    return project(room).badgeCount;
   }
 
   void update({
@@ -108,7 +125,7 @@ class InboxCoordinator extends ChangeNotifier {
       _clock = clock;
     }
     if (repoChanged) {
-      _entries = const <InboxEntry>[];
+      _setEntries(const <InboxEntry>[]);
       _loadedForRoom = null;
       _loadingForRoom = null;
       _drainAgain = false;
@@ -123,7 +140,7 @@ class InboxCoordinator extends ChangeNotifier {
     if (_disposed) return;
     if (_roomController.status == RoomStatus.needsSetup) {
       final hadEntries = _entries.isNotEmpty;
-      _entries = const <InboxEntry>[];
+      _setEntries(const <InboxEntry>[]);
       _loadedForRoom = null;
       _loadingForRoom = null;
       _drainAgain = false;
@@ -153,7 +170,7 @@ class InboxCoordinator extends ChangeNotifier {
           (_loadingForRoom != null && _loadingForRoom != roomId);
       if (switchingRooms) {
         final hadEntries = _entries.isNotEmpty;
-        _entries = const <InboxEntry>[];
+        _setEntries(const <InboxEntry>[]);
         _loadedForRoom = null;
         _loadingForRoom = null;
         _drainAgain = false;
@@ -166,41 +183,13 @@ class InboxCoordinator extends ChangeNotifier {
       }
       final repo = _repository;
       if (repo == null) {
-        _loadedForRoom = roomId;
-        _loadingForRoom = null;
-        final now = _clock();
-        final existingIds = <String>{for (final entry in _entries) entry.id};
-        var next = _canReconcileLiveRoom
-            ? reconcileInboxWithRoom(_entries, room, now: now)
-            : applyInboxHousekeeping(_entries, now: now);
-        final newlyHydratedIds = <String>{
-          for (final entry in next)
-            if (!existingIds.contains(entry.id)) entry.id,
-        };
-        next = _applyPendingTabReads(
-          next,
+        _completeHydration(
           roomId: roomId,
-          now: now,
-          unconditionalIds: newlyHydratedIds,
+          room: room,
+          base: _entries,
+          baseline: _entries,
+          alwaysNotify: false,
         );
-        next = _applyPendingDismissedAlertIds(
-          next,
-          roomId: roomId,
-          now: now,
-        );
-        if (_pushController == null && _pendingTabReadsRoom == roomId) {
-          _clearPendingTabReads();
-        }
-        if (_pushController == null &&
-            _pendingDismissedAlertsRoom == roomId) {
-          _clearPendingDismissedAlertIds();
-        }
-        next = _autoReadViewedTabEntries(next, room: room, now: now);
-        if (!_sameEntries(next, _entries)) {
-          _entries = next;
-          notifyListeners();
-        }
-        unawaited(drainDeliveredAlerts());
         return;
       }
       if (_loadingForRoom == roomId) return;
@@ -232,21 +221,38 @@ class InboxCoordinator extends ChangeNotifier {
       }
       return;
     }
-    _loadingForRoom = null;
-    _loadedForRoom = roomId;
-    final loadedIds = <String>{for (final entry in loaded) entry.id};
     final mergedById = <String, InboxEntry>{
       for (final entry in loaded) entry.id: entry,
       for (final entry in _entries) entry.id: entry,
     };
+    _completeHydration(
+      roomId: roomId,
+      room: currentRoom,
+      base: mergedById.values.toList(),
+      baseline: loaded,
+      alwaysNotify: true,
+      saveRepo: repo,
+    );
+  }
+
+  void _completeHydration({
+    required String roomId,
+    required RoomInfo room,
+    required List<InboxEntry> base,
+    required List<InboxEntry> baseline,
+    required bool alwaysNotify,
+    InboxRepository? saveRepo,
+  }) {
+    _loadingForRoom = null;
+    _loadedForRoom = roomId;
     final now = _clock();
-    final base = mergedById.values.toList();
+    final baselineIds = <String>{for (final entry in baseline) entry.id};
     var next = _canReconcileLiveRoom
-        ? reconcileInboxWithRoom(base, currentRoom, now: now)
+        ? reconcileInboxWithRoom(base, room, now: now)
         : applyInboxHousekeeping(base, now: now);
     final newlyHydratedIds = <String>{
       for (final entry in next)
-        if (!loadedIds.contains(entry.id)) entry.id,
+        if (!baselineIds.contains(entry.id)) entry.id,
     };
     next = _applyPendingTabReads(
       next,
@@ -265,11 +271,14 @@ class InboxCoordinator extends ChangeNotifier {
     if (_pushController == null && _pendingDismissedAlertsRoom == roomId) {
       _clearPendingDismissedAlertIds();
     }
-    next = _autoReadViewedTabEntries(next, room: currentRoom, now: now);
-    _entries = next;
-    notifyListeners();
-    if (!_sameEntries(next, loaded)) {
-      _enqueueSave(repo, roomId, next);
+    next = _autoReadViewedTabEntries(next, room: room, now: now);
+    final changedFromBaseline = !_sameEntries(next, baseline);
+    if (alwaysNotify || changedFromBaseline) {
+      _setEntries(next);
+      notifyListeners();
+    }
+    if (saveRepo != null && changedFromBaseline) {
+      _enqueueSave(saveRepo, roomId, next);
     }
     unawaited(drainDeliveredAlerts());
   }
@@ -506,7 +515,7 @@ class InboxCoordinator extends ChangeNotifier {
     if (_disposed) return;
     final room = _roomController.room;
     if (room == null || room.room.isEmpty) return;
-    final projection = projectInbox(room, _entries);
+    final projection = project(room);
     final liveBlockedIds = <String>{
       for (final item in projection.unreadItems)
         if (item.isLiveBlocked) item.entry.id,
@@ -692,8 +701,19 @@ class InboxCoordinator extends ChangeNotifier {
     _pendingDismissedAlerts.clear();
   }
 
-  void _apply(String roomId, List<InboxEntry> next) {
+  void _setEntries(List<InboxEntry> next) {
     _entries = next;
+    _invalidateProjectionCache();
+  }
+
+  void _invalidateProjectionCache() {
+    _cachedProjectionRoom = null;
+    _cachedProjectionEntries = null;
+    _cachedProjection = null;
+  }
+
+  void _apply(String roomId, List<InboxEntry> next) {
+    _setEntries(next);
     notifyListeners();
     final repo = _repository;
     if (repo != null) {
@@ -721,6 +741,7 @@ class InboxCoordinator extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _drainAgain = false;
+    _invalidateProjectionCache();
     unawaited(_dismissSub?.cancel());
     _dismissSub = null;
     super.dispose();

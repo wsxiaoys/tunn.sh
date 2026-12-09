@@ -102,13 +102,13 @@ type Dialer interface {
 
 // Config configures one SOCKS5 proxy.
 type Config struct {
-	Relay        string              // relay ssh host (or host:port): "tunn.sh"
-	User         string              // ssh user for the relay and the nodes' inner sshd ("" => "tunn")
-	Signer       ssh.Signer          // the app's key
+	Relay           string              // relay ssh host (or host:port): "tunn.sh"
+	User            string              // ssh user for the relay and the nodes' inner sshd ("" => "tunn")
+	Signer          ssh.Signer          // the app's key
 	RelayHostKey    ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
 	RelayHostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
 	Nodes           []NodeEntry         // the room's nodes
-	Log          io.Writer           // diagnostics; nil discards
+	Log             io.Writer           // diagnostics; nil discards
 
 	// Dialer overrides how a node's inner sshd is reached. Nil selects the
 	// production dialer (the in-process `tunn dial` engine); see Dialer.

@@ -15,49 +15,22 @@ const (
 	rexTerminalFlavor  = "com.superlogical.terminal.shell"
 )
 
-var (
-	rexHubsMu sync.Mutex
-	rexHubs   = map[string]*rexHub{}
-)
+var rexHubs = newHubRegistry(func(h *rexHub) { h.close() })
 
 // rexHubFor returns the shared persistent /api/control hub for sockPath,
 // creating it lazily on first use.
 func rexHubFor(sockPath string) *rexHub {
-	rexHubsMu.Lock()
-	defer rexHubsMu.Unlock()
-	if h, ok := rexHubs[sockPath]; ok {
-		return h
-	}
-	h := newRexHub(sockPath)
-	rexHubs[sockPath] = h
-	return h
+	return rexHubs.forKey(sockPath, newRexHub)
 }
 
 // closeRexHub closes and removes the cached hub for sockPath (used in tests).
 func closeRexHub(sockPath string) {
-	rexHubsMu.Lock()
-	h, ok := rexHubs[sockPath]
-	if ok {
-		delete(rexHubs, sockPath)
-	}
-	rexHubsMu.Unlock()
-	if ok {
-		h.close()
-	}
+	rexHubs.closeKey(sockPath)
 }
 
 // resetRexHubs closes and clears every cached rexHub.
 func resetRexHubs() {
-	rexHubsMu.Lock()
-	hubs := make([]*rexHub, 0, len(rexHubs))
-	for k, h := range rexHubs {
-		hubs = append(hubs, h)
-		delete(rexHubs, k)
-	}
-	rexHubsMu.Unlock()
-	for _, h := range hubs {
-		h.close()
-	}
+	rexHubs.reset()
 }
 
 type rexHubSession struct {
@@ -100,12 +73,8 @@ type rexHubBlock struct {
 // overflow.
 type rexHub struct {
 	sockPath string
+	hubConnSlot[rexHubConn]
 
-	connectMu sync.Mutex
-
-	mu         sync.Mutex
-	conn       *rexHubConn
-	synced     bool
 	sessions   []string
 	sessionMap map[string]*rexHubSession
 	blocks     map[string]*rexHubBlock
@@ -126,17 +95,10 @@ func newRexHub(sockPath string) *rexHub {
 }
 
 func (h *rexHub) close() {
-	h.connectMu.Lock()
-	defer h.connectMu.Unlock()
-	h.mu.Lock()
-	hc := h.conn
-	h.conn = nil
-	h.synced = false
-	h.mu.Unlock()
-	if hc != nil {
+	h.closeConn(func(hc *rexHubConn) {
 		_ = hc.ctrl.Close()
 		<-hc.done
-	}
+	})
 }
 
 func (hc *rexHubConn) enqueueEvent(ev rexControlEvent) {
@@ -155,12 +117,7 @@ func (hc *rexHubConn) run() {
 			cancel()
 		},
 		func() {
-			hc.hub.mu.Lock()
-			if hc.hub.conn == hc {
-				hc.hub.conn = nil
-				hc.hub.synced = false
-			}
-			hc.hub.mu.Unlock()
+			hc.hub.clear(hc)
 		},
 	)
 }
@@ -375,70 +332,42 @@ func parseRexPwd(raw string) string {
 }
 
 func (h *rexHub) ensureConnected(ctx context.Context) (*rexHubConn, error) {
-	h.mu.Lock()
-	hc := h.conn
-	synced := h.synced
-	h.mu.Unlock()
-	if hc != nil && synced {
-		select {
-		case <-hc.ctrl.Done():
-		default:
+	return h.ensure(
+		func(hc *rexHubConn) <-chan struct{} { return hc.ctrl.Done() },
+		func() (*rexHubConn, error) {
+			hc := &rexHubConn{
+				hub:          h,
+				hubEventLoop: newHubEventLoop[rexControlEvent](),
+			}
+			ctrl, err := rexConnectControlWithEvents(ctx, h.sockPath, hc.enqueueEvent)
+			if err != nil {
+				return nil, err
+			}
+			hc.ctrl = ctrl
+
+			raw, err := ctrl.Call(ctx, "session.attach_all", map[string]any{
+				"event_scope": "all",
+			})
+			if err != nil {
+				_ = ctrl.Close()
+				return nil, err
+			}
+			var attachResp struct {
+				Sessions []rexSessionRow `json:"sessions"`
+			}
+			if err := json.Unmarshal(raw, &attachResp); err != nil {
+				_ = ctrl.Close()
+				return nil, fmt.Errorf("rex: decode session.attach_all: %w", err)
+			}
+
+			if err := h.fullRefreshWithSessions(ctx, ctrl, attachResp.Sessions); err != nil {
+				_ = ctrl.Close()
+				return nil, err
+			}
 			return hc, nil
-		}
-	}
-
-	h.connectMu.Lock()
-	defer h.connectMu.Unlock()
-
-	h.mu.Lock()
-	hc = h.conn
-	synced = h.synced
-	h.mu.Unlock()
-	if hc != nil && synced {
-		select {
-		case <-hc.ctrl.Done():
-		default:
-			return hc, nil
-		}
-	}
-
-	hc = &rexHubConn{
-		hub:          h,
-		hubEventLoop: newHubEventLoop[rexControlEvent](),
-	}
-	ctrl, err := rexConnectControlWithEvents(ctx, h.sockPath, hc.enqueueEvent)
-	if err != nil {
-		return nil, err
-	}
-	hc.ctrl = ctrl
-
-	raw, err := ctrl.Call(ctx, "session.attach_all", map[string]any{
-		"event_scope": "all",
-	})
-	if err != nil {
-		_ = ctrl.Close()
-		return nil, err
-	}
-	var attachResp struct {
-		Sessions []rexSessionRow `json:"sessions"`
-	}
-	if err := json.Unmarshal(raw, &attachResp); err != nil {
-		_ = ctrl.Close()
-		return nil, fmt.Errorf("rex: decode session.attach_all: %w", err)
-	}
-
-	if err := h.fullRefreshWithSessions(ctx, ctrl, attachResp.Sessions); err != nil {
-		_ = ctrl.Close()
-		return nil, err
-	}
-
-	h.mu.Lock()
-	h.conn = hc
-	h.synced = true
-	h.mu.Unlock()
-
-	go hc.run()
-	return hc, nil
+		},
+		func(hc *rexHubConn) { go hc.run() },
+	)
 }
 
 func (h *rexHub) fullRefresh(ctx context.Context, ctrl *rexControl) error {

@@ -252,4 +252,3 @@ func TestHandshakePropagatesFallbackToUpgrade(t *testing.T) {
 		t.Fatalf("ProxyCommand = %q; want _ssh443 and wss://tunn.sh:443", pc)
 	}
 }
-

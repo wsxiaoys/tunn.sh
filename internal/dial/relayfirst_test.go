@@ -161,7 +161,7 @@ func TestRelayFirstCarryover(t *testing.T) {
 			UpgradeDelay:       60 * time.Second,
 			CarryoverTimeout:   5 * time.Second,
 			CarryoverSwapDelay: -1,
-			OnRoute:          func(rt Route) { routes <- rt },
+			OnRoute:            func(rt Route) { routes <- rt },
 			learnPeer: func(context.Context) (peer, error) {
 				learns.Add(1)
 				return peer{
@@ -487,9 +487,9 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 			UpgradeDelay:       60 * time.Second,
 			CarryoverTimeout:   5 * time.Second,
 			CarryoverSwapDelay: -1,
-			OnRoute:          func(rt Route) { routes <- rt },
-			RelayTransport:   tr,
-			newSocket:        func() (net.PacketConn, error) { return callerEP, nil },
+			OnRoute:            func(rt Route) { routes <- rt },
+			RelayTransport:     tr,
+			newSocket:          func() (net.PacketConn, error) { return callerEP, nil },
 		})
 	}()
 
@@ -574,8 +574,8 @@ func TestRelayFirstRaceCancelAbortsDetachedRelay(t *testing.T) {
 }
 
 // TestRelayFirstPerRaceCounterAndSeqIsolation verifies that a delayed goroutine
-// from an earlier relayFirstRace finishing after resetRace() does not close
-// the new race's counter prematurely or claim r.chosen with a stale winner.
+// from an earlier relayFirstRace finishing after a new race starts does not
+// close the new race's counter prematurely or claim its chosen winner.
 func TestRelayFirstPerRaceCounterAndSeqIsolation(t *testing.T) {
 	t.Setenv("TUNN_PEER_RELAY", "0")
 
@@ -624,8 +624,6 @@ func TestRelayFirstPerRaceCounterAndSeqIsolation(t *testing.T) {
 		t.Fatal("race 1 did not exit on cancel")
 	}
 
-	r.resetRace()
-
 	type rfRes struct {
 		w   *winner
 		err error
@@ -671,35 +669,46 @@ func TestRelayFirstPerRaceCounterAndSeqIsolation(t *testing.T) {
 }
 
 // TestDirectTrackAbortedOrLANWinnerClosesCarryover verifies that directTrack
-// closes its settled direct-wan winner rather than claiming r.chosen or queuing
-// onto carry when the race was aborted without a winner or already won by a
-// direct LAN path (or when ctx ended).
+// closes its settled direct-wan winner rather than claiming run.chosen or
+// queuing onto carry when the race was aborted without a winner, already won
+// by a direct LAN path, superseded by a later race after a relay win, or when
+// ctx ended.
 func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
-		prep func(r *runner, cancel context.CancelFunc)
+		prep func(r *runner, run *raceRun, cancel context.CancelFunc)
 	}{
 		{
 			name: "aborted_without_winner",
-			prep: func(r *runner, _ context.CancelFunc) {
-				r.mu.Lock()
-				r.aborted = true
-				r.mu.Unlock()
+			prep: func(_ *runner, run *raceRun, _ context.CancelFunc) {
+				run.mu.Lock()
+				run.aborted = true
+				run.mu.Unlock()
 			},
 		},
 		{
 			name: "lan_winner_does_not_drain_carry",
-			prep: func(r *runner, _ context.CancelFunc) {
-				r.chosen.Store(&winner{kind: "direct"})
+			prep: func(_ *runner, run *raceRun, _ context.CancelFunc) {
+				run.chosen.Store(&winner{kind: "direct"})
 			},
 		},
 		{
 			name: "ended_ctx_after_relay_win",
-			prep: func(r *runner, cancel context.CancelFunc) {
-				r.chosen.Store(&winner{kind: "relay"})
+			prep: func(_ *runner, run *raceRun, cancel context.CancelFunc) {
+				run.chosen.Store(&winner{kind: "relay"})
 				cancel()
+			},
+		},
+		{
+			name: "relay_won_then_later_race",
+			prep: func(r *runner, run *raceRun, _ context.CancelFunc) {
+				run.mu.Lock()
+				run.chosen.Store(&winner{kind: "relay"})
+				run.aborted = true
+				run.mu.Unlock()
+				_ = r.newRace()
 			},
 		},
 	} {
@@ -709,6 +718,7 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 			pub := key.Public().(ed25519.PublicKey)
 			sim := startSimV3(t, key, "tok-dt", true, 0, 5*time.Second, echoBackend, nil)
 			r := newProbeRunner(t, 0)
+			run := r.newRace()
 
 			dialReady := make(chan *quic.Conn, 1)
 			releaseDial := make(chan struct{})
@@ -735,7 +745,7 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 					[]proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: sim.port}},
 					"tok-dt",
 					pinTLSDirect(pub, "tok-dt", 0),
-					r.raceSeq.Load(),
+					run,
 					ch,
 					carry,
 					nil,
@@ -749,7 +759,7 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 				t.Fatal("directTrack never dialed candidate")
 			}
 
-			tc.prep(r, cancel)
+			tc.prep(r, run, cancel)
 			close(releaseDial)
 
 			select {
@@ -768,8 +778,8 @@ func TestDirectTrackAbortedOrLANWinnerClosesCarryover(t *testing.T) {
 			if len(carry) != 0 {
 				t.Fatalf("carry unexpectedly received %d winner(s)", len(carry))
 			}
-			if tc.name == "aborted_without_winner" && r.chosen.Load() != nil {
-				t.Fatalf("aborted race claimed r.chosen = %+v, want nil", r.chosen.Load())
+			if tc.name == "aborted_without_winner" && run.chosen.Load() != nil {
+				t.Fatalf("aborted race claimed run.chosen = %+v, want nil", run.chosen.Load())
 			}
 		})
 	}

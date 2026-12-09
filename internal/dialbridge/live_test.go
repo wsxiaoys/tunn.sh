@@ -20,7 +20,7 @@ type sessionConn struct {
 	pw   *io.PipeWriter
 }
 
-func (c *sessionConn) Read(b []byte) (int, error)       { return c.pr.Read(b) }
+func (c *sessionConn) Read(b []byte) (int, error) { return c.pr.Read(b) }
 func (c *sessionConn) Write(b []byte) (int, error) {
 	if err := c.sess.Write(b); err != nil {
 		return 0, err

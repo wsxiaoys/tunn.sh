@@ -74,11 +74,11 @@ func NewClient(dial DialFunc, cfg Config) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		cfg:    cfg,
-		sid:    id,
-		secret: secret,
-		s:      newSession(id, secret, cfg, roleClient),
-		dial:   dial,
+		cfg:       cfg,
+		sid:       id,
+		secret:    secret,
+		s:         newSession(id, secret, cfg, roleClient),
+		dial:      dial,
 		ready:     make(chan struct{}),
 		swapCh:    make(chan *swapConn, 1),
 		wakeRetry: make(chan struct{}, 1),
