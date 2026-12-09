@@ -123,11 +123,12 @@ func newCacheRunner(t *testing.T, cachePath, primary, secondary string) *runner 
 	}
 	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary, NATCachePath: cachePath}, pc: pc}
+	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary, NATCachePath: cachePath}}
+	r.pc = pc
 	r.tr = &quic.Transport{Conn: pc}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx, r.tr, r.stunCh)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh, &r.waiter)
 	t.Cleanup(func() {
 		cancel()
 		close(closed)
@@ -509,7 +510,7 @@ func newDefaultCacheRunner(t *testing.T, cacheDir string) *runner {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
-	return &runner{cfg: Config{CacheDir: cacheDir}, pc: pc}
+	return &runner{cfg: Config{CacheDir: cacheDir}, udpTransport: udpTransport{pc: pc}}
 }
 
 // The default nat.json location is the shared client cache directory —

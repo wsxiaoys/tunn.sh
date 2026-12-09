@@ -10,132 +10,36 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/diag"
-	"tunn.sh/internal/netiface"
-	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
 
-// Connect plumbing for `tunn ping`: the shared UDP socket and its STUN
-// client view, the relay-authenticated punch signaling, and the candidate
-// race/dial primitives every route builds on.
-// ── socket / STUN ────────────────────────────────────────────────────────────
-
-func (p *pinger) bind() (net.PacketConn, error) {
-	if p.cfg.newSocket != nil {
-		return p.cfg.newSocket()
-	}
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
-	if err != nil {
-		return nil, err
-	}
-	netwin.TuneUDPBuffers(pc)
-	return pc, nil
-}
-
-// readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC,
-// forwarding STUN replies to the STUN client view. A punch probe is the node's
-// direct-path proof: it wakes the watcher registered for that token (so a route
-// can dial without waiting for the relay's PunchResp) and, for a Ping, answers
-// with a Pong so the node stops spraying early. An unregistered token is ignored
-// (a scanner or a stale peer must not draw a reply).
-func (p *pinger) readNonQUIC(ctx context.Context) {
-	buf := make([]byte, 65535)
-	for {
-		n, addr, err := p.tr.ReadNonQUICPacket(ctx, buf)
-		if err != nil {
-			return
-		}
-		b := buf[:n]
-		if proto.IsPunchProbe(b) {
-			tok := proto.PunchToken(b)
-			if tok == "" || !p.waiter.signalPunch(tok, addr) {
-				continue
-			}
-			if proto.PunchKind(b) == proto.PunchKindPing {
-				_, _ = p.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
-			}
-			continue
-		}
-		if !stun.IsPacket(b) {
-			continue
-		}
-		cb := make([]byte, n)
-		copy(cb, b)
-		select {
-		case p.stunCh <- stun.Datagram{Data: cb, Addr: addr}:
-		default:
-		}
-	}
-}
-
-func (p *pinger) hasPublicIPv6() bool {
-	if p.cfg.hasPublicV6 != nil {
-		return p.cfg.hasPublicV6()
-	}
-	return netiface.HasPublicIPv6(netiface.List())
-}
+// Connect plumbing for `tunn ping`: STUN NAT classification, relay-authenticated
+// punch signaling, and the candidate race/dial primitives every route builds on.
+// ── STUN ─────────────────────────────────────────────────────────────────────
 
 // gatherNAT classifies the caller's IPv4 NAT and, when usable mappings are
 // learned, returns its IPv4 and IPv6 srflx candidates. A disabled or failing
 // STUN returns a best-effort class and no srflx (the LAN route is unaffected).
 func (p *pinger) gatherNAT(ctx context.Context) (string, *proto.Candidate, *proto.Candidate) {
-	primary := p.stunServer(p.cfg.StunPrimary, "TUNN_STUN")
+	primary := p.stunServer(p.cfg.Relay, p.cfg.StunPrimary, "TUNN_STUN")
 	if disabledStun(primary) {
 		return stun.NATDisabled, nil, nil
 	}
-	secondary := p.stunServer(p.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
-	v4p, v4s, v6s, err := stun.ResolveDual(primary, secondary, p.hasPublicIPv6())
+	secondary := p.stunServer(p.cfg.Relay, p.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
+	dual, srflx, srflx6, err := p.detectSTUNDual(ctx, primary, secondary, stunGatherTimeout, v6StunGrace)
 	if err != nil {
-		return stun.NATUnknown, nil, nil
-	}
-	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
-	defer cancel()
-	dual, err := stun.DetectNATDual(sctx, p.stunPC, v4p, v4s, v6s, v6StunGrace)
-	if err != nil {
+		if errors.Is(err, errStunResolve) {
+			return stun.NATUnknown, nil, nil
+		}
 		return stun.NATStunTimeout, nil, nil
-	}
-	var srflx *proto.Candidate
-	if dual.V4.Mapped.IsValid() && dual.V4.Class != stun.NATSymmetric {
-		srflx = &proto.Candidate{Type: "srflx", Host: dual.V4.Mapped.Addr().String(), Port: int(dual.V4.Mapped.Port())}
 	}
 	class := dual.V4.Class
 	if class == "" {
 		class = stun.NATUnknown
 	}
-	return class, srflx, v6Candidate(dual.V6)
-}
-
-// stunServer resolves one STUN server: the explicit value, else the environment
-// variable env, else the derived default — a relay-host default for the primary,
-// a public fallback for the secondary. It delegates to internal/stun so the ping
-// shares the node's and `tunn dial`'s derivation.
-func (p *pinger) stunServer(explicit, env string) string {
-	host, _ := splitRelay(p.cfg.Relay)
-	return stun.Server(explicit, env, host)
-}
-
-// callerCandidates is the set the caller offers the node and the relay: its
-// srflx mappings (IPv4 and IPv6, when known) and its host addresses, all on
-// the shared socket's port, deduplicated by (Host, Port).
-func (p *pinger) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
-	port := 0
-	if ua, ok := p.pc.LocalAddr().(*net.UDPAddr); ok {
-		port = ua.Port
-	}
-	var out []proto.Candidate
-	if srflx != nil {
-		out = append(out, *srflx)
-	}
-	if p.srflx6 != nil {
-		out = append(out, *p.srflx6)
-	}
-	for _, a := range netiface.List() {
-		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
-	}
-	return dedupeCandidates(out)
+	return class, srflx, srflx6
 }
 
 // punched is one punch exchange's result: the node's candidates, the one-time
@@ -162,7 +66,7 @@ func (p *pinger) punchWithToken(ctx context.Context, tok string, srflx *proto.Ca
 		return punched{}, err
 	}
 	defer pch.Close()
-	resp, err := pch.Exchange(proto.PunchReq{Token: tok, Candidates: p.callerCandidates(srflx)})
+	resp, err := pch.Exchange(proto.PunchReq{Token: tok, Candidates: p.callerCandidates(srflx, p.srflx6)})
 	if err != nil {
 		return punched{}, err
 	}
@@ -248,7 +152,7 @@ type raceResult struct {
 // leaks a connection. errUnsupported from any candidate is surfaced as-is: a
 // peer that rejects DirectFlagDiag rejects it on every candidate.
 func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liveDiag, string, error) {
-	if p.tr == nil {
+	if p.quicTransport() == nil {
 		return nil, "", errors.New("no direct transport")
 	}
 	if len(targets) == 0 {
@@ -294,19 +198,6 @@ func drainRaces(ch <-chan raceResult, n int) {
 	}
 }
 
-// dialQUIC opens one QUIC connection to a direction candidate. When allow0RTT
-// is true AND tlsx carries a client session cache (see directTLS) it uses
-// DialEarly so a cached ticket resumes in 0-RTT; unverified candidates (such as
-// LAN host addresses in routeLAN) pass allow0RTT=false so an unreachable IP
-// cannot falsely "connect" before any server packet arrives. Plain Dial still
-// mints and saves the session ticket via ClientSessionCache on success.
-func (p *pinger) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config, allow0RTT bool) (*quic.Conn, error) {
-	if allow0RTT && tlsx.ClientSessionCache != nil {
-		return p.tr.DialEarly(ctx, addr, tlsx, qc)
-	}
-	return p.tr.Dial(ctx, addr, tlsx, qc)
-}
-
 // directTLS builds the direct-dial TLS config for a node whose ed25519 host key
 // is hostPub, attaching the host-key-bound session-ticket cache shared with
 // `tunn dial` when 0-RTT is enabled. Peer-relay legs keep pinTLS (no cache):
@@ -319,7 +210,7 @@ func (p *pinger) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 // key, exchanges the rung-3 preface (which carries the token and DirectFlagDiag)
 // and returns the diagnostic session.
 func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT, relay bool) (*liveDiag, error) {
-	if p.tr == nil || tlsx == nil {
+	if p.quicTransport() == nil || tlsx == nil {
 		return nil, errors.New("no direct transport")
 	}
 	host := net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
@@ -403,44 +294,4 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		return nil, dctx.Err()
 	}
 	return &liveDiag{c: dc, cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
-}
-
-// spray sends punch probes at cands for dur, so the caller's own NAT pinhole
-// opens while the peer does the same — needed for a WAN or peer-relay candidate.
-func (p *pinger) spray(ctx context.Context, cands []proto.Candidate, token string, dur time.Duration) {
-	if p.pc == nil || len(cands) == 0 {
-		return
-	}
-	var addrs []*net.UDPAddr
-	for _, c := range cands {
-		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port))); err == nil {
-			addrs = append(addrs, a)
-		}
-	}
-	if len(addrs) == 0 {
-		return
-	}
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
-	go func() {
-		fire := func() {
-			for _, a := range addrs {
-				_, _ = p.tr.WriteTo(pkt, a)
-			}
-		}
-		fire()
-		t := time.NewTicker(punchSprayInterval)
-		defer t.Stop()
-		deadline := time.NewTimer(dur)
-		defer deadline.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-deadline.C:
-				return
-			case <-t.C:
-				fire()
-			}
-		}
-	}()
 }

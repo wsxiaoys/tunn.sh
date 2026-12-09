@@ -142,14 +142,14 @@ func newTestPinger(t *testing.T, tr RelayTransport) *pinger {
 	}
 	p.pc = pc
 	p.tr = &quic.Transport{Conn: pc}
-	p.closed = make(chan struct{})
+	p.udpClosed = make(chan struct{})
 	t.Cleanup(func() {
-		close(p.closed)
+		close(p.udpClosed)
 		_ = p.tr.Close()
 		_ = pc.Close()
 	})
 	p.stunCh = make(chan stun.Datagram, 8)
-	p.stunPC = stun.NewChanConn(p.tr.WriteTo, p.tr.Conn.LocalAddr, p.stunCh, p.closed)
+	p.stunPC = stun.NewChanConn(p.tr.WriteTo, p.tr.Conn.LocalAddr, p.stunCh, p.udpClosed)
 	return p
 }
 
@@ -183,7 +183,7 @@ func TestRouteWANCallerSymmetric(t *testing.T) {
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.readNonQUIC(ctx)
+	go p.readNonQUIC(ctx, p.tr, p.stunCh, &p.waiter)
 
 	info := proto.ResolveInfo{NAT: stun.NATCone, HostKey: node.hostKeyLine, Candidates: cands}
 	a := p.routeWAN(ctx, nil, stun.NATSymmetric, info)
@@ -763,7 +763,7 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.readNonQUIC(ctx)
+	go p.readNonQUIC(ctx, p.tr, p.stunCh, &p.waiter)
 
 	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
@@ -820,7 +820,7 @@ func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go p.readNonQUIC(ctx)
+	go p.readNonQUIC(ctx, p.tr, p.stunCh, &p.waiter)
 
 	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
 	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}

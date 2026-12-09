@@ -4,22 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
-	"net/netip"
 	"strings"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netiface"
-	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
 
 func (r *runner) run(ctx context.Context) error {
-	if err := r.initUDP(ctx); err != nil {
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
 		// No local UDP socket: the relay is the only path.
 		_, rerr := r.race(ctx, peer{})
 		return rerr
@@ -127,191 +122,17 @@ func definitiveRefusal(err error) bool {
 	return proto.IsDefinitiveRefusalCode(proto.ErrorCode(err))
 }
 
-// bind returns the caller's local UDP socket: the shared transport for STUN,
-// punch probes and QUIC, so LAN and WAN see the same NAT mapping.
-func (r *runner) bind() (net.PacketConn, error) {
-	if r.cfg.newSocket != nil {
-		return r.cfg.newSocket()
-	}
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
-	if err != nil {
-		return nil, err
-	}
-	netwin.TuneUDPBuffers(pc)
-	return pc, nil
-}
-
-var errUDPShutdown = errors.New("dial: UDP transport shut down")
-
-// initUDP binds a local UDP socket, installs quic.Transport + STUN channel
-// views, and starts readNonQUIC on a child context so rebindUDP can replace the
-// socket cleanly without racing older readers. Returns errUDPShutdown if
-// shutdownUDP has already run, ensuring no socket leaks after runner.run exits.
-func (r *runner) initUDP(ctx context.Context) error {
-	r.udpMu.RLock()
-	shut := r.udpShutdown
-	r.udpMu.RUnlock()
-	if shut {
-		return errUDPShutdown
-	}
-	pc, err := r.bind()
-	if err != nil {
-		return err
-	}
-	// The raw UDP socket goes straight to quic.Transport, so the transport owns
-	// every read: it decodes QUIC packets natively and hands the rest back
-	// through ReadNonQUICPacket (readNonQUIC feeds the STUN client). On close,
-	// close the transport first (unblocking its reader) and then the socket.
-	tr := &quic.Transport{Conn: pc}
-	closed := make(chan struct{})
-	stunCh := make(chan stun.Datagram, 32)
-	stunPC := stun.NewChanConn(tr.WriteTo, tr.Conn.LocalAddr, stunCh, closed)
-	udpCtx, udpCancel := context.WithCancel(ctx)
-
-	r.udpMu.Lock()
-	if r.udpShutdown {
-		r.udpMu.Unlock()
-		udpCancel()
-		close(closed)
-		_ = tr.Close()
-		_ = pc.Close()
-		return errUDPShutdown
-	}
-	r.pc = pc
-	r.tr = tr
-	r.stunCh = stunCh
-	r.stunPC = stunPC
-	r.udpClosed = closed
-	r.udpCtx = udpCtx
-	r.udpCancel = udpCancel
-	r.udpMu.Unlock()
-
-	go r.readNonQUIC(udpCtx, tr, stunCh)
-	return nil
-}
-
-// closeUDP tears down the runner's current UDP transport and socket (if any).
-// Safe to call repeatedly or when no socket is bound.
-func (r *runner) closeUDP() {
-	r.teardownUDP(false)
-}
-
-// shutdownUDP permanently marks the runner's UDP transport shut down and tears
-// down any active socket immediately without waiting on r.raceMu.
-func (r *runner) shutdownUDP() {
-	r.teardownUDP(true)
-}
-
-func (r *runner) teardownUDP(markShutdown bool) {
-	r.udpMu.Lock()
-	if markShutdown {
-		r.udpShutdown = true
-	}
-	closed := r.udpClosed
-	cancel := r.udpCancel
-	tr := r.tr
-	pc := r.pc
-	retired := r.retired
-	r.udpClosed = nil
-	r.udpCancel = nil
-	r.udpCtx = nil
-	r.tr = nil
-	r.pc = nil
-	r.stunPC = nil
-	r.stunCh = nil
-	r.retired = nil
-	r.udpMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if closed != nil {
-		close(closed)
-	}
-	if tr != nil {
-		_ = tr.Close()
-	}
-	if pc != nil {
-		_ = pc.Close()
-	}
-	for _, u := range retired {
-		u.close()
-	}
-}
-
-// rebindUDP replaces the runner's UDP socket and QUIC transport so a defunct
+// rebind replaces the runner's UDP socket and QUIC transport so a defunct
 // socket (after mobile suspend, Wi-Fi↔5G handoff, or ENOTCONN) does not wedge
 // resume redials. Caller holds r.raceMu (only called from redial while
 // detached, or from probeUpgrade while on pathRelay). If bind fails, UDP fields
 // stay nil and rebindNeeded remains set so redial safely falls back to the
 // relay and retries binding next time.
-func (r *runner) rebindUDP(ctx context.Context) {
-	r.closeUDP()
-	if err := r.initUDP(ctx); err != nil {
+func (r *runner) rebind(ctx context.Context) {
+	if err := r.rebindUDP(ctx, &r.waiter); err != nil {
 		if !errors.Is(err, errUDPShutdown) {
 			r.dbg("resume: UDP rebind failed (%v); falling back to relay", err)
 			r.rebindNeeded.Store(true)
-		}
-	}
-}
-
-func (r *runner) currentPC() net.PacketConn {
-	r.udpMu.RLock()
-	pc := r.pc
-	r.udpMu.RUnlock()
-	return pc
-}
-
-func (r *runner) currentTR() *quic.Transport {
-	r.udpMu.RLock()
-	tr := r.tr
-	r.udpMu.RUnlock()
-	return tr
-}
-
-func (r *runner) currentStunPC() *stun.ChanConn {
-	r.udpMu.RLock()
-	sp := r.stunPC
-	r.udpMu.RUnlock()
-	return sp
-}
-
-// readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
-// leading bits of the first byte clear), forwarding STUN replies to the STUN
-// client view. A punch probe is the node's direct-path proof: it wakes the
-// watcher registered for that token (so a route can dial without waiting for the
-// relay's PunchResp) and, for a Ping, answers with a Pong so the node stops
-// spraying early. An unregistered token is ignored — a probe the caller never
-// asked for must not draw a reply.
-func (r *runner) readNonQUIC(ctx context.Context, tr *quic.Transport, stunCh chan stun.Datagram) {
-	if tr == nil {
-		return
-	}
-	buf := make([]byte, 65535)
-	for {
-		n, addr, err := tr.ReadNonQUICPacket(ctx, buf)
-		if err != nil {
-			return
-		}
-		b := buf[:n]
-		if proto.IsPunchProbe(b) {
-			tok := proto.PunchToken(b)
-			if tok == "" || !r.waiter.signalPunch(tok, addr) {
-				continue
-			}
-			if proto.PunchKind(b) == proto.PunchKindPing {
-				_, _ = tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
-			}
-			continue
-		}
-		if !stun.IsPacket(b) {
-			continue
-		}
-		cb := make([]byte, n)
-		copy(cb, b)
-		select {
-		case stunCh <- stun.Datagram{Data: cb, Addr: addr}:
-		default:
 		}
 	}
 }
@@ -466,7 +287,7 @@ func (r *runner) learnPeerOpts(ctx context.Context, allowEarly bool) (peer, erro
 		// Only WAN candidates (srflx and public-unicast host) need a spray to
 		// open the caller's NAT pinhole / IPv6 stateful firewall; non-public
 		// LAN host candidates are reachable without one.
-		r.launchSpray(ctx, wanCandidates(cached.cands), r.token, r.wanWindow())
+		r.spray(ctx, wanCandidates(cached.cands), r.token, r.wanWindow())
 		if !r.resumeMode {
 			r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
 		}
@@ -606,13 +427,6 @@ type punchResult struct {
 	err  error
 }
 
-func (r *runner) hasPublicIPv6() bool {
-	if r.cfg.hasPublicV6 != nil {
-		return r.cfg.hasPublicV6()
-	}
-	return netiface.HasPublicIPv6(netiface.List())
-}
-
 // gatherStun learns the caller's IPv4 server-reflexive mapping and whether its
 // IPv4 NAT is symmetric. Kept as a convenience wrapper over gatherStunDual for
 // tests that only inspect IPv4 classification.
@@ -630,11 +444,11 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 // natcache.go): a repeat dial on the same network skips the dual-STUN wait that
 // a blocked or throttled secondary server would otherwise cost every time.
 func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.Candidate, bool) {
-	primary := r.stunServer(r.cfg.StunPrimary, "TUNN_STUN")
+	primary := r.stunServer(r.cfg.Relay, r.cfg.StunPrimary, "TUNN_STUN")
 	if disabledStun(primary) {
 		return nil, nil, false
 	}
-	secondary := r.stunServer(r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
+	secondary := r.stunServer(r.cfg.Relay, r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
 
 	// Consult the cache *before* any DNS resolution, keyed on the normalized
 	// raw server strings. Keying on the resolved addresses (as this once did)
@@ -657,101 +471,33 @@ func (r *runner) gatherStunDual(ctx context.Context) (*proto.Candidate, *proto.C
 		cached, hit = cache.get(key, time.Now())
 	}
 
-	wantV6 := r.hasPublicIPv6()
-	stunPC := r.currentStunPC()
-
-	var paddr, saddr, v6addr *net.UDPAddr
+	probeSecondary := secondary
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
-			if !wantV6 || stunPC == nil {
-				return nil, nil, true
-			}
-			v6addr = stun.ResolveV6(primary, secondary)
-			if v6addr == nil {
-				return nil, nil, true
-			}
-			sctx, cancel := context.WithTimeout(ctx, v6CacheStunTimeout)
-			defer cancel()
-			res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
-			if err != nil {
-				return nil, nil, true
-			}
-			return nil, v6Candidate(res.V6), true
+			return nil, r.detectSTUNV6(ctx, primary, secondary, v6CacheStunTimeout), true
 		case natCacheBlocked:
-			if !wantV6 || stunPC == nil {
-				return nil, nil, false
-			}
-			v6addr = stun.ResolveV6(primary, secondary)
-			if v6addr == nil {
-				return nil, nil, false
-			}
-			sctx, cancel := context.WithTimeout(ctx, v6CacheStunTimeout)
-			defer cancel()
-			res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
-			if err != nil {
-				return nil, nil, false
-			}
-			return nil, v6Candidate(res.V6), false
+			return nil, r.detectSTUNV6(ctx, primary, secondary, v6CacheStunTimeout), false
 		case natCacheCone, natCachePrimaryOnly:
 			// Query the primary only, which still yields the new socket's fresh
 			// srflx port, while the secondary — the one that stalled or timed
 			// out — is skipped instead of stalling the gather. Resolve only the
 			// primary: the secondary's DNS is never consulted.
-			var err error
-			paddr, _, v6addr, err = stun.ResolveDual(primary, "", wantV6)
-			if err != nil {
-				return nil, nil, false
-			}
+			probeSecondary = ""
 		default:
 			// An unknown class (never served by get) is treated as a miss.
 			hit = false
 		}
 	}
-	if !hit {
-		var err error
-		paddr, saddr, v6addr, err = stun.ResolveDual(primary, secondary, wantV6)
-		if err != nil {
-			return nil, nil, false
-		}
-	}
-	if stunPC == nil {
-		return nil, nil, false
-	}
-	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
-	defer cancel()
-	res, err := stun.DetectNATDual(sctx, stunPC, paddr, saddr, v6addr, v6StunGrace)
+	res, srflx, srflx6, err := r.detectSTUNDual(ctx, primary, probeSecondary, stunGatherTimeout, v6StunGrace)
 	if err != nil {
-		// Only a canceled or expired context reaches here: no verdict to cache.
+		// Only a canceled, expired, or unresolved probe reaches here: no verdict to cache.
 		return nil, nil, false
 	}
 	if cache != nil && res.V4.Class != "" {
 		cacheClass(cache, key, res.V4.Class, hit, cached)
 	}
-	return natCandidate(res.V4), v6Candidate(res.V6), res.V4.Class == stun.NATSymmetric
-}
-
-// v6Candidate turns an IPv6 STUN mapping into a caller srflx candidate, or nil
-// when the mapping is invalid or not a globally routable IPv6 address.
-func v6Candidate(mapped netip.AddrPort) *proto.Candidate {
-	if !mapped.IsValid() {
-		return nil
-	}
-	ip := mapped.Addr().Unmap()
-	if !ip.Is6() || !netiface.IsPublic(ip) {
-		return nil
-	}
-	return &proto.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
-}
-
-// natCandidate turns a NAT verdict into the srflx candidate the caller offers
-// the node, or nil when no usable mapping was learned (a symmetric NAT, or a
-// blocked/silent primary).
-func natCandidate(res stun.NATResult) *proto.Candidate {
-	if !res.Mapped.IsValid() || res.Class == stun.NATSymmetric {
-		return nil
-	}
-	return &proto.Candidate{Type: "srflx", Host: res.Mapped.Addr().String(), Port: int(res.Mapped.Port())}
+	return srflx, srflx6, res.V4.Class == stun.NATSymmetric
 }
 
 // cacheClass records the classification of a fresh dual-STUN probe under key.
@@ -774,41 +520,6 @@ func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEnt
 		}
 		cache.put(key, natCachePrimaryOnly)
 	}
-}
-
-// stunServer resolves one STUN server: the explicit value, else the environment
-// variable env, else the derived default — a relay-host default for the primary,
-// a public fallback for the secondary. It delegates to internal/stun, the one
-// derivation the node and `tunn netcheck` also use, so their NAT views agree.
-func (r *runner) stunServer(explicit, env string) string {
-	host, _ := splitRelay(r.cfg.Relay)
-	return stun.Server(explicit, env, host)
-}
-
-func disabledStun(s string) bool { return s == "" || s == "off" }
-
-// callerCandidates is the set of candidates the caller sends the node so it can
-// spray its probes back: the caller's srflx mappings (IPv4 and IPv6, when
-// known) and its host addresses, all on the shared socket's port, deduplicated
-// by (Host, Port) with srflx preferred over host.
-func (r *runner) callerCandidates(srflx, srflx6 *proto.Candidate) []proto.Candidate {
-	port := 0
-	if pc := r.currentPC(); pc != nil {
-		if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok {
-			port = ua.Port
-		}
-	}
-	var out []proto.Candidate
-	if srflx != nil {
-		out = append(out, *srflx)
-	}
-	if srflx6 != nil {
-		out = append(out, *srflx6)
-	}
-	for _, a := range netiface.List() {
-		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
-	}
-	return dedupeCandidates(out)
 }
 
 // ── race ────────────────────────────────────────────────────────────────────

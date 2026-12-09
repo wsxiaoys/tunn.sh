@@ -1,0 +1,529 @@
+package dial
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
+)
+
+var (
+	errUDPShutdown = errors.New("dial: UDP transport shut down")
+	errStunResolve = errors.New("dial: STUN resolve failed")
+)
+
+// retiredUDP holds a QUIC transport + UDP socket whose close is deferred until
+// the live QUIC connection that still references it closes (or the owner tears
+// down all UDP state). In quic-go, calling Transport.Close on any transport
+// that still has a connection registered in its handlers map destroys that
+// connection — including after AddPath/Probe/Switch.
+type retiredUDP struct {
+	tr     *quic.Transport
+	pc     net.PacketConn
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (u *retiredUDP) close() {
+	u.once.Do(func() {
+		if u.cancel != nil {
+			u.cancel()
+		}
+		if u.tr != nil {
+			_ = u.tr.Close()
+		}
+		if u.pc != nil {
+			_ = u.pc.Close()
+		}
+	})
+}
+
+// udpBundle holds one bound UDP socket together with its quic.Transport,
+// STUN ChanConn view, and non-QUIC reader cancellation state.
+type udpBundle struct {
+	pc     net.PacketConn
+	tr     *quic.Transport
+	stunCh chan stun.Datagram
+	stunPC *stun.ChanConn
+	closed chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// wireUDP wraps a raw UDP PacketConn (and optional pre-created quic.Transport;
+// when tr is nil it creates &quic.Transport{Conn: pc}) with its STUN ChanConn
+// view and reader context.
+//
+// The raw UDP socket goes straight to quic.Transport — never wrapped — so
+// quic-go keeps its native UDP fast path (GSO/GRO, ECN, DPLPMTUD) and owns
+// every read, decoding QUIC packets natively and handing non-QUIC packets back
+// through ReadNonQUICPacket. On close, close the transport first (unblocking
+// its reader) and then the socket.
+func wireUDP(ctx context.Context, pc net.PacketConn, tr *quic.Transport) udpBundle {
+	if tr == nil {
+		tr = &quic.Transport{Conn: pc}
+	}
+	closed := make(chan struct{})
+	stunCh := make(chan stun.Datagram, 32)
+	stunPC := stun.NewChanConn(tr.WriteTo, tr.Conn.LocalAddr, stunCh, closed)
+	udpCtx, udpCancel := context.WithCancel(ctx)
+	return udpBundle{
+		pc:     pc,
+		tr:     tr,
+		stunCh: stunCh,
+		stunPC: stunPC,
+		closed: closed,
+		ctx:    udpCtx,
+		cancel: udpCancel,
+	}
+}
+
+func (b udpBundle) abort() {
+	b.cancel()
+	close(b.closed)
+	_ = b.tr.Close()
+	_ = b.pc.Close()
+}
+
+// udpTransport owns the caller's shared UDP socket, quic.Transport, STUN
+// ChanConn view, non-QUIC reader lifecycle, and deferred retired transports.
+// It is embedded by value in both pinger (`tunn ping`) and runner (`tunn dial`)
+// so both share one UDP/STUN/QUIC/punch-probe implementation.
+type udpTransport struct {
+	udpMu       sync.RWMutex
+	udpShutdown bool
+	pc          net.PacketConn
+	stunPC      *stun.ChanConn
+	stunCh      chan stun.Datagram
+	tr          *quic.Transport
+	udpClosed   chan struct{}
+	udpCtx      context.Context
+	udpCancel   context.CancelFunc
+	retired     []*retiredUDP
+
+	// Test seams copied from the owner's config at construction.
+	newSocket   func() (net.PacketConn, error)
+	hasPublicV6 func() bool
+}
+
+// bind returns the caller's local UDP socket: the shared transport for STUN,
+// punch probes and QUIC, so LAN and WAN see the same NAT mapping.
+func (u *udpTransport) bind() (net.PacketConn, error) {
+	if u.newSocket != nil {
+		return u.newSocket()
+	}
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		return nil, err
+	}
+	netwin.TuneUDPBuffers(pc)
+	return pc, nil
+}
+
+func (u *udpTransport) installLocked(b udpBundle) {
+	u.pc = b.pc
+	u.tr = b.tr
+	u.stunCh = b.stunCh
+	u.stunPC = b.stunPC
+	u.udpClosed = b.closed
+	u.udpCtx = b.ctx
+	u.udpCancel = b.cancel
+}
+
+// initUDP binds a local UDP socket, installs quic.Transport + STUN channel
+// views, and starts readNonQUIC on a child context so rebindUDP can replace the
+// socket cleanly without racing older readers. Returns errUDPShutdown if
+// shutdownUDP has already run, ensuring no socket leaks after the owner exits.
+func (u *udpTransport) initUDP(ctx context.Context, waiter *punchWaiter) error {
+	u.udpMu.RLock()
+	shut := u.udpShutdown
+	u.udpMu.RUnlock()
+	if shut {
+		return errUDPShutdown
+	}
+	pc, err := u.bind()
+	if err != nil {
+		return err
+	}
+	b := wireUDP(ctx, pc, nil)
+
+	u.udpMu.Lock()
+	if u.udpShutdown {
+		u.udpMu.Unlock()
+		b.abort()
+		return errUDPShutdown
+	}
+	u.installLocked(b)
+	u.udpMu.Unlock()
+
+	go u.readNonQUIC(b.ctx, b.tr, b.stunCh, waiter)
+	return nil
+}
+
+// closeUDP tears down the current UDP transport and socket (if any).
+// Safe to call repeatedly or when no socket is bound.
+func (u *udpTransport) closeUDP() {
+	u.teardownUDP(false)
+}
+
+// shutdownUDP permanently marks the UDP transport shut down and tears down any
+// active socket and retired transports immediately.
+func (u *udpTransport) shutdownUDP() {
+	u.teardownUDP(true)
+}
+
+func (u *udpTransport) teardownUDP(markShutdown bool) {
+	u.udpMu.Lock()
+	if markShutdown {
+		u.udpShutdown = true
+	}
+	closed := u.udpClosed
+	cancel := u.udpCancel
+	tr := u.tr
+	pc := u.pc
+	retired := u.retired
+	u.udpClosed = nil
+	u.udpCancel = nil
+	u.udpCtx = nil
+	u.tr = nil
+	u.pc = nil
+	u.stunPC = nil
+	u.stunCh = nil
+	u.retired = nil
+	u.udpMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if closed != nil {
+		close(closed)
+	}
+	if tr != nil {
+		_ = tr.Close()
+	}
+	if pc != nil {
+		_ = pc.Close()
+	}
+	for _, r := range retired {
+		r.close()
+	}
+}
+
+// rebindUDP closes the current UDP socket/transport and binds a fresh one.
+func (u *udpTransport) rebindUDP(ctx context.Context, waiter *punchWaiter) error {
+	u.closeUDP()
+	return u.initUDP(ctx, waiter)
+}
+
+// retireUDP defers closing (tr, pc) until qconn's context ends or teardownUDP
+// runs. If the UDP state is already shut down, it closes immediately.
+func (u *udpTransport) retireUDP(qconn *quic.Conn, tr *quic.Transport, pc net.PacketConn) {
+	if tr == nil && pc == nil {
+		return
+	}
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	ru := &retiredUDP{tr: tr, pc: pc, cancel: watchCancel}
+
+	u.udpMu.Lock()
+	if u.udpShutdown {
+		u.udpMu.Unlock()
+		ru.close()
+		return
+	}
+	u.retired = append(u.retired, ru)
+	u.udpMu.Unlock()
+
+	go func() {
+		select {
+		case <-qconn.Context().Done():
+			u.removeRetired(ru)
+			ru.close()
+		case <-watchCtx.Done():
+		}
+	}()
+}
+
+func (u *udpTransport) removeRetired(ru *retiredUDP) {
+	u.udpMu.Lock()
+	for i, x := range u.retired {
+		if x == ru {
+			u.retired[i] = u.retired[len(u.retired)-1]
+			u.retired[len(u.retired)-1] = nil
+			u.retired = u.retired[:len(u.retired)-1]
+			break
+		}
+	}
+	u.udpMu.Unlock()
+}
+
+// promoteUDP installs a freshly migrated (newPC, newTR) as the active UDP
+// transport, stops the old non-QUIC reader immediately, and retires the old
+// (tr, pc) tied to qconn's lifetime so qconn is not destroyed.
+func (u *udpTransport) promoteUDP(ctx context.Context, qconn *quic.Conn, newPC net.PacketConn, newTR *quic.Transport, waiter *punchWaiter) bool {
+	b := wireUDP(ctx, newPC, newTR)
+
+	u.udpMu.Lock()
+	if u.udpShutdown {
+		u.udpMu.Unlock()
+		b.abort()
+		return false
+	}
+	oldClosed := u.udpClosed
+	oldCancel := u.udpCancel
+	oldTR := u.tr
+	oldPC := u.pc
+
+	u.installLocked(b)
+	u.udpMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldClosed != nil {
+		close(oldClosed)
+	}
+	u.retireUDP(qconn, oldTR, oldPC)
+
+	go u.readNonQUIC(b.ctx, b.tr, b.stunCh, waiter)
+	return true
+}
+
+func (u *udpTransport) packetConn() net.PacketConn {
+	u.udpMu.RLock()
+	pc := u.pc
+	u.udpMu.RUnlock()
+	return pc
+}
+
+func (u *udpTransport) quicTransport() *quic.Transport {
+	u.udpMu.RLock()
+	tr := u.tr
+	u.udpMu.RUnlock()
+	return tr
+}
+
+func (u *udpTransport) stunChanConn() *stun.ChanConn {
+	u.udpMu.RLock()
+	sp := u.stunPC
+	u.udpMu.RUnlock()
+	return sp
+}
+
+// readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
+// leading bits of the first byte clear), forwarding STUN replies to the STUN
+// client view. A punch probe is the node's direct-path proof: it wakes the
+// watcher registered for that token (so a route can dial without waiting for
+// the relay's PunchResp) and, for a Ping, answers with a Pong so the node stops
+// spraying early. An unregistered token is ignored — a probe the caller never
+// asked for must not draw a reply.
+func (u *udpTransport) readNonQUIC(ctx context.Context, tr *quic.Transport, stunCh chan stun.Datagram, waiter *punchWaiter) {
+	if tr == nil {
+		return
+	}
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := tr.ReadNonQUICPacket(ctx, buf)
+		if err != nil {
+			return
+		}
+		b := buf[:n]
+		if proto.IsPunchProbe(b) {
+			tok := proto.PunchToken(b)
+			if tok == "" || waiter == nil || !waiter.signalPunch(tok, addr) {
+				continue
+			}
+			if proto.PunchKind(b) == proto.PunchKindPing {
+				_, _ = tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+			}
+			continue
+		}
+		if !stun.IsPacket(b) {
+			continue
+		}
+		cb := make([]byte, n)
+		copy(cb, b)
+		select {
+		case stunCh <- stun.Datagram{Data: cb, Addr: addr}:
+		default:
+		}
+	}
+}
+
+func (u *udpTransport) hasPublicIPv6() bool {
+	if u.hasPublicV6 != nil {
+		return u.hasPublicV6()
+	}
+	return netiface.HasPublicIPv6(netiface.List())
+}
+
+// stunServer resolves one STUN server: the explicit value, else the environment
+// variable env, else the derived default — a relay-host default for the primary,
+// a public fallback for the secondary. It delegates to internal/stun so the
+// node, `tunn dial`, `tunn ping`, and `tunn netcheck` share one derivation.
+func (u *udpTransport) stunServer(relay, explicit, env string) string {
+	host, _ := splitRelay(relay)
+	return stun.Server(explicit, env, host)
+}
+
+func disabledStun(s string) bool { return s == "" || s == "off" }
+
+// detectSTUNDual resolves primary/secondary (plus optional IPv6 when the host
+// has a global IPv6 address) and runs a bounded dual-stack STUN probe on the
+// transport's STUN ChanConn. It returns the raw DualNATResult along with the
+// derived IPv4 and IPv6 srflx candidates.
+func (u *udpTransport) detectSTUNDual(ctx context.Context, primary, secondary string, timeout, v6Grace time.Duration) (stun.DualNATResult, *proto.Candidate, *proto.Candidate, error) {
+	v4p, v4s, v6s, err := stun.ResolveDual(primary, secondary, u.hasPublicIPv6())
+	if err != nil {
+		return stun.DualNATResult{}, nil, nil, fmt.Errorf("%w: %w", errStunResolve, err)
+	}
+	stunPC := u.stunChanConn()
+	if stunPC == nil {
+		return stun.DualNATResult{}, nil, nil, errors.New("no STUN transport")
+	}
+	sctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dual, err := stun.DetectNATDual(sctx, stunPC, v4p, v4s, v6s, v6Grace)
+	if err != nil {
+		return stun.DualNATResult{}, nil, nil, err
+	}
+	return dual, natCandidate(dual.V4), v6Candidate(dual.V6), nil
+}
+
+// detectSTUNV6 runs an IPv6-only STUN probe (used on warm natcache hits where
+// IPv4 STUN is skipped). Returns nil when IPv6 is unavailable, resolution
+// fails, or the probe times out.
+func (u *udpTransport) detectSTUNV6(ctx context.Context, primary, secondary string, timeout time.Duration) *proto.Candidate {
+	stunPC := u.stunChanConn()
+	if !u.hasPublicIPv6() || stunPC == nil {
+		return nil
+	}
+	v6addr := stun.ResolveV6(primary, secondary)
+	if v6addr == nil {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	res, err := stun.DetectNATDual(sctx, stunPC, nil, nil, v6addr, 0)
+	if err != nil {
+		return nil
+	}
+	return v6Candidate(res.V6)
+}
+
+// v6Candidate turns an IPv6 STUN mapping into a caller srflx candidate, or nil
+// when the mapping is invalid or not a globally routable IPv6 address.
+func v6Candidate(mapped netip.AddrPort) *proto.Candidate {
+	if !mapped.IsValid() {
+		return nil
+	}
+	ip := mapped.Addr().Unmap()
+	if !ip.Is6() || !netiface.IsPublic(ip) {
+		return nil
+	}
+	return &proto.Candidate{Type: "srflx", Host: ip.String(), Port: int(mapped.Port())}
+}
+
+// natCandidate turns a NAT verdict into the srflx candidate the caller offers
+// the node, or nil when no usable mapping was learned (a symmetric NAT, or a
+// blocked/silent primary).
+func natCandidate(res stun.NATResult) *proto.Candidate {
+	if !res.Mapped.IsValid() || res.Class == stun.NATSymmetric {
+		return nil
+	}
+	return &proto.Candidate{Type: "srflx", Host: res.Mapped.Addr().String(), Port: int(res.Mapped.Port())}
+}
+
+// callerCandidates is the set of candidates the caller offers the node and
+// relay so they can spray probes back: the caller's srflx mappings (IPv4 and
+// IPv6, when known) and its host addresses, all on the shared socket's port,
+// deduplicated by (Host, Port) with srflx preferred over host.
+func (u *udpTransport) callerCandidates(srflx, srflx6 *proto.Candidate) []proto.Candidate {
+	port := 0
+	if pc := u.packetConn(); pc != nil {
+		if ua, ok := pc.LocalAddr().(*net.UDPAddr); ok {
+			port = ua.Port
+		}
+	}
+	var out []proto.Candidate
+	if srflx != nil {
+		out = append(out, *srflx)
+	}
+	if srflx6 != nil {
+		out = append(out, *srflx6)
+	}
+	for _, a := range netiface.List() {
+		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
+	}
+	return dedupeCandidates(out)
+}
+
+// dialQUIC opens one QUIC connection to a candidate over the active
+// quic.Transport. When allow0RTT is true AND tlsx carries a client session
+// cache it uses DialEarly so a cached ticket resumes in 0-RTT; unverified
+// candidates pass allow0RTT=false so an unreachable IP cannot falsely "connect"
+// before any server packet arrives. Plain Dial still mints and saves the
+// session ticket via ClientSessionCache when the handshake succeeds.
+func (u *udpTransport) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config, allow0RTT bool) (*quic.Conn, error) {
+	tr := u.quicTransport()
+	if tr == nil {
+		return nil, errors.New("no transport")
+	}
+	if allow0RTT && tlsx.ClientSessionCache != nil {
+		return tr.DialEarly(ctx, addr, tlsx, qc)
+	}
+	return tr.Dial(ctx, addr, tlsx, qc)
+}
+
+// spray sends punch probes at cands for dur, so the caller's own NAT pinhole
+// opens while the peer does the same. Used for WAN candidates and in-room peer
+// relays.
+func (u *udpTransport) spray(ctx context.Context, cands []proto.Candidate, token string, dur time.Duration) {
+	tr := u.quicTransport()
+	if u.packetConn() == nil || tr == nil || len(cands) == 0 {
+		return
+	}
+	var addrs []*net.UDPAddr
+	for _, c := range cands {
+		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port))); err == nil {
+			addrs = append(addrs, a)
+		}
+	}
+	if len(addrs) == 0 {
+		return
+	}
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
+	go func() {
+		fire := func() {
+			for _, a := range addrs {
+				_, _ = tr.WriteTo(pkt, a)
+			}
+		}
+		fire()
+		t := time.NewTicker(punchSprayInterval)
+		defer t.Stop()
+		deadline := time.NewTimer(dur)
+		defer deadline.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-deadline.C:
+				return
+			case <-t.C:
+				fire()
+			}
+		}
+	}()
+}

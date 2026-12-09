@@ -621,7 +621,7 @@ func TestDualStackIPv6STUNAndBidirectionalFirewallPunch(t *testing.T) {
 	probeV6 := probeEP.EnableIPv6(true)
 	defer probeEP.Close()
 	r := stunRunnerOn(t, probeEP, v4Stun.String(), v6Stun.String())
-	r.cfg.hasPublicV6 = func() bool { return true }
+	r.hasPublicV6 = func() bool { return true }
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, srflx6, _ := r.gatherStunDual(ctx)
@@ -1018,11 +1018,12 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 	t.Helper()
 	closed := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, pc: ep}
+	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}}
+	r.pc = ep
 	r.tr = &quic.Transport{Conn: ep}
 	r.stunCh = make(chan stun.Datagram, 32)
 	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
-	go r.readNonQUIC(ctx, r.tr, r.stunCh)
+	go r.readNonQUIC(ctx, r.tr, r.stunCh, &r.waiter)
 	t.Cleanup(func() {
 		cancel()
 		close(closed)

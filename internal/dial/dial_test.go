@@ -227,21 +227,21 @@ func TestSSHArgOrder(t *testing.T) {
 // falls back to a public server.
 func TestStunServer(t *testing.T) {
 	r := &runner{cfg: Config{Relay: "tunn.sh"}}
-	if got := r.stunServer("", "TUNN_STUN"); got != "tunn.sh:3478" {
+	if got := r.stunServer(r.cfg.Relay, "", "TUNN_STUN"); got != "tunn.sh:3478" {
 		t.Errorf("relay-derived primary = %q", got)
 	}
-	if got := r.stunServer("", "TUNN_STUN_SECONDARY"); got != "stun.cloudflare.com:3478" {
+	if got := r.stunServer(r.cfg.Relay, "", "TUNN_STUN_SECONDARY"); got != "stun.cloudflare.com:3478" {
 		t.Errorf("secondary default = %q", got)
 	}
-	if got := r.stunServer("1.2.3.4:3478", "TUNN_STUN"); got != "1.2.3.4:3478" {
+	if got := r.stunServer(r.cfg.Relay, "1.2.3.4:3478", "TUNN_STUN"); got != "1.2.3.4:3478" {
 		t.Errorf("explicit primary = %q", got)
 	}
 	loop := &runner{cfg: Config{Relay: "127.0.0.1:2222"}}
-	if got := loop.stunServer("", "TUNN_STUN"); got != "off" {
+	if got := loop.stunServer(loop.cfg.Relay, "", "TUNN_STUN"); got != "off" {
 		t.Errorf("loopback primary = %q, want off", got)
 	}
 	t.Setenv("TUNN_STUN", "9.9.9.9:3478")
-	if got := loop.stunServer("", "TUNN_STUN"); got != "9.9.9.9:3478" {
+	if got := loop.stunServer(loop.cfg.Relay, "", "TUNN_STUN"); got != "9.9.9.9:3478" {
 		t.Errorf("env primary = %q", got)
 	}
 }

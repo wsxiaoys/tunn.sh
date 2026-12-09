@@ -61,7 +61,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// waiting on the lanLocal head start or IPv4 symmetric-NAT gates.
 	wanDirect := wanDirectCandidates(p.cands)
 	if len(wanDirect) > 0 {
-		r.launchSpray(ctx, wanDirect, token, r.wanWindow())
+		r.spray(ctx, wanDirect, token, r.wanWindow())
 		for _, c := range orderCandidates(wanDirect) {
 			r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
 		}
@@ -105,7 +105,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 			}
 		}
 		if wanUsable {
-			r.launchSpray(ctx, wan, token, r.wanWindow())
+			r.spray(ctx, wan, token, r.wanWindow())
 			for _, c := range orderCandidates(wan) {
 				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx, cnt, run)
 			}
@@ -231,7 +231,7 @@ func (r *runner) peerRelayWindow() time.Duration {
 // peerRelayEnabled reports whether the in-room peer-relay stage runs: it needs
 // a direct UDP path (r.tr) and is off when TUNN_PEER_RELAY=false.
 func (r *runner) peerRelayEnabled() bool {
-	return env.Bool("TUNN_PEER_RELAY", true) && r.currentTR() != nil
+	return env.Bool("TUNN_PEER_RELAY", true) && r.quicTransport() != nil
 }
 
 // peerRelayResp is the in-room relay signaling result, delivered on a buffered
@@ -346,7 +346,7 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 	// would report an unsettled latency sample and pay an extra RTT recovering
 	// the un-resumable stream. A warm leg resumes in 0-RTT.
 	allow0RTT := cache.hasTicket()
-	r.launchSpray(ctx, wanCandidates(off.Candidates), off.Token, r.peerRelayWindow())
+	r.spray(ctx, wanCandidates(off.Candidates), off.Token, r.peerRelayWindow())
 	for _, c := range orderCandidates(off.Candidates) {
 		timeout, ok := peerRelayTargetTimeout(r.srflx, off.Candidates, c)
 		if !ok {
@@ -431,14 +431,7 @@ func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, 
 	if r.dialFn != nil {
 		return r.dialFn(ctx, addr, tlsx, qc)
 	}
-	tr := r.currentTR()
-	if tr == nil {
-		return nil, errors.New("no transport")
-	}
-	if allow0RTT && tlsx.ClientSessionCache != nil {
-		return tr.DialEarly(ctx, addr, tlsx, qc)
-	}
-	return tr.Dial(ctx, addr, tlsx, qc)
+	return r.udpTransport.dialQUIC(ctx, addr, tlsx, qc, allow0RTT)
 }
 
 // probeQUIC opens a QUIC connection to one candidate, pins the node's host key,
@@ -477,7 +470,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 // blocked in the preface. Callers own the returned winner and must close it on a
 // loss.
 func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
-	if r.currentTR() == nil || tlsx == nil {
+	if r.quicTransport() == nil || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
 	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
@@ -599,7 +592,7 @@ func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.C
 // HandshakeComplete keeps a warm LAN connect at one LAN RTT while removing that
 // race, and gives the DidResume check below a settled state to read.
 func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *tls.Config, allow0RTT bool) (*winner, error) {
-	if r.currentTR() == nil || tlsx == nil {
+	if r.quicTransport() == nil || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
 	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
@@ -890,48 +883,6 @@ func (r *runner) awaitEarly0RTT(ctx context.Context, w *winner) bool {
 		}
 		return false
 	}
-}
-
-// launchSpray sends punch probes at cands for dur, so the caller's own NAT
-// pinhole opens while the peer does the same. It is used for the WAN stage (the
-// target's WAN candidates) and for each in-room relay (R's srflx candidates).
-func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate, token string, dur time.Duration) {
-	tr := r.currentTR()
-	if r.currentPC() == nil || tr == nil {
-		return
-	}
-	var addrs []*net.UDPAddr
-	for _, c := range cands {
-		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port))); err == nil {
-			addrs = append(addrs, a)
-		}
-	}
-	if len(addrs) == 0 {
-		return
-	}
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
-	go func() {
-		fire := func() {
-			for _, a := range addrs {
-				_, _ = tr.WriteTo(pkt, a)
-			}
-		}
-		fire()
-		t := time.NewTicker(punchSprayInterval)
-		defer t.Stop()
-		deadline := time.NewTimer(dur)
-		defer deadline.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-deadline.C:
-				return
-			case <-t.C:
-				fire()
-			}
-		}
-	}()
 }
 
 func (r *runner) startRelay(ctx context.Context, ch chan<- *winner, cnt *counter, run *raceRun) {

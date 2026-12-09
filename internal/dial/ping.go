@@ -10,10 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/stun"
 )
 
 // This file implements `tunn ping`: an active, non-short-circuiting diagnostic
@@ -157,7 +155,12 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 	if !ok {
 		return res, errors.New("tunn.sh: diagnostics are not supported on this transport")
 	}
-	p := &pinger{cfg: cfg, transport: tr, diagTrans: dt}
+	p := &pinger{
+		cfg:          cfg,
+		transport:    tr,
+		diagTrans:    dt,
+		udpTransport: udpTransport{newSocket: cfg.newSocket, hasPublicV6: cfg.hasPublicV6},
+	}
 	return p.run(ctx, res)
 }
 
@@ -173,38 +176,19 @@ type pinger struct {
 	transport RelayTransport
 	diagTrans DiagTransport
 
-	pc     net.PacketConn
-	tr     *quic.Transport
-	stunPC *stun.ChanConn
-	stunCh chan stun.Datagram
+	udpTransport
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
 	waiter punchWaiter
 	srflx6 *proto.Candidate
-	closed chan struct{}
 	logMu  sync.Mutex
 }
 
 func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
-	pc, err := p.bind()
-	if err != nil {
+	if err := p.initUDP(ctx, &p.waiter); err != nil {
 		return res, fmt.Errorf("tunn.sh: %w", err)
 	}
-	p.pc = pc
-	// The raw UDP socket goes straight to quic.Transport, so the transport
-	// owns every read (native QUIC decode; the rest comes back through
-	// ReadNonQUICPacket) and hands the same NAT mapping to STUN, the punch
-	// spray and QUIC alike. Close the transport before the socket on exit.
-	p.tr = &quic.Transport{Conn: pc}
-	p.closed = make(chan struct{})
-	defer func() {
-		close(p.closed)
-		_ = p.tr.Close()
-		_ = pc.Close()
-	}()
-	p.stunCh = make(chan stun.Datagram, 32)
-	p.stunPC = stun.NewChanConn(p.tr.WriteTo, p.tr.Conn.LocalAddr, p.stunCh, p.closed)
-	go p.readNonQUIC(ctx)
+	defer p.shutdownUDP()
 
 	class := ""
 	var srflx *proto.Candidate

@@ -183,7 +183,8 @@ func probeOnce(t *testing.T, r *runner, cand proto.Candidate, kind, token string
 func newProbeRunner(t *testing.T, d time.Duration) *runner {
 	t.Helper()
 	pc := newDelayPC(mustLoopback(t), d)
-	r := &runner{cfg: Config{Log: io.Discard}, pc: pc}
+	r := &runner{cfg: Config{Log: io.Discard}}
+	r.pc = pc
 	r.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = r.tr.Close()
@@ -282,7 +283,7 @@ func setDeadline(t *testing.T, w *winner) {
 func pingRunner(t *testing.T) *pinger {
 	t.Helper()
 	pc := mustLoopback(t)
-	p := &pinger{closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8)}
+	p := &pinger{udpTransport: udpTransport{udpClosed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8)}}
 	p.pc = pc
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {

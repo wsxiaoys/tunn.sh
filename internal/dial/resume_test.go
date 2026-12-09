@@ -840,13 +840,14 @@ func TestRedialRebindsUDPAndRetiresStaleRelayPool(t *testing.T) {
 				return peer{resume: true}, nil
 			},
 		},
-		transport:   rcTransport,
-		upgradeKick: make(chan struct{}, 1),
+		transport:    rcTransport,
+		upgradeKick:  make(chan struct{}, 1),
+		udpTransport: udpTransport{newSocket: newSocket},
 	}
 	defer r.shutdownUDP()
 
 	ctx := context.Background()
-	if err := r.initUDP(ctx); err != nil {
+	if err := r.initUDP(ctx, &r.waiter); err != nil {
 		t.Fatalf("initUDP: %v", err)
 	}
 	if sockCount.Load() != 1 {
