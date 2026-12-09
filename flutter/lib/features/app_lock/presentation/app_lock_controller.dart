@@ -41,7 +41,7 @@ class AppLockController extends ChangeNotifier {
         _message = null;
       case AppAuthenticationResult.cancelled:
         _status = AppLockStatus.locked;
-        _message = 'Authentication was cancelled.';
+        _message = null;
       case AppAuthenticationResult.unavailable:
         _status = AppLockStatus.unavailable;
         _message =
